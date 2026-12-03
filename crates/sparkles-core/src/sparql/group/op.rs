@@ -183,7 +183,7 @@ pub(crate) struct Grouping {
     pub(crate) passes: usize,
 }
 
-pub(crate) struct GroupMemory {
+pub struct GroupMemory {
     charge: Option<RetainedCharge>,
     bytes: u64,
     reserved: u64,
@@ -260,7 +260,7 @@ impl GroupMemory {
 }
 
 /// Access to the pass's memory and deferred arguments during a batch fold.
-pub(crate) enum BatchBudget<'a> {
+pub enum BatchBudget<'a> {
     Retain(&'a mut dyn FnMut(u64) -> Result<()>),
     Memory(&'a mut GroupMemory),
     SpillSum(SumBudget<'a>),
@@ -293,7 +293,7 @@ impl<'a> BatchBudget<'a> {
 }
 
 /// Access to the pass's memory and deferred arguments during a spilling sum fold.
-pub(crate) struct SumBudget<'a> {
+pub struct SumBudget<'a> {
     memory: &'a mut GroupMemory,
     threshold: u64,
     deferred: &'a mut Option<Box<Deferred>>,

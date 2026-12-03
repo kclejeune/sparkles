@@ -68,9 +68,9 @@ visibility boundaries.
 | [queries/](queries) | This directory holds six frozen SPARQL competency queries (`Q01` through `Q06`). |
 | [expected/](expected) | This directory holds independently authored expected binding manifests for `Q01` through `Q06`. |
 | [harness/verify_fixtures.py](harness/verify_fixtures.py) | This stdlib-only verifier checks digests, syntax, replay and rollback invariants, an independent reference model, and real execution through a prebuilt `sparkles` CLI when present on `PATH`. |
-| [harness/walkthrough.sh](harness/walkthrough.sh) | This shell script runs the verifier and offline contract checks in `--dry-run` mode, or exercises live HTTP settings, replay, and authenticated resolve checks in `--live` mode. |
-| [harness/clients/python_walkthrough.py](harness/clients/python_walkthrough.py) | This Python script verifies shared metadata and error mappings offline with `--dry-run` and runs embedded `sparkles` binding checks with `--embedded`. |
-| [harness/clients/ts_walkthrough.mjs](harness/clients/ts_walkthrough.mjs) | This Node script verifies shared metadata and `@sparkles-rdf/client` error mappings offline with `--dry-run`. |
+| [harness/walkthrough.sh](harness/walkthrough.sh) | This shell script runs the verifier and offline contract checks in `--dry-run` mode, or exercises live HTTP settings, proposal replay, review acceptance, withdrawal, stateless MCP template discovery, and authenticated resolve checks against a disposable dataset in `--live` mode. |
+| [harness/clients/python_walkthrough.py](harness/clients/python_walkthrough.py) | This Python script verifies shared metadata and error mappings offline with `--dry-run`, runs embedded `sparkles` binding checks with `--embedded`, and runs live HTTP settings, replay, and `Q01` checks against a disposable dataset with `--live`. |
+| [harness/clients/ts_walkthrough.mjs](harness/clients/ts_walkthrough.mjs) | This Node script verifies shared metadata and `@sparkles-rdf/client` error mappings offline with `--dry-run`, and runs live HTTP settings, replay, and `Q01` checks against a disposable dataset with `--live`. |
 
 ## Running the deterministic verifier
 
@@ -163,16 +163,28 @@ Live MCP write tools (`propose_claims`, `review_claims`, `withdraw_claims`, `spa
 
 ### Live execution against a running server
 
-To exercise the runnable-today HTTP capability discovery, evidence settings, proposal commit,
-exact replay, and `409 idempotency-conflict` steps against a local Sparkles server with an
-initialized dataset named `ops-memory-demo`:
+Live mode mutates the target dataset: all three harnesses overwrite
+`PUT /$/evidence/{dataset}/settings` and submit fixture proposals via `POST /{dataset}/claims`,
+and `walkthrough.sh --live` also accepts and withdraws a fixture claim and probes stateless MCP
+`resources/templates/list` (`MCP-Protocol-Version: 2026-07-28`) when `/$/mcp` is enabled. To
+prevent accidental modification of an existing dataset, every harness refuses `--live` with
+exit code `2` unless either `--create-dataset` (which provisions a fresh disposable in-memory
+dataset via `POST /$/datasets` and fails if the name already exists) or `--allow-mutate`
+(explicitly targeting an existing disposable dataset) is passed. Because `walkthrough.sh --live`
+exercises the full propose, review, withdraw, and re-acceptance refusal lifecycle with head
+preconditions, it requires a fresh empty disposable dataset (`head == 0`) and refuses an
+already-populated target before writing evidence settings. The Python and TypeScript live
+harnesses run settings, proposal/replay, direct-write refusal, and `Q01` checks and replay
+proposal idempotency keys when rerun against a dataset they already populated.
 
 ```sh
-testsuite/memory/agent-memory/harness/walkthrough.sh --live --server http://127.0.0.1:3030 --dataset ops-memory-demo
+testsuite/memory/agent-memory/harness/walkthrough.sh --live --server http://127.0.0.1:3030 --dataset ops-memory-demo --create-dataset
+python3 -B testsuite/memory/agent-memory/harness/clients/python_walkthrough.py --live --server http://127.0.0.1:3030 --dataset ops-memory-demo-py --create-dataset
+node testsuite/memory/agent-memory/harness/clients/ts_walkthrough.mjs --live --server http://127.0.0.1:3030 --dataset ops-memory-demo-ts --create-dataset
 ```
 
 Pass `SPARKLES_TOKEN` when authentication is enabled. To also run the authenticated
-hidden-vs-missing resolve check (minting the restricted claim via `POST /{ds}/claims`,
-verifying the `200` positive control, and comparing normalized `422` bodies), also set
-`SPARKLES_SECURITY_TOKEN` (`role:security-reviewer`) and `SPARKLES_PUBLIC_TOKEN`
-(`role:public-agent`).
+hidden-vs-missing resolve check in `walkthrough.sh` (minting the restricted claim via
+`POST /{ds}/claims`, verifying the `200` positive control, and comparing normalized `422`
+bodies), also set `SPARKLES_SECURITY_TOKEN` (`role:security-reviewer`) and
+`SPARKLES_PUBLIC_TOKEN` (`role:public-agent`).

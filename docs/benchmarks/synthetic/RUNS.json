@@ -4000,6 +4000,1141 @@
           "assessment_version": 1
         }
       }
+    },
+    {
+      "run_id": "sha256-5cbfe23e70ffa7a536c17a98260cf4dd85eb676a72282f3fae03e1088226509b",
+      "path": "runs/2026-12-02-bind-reuse-293-forge-ffac23471/record.json",
+      "sha256": "5cbfe23e70ffa7a536c17a98260cf4dd85eb676a72282f3fae03e1088226509b",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "synthetic",
+        "scale": "13.32m-bind-reuse",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "build_host": "wally",
+            "data": {
+              "generator": "scripts/gen-bind-reuse.py",
+              "triples": 13320192,
+              "sha256": "6543a1fabf9d07cef3b1edecb63e9e3cb57e5bb8132c6428f681b8edbe670cbd"
+            },
+            "harness": {
+              "gen_bind_reuse_sha256": "114a0a214df23f6e7bc1980fa37660c7b31ff6dff3ed17d40874f709707e5831",
+              "nsc_bench_remote_sha256": "21d56b7ee28f9ad85efdb70b4ddfd0c0ced8af210c900a8f3d3b1ba408afea2a",
+              "nsc_bench_summary_sha256": "68d81bc64df927bec7205b1680d7c20e330fd5e732599449f930699b7a26361d",
+              "run_confirm_sha256": "6de78671ef24680abf953fa1bccced6a91e4e9a30878d295d684f6191f61ea61",
+              "ratio_interval_sha256": "761be28b6b552e8673ee50fcaafb84d29104f6e00c18ec288bd55cf233d0e2fa"
+            }
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "Intel Core i5-13500",
+            "kernel": "7.3.3",
+            "role": "canonical Intel benchmark host",
+            "locks": [
+              "~/lanes/.heavy.lock"
+            ],
+            "memory_max": "12G",
+            "unit": "wd-x14-293-forge.service (invocation 520c8a284e684469bf9cc75a050c5c92, 2026-12-02T19:18:24Z to 2026-12-02T22:57:02Z)",
+            "preflight": {
+              "timestamp_utc": "2026-12-02T19:18:39Z",
+              "sample_seconds": 15.001,
+              "idle_pct": 99.6901,
+              "steal_pct": 0.0,
+              "loadavg": "0.06 0.08 0.09 1/669 633052",
+              "uname": "Linux forge 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64 GNU/Linux"
+            }
+          },
+          "source": {
+            "base": {
+              "commit": "944f62c4f9b7da4acc11cf7606a3bf49e6ca8f79",
+              "tree": "8c0bff3c71a3e6602696dcfdb195d28a290580d8",
+              "note": "first parent of ffac23471, immediately before Wave A item 293 merged; isolates the exact 18-file item 293 diff (identical crates/ diff to 17674a34..775d3d670)"
+            },
+            "tip": {
+              "commit": "ffac2347142a64d1afd11f522929c6f59c244be5",
+              "tree": "f1336ab23656adeabbfb0b9b8553130447c463b6",
+              "note": "Merge Wave A Item 293 (cursor BIND reuse); second parent 775d3d670 based on 17674a34"
+            },
+            "commits_between": 34
+          },
+          "native_compiler": [
+            "rustc version 1.99.1 (58cf8f9c3 2026-10-13)",
+            "Linker: LLD 23.1.1",
+            "GCC: (GNU) 16.2.0",
+            "clang version 21.1.8"
+          ],
+          "native_sha256": {
+            "sparkles-base": "fa394652b89b48adece80e47a32f3f858d4210eb9bbb6c8ea99a29ae5265118c",
+            "sparkles-tip": "62a7218fae5c09dc61baf89c4110dad3dca4e126d5ad15cea310934364c9dfc7"
+          },
+          "method": {
+            "format": "application/x-sparkles+json",
+            "client": "curl",
+            "loader": "DYNAMIC_A=0 and DYNAMIC_B=0 so Nix-linked release binaries execute directly through their embedded glibc 2.44-57 interpreter on NixOS forge",
+            "real_cost_classification": "lower 95% bootstrap interval (10,000 resamples, seed 42) of the median per-round execution ratio above 1.0 and median added time above 0.5 us",
+            "failure_rule": "SPEC.md item 293 confirmation: exit non-zero on invalid summary, answer mismatch, or any control or candidate query staying >= 1.10x slower after its rerun",
+            "validity_rule": "nsc-bench-summary.py: same-binary spread at most 3% over queries >= 0.3 ms and every server process within 5% of the median process speed"
+          },
+          "measurement": {
+            "cells": {
+              "all-control": {
+                "rounds": 6,
+                "reps": 8,
+                "warmup": 3,
+                "rayon_threads": "default",
+                "server_cpu": "0-10,12-19",
+                "client_cpu": "11",
+                "spinners": false,
+                "spin_loop": null,
+                "execution": "streaming",
+                "orders": [
+                  "A B B A",
+                  "B A A B"
+                ],
+                "query_count": 166,
+                "pairs": {
+                  "A-B": {
+                    "validity": {
+                      "spread": 0.13566102651951495,
+                      "queries": 152,
+                      "unjudged": 0,
+                      "speed_min": 0.9918887321396703,
+                      "speed_max": 1.0160419287589164,
+                      "max_spread": 0.03,
+                      "max_drift": 0.05,
+                      "valid": false
+                    },
+                    "answers_not_same": {},
+                    "errors": {},
+                    "missing": []
+                  }
+                }
+              },
+              "all-candidate": {
+                "rounds": 6,
+                "reps": 8,
+                "warmup": 3,
+                "rayon_threads": "default",
+                "server_cpu": "0-10,12-19",
+                "client_cpu": "11",
+                "spinners": false,
+                "spin_loop": null,
+                "execution": "streaming",
+                "orders": [
+                  "A B B A",
+                  "B A A B"
+                ],
+                "query_count": 166,
+                "pairs": {
+                  "A-B": {
+                    "validity": {
+                      "spread": 0.1302582163052426,
+                      "queries": 152,
+                      "unjudged": 0,
+                      "speed_min": 0.9882049405649164,
+                      "speed_max": 1.0143248085233947,
+                      "max_spread": 0.03,
+                      "max_drift": 0.05,
+                      "valid": false
+                    },
+                    "answers_not_same": {},
+                    "errors": {},
+                    "missing": []
+                  }
+                }
+              },
+              "one-control": {
+                "rounds": 6,
+                "reps": 8,
+                "warmup": 3,
+                "rayon_threads": 1,
+                "server_cpu": "2",
+                "client_cpu": "4",
+                "spinners": true,
+                "spin_loop": "user",
+                "execution": "streaming",
+                "orders": [
+                  "A B B A",
+                  "B A A B"
+                ],
+                "query_count": 84,
+                "pairs": {
+                  "A-B": {
+                    "validity": {
+                      "spread": 0.02463951133501341,
+                      "queries": 70,
+                      "unjudged": 0,
+                      "speed_min": 0.9977278625452407,
+                      "speed_max": 1.0043918676799135,
+                      "max_spread": 0.03,
+                      "max_drift": 0.05,
+                      "valid": true
+                    },
+                    "answers_not_same": {},
+                    "errors": {},
+                    "missing": []
+                  }
+                }
+              },
+              "one-candidate": {
+                "rounds": 6,
+                "reps": 8,
+                "warmup": 3,
+                "rayon_threads": 1,
+                "server_cpu": "2",
+                "client_cpu": "4",
+                "spinners": true,
+                "spin_loop": "user",
+                "execution": "streaming",
+                "orders": [
+                  "A B B A",
+                  "B A A B"
+                ],
+                "query_count": 84,
+                "pairs": {
+                  "A-B": {
+                    "validity": {
+                      "spread": 0.026394880831404177,
+                      "queries": 70,
+                      "unjudged": 0,
+                      "speed_min": 0.9980064879831045,
+                      "speed_max": 1.010255177920023,
+                      "max_spread": 0.03,
+                      "max_drift": 0.05,
+                      "valid": true
+                    },
+                    "answers_not_same": {},
+                    "errors": {},
+                    "missing": []
+                  }
+                }
+              },
+              "one-candidate/rerun": {
+                "rounds": 12,
+                "reps": 16,
+                "warmup": 3,
+                "rayon_threads": 1,
+                "server_cpu": "2",
+                "client_cpu": "4",
+                "spinners": true,
+                "spin_loop": "user",
+                "execution": "streaming",
+                "orders": [
+                  "A B B A",
+                  "B A A B"
+                ],
+                "query_count": 59,
+                "pairs": {
+                  "A-B": {
+                    "validity": {
+                      "spread": 0.02011240705213435,
+                      "queries": 46,
+                      "unjudged": 0,
+                      "speed_min": 0.9967343374713471,
+                      "speed_max": 1.0032169264837896,
+                      "max_spread": 0.03,
+                      "max_drift": 0.05,
+                      "valid": true
+                    },
+                    "answers_not_same": {},
+                    "errors": {},
+                    "missing": []
+                  }
+                }
+              },
+              "eager-control": {
+                "rounds": 6,
+                "reps": 8,
+                "warmup": 3,
+                "rayon_threads": "default",
+                "server_cpu": "0-10,12-19",
+                "client_cpu": "11",
+                "spinners": false,
+                "spin_loop": null,
+                "execution": "eager",
+                "orders": [
+                  "A B B A",
+                  "B A A B"
+                ],
+                "query_count": 78,
+                "pairs": {
+                  "A-B": {
+                    "validity": {
+                      "spread": 0.18587502286225754,
+                      "queries": 64,
+                      "unjudged": 0,
+                      "speed_min": 0.9884591330372792,
+                      "speed_max": 1.0213198569270647,
+                      "max_spread": 0.03,
+                      "max_drift": 0.05,
+                      "valid": false
+                    },
+                    "answers_not_same": {},
+                    "errors": {},
+                    "missing": []
+                  }
+                }
+              },
+              "eager-candidate": {
+                "rounds": 6,
+                "reps": 8,
+                "warmup": 3,
+                "rayon_threads": "default",
+                "server_cpu": "0-10,12-19",
+                "client_cpu": "11",
+                "spinners": false,
+                "spin_loop": null,
+                "execution": "eager",
+                "orders": [
+                  "A B B A",
+                  "B A A B"
+                ],
+                "query_count": 78,
+                "pairs": {
+                  "A-B": {
+                    "validity": {
+                      "spread": 0.1808895390664792,
+                      "queries": 64,
+                      "unjudged": 0,
+                      "speed_min": 0.9574260173392681,
+                      "speed_max": 1.087417895534576,
+                      "max_spread": 0.03,
+                      "max_drift": 0.05,
+                      "valid": false
+                    },
+                    "answers_not_same": {},
+                    "errors": {},
+                    "missing": []
+                  }
+                }
+              }
+            },
+            "answers": "Every arm and rerun returned identical sorted TSV answers across every exercised query with zero errors and zero missing rows (166 in all-*, 84 in one-*, 59 in one-candidate/rerun, 78 in eager-*).",
+            "validity_authority": "per-cell pairs.A-B.validity",
+            "valid_cells": [
+              "one-control",
+              "one-candidate",
+              "one-candidate/rerun"
+            ],
+            "invalid_cells": [
+              "all-control",
+              "all-candidate",
+              "eager-control",
+              "eager-candidate"
+            ],
+            "all_cells_valid": false,
+            "valid_one_thread_outcome": {
+              "queries": 84,
+              "control_ge_110": 0,
+              "candidate_ge_110_failures": 15,
+              "candidate_real_costs_below_110": 44,
+              "candidate_faster": 9,
+              "candidate_noise": 16,
+              "sub300us_threshold_misses": 14,
+              "geomean_exec_pass1": 1.04,
+              "geomean_exec_rerun_59": 1.0639
+            },
+            "valid_note": "All three one-thread arms (one-control 2.46% spread, one-candidate 2.64% spread, one-candidate/rerun 2.01% spread; process speeds 0.9967 to 1.0103) passed validity and recorded 15 confirmed >= 1.10x regressions, all of them int-* queries (1.1144x to 1.1595x; int-sustained-skew-2048 read as noise), plus 44 confirmed real costs below 1.10x (14 date-*, 14 iri-*, 13 str-*, 2 join-str-unique-*, 1 sha-sustained-skew-2048). All four multi-thread SPIN=0 arms failed the 3% same-binary spread bound (all-control 13.57%, all-candidate 13.03%, eager-control 18.59%, eager-candidate 18.09% with process speed drift 0.9574 to 1.0874), skipped reruns under SPEC.md's --check gate, and remain inconclusive diagnostic observations."
+          },
+          "kind": "manual isolated A/B confirmation",
+          "scope": "roadmap item 293, isolated cursor BIND reuse admission confirmation on forge",
+          "assessment_version": 1
+        }
+      }
+    },
+    {
+      "run_id": "sha256-09114084a073fd2050968669a59eb0e96fd9ecc9ceaf29e578074b1882ef6914",
+      "path": "runs/2026-12-03-sub300us-gate-atlas-fbe62c12/record.json",
+      "sha256": "09114084a073fd2050968669a59eb0e96fd9ecc9ceaf29e578074b1882ef6914",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "synthetic",
+        "scale": "1.05m",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "data": {
+              "file": "people-100000.nt.zst",
+              "triples": 1052807,
+              "sha256": "befe6b2d417c379b1abf871abe95b8e8712637ad02f479c2aeffa735b188f4d3"
+            },
+            "harness_sha256": {
+              "scripts/x08-gates/latency.sh": "904868df994a6e84546953a2138ae75889268f63f37e57f92d1834629629f7d5",
+              "scripts/x08-gates/combine.py": "b3ca4d8c5a6cb210d84c9cea6a6bd2397037a953b1b4f2c20a407f536ef59ffa",
+              "scripts/x08-gates/answers.py": "68acbdde412b990c0b7eec68a7be89ec3bbe88ab98bac394c1fa4432a38686d3",
+              "scripts/x08-gates/prepare.sh": "c85d3339b04323d97e35f0b3a52450095aa9d2885aef4c4f2bfa6972ba3a479d",
+              "scripts/nsc-bench-remote.sh": "21d56b7ee28f9ad85efdb70b4ddfd0c0ced8af210c900a8f3d3b1ba408afea2a",
+              "scripts/bench-gate.py": "b321e9e8a3071aa4cfadba41669df7a419c3c0618e57b6d8b43c6c2c2bd8fa07",
+              "scripts/bench-answers.py": "63d42784e649eeea55d6c18f1d8f24c240286242bbc267f8f74af8261617727d",
+              "scripts/mbx-policy-key.py": "86b2924e7d644299dea580e4af8428d8d658e02c824ad81dd251c0d7421c9b26",
+              "scripts/bench.sh": "a0ef42a030befbf8787aaae0654788d22755d49b8af7d1c1ca54f49a1fd9f60f"
+            },
+            "diag_12t_binary": {
+              "binary": "sparkles-tip (fbe62c12, earlier unstripped build staged in wd-x14-534-atlas)",
+              "sha256": "2f2e6ad607df6de8c72c2949e93e62449c8aa67f79fc55f613ff73c4286bbb28",
+              "note": "same-binary A-vs-A diagnostic with SHARE_STORE=1 to isolate host spread independently of base/tip differences"
+            }
+          },
+          "host": {
+            "name": "atlas",
+            "cpu": "Intel Core i5-13500",
+            "topology": "6 P-cores with SMT (CPUs 0-11) and 8 E-cores (CPUs 12-19)",
+            "kernel": "7.3.3",
+            "cpufreq": {
+              "scaling_governor": "powersave",
+              "energy_performance_preference": "balance_performance",
+              "no_turbo": 0
+            },
+            "role": "quiet Intel benchmark worker",
+            "locks": [
+              "~/lanes/.bench.lock",
+              "~/lanes/.heavy.lock"
+            ],
+            "memory_max": "12G",
+            "units": [
+              "wd-x14-534-12t-diag (run-diag.sh c1-curl-nospin, 2026-12-02T18:46:08Z to 2026-12-02T18:59:00Z)",
+              "wd-x14-534-12t-diag2 (run-diag2.sh p1..p6, 2026-12-02T18:59:44Z to 2026-12-02T19:16:42Z)",
+              "wd-x14-534-sub300us-gate (run-gate.sh streaming/default/eager, 2026-12-02T20:13:36Z to 2026-12-03T00:03:25Z)",
+              "wd-x14-534-eager-insn (run-eager-insn.sh eager path-plus/types-grouped/minus, 2026-12-03T00:04:42Z to 2026-12-03T00:04:53Z)"
+            ]
+          },
+          "source": {
+            "base": {
+              "commit": "5369883f3fc54763ee0852932b177e037d59c2d1",
+              "tree": "8bd93d85c64623e47caf374af0d7ad173ccc9206",
+              "note": "first parent of fbe62c12, immediately before item 534 merged into batch 59"
+            },
+            "tip": {
+              "commit": "fbe62c12fcd214369de8fae1b762bcee343b3679",
+              "tree": "6e99b9c8fd2850ec70af35a6ed96443a8971c90e",
+              "note": "merge commit of lane/handoff-534 into batch/59 (8 commits including merge)"
+            },
+            "commits_between": 8
+          },
+          "native_compiler": [
+            "GCC: (GNU) 15.3.0",
+            "Linker: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145)",
+            "clang version 23.1.0git",
+            "rustc version 1.99.1 (58cf8f9c3 2026-10-13)"
+          ],
+          "native_sha256": {
+            "sparkles-base": "6bcb5af76e7710f6bbee68a80370b0150dfd88f8be78f74da6dea56dfd24b834",
+            "sparkles-tip": "62611e12e4cce79e8937e25ad825861073c10398601be7137cceae4127a38d65"
+          },
+          "method": {
+            "x14_sub300us_intel_gate": "unmodified scripts/x08-gates/latency.sh --base --tip with paired build-config JSONs (no --force), 12 rounds of A,B,B,A x 200 timed requests per server process (3 warm-up), server CPU 2, client CPU 4, 1 Rayon thread, user-space spinners on, all 11 stage-4 sub-0.3 ms queries (including predicate-subjects), three sub-runs per mode (tip-second and tip-first with separate stores per binary per unmodified latency.sh --base --tip, and same with SHARE_STORE=1; this differs from docs/specs/X14-unified-executor/PLAN.md calling for both builds to share one store), answers.py checking untimed TSV and every timed native JSON digest, and combine.py cancelling position bias; pass threshold: upper 95% CI <= 1.02 or median added time <= 0.5 us",
+            "multi_thread_spread_diagnostic": "seven controlled same-binary (sparkles-tip vs itself, SHARE_STORE=1) streaming runs on quiet atlas testing curl and persistent HTTP clients, no spinners, 6 P-core and 12-CPU SCHED_IDLE spinners, and a 6-thread non-SMT P-core control (CPUs 0,2,4,6,8,10), judged by nsc-bench-summary.py (spread <= 3%, process speed within 5%)",
+            "eager_instruction_counts": "scripts/request-insn.py on atlas for eager path-plus, types-grouped and minus on the exact paired wally binaries (4 A,B,B,A rounds x 50 requests, 5 warm-up, server CPU 2, client CPU 4, 1 Rayon thread, spinners on, kernel instructions unavailable at perf_event_paranoid 2)"
+          },
+          "measurement": {
+            "sub300us_gate": {
+              "harness_adherent": true,
+              "x14_shared_store_satisfied": false,
+              "store_arrangement": "separate stores per binary in tip-second and tip-first; SHARE_STORE=1 only in same (per unmodified scripts/x08-gates/latency.sh --base --tip; differs from X14 PLAN.md shared-store requirement)",
+              "all_modes_passed": false,
+              "mode_verdicts": {
+                "streaming": "pass (11/11)",
+                "default": "pass (11/11)",
+                "eager": "FAIL (9/11 pass; path-plus and types-grouped fail)"
+              },
+              "modes": {
+                "streaming": {
+                  "execution": "streaming",
+                  "rounds": 12,
+                  "reps": 200,
+                  "warmup": 3,
+                  "rayon_threads": 1,
+                  "server_cpu": "2",
+                  "client_cpu": "4",
+                  "spinners": true,
+                  "spin_loop": "user",
+                  "subruns": [
+                    "tip-second",
+                    "tip-first",
+                    "same"
+                  ],
+                  "timed_requests_per_subrun": 105600,
+                  "preflight": {
+                    "attempt": 1,
+                    "idle_pct": 99.76,
+                    "steal_pct": 0.0,
+                    "competing": [],
+                    "ok": true
+                  },
+                  "steal": {
+                    "tip-second": "0.00%",
+                    "tip-first": "0.00%",
+                    "same": "0.00%"
+                  },
+                  "answers": "agree (all 11 queries untimed TSV + all 316,800 timed native JSON digests across tip-second, tip-first and same)",
+                  "exit_code": 0,
+                  "gate_passed": true,
+                  "passed_queries": 11,
+                  "failed_queries": [],
+                  "queries": {
+                    "count-all": {
+                      "base_ms": 0.0063,
+                      "tip_over_base": 0.952,
+                      "ci95_low": 0.9324,
+                      "ci95_high": 0.9711,
+                      "added_us": -0.3,
+                      "tip_second_ratio": 1.0022,
+                      "tip_first_ratio": 1.1059,
+                      "same_build_ratio": 1.0467,
+                      "gate": "pass"
+                    },
+                    "distinct-obj": {
+                      "base_ms": 0.0056,
+                      "tip_over_base": 0.9275,
+                      "ci95_low": 0.9169,
+                      "ci95_high": 0.9379,
+                      "added_us": -0.41,
+                      "tip_second_ratio": 0.9786,
+                      "tip_first_ratio": 1.1376,
+                      "same_build_ratio": 1.0256,
+                      "gate": "pass"
+                    },
+                    "employee-docs": {
+                      "base_ms": 0.043,
+                      "tip_over_base": 0.9493,
+                      "ci95_low": 0.9404,
+                      "ci95_high": 0.9585,
+                      "added_us": -2.18,
+                      "tip_second_ratio": 0.9442,
+                      "tip_first_ratio": 1.0477,
+                      "same_build_ratio": 1.0069,
+                      "gate": "pass"
+                    },
+                    "minus": {
+                      "base_ms": 0.2586,
+                      "tip_over_base": 0.9978,
+                      "ci95_low": 0.996,
+                      "ci95_high": 0.9984,
+                      "added_us": -0.57,
+                      "tip_second_ratio": 0.9979,
+                      "tip_first_ratio": 1.0024,
+                      "same_build_ratio": 1.0038,
+                      "gate": "pass"
+                    },
+                    "path-plus": {
+                      "base_ms": 0.0116,
+                      "tip_over_base": 0.9045,
+                      "ci95_low": 0.9001,
+                      "ci95_high": 0.9257,
+                      "added_us": -1.11,
+                      "tip_second_ratio": 0.9144,
+                      "tip_first_ratio": 1.1176,
+                      "same_build_ratio": 1.0985,
+                      "gate": "pass"
+                    },
+                    "predicate-counts": {
+                      "base_ms": 0.0063,
+                      "tip_over_base": 0.9692,
+                      "ci95_low": 0.9539,
+                      "ci95_high": 0.9814,
+                      "added_us": -0.2,
+                      "tip_second_ratio": 1.0171,
+                      "tip_first_ratio": 1.0829,
+                      "same_build_ratio": 1.0609,
+                      "gate": "pass"
+                    },
+                    "predicate-subjects": {
+                      "base_ms": 0.0085,
+                      "tip_over_base": 0.9856,
+                      "ci95_low": 0.9763,
+                      "ci95_high": 0.997,
+                      "added_us": -0.12,
+                      "tip_second_ratio": 1.0131,
+                      "tip_first_ratio": 1.0429,
+                      "same_build_ratio": 1.0117,
+                      "gate": "pass"
+                    },
+                    "star-lookup": {
+                      "base_ms": 0.0674,
+                      "tip_over_base": 0.9518,
+                      "ci95_low": 0.9474,
+                      "ci95_high": 0.9621,
+                      "added_us": -3.25,
+                      "tip_second_ratio": 0.9515,
+                      "tip_first_ratio": 1.0503,
+                      "same_build_ratio": 1.0048,
+                      "gate": "pass"
+                    },
+                    "subquery-agg": {
+                      "base_ms": 0.1634,
+                      "tip_over_base": 0.996,
+                      "ci95_low": 0.9921,
+                      "ci95_high": 1.0044,
+                      "added_us": -0.66,
+                      "tip_second_ratio": 1.0006,
+                      "tip_first_ratio": 1.0087,
+                      "same_build_ratio": 1.006,
+                      "gate": "pass"
+                    },
+                    "types-grouped": {
+                      "base_ms": 0.013,
+                      "tip_over_base": 0.9615,
+                      "ci95_low": 0.9556,
+                      "ci95_high": 0.973,
+                      "added_us": -0.5,
+                      "tip_second_ratio": 0.9868,
+                      "tip_first_ratio": 1.0675,
+                      "same_build_ratio": 1.0369,
+                      "gate": "pass"
+                    },
+                    "values-star": {
+                      "base_ms": 0.0206,
+                      "tip_over_base": 0.9348,
+                      "ci95_low": 0.929,
+                      "ci95_high": 0.9432,
+                      "added_us": -1.34,
+                      "tip_second_ratio": 0.9335,
+                      "tip_first_ratio": 1.0681,
+                      "same_build_ratio": 1.0185,
+                      "gate": "pass"
+                    }
+                  }
+                },
+                "default": {
+                  "execution": "",
+                  "rounds": 12,
+                  "reps": 200,
+                  "warmup": 3,
+                  "rayon_threads": 1,
+                  "server_cpu": "2",
+                  "client_cpu": "4",
+                  "spinners": true,
+                  "spin_loop": "user",
+                  "subruns": [
+                    "tip-second",
+                    "tip-first",
+                    "same"
+                  ],
+                  "timed_requests_per_subrun": 105600,
+                  "preflight": {
+                    "attempt": 1,
+                    "idle_pct": 99.7,
+                    "steal_pct": 0.0,
+                    "competing": [],
+                    "ok": true
+                  },
+                  "steal": {
+                    "tip-second": "0.00%",
+                    "tip-first": "0.00%",
+                    "same": "0.00%"
+                  },
+                  "answers": "agree (all 11 queries untimed TSV + all 316,800 timed native JSON digests across tip-second, tip-first and same)",
+                  "exit_code": 0,
+                  "gate_passed": true,
+                  "passed_queries": 11,
+                  "failed_queries": [],
+                  "queries": {
+                    "count-all": {
+                      "base_ms": 0.005,
+                      "tip_over_base": 1.0288,
+                      "ci95_low": 1.0145,
+                      "ci95_high": 1.0418,
+                      "added_us": 0.14,
+                      "tip_second_ratio": 0.981,
+                      "tip_first_ratio": 0.9267,
+                      "same_build_ratio": 0.9476,
+                      "gate": "pass"
+                    },
+                    "distinct-obj": {
+                      "base_ms": 0.0043,
+                      "tip_over_base": 1.0169,
+                      "ci95_low": 0.9962,
+                      "ci95_high": 1.0272,
+                      "added_us": 0.07,
+                      "tip_second_ratio": 0.9547,
+                      "tip_first_ratio": 0.9232,
+                      "same_build_ratio": 0.92,
+                      "gate": "pass"
+                    },
+                    "employee-docs": {
+                      "base_ms": 0.0373,
+                      "tip_over_base": 0.9971,
+                      "ci95_low": 0.9908,
+                      "ci95_high": 1.0018,
+                      "added_us": -0.11,
+                      "tip_second_ratio": 0.9941,
+                      "tip_first_ratio": 0.9999,
+                      "same_build_ratio": 1.006,
+                      "gate": "pass"
+                    },
+                    "minus": {
+                      "base_ms": 0.2613,
+                      "tip_over_base": 0.808,
+                      "ci95_low": 0.7448,
+                      "ci95_high": 0.9955,
+                      "added_us": -50.18,
+                      "tip_second_ratio": 0.8725,
+                      "tip_first_ratio": 1.3366,
+                      "same_build_ratio": 0.9969,
+                      "gate": "pass"
+                    },
+                    "path-plus": {
+                      "base_ms": 0.0118,
+                      "tip_over_base": 1.02,
+                      "ci95_low": 1.0015,
+                      "ci95_high": 1.0371,
+                      "added_us": 0.24,
+                      "tip_second_ratio": 1.0066,
+                      "tip_first_ratio": 0.9676,
+                      "same_build_ratio": 0.9373,
+                      "gate": "pass"
+                    },
+                    "predicate-counts": {
+                      "base_ms": 0.0046,
+                      "tip_over_base": 1.0111,
+                      "ci95_low": 1.0,
+                      "ci95_high": 1.0348,
+                      "added_us": 0.05,
+                      "tip_second_ratio": 0.9856,
+                      "tip_first_ratio": 0.964,
+                      "same_build_ratio": 0.9321,
+                      "gate": "pass"
+                    },
+                    "predicate-subjects": {
+                      "base_ms": 0.0065,
+                      "tip_over_base": 1.0025,
+                      "ci95_low": 0.9955,
+                      "ci95_high": 1.0139,
+                      "added_us": 0.02,
+                      "tip_second_ratio": 0.9811,
+                      "tip_first_ratio": 0.9761,
+                      "same_build_ratio": 0.9638,
+                      "gate": "pass"
+                    },
+                    "star-lookup": {
+                      "base_ms": 0.0639,
+                      "tip_over_base": 0.9947,
+                      "ci95_low": 0.99,
+                      "ci95_high": 1.0,
+                      "added_us": -0.34,
+                      "tip_second_ratio": 0.9951,
+                      "tip_first_ratio": 1.0058,
+                      "same_build_ratio": 0.9999,
+                      "gate": "pass"
+                    },
+                    "subquery-agg": {
+                      "base_ms": 0.1651,
+                      "tip_over_base": 0.9878,
+                      "ci95_low": 0.984,
+                      "ci95_high": 0.9951,
+                      "added_us": -2.01,
+                      "tip_second_ratio": 0.9856,
+                      "tip_first_ratio": 1.01,
+                      "same_build_ratio": 0.9902,
+                      "gate": "pass"
+                    },
+                    "types-grouped": {
+                      "base_ms": 0.0077,
+                      "tip_over_base": 1.0316,
+                      "ci95_low": 1.0197,
+                      "ci95_high": 1.0511,
+                      "added_us": 0.24,
+                      "tip_second_ratio": 1.0145,
+                      "tip_first_ratio": 0.9533,
+                      "same_build_ratio": 0.9606,
+                      "gate": "pass"
+                    },
+                    "values-star": {
+                      "base_ms": 0.0165,
+                      "tip_over_base": 0.9809,
+                      "ci95_low": 0.9737,
+                      "ci95_high": 0.9893,
+                      "added_us": -0.32,
+                      "tip_second_ratio": 0.9699,
+                      "tip_first_ratio": 1.0079,
+                      "same_build_ratio": 0.9583,
+                      "gate": "pass"
+                    }
+                  }
+                },
+                "eager": {
+                  "execution": "eager",
+                  "rounds": 12,
+                  "reps": 200,
+                  "warmup": 3,
+                  "rayon_threads": 1,
+                  "server_cpu": "2",
+                  "client_cpu": "4",
+                  "spinners": true,
+                  "spin_loop": "user",
+                  "subruns": [
+                    "tip-second",
+                    "tip-first",
+                    "same"
+                  ],
+                  "timed_requests_per_subrun": 105600,
+                  "preflight": {
+                    "attempt": 1,
+                    "idle_pct": 99.8,
+                    "steal_pct": 0.0,
+                    "competing": [],
+                    "ok": true
+                  },
+                  "steal": {
+                    "tip-second": "0.00%",
+                    "tip-first": "0.00%",
+                    "same": "0.00%"
+                  },
+                  "answers": "agree (all 11 queries untimed TSV + all 316,800 timed native JSON digests across tip-second, tip-first and same)",
+                  "exit_code": 1,
+                  "gate_passed": false,
+                  "passed_queries": 9,
+                  "failed_queries": [
+                    "path-plus",
+                    "types-grouped"
+                  ],
+                  "queries": {
+                    "count-all": {
+                      "base_ms": 0.0048,
+                      "tip_over_base": 1.0274,
+                      "ci95_low": 1.0094,
+                      "ci95_high": 1.0429,
+                      "added_us": 0.13,
+                      "tip_second_ratio": 0.9997,
+                      "tip_first_ratio": 0.9472,
+                      "same_build_ratio": 1.0636,
+                      "gate": "pass"
+                    },
+                    "distinct-obj": {
+                      "base_ms": 0.0041,
+                      "tip_over_base": 1.0376,
+                      "ci95_low": 1.0137,
+                      "ci95_high": 1.055,
+                      "added_us": 0.16,
+                      "tip_second_ratio": 0.9888,
+                      "tip_first_ratio": 0.9184,
+                      "same_build_ratio": 1.0838,
+                      "gate": "pass"
+                    },
+                    "employee-docs": {
+                      "base_ms": 0.0372,
+                      "tip_over_base": 0.9937,
+                      "ci95_low": 0.9823,
+                      "ci95_high": 1.002,
+                      "added_us": -0.23,
+                      "tip_second_ratio": 0.9835,
+                      "tip_first_ratio": 0.9959,
+                      "same_build_ratio": 1.0005,
+                      "gate": "pass"
+                    },
+                    "minus": {
+                      "base_ms": 0.3661,
+                      "tip_over_base": 1.0104,
+                      "ci95_low": 1.0079,
+                      "ci95_high": 1.0136,
+                      "added_us": 3.82,
+                      "tip_second_ratio": 1.0083,
+                      "tip_first_ratio": 0.9875,
+                      "same_build_ratio": 1.0009,
+                      "gate": "pass"
+                    },
+                    "path-plus": {
+                      "base_ms": 0.0117,
+                      "tip_over_base": 1.0501,
+                      "ci95_low": 1.0319,
+                      "ci95_high": 1.0642,
+                      "added_us": 0.59,
+                      "tip_second_ratio": 1.0057,
+                      "tip_first_ratio": 0.912,
+                      "same_build_ratio": 0.9877,
+                      "gate": "FAIL"
+                    },
+                    "predicate-counts": {
+                      "base_ms": 0.0045,
+                      "tip_over_base": 1.0219,
+                      "ci95_low": 1.0128,
+                      "ci95_high": 1.0416,
+                      "added_us": 0.1,
+                      "tip_second_ratio": 0.9759,
+                      "tip_first_ratio": 0.9345,
+                      "same_build_ratio": 1.0914,
+                      "gate": "pass"
+                    },
+                    "predicate-subjects": {
+                      "base_ms": 0.0064,
+                      "tip_over_base": 1.0401,
+                      "ci95_low": 1.0228,
+                      "ci95_high": 1.0528,
+                      "added_us": 0.26,
+                      "tip_second_ratio": 1.0033,
+                      "tip_first_ratio": 0.9274,
+                      "same_build_ratio": 1.0506,
+                      "gate": "pass"
+                    },
+                    "star-lookup": {
+                      "base_ms": 0.0636,
+                      "tip_over_base": 0.9897,
+                      "ci95_low": 0.9823,
+                      "ci95_high": 0.9996,
+                      "added_us": -0.66,
+                      "tip_second_ratio": 0.9902,
+                      "tip_first_ratio": 1.011,
+                      "same_build_ratio": 0.9994,
+                      "gate": "pass"
+                    },
+                    "subquery-agg": {
+                      "base_ms": 0.1634,
+                      "tip_over_base": 1.0015,
+                      "ci95_low": 0.9952,
+                      "ci95_high": 1.0061,
+                      "added_us": 0.24,
+                      "tip_second_ratio": 0.9996,
+                      "tip_first_ratio": 0.9966,
+                      "same_build_ratio": 0.9963,
+                      "gate": "pass"
+                    },
+                    "types-grouped": {
+                      "base_ms": 0.0077,
+                      "tip_over_base": 1.0736,
+                      "ci95_low": 1.0542,
+                      "ci95_high": 1.0833,
+                      "added_us": 0.57,
+                      "tip_second_ratio": 1.0278,
+                      "tip_first_ratio": 0.8917,
+                      "same_build_ratio": 1.0253,
+                      "gate": "FAIL"
+                    },
+                    "values-star": {
+                      "base_ms": 0.0161,
+                      "tip_over_base": 0.9977,
+                      "ci95_low": 0.9903,
+                      "ci95_high": 1.008,
+                      "added_us": -0.04,
+                      "tip_second_ratio": 1.002,
+                      "tip_first_ratio": 1.0067,
+                      "same_build_ratio": 0.9728,
+                      "gate": "pass"
+                    }
+                  }
+                }
+              }
+            },
+            "eager_instruction_attribution": {
+              "queries": [
+                "minus",
+                "path-plus",
+                "types-grouped"
+              ],
+              "mode": "eager",
+              "rayon_threads": 1,
+              "kernel_instructions_available": false,
+              "flagged": 0,
+              "verdict": "clean",
+              "results": {
+                "minus": {
+                  "base_instr": "3.804M",
+                  "tip_instr": "3.804M",
+                  "ratio": 1.0001,
+                  "ci95": "1.0000-1.0002",
+                  "cpu_time_ratio": 1.005,
+                  "ctx_sw_base": 3.5,
+                  "ctx_sw_tip": 3.5
+                },
+                "path-plus": {
+                  "base_instr": "331.4k",
+                  "tip_instr": "331.7k",
+                  "ratio": 1.0013,
+                  "ci95": "1.0007-1.0016",
+                  "cpu_time_ratio": 0.997,
+                  "ctx_sw_base": 3.5,
+                  "ctx_sw_tip": 3.5
+                },
+                "types-grouped": {
+                  "base_instr": "447.6k",
+                  "tip_instr": "447.7k",
+                  "ratio": 1.0002,
+                  "ci95": "1.0001-1.0003",
+                  "cpu_time_ratio": 0.999,
+                  "ctx_sw_base": 3.5,
+                  "ctx_sw_tip": 3.5
+                }
+              }
+            },
+            "diag_12t": {
+              "all_configs_failed_validity": true,
+              "spread_range_pct": "9.7% to 25.2%",
+              "configs": {
+                "c1-curl-nospin": {
+                  "rayon_threads": 12,
+                  "server_cpu": "0-11",
+                  "client_cpu": "12",
+                  "client": "curl",
+                  "rounds": 3,
+                  "reps": 10,
+                  "warmup": 3,
+                  "spin_mode": "none",
+                  "spin_cpus": "",
+                  "validity": {
+                    "spread": 0.09690594460610269,
+                    "queries": 10,
+                    "unjudged": 0,
+                    "speed_min": 0.9821754355711065,
+                    "speed_max": 1.0270362814948422,
+                    "max_spread": 0.03,
+                    "max_drift": 0.05,
+                    "valid": false
+                  },
+                  "answers_all_same": true,
+                  "errors": {}
+                },
+                "p1-12t-persist-nospin": {
+                  "rayon_threads": 12,
+                  "server_cpu": "0-11",
+                  "client_cpu": "12",
+                  "client": "persistent",
+                  "rounds": 3,
+                  "reps": 20,
+                  "warmup": 10,
+                  "spin_mode": "none",
+                  "spin_cpus": "",
+                  "validity": {
+                    "spread": 0.16633520256520762,
+                    "queries": 9,
+                    "unjudged": 0,
+                    "speed_min": 0.8885420280263902,
+                    "speed_max": 1.0372958977963358,
+                    "max_spread": 0.03,
+                    "max_drift": 0.05,
+                    "valid": false
+                  },
+                  "answers_all_same": true,
+                  "errors": {}
+                },
+                "p2-12t-persist-6pcore-sys": {
+                  "rayon_threads": 12,
+                  "server_cpu": "0-11",
+                  "client_cpu": "12",
+                  "client": "persistent",
+                  "rounds": 3,
+                  "reps": 20,
+                  "warmup": 10,
+                  "spin_mode": "syscall",
+                  "spin_cpus": "0 2 4 6 8 10 12",
+                  "validity": {
+                    "spread": 0.2522312904960826,
+                    "queries": 9,
+                    "unjudged": 0,
+                    "speed_min": 0.9106962613137242,
+                    "speed_max": 1.1039199570681835,
+                    "max_spread": 0.03,
+                    "max_drift": 0.05,
+                    "valid": false
+                  },
+                  "answers_all_same": true,
+                  "errors": {}
+                },
+                "p3-12t-persist-12cpu-sys": {
+                  "rayon_threads": 12,
+                  "server_cpu": "0-11",
+                  "client_cpu": "12",
+                  "client": "persistent",
+                  "rounds": 3,
+                  "reps": 20,
+                  "warmup": 10,
+                  "spin_mode": "syscall",
+                  "spin_cpus": "0 1 2 3 4 5 6 7 8 9 10 11 12",
+                  "validity": {
+                    "spread": 0.2066678644457467,
+                    "queries": 9,
+                    "unjudged": 0,
+                    "speed_min": 0.9777219742633533,
+                    "speed_max": 1.0188891696461453,
+                    "max_spread": 0.03,
+                    "max_drift": 0.05,
+                    "valid": false
+                  },
+                  "answers_all_same": true,
+                  "errors": {}
+                },
+                "p4-12t-persist-6pcore-usr": {
+                  "rayon_threads": 12,
+                  "server_cpu": "0-11",
+                  "client_cpu": "12",
+                  "client": "persistent",
+                  "rounds": 3,
+                  "reps": 20,
+                  "warmup": 10,
+                  "spin_mode": "user",
+                  "spin_cpus": "0 2 4 6 8 10 12",
+                  "validity": {
+                    "spread": 0.10335247027018735,
+                    "queries": 9,
+                    "unjudged": 0,
+                    "speed_min": 0.9456593240106059,
+                    "speed_max": 1.0716396348261887,
+                    "max_spread": 0.03,
+                    "max_drift": 0.05,
+                    "valid": false
+                  },
+                  "answers_all_same": true,
+                  "errors": {}
+                },
+                "p5-6t-persist-6pcore-sys": {
+                  "rayon_threads": 6,
+                  "server_cpu": "0,2,4,6,8,10",
+                  "client_cpu": "12",
+                  "client": "persistent",
+                  "rounds": 3,
+                  "reps": 20,
+                  "warmup": 10,
+                  "spin_mode": "syscall",
+                  "spin_cpus": "0 2 4 6 8 10 12",
+                  "validity": {
+                    "spread": 0.15295133150317608,
+                    "queries": 9,
+                    "unjudged": 0,
+                    "speed_min": 0.9710012846001006,
+                    "speed_max": 1.0233056232476105,
+                    "max_spread": 0.03,
+                    "max_drift": 0.05,
+                    "valid": false
+                  },
+                  "answers_all_same": true,
+                  "errors": {}
+                },
+                "p6-12t-curl-6pcore-sys": {
+                  "rayon_threads": 12,
+                  "server_cpu": "0-11",
+                  "client_cpu": "12",
+                  "client": "curl",
+                  "rounds": 2,
+                  "reps": 10,
+                  "warmup": 10,
+                  "spin_mode": "syscall",
+                  "spin_cpus": "0 2 4 6 8 10 12",
+                  "validity": {
+                    "spread": 0.1554811730110719,
+                    "queries": 9,
+                    "unjudged": 0,
+                    "speed_min": 0.9096537284814685,
+                    "speed_max": 1.090524738911591,
+                    "max_spread": 0.03,
+                    "max_drift": 0.05,
+                    "valid": false
+                  },
+                  "answers_all_same": true,
+                  "errors": {}
+                }
+              }
+            },
+            "validity_authority": "per-mode sub300us_gate.modes.<mode>.gate_passed and per-config diag_12t.configs.<cfg>.validity",
+            "valid_note": "All three sub-0.3 ms Intel gate runs (streaming, default, eager) ran unmodified scripts/x08-gates/latency.sh --base --tip without --force (paired build configs, matching compilers, 12 rounds x 200 reps, both orders via combine.py, same-binary control, 100% untimed and timed answer agreement, quiet preflights 99.70%-99.80% idle and 0.00% steal), with one disclosed protocol difference against docs/specs/X14-unified-executor/PLAN.md: unmodified latency.sh --base --tip loads separate stores per binary in tip-second and tip-first and applies SHARE_STORE=1 only to same, whereas the X14 plan specifies both builds sharing one store. Streaming (11/11) and default (11/11) passed; eager failed on path-plus (+0.59 us, upper 95% CI 1.0642) and types-grouped (+0.57 us, upper 95% CI 1.0833), while eager minus (+3.82 us, upper 95% CI 1.0136) passed X14's 1.02 threshold but records a real small cost under the repository's real-cost classification. All seven tested same-binary multi-thread diagnostic configurations on atlas failed the 3% same-binary spread bound (9.7% to 25.2%), including a 6-thread non-SMT P-core control (15.3%); this conclusion is limited to those seven configurations and does not establish a root cause or rule out untested configurations."
+          },
+          "kind": "X14 sub-0.3 ms Intel gate (unmodified latency.sh --base --tip, separate A/B stores) and 12-thread spread diagnostic",
+          "scope": "roadmap item 534, X14 sub-0.3 ms Intel gate (unmodified latency.sh --base --tip) and multi-thread spread diagnostic on atlas",
+          "assessment_version": 1
+        }
+      }
     }
   ]
 }

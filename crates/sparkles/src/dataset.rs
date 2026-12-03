@@ -204,6 +204,9 @@ pub struct DatasetState {
     pub rdfs: RwLock<Option<Arc<RdfsOnRead>>>,
     /// the query-time reasoning setting, when set (`query-reasoning.json`, spec F17 §2.2)
     pub query_reasoning: RwLock<Option<crate::reasoning::QuerySetting>>,
+    /// monotonic counter bumped on every dataset query-config change (reasoning record,
+    /// query-time reasoning setting, RDFS on read) so watchers detect A -> B -> A races
+    query_config_revision: std::sync::atomic::AtomicU64,
     /// the installed write-time validation (`validation.json`)
     pub validation: RwLock<Option<WriteGuard>>,
     /// Serializes settings changes through publication to the dataset handle.
@@ -370,8 +373,18 @@ impl DatasetState {
         Ok(())
     }
 
+    pub(crate) fn bump_query_config_revision(&self) {
+        self.query_config_revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     fn replace_reasoning(&self, record: Arc<RecordedReasoning>) {
-        let retired = std::mem::replace(&mut *self.reasoning.write(), record);
+        let retired = {
+            let mut current = self.reasoning.write();
+            let retired = std::mem::replace(&mut *current, record);
+            self.bump_query_config_revision();
+            retired
+        };
         drop(retired);
     }
 
@@ -474,7 +487,9 @@ impl DatasetState {
                 crate::reasoning::write_record(root, record.value.as_ref())?;
             }
             let published = publish(record);
-            std::mem::replace(&mut *current, published)
+            let retired = std::mem::replace(&mut *current, published);
+            self.bump_query_config_revision();
+            retired
         };
         drop(retired);
         // views and live queries switch to the new default graph
@@ -730,6 +745,7 @@ impl Dataset {
                 .with_retained_parent(retained_parent),
             rdfs: RwLock::new(rdfs),
             query_reasoning: RwLock::new(query_reasoning),
+            query_config_revision: std::sync::atomic::AtomicU64::new(0),
             validation: RwLock::new(validation),
             #[cfg(any(feature = "shacl", feature = "shex"))]
             validation_update: Mutex::new(()),
@@ -914,7 +930,17 @@ impl Dataset {
             crate::reasoning::setting::write(root, setting.as_ref())?;
         }
         *current = setting;
+        self.inner.bump_query_config_revision();
         Ok(())
+    }
+
+    /// Monotonic revision that advances on every change to dataset-level query settings
+    /// (materialized reasoning record, query-time reasoning setting, RDFS on read),
+    /// including changes that restore a previous value.
+    pub fn query_config_revision(&self) -> u64 {
+        self.inner
+            .query_config_revision
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The reasoning mode of a query that names none: the setting's default, else
@@ -1370,11 +1396,29 @@ impl Dataset {
     pub fn query_options(&self) -> QueryOptions {
         let state = &self.inner;
         let (rdfs, default_graph_extra) = crate::reasoning::mode::materialized(state);
+        self.query_options_from_sampled(
+            rdfs,
+            default_graph_extra,
+            state.store.describe_settings(),
+            state.store.aggregate_errors(),
+        )
+    }
+
+    /// Build default [`QueryOptions`] from already-sampled dataset and store settings
+    /// without re-reading mutable setting locks.
+    pub fn query_options_from_sampled(
+        &self,
+        rdfs: Option<Arc<RdfsOnRead>>,
+        default_graph_extra: Vec<String>,
+        describe: crate::sparql::describe::DescribeOptions,
+        aggregate_errors: crate::sparql::AggregateErrors,
+    ) -> QueryOptions {
+        let state = &self.inner;
         QueryOptions {
             rdfs,
             default_graph_extra,
-            describe: state.store.describe_settings(),
-            aggregate_errors: Some(state.store.aggregate_errors()),
+            describe,
+            aggregate_errors: Some(aggregate_errors),
             pool: state.pool.clone(),
             algo_projections: Some(state.algo.clone()),
             views: Some(Arc::new(crate::handles::views::Source {

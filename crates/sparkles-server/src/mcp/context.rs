@@ -26,8 +26,14 @@ pub const SCHEME: &str = "sparkles://";
 pub enum Kind {
     Schema,
     Prefixes,
-    /// a stored query (`queries/{name}`)
+    /// a stored query definition (`queries/{name}`)
     Query,
+    /// live results of a stored query (`queries/{name}/results`, C33 data-change resource)
+    QueryResults,
+    /// live summary of one named or default graph (`graphs/{graph}`, C33 data-change resource)
+    Graph,
+    /// live summary of one entity (`entities/{iri}`, C33 data-change resource)
+    Entity,
     /// the open items of the memory review inbox (`memory/review`)
     Review,
     /// the caller's scratch branches, with those that expire soon (`branches`)
@@ -35,20 +41,26 @@ pub enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 5] = [
+    const ALL: [Kind; 8] = [
         Kind::Schema,
         Kind::Prefixes,
         Kind::Query,
+        Kind::QueryResults,
+        Kind::Graph,
+        Kind::Entity,
         Kind::Review,
         Kind::Branches,
     ];
 
-    /// The path after the dataset name (for a stored query, before its name).
+    /// The path after the dataset name (for a stored query, graph or entity, before its key).
     pub fn path(self) -> &'static str {
         match self {
             Kind::Schema => "schema",
             Kind::Prefixes => "prefixes",
             Kind::Query => "queries",
+            Kind::QueryResults => "queries/results",
+            Kind::Graph => "graphs",
+            Kind::Entity => "entities",
             Kind::Review => "memory/review",
             Kind::Branches => "branches",
         }
@@ -56,7 +68,13 @@ impl Kind {
 
     pub fn mime_type(self) -> &'static str {
         match self {
-            Kind::Schema | Kind::Query | Kind::Review | Kind::Branches => "application/json",
+            Kind::Schema
+            | Kind::Query
+            | Kind::QueryResults
+            | Kind::Graph
+            | Kind::Entity
+            | Kind::Review
+            | Kind::Branches => "application/json",
             Kind::Prefixes => "application/sparql-query",
         }
     }
@@ -66,6 +84,9 @@ impl Kind {
             Kind::Schema => "Schema summary",
             Kind::Prefixes => "Prefixes",
             Kind::Query => "Stored query",
+            Kind::QueryResults => "Stored query results",
+            Kind::Graph => "Graph state",
+            Kind::Entity => "Entity state",
             Kind::Review => "Memory review",
             Kind::Branches => "Your scratch branches",
         }
@@ -82,11 +103,20 @@ impl Kind {
             Kind::Query => {
                 "A stored query of the dataset: its text, parameters and version, and the tool that runs it."
             }
+            Kind::QueryResults => {
+                "Bounded caller-authorized results of a deterministic parameterless stored query; notifies subscribers when visible results change."
+            }
+            Kind::Graph => {
+                "Bounded caller-authorized summary of a named graph (percent-encoded IRI) or `default`; notifies subscribers when visible quads in that graph change."
+            }
+            Kind::Entity => {
+                "Bounded caller-authorized describe_resource summary of an entity (free-text percent-encoded IRI); notifies subscribers when visible triples mentioning that entity change."
+            }
             Kind::Review => {
                 "What waits for a person's review in the dataset's agent memory: unreviewed facts and open review branches, with the oldest of each kind."
             }
             Kind::Branches => {
-                "The scratch branches you created in the dataset with create_branch: their last change, their own commits, whether they are kept and when they expire, and the ones that expire within the dataset's warning window."
+                "The scratch branches you created in the dataset with create_branch or that were handed off to you: their last change, their own commits, whether they are kept and when they expire, and the ones that expire within the dataset's warning window."
             }
         }
     }
@@ -95,6 +125,9 @@ impl Kind {
     fn template(self) -> String {
         match self {
             Kind::Query => format!("{SCHEME}{{dataset}}/queries/{{query}}"),
+            Kind::QueryResults => format!("{SCHEME}{{dataset}}/queries/{{query}}/results"),
+            Kind::Graph => format!("{SCHEME}{{dataset}}/graphs/{{graph}}"),
+            Kind::Entity => format!("{SCHEME}{{dataset}}/entities/{{iri}}"),
             k => format!("{SCHEME}{{dataset}}/{}", k.path()),
         }
     }
@@ -132,11 +165,95 @@ fn prefix_lines(ds: &Dataset) -> String {
     s
 }
 
-/// A resource URI: its dataset name, kind and, for a stored query, its name.
+/// Percent-encode a URI path segment (RFC 3986 unreserved characters pass through).
+pub(super) fn percent_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Decode a percent-encoded URI path segment (RFC 3986).
+pub(super) fn percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parse the `{graph}` target of a `sparkles://{ds}/graphs/{graph}` resource URI.
+pub(super) fn parse_graph_target(raw: &str) -> Option<oxrdf::GraphName> {
+    if raw == "default" {
+        return Some(oxrdf::GraphName::DefaultGraph);
+    }
+    let decoded = percent_decode(raw)?;
+    if decoded == "default" {
+        return Some(oxrdf::GraphName::DefaultGraph);
+    }
+    oxrdf::NamedNode::new(decoded)
+        .ok()
+        .map(oxrdf::GraphName::NamedNode)
+}
+
+/// Parse the `{iri}` target of a `sparkles://{ds}/entities/{iri}` resource URI.
+pub(super) fn parse_entity_target(raw: &str) -> Option<oxrdf::NamedNode> {
+    let decoded = percent_decode(raw)?;
+    oxrdf::NamedNode::new(decoded).ok()
+}
+
+/// Whether `p` may read `graph` of dataset `ds_name` under its graph access view.
+pub(super) fn caller_reads_graph(
+    p: &crate::auth::Principal,
+    ds_name: &str,
+    graph: &oxrdf::GraphName,
+) -> bool {
+    match p.view(ds_name, crate::auth::Endpoint::Query) {
+        None => true,
+        Some(v) => match graph {
+            oxrdf::GraphName::DefaultGraph => v.read.allows(None),
+            oxrdf::GraphName::NamedNode(n) => v.read.allows_named_iri(n.as_str()),
+            oxrdf::GraphName::BlankNode(_) => false,
+        },
+    }
+}
+
+/// A resource URI: its dataset name, kind and, for a stored query, graph or entity, its key.
 pub fn parse_uri(uri: &str) -> Option<(&str, Kind, Option<&str>)> {
     let (name, path) = uri.strip_prefix(SCHEME)?.split_once('/')?;
     if let Some(q) = path.strip_prefix("queries/") {
-        return (!q.is_empty()).then_some((name, Kind::Query, Some(q)));
+        if let Some(q_name) = q.strip_suffix("/results") {
+            return (!q_name.is_empty() && !q_name.contains('/')).then_some((
+                name,
+                Kind::QueryResults,
+                Some(q_name),
+            ));
+        }
+        return (!q.is_empty() && !q.contains('/')).then_some((name, Kind::Query, Some(q)));
+    }
+    if let Some(g) = path.strip_prefix("graphs/") {
+        return (!g.is_empty()).then_some((name, Kind::Graph, Some(g)));
+    }
+    if let Some(e) = path.strip_prefix("entities/") {
+        return (!e.is_empty()).then_some((name, Kind::Entity, Some(e)));
     }
     let kind = [Kind::Schema, Kind::Prefixes, Kind::Review, Kind::Branches]
         .into_iter()
@@ -169,15 +286,15 @@ impl McpServer {
                 });
             }
         }
-        if self.allows(&call.principal, "create_branch") {
-            // every dataset where the caller may read some branch, as create_branch takes
-            for ds in self.visible_any_branch(&call.principal.clone().on_branch(None)) {
-                out.push(Resource {
-                    uri: format!("{SCHEME}{}/{}", ds.name, Kind::Branches.path()),
-                    name: format!("{} scratch branches", ds.name),
-                    kind: Kind::Branches,
-                });
-            }
+        // P2-7: any caller that may read at least one branch of a dataset gets its
+        // scratch-branches resource (including read-only handoff recipients and profiles
+        // that omit `create_branch`). Merge and delete stay gated by their write grants.
+        for ds in self.visible_any_branch(&call.principal.clone().on_branch(None)) {
+            out.push(Resource {
+                uri: format!("{SCHEME}{}/{}", ds.name, Kind::Branches.path()),
+                name: format!("{} scratch branches", ds.name),
+                kind: Kind::Branches,
+            });
         }
         for t in self.stored_tools(&call.principal) {
             out.push(Resource {
@@ -185,6 +302,13 @@ impl McpServer {
                 name: format!("{} query {}", t.dataset.name, t.query),
                 kind: Kind::Query,
             });
+            if t.is_result_eligible() {
+                out.push(Resource {
+                    uri: format!("{SCHEME}{}/queries/{}/results", t.dataset.name, t.query),
+                    name: format!("{} query {} results", t.dataset.name, t.query),
+                    kind: Kind::QueryResults,
+                });
+            }
         }
         out.sort_by(|a, b| a.uri.cmp(&b.uri));
         out
@@ -244,6 +368,58 @@ impl McpServer {
                 });
                 Ok((kind, text.to_string()))
             }
+            Kind::QueryResults => {
+                let t = self.stored(&call, &ds, query.unwrap_or_default())?;
+                if !t.is_result_eligible() {
+                    return Err(ContextError::InvalidParams(format!(
+                        "stored query {} is not eligible as a results resource (must be a deterministic, local, read-only query with no required parameters)",
+                        t.query
+                    )));
+                }
+                let restricted = call.principal.restricted(&ds.name);
+                // r2 P3.1: control resource JSON format and omit commit/atCommit/elapsedMs
+                // out-of-band before rendering so stored queries with an optional `format`
+                // parameter still render JSON cleanly and restricted callers get byte-exact
+                // responses with no unfiltered sequence or timing noise.
+                let render = super::tools::ResourceRenderOpts {
+                    force_format: Some(super::tools::Format::Json),
+                    omit_commit: restricted,
+                    omit_elapsed_ms: true,
+                    omit_reasoning: true,
+                };
+                // Bind the checked definition directly rather than re-resolving by tool name.
+                match self.run_stored_query_def(t, Map::new(), call, render).await {
+                    Ok(Outcome::Structured(v)) => Ok((kind, v.to_string())),
+                    Ok(Outcome::Text(s)) => Ok((kind, s)),
+                    Ok(Outcome::Retained(p)) => Ok((kind, p.as_str().to_string())),
+                    Err(e) => Err(ContextError::Tool(e)),
+                }
+            }
+            Kind::Graph => {
+                let raw = query.ok_or_else(unknown)?;
+                let target = parse_graph_target(raw).ok_or_else(unknown)?;
+                if !caller_reads_graph(&call.principal, &ds.name, &target) {
+                    return Err(unknown());
+                }
+                let server = self.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    read_graph_resource(&server, &ds, &target, &call)
+                })
+                .await
+                .map_err(|_| ContextError::Tool(ToolError::internal("graph-resource")))??;
+                Ok((kind, res.to_string()))
+            }
+            Kind::Entity => {
+                let raw = query.ok_or_else(unknown)?;
+                let iri = parse_entity_target(raw).ok_or_else(unknown)?;
+                let server = self.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    read_entity_resource(&server, &ds, &iri, &call)
+                })
+                .await
+                .map_err(|_| ContextError::Tool(ToolError::internal("entity-resource")))??;
+                Ok((kind, res.to_string()))
+            }
             Kind::Review => {
                 let (st, p) = (self.state.clone(), call.principal.clone());
                 let grant = call.grant.clone();
@@ -259,9 +435,6 @@ impl McpServer {
                 }
             }
             Kind::Branches => {
-                if !self.allows(&call.principal, "create_branch") {
-                    return Err(unknown());
-                }
                 let (st, p) = (self.state.clone(), call.principal.clone());
                 let default = self.shared.cfg.scratch_ttl;
                 let read = tokio::task::spawn_blocking(move || {
@@ -584,3 +757,205 @@ pub const PROMPTS: [PromptDef; 8] = [
         ],
     },
 ];
+
+/// Most triples included in a `sparkles://{ds}/graphs/{graph}` resource read.
+const MAX_GRAPH_SAMPLE: usize = 100;
+
+/// Read a caller-authorized summary of `target` graph at a single snapshot (C33).
+fn read_graph_resource(
+    server: &McpServer,
+    ds: &Dataset,
+    target: &oxrdf::GraphName,
+    call: &Call,
+) -> Result<Value, ContextError> {
+    use super::render::{Prefixes, Terms};
+    use super::tools::Tools;
+    let tools = Tools { server, call };
+    let timeout = server.cfg().default_timeout();
+    let deadline = call.arrived + timeout;
+    let prefix_map = dataset_prefixes(ds);
+    let prefixes = Prefixes::new(&prefix_map);
+    let names = prefixes.names();
+    let ctx = tools.ctx(&names, timeout.as_secs_f64());
+    let opts = tools
+        .query_options(
+            &ds.name,
+            crate::auth::Endpoint::Query,
+            false,
+            deadline,
+            &std::collections::BTreeMap::new(),
+        )
+        .map_err(|e| ContextError::Tool(ctx.engine(e)))?;
+    let snap = ds.store.snapshot();
+    let commit = snap.commit;
+    let (graph_label, pattern) = match target {
+        oxrdf::GraphName::DefaultGraph => ("default".to_string(), "{ ?s ?p ?o }".to_string()),
+        oxrdf::GraphName::NamedNode(n) => (
+            n.as_str().to_string(),
+            format!("{{ GRAPH <{}> {{ ?s ?p ?o }} }}", n.as_str()),
+        ),
+        oxrdf::GraphName::BlankNode(b) => (b.to_string(), "{ ?s ?p ?o }".to_string()),
+    };
+    let count_q = format!("SELECT (COUNT(*) AS ?n) WHERE {pattern}");
+    let count_rows = sparkles::sparql::query(snap.clone(), &count_q, &opts)
+        .map_err(|e| ContextError::Tool(ctx.engine(e)))?
+        .rows()
+        .map_err(|e| ContextError::Tool(ctx.engine(e)))?;
+    let quad_count = count_rows
+        .into_iter()
+        .next()
+        .and_then(|r| r.values().first().and_then(Option::as_ref).cloned())
+        .and_then(|t| match t {
+            oxrdf::Term::Literal(l) => l.value().parse::<u64>().ok(),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let sample_q = format!(
+        "SELECT ?s ?p ?o WHERE {pattern} ORDER BY ?s ?p ?o LIMIT {}",
+        MAX_GRAPH_SAMPLE + 1
+    );
+    let sample_rows = sparkles::sparql::query(snap, &sample_q, &opts)
+        .map_err(|e| ContextError::Tool(ctx.engine(e)))?
+        .rows()
+        .map_err(|e| ContextError::Tool(ctx.engine(e)))?;
+    let mut terms = Terms::new(&prefixes, 200);
+    let mut triples = Vec::new();
+    let mut truncated = false;
+    for r in sample_rows {
+        if triples.len() >= MAX_GRAPH_SAMPLE {
+            truncated = true;
+            break;
+        }
+        let vals = r.values();
+        if let (Some(Some(s)), Some(Some(p)), Some(Some(o))) =
+            (vals.first(), vals.get(1), vals.get(2))
+        {
+            triples.push(json!({
+                "s": terms.term(s),
+                "p": terms.term(p),
+                "o": terms.term(o),
+            }));
+        }
+    }
+    let mut out = json!({
+        "dataset": ds.name,
+        "graph": graph_label,
+        "quadCount": quad_count,
+        "triples": triples,
+        "truncated": truncated,
+        "prefixes": terms.used(),
+    });
+    // P3-2: omit the dataset-wide unfiltered head sequence for restricted callers.
+    if !call.principal.restricted(&ds.name) {
+        out["commit"] = json!(commit);
+    }
+    Ok(out)
+}
+
+/// Read a caller-authorized summary of `iri` across the default graph and all
+/// caller-visible named graphs at a single snapshot (C33). An entity present only in
+/// graphs hidden from the caller returns `exists: false`, identical to an absent IRI.
+fn read_entity_resource(
+    server: &McpServer,
+    ds: &Dataset,
+    iri: &oxrdf::NamedNode,
+    call: &Call,
+) -> Result<Value, ContextError> {
+    use super::render::{Prefixes, Terms};
+    use super::tools::Tools;
+    let tools = Tools { server, call };
+    let timeout = server.cfg().default_timeout();
+    let deadline = call.arrived + timeout;
+    let prefix_map = dataset_prefixes(ds);
+    let prefixes = Prefixes::new(&prefix_map);
+    let names = prefixes.names();
+    let ctx = tools.ctx(&names, timeout.as_secs_f64());
+    let opts = tools
+        .query_options(
+            &ds.name,
+            crate::auth::Endpoint::Query,
+            false,
+            deadline,
+            &std::collections::BTreeMap::new(),
+        )
+        .map_err(|e| ContextError::Tool(ctx.engine(e)))?;
+    let snap = ds.store.snapshot();
+    let commit = snap.commit;
+    let mut terms = Terms::new(&prefixes, 200);
+    let iri_rendered = terms.term(&oxrdf::Term::NamedNode(iri.clone()));
+    let iri_str = iri.as_str();
+    let out_q = format!(
+        "SELECT ?g ?p ?o WHERE {{ {{ BIND(<{iri_str}> AS ?s) ?s ?p ?o }} UNION {{ GRAPH ?g {{ BIND(<{iri_str}> AS ?s) ?s ?p ?o }} }} }} ORDER BY ?g ?p ?o LIMIT {}",
+        MAX_GRAPH_SAMPLE + 1
+    );
+    let out_rows = sparkles::sparql::query(snap.clone(), &out_q, &opts)
+        .map_err(|e| ContextError::Tool(ctx.engine(e)))?
+        .rows()
+        .map_err(|e| ContextError::Tool(ctx.engine(e)))?;
+    let mut outgoing = Vec::new();
+    let mut out_truncated = false;
+    for r in out_rows {
+        if outgoing.len() >= MAX_GRAPH_SAMPLE {
+            out_truncated = true;
+            break;
+        }
+        let vals = r.values();
+        if let (Some(g), Some(Some(p)), Some(Some(o))) = (vals.first(), vals.get(1), vals.get(2)) {
+            let mut item = json!({
+                "p": terms.term(p),
+                "o": terms.term(o),
+            });
+            if let Some(g_term) = g {
+                item["g"] = json!(terms.term(g_term));
+            }
+            outgoing.push(item);
+        }
+    }
+    let in_q = format!(
+        "SELECT ?g ?s ?p WHERE {{ {{ BIND(<{iri_str}> AS ?o) ?s ?p ?o }} UNION {{ GRAPH ?g {{ BIND(<{iri_str}> AS ?o) ?s ?p ?o }} }} }} ORDER BY ?g ?s ?p LIMIT {}",
+        MAX_GRAPH_SAMPLE + 1
+    );
+    let in_rows = sparkles::sparql::query(snap, &in_q, &opts)
+        .map_err(|e| ContextError::Tool(ctx.engine(e)))?
+        .rows()
+        .map_err(|e| ContextError::Tool(ctx.engine(e)))?;
+    let mut incoming = Vec::new();
+    let mut in_truncated = false;
+    for r in in_rows {
+        if incoming.len() >= MAX_GRAPH_SAMPLE {
+            in_truncated = true;
+            break;
+        }
+        let vals = r.values();
+        if let (Some(g), Some(Some(s)), Some(Some(p))) = (vals.first(), vals.get(1), vals.get(2)) {
+            let mut item = json!({
+                "s": terms.term(s),
+                "p": terms.term(p),
+            });
+            if let Some(g_term) = g {
+                item["g"] = json!(terms.term(g_term));
+            }
+            incoming.push(item);
+        }
+    }
+    let exists = !outgoing.is_empty() || !incoming.is_empty();
+    let mut out = json!({
+        "dataset": ds.name,
+        "iri": iri_rendered,
+        "exists": exists,
+        "outgoing": {
+            "triples": outgoing,
+            "truncated": out_truncated,
+        },
+        "incoming": {
+            "triples": incoming,
+            "truncated": in_truncated,
+        },
+        "prefixes": terms.used(),
+    });
+    // P3-2: omit the dataset-wide unfiltered head sequence for restricted callers.
+    if !call.principal.restricted(&ds.name) {
+        out["commit"] = json!(commit);
+    }
+    Ok(out)
+}

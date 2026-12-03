@@ -331,6 +331,8 @@ async fn brief_names_expiring_scratch_branches() {
                 Some(sparkles::branch::Scratch {
                     creator: creator.into(),
                     keep: false,
+                    shared_with: Vec::new(),
+                    review_queue: None,
                 }),
             )
             .unwrap();
@@ -424,6 +426,8 @@ async fn brief_names_expiring_scratch_branches() {
                 Some(sparkles::branch::Scratch {
                     creator: "local".into(),
                     keep: false,
+                    shared_with: Vec::new(),
+                    review_queue: None,
                 }),
             )
             .unwrap();

@@ -484,6 +484,14 @@ struct Plan {
 
 impl Tools<'_> {
     pub(crate) fn assert_facts(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
+        self.assert_facts_with_binding(args, None)
+    }
+
+    pub(crate) fn assert_facts_with_binding(
+        &self,
+        args: Map<String, Value>,
+        queue_binding: Option<&super::policy::QueueBinding>,
+    ) -> Result<Outcome, ToolError> {
         let t0 = Instant::now();
         let size = serde_json::to_vec(&args).map_or(0, |v| v.len());
         if size > MAX_ARG_BYTES {
@@ -542,7 +550,14 @@ impl Tools<'_> {
             )));
         }
         let timeout = self.timeout(a.timeout_seconds)?;
-        let ds = self.dataset(a.dataset.as_deref())?;
+        let ds = if let Some(qb) = queue_binding {
+            self.server
+                .state
+                .branch_dataset_by_id(&qb.main, &qb.branch, qb.id)
+                .map_err(|e| self.ctx(&[], timeout.as_secs_f64()).engine(e))?
+        } else {
+            self.dataset(a.dataset.as_deref())?
+        };
         let p = &self.call.principal;
         if !p.can(&ds.name, Level::Write) || !p.can_at(&ds.name, Endpoint::Update, Level::Write) {
             return Err(ToolError::new(
@@ -1101,7 +1116,7 @@ impl Tools<'_> {
             })),
             no_wait: false,
             preview_as_new_branch: false,
-            before_publish: None,
+            before_publish: queue_binding.map(super::policy::QueueBinding::publish_hook),
             graphs: opts.graphs.clone(),
             dry_run: dry_run.then_some(sparkles::preview::DryRun {
                 changes,

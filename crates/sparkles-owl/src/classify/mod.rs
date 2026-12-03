@@ -116,7 +116,6 @@ mod numeric;
 pub(crate) use numeric::tests::measure as measure_allocations;
 mod partial;
 mod polled;
-pub(crate) use polled::compare_during_set_insert;
 #[cfg(test)]
 mod pred_audit_tests;
 mod query;

@@ -348,7 +348,8 @@ impl Reason {
 /// What a `sparql_query` call renders.
 pub struct QueryPage<'a> {
     pub dataset: &'a str,
-    pub commit: u64,
+    /// Commit sequence (`None` when omitted for restricted stored-query resource reads).
+    pub commit: Option<u64>,
     /// `SELECT`, `CONSTRUCT`, ...
     pub query_type: &'static str,
     /// SELECT variables (`None` for CONSTRUCT/DESCRIBE, whose rows are triples)
@@ -364,7 +365,8 @@ pub struct QueryPage<'a> {
     pub max_rows: usize,
     pub max_bytes: usize,
     pub max_chars: usize,
-    pub elapsed_ms: f64,
+    /// Elapsed milliseconds (`None` when omitted for deterministic resource reads).
+    pub elapsed_ms: Option<f64>,
     /// what query-time reasoning derived, as the `Sparkles-Reasoning` header gives it
     pub reasoning: Option<&'a str>,
 }
@@ -489,7 +491,9 @@ fn status_line(page: &QueryPage, k: usize, truncated: Option<Reason>, shortened:
         };
         let _ = write!(s, " (TRUNCATED: {}={n})", r.name());
     }
-    let _ = write!(s, " · commit {}", page.commit);
+    if let Some(c) = page.commit {
+        let _ = write!(s, " · commit {c}");
+    }
     if shortened > 0 {
         let _ = write!(s, " · {shortened} terms shortened");
     }
@@ -505,11 +509,16 @@ fn trailer(page: &QueryPage, k: usize, truncated: Option<Reason>) -> String {
             "\n# more: the next row alone exceeds maxBytes={}; lower maxTermChars or select fewer variables",
             page.max_bytes
         ),
-        Some(_) => format!(
-            "\n# more: call sparql_query with the same query, offset={}, atCommit={}",
-            page.offset + k,
-            page.commit
-        ),
+        Some(_) => match page.commit {
+            Some(c) => format!(
+                "\n# more: call sparql_query with the same query, offset={}, atCommit={c}",
+                page.offset + k
+            ),
+            None => format!(
+                "\n# more: call sparql_query with the same query, offset={}",
+                page.offset + k
+            ),
+        },
     }
 }
 
@@ -611,16 +620,20 @@ pub fn table(page: &QueryPage, prefixes: &Prefixes) -> String {
 
 /// `format: "table"` for ASK, after what query-time reasoning derived.
 #[cfg(test)]
-pub fn ask_table(commit: u64, boolean: bool, reasoning: Option<&str>) -> String {
+pub fn ask_table(commit: Option<u64>, boolean: bool, reasoning: Option<&str>) -> String {
     let line = reasoning.map_or(String::new(), |h| format!("# reasoning: {h}\n"));
-    format!("{line}# ASK · commit {commit}\n{boolean}")
+    match commit {
+        Some(c) => format!("{line}# ASK · commit {c}\n{boolean}"),
+        None => format!("{line}# ASK\n{boolean}"),
+    }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Next {
     offset: usize,
-    at_commit: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at_commit: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -647,7 +660,8 @@ impl Serialize for JsonVars<'_> {
 #[serde(rename_all = "camelCase")]
 struct JsonDoc<'a> {
     dataset: &'a str,
-    commit: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<u64>,
     query_type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     vars: Option<JsonVars<'a>>,
@@ -661,7 +675,8 @@ struct JsonDoc<'a> {
     truncated: Option<Truncated>,
     terms_shortened: usize,
     prefixes: BTreeMap<String, String>,
-    elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<&'a str>,
 }
@@ -720,9 +735,9 @@ pub fn json(page: &QueryPage, prefixes: &Prefixes) -> String {
 #[cfg(test)]
 pub fn ask_json(
     dataset: &str,
-    commit: u64,
+    commit: Option<u64>,
     boolean: bool,
-    elapsed_ms: f64,
+    elapsed_ms: Option<f64>,
     reasoning: Option<&str>,
 ) -> String {
     serde_json::to_string(&JsonDoc {

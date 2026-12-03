@@ -687,7 +687,7 @@ impl WriteTxn<'_> {
 
     /// Commit a transaction with control changes and no net change to the quads as a
     /// control-only frame (spec C26 §7.1). It is not a commit, and the receipt says so.
-    pub(super) fn publish_control_only(&mut self) -> Result<Receipt> {
+    pub(super) fn publish_control_only(&mut self) -> Result<(Receipt, Arc<Snapshot>)> {
         #[cfg(any(test, feature = "failpoints"))]
         if let Some(refusal) = self.store.control_refusal.lock().take() {
             return Err(refusal());
@@ -753,17 +753,21 @@ impl WriteTxn<'_> {
                 }
                 prep.disarm_staged_fence();
                 *prep.cur = next;
+                store.bump_query_config_revision();
             }
             let skipped = prep.skipped;
             drop(prep);
             store.warn_skipped_prefixes(skipped);
         }
-        Ok(Receipt {
-            dataset_id: store.owner_dataset_id(),
-            committed: false,
-            commit: head,
-            validation: None,
-            annotation: store.annotation(head.seq).unwrap_or_default(),
-        })
+        Ok((
+            Receipt {
+                dataset_id: store.owner_dataset_id(),
+                committed: false,
+                commit: head,
+                validation: None,
+                annotation: store.annotation(head.seq).unwrap_or_default(),
+            },
+            self.base.clone(),
+        ))
     }
 }

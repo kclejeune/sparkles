@@ -1230,6 +1230,35 @@ pub fn effective<T: Typed>(st: &AppState, ds: &Dataset, kind: &'static Kind) -> 
     resolved(st, ds, kind).typed(&ds.name)
 }
 
+/// Fail-closed variant of [`effective`] for policy enforcement: returns an error if the
+/// runtime settings file cannot be read, uses an unsupported format, or resolves to an
+/// invalid value instead of silently falling back to defaults.
+pub fn try_effective<T: Typed>(
+    st: &AppState,
+    ds: &Dataset,
+    kind: &'static Kind,
+) -> Result<T, String> {
+    let rt = runtime(st, ds, kind)
+        .map_err(|e| format!("reading {} of {}: {e:#}", kind.file, ds.name))?;
+    let models = st.models();
+    let r = resolve_with_index_codec(
+        kind,
+        &st.settings.declared(),
+        &ds.name,
+        rt,
+        Providers::Checked(models.as_deref()),
+        index::current_codec(kind, ds),
+    );
+    if let Err(e) = &r.status {
+        return Err(format!(
+            "invalid {} settings of {}: {e}",
+            kind.name, ds.name
+        ));
+    }
+    serde_json::from_value(r.effective)
+        .map_err(|e| format!("parsing {} settings of {}: {e}", kind.name, ds.name))
+}
+
 /// The settings of a database directory without a server (`sparkles ask --loc`): the
 /// built-in defaults and the runtime layer.
 #[cfg(feature = "mcp")]

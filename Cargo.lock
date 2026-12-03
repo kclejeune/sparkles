@@ -5716,8 +5716,11 @@ dependencies = [
  "sparkles-core",
  "sparkles-fmt",
  "sparkles-graphql",
+ "sparkles-incremental",
+ "sparkles-mapping",
  "sparkles-owl",
  "sparkles-reasoner",
+ "sparkles-schema",
  "sparkles-shacl",
  "sparkles-shex",
  "tempfile",
@@ -5800,19 +5803,13 @@ dependencies = [
  "base64 0.23.1",
  "brotli",
  "bzip2",
- "crs-definitions",
- "csv",
- "encoding_rs",
  "flate2",
  "fsst-rs",
  "geo",
- "geo-index",
- "geographiclib-rs",
  "hashbrown 0.16.1",
  "icu_normalizer",
  "ipnet",
  "json-event-parser",
- "levenshtein_automata",
  "libc",
  "liblzma",
  "lz4_flex 0.14.0",
@@ -5825,9 +5822,7 @@ dependencies = [
  "oxsdatatypes",
  "oxttl",
  "parking_lot",
- "parquet",
  "percent-encoding",
- "proj4rs",
  "proptest",
  "quick-xml 0.37.5",
  "quick_cache",
@@ -5836,8 +5831,6 @@ dependencies = [
  "regex",
  "regex-automata",
  "reqwest",
- "rusqlite",
- "rust-stemmers",
  "rustc-hash 2.1.3",
  "same-file",
  "serde",
@@ -5849,17 +5842,18 @@ dependencies = [
  "sparkles-alloc",
  "sparkles-budget",
  "sparkles-core",
- "sparkles-owl",
+ "sparkles-geometry",
+ "sparkles-graph",
+ "sparkles-ontology",
+ "sparkles-text",
  "stacker",
  "tantivy",
- "tantivy-fst",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
- "yaml-rust2",
  "zstd 0.14.3",
 ]
 
@@ -5916,6 +5910,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkles-geometry"
+version = "0.1.0"
+dependencies = [
+ "crs-definitions",
+ "geo",
+ "geo-index",
+ "geographiclib-rs",
+ "oxiri",
+ "oxrdf",
+ "parking_lot",
+ "proj4rs",
+ "quick-xml 0.37.5",
+ "rand 0.10.3",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "sparkles-graph"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "rayon",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sparkles-graphql"
 version = "0.1.0"
 dependencies = [
@@ -5931,7 +5959,63 @@ dependencies = [
  "sha2",
  "spargebra",
  "sparkles-core",
+ "sparkles-schema",
  "tempfile",
+]
+
+[[package]]
+name = "sparkles-incremental"
+version = "0.1.0"
+dependencies = [
+ "hashbrown 0.16.1",
+ "oxiri",
+ "oxrdf",
+ "oxrdfio",
+ "oxsdatatypes",
+ "parking_lot",
+ "rand 0.10.3",
+ "rayon",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spargebra",
+ "sparkles-alloc",
+ "sparkles-budget",
+ "sparkles-core",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "sparkles-mapping"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "csv",
+ "flate2",
+ "md-5",
+ "oxiri",
+ "oxrdf",
+ "oxrdfio",
+ "oxsdatatypes",
+ "oxttl",
+ "parking_lot",
+ "parquet",
+ "percent-encoding",
+ "regex",
+ "rusqlite",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "spargebra",
+ "sparkles-core",
+ "tempfile",
+ "yaml-rust2",
 ]
 
 [[package]]
@@ -5971,6 +6055,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkles-ontology"
+version = "0.1.0"
+dependencies = [
+ "oxrdf",
+]
+
+[[package]]
 name = "sparkles-owl"
 version = "0.1.0"
 dependencies = [
@@ -5988,6 +6079,7 @@ dependencies = [
  "serde_json",
  "sparkles-alloc",
  "sparkles-budget",
+ "sparkles-ontology",
 ]
 
 [[package]]
@@ -6009,6 +6101,7 @@ dependencies = [
  "spargebra",
  "sparkles-budget",
  "sparkles-core",
+ "sparkles-incremental",
  "sparkles-owl",
  "sparkles-shacl",
  "tempfile",
@@ -6016,6 +6109,25 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "sparkles-schema"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "oxrdf",
+ "oxrdfio",
+ "oxsdatatypes",
+ "rayon",
+ "regex",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sparkles-core",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -6124,6 +6236,7 @@ dependencies = [
  "spargebra",
  "sparkles-budget",
  "sparkles-core",
+ "sparkles-schema",
  "sparkles-shaclc",
  "stacker",
  "tempfile",
@@ -6162,9 +6275,27 @@ dependencies = [
  "smallvec",
  "spargebra",
  "sparkles-core",
+ "sparkles-schema",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "sparkles-text"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "levenshtein_automata",
+ "regex",
+ "rust-stemmers",
+ "rustc-hash 2.1.3",
+ "serde",
+ "sha2",
+ "tantivy",
+ "tantivy-fst",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

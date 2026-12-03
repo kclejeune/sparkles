@@ -346,7 +346,9 @@ impl ServerHandler for Adapter {
             resources: true,
             uris: Vec::new(),
         };
-        let mut watcher = self.server.watcher(p, &watch);
+        let Some(mut watcher) = self.server.watcher_async(p, watch).await else {
+            return;
+        };
         let interval = self.server.cfg().watch_interval;
         let peer = ctx.peer;
         tokio::spawn(async move {
@@ -392,13 +394,22 @@ impl ServerHandler for Adapter {
             ));
         };
         let accepted = sub.accepted().clone();
+        let raw_uris = accepted.resource_subscriptions.unwrap_or_default();
+        let uris = super::notify::validate_watch_uris(&raw_uris)
+            .map_err(|msg| McpError::invalid_params(msg, None))?;
         let watch = Watch {
             tools: accepted.tools_list_changed == Some(true),
             resources: accepted.resources_list_changed == Some(true),
-            uris: accepted.resource_subscriptions.unwrap_or_default(),
+            uris,
         };
         let sink = sub.sink();
-        let mut watcher = self.server.watcher(p, &watch);
+        let mut watcher = tokio::select! {
+            w = self.server.watcher_async(p, watch) => match w {
+                Some(w) => w,
+                None => return Ok(()),
+            },
+            () = sub.cancelled() => return Ok(()),
+        };
         loop {
             let change = tokio::select! {
                 c = watcher.next() => c,

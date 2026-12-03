@@ -24,6 +24,79 @@ metrics, read-only offline and online `sparkles replication` CLI subcommands, an
 Intel write-path benchmark verification (R18 / V7), and Phases 2b and 3 remain tracked
 under item 66.
 
+### Agent platform controls and Demo 2.1 live cross-surface integration (item 462)
+
+Sparkles adds three [C33](docs/specs/C33-agent-platform-controls/SPEC.md#outcome) MCP platform controls and live cross-surface integration over the [Demo 2.1 fixture pack](testsuite/memory/agent-memory/README.md):
+
+* **Approval queue for `sparql_update`.** Per-agent `sparqlUpdates: "review"` in `memory.json` redirects MCP `sparql_update` writes (SPARQL Update or RDF Patch) on `main` to the scratch review branch `proposals.{agent}.updates`, returns `reviewRequired`, `reviewBranch`, and `notice`, surfaces the pending branch in `/$/memory/{ds}/inbox` and `sparkles://{ds}/memory/review`, and commits nothing to `main` until a reviewer merges it. Dry runs report the policy without creating a branch.
+* **Branch handoff between principals.** The `handoff_branch` MCP tool (in the `admin` profile) and `PATCH /$/branches/{ds}/{name}` (`sharedWith`) let a scratch branch creator or dataset branch administrator share a scratch branch with up to 16 reviewer principals, notify recipients via `sparkles://{ds}/branches` (`handedOff: true`), and allow recipients to merge or delete the branch within their own grants on the target branch.
+* **MCP data-change resources.** Resource URI templates `sparkles://{dataset}/graphs/{graph}`, `sparkles://{dataset}/entities/{iri}`, and `sparkles://{dataset}/queries/{query}/results` support `resources/read`, template completion, and `subscriptions/listen` (`notifications/resources/updated`) under caller graph grants without emitting notifications for commits confined to hidden graphs.
+* **Demo 2.1 live integration and concurrent branch-creation fix.** Live HTTP, MCP, and auth integration tests (`crates/sparkles-server/src/http/router_tests/mcp/demo21.rs`) and `--live` modes in the CLI, Python, and TypeScript walkthrough harness verify evidence lifecycle parity, role-scoped visibility, hidden-vs-missing equivalence, approval queues, branch handoff, data-change subscriptions, and protected v2 ontology migration with atomic inverse RDF Patch rollback. `Store::create_branch_checked` now holds `BranchSet::opening` across table registration and branch-directory creation so concurrent `branches()` scans cannot race with atomic branch directory rename.
+* **Format.** `memory.json` advances to format 5 (stamped lazily only when an agent sets `sparqlUpdates` to `"review"`) and `branches.json` advances to format 7 (stamped lazily only when a scratch branch carries a non-empty `sharedWith` list). Older readers refuse unknown newer format versions cleanly without modifying disk.
+
+### Isolated forge confirmation of cursor BIND reuse admission (item 293)
+
+An isolated quiet forge run timed landed merge commit `ffac23471` against its first parent
+`944f62c4f` across the 13.32M-triple BIND reuse matrix (`scripts/gen-bind-reuse.py`) with
+matched release binaries built on wally, keeping roadmap item 293 open. Every arm and rerun
+returned identical sorted TSV answers with zero errors after a 99.69%-idle preflight check. All
+three one-thread cells (`one-control`, `one-candidate` and `one-candidate/rerun`, covering 84
+cheap and 2,048-row streaming queries on server CPU 2 with user-space spinners) passed
+`scripts/nsc-bench-summary.py` validity with same-binary spreads of 2.46%, 2.64% and 2.01% and
+server-process speeds of 0.9967 to 1.0103. After the valid 12-round × 16-request rerun of all 59
+flagged queries, 15 dense inline integer (`int-*`) queries failed the 1.10× gate at `1.1144×` to
+`1.1595×` (`+19.8` to `+4,619.6 µs`, control `0.9926×` to `1.0051×`), and 44 additional queries
+recorded confirmed real costs below 1.10× (14 `date-*` at `1.0364×` to `1.0585×`, 14 `iri-*` at
+`1.0227×` to `1.0392×`, 13 `str-*` at `1.0187×` to `1.0329×`, two `join-str-unique-*` at
+`1.0195×` and `1.0238×`, and `sha-sustained-skew-2048` at `1.0290×`), each added to item 1319's
+ledger in the X14 Outcome. Nine one-thread queries ran faster (`0.9293×` to `0.9939×`), 16 read
+as noise, and 14 sub-0.3 ms queries missed X14's numerical threshold. All four multi-thread
+`SPIN=0` arms (`all-control`, `all-candidate`, `eager-control` and `eager-candidate`) failed the
+3% same-binary spread diagnostic (`13.57%`, `13.03%`, `18.59%` and `18.09%`, with
+`eager-candidate` process speeds also outside 5% at `0.9574` to `1.0874`), skipped their reruns
+under `--check`, and remain inconclusive diagnostic observations (`all-candidate` 0.8660
+execution geomean across 166 queries; `eager-candidate` 1.0075 across 78 queries). See the
+[synthetic results](docs/benchmarks/synthetic/RESULTS.md#isolated-cursor-bind-reuse-confirmation-of-ffac23471-against-944f62c4f)
+and the
+[isolated run record](docs/benchmarks/synthetic/runs/2026-12-02-bind-reuse-293-forge-ffac23471/README.md).
+
+### Sub-0.3 ms Intel gate and 12-thread spread diagnostic for item 534
+
+A sub-0.3 ms Intel gate run on quiet `atlas` (unmodified `scripts/x08-gates/latency.sh`
+`--base --tip` without `--force`, twelve `A,B,B,A` rounds of 200 requests, paired `wally`
+`nix develop` release builds of `5369883f` and `fbe62c12` with
+`MBX_LEARNED_INCREMENTAL=false`, identical compilers and `build-config` JSONs, both orders
+combined via `combine.py`, same-binary control, and untimed plus 316,800 timed native JSON
+answer digests per mode across all eleven stage-4 sub-0.3 ms queries including
+`predicate-subjects`) returned identical answers in every mode (`99.70%` to `99.80%` idle
+preflights, `0.00%` steal). One protocol difference from X14's plan applies: unmodified
+`latency.sh --base --tip` loads separate stores per binary in `tip-second` and `tip-first`
+and applies `SHARE_STORE=1` only to `same`, whereas X14's plan specifies both builds
+sharing one store; these timings are retained with that store arrangement disclosed.
+Streaming execution passed all eleven queries (`0.9045` to `0.9978`, upper 95% bounds
+`0.9257` to `1.0044`, −3.25 to −0.12 µs), resolving the earlier short-sample `subquery-agg`
+miss (`0.9960`, −0.66 µs) and passing `predicate-subjects` (`0.9856`, −0.12 µs). Default
+execution passed all eleven queries (`minus` `0.8080`, −50.18 µs; `subquery-agg` `0.9878`,
+−2.01 µs; `predicate-subjects` `1.0025`, +0.02 µs; sub-15 µs queries within +0.02 to
++0.24 µs). Eager execution passed nine queries and failed two: `path-plus` (`1.0501`, 95%
+interval `1.0319` to `1.0642`, +0.59 µs) and `types-grouped` (`1.0736`, 95% interval
+`1.0542` to `1.0833`, +0.57 µs), while eager `minus` (`1.0104`, `1.0079` to `1.0136`,
++3.82 µs) passed X14's 1.02 upper bound while recording a real small cost. Targeted
+hardware instruction counts on the paired binaries returned zero flags (`verdict: clean`)
+on eager `path-plus` (`1.0013` instructions, `0.997` CPU time), `types-grouped` (`1.0002`
+instructions, `0.999` CPU time) and `minus` (`1.0001` instructions, `1.005` CPU time).
+Seven controlled same-binary multi-thread streaming runs on quiet `atlas` (`curl` and
+persistent clients, no spinners, six-P-core and twelve-CPU `SCHED_IDLE` spinners, and a
+six-thread non-SMT P-core control) all failed `scripts/nsc-bench-summary.py`'s 3%
+same-binary spread bound (`9.7%` to `25.2%`); that conclusion is limited to those seven
+tested configurations and does not establish an underlying cause or rule out untested
+configurations. Roadmap item 534 stays open for the two eager sub-0.3 ms misses,
+reconciliation of the harness store arrangement with X14's plan, valid multi-thread
+confirmation, and item 1680 resolution or maintainer decision. See the
+[synthetic results](docs/benchmarks/synthetic/RESULTS.md#sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12)
+and the
+[sub-0.3 ms gate run record](docs/benchmarks/synthetic/runs/2026-12-03-sub300us-gate-atlas-fbe62c12/README.md).
+
 ### Isolated atlas evidence for the streamed response hand-off (item 534)
 
 An isolated quiet `atlas` comparison of `fbe62c12` against its first parent `5369883f` at

@@ -137,30 +137,39 @@ impl Tools<'_> {
         if changes > 0 && !dry_run {
             return Err(ToolError::bad_argument("changes needs dryRun"));
         }
-        let ds = self.dataset(a.dataset.as_deref())?;
-        let p = &self.call.principal;
+        let main_ds = self.dataset(a.dataset.as_deref())?;
+        let plan = super::memory::policy::plan_update_redirect(self.server, &main_ds, self.call)?;
+        let effective_call = plan
+            .as_ref()
+            .map(|p| super::memory::policy::call_on_branch(self.call, Some(&p.branch)));
+        let auth_call = effective_call.as_ref().unwrap_or(self.call);
+        let auth_tools = Tools {
+            server: self.server,
+            call: auth_call,
+        };
+        let p = &auth_call.principal;
         let endpoint = if is_patch {
             Endpoint::Patch
         } else {
             Endpoint::Update
         };
-        if !p.can(&ds.name, Level::Write) || !p.can_at(&ds.name, endpoint, Level::Write) {
+        if !p.can(&main_ds.name, Level::Write) || !p.can_at(&main_ds.name, endpoint, Level::Write) {
             return Err(ToolError::new(
                 "forbidden",
                 403,
                 format!(
                     "write access to the {} endpoint of dataset {} required",
                     endpoint.as_str(),
-                    ds.name
+                    main_ds.name
                 ),
             )
             .hint("this caller may only read the dataset"));
         }
         let message = self.commit_message(a.message.as_deref())?;
-        let prefix_map = dataset_prefixes(&ds);
+        let prefix_map = dataset_prefixes(&main_ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
-        let ctx = self.ctx(&names, timeout.as_secs_f64());
+        let ctx = auth_tools.ctx(&names, timeout.as_secs_f64());
         let pv: Vec<(String, String)> = prefix_map
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -186,12 +195,125 @@ impl Tools<'_> {
         }
         let t0 = Instant::now();
         let deadline = self.call.arrived + timeout;
-        let mut opts = self
-            .query_options(&ds.name, endpoint, false, deadline, &prefix_map)
+        let mut opts = auth_tools
+            .query_options(&main_ds.name, endpoint, false, deadline, &prefix_map)
             .map_err(|e| ctx.engine(e))?;
         // the engine refuses LOAD too, should the check above not have parsed the update
         opts.forbid_remote_load = true;
         opts.forbid_file_load = true;
+        if plan.is_some() {
+            if is_patch {
+                // Reject RDF Patch syntax errors before allocating a review branch.
+                let mut reader = sparkles::patch::PatchReader::text(text.as_bytes());
+                let mut rows = 0usize;
+                while reader.next_row().map_err(|e| ctx.engine(e))?.is_some() {
+                    rows += 1;
+                    if rows.is_multiple_of(1024) {
+                        if self.call.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err(ctx.engine(sparkles::Error::Cancelled));
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(ctx.engine(sparkles::Error::Timeout));
+                        }
+                    }
+                }
+            } else {
+                // Reject SPARQL Update syntax errors before allocating a review branch.
+                sparkles::sparql::update::parse_update(text, &opts).map_err(|e| ctx.engine(e))?;
+            }
+        }
+        struct CreatedQueueCleanup {
+            main: std::sync::Arc<crate::state::Dataset>,
+            branch: String,
+            id: uuid::Uuid,
+            armed: bool,
+        }
+        impl Drop for CreatedQueueCleanup {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if self
+                    .main
+                    .dataset
+                    .delete_empty_branch_with_id(&self.branch, self.id)
+                    .is_ok()
+                {
+                    let mut cached = self.main.branches.lock();
+                    if cached
+                        .get(&self.branch)
+                        .is_some_and(|d| d.store.branch_id() == self.id)
+                    {
+                        cached.remove(&self.branch);
+                    }
+                }
+            }
+        }
+        let mut branch_existed = false;
+        let mut cleanup_guard: Option<CreatedQueueCleanup> = None;
+        let mut queue_binding: Option<super::memory::policy::QueueBinding> = None;
+        let target_ds = if let Some(plan) = &plan {
+            if self.call.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ctx.engine(sparkles::Error::Cancelled));
+            }
+            if main_ds.store.branch_info(&plan.branch).is_ok() {
+                let id = super::memory::policy::verify_queue_branch(
+                    &main_ds,
+                    &plan.branch,
+                    &self.call.principal,
+                    &plan.queue,
+                )?;
+                branch_existed = true;
+                queue_binding = Some(super::memory::policy::QueueBinding {
+                    main: main_ds.clone(),
+                    branch: plan.branch.clone(),
+                    id,
+                    creator: self.call.principal.id(),
+                    queue: plan.queue.clone(),
+                });
+                self.server
+                    .state
+                    .branch_dataset_by_id(&main_ds, &plan.branch, id)
+                    .map_err(|e| ctx.engine(e))?
+            } else {
+                // Verify branch-creation grants and limits before either a first dry run
+                // or a committing write so both see the same admission contract.
+                self.check_can_create_scratch_branch(&main_ds, &plan.branch)?;
+                if dry_run {
+                    main_ds.clone()
+                } else {
+                    let qb = super::memory::policy::ensure_queue_branch(
+                        self.server,
+                        self.call,
+                        &main_ds,
+                        &plan.branch,
+                        plan.note.clone(),
+                        &plan.queue,
+                    )?;
+                    if qb.created {
+                        cleanup_guard = Some(CreatedQueueCleanup {
+                            main: main_ds.clone(),
+                            branch: plan.branch.clone(),
+                            id: qb.id,
+                            armed: true,
+                        });
+                    }
+                    queue_binding = Some(super::memory::policy::QueueBinding {
+                        main: main_ds.clone(),
+                        branch: plan.branch.clone(),
+                        id: qb.id,
+                        creator: self.call.principal.id(),
+                        queue: plan.queue.clone(),
+                    });
+                    self.server
+                        .state
+                        .branch_dataset_by_id(&main_ds, &plan.branch, qb.id)
+                        .map_err(|e| ctx.engine(e))?
+                }
+            }
+        } else {
+            main_ds.clone()
+        };
         opts.write = sparkles::guard::WriteOptions {
             bypass_validation: false,
             deadline: Some(deadline),
@@ -199,11 +321,13 @@ impl Tools<'_> {
             cancellation: None,
             report_limit: None,
             message: message.clone(),
-            author: crate::http::author(&self.call.principal),
+            author: crate::http::author(&auth_call.principal),
             precondition: a.if_head.map(if_head),
             no_wait: false,
-            preview_as_new_branch: false,
-            before_publish: None,
+            preview_as_new_branch: dry_run && plan.is_some() && !branch_existed,
+            before_publish: queue_binding
+                .as_ref()
+                .map(super::memory::policy::QueueBinding::publish_hook),
             graphs: opts.graphs.clone(),
             dry_run: dry_run.then_some(sparkles::preview::DryRun {
                 changes,
@@ -226,22 +350,33 @@ impl Tools<'_> {
             e => ctx.engine(e),
         };
         let elapsed = || (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+        let attach_dry_plan = |mut doc: Value| {
+            if let Some(plan) = &plan {
+                doc["notice"] = json!(plan.notice_dry_run);
+                doc["reviewRequired"] = json!(true);
+                doc["reviewBranch"] = json!(plan.branch);
+                if branch_existed {
+                    doc["branch"] = json!(plan.branch);
+                }
+            }
+            doc
+        };
         // (receipt, inserted, deleted, the patch's own counts)
         let (receipt, inserted, deleted, patch) = if is_patch {
             let po = PatchOptions {
                 write: opts.write.clone(),
                 binary: false,
             };
-            match ds.store.apply_patch(text.as_bytes(), &po) {
+            match target_ds.store.apply_patch(text.as_bytes(), &po) {
                 Err(sparkles::Error::DryRun(p)) => {
-                    return Ok(Outcome::Structured(preview_json(
-                        &ds.name,
+                    return Ok(Outcome::Structured(attach_dry_plan(preview_json(
+                        &target_ds.name,
                         &p,
                         &prefixes,
                         restricted,
                         changes,
                         elapsed(),
-                    )));
+                    ))));
                 }
                 Err(e) => return Err(refused(e)),
                 Ok(o) => {
@@ -256,16 +391,21 @@ impl Tools<'_> {
                 }
             }
         } else {
-            match sparkles::sparql::update::update_as(&ds.store, text, &opts, CommitKind::Update) {
+            match sparkles::sparql::update::update_as(
+                &target_ds.store,
+                text,
+                &opts,
+                CommitKind::Update,
+            ) {
                 Err(sparkles::Error::DryRun(p)) => {
-                    return Ok(Outcome::Structured(preview_json(
-                        &ds.name,
+                    return Ok(Outcome::Structured(attach_dry_plan(preview_json(
+                        &target_ds.name,
                         &p,
                         &prefixes,
                         restricted,
                         changes,
                         elapsed(),
-                    )));
+                    ))));
                 }
                 Err(e) => return Err(refused(e)),
                 Ok(stats) => {
@@ -276,8 +416,11 @@ impl Tools<'_> {
                 }
             }
         };
+        if let Some(guard) = &mut cleanup_guard {
+            guard.armed = false;
+        }
         let mut out = write_outcome(
-            &ds.name,
+            &target_ds.name,
             &receipt,
             inserted,
             deleted,
@@ -287,6 +430,12 @@ impl Tools<'_> {
         );
         if let Some(counts) = patch {
             out["patch"] = counts;
+        }
+        if let Some(plan) = &plan {
+            out["branch"] = json!(plan.branch);
+            out["notice"] = json!(plan.notice_commit);
+            out["reviewRequired"] = json!(true);
+            out["reviewBranch"] = json!(plan.branch);
         }
         Ok(Outcome::Structured(out))
     }

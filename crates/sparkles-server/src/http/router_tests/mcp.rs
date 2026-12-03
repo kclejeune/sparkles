@@ -10,6 +10,8 @@ use axum::http::HeaderMap;
 use clap::Parser;
 use serde_json::json;
 
+#[cfg(all(feature = "auth", feature = "shacl", feature = "ontology"))]
+mod demo21;
 #[cfg(feature = "auth")]
 mod evidence;
 mod ingest;
@@ -866,11 +868,18 @@ async fn a28_resources_and_prompts() {
         .iter()
         .map(|r| r["uri"].as_str().unwrap())
         .collect();
-    assert_eq!(uris, ["sparkles://t/prefixes", "sparkles://t/schema"]);
+    assert_eq!(
+        uris,
+        [
+            "sparkles://t/branches",
+            "sparkles://t/prefixes",
+            "sparkles://t/schema"
+        ]
+    );
     assert_eq!(list["cacheScope"], "private");
     let r = modern(&s.app, "resources/templates/list", json!({}), &[]).await;
     let templates = r.rpc()["result"]["resourceTemplates"].clone();
-    assert_eq!(templates.as_array().unwrap().len(), 5, "{templates}");
+    assert_eq!(templates.as_array().unwrap().len(), 8, "{templates}");
     // the schema resource is the describe_schema summary
     let r = modern(
         &s.app,
@@ -1028,14 +1037,16 @@ async fn a24_disconnect_cancels_the_call() {
             tool(
                 &app,
                 "sparql_query",
-                json!({"query": "SELECT ?a ?b WHERE { ?a ex:v ?x . ?b ex:v ?y }", "timeoutSeconds": 30}),
+                json!({"query": "SELECT ?a ?b WHERE { ?a ex:v ?x . ?b ex:v ?y . FILTER(SHA256(STR(?x + ?y)) = \"none\") }", "timeoutSeconds": 30}),
                 &[],
             )
             .await
         })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!slow.is_finished(), "the query is running");
+    if slow.is_finished() {
+        panic!("the query is running, got: {:?}", slow.await);
+    }
     slow.abort();
     let t = std::time::Instant::now();
     let r = tool(&app, "sparql_query", json!({"query": "ASK {}"}), &[]).await;
@@ -1154,9 +1165,9 @@ mod auth {
             !text.contains("secret,") && !text.contains(", secret"),
             "{text}"
         );
-        // resources and prompts follow the same rules
+        // resources and prompts follow the same rules (public yields branches, prefixes, schema)
         let r = modern(&s.app, "resources/list", json!({}), &[]).await;
-        assert_eq!(r.rpc()["result"]["resources"].as_array().unwrap().len(), 2);
+        assert_eq!(r.rpc()["result"]["resources"].as_array().unwrap().len(), 3);
         let r = modern(
             &s.app,
             "resources/read",

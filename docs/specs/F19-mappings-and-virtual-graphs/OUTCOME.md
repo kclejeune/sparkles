@@ -27,7 +27,7 @@ built except the PostgreSQL and DuckDB sources, the UI's Mappings page and runs 
 become tasks, which are roadmap items 230, 233 and 234. Phase 2, the virtual graphs, is
 roadmap item 43.
 
-* **Engine.** `crates/sparkles-core/src/mapping/` holds the model of §3.1 (`model.rs`),
+* **Engine.** `crates/sparkles-mapping/src/mapping/` holds the model of §3.1 (`model.rs`),
   the R2RML, rml.io and RML-Core reader (`rdf.rs`), the YARRRML translator
   (`yarrrml.rs`, over `yaml-rust2`), R2RML string templates with the IRI-safe encoding
   and RML-Core's URI-safe one (`template.rs`), a JSONPath subset of RFC 9535
@@ -92,7 +92,7 @@ roadmap item 43.
   itself.
 * **CSVW conformance.** `testsuite/csvw/` holds the 270 RDF tests of the W3C CSVW test
   suite at commit b3f461db0e86a68c019bc1f912e86f3555907e34, and
-  `crates/sparkles-core/tests/csvw_conformance.rs` runs them in minimal and standard
+  `crates/sparkles-mapping/tests/csvw_conformance.rs` runs them in minimal and standard
   mode with `mise run test:csvw`. All 270 pass, which include 136 tests that expect warnings and 58 negative tests.
   The harness locates metadata by the suite's rules and reads it leniently, and it
   checks that a test that expects warnings reports some and that the others report none.
@@ -191,7 +191,7 @@ Tests and conformance:
   which compare as strings, and RMLTC0030b to RMLTC0030f pass. A join with an expression
   map runs in memory, and the `rml:UnsafeIRI` term type inserts template values as they
   are and refuses a result that is not a valid IRI.
-* `crates/sparkles-core/src/mapping/tests.rs` covers A1 to A6 on SQLite, CSV, JSON and
+* `crates/sparkles-mapping/src/mapping/tests.rs` covers A1 to A6 on SQLite, CSV, JSON and
   Parquet, conversion round trips, refusals, functions and a 200,000-row run that
   streams. `tabular/tests.rs` covers A7 to A9. `tests/cli_map.rs` runs the command line,
   `http/router_tests/mappings.rs` covers the routes, A11 and the `connections` kind, and

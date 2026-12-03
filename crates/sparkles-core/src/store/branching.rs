@@ -209,9 +209,10 @@ pub(crate) struct TableFile {
     /// format 1 would remove, 3 while a scratch branch is kept from expiry, which an
     /// older build that reads format 2 would expire, 4 while a branch requires gate
     /// suites, which an older build would not enforce, 5 while a `git/<remote>/<ref>`
-    /// tracking branch exists, whose name older builds refuse, and 6 while a branch
-    /// takes merges only through approved change requests, which an older build would
-    /// not enforce either (see [`TableFile::stamped_format`])
+    /// tracking branch exists, whose name older builds refuse, 6 while a branch takes
+    /// merges only through approved change requests, which an older build would not
+    /// enforce either, and 7 while any scratch branch carries a `sharedWith` handoff
+    /// list (C33) (see [`TableFile::stamped_format`])
     pub format: u32,
     pub dataset_id: uuid::Uuid,
     pub next_ordinal: u32,
@@ -253,10 +254,18 @@ impl TableFile {
         let kept = self
             .branches
             .iter()
+            .chain(&self.retired)
             .any(|e| e.scratch.as_ref().is_some_and(|s| s.keep));
         let has_requests =
             self.main.change_requests || self.branches.iter().any(|e| e.change_requests);
-        if has_requests {
+        let has_v7 = self.branches.iter().chain(&self.retired).any(|e| {
+            e.scratch
+                .as_ref()
+                .is_some_and(branch::Scratch::uses_format_7)
+        });
+        if has_v7 {
+            7
+        } else if has_requests {
             6
         } else if tracking {
             5
@@ -811,6 +820,11 @@ pub struct BranchSet {
     cache: Arc<BlockCache>,
     quota: Arc<quota::Quota>,
     pub(super) table: Arc<Mutex<TableFile>>,
+    /// Serializes branch metadata mutations (scratch handoffs, revocations, renames,
+    /// deletions) against commit publication hooks (`before_publish` + publish).
+    /// Lock order: `holds.publishing` -> `store.writer` -> `holds.state` ->
+    /// `metadata_publish_gate` -> `table`.
+    pub(super) metadata_publish_gate: Arc<parking_lot::RwLock<()>>,
     // A fork may have captured a base that retention no longer lists. Reconciliation
     // excludes in-flight captures while releasing holds based on retained history.
     forks: Arc<parking_lot::RwLock<()>>,
@@ -928,6 +942,7 @@ impl BranchSet {
             cache,
             quota,
             table: Arc::new(Mutex::new(TableFile::new(dataset_id))),
+            metadata_publish_gate: Arc::new(parking_lot::RwLock::new(())),
             forks: Arc::default(),
             stores: Default::default(),
             openings: Default::default(),
@@ -1064,6 +1079,7 @@ impl BranchSet {
             cache,
             quota,
             table: Arc::new(Mutex::new(table)),
+            metadata_publish_gate: Arc::new(parking_lot::RwLock::new(())),
             forks: Arc::default(),
             stores: Default::default(),
             openings: Default::default(),
@@ -1400,6 +1416,15 @@ impl BranchSet {
         self.upstream_in(&self.table.lock(), id)
     }
 
+    fn upstream_of_until(
+        &self,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<uuid::Uuid>> {
+        let t = crate::budgeted::Control::lock(o, &self.table)?;
+        Ok(self.upstream_in(&t, id))
+    }
+
     // Resolve against the caller's locked table so rename checks exactly the entry
     // and upstream whose metadata it is about to publish.
     fn upstream_in(&self, t: &TableFile, id: uuid::Uuid) -> Option<uuid::Uuid> {
@@ -1424,6 +1449,13 @@ impl BranchSet {
             .ok_or_else(|| branch::no_such_branch(name))
     }
 
+    fn entry_until(&self, name: &str, o: &crate::guard::WriteOptions) -> Result<Entry> {
+        crate::budgeted::Control::lock(o, &self.table)?
+            .by_name(name)
+            .cloned()
+            .ok_or_else(|| branch::no_such_branch(name))
+    }
+
     /// The starting point of branch `id` (`None` for `main` and unknown branches).
     fn start_of(&self, t: &TableFile, id: uuid::Uuid) -> Option<CommitRef> {
         if id == self.dataset_id {
@@ -1442,12 +1474,33 @@ impl BranchSet {
         self.table.lock().by_id(id).map(|e| e.name.clone())
     }
 
+    fn name_of_until(
+        &self,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<String>> {
+        if id == self.dataset_id {
+            return Ok(Some(MAIN.to_string()));
+        }
+        Ok(crate::budgeted::Control::lock(o, &self.table)?
+            .by_id(id)
+            .map(|e| e.name.clone()))
+    }
+
     pub(crate) fn named(&self, c: CommitRef) -> NamedCommitRef {
         NamedCommitRef {
             branch: self.name_of(c.branch_id),
             branch_id: c.branch_id,
             seq: c.seq,
         }
+    }
+
+    fn named_until(&self, c: CommitRef, o: &crate::guard::WriteOptions) -> Result<NamedCommitRef> {
+        Ok(NamedCommitRef {
+            branch: self.name_of_until(c.branch_id, o)?,
+            branch_id: c.branch_id,
+            seq: c.seq,
+        })
     }
 
     /// The branch store whose history serves each of `commits`, which name `main` or a
@@ -1583,6 +1636,24 @@ impl BranchSet {
         Ok(())
     }
 
+    /// Like [`ensure_merges_open`](Self::ensure_merges_open), bounding table locks and
+    /// cold merge-ancestor store opens to `o`'s deadline and cancellation controls.
+    fn ensure_merges_open_until(
+        self: &Arc<Self>,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<()> {
+        o.check()?;
+        if id != self.dataset_id
+            && crate::budgeted::Control::lock(o, &self.table)?
+                .any_by_id(id)
+                .is_some()
+        {
+            self.open_store_until(id, o)?;
+        }
+        Ok(())
+    }
+
     /// The merges branch `id` made, ensuring the branch's store is open so that its
     /// records are known (a record above the head is dropped at open).
     fn merges_of(&self, id: uuid::Uuid) -> Result<Vec<MergeRec>> {
@@ -1590,11 +1661,30 @@ impl BranchSet {
         Ok(self.merges.read().get(&id).cloned().unwrap_or_default())
     }
 
+    fn merges_of_until(
+        self: &Arc<Self>,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Vec<MergeRec>> {
+        self.ensure_merges_open_until(id, o)?;
+        Ok(crate::budgeted::Control::read_lock(o, &self.merges)?
+            .get(&id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_merges_write_for_test(&self) -> impl Drop + '_ {
+        self.merges.write()
+    }
+
     /// The frontiers of commits: for each, the newest own commit of every branch it
     /// descends from.
     pub(crate) fn frontiers(&self, cs: &[CommitRef]) -> Result<Vec<Frontier>> {
         let mut calc = FrontierCalc {
             set: self,
+            set_arc: None,
+            controls: None,
             merges: HashMap::new(),
             memo: HashMap::new(),
         };
@@ -1603,10 +1693,43 @@ impl BranchSet {
             .collect()
     }
 
+    /// Like [`frontiers`](Self::frontiers), bounding cold merge-ancestor opens and table
+    /// locks to `o`'s deadline and cancellation controls.
+    pub(crate) fn frontiers_until(
+        self: &Arc<Self>,
+        cs: &[CommitRef],
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Vec<Frontier>> {
+        let mut calc = FrontierCalc {
+            set: self,
+            set_arc: Some(self),
+            controls: Some(o),
+            merges: HashMap::new(),
+            memo: HashMap::new(),
+        };
+        cs.iter()
+            .map(|c| {
+                let norm = self.normalize_with(*c, o)?;
+                calc.frontier(norm)
+            })
+            .collect()
+    }
+
     /// The merge bases of two commits: the common ancestors that no other common
     /// ancestor descends from.
     pub(crate) fn merge_bases(&self, a: CommitRef, b: CommitRef) -> Result<Vec<CommitRef>> {
         self.merge_bases_of(&[a], b)
+    }
+
+    /// Like [`merge_bases`](Self::merge_bases), bounding cold merge-ancestor opens and
+    /// table locks to `o`'s deadline and cancellation controls.
+    pub(crate) fn merge_bases_until(
+        self: &Arc<Self>,
+        a: CommitRef,
+        b: CommitRef,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Vec<CommitRef>> {
+        self.merge_bases_of_until(&[a], b, o)
     }
 
     /// Best common ancestors of a virtual commit with `parents`, and commit `b`.
@@ -1618,24 +1741,52 @@ impl BranchSet {
     ) -> Result<Vec<CommitRef>> {
         let mut calc = FrontierCalc {
             set: self,
+            set_arc: None,
+            controls: None,
             merges: HashMap::new(),
             memo: HashMap::new(),
         };
+        self.merge_bases_with(&mut calc, parents, b)
+    }
+
+    pub(crate) fn merge_bases_of_until(
+        self: &Arc<Self>,
+        parents: &[CommitRef],
+        b: CommitRef,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Vec<CommitRef>> {
+        let mut calc = FrontierCalc {
+            set: self,
+            set_arc: Some(self),
+            controls: Some(o),
+            merges: HashMap::new(),
+            memo: HashMap::new(),
+        };
+        self.merge_bases_with(&mut calc, parents, b)
+    }
+
+    fn merge_bases_with(
+        &self,
+        calc: &mut FrontierCalc<'_>,
+        parents: &[CommitRef],
+        b: CommitRef,
+    ) -> Result<Vec<CommitRef>> {
         let mut fa = Frontier::new();
         for a in parents {
-            for (id, seq) in calc.frontier(self.normalize(*a))? {
+            let norm = calc.normalize(*a)?;
+            for (id, seq) in calc.frontier(norm)? {
                 let current = fa.entry(id).or_insert(0);
                 *current = (*current).max(seq);
             }
         }
-        let fb = calc.frontier(self.normalize(b))?;
+        let fb = calc.frontier(calc.normalize(b)?)?;
         let mut cands: Vec<CommitRef> = Vec::new();
         for (id, va) in fa.iter() {
             if let Some(vb) = fb.get(id) {
-                let c = self.normalize(CommitRef {
+                let c = calc.normalize(CommitRef {
                     branch_id: *id,
                     seq: (*va).min(*vb),
-                });
+                })?;
                 if !cands.contains(&c) {
                     cands.push(c);
                 }
@@ -1647,6 +1798,11 @@ impl BranchSet {
         }
         let mut bases = Vec::new();
         for (i, c) in cands.iter().enumerate() {
+            if let Some(o) = calc.controls
+                && i.is_multiple_of(256)
+            {
+                o.check()?;
+            }
             let dominated = cands.iter().enumerate().any(|(j, d)| {
                 j != i && d != c && fronts[j].get(&c.branch_id).is_some_and(|v| *v >= c.seq)
             });
@@ -1659,16 +1815,24 @@ impl BranchSet {
     }
 
     /// Own commits of `a` that `b` does not descend from, counted over every branch of
-    /// `a`'s frontier.
-    pub(crate) fn ahead(&self, fa: &Frontier, fb: &Frontier) -> u64 {
-        let t = self.table.lock();
+    /// `a`'s frontier, waiting for the branch table under `o`.
+    fn ahead_until(
+        &self,
+        fa: &Frontier,
+        fb: &Frontier,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<u64> {
+        let t = crate::budgeted::Control::lock(o, &self.table)?;
         let mut n = 0;
-        for (id, va) in fa {
+        for (i, (id, va)) in fa.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                o.check()?;
+            }
             let floor = self.start_of(&t, *id).map_or(0, |f| f.seq);
             let seen = fb.get(id).copied().unwrap_or(0).max(floor);
             n += va.saturating_sub(seen);
         }
-        n
+        Ok(n)
     }
 }
 
@@ -1701,14 +1865,29 @@ pub(crate) type Frontier = Map<uuid::Uuid, u64>;
 /// point and its first `i` merges contribute.
 struct FrontierCalc<'a> {
     set: &'a BranchSet,
+    set_arc: Option<&'a Arc<BranchSet>>,
+    controls: Option<&'a crate::guard::WriteOptions>,
     merges: HashMap<uuid::Uuid, Vec<MergeRec>>,
     memo: HashMap<(uuid::Uuid, usize), Arc<Frontier>>,
 }
 
 impl FrontierCalc<'_> {
+    fn normalize(&self, c: CommitRef) -> Result<CommitRef> {
+        match self.controls {
+            Some(o) => self.set.normalize_with(c, o),
+            None => Ok(self.set.normalize(c)),
+        }
+    }
+
     fn merges(&mut self, id: uuid::Uuid) -> Result<&Vec<MergeRec>> {
+        if let Some(o) = self.controls {
+            o.check()?;
+        }
         if !self.merges.contains_key(&id) {
-            let m = self.set.merges_of(id)?;
+            let m = match (self.set_arc, self.controls) {
+                (Some(arc), Some(o)) => arc.merges_of_until(id, o)?,
+                _ => self.set.merges_of(id)?,
+            };
             self.merges.insert(id, m);
         }
         Ok(&self.merges[&id])
@@ -1735,6 +1914,11 @@ impl FrontierCalc<'_> {
         let mut steps = 0u64;
         while let Some(&(b, i)) = stack.last() {
             steps += 1;
+            if let Some(o) = self.controls
+                && steps.is_multiple_of(256)
+            {
+                o.check()?;
+            }
             if steps > 50_000_000 {
                 return Err(Error::Corrupt(
                     "the merge records of the dataset's branches form a cycle".into(),
@@ -1745,9 +1929,15 @@ impl FrontierCalc<'_> {
                 continue;
             }
             if i == 0 {
-                let from = {
-                    let t = self.set.table.lock();
-                    self.set.start_of(&t, b)
+                let from = match self.controls {
+                    Some(o) => {
+                        let t = crate::budgeted::Control::lock(o, &self.set.table)?;
+                        self.set.start_of(&t, b)
+                    }
+                    None => {
+                        let t = self.set.table.lock();
+                        self.set.start_of(&t, b)
+                    }
                 };
                 match from {
                     None => {
@@ -1755,7 +1945,7 @@ impl FrontierCalc<'_> {
                         stack.pop();
                     }
                     Some(f) => {
-                        let f = self.set.normalize(f);
+                        let f = self.normalize(f)?;
                         let k = self.key_of(f)?;
                         match self.memo.get(&k) {
                             Some(cf) => {
@@ -1770,7 +1960,8 @@ impl FrontierCalc<'_> {
                 }
                 continue;
             }
-            let src = self.set.normalize(self.merges(b)?[i - 1].source);
+            let src_raw = self.merges(b)?[i - 1].source;
+            let src = self.normalize(src_raw)?;
             let k = self.key_of(src)?;
             let prev = self.memo.get(&(b, i - 1)).cloned();
             let other = self.memo.get(&k).cloned();
@@ -2132,6 +2323,28 @@ impl Store {
         Ok(BranchStore::Other(set.open_store(id)?))
     }
 
+    /// The store of branch `name` (`main` for the dataset itself), bounding table
+    /// resolution and cold branch opens to `o`'s deadline and cancellation controls.
+    pub fn branch_until(
+        &self,
+        name: &str,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<BranchStore<'_>> {
+        o.check()?;
+        if name == MAIN {
+            return Ok(BranchStore::Main(self));
+        }
+        let set = self.owned_set()?;
+        let id = {
+            let t = crate::budgeted::Control::lock(o, &set.table)?;
+            t.by_name(name)
+                .ok_or_else(|| branch::no_such_branch(name))?
+                .id
+        };
+        let store = set.open_store_until(id, o)?;
+        Ok(BranchStore::Other(store))
+    }
+
     /// The store of listed branch `id` (`main` for the dataset id), bounding table
     /// resolution and cold branch opens to `o`'s deadline and cancellation controls.
     /// Returns `None` when `id` is not a listed branch.
@@ -2404,18 +2617,63 @@ impl Store {
 
     /// Every branch, `main` first, then by name.
     pub fn branches(&self) -> Result<Vec<BranchInfo>> {
+        self.branches_until(&Default::default())
+    }
+
+    /// Like [`branches`](Self::branches), honoring cancellation and deadline controls
+    /// while waiting for branch writers, branch tables, and cold branch opens.
+    pub fn branches_until(&self, o: &crate::guard::WriteOptions) -> Result<Vec<BranchInfo>> {
+        o.check()?;
         let set = self.owned_set()?;
-        let mut names: Vec<String> = set
-            .table
-            .lock()
+        let mut names: Vec<String> = crate::budgeted::Control::lock(o, &set.table)?
             .branches
             .iter()
             .map(|e| e.name.clone())
             .collect();
         names.sort();
-        let mut out = vec![self.branch_info(MAIN)?];
+        let mut out = vec![self.branch_info_until(MAIN, o)?];
         for n in names {
-            match self.branch_info(&n) {
+            o.check()?;
+            match self.branch_info_until(&n, o) {
+                Ok(i) => out.push(i),
+                Err(e) if matches!(&e, Error::Branch(b) if b.code == "no-such-branch") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Like [`branches_until`](Self::branches_until), inspecting only non-`main` branches
+    /// for which `keep(name, scratch)` returns `true` under the branch table before opening
+    /// any branch store.
+    pub fn branches_matching_until<F>(
+        &self,
+        o: &crate::guard::WriteOptions,
+        mut keep: F,
+    ) -> Result<Vec<BranchInfo>>
+    where
+        F: FnMut(&str, Option<&crate::branch::Scratch>) -> bool,
+    {
+        o.check()?;
+        let set = self.owned_set()?;
+        let mut names: Vec<String> = {
+            let table = crate::budgeted::Control::lock(o, &set.table)?;
+            let mut matched = Vec::new();
+            for (i, e) in table.branches.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    o.check()?;
+                }
+                if keep(&e.name, e.scratch.as_ref()) {
+                    matched.push(e.name.clone());
+                }
+            }
+            matched
+        };
+        names.sort();
+        let mut out = Vec::with_capacity(names.len());
+        for n in names {
+            o.check()?;
+            match self.branch_info_until(&n, o) {
                 Ok(i) => out.push(i),
                 Err(e) if matches!(&e, Error::Branch(b) if b.code == "no-such-branch") => {}
                 Err(e) => return Err(e),
@@ -2432,6 +2690,27 @@ impl Store {
         } else {
             set.stores
                 .lock()
+                .get(&id)
+                .is_some_and(|store| crate::sparql::extensions::owns_writer(store))
+        };
+        if held {
+            return Err(Error::Conflict(
+                "branch operation would wait for this thread's open write transaction".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_branch_writer_until(
+        &self,
+        set: &BranchSet,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<()> {
+        let held = if id == self.dataset_id() {
+            crate::sparql::extensions::owns_writer(self)
+        } else {
+            crate::budgeted::Control::lock(o, &set.stores)?
                 .get(&id)
                 .is_some_and(|store| crate::sparql::extensions::owns_writer(store))
         };
@@ -2461,17 +2740,48 @@ impl Store {
         Ok(())
     }
 
+    fn check_branch_info_writers_until(
+        &self,
+        set: &BranchSet,
+        name: &str,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<()> {
+        if name == MAIN {
+            return self.check_branch_writer_until(set, self.dataset_id(), o);
+        }
+        let entry = set.entry_until(name, o)?;
+        if crate::budgeted::Control::lock(o, &set.broken)?.contains(&entry.id) {
+            return Ok(());
+        }
+        self.check_branch_writer_until(set, entry.id, o)?;
+        if let Some(upstream) = set.upstream_of_until(entry.id, o)? {
+            self.check_branch_writer_until(set, upstream, o)?;
+        }
+        Ok(())
+    }
+
     /// One branch. Refuses with a conflict if its head or its upstream's head
     /// needs a write transaction held by this thread.
     pub fn branch_info(&self, name: &str) -> Result<BranchInfo> {
+        self.branch_info_until(name, &Default::default())
+    }
+
+    /// Like [`branch_info`](Self::branch_info), honoring cancellation and deadline
+    /// controls while waiting for branch writers, branch tables, and cold branch opens.
+    pub fn branch_info_until(
+        &self,
+        name: &str,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<BranchInfo> {
+        o.check()?;
         let set = self.owned_set()?;
-        self.check_branch_info_writers(set, name)?;
+        self.check_branch_info_writers_until(set, name, o)?;
         if name == MAIN {
             // Copy the table's fields and release it before the writer, catalog and
             // disk reads below: the history collector takes the writer and then the
             // table, so waiting for the writer under the table can deadlock with it.
             let (protected, note, change_requests) = {
-                let t = set.table.lock();
+                let t = crate::budgeted::Control::lock(o, &set.table)?;
                 (
                     t.main.protected,
                     t.main.note.clone(),
@@ -2485,7 +2795,7 @@ impl Store {
                 name: MAIN.into(),
                 id: self.dataset_id(),
                 ordinal: 0,
-                head: Some(self.head_commit()),
+                head: Some(self.head_commit_until(o)?),
                 from: None,
                 upstream: None,
                 merge_base: None,
@@ -2507,16 +2817,19 @@ impl Store {
                 scratch: None,
             });
         }
-        let e = set.entry(name)?;
-        let upstream_id = set.upstream_of(e.id);
-        let upstream_name = upstream_id.and_then(|u| set.name_of(u));
+        let e = set.entry_until(name, o)?;
+        let upstream_id = set.upstream_of_until(e.id, o)?;
+        let upstream_name = match upstream_id {
+            Some(u) => set.name_of_until(u, o)?,
+            None => None,
+        };
         let created_ms = commit::parse_rfc3339_ms(&e.created).unwrap_or(0);
         let mut info = BranchInfo {
             name: e.name.clone(),
             id: e.id,
             ordinal: e.ordinal,
             head: None,
-            from: Some(set.named(e.from.into())),
+            from: Some(set.named_until(e.from.into(), o)?),
             upstream: upstream_name.clone(),
             merge_base: None,
             ahead: 0,
@@ -2535,14 +2848,14 @@ impl Store {
                 held_bytes: 0,
                 generation: String::new(),
             },
-            broken: set.broken.lock().contains(&e.id),
+            broken: crate::budgeted::Control::lock(o, &set.broken)?.contains(&e.id),
             scratch: e.scratch.clone(),
         };
         if info.broken {
             return Ok(info);
         }
-        let store = set.open_store(e.id)?;
-        let head = store.head_commit();
+        let store = set.open_store_until(e.id, o)?;
+        let head = store.head_commit_until(o)?;
         info.head = Some(head);
         info.storage.generation = store.snapshot().generation.name.clone();
         info.storage.held_bytes = e
@@ -2568,7 +2881,7 @@ impl Store {
             .sum();
         // relative to the upstream, if it still exists
         if let Some(up) = &upstream_name {
-            let up_head = self.branch(up)?.head_commit().seq;
+            let up_head = self.branch_until(up, o)?.head_commit_until(o)?.seq;
             let me = CommitRef {
                 branch_id: e.id,
                 seq: head.seq,
@@ -2577,10 +2890,14 @@ impl Store {
                 branch_id: upstream_id.unwrap_or(e.from.branch_id),
                 seq: up_head,
             };
-            let f = set.frontiers(&[me, them])?;
-            info.ahead = set.ahead(&f[0], &f[1]);
-            info.behind = set.ahead(&f[1], &f[0]);
-            info.merge_base = set.merge_bases(me, them)?.first().map(|c| set.named(*c));
+            let f = set.frontiers_until(&[me, them], o)?;
+            info.ahead = set.ahead_until(&f[0], &f[1], o)?;
+            info.behind = set.ahead_until(&f[1], &f[0], o)?;
+            info.merge_base = set
+                .merge_bases_until(me, them, o)?
+                .first()
+                .map(|c| set.named_until(*c, o))
+                .transpose()?;
         }
         Ok(info)
     }
@@ -2637,11 +2954,38 @@ impl Store {
     /// requires gate suites stays protected until its requirement is removed, since its
     /// gate checks merges only.
     pub fn set_branch_protected(&self, name: &str, on: bool) -> Result<BranchInfo> {
+        self.set_branch_protected_checked(name, None, on)
+    }
+
+    fn set_branch_protected_checked(
+        &self,
+        name: &str,
+        expected_id: Option<uuid::Uuid>,
+        on: bool,
+    ) -> Result<BranchInfo> {
         self.try_update_entry(name, |m, e| {
-            let (protected, suites, requests) = match e {
-                Some(e) => (&mut e.protected, &e.required_suites, e.change_requests),
-                None => (&mut m.protected, &m.required_suites, m.change_requests),
+            let (id, protected, suites, requests) = match e {
+                Some(e) => (
+                    e.id,
+                    &mut e.protected,
+                    &e.required_suites,
+                    e.change_requests,
+                ),
+                None => (
+                    self.dataset_id(),
+                    &mut m.protected,
+                    &m.required_suites,
+                    m.change_requests,
+                ),
             };
+            if let Some(want) = expected_id
+                && id != want
+            {
+                return Err(branch::conflict(
+                    "branch-changed",
+                    format!("branch {name} changed before update; check it and retry"),
+                ));
+            }
             if !on && requests {
                 return Err(branch::conflict(
                     "change-requests-required",
@@ -3020,12 +3364,125 @@ impl Store {
         if name == MAIN {
             return Err(branch::invalid_branch("main cannot be a scratch branch"));
         }
-        self.update_entry(name, |_, e| {
-            if let Some(e) = e {
-                e.scratch = scratch.clone();
+        {
+            let _gate = self.owned_set()?.metadata_publish_gate.write();
+            self.update_entry(name, |_, e| {
+                if let Some(e) = e {
+                    e.scratch = scratch.clone();
+                }
+            })?;
+        }
+        self.branch_info(name)
+    }
+
+    /// The live scratch mark of branch `id` (`Ok(None)` when no live branch has `id`).
+    /// Takes only the branch table lock, so it is safe to call from a target writer's
+    /// `before_publish` hook.
+    pub fn branch_scratch_by_id(&self, id: uuid::Uuid) -> Result<Option<Option<branch::Scratch>>> {
+        Ok(self
+            .branch_name_and_scratch_by_id(id)?
+            .map(|(_, scratch)| scratch))
+    }
+
+    /// The live branch name and scratch mark of branch `id` (`Ok(None)` when no live
+    /// branch has `id`). For `main` (`id == self.dataset_id`), returns `Ok(Some(("main", None)))`.
+    /// Takes only the branch table lock, so it is safe to call from a target writer's
+    /// `before_publish` hook (under `metadata_publish_gate.read()`).
+    pub fn branch_name_and_scratch_by_id(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<Option<(String, Option<branch::Scratch>)>> {
+        if id == self.dataset_id() {
+            return Ok(Some((MAIN.to_string(), None)));
+        }
+        let set = self.owned_set()?;
+        let t = set.table.lock();
+        Ok(t.by_id(id).map(|e| (e.name.clone(), e.scratch.clone())))
+    }
+
+    /// Update the scratch mark (and optionally the note) of branch `name` atomically
+    /// under `metadata_publish_gate` and the branch table lock, only while `name` still
+    /// resolves to `expected_id`.
+    pub fn update_branch_scratch_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        note: Option<Option<String>>,
+        f: impl Fn(&mut Option<branch::Scratch>) -> Result<()>,
+    ) -> Result<BranchInfo> {
+        if name == MAIN {
+            return Err(branch::invalid_branch("main cannot be a scratch branch"));
+        }
+        if let Some(Some(n)) = &note
+            && n.len() > 1024
+        {
+            return Err(branch::invalid_branch("the note is longer than 1024 bytes"));
+        }
+        {
+            let _gate = self.owned_set()?.metadata_publish_gate.write();
+            self.try_update_entry(name, |_, e| {
+                let e = e.ok_or_else(|| branch::no_such_branch(name))?;
+                if e.id != expected_id {
+                    return Err(branch::conflict(
+                        "branch-changed",
+                        format!("branch {name} changed before update; check it and retry"),
+                    ));
+                }
+                f(&mut e.scratch)?;
+                if let Some(n) = &note {
+                    e.note = n.clone();
+                }
+                Ok(())
+            })?;
+        }
+        self.branch_info(name)
+    }
+
+    /// Change the note of branch `name`, refusing if `name` no longer resolves to
+    /// `expected_id`.
+    pub fn set_branch_note_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        note: Option<String>,
+    ) -> Result<BranchInfo> {
+        if note.as_ref().is_some_and(|n| n.len() > 1024) {
+            return Err(branch::invalid_branch("the note is longer than 1024 bytes"));
+        }
+        self.try_update_entry(name, |m, e| match e {
+            Some(e) => {
+                if e.id != expected_id {
+                    return Err(branch::conflict(
+                        "branch-changed",
+                        format!("branch {name} changed before update; check it and retry"),
+                    ));
+                }
+                e.note = note.clone();
+                Ok(())
+            }
+            None => {
+                if self.dataset_id() != expected_id {
+                    return Err(branch::conflict(
+                        "branch-changed",
+                        format!("branch {name} changed before update; check it and retry"),
+                    ));
+                }
+                m.note = note.clone();
+                Ok(())
             }
         })?;
         self.branch_info(name)
+    }
+
+    /// Change `protected` on branch `name`, refusing if `name` no longer resolves to
+    /// `expected_id`.
+    pub fn set_branch_protected_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        on: bool,
+    ) -> Result<BranchInfo> {
+        self.set_branch_protected_checked(name, Some(expected_id), on)
     }
 
     fn update_entry(
@@ -3168,6 +3625,7 @@ impl Store {
             }
         }
         let up = self.branch(&o.from)?;
+        let source_id = up.dataset_id();
         let id = uuid::Uuid::new_v4();
         // under the upstream's writer lock: the starting commit, where it ends in the
         // log, the delta vocabulary's length, and the holds (in memory first)
@@ -3194,12 +3652,69 @@ impl Store {
             }
         };
         let build = start.segments.len() > self.opts.max_branch_depth;
+        self.failpoint("branch-create-before-table-insert");
+        // Serialize with `open_store`: the entry enters the table before its directory is
+        // renamed into place so `refresh_holds` protects upstream generations immediately,
+        // and a concurrent reader must not open (or create) `branches/<id>` in that window.
+        let opening = set.opening.lock();
         let entry = {
             let mut t = set.table.lock();
             if t.by_name(name).is_some() {
                 return Err(branch::conflict(
                     "branch-exists",
                     format!("branch {name} exists"),
+                ));
+            }
+            // Coordinate with concurrent deletion: if the source branch or any segment
+            // owner captured above was deleted before this fork registered its dependency,
+            // refuse before publishing a dangling `from` or `holds` reference.
+            if o.from != MAIN {
+                match t.by_name(&o.from) {
+                    Some(b) if b.id == source_id => {}
+                    None => return Err(branch::no_such_branch(&o.from)),
+                    Some(_) => {
+                        return Err(branch::conflict(
+                            "branch-changed",
+                            format!("branch {} changed during fork; retry", o.from),
+                        ));
+                    }
+                }
+            }
+            if up_store.dataset_id() != self.dataset_id()
+                && t.any_by_id(up_store.dataset_id()).is_none()
+            {
+                return Err(branch::conflict(
+                    "branch-changed",
+                    format!("upstream of {} was deleted during fork; retry", o.from),
+                ));
+            }
+            if !build
+                && start
+                    .segments
+                    .iter()
+                    .any(|s| s.branch_id != self.dataset_id() && t.any_by_id(s.branch_id).is_none())
+            {
+                return Err(branch::conflict(
+                    "branch-changed",
+                    format!(
+                        "an ancestor segment of {} was deleted during fork; retry",
+                        o.from
+                    ),
+                ));
+            }
+            if 1 + t.branches.len() >= self.opts.max_branches {
+                return Err(branch::conflict(
+                    "branch-limit",
+                    format!(
+                        "the dataset has reached its limit of {} branches",
+                        self.opts.max_branches
+                    ),
+                ));
+            }
+            if t.next_ordinal > u16::MAX as u32 {
+                return Err(branch::conflict(
+                    "branch-limit",
+                    "the dataset has used all 65,535 branch ordinals",
                 ));
             }
             let ordinal = t.next_ordinal as u16;
@@ -3259,21 +3774,28 @@ impl Store {
             undo(&set);
             return Err(e);
         }
-        // the commit point: the table names the branch
-        let t = set.table.lock().clone();
-        if let Err(e) = write_table(&root, &t) {
-            undo(&set);
-            let _ = std::fs::remove_dir_all(set.branch_root(id));
-            return Err(e);
-        }
+        self.failpoint("branch-create-before-table-write");
+        // the commit point: hold `set.table` across the write so a concurrent metadata
+        // save (such as a handoff or revocation) cannot be overwritten by a stale snapshot
+        let next_ordinal = {
+            let t = set.table.lock();
+            if let Err(e) = write_table(&root, &t) {
+                drop(t);
+                undo(&set);
+                let _ = std::fs::remove_dir_all(set.branch_root(id));
+                return Err(e);
+            }
+            t.next_ordinal
+        };
+        drop(opening);
         self.failpoint("branch-create-committed");
         self.branching
             .next_ordinal
-            .fetch_max(t.next_ordinal as u64, Ordering::Relaxed);
+            .fetch_max(next_ordinal as u64, Ordering::Relaxed);
         for s in set.open_stores() {
             s.branching
                 .next_ordinal
-                .fetch_max(t.next_ordinal as u64, Ordering::Relaxed);
+                .fetch_max(next_ordinal as u64, Ordering::Relaxed);
         }
         drop(up_store);
         tracing::info!(target: "sparkles::store::branching",
@@ -3295,6 +3817,7 @@ impl Store {
         prepare: impl FnOnce(&Store, Arc<Store>) -> Result<F>,
     ) -> Result<BranchInfo> {
         let source = self.branch(&o.from)?;
+        let source_id = source.dataset_id();
         let preparation = super::managed_history::administrative_preparation()?;
         let pair = self.select_branch_configuration(&source, &o.at, &preparation)?;
         let captured_at = pair
@@ -3418,8 +3941,27 @@ impl Store {
         };
         let publish = prepare(&facade_upstream, store.clone())?;
         let mut t = set.table.lock();
-        // another creation may have taken the name or the last slot meanwhile
+        // another creation may have taken the name or the last slot meanwhile, or a
+        // concurrent deletion may have removed the source or snapshot owner
         admit(&t, false)?;
+        if o.from != MAIN {
+            match t.by_name(&o.from) {
+                Some(b) if b.id == source_id => {}
+                None => return Err(branch::no_such_branch(&o.from)),
+                Some(_) => {
+                    return Err(branch::conflict(
+                        "branch-changed",
+                        format!("branch {} changed during fork; retry", o.from),
+                    ));
+                }
+            }
+        }
+        if owner_id != self.dataset_id() && t.any_by_id(owner_id).is_none() {
+            return Err(branch::conflict(
+                "branch-changed",
+                format!("upstream of {} was deleted during fork; retry", o.from),
+            ));
+        }
         let next = next.max(t.next_ordinal);
         t.branches.push(Entry {
             name: name.into(),
@@ -3711,6 +4253,44 @@ impl Store {
     /// `o.release_holds`, which releases those holds durably first (see
     /// [`crate::holds`]).
     pub fn delete_branch_with(&self, name: &str, o: &branch::DeleteOptions) -> Result<()> {
+        self.delete_branch_with_checked_id(name, None, o, false)
+    }
+
+    /// Delete branch `name` only while it still resolves to `expected_id`, refusing with
+    /// `branch-changed` if another branch took the name in the meantime.
+    pub fn delete_branch_with_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        o: &branch::DeleteOptions,
+    ) -> Result<()> {
+        self.delete_branch_with_checked_id(name, Some(expected_id), o, false)
+    }
+
+    /// Delete branch `name` atomically only while it still resolves to `expected_id`, has
+    /// no children or holds, and has not advanced past its initial `from.seq` under its
+    /// own writer lock. Used to clean up freshly created branches after a failed first
+    /// write without racing with a concurrent second write that commits on the branch.
+    pub fn delete_empty_branch_with_id(&self, name: &str, expected_id: uuid::Uuid) -> Result<()> {
+        self.delete_branch_with_checked_id(
+            name,
+            Some(expected_id),
+            &branch::DeleteOptions {
+                force: false,
+                reparent: false,
+                release_holds: false,
+            },
+            true,
+        )
+    }
+
+    fn delete_branch_with_checked_id(
+        &self,
+        name: &str,
+        expected_id: Option<uuid::Uuid>,
+        o: &branch::DeleteOptions,
+        only_if_unadvanced: bool,
+    ) -> Result<()> {
         let _family = self.shared_family(&Default::default())?;
         if name == MAIN {
             return Err(branch::invalid_branch("branch main cannot be deleted"));
@@ -3718,6 +4298,12 @@ impl Store {
         let set = self.owned_set()?.clone();
         let root = set.root.clone();
         let e = set.entry(name)?;
+        if expected_id.is_some_and(|want| e.id != want) {
+            return Err(branch::conflict(
+                "branch-changed",
+                format!("branch {name} changed before deletion; check it and retry"),
+            ));
+        }
         // the branches that start from it or read its files
         let (children, kept) = {
             let t = set.table.lock();
@@ -3748,7 +4334,23 @@ impl Store {
             ));
         }
         self.check_branch_writer(&set, e.id)?;
-        let checked = if !o.force && !set.broken.lock().contains(&e.id) {
+        let checked = if only_if_unadvanced {
+            if set.broken.lock().contains(&e.id) {
+                return Err(branch::conflict(
+                    "unmerged",
+                    format!("branch {name} is broken; refusing empty-branch cleanup"),
+                ));
+            }
+            let store = set.open_store(e.id)?;
+            let head = store.head_commit().seq;
+            if head != e.from.seq {
+                return Err(branch::conflict(
+                    "unmerged",
+                    format!("branch {name} already has commits; refusing empty-branch cleanup"),
+                ));
+            }
+            Some((store, e.from.seq))
+        } else if !o.force && !set.broken.lock().contains(&e.id) {
             let store = set.open_store(e.id)?;
             let head = store.head_commit().seq;
             if head > e.from.seq {
@@ -3779,7 +4381,6 @@ impl Store {
             None
         };
         self.failpoint("branch-delete-head-checked");
-        let retire = !children.is_empty();
         // The source holds that name the branch go first, durably, when the caller
         // releases them. A failure after that leaves the branch without its holds. The
         // holds' lock comes before the table, which a collection takes under its
@@ -3803,6 +4404,7 @@ impl Store {
             None => None,
         };
         let mut holds = self.family.holds.state.lock();
+        let _publish_gate = set.metadata_publish_gate.write();
         // the commit point: the table without the name
         let mut t = set.table.lock();
         if t.by_name(name).is_none_or(|entry| entry.id != e.id) {
@@ -3811,6 +4413,44 @@ impl Store {
                 format!("branch {name} changed during deletion; check it and retry"),
             ));
         }
+        // Recheck live child and file-hold dependencies at the commit point under
+        // `set.table`, so a child forked after the pre-check cannot be orphaned by
+        // tombstoning and removing this branch's directory.
+        let live_children: Vec<String> = t
+            .all()
+            .filter(|c| {
+                c.id != e.id
+                    && (c.from.branch_id == e.id || c.holds.iter().any(|h| h.branch_id == e.id))
+            })
+            .map(|c| c.name.clone())
+            .collect();
+        if !live_children.is_empty() && !o.reparent {
+            return Err(branch::conflict(
+                "has-children",
+                format!(
+                    "branch {} was created from {name} or reads its files; delete it first, or re-parent it",
+                    live_children[0]
+                ),
+            ));
+        }
+        let kept_now = t
+            .all()
+            .filter(|c| c.from.branch_id == e.id)
+            .map(|c| c.from.seq)
+            .max()
+            .unwrap_or(0);
+        if !o.force
+            && !only_if_unadvanced
+            && let Some((_, head)) = &checked
+            && *head > e.from.seq
+            && kept_now < kept
+        {
+            return Err(branch::conflict(
+                "branch-changed",
+                format!("branch {name} children changed during deletion; check it and retry"),
+            ));
+        }
+        let retire = !live_children.is_empty();
         let records = match &*holds {
             crate::holds::HoldsState::Ready(r) => r,
             crate::holds::HoldsState::Unavailable(reason) => {
@@ -3848,7 +4488,11 @@ impl Store {
         let mut next = t.clone();
         next.branches.retain(|b| b.id != e.id);
         if retire {
-            next.retired.push(e.clone());
+            // A retired branch is deleted read-only history for its children; clear its
+            // active scratch/handoff/queue mark so stale handoffs are never retained.
+            let mut retired_entry = e.clone();
+            retired_entry.scratch = None;
+            next.retired.push(retired_entry);
         } else {
             next.deleted.push(Tombstone {
                 name: e.name.clone(),
@@ -3875,6 +4519,7 @@ impl Store {
             writer.poisoned = true;
         }
         drop(t);
+        drop(_publish_gate);
         drop(holds);
         drop(publishing);
         self.failpoint("branch-delete-committed");
@@ -3961,6 +4606,25 @@ impl Store {
     /// open store, and the branches created from it keep it as their upstream. Requests
     /// that name the old name answer `404 no-such-branch` afterwards.
     pub fn rename_branch(&self, name: &str, new: &str) -> Result<BranchInfo> {
+        self.rename_branch_checked_id(name, None, new)
+    }
+
+    /// Rename branch `name` to `new` only while `name` still resolves to `expected_id`.
+    pub fn rename_branch_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        new: &str,
+    ) -> Result<BranchInfo> {
+        self.rename_branch_checked_id(name, Some(expected_id), new)
+    }
+
+    fn rename_branch_checked_id(
+        &self,
+        name: &str,
+        expected_id: Option<uuid::Uuid>,
+        new: &str,
+    ) -> Result<BranchInfo> {
         let _family = self.shared_family(&Default::default())?;
         if name == MAIN {
             return Err(branch::invalid_branch("branch main cannot be renamed"));
@@ -3968,6 +4632,7 @@ impl Store {
         branch::check_name(new, false)?;
         let set = self.owned_set()?.clone();
         let id = {
+            let _publish_gate = set.metadata_publish_gate.write();
             let mut t = set.table.lock();
             if t.by_name(new).is_some() {
                 return Err(branch::conflict(
@@ -3981,6 +4646,12 @@ impl Store {
                 .iter_mut()
                 .find(|e| e.name == name)
                 .ok_or_else(|| branch::no_such_branch(name))?;
+            if expected_id.is_some_and(|want| e.id != want) {
+                return Err(branch::conflict(
+                    "branch-changed",
+                    format!("branch {name} changed before rename; check it and retry"),
+                ));
+            }
             // The returned BranchInfo reads these heads after publication. Refuse
             // this thread's writer before changing metadata, without waiting for
             // another thread's writer or releasing the validated table snapshot.

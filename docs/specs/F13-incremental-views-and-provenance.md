@@ -1573,7 +1573,7 @@ maintained, and `HAVING` follows the aggregates it reads.
   `MIN`, `MAX` and a filter over outer variables inside `EXISTS`.
 
 The ignored test `aggregate_pass_against_recompute` of
-`crates/sparkles-core/tests/incr_bench.rs`, which `mise run bench:incr` runs with the
+`crates/sparkles-incremental/tests/incr_bench.rs`, which `mise run bench:incr` runs with the
 other view tests, measures four such views over the benchmark's people data, and the
 [writes benchmark](../benchmarks/writes/RESULTS.md#aggregates-and-correlated-exists-in-views)
 has its table. On a laptop at 200,000 people, the `MIN` and `MAX`, `HAVING` and

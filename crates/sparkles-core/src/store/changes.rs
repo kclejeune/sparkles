@@ -258,7 +258,13 @@ impl Store {
         Self::check_change_feed_triple_admission(o)?;
         // Bound the upper commit BEFORE checking family evidence admission so raw log
         // reads remain bounded to commits <= `head.seq` if Evidence enables concurrently.
-        let head = self.head_commit();
+        let wo = crate::guard::WriteOptions {
+            cancel: o.cancel.clone(),
+            deadline: o.deadline,
+            ..Default::default()
+        };
+        let head = self.head_commit_until(&wo)?;
+        self.failpoint("changes-after-head");
         self.check_change_feed_evidence_admission(o)?;
         if after > head.seq {
             return Err(Error::NotFound(format!(
@@ -282,7 +288,7 @@ impl Store {
             });
         }
         let meta = |seq: u64| {
-            self.commit(seq)
+            self.commit_until(seq, &wo)?
                 .ok_or_else(|| Error::NotFound(format!("commit {seq} is not in the catalog")))
         };
         let Some(hist) = &self.history else {
@@ -290,6 +296,7 @@ impl Store {
             for s in after + 1..=last {
                 let d = match self.diff(&At::Commit(s - 1), &At::Commit(s), &o.diff_options(0)) {
                     Ok(d) => d,
+                    Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
                     Err(e) if page.commits.is_empty() => {
                         return match self.changes_from_log(after, last, head, o)? {
                             Some(p) => Ok(p),
@@ -315,15 +322,16 @@ impl Store {
             });
         };
         // the page stays within one atomically planned and opened readable range
-        let steps = match self.plan_and_open_changes(after, last)? {
+        let steps = match self.plan_and_open_changes_until(after, last, &wo)? {
             Ok((_planned_last, steps)) => steps,
             Err(seq) => {
                 // the write-ahead logs no longer hold the next commit: the change log may
                 if let Some(p) = self.changes_from_log(after, last, head, o)? {
                     return Ok(p);
                 }
-                let h = hist.lock();
-                return Err(self.history_gone(&h, seq, head.seq, None, self.commit(seq)));
+                let info = self.commit_until(seq, &wo)?;
+                let h = crate::budgeted::Control::lock(&wo, hist)?;
+                return Err(self.history_gone(&h, seq, head.seq, None, info));
             }
         };
         for step in steps {
@@ -427,13 +435,18 @@ impl Store {
     ) -> Result<Vec<CommitChanges>> {
         Self::check_change_feed_triple_admission(o)?;
         o.check()?;
+        let wo = crate::guard::WriteOptions {
+            cancel: o.cancel.clone(),
+            deadline: o.deadline,
+            ..Default::default()
+        };
         let mut page = Page {
             o,
             commits: Vec::new(),
             listed: 0,
         };
         let meta = |seq: u64| {
-            self.commit(seq)
+            self.commit_until(seq, &wo)?
                 .ok_or_else(|| Error::NotFound(format!("commit {seq} is not in the catalog")))
         };
         let Some(hist) = &self.history else {
@@ -457,12 +470,13 @@ impl Store {
             }
             return Ok(page.commits);
         };
-        let steps = match self.plan_and_open_changes(after, last)? {
+        let steps = match self.plan_and_open_changes_until(after, last, &wo)? {
             Ok((_planned_last, steps)) => steps,
             Err(seq) => {
                 let head = self.snapshot().commit;
-                let h = hist.lock();
-                return Err(self.history_gone(&h, seq, head, None, self.commit(seq)));
+                let info = self.commit_until(seq, &wo)?;
+                let h = crate::budgeted::Control::lock(&wo, hist)?;
+                return Err(self.history_gone(&h, seq, head, None, info));
             }
         };
         for step in steps {
@@ -569,7 +583,12 @@ impl Store {
         let Some(log) = self.changelog.as_ref().filter(|l| l.is_enabled()) else {
             return Ok(None);
         };
-        log.flush(false)?;
+        let wo = crate::guard::WriteOptions {
+            cancel: o.cancel.clone(),
+            deadline: o.deadline,
+            ..Default::default()
+        };
+        log.flush_until(false, &wo)?;
         let mut page = Page {
             o,
             commits: Vec::new(),
@@ -578,11 +597,13 @@ impl Store {
         let view = o.graphs.as_ref().filter(|a| !a.reads_everything());
         let mut readable: FxHashMap<Arc<[u8]>, bool> = FxHashMap::default();
         let ddo = o.diff_options(0);
-        let meta = |c: &ChangeCommit| self.commit(c.seq).unwrap_or_else(|| c.info());
+        let meta = |c: &ChangeCommit| -> Result<CommitInfo> {
+            Ok(self.commit_until(c.seq, &wo)?.unwrap_or_else(|| c.info()))
+        };
         let mut next = after + 1;
         while next <= last && !page.full() {
             let mut summary: Option<Arc<ChangeCommit>> = None;
-            log.commits(next, last, &mut || ddo.check(), &mut |e| match e {
+            log.commits_until(next, last, &wo, &mut || ddo.check(), &mut |e| match e {
                 LogCommit::Changes(c, changes) => {
                     let mut net: FxHashMap<QuadKey, bool> = FxHashMap::default();
                     for (add, k) in changes {
@@ -591,7 +612,7 @@ impl Store {
                         }
                         net.insert(k, add);
                     }
-                    if !page.push_replay(CommitChanges::from_net(meta(&c), net), allow_summary)? {
+                    if !page.push_replay(CommitChanges::from_net(meta(&c)?, net), allow_summary)? {
                         return Ok(false);
                     }
                     next = c.seq + 1;
@@ -615,7 +636,7 @@ impl Store {
                 }
                 return Ok(None);
             }
-            if !page.push_replay(CommitChanges::counts_only(meta(&c)), allow_summary)? {
+            if !page.push_replay(CommitChanges::counts_only(meta(&c)?), allow_summary)? {
                 break;
             }
             next = c.seq + 1;
@@ -641,7 +662,12 @@ impl Store {
         let Some(log) = self.changelog.as_ref().filter(|l| l.is_enabled()) else {
             return Ok(None);
         };
-        log.flush(false)?;
+        let wo = crate::guard::WriteOptions {
+            cancel: o.cancel.clone(),
+            deadline: o.deadline,
+            ..Default::default()
+        };
+        log.flush_until(false, &wo)?;
         let mut page = Page {
             o,
             commits: Vec::new(),
@@ -650,12 +676,14 @@ impl Store {
         let view = o.graphs.as_ref().filter(|a| !a.reads_everything());
         let mut readable: FxHashMap<Arc<[u8]>, bool> = FxHashMap::default();
         let ddo = o.diff_options(0);
-        let meta = |c: &ChangeCommit| self.commit(c.seq).unwrap_or_else(|| c.info());
+        let meta = |c: &ChangeCommit| -> Result<CommitInfo> {
+            Ok(self.commit_until(c.seq, &wo)?.unwrap_or_else(|| c.info()))
+        };
         let mut next = after + 1;
         while next <= last && !page.full() {
             // a summary is resolved outside the scan, which holds the log's lock
             let mut summary: Option<Arc<ChangeCommit>> = None;
-            log.commits(next, last, &mut || ddo.check(), &mut |e| match e {
+            log.commits_until(next, last, &wo, &mut || ddo.check(), &mut |e| match e {
                 LogCommit::Changes(c, changes) => {
                     let mut net: FxHashMap<QuadKey, bool> = FxHashMap::default();
                     for (add, k) in changes {
@@ -665,7 +693,7 @@ impl Store {
                         }
                         net.insert(k, add);
                     }
-                    if !page.push(CommitChanges::from_net(meta(&c), net)) {
+                    if !page.push(CommitChanges::from_net(meta(&c)?, net)) {
                         return Ok(false);
                     }
                     next = c.seq + 1;
@@ -694,7 +722,7 @@ impl Store {
                     changes: Some(d.changes),
                 },
                 Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
-                Err(_) => CommitChanges::counts_only(meta(&c)),
+                Err(_) => CommitChanges::counts_only(meta(&c)?),
             };
             if !page.push(cc) {
                 break;

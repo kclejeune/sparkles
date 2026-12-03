@@ -34,6 +34,7 @@ impl Store {
             }
         }
         *cur = s;
+        self.bump_query_config_revision();
         Ok(())
     }
 }

@@ -1138,7 +1138,7 @@ it CI, runs these tests too. The `sparql_query_cursors_` tests run batches of 1,
 
 #### Incremental view maintenance
 
-`mise run bench:incr` runs every ignored test of `crates/sparkles-core/tests/incr_bench.rs`
+`mise run bench:incr` runs every ignored test of `crates/sparkles-incremental/tests/incr_bench.rs`
 in release mode with `INCR_BENCH_JSON` set, so that each measured value is also written
 as a JSON line, and turns the lines into a gate record. It runs five processes by
 default, and `--processes` changes their number. The values are the build, query and pass

@@ -12,29 +12,36 @@ DEMO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MODE="dry-run"
 SERVER_URL="http://127.0.0.1:3030"
 DATASET="ops-memory-demo"
+CREATE_DATASET=0
+ALLOW_MUTATE=0
 TOKEN="${SPARKLES_TOKEN:-}"
 SECURITY_TOKEN="${SPARKLES_SECURITY_TOKEN:-}"
 PUBLIC_TOKEN="${SPARKLES_PUBLIC_TOKEN:-}"
 
 usage() {
   cat << 'EOF'
-Usage: walkthrough.sh [--dry-run | --live --server URL --dataset NAME]
+Usage: walkthrough.sh [--dry-run | --live --server URL --dataset NAME (--create-dataset | --allow-mutate)]
 
 Modes:
   --dry-run   Verify offline fixtures (and prebuilt sparkles CLI checks when
               available), print copyable cross-surface commands, and run Python
               and TypeScript offline metadata checks (default; no server needed).
-  --live      Execute the runnable-today HTTP steps against a running Sparkles
-              server: capability discovery, C25 evidence settings, proposal
-              commit + identical replay + divergent-payload 409 conflict without
-              advancing the head, and (when SPARKLES_SECURITY_TOKEN and
-              SPARKLES_PUBLIC_TOKEN are set) authenticated hidden-vs-missing
-              resolve equivalence.
+  --live      Execute live HTTP/MCP contract checks against a fresh empty
+              disposable dataset on a running Sparkles server. Refuses already
+              populated datasets (head > 0) before writing evidence settings.
+              Writes C25 evidence settings, proposes and replays claims, accepts
+              and withdraws a claim, and verifies stateless MCP templates (and
+              authenticated resolve equivalence when SPARKLES_SECURITY_TOKEN and
+              SPARKLES_PUBLIC_TOKEN are set).
 
 Options:
-  --server URL     Base URL of a running Sparkles server (default: http://127.0.0.1:3030)
-  --dataset NAME   Target dataset name (default: ops-memory-demo)
-  -h, --help       Show this help text
+  --server URL       Base URL of a running Sparkles server (default: http://127.0.0.1:3030)
+  --dataset NAME     Disposable target dataset name (default: ops-memory-demo)
+  --create-dataset   Provision a fresh in-memory dataset via POST /$/datasets
+                     (fails if the dataset already exists)
+  --allow-mutate     Explicitly permit mutating an existing empty disposable
+                     dataset (head == 0)
+  -h, --help         Show this help text
 EOF
 }
 
@@ -54,6 +61,12 @@ while [ $# -gt 0 ]; do
       DATASET="${2:?--dataset requires a dataset name}"
       shift
       ;;
+    --create-dataset)
+      CREATE_DATASET=1
+      ;;
+    --allow-mutate)
+      ALLOW_MUTATE=1
+      ;;
     -h | --help)
       usage
       exit 0
@@ -70,6 +83,13 @@ done
 shell_quote() {
   printf '%q' "$1"
 }
+
+if [ "${MODE}" = "live" ] && [ "${CREATE_DATASET}" != "1" ] && [ "${ALLOW_MUTATE}" != "1" ]; then
+  echo "Refusing to mutate dataset '${DATASET}' in --live mode without --create-dataset or --allow-mutate." >&2
+  echo "Live mode overwrites /$/evidence/${DATASET}/settings and writes claim proposals, reviews, and withdrawals." >&2
+  echo "Pass --create-dataset to provision a fresh disposable dataset, or --allow-mutate to target an existing empty disposable dataset." >&2
+  exit 2
+fi
 
 if [ "${SPARKLES_WALKTHROUGH_SKIP_VERIFY:-0}" != "1" ]; then
   echo "==> Step 0: Verify deterministic Demo 2.1 fixture pack"
@@ -137,6 +157,20 @@ if [ -n "${TOKEN}" ]; then
   AUTH_ARGS=(-H "Authorization: Bearer ${TOKEN}")
 fi
 
+if [ "${CREATE_DATASET}" = "1" ]; then
+  echo "    Provisioning fresh disposable dataset ${DATASET} via POST /$/datasets"
+  CREATE_TMP="$(mktemp)"
+  CREATE_STATUS="$(printf '{"dbName":"%s","dbType":"mem"}' "${DATASET}" | curl -sS -o "${CREATE_TMP}" -w '%{http_code}' "${AUTH_ARGS[@]}" \
+    -X POST -H "Content-Type: application/json" --data-binary @- \
+    "${SERVER_URL}/\$/datasets")"
+  if [ "${CREATE_STATUS}" != "200" ] && [ "${CREATE_STATUS}" != "201" ]; then
+    echo "Failed to create disposable dataset '${DATASET}' (HTTP ${CREATE_STATUS}): $(cat "${CREATE_TMP}")" >&2
+    rm -f "${CREATE_TMP}"
+    exit 1
+  fi
+  rm -f "${CREATE_TMP}"
+fi
+
 echo "    Checking server capability discovery at ${SERVER_URL}/\$/server"
 curl -fsS "${AUTH_ARGS[@]}" "${SERVER_URL}/\$/server" | python3 -B -c '
 import json, sys
@@ -145,6 +179,24 @@ ver = info.get("version")
 claims = info.get("capabilities", {}).get("claims", {})
 print(f"    Server version={ver} claims_capabilities={claims}")
 '
+
+echo "    Verifying target dataset '${DATASET}' is empty (head == 0) before writing settings"
+INIT_COMMITS="$(curl -fsS "${AUTH_ARGS[@]}" "${SERVER_URL}/\$/commits/${DATASET}?limit=1")"
+if ! python3 -B -c '
+import json, sys
+head = json.loads(sys.argv[1]).get("head")
+if head != 0:
+    print(
+        f"Refusing to run walkthrough.sh --live against already-populated dataset "
+        f"(head={head}). The full propose/review/withdraw lifecycle requires a fresh "
+        f"empty disposable dataset (head == 0); pass --create-dataset with a fresh name "
+        f"or target an empty dataset before writing settings.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+' "${INIT_COMMITS}"; then
+  exit 2
+fi
 
 echo "    Applying C25 evidence settings from manifest.json"
 python3 -B -c '
@@ -227,6 +279,151 @@ assert head_before == head_after == commit, (
 )
 print(f"    [PASS] Proposal commit, exact replay, and 409 idempotency-conflict verified (operation={op}, commit={commit}).")
 ' "${FIRST_RESP}" "${REPLAY_RESP}" "${DIV_STATUS}" "${DIV_BODY}" "${HEAD_BEFORE}" "${HEAD_AFTER}"
+
+echo "    Verifying direct-write refusal (409 profile-managed-graph) on POST /${DATASET}/update"
+DIRECT_TMP="$(mktemp)"
+DIRECT_STATUS="$(curl -sS -o "${DIRECT_TMP}" -w '%{http_code}' "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/sparql-update" \
+  --data-binary 'INSERT DATA { GRAPH <urn:x-sparkles:demo:agent-memory:graph:accepted> { <urn:x-sparkles:demo:agent-memory:data:svc-ledger> <urn:x-sparkles:demo:agent-memory:vocab#ownedBy> <urn:x-sparkles:demo:agent-memory:data:team-platform> } }' \
+  "${SERVER_URL}/${DATASET}/update")"
+python3 -B -c '
+import json, pathlib, sys
+st = int(sys.argv[1])
+body = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+assert st == 409 and body.get("code") == "profile-managed-graph", f"Expected 409 profile-managed-graph, got {st} {body}"
+print("    [PASS] Direct write to protected C25 graph refused with 409 profile-managed-graph.")
+' "${DIRECT_STATUS}" "${DIRECT_TMP}"
+rm -f "${DIRECT_TMP}"
+
+echo "    Executing live review, withdrawal, replay, and 409 target-withdrawn checks"
+REVIEW_BODY="$(python3 -B -c '
+import json, sys
+first = json.loads(sys.argv[1])
+head = json.loads(sys.argv[2]).get("head")
+rec = next(r for r in first["records"] if r["key"] == "c-billing-oncall")
+print(json.dumps({
+    "policy": "ops-memory",
+    "policyVersion": 1,
+    "ifHead": head,
+    "idempotencyKey": "demo-2.1-live-accept-billing",
+    "decisions": [{
+        "key": "d-billing",
+        "target": rec["iri"],
+        "targetDigest": rec["recordDigest"],
+        "disposition": "accepted",
+    }],
+}))
+' "${FIRST_RESP}" "${HEAD_AFTER}")"
+
+REVIEW_RESP="$(printf '%s' "${REVIEW_BODY}" | curl -fsS "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/json" --data-binary @- \
+  "${SERVER_URL}/${DATASET}/claims/review")"
+
+HEAD_AFTER_REVIEW="$(curl -fsS "${AUTH_ARGS[@]}" "${SERVER_URL}/\$/commits/${DATASET}?limit=1")"
+WITHDRAW_BODY="$(python3 -B -c '
+import json, sys
+first = json.loads(sys.argv[1])
+head = json.loads(sys.argv[2]).get("head")
+rec = next(r for r in first["records"] if r["key"] == "c-billing-oncall")
+print(json.dumps({
+    "ifHead": head,
+    "idempotencyKey": "demo-2.1-live-withdraw-billing",
+    "withdrawals": [{
+        "key": "w-billing",
+        "target": rec["iri"],
+        "targetDigest": rec["recordDigest"],
+    }],
+}))
+' "${FIRST_RESP}" "${HEAD_AFTER_REVIEW}")"
+
+WITHDRAW_RESP="$(printf '%s' "${WITHDRAW_BODY}" | curl -fsS "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/json" --data-binary @- \
+  "${SERVER_URL}/${DATASET}/claims/withdraw")"
+WITHDRAW_REPLAY="$(printf '%s' "${WITHDRAW_BODY}" | curl -fsS "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/json" --data-binary @- \
+  "${SERVER_URL}/${DATASET}/claims/withdraw")"
+
+HEAD_AFTER_WITHDRAW="$(curl -fsS "${AUTH_ARGS[@]}" "${SERVER_URL}/\$/commits/${DATASET}?limit=1")"
+REACCEPT_BODY="$(python3 -B -c '
+import json, sys
+first = json.loads(sys.argv[1])
+review = json.loads(sys.argv[2])
+head = json.loads(sys.argv[3]).get("head")
+rec = next(r for r in first["records"] if r["key"] == "c-billing-oncall")
+dec = review["decisions"][0]["iri"]
+print(json.dumps({
+    "policy": "ops-memory",
+    "policyVersion": 1,
+    "ifHead": head,
+    "decisions": [{
+        "key": "d-reaccept",
+        "target": rec["iri"],
+        "targetDigest": rec["recordDigest"],
+        "supersedes": dec,
+        "disposition": "accepted",
+    }],
+}))
+' "${FIRST_RESP}" "${REVIEW_RESP}" "${HEAD_AFTER_WITHDRAW}")"
+
+REACC_TMP="$(mktemp)"
+REACC_STATUS="$(printf '%s' "${REACCEPT_BODY}" | curl -sS -o "${REACC_TMP}" -w '%{http_code}' "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/json" --data-binary @- \
+  "${SERVER_URL}/${DATASET}/claims/review")"
+python3 -B -c '
+import json, pathlib, sys
+review = json.loads(sys.argv[1])
+w1 = json.loads(sys.argv[2])
+w2 = json.loads(sys.argv[3])
+ra_st = int(sys.argv[4])
+ra_body = json.loads(pathlib.Path(sys.argv[5]).read_text(encoding="utf-8"))
+assert review.get("committed") is True and len(review.get("changed", {}).get("inserted", [])) == 1, f"Unexpected review: {review}"
+assert w1.get("committed") is True and len(w1.get("changed", {}).get("removed", [])) == 1, f"Unexpected withdraw: {w1}"
+assert w2.get("committed") is False and w2.get("replayed") is True and not w2.get("changed", {}).get("removed"), f"Unexpected withdraw replay: {w2}"
+assert ra_st == 409 and ra_body.get("code") == "target-withdrawn", f"Expected 409 target-withdrawn, got {ra_st} {ra_body}"
+print("    [PASS] Review acceptance, withdrawal, empty-changed replay, and 409 target-withdrawn verified.")
+' "${REVIEW_RESP}" "${WITHDRAW_RESP}" "${WITHDRAW_REPLAY}" "${REACC_STATUS}" "${REACC_TMP}"
+rm -f "${REACC_TMP}"
+
+echo "    Checking live stateless MCP /$/mcp resource templates (when MCP is enabled)"
+MCP_TMP="$(mktemp)"
+MCP_STATUS="$(curl -sS -o "${MCP_TMP}" -w '%{http_code}' "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2026-07-28" -H "MCP-Method: resources/templates/list" \
+  --data-binary '{"jsonrpc":"2.0","id":1,"method":"resources/templates/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+  "${SERVER_URL}/\$/mcp")"
+if [ "${MCP_STATUS}" = "200" ]; then
+  python3 -B -c '
+import json, pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+body = None
+if raw.lstrip().startswith("{"):
+    body = json.loads(raw)
+else:
+    for line in raw.splitlines():
+        if line.startswith("data:"):
+            candidate = line[5:].strip()
+            if candidate.startswith("{"):
+                body = json.loads(candidate)
+                break
+assert body is not None, f"Unparseable MCP response: {raw!r}"
+assert "error" not in body, f"MCP probe returned JSON-RPC error: {body}"
+templates = {t["uriTemplate"] for t in body.get("result", {}).get("resourceTemplates", [])}
+for req in (
+    "sparkles://{dataset}/graphs/{graph}",
+    "sparkles://{dataset}/entities/{iri}",
+    "sparkles://{dataset}/queries/{query}/results",
+):
+    assert req in templates, f"Missing C33 MCP template {req} in {sorted(templates)}"
+print("    [PASS] Stateless MCP /$/mcp advertises C33 data-change resource templates.")
+' "${MCP_TMP}"
+elif [ "${MCP_STATUS}" = "404" ] || [ "${MCP_STATUS}" = "405" ] || [ "${MCP_STATUS}" = "501" ]; then
+  echo "    [INFO] /$/mcp is not enabled (HTTP ${MCP_STATUS}); start server with --mcp --mcp-allow-update to run live MCP checks."
+else
+  echo "    [FAIL] /$/mcp probe failed with HTTP ${MCP_STATUS}: $(cat "${MCP_TMP}")" >&2
+  rm -f "${MCP_TMP}"
+  exit 1
+fi
+rm -f "${MCP_TMP}"
 
 if [ -n "${SECURITY_TOKEN}" ] && [ -n "${PUBLIC_TOKEN}" ]; then
   echo "    Executing authenticated live hidden-vs-missing resolve equivalence scenario"

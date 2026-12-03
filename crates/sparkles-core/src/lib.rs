@@ -23,14 +23,28 @@ pub mod guard;
 pub mod history;
 pub mod holds;
 pub mod id;
-pub mod incr;
+#[doc(hidden)]
+pub mod view_contract;
+
+/// Internal compatibility shim for `store/definitions.rs`, `formats.rs`, and `sparql/`
+/// modules that reference the view contract under `crate::incr`.
+pub(crate) mod incr {
+    pub use crate::view_contract::{budget, error, inference, persist, terms, views};
+    pub mod ops {
+        pub mod template {
+            pub use crate::view_contract::skolem;
+        }
+    }
+    pub mod runtime {
+        pub use crate::view_contract::operation::Operation as RuntimeOperation;
+    }
+}
 pub mod index;
 pub mod io;
 pub mod ioacct;
 pub mod jena_formats;
 pub mod jobs;
 pub mod managed;
-pub mod mapping;
 pub mod migrate;
 pub mod nesting;
 pub mod outbound;
@@ -40,14 +54,12 @@ pub mod preview;
 pub mod rank;
 pub mod reifiers;
 pub mod replication;
-pub mod schema;
 pub mod sparql;
 pub mod spill;
 pub mod store;
 pub mod stored;
 pub mod stored_mappings;
 pub mod syntaxes;
-pub mod tabular;
 pub mod task;
 pub mod text;
 pub mod threads;

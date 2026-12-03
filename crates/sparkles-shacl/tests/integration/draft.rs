@@ -1,11 +1,11 @@
-//! Shapes drafted from the data (`sparkles_core::schema::draft`) checked by validating them:
+//! Shapes drafted from the data (`sparkles_schema::draft`) checked by validating them:
 //! at support 1 the data conforms, and below 1 each drafted constraint excludes exactly
 //! the focus nodes the validator reports for it.
 
 use sparkles_core::io::RdfFormat;
-use sparkles_core::schema::draft::{ConstraintDraft, DraftOptions, ShapesDraft};
-use sparkles_core::schema::{GraphSelection, draft_shapes};
 use sparkles_core::store::Store;
+use sparkles_schema::draft::{ConstraintDraft, DraftOptions, ShapesDraft};
+use sparkles_schema::{GraphSelection, draft_shapes};
 use sparkles_shacl::{Shapes, ValidateOptions, ValidationReport, validate};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -144,12 +144,12 @@ fn constraints_and_counts() {
     let c = constraint(&d, "Person", &knows, "class");
     assert_eq!(
         c.value,
-        sparkles_core::schema::draft::ConstraintValue::Iri(format!("{EX}Person"))
+        sparkles_schema::draft::ConstraintValue::Iri(format!("{EX}Person"))
     );
     let c = constraint(&d, "Person", &knows, "nodeKind");
     assert_eq!(
         c.value,
-        sparkles_core::schema::draft::ConstraintValue::Iri(
+        sparkles_schema::draft::ConstraintValue::Iri(
             "http://www.w3.org/ns/shacl#BlankNodeOrIRI".into()
         )
     );
@@ -314,7 +314,7 @@ fn property<'a>(
     path: &str,
     inverse: bool,
     then: Option<&str>,
-) -> &'a sparkles_core::schema::draft::PropertyDraft {
+) -> &'a sparkles_schema::draft::PropertyDraft {
     d.shapes
         .iter()
         .find(|s| s.class == format!("{EX}{class}"))
@@ -354,7 +354,7 @@ fn richer_drafts_at_full_support_conform() {
     let c = constraint(&d, "Doc", &format!("{EX}rating"), "or");
     assert_eq!(
         c.value,
-        sparkles_core::schema::draft::ConstraintValue::List(vec![
+        sparkles_schema::draft::ConstraintValue::List(vec![
             "http://www.w3.org/2001/XMLSchema#decimal".into(),
             "http://www.w3.org/2001/XMLSchema#integer".into()
         ])
@@ -393,14 +393,14 @@ fn richer_drafts_at_full_support_conform() {
         .unwrap();
     assert_eq!(
         node.value,
-        sparkles_core::schema::draft::ConstraintValue::Iri(team.shape.clone())
+        sparkles_schema::draft::ConstraintValue::Iri(team.shape.clone())
     );
     assert!(d.shacl.contains("sh:node shape:TeamShape"), "{}", d.shacl);
     // a code of two letters and four digits, and the observed weights
     let pattern = constraint(&d, "Team", &format!("{EX}code"), "pattern");
     assert_eq!(
         pattern.value,
-        sparkles_core::schema::draft::ConstraintValue::Text("^[A-Z]{2}[0-9]{4}$".into())
+        sparkles_schema::draft::ConstraintValue::Text("^[A-Z]{2}[0-9]{4}$".into())
     );
     let min = constraint(&d, "Org", &format!("{EX}weight"), "minInclusive");
     assert_eq!((min.satisfied, min.excluded), (5, 0));

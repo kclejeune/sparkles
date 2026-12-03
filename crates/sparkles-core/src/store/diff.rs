@@ -1160,7 +1160,19 @@ impl Store {
     /// between the two commits; across a bulk commit, a gap in the retained history, or
     /// in an in-memory store it compares the two states.
     pub fn diff(&self, from: &At, to: &At, o: &DiffOptions) -> Result<Diff> {
-        self.diff_with_admission(from, to, o, None)
+        self.diff_inner(from, to, o, None, None)
+    }
+
+    /// Like [`diff`](Self::diff), binding evidence-visibility and state-dependent triple
+    /// masks through the caller's controlled [`Preparation`](crate::access::Preparation).
+    pub fn diff_controlled(
+        &self,
+        from: &At,
+        to: &At,
+        o: &DiffOptions,
+        preparation: &crate::access::Preparation,
+    ) -> Result<Diff> {
+        self.diff_inner(from, to, o, None, Some(preparation))
     }
 
     /// Run a diff with a caller that admits the staging it keeps alive.
@@ -1171,9 +1183,27 @@ impl Store {
         o: &DiffOptions,
         admission: Option<DiffAdmission<'_>>,
     ) -> Result<Diff> {
-        let head = self.head_commit();
-        let rf = self.resolve_with(from, head)?;
-        let rt = self.resolve_with(to, head)?;
+        self.diff_inner(from, to, o, admission, None)
+    }
+
+    fn diff_inner(
+        &self,
+        from: &At,
+        to: &At,
+        o: &DiffOptions,
+        admission: Option<DiffAdmission<'_>>,
+        preparation: Option<&crate::access::Preparation>,
+    ) -> Result<Diff> {
+        let wo = crate::guard::WriteOptions {
+            cancel: o.cancel.clone(),
+            cancellation: o.cancellation.clone(),
+            deadline: o.deadline,
+            ..Default::default()
+        };
+        let head = self.head_commit_until(&wo)?;
+        self.failpoint("diff-after-head");
+        let rf = self.resolve_in(from, head, &wo)?;
+        let rt = self.resolve_in(to, head, &wo)?;
         let (a, b) = (rf.commit.seq, rt.commit.seq);
         let (lo, hi) = (a.min(b), a.max(b));
         let mut net = Net {
@@ -1197,32 +1227,68 @@ impl Store {
         if let Some(view) = data_view
             && (lo != hi || evidence_vis)
         {
-            let (at_lo, at_hi) = if a <= b { (from, to) } else { (to, from) };
+            let fallback_prep = if preparation.is_none()
+                && (o.cancel.is_some() || o.cancellation.is_some() || o.deadline.is_some())
+            {
+                Some(crate::access::Preparation::for_query_controls(
+                    &crate::sparql::QueryOptions::default(),
+                    o.deadline,
+                    o.cancel.clone(),
+                    o.cancellation.clone(),
+                )?)
+            } else {
+                None
+            };
+            let active_prep = preparation.or(fallback_prep.as_ref());
+            let mask_pair =
+                |sa: &Arc<Snapshot>, sb: &Arc<Snapshot>, net: &mut Net<'_>| -> Result<u64> {
+                    if let Some(prep) = active_prep {
+                        let pa = view.masked_controlled_read_only(sa, prep)?;
+                        let pb = view.masked_controlled_read_only(sb, prep)?;
+                        compare_states(pa.query_input().0, pb.query_input().0, net)
+                    } else {
+                        let (ma, mb) = (view.bound(sa).masked(sa)?, view.bound(sb).masked(sb)?);
+                        compare_states(&ma, &mb, net)
+                    }
+                };
+            let (at_lo, seq_lo, at_hi, seq_hi) = if a <= b {
+                (from, rf.commit.seq, to, rt.commit.seq)
+            } else {
+                (to, rt.commit.seq, from, rf.commit.seq)
+            };
             if lo == hi {
-                let (sa, _) = self.snapshot_at(at_lo, &self.history_opts(o))?;
-                let (sb, _) = self.snapshot_at(at_hi, &self.history_opts(o))?;
+                let (sa, _) = self.diff_snapshot_at(at_lo, seq_lo, o, active_prep)?;
+                let (sb, _) = self.diff_snapshot_at(at_hi, seq_hi, o, active_prep)?;
                 let ka = sa.evidence_visibility_key();
                 let kb = sb.evidence_visibility_key();
                 if ka != kb || ka.as_deref() == Some("unavailable") {
                     for (r, at) in [(&rf, from), (&rt, to)] {
-                        self.check_readable(r, at)?;
+                        self.check_readable_until(r, at, &wo)?;
                     }
                     method = DiffMethod::Compare;
-                    let (sa, sb) = (view.bound(&sa).masked(&sa)?, view.bound(&sb).masked(&sb)?);
-                    compared += compare_states(&sa, &sb, &mut net)?;
+                    compared += mask_pair(&sa, &sb, &mut net)?;
                 }
             } else {
                 for (r, at) in [(&rf, from), (&rt, to)] {
-                    self.check_readable(r, at)?;
+                    self.check_readable_until(r, at, &wo)?;
                 }
                 method = DiffMethod::Compare;
-                let (sa, _) = self.snapshot_at(at_lo, &self.history_opts(o))?;
-                let (sb, _) = self.snapshot_at(at_hi, &self.history_opts(o))?;
-                let (sa, sb) = (view.bound(&sa).masked(&sa)?, view.bound(&sb).masked(&sb)?);
-                compared += compare_states(&sa, &sb, &mut net)?;
+                let (sa, _) = self.diff_snapshot_at(at_lo, seq_lo, o, active_prep)?;
+                let (sb, _) = self.diff_snapshot_at(at_hi, seq_hi, o, active_prep)?;
+                compared += mask_pair(&sa, &sb, &mut net)?;
             }
         } else if lo != hi
-            && let Some(n) = self.diff_via_change_log(&rf, from, &rt, to, o, &mut net)?
+            && let Some(n) = self.diff_via_change_log(
+                &rf,
+                from,
+                &rt,
+                to,
+                head.seq,
+                o,
+                &wo,
+                preparation,
+                &mut net,
+            )?
         {
             // a state the generations no longer hold, or a bulk commit between them:
             // the change log has every commit's changes
@@ -1232,9 +1298,9 @@ impl Store {
             if self.root.is_some() {
                 // both ends must be readable, whatever path leads between them
                 for (r, at) in [(&rf, from), (&rt, to)] {
-                    self.check_readable(r, at)?;
+                    self.check_readable_until(r, at, &wo)?;
                 }
-                let steps = self.diff_plan(lo, hi)?;
+                let steps = self.diff_plan_until(lo, hi, head.seq, &wo)?;
                 method = DiffMethod::Log;
                 for step in steps {
                     match step {
@@ -1244,18 +1310,18 @@ impl Store {
                             through,
                         } => {
                             log_changes +=
-                                self.diff_log(generation, after, through, o, &mut net)?;
+                                self.diff_log(generation, after, through, o, &wo, &mut net)?;
                         }
                         Step::Compare { a, b } => {
                             method = DiffMethod::Compare;
-                            compared += self.diff_compare(a, b, o, &mut net)?;
+                            compared += self.diff_compare(a, b, o, preparation, &mut net)?;
                         }
                     }
                 }
             } else {
                 method = DiffMethod::Compare;
-                let (sa, _) = self.snapshot_at(&At::Commit(lo), &self.history_opts(o))?;
-                let (sb, _) = self.snapshot_at(&At::Commit(hi), &self.history_opts(o))?;
+                let (sa, _) = self.diff_snapshot_at(&At::Commit(lo), lo, o, preparation)?;
+                let (sb, _) = self.diff_snapshot_at(&At::Commit(hi), hi, o, preparation)?;
                 compared += compare_states(&sa, &sb, &mut net)?;
             }
         }
@@ -1515,13 +1581,17 @@ impl Store {
     /// The changes between two commits from the change log, when the write-ahead logs
     /// cannot give them all (an end is no longer readable, or a bulk commit lies between
     /// them) and the change log records every commit between them. `None` otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn diff_via_change_log(
         &self,
         rf: &Resolved,
         from: &At,
         rt: &Resolved,
         to: &At,
+        head_seq: u64,
         o: &DiffOptions,
+        wo: &crate::guard::WriteOptions,
+        preparation: Option<&crate::access::Preparation>,
         net: &mut Net<'_>,
     ) -> Result<Option<u64>> {
         let Some(log) = self.changelog.as_ref().filter(|l| l.is_enabled()) else {
@@ -1533,23 +1603,35 @@ impl Store {
         );
         let readable = match &self.history {
             Some(_) => {
-                self.check_readable(rf, from).is_ok()
-                    && self.check_readable(rt, to).is_ok()
+                let end_readable = |r: &Resolved, at: &At| -> Result<bool> {
+                    match self.check_readable_until(r, at, wo) {
+                        Ok(()) => Ok(true),
+                        Err(e @ (Error::Cancelled | Error::Timeout)) => Err(e),
+                        Err(_) => Ok(false),
+                    }
+                };
+                end_readable(rf, from)?
+                    && end_readable(rt, to)?
                     && self
-                        .diff_plan(lo, hi)?
+                        .diff_plan_until(lo, hi, head_seq, wo)?
                         .iter()
                         .all(|s| matches!(s, Step::Log { .. }))
             }
             None => {
-                let ho = self.history_opts(o);
-                self.snapshot_at(&At::Commit(lo), &ho).is_ok()
-                    && self.snapshot_at(&At::Commit(hi), &ho).is_ok()
+                let end_readable = |seq: u64| -> Result<bool> {
+                    match self.diff_snapshot_at(&At::Commit(seq), seq, o, preparation) {
+                        Ok(_) => Ok(true),
+                        Err(e @ (Error::Cancelled | Error::Timeout)) => Err(e),
+                        Err(_) => Ok(false),
+                    }
+                };
+                end_readable(lo)? && end_readable(hi)?
             }
         };
         if readable {
             return Ok(None);
         }
-        log.flush(false)?;
+        log.flush_until(false, wo)?;
         let mut filter = super::changelog::LogFilter::default();
         if let Some(g) = &o.graph {
             filter.keys[0] = Some(vec![graph_key(g)]);
@@ -1560,13 +1642,14 @@ impl Store {
             n += 1;
             if n & 0xFF == 0 { o.check() } else { Ok(()) }
         };
-        let holes = log.scan(
+        let holes = log.scan_with_control(
             lo + 1,
             hi,
             &filter,
             false,
             true,
             false,
+            Some(wo),
             None,
             &mut check,
             None,
@@ -1589,20 +1672,53 @@ impl Store {
         Ok(Some(changes))
     }
 
-    fn history_opts(&self, o: &DiffOptions) -> crate::history::HistoryOptions {
-        crate::history::HistoryOptions {
-            cancel: o.cancel.clone(),
-            deadline: o.deadline,
-        }
+    fn diff_snapshot_at(
+        &self,
+        orig_at: &At,
+        seq: u64,
+        o: &DiffOptions,
+        preparation: Option<&crate::access::Preparation>,
+    ) -> Result<(Arc<Snapshot>, Resolved)> {
+        o.check()?;
+        let fallback = DiffCursorControl::new(o, None, &|_| {});
+        let control: &dyn crate::history::ReadControl = match preparation {
+            Some(prep) => prep,
+            None => &fallback,
+        };
+        let (snap, resolved, _) =
+            self.snapshot_at_inner_mode(&At::Commit(seq), control, None, true)?;
+        let needs_pin =
+            (!matches!(orig_at, At::Head) || snap.historical) && self.configuration_activated();
+        let snap = if needs_pin {
+            let pin_at = if matches!(orig_at, At::Head) {
+                At::Commit(resolved.commit.seq)
+            } else {
+                orig_at.clone()
+            };
+            let prep = control.temporary(crate::evidence::resolve::MEMORY_BYTES)?;
+            let (pinned, _held) =
+                self.pin_historical_evidence(self, &pin_at, resolved.commit.seq, snap, &prep)?;
+            pinned
+        } else {
+            snap
+        };
+        Ok((snap, resolved))
     }
 
-    /// `HistoryGone` unless some retained generation covers the resolved commit.
-    fn check_readable(&self, r: &Resolved, at: &At) -> Result<()> {
+    /// `HistoryGone` unless some retained generation covers the resolved commit, waiting
+    /// for the history lock under `o`.
+    fn check_readable_until(
+        &self,
+        r: &Resolved,
+        at: &At,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<()> {
+        o.check()?;
         let Some(hist) = &self.history else {
             return Ok(());
         };
         let current = commit::generation_number(&self.snapshot().generation.name);
-        let h = hist.lock();
+        let h = crate::budgeted::Control::lock(o, hist)?;
         if h.owner(r.commit.seq, current, r.head).is_none() {
             let name = match at {
                 At::Snapshot(n) => Some(n.clone()),
@@ -1614,14 +1730,26 @@ impl Store {
     }
 
     pub(super) fn diff_plan(&self, lo: u64, hi: u64) -> Result<Vec<Step>> {
+        let head = self.head_commit().seq;
+        self.diff_plan_until(lo, hi, head, &crate::guard::WriteOptions::default())
+    }
+
+    pub(super) fn diff_plan_until(
+        &self,
+        lo: u64,
+        hi: u64,
+        head_seq: u64,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Vec<Step>> {
+        o.check()?;
         let Some(hist) = &self.history else {
             return Ok(vec![Step::Compare { a: lo, b: hi }]);
         };
         let live = self.snapshot();
         let current = commit::generation_number(&live.generation.name);
-        let head = self.head_commit().seq;
-        let h = hist.lock();
-        Ok(plan(&retained_logs(&h, current, head), lo, hi))
+        let cut = head_seq.max(live.commit);
+        let h = crate::budgeted::Control::lock(o, hist)?;
+        Ok(plan(&retained_logs(&h, current, cut), lo, hi))
     }
 
     /// Atomically verify that `after` and at least `after + 1` lie inside one contiguous
@@ -1629,13 +1757,15 @@ impl Store {
     /// that range and the sampled head), verify that no `Compare` step bridges multiple
     /// commits, and open every planned generation log under the same history lock.
     ///
-    /// Returns `Ok(None)` with the first unreadable commit (`after` or `after + 1`) when
+    /// Returns `Ok(Err(seq))` with the first unreadable commit (`after` or `after + 1`) when
     /// retained generations do not cover `after + 1`.
-    pub(super) fn plan_and_open_changes(
+    pub(super) fn plan_and_open_changes_until(
         &self,
         after: u64,
         max_last: u64,
+        o: &crate::guard::WriteOptions,
     ) -> Result<std::result::Result<(u64, Vec<OpenedStep>), u64>> {
+        o.check()?;
         let hist = self.history.as_ref().expect("a persistent store");
         enum PendingStep {
             Log {
@@ -1653,7 +1783,7 @@ impl Store {
             let live = self.snapshot();
             let current = commit::generation_number(&live.generation.name);
             let head = live.commit;
-            let mut h = hist.lock();
+            let mut h = crate::budgeted::Control::lock(o, hist)?;
             let ranges = h.reconstructable(current, head);
             let Some(range) = ranges.iter().find(|r| r.0 <= after && after <= r.1) else {
                 return Ok(Err(after));
@@ -1668,6 +1798,7 @@ impl Store {
             let steps = plan(&retained_logs(&h, current, head), after, last);
             let mut pending = Vec::with_capacity(steps.len());
             for step in steps {
+                o.check()?;
                 match step {
                     Step::Log {
                         generation,
@@ -1700,6 +1831,7 @@ impl Store {
         };
         let mut opened_steps = Vec::with_capacity(pending.len());
         for step in pending {
+            o.check()?;
             match step {
                 PendingStep::Log {
                     generation_no,
@@ -1707,7 +1839,7 @@ impl Store {
                     after: a,
                     through,
                 } => {
-                    let (generation, cursor) = self.log_cursor(opened, a)?;
+                    let (generation, cursor) = self.log_cursor_until(opened, a, o)?;
                     opened_steps.push(OpenedStep::Log {
                         generation_no,
                         generation,
@@ -2285,11 +2417,21 @@ impl Store {
         no: u32,
         after: u64,
     ) -> Result<(Arc<Generation>, super::wal::WalCursor)> {
+        self.open_log_until(no, after, &crate::guard::WriteOptions::default())
+    }
+
+    fn open_log_until(
+        &self,
+        no: u32,
+        after: u64,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<(Arc<Generation>, super::wal::WalCursor)> {
+        o.check()?;
         let hist = self.history.as_ref().expect("a persistent store");
         let opened = {
             let live = self.snapshot();
             let current = commit::generation_number(&live.generation.name);
-            let mut h = hist.lock();
+            let mut h = crate::budgeted::Control::lock(o, hist)?;
             self.retained_log(&mut h, no, current, &live)?
         };
         let Some(opened) = opened else {
@@ -2297,7 +2439,7 @@ impl Store {
                 "generation {no} was collected while it was read; retry"
             )));
         };
-        self.log_cursor(opened, after)
+        self.log_cursor_until(opened, after, o)
     }
 
     /// Generation `no`, its history entry and its open log, or `None` when the generation
@@ -2319,14 +2461,16 @@ impl Store {
 
     /// A cursor over a log that [`retained_log`](Self::retained_log) opened, at the
     /// nearest indexed position at or before the end of `after`.
-    fn log_cursor(
+    fn log_cursor_until(
         &self,
         (generation, entry, file): RetainedLog,
         after: u64,
+        o: &crate::guard::WriteOptions,
     ) -> Result<(Arc<Generation>, super::wal::WalCursor)> {
+        o.check()?;
         let path = entry.dir.join("wal.log");
         let from = {
-            let mut ix = generation.wal_index.lock();
+            let mut ix = crate::budgeted::Control::lock(o, &generation.wal_index)?;
             if ix.is_none() {
                 match super::wal::WalIndex::scan(&path, entry.base.seq) {
                     Ok(scanned) => *ix = Some(scanned),
@@ -2353,9 +2497,10 @@ impl Store {
         after: u64,
         through: u64,
         o: &DiffOptions,
+        wo: &crate::guard::WriteOptions,
         net: &mut Net<'_>,
     ) -> Result<u64> {
-        let (generation, mut cursor) = self.open_log(no, after)?;
+        let (generation, mut cursor) = self.open_log_until(no, after, wo)?;
         let gid = match &o.graph {
             Some(g) => match graph_id(&generation, g) {
                 Some(i) => Some(i),
@@ -2393,10 +2538,16 @@ impl Store {
         Ok(changes)
     }
 
-    fn diff_compare(&self, a: u64, b: u64, o: &DiffOptions, net: &mut Net<'_>) -> Result<u64> {
-        let ho = self.history_opts(o);
-        let (sa, _) = self.snapshot_at(&At::Commit(a), &ho)?;
-        let (sb, _) = self.snapshot_at(&At::Commit(b), &ho)?;
+    fn diff_compare(
+        &self,
+        a: u64,
+        b: u64,
+        o: &DiffOptions,
+        preparation: Option<&crate::access::Preparation>,
+        net: &mut Net<'_>,
+    ) -> Result<u64> {
+        let (sa, _) = self.diff_snapshot_at(&At::Commit(a), a, o, preparation)?;
+        let (sb, _) = self.diff_snapshot_at(&At::Commit(b), b, o, preparation)?;
         compare_states(&sa, &sb, net)
     }
 }

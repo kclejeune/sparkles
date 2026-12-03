@@ -85,7 +85,12 @@
                   sparkles-node-native
                   sparkles-node
                   ;
-                sparkles-deps = self'.packages.sparkles-cli.cargoArtifacts;
+                sparkles-deps = self'.packages.sparkles-cli.passthru.deps3p;
+                sparkles-deps-foundation = self'.packages.sparkles-cli.passthru.depsFoundation;
+                sparkles-deps-engine = self'.packages.sparkles-cli.passthru.depsEngine;
+                sparkles-tests-deps = self'.packages.sparkles-cli.passthru.testsDeps;
+                sparkles-ffi-deps = self'.packages.sparkles-ffi.passthru.cargoArtifacts;
+                sparkles-node-native-deps = self'.packages.sparkles-node-native.passthru.cargoArtifacts;
                 sparkles-fmt-wasm-deps = self'.packages.sparkles-fmt-wasm.cargoArtifacts;
                 devShell = self'.devShells.default;
               }
@@ -142,9 +147,9 @@
               rustc = toolchain;
             };
             # Chromium for the Playwright UI tests (the dev shell and the `ui-e2e` check)
-            # the JVM bindings: the native library, the jar and its check
-            jvm = pkgs.callPackage ./nix/jvm.nix { inherit rustPlatform; };
-            node = pkgs.callPackage ./nix/node.nix { inherit rustPlatform; };
+            # the JVM and Node bindings (layered Crane for the native libraries)
+            jvm = pkgs.callPackage ./nix/jvm.nix { inherit craneLib; };
+            node = pkgs.callPackage ./nix/node.nix { inherit craneLib; };
             playwrightBrowsers = pkgs.playwright-driver.browsers.override {
               withFirefox = false;
               withWebkit = false;

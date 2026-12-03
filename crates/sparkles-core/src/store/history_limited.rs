@@ -177,23 +177,41 @@ impl Store {
         Err(Error::invalid("fork clock has no acyclic retained origin"))
     }
 
+    /// Read the settled head commit under `limit`, waiting for any pending group-commit
+    /// fence under `limit`'s cancellation, deadline, and `no_wait` controls so historical
+    /// reads never resolve against an unfenced pending head.
+    fn head_under<C: crate::budgeted::Control>(&self, limit: &C) -> Result<CommitInfo> {
+        crate::sparql::extensions::assert_family(self.owner_dataset_id());
+        let mut w = limit.lock(&self.writer)?;
+        if let Err(e) = self.finish_group(&mut w, |group| group.await_led_under(self, limit)) {
+            limit.check(0)?;
+            if limit.no_wait() && matches!(e, Error::WriterBusy) {
+                return Err(e);
+            }
+        }
+        Ok(w.head)
+    }
+
     /// [`resolve`](Store::resolve) under `limit`. Under an accounting control, refuses an
-    /// invalid snapshot name and takes the writer's head under its control.
+    /// invalid snapshot name and takes the settled writer head under its control.
     pub(super) fn resolve_under<C: crate::budgeted::Control>(
         &self,
         at: &At,
         limit: &C,
     ) -> Result<Resolved> {
         if !C::ACCOUNTS {
-            return self.resolve(at);
+            if !C::CHECKS {
+                return self.resolve(at);
+            }
+            let head = self.head_under(limit)?;
+            return self.resolve_in(at, head, limit);
         }
         if let At::Snapshot(name) = at
             && !crate::history::valid_name(name)
         {
             return Err(Error::invalid("invalid snapshot name"));
         }
-        // Capture the same writer head as resolve(), but do not wait without control.
-        let head = limit.lock(&self.writer)?.head;
+        let head = self.head_under(limit)?;
         self.resolve_in(at, head, limit)
     }
 
@@ -984,12 +1002,12 @@ mod tests {
             &Default::default(),
         )
         .unwrap();
-        // Check 1 is entry, checks 2 and 3 are locking history (before and after
-        // try_lock_for), and check 4 is the post-materialize check before stats
-        // updates and caching.
+        // Check 1 is entry, check 2 is controlled `resolve_in_seq`, checks 3 and 4 are
+        // locking history (before and after try_lock_for), and check 5 is the
+        // post-materialize check before stats updates and caching.
         let control = CancelOn {
             checks: std::sync::atomic::AtomicUsize::new(0),
-            cancel_at: 4,
+            cancel_at: 5,
         };
         let result = store.snapshot_at_inner(&At::Commit(1), &control, None);
         assert!(

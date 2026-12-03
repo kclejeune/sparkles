@@ -1,0 +1,37 @@
+[package]
+name = "sparkles-geometry"
+description = "GeoSPARQL geometry representation, WKT/GeoJSON/GML/KML codecs, CRS transforms, units, spatial operations, and packed R-trees"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxiri.workspace = true
+oxrdf.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+quick-xml = { workspace = true, optional = true }
+georust = { workspace = true, optional = true }
+geo-index = { workspace = true, optional = true }
+geographiclib-rs = { workspace = true, optional = true }
+# CRSs an operator defines with proj4 strings (feature `proj4`; pure Rust, MIT OR
+# Apache-2.0); `epsg` adds crs-definitions' EPSG-derived table (CC0)
+proj4rs = { version = "0.2", default-features = false, optional = true }
+crs-definitions = { version = "0.5", optional = true }
+
+[dev-dependencies]
+rand.workspace = true
+tempfile.workspace = true
+
+[features]
+default = []
+geo = [
+    "dep:georust",
+    "dep:geo-index",
+    "dep:geographiclib-rs",
+    "dep:quick-xml",
+]
+proj4 = ["geo", "dep:proj4rs"]
+epsg = ["proj4", "dep:crs-definitions"]

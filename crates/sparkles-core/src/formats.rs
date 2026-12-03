@@ -857,7 +857,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("quota.json", 1),
     ds("changelog.json", 1),
     ds("history.json", 3),
-    ds("branches.json", 6),
+    ds("branches.json", 7),
     ds("branch.json", 2),
     ds("queries.json", 2),
     ds("mappings.json", 1),
@@ -875,7 +875,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("graphql.json", 1),
     named(ds("restore.json", 1), "restoreFormat"),
     ds("assistant.json", 1),
-    ds("memory.json", 4),
+    ds("memory.json", 5),
     ds("ingest.json", 1),
     ds("asks.json", 3),
     ds("query-suggestions.json", 1),
@@ -1206,10 +1206,24 @@ fn settings_max_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
 /// this build writes, except that a file whose content an older release reads keeps
 /// that older version, so only a file that uses a newer feature is refused by older
 /// releases. `memory.json` is format 2 when it holds `scratchBranches` with `ttl` only,
-/// format 3 when `scratchBranches` holds `maxPerPrincipal` or `notifyBefore`, and
-/// format 4 when it holds `redaction`.
+/// format 3 when `scratchBranches` holds `maxPerPrincipal` or `notifyBefore`, format 4
+/// when it holds `redaction`, and format 5 when any agent policy sets `sparqlUpdates`.
 fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
     if s.name == "memory.json" {
+        let has_sparql_updates = v
+            .get("agents")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|agents| {
+                agents.values().any(|policy| {
+                    policy
+                        .get("sparqlUpdates")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|mode| mode != "immediate")
+                })
+            });
+        if has_sparql_updates {
+            return 5;
+        }
         if v.get("redaction").is_some() {
             return 4;
         }
@@ -1751,7 +1765,7 @@ mod tests {
     #[test]
     fn memory_format_two_needs_scratch_branches() {
         use serde_json::json;
-        assert_eq!(settings_file("memory.json").unwrap().writes, 4);
+        assert_eq!(settings_file("memory.json").unwrap().writes, 5);
         let mut plain = json!({"agentGraphs": ["urn:x:a/*"]});
         stamp_settings("memory.json", &mut plain);
         assert_eq!(plain["format"], 1, "older releases keep reading it");
@@ -1762,7 +1776,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(v["format"], 2);
         assert!(check_settings("memory.json", &v).is_ok());
-        let e = check_settings("memory.json", &json!({"format": 5})).unwrap_err();
+        let e = check_settings("memory.json", &json!({"format": 6})).unwrap_err();
         assert!(matches!(e, Error::Unsupported(_)), "{e}");
     }
 
@@ -1792,6 +1806,18 @@ mod tests {
         stamp_settings("memory.json", &mut v);
         assert_eq!(v["format"], 4, "{v}");
         assert!(check_settings("memory.json", &v).is_ok());
+    }
+
+    #[test]
+    fn memory_format_five_needs_sparql_updates_review() {
+        use serde_json::json;
+        let mut immediate = json!({"agents": {"a": {"sparqlUpdates": "immediate"}}});
+        stamp_settings("memory.json", &mut immediate);
+        assert_eq!(immediate["format"], 1, "{immediate}");
+        let mut review = json!({"agents": {"a": {"sparqlUpdates": "review"}}});
+        stamp_settings("memory.json", &mut review);
+        assert_eq!(review["format"], 5, "{review}");
+        assert!(check_settings("memory.json", &review).is_ok());
     }
 
     #[test]

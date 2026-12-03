@@ -2,18 +2,28 @@
 //! templates, from what the caller may see.
 //!
 //! * `dataset`: the names of the datasets the caller may read (for `run_stored_query`
-//!   and the stored-query template, those with stored queries it may run).
-//! * `query`: the stored queries of the dataset named in the context.
+//!   and the stored-query template, those with stored queries it may run; for the
+//!   stored-query results template, those with eligible deterministic parameterless
+//!   queries; for the branches template, those where the caller may read any branch).
+//! * `query`: the stored queries of the dataset named in the context (filtered to
+//!   result-eligible queries for `sparkles://{dataset}/queries/{query}/results`).
 //! * `arguments` (`run_stored_query`): the parameter names of that stored query that the
 //!   value does not give yet, as `name=`.
 //! * `graph`: the named graphs of the dataset that the caller's view holds, at most
-//!   [`MAX_GRAPHS`] read.
+//!   [`MAX_GRAPHS`] read. Prompt arguments return raw named graph IRIs; the
+//!   `sparkles://{dataset}/graphs/{graph}` template returns `"default"` (when readable)
+//!   and percent-encoded named graph IRIs that expand directly into the URI template.
 //! * `term` (`explain_term`): the dataset's prefixes, as `pfx:`.
+//! * `iri` (`sparkles://{dataset}/entities/{iri}`), `question`, `profile`, `graphs`:
+//!   free-text arguments (`iri` accepts a percent-encoded entity IRI) that return no
+//!   server-enumerated completions.
 //!
 //! A value matches when it starts with the typed text. At most 100 values are returned,
 //! with the total and `hasMore`.
 
-use super::context::{ContextError, Kind, parse_uri};
+use super::context::{
+    ContextError, Kind, caller_reads_graph, parse_uri, percent_decode, percent_encode,
+};
 use super::tools::{Tools, dataset_prefixes, remaining};
 use super::{Call, McpServer};
 use crate::auth::Endpoint;
@@ -100,27 +110,76 @@ fn matching(values: impl IntoIterator<Item = String>, prefix: &str) -> Completio
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatasetScope {
+    Visible,
+    VisibleAnyBranch,
+    Stored,
+    QueryResults,
+}
+
+/// Decode the complete prefix of a partially typed percent-encoded string so SPARQL
+/// `STRSTARTS` can narrow candidate named graphs without dropping partial `%XX` typing.
+fn decoded_graph_prefix(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let end = if !bytes.is_empty() && bytes[bytes.len() - 1] == b'%' {
+        bytes.len() - 1
+    } else if bytes.len() >= 2 && bytes[bytes.len() - 2] == b'%' {
+        bytes.len() - 2
+    } else {
+        bytes.len()
+    };
+    percent_decode(&raw[..end]).unwrap_or_default()
+}
+
 impl Tools<'_> {
     fn complete(&self, req: &Request) -> Result<Completion, ContextError> {
         let unknown = |what: &str| ContextError::InvalidParams(format!("unknown {what}"));
-        // which prompt or template, and whether it is about stored queries
-        let (stored_only, args): (bool, &[&str]) = match &req.target {
+        // which prompt or template, dataset scope, whether `{graph}` is percent-encoded,
+        // and the valid argument names
+        let (scope, graph_template, args): (DatasetScope, bool, &[&str]) = match &req.target {
             Target::Prompt(name) => match name.as_str() {
-                "explore_dataset" => (false, &["dataset", "graph"]),
-                "answer_question" => (false, &["dataset", "question", "graph"]),
-                "run_stored_query" => (true, &["dataset", "query", "arguments"]),
-                "explain_term" => (false, &["dataset", "term"]),
-                "agent_memory" => (false, &["dataset"]),
-                "ask_graph" => (false, &["dataset", "question"]),
-                "ingest_document" => (false, &["dataset", "profile"]),
-                "consolidate_memory" => (false, &["dataset", "graphs"]),
+                "explore_dataset" => (DatasetScope::Visible, false, &["dataset", "graph"]),
+                "answer_question" => (
+                    DatasetScope::Visible,
+                    false,
+                    &["dataset", "question", "graph"],
+                ),
+                "run_stored_query" => (
+                    DatasetScope::Stored,
+                    false,
+                    &["dataset", "query", "arguments"],
+                ),
+                "explain_term" => (DatasetScope::Visible, false, &["dataset", "term"]),
+                "agent_memory" => (DatasetScope::Visible, false, &["dataset"]),
+                "ask_graph" => (DatasetScope::Visible, false, &["dataset", "question"]),
+                "ingest_document" => (DatasetScope::Visible, false, &["dataset", "profile"]),
+                "consolidate_memory" => (DatasetScope::Visible, false, &["dataset", "graphs"]),
                 _ => return Err(unknown(&format!("prompt: {name}"))),
             },
             Target::Template(uri) => {
-                let template = uri.replace("{dataset}", "d").replace("{query}", "q");
+                let template = uri
+                    .replace("{dataset}", "d")
+                    .replace("{query}", "q")
+                    .replace("{graph}", "default")
+                    .replace("{iri}", "urn%3Aexample%3Aentity");
                 match parse_uri(&template) {
-                    Some((_, Kind::Query, _)) => (true, &["dataset", "query"]),
-                    Some(_) => (false, &["dataset"]),
+                    Some((_, Kind::Query, _)) => {
+                        (DatasetScope::Stored, false, &["dataset", "query"])
+                    }
+                    Some((_, Kind::QueryResults, _)) => {
+                        (DatasetScope::QueryResults, false, &["dataset", "query"])
+                    }
+                    Some((_, Kind::Graph, _)) => {
+                        (DatasetScope::Visible, true, &["dataset", "graph"])
+                    }
+                    Some((_, Kind::Entity, _)) => {
+                        (DatasetScope::Visible, false, &["dataset", "iri"])
+                    }
+                    Some((_, Kind::Branches, _)) => {
+                        (DatasetScope::VisibleAnyBranch, false, &["dataset"])
+                    }
+                    Some(_) => (DatasetScope::Visible, false, &["dataset"]),
                     None => return Err(unknown(&format!("resource template: {uri}"))),
                 }
             }
@@ -135,18 +194,32 @@ impl Tools<'_> {
         let p = &self.call.principal;
         let value = req.value.as_str();
         if arg == "dataset" {
-            let names: Vec<String> = if stored_only {
-                self.server
+            let names: Vec<String> = match scope {
+                DatasetScope::Stored => self
+                    .server
                     .stored_tools(p)
                     .into_iter()
                     .map(|t| t.dataset.name.clone())
-                    .collect()
-            } else {
-                self.server
+                    .collect(),
+                DatasetScope::QueryResults => self
+                    .server
+                    .stored_tools(p)
+                    .into_iter()
+                    .filter(|t| t.is_result_eligible())
+                    .map(|t| t.dataset.name.clone())
+                    .collect(),
+                DatasetScope::VisibleAnyBranch => self
+                    .server
+                    .visible_any_branch(&p.clone().on_branch(None))
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .collect(),
+                DatasetScope::Visible => self
+                    .server
                     .visible(p)
                     .iter()
                     .map(|d| d.name.clone())
-                    .collect()
+                    .collect(),
             };
             return Ok(matching(names, value));
         }
@@ -159,7 +232,10 @@ impl Tools<'_> {
                 self.server
                     .stored_tools(p)
                     .into_iter()
-                    .filter(|t| t.dataset.name == ds.name)
+                    .filter(|t| {
+                        t.dataset.name == ds.name
+                            && (scope != DatasetScope::QueryResults || t.is_result_eligible())
+                    })
                     .map(|t| t.query),
                 value,
             )),
@@ -199,8 +275,20 @@ impl Tools<'_> {
                 dataset_prefixes(&ds).into_keys().map(|k| format!("{k}:")),
                 value,
             )),
+            "graph" if graph_template => {
+                let raw_prefix = decoded_graph_prefix(value);
+                let mut candidates: Vec<String> = self
+                    .graphs(&ds, &raw_prefix)?
+                    .into_iter()
+                    .map(|g| percent_encode(&g))
+                    .collect();
+                if caller_reads_graph(p, &ds.name, &oxrdf::GraphName::DefaultGraph) {
+                    candidates.push("default".to_string());
+                }
+                Ok(matching(candidates, value))
+            }
             "graph" => Ok(matching(self.graphs(&ds, value)?, value)),
-            // free text
+            // free text (`iri`, `question`, `profile`, `graphs`)
             _ => Ok(matching(Vec::new(), value)),
         }
     }

@@ -55,6 +55,65 @@ impl Dataset {
         Ok(ds)
     }
 
+    /// Like [`branch`](Self::branch), refusing with `branch-changed` unless `name` still
+    /// resolves to `expected_id`.
+    pub fn branch_with_id(&self, name: &str, expected_id: uuid::Uuid) -> Result<Dataset> {
+        let _use = self
+            .inner
+            .reference
+            .link
+            .enter()
+            .ok_or_else(|| crate::Error::invalid("the dataset is closed"))?;
+        if name == crate::branch::MAIN {
+            if self.store().dataset_id() != expected_id {
+                return Err(crate::Error::Conflict(format!(
+                    "branch {name} changed before execution; retry"
+                )));
+            }
+            return Ok(self.clone());
+        }
+        let id = self.store().branch_id_of(name)?;
+        if id != expected_id {
+            return Err(crate::Error::Conflict(format!(
+                "branch {name} changed before execution; retry"
+            )));
+        }
+        if let Some(ds) = self.cached_branch_by_id(name, expected_id) {
+            return Ok(ds);
+        }
+        let upstream = if self.store().root().is_none() {
+            self.store()
+                .branch_upstream_name(name)?
+                .filter(|n| n != crate::branch::MAIN)
+                .map(|n| self.branch(&n))
+                .transpose()?
+        } else {
+            None
+        };
+        let mut branches = self.state().branches.lock();
+        if let Some(ds) = branches.get(name)
+            && ds.store().branch_id() == expected_id
+        {
+            return Ok(ds.clone());
+        }
+        let store = self
+            .store()
+            .listed_branch_by_id_until(expected_id, &Default::default())?
+            .ok_or_else(|| {
+                crate::Error::Conflict(format!("branch {name} changed before execution; retry"))
+            })?
+            .shared()
+            .expect("non-main branch");
+        if self.store().branch_id_of(name)? != expected_id {
+            return Err(crate::Error::Conflict(format!(
+                "branch {name} changed before execution; retry"
+            )));
+        }
+        let ds = self.open_branch_store(store, upstream.as_ref().unwrap_or(self))?;
+        self.cache_branch(&mut branches, name, &ds);
+        Ok(ds)
+    }
+
     fn cache_branch(
         &self,
         branches: &mut std::collections::BTreeMap<String, Dataset>,
@@ -86,9 +145,13 @@ impl Dataset {
         )?;
         if ds.store().root().is_none() {
             ds.state().inherit_reasoning(source.state())?;
-            *ds.state().rdfs.write() = source.state().rdfs.read().as_ref().map(|r| {
-                std::sync::Arc::new(crate::sparql::rdfs::RdfsOnRead::new(r.source.clone()))
-            });
+            {
+                let mut dst = ds.state().rdfs.write();
+                *dst = source.state().rdfs.read().as_ref().map(|r| {
+                    std::sync::Arc::new(crate::sparql::rdfs::RdfsOnRead::new(r.source.clone()))
+                });
+                ds.state().bump_query_config_revision();
+            }
             let guard = source
                 .write_guard()
                 .map(|guard| guard.fork_for_store(ds.store()))
@@ -320,6 +383,27 @@ impl Dataset {
         Ok(info)
     }
 
+    /// Rename branch `name` to `new` only while `name` resolves to `expected_id`.
+    pub fn rename_branch_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        new: &str,
+    ) -> Result<crate::branch::BranchInfo> {
+        let _use = self
+            .inner
+            .reference
+            .link
+            .enter()
+            .ok_or_else(|| crate::Error::invalid("the dataset is closed"))?;
+        let info = self.store().rename_branch_id(name, expected_id, new)?;
+        let mut branches = self.state().branches.lock();
+        if let Some(ds) = branches.remove(name) {
+            branches.insert(new.to_string(), ds);
+        }
+        Ok(info)
+    }
+
     /// Delete branch `name` with options, which can re-parent the branches created from
     /// it (see [`Store::delete_branch_with`](crate::store::Store::delete_branch_with)).
     pub fn delete_branch_with(&self, name: &str, o: &crate::branch::DeleteOptions) -> Result<()> {
@@ -331,6 +415,45 @@ impl Dataset {
             .ok_or_else(|| crate::Error::invalid("the dataset is closed"))?;
         self.store().delete_branch_with(name, o)?;
         self.state().branches.lock().remove(name);
+        Ok(())
+    }
+
+    /// Delete branch `name` only while it resolves to `expected_id`.
+    pub fn delete_branch_with_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        o: &crate::branch::DeleteOptions,
+    ) -> Result<()> {
+        let _use = self
+            .inner
+            .reference
+            .link
+            .enter()
+            .ok_or_else(|| crate::Error::invalid("the dataset is closed"))?;
+        self.store().delete_branch_with_id(name, expected_id, o)?;
+        self.state().branches.lock().remove(name);
+        Ok(())
+    }
+
+    /// Delete branch `name` atomically only while it still resolves to `expected_id` and
+    /// has zero commits beyond its creation point under its own writer lock.
+    pub fn delete_empty_branch_with_id(&self, name: &str, expected_id: uuid::Uuid) -> Result<()> {
+        let _use = self
+            .inner
+            .reference
+            .link
+            .enter()
+            .ok_or_else(|| crate::Error::invalid("the dataset is closed"))?;
+        self.store()
+            .delete_empty_branch_with_id(name, expected_id)?;
+        let mut branches = self.state().branches.lock();
+        if branches
+            .get(name)
+            .is_some_and(|ds| ds.store().branch_id() == expected_id)
+        {
+            branches.remove(name);
+        }
         Ok(())
     }
 

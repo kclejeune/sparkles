@@ -28,7 +28,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) mod controlled;
-pub(crate) mod evidence;
+#[doc(hidden)]
+pub mod evidence;
 
 pub use crate::INFERRED_GRAPH;
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -481,7 +482,8 @@ impl<'a> GraphInfo<'a> {
 
 /// The solutions of a protection's pattern, as the keys a triple is looked up by.
 #[derive(Debug)]
-pub(crate) enum Passes {
+#[doc(hidden)]
+pub enum Passes {
     /// the pattern uses none of `?s`, `?p` and `?o`, and has a solution
     All,
     /// the same, without a solution
@@ -495,7 +497,8 @@ pub(crate) enum Passes {
 }
 
 impl Passes {
-    pub(crate) fn passes(&self, q: &[u64; 4]) -> bool {
+    #[doc(hidden)]
+    pub fn passes(&self, q: &[u64; 4]) -> bool {
         match self {
             Passes::All => true,
             Passes::None => false,
@@ -581,7 +584,8 @@ pub fn pattern_query(
 
 /// Evaluate a protection's pattern on `snap` (every graph merged into the default
 /// graph, `GRAPH` for the named ones), within the limits.
-pub(crate) fn passes(
+#[doc(hidden)]
+pub fn passes(
     snap: &Arc<Snapshot>,
     p: &Protection,
     caller: &Caller,

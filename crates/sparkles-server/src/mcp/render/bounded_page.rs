@@ -357,7 +357,8 @@ impl Serialize for Rows<'_> {
 #[serde(rename_all = "camelCase")]
 struct PageDoc<'a> {
     dataset: &'a str,
-    commit: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<u64>,
     query_type: &'static str,
     vars: JsonVars<'a>,
     rows: Rows<'a>,
@@ -367,7 +368,8 @@ struct PageDoc<'a> {
     truncated: Option<Truncated>,
     terms_shortened: usize,
     prefixes: PrefixMap<'a>,
-    elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<&'a str>,
 }
@@ -453,7 +455,9 @@ impl Table<'_> {
             };
             write!(out, " (TRUNCATED: {}={cap})", reason.name())?;
         }
-        write!(out, " · commit {}", page.commit)?;
+        if let Some(c) = page.commit {
+            write!(out, " · commit {c}")?;
+        }
         if self.shortened > 0 {
             write!(out, " · {} terms shortened", self.shortened)?;
         }
@@ -500,12 +504,18 @@ impl Table<'_> {
                 "\n# more: the next row alone exceeds maxBytes={}; lower maxTermChars or select fewer variables",
                 page.max_bytes
             )?,
-            Some(_) => write!(
-                out,
-                "\n# more: call sparql_query with the same query, offset={}, atCommit={}",
-                page.offset + self.count,
-                page.commit
-            )?,
+            Some(_) => match page.commit {
+                Some(c) => write!(
+                    out,
+                    "\n# more: call sparql_query with the same query, offset={}, atCommit={c}",
+                    page.offset + self.count,
+                )?,
+                None => write!(
+                    out,
+                    "\n# more: call sparql_query with the same query, offset={}",
+                    page.offset + self.count,
+                )?,
+            },
         }
         Ok(())
     }
@@ -679,7 +689,7 @@ pub(in crate::mcp) fn owned_page(
 }
 
 struct AskTable<'a> {
-    commit: u64,
+    commit: Option<u64>,
     boolean: bool,
     reasoning: Option<&'a str>,
 }
@@ -688,15 +698,18 @@ impl fmt::Display for AskTable<'_> {
         if let Some(h) = self.reasoning {
             writeln!(out, "# reasoning: {h}")?;
         }
-        write!(out, "# ASK · commit {}\n{}", self.commit, self.boolean)
+        match self.commit {
+            Some(c) => write!(out, "# ASK · commit {c}\n{}", self.boolean),
+            None => write!(out, "# ASK\n{}", self.boolean),
+        }
     }
 }
 
 pub(in crate::mcp) fn owned_ask(
     dataset: &str,
-    commit: u64,
+    commit: Option<u64>,
     boolean: bool,
-    elapsed_ms: f64,
+    elapsed_ms: Option<f64>,
     reasoning: Option<&str>,
     json: bool,
     budget: &NativeBudget,
@@ -770,7 +783,7 @@ mod tests {
                                 let end = result.len().min(limit);
                                 let page = QueryPage {
                                     dataset: "actual",
-                                    commit: 9,
+                                    commit: Some(9),
                                     query_type: if result.kind == QueryKind::Select {
                                         "SELECT"
                                     } else {
@@ -790,7 +803,7 @@ mod tests {
                                     max_rows: limit,
                                     max_bytes: cap,
                                     max_chars: maximum,
-                                    elapsed_ms: 0.125,
+                                    elapsed_ms: Some(0.125),
                                     reasoning,
                                 };
                                 for json in [false, true] {
@@ -818,16 +831,24 @@ mod tests {
         for reasoning in [None, Some("demand; derived=1")] {
             for boolean in [false, true] {
                 assert_eq!(
-                    owned_ask("ds", 4, boolean, 0.25, reasoning, false, &budget)
-                        .unwrap()
-                        .as_str(),
-                    super::super::ask_table(4, boolean, reasoning)
+                    owned_ask(
+                        "ds",
+                        Some(4),
+                        boolean,
+                        Some(0.25),
+                        reasoning,
+                        false,
+                        &budget
+                    )
+                    .unwrap()
+                    .as_str(),
+                    super::super::ask_table(Some(4), boolean, reasoning)
                 );
                 assert_eq!(
-                    owned_ask("ds", 4, boolean, 0.25, reasoning, true, &budget)
+                    owned_ask("ds", Some(4), boolean, Some(0.25), reasoning, true, &budget)
                         .unwrap()
                         .as_str(),
-                    super::super::ask_json("ds", 4, boolean, 0.25, reasoning)
+                    super::super::ask_json("ds", Some(4), boolean, Some(0.25), reasoning)
                 );
             }
         }
@@ -843,7 +864,7 @@ mod tests {
         let result = sparql::query(store.snapshot(), &query, &QueryOptions::default()).unwrap();
         let page = QueryPage {
             dataset: "physical",
-            commit: 3,
+            commit: Some(3),
             query_type: "SELECT",
             vars: Some(result.variables()),
             rows: RowSource::Solutions(result.rows().unwrap()),
@@ -854,7 +875,7 @@ mod tests {
             max_rows: 1,
             max_bytes: 1 << 20,
             max_chars: usize::MAX,
-            elapsed_ms: 0.0,
+            elapsed_ms: Some(0.0),
             reasoning: None,
         };
         let prefixes = Prefixes::new(&BTreeMap::new());
@@ -924,7 +945,7 @@ mod tests {
                 .spawn_scoped(scope, || {
                     let page = QueryPage {
                         dataset: "deep",
-                        commit: 1,
+                        commit: Some(1),
                         query_type: "CONSTRUCT",
                         vars: None,
                         rows: RowSource::Triples(&triples),
@@ -935,7 +956,7 @@ mod tests {
                         max_rows: 1,
                         max_bytes: 1 << 20,
                         max_chars: usize::MAX,
-                        elapsed_ms: 0.0,
+                        elapsed_ms: Some(0.0),
                         reasoning: None,
                     };
                     for json in [false, true] {
@@ -963,7 +984,7 @@ mod tests {
         let budget = result.output_budget().native_budget().unwrap();
         let make_page = |cap: usize| QueryPage {
             dataset: "actual",
-            commit: 1,
+            commit: Some(1),
             query_type: "SELECT",
             vars: Some(result.variables()),
             rows: RowSource::Solutions(result.rows_range(0..result.len()).unwrap()),
@@ -974,7 +995,7 @@ mod tests {
             max_rows: 100,
             max_bytes: cap,
             max_chars: 200,
-            elapsed_ms: 0.1,
+            elapsed_ms: Some(0.1),
             reasoning: None,
         };
         let full = owned_page(&make_page(4096), &prefixes, false, &budget).unwrap();
@@ -996,5 +1017,59 @@ mod tests {
             exact_len - 1,
             one_below.as_str()
         );
+    }
+
+    #[test]
+    fn table_and_json_omit_commit_and_elapsed_ms_when_none() {
+        let store = Store::in_memory(StoreOptions::default());
+        let prefixes = Prefixes::new(&BTreeMap::new());
+        let result = sparql::query(
+            store.snapshot(),
+            "SELECT ?s WHERE { VALUES ?s { <urn:a> <urn:b> } }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let budget = result.output_budget().native_budget().unwrap();
+        let page = QueryPage {
+            dataset: "ds",
+            commit: None,
+            query_type: "SELECT",
+            vars: Some(result.variables()),
+            rows: RowSource::Solutions(result.rows_range(0..1).unwrap()),
+            more_beyond: true,
+            total: Some(2),
+            total_is_lower_bound: false,
+            offset: 0,
+            max_rows: 1,
+            max_bytes: 4096,
+            max_chars: 200,
+            elapsed_ms: None,
+            reasoning: None,
+        };
+        let tbl = owned_page(&page, &prefixes, false, &budget).unwrap();
+        assert!(
+            !tbl.as_str().contains("commit"),
+            "table header must omit commit: {}",
+            tbl.as_str()
+        );
+        assert!(
+            !tbl.as_str().contains("atCommit"),
+            "table truncation trailer must omit atCommit: {}",
+            tbl.as_str()
+        );
+        assert!(tbl.as_str().contains("offset=1"), "{}", tbl.as_str());
+
+        let js = owned_page(&page, &prefixes, true, &budget).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(js.as_str()).unwrap();
+        assert!(doc.get("commit").is_none(), "{doc}");
+        assert!(doc.get("elapsedMs").is_none(), "{doc}");
+        assert!(doc["truncated"]["next"].get("atCommit").is_none(), "{doc}");
+
+        let ask_tbl = owned_ask("ds", None, true, None, None, false, &budget).unwrap();
+        assert!(!ask_tbl.as_str().contains("commit"), "{}", ask_tbl.as_str());
+        let ask_js = owned_ask("ds", None, true, None, None, true, &budget).unwrap();
+        let ask_doc: serde_json::Value = serde_json::from_str(ask_js.as_str()).unwrap();
+        assert!(ask_doc.get("commit").is_none(), "{ask_doc}");
+        assert!(ask_doc.get("elapsedMs").is_none(), "{ask_doc}");
     }
 }

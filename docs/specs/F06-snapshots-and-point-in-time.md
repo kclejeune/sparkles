@@ -1051,7 +1051,7 @@ Setup: `sparkles serve --data /tmp/s`, a fresh persistent dataset `ds`, and
     append handle);
   * `crates/sparkles-core/src/sparql/cache.rs`: `raw_key`;
   * `crates/sparkles-core/src/sparql/mod.rs`: `query` signature;
-  * `crates/sparkles-core/src/schema.rs`: `snapshot_identity`;
+  * `crates/sparkles-schema/src/lib.rs`: `snapshot_identity`;
   * `crates/sparkles-core/src/error.rs`;
   * `crates/sparkles/src/dataset.rs`: the public API list;
   * `crates/sparkles-server/src/http.rs`: routes, `ApiError` mapping, `query_endpoint`,

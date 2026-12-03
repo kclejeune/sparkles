@@ -751,8 +751,22 @@ pub(super) fn schemas() -> Map<String, J> {
                 "created": { "type": "string" },
                 "scratch": {
                     "type": ["object", "null"],
-                    "description": "Set on a scratch branch that the MCP tool create_branch made (C17 §5.7): the principal that created it, and `keep` when the branch never expires.",
-                    "properties": { "creator": { "type": "string" }, "keep": { "type": "boolean" } },
+                    "description": "Set on a scratch branch that the MCP tool create_branch made (C17 §5.7, C33): the principal that created it, `keep` when the branch never expires, and `sharedWith` when handed off to reviewer principals.",
+                    "properties": {
+                        "creator": { "type": "string" },
+                        "keep": { "type": "boolean" },
+                        "sharedWith": {
+                            "type": "array",
+                            "maxItems": sparkles::branch::MAX_HANDOFF_RECIPIENTS,
+                            "description": "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16). Stored sorted and deduplicated after trimming outer whitespace; each trimmed ID is at most 200 UTF-8 bytes (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`.",
+                            "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "pattern": sparkles::branch::PRINCIPAL_ID_PATTERN,
+                            },
+                        },
+                    },
                 },
                 "storage": {
                     "type": "object",
@@ -889,6 +903,17 @@ pub(super) fn schemas() -> Map<String, J> {
                 "protected": { "type": "boolean" },
                 "note": { "type": ["string", "null"] },
                 "scratch": { "type": "boolean", "enum": [false], "description": "`false` clears the scratch mark, so the branch becomes an ordinary branch that never expires and that only grants without graph restrictions merge or delete. Needs `admin` on the branch." },
+                "sharedWith": {
+                    "type": "array",
+                    "maxItems": sparkles::branch::MAX_HANDOFF_RECIPIENTS,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "pattern": sparkles::branch::PRINCIPAL_ID_PATTERN,
+                    },
+                    "description": "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 limit per ID (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. Creator or branch `admin` only; cannot be combined with `scratch: false`.",
+                },
             }),
         ),
     );

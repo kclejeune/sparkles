@@ -18,7 +18,7 @@
 //! memory, is as old as the time the server first counted its graph, which is kept in the
 //! dataset's `review.json` so that a restart does not reset it.
 
-use super::inbox::{asserting_graphs, plain_facts, reified_facts, review_kind};
+use super::inbox::{asserting_graphs, branch_review_kind, plain_facts, reified_facts};
 use crate::auth::{Level, Principal, on_branch};
 use crate::mcp::errors::ToolError;
 use crate::mcp::render::escape_into;
@@ -144,21 +144,29 @@ fn hash<T: Hash>(t: &T) -> u64 {
     h.finish()
 }
 
-/// Whether the dataset has memory settings that make an inbox: agent graphs or a
-/// consolidated graph.
+/// Whether the dataset has memory settings that make an inbox: agent graphs, a
+/// consolidated graph, or any agent with a review policy for facts or SPARQL updates.
 fn configured(m: &crate::assist::MemorySettings) -> bool {
-    !m.agent_graphs.is_empty() || m.consolidated_graph.is_some()
+    use crate::assist::ConversationFacts;
+    !m.agent_graphs.is_empty()
+        || m.consolidated_graph.is_some()
+        || m.agents.values().any(|a| {
+            a.conversation_facts == ConversationFacts::Review
+                || a.sparql_updates == ConversationFacts::Review
+        })
 }
 
 /// What a count of `ds` reads: the dataset, its head, its branches and its settings.
 fn fingerprint(ds: &Arc<Dataset>, m: &crate::assist::MemorySettings) -> u64 {
-    let branches: Vec<(String, u64, Option<u64>)> = ds
+    let branches: Vec<(String, &str, u64, Option<u64>)> = ds
         .store
         .branches()
         .unwrap_or_default()
         .into_iter()
-        .filter(|b| review_kind(&b.name).is_some())
-        .map(|b| (b.name, b.ahead, b.head.map(|h| h.seq)))
+        .filter_map(|b| {
+            let kind = branch_review_kind(&b)?;
+            Some((b.name, kind, b.ahead, b.head.map(|h| h.seq)))
+        })
         .collect();
     hash(&(
         Arc::as_ptr(ds) as usize,
@@ -490,7 +498,7 @@ fn count(
         .filter(|b| b.ahead > 0)
         .filter_map(|b| {
             Some(OpenBranch {
-                kind: review_kind(&b.name)?,
+                kind: branch_review_kind(&b)?,
                 created_ms: b.created_ms,
                 name: b.name,
                 facts: None,

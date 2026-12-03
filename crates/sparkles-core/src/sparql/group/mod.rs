@@ -7,9 +7,10 @@
 //! mode that runs it. The eager executor hands the operator its whole input table as one
 //! batch, and the cursor hands it the batches it pulls.
 
-pub(crate) mod acc;
-mod deferred;
-pub(crate) mod op;
+pub mod acc;
+#[doc(hidden)]
+pub mod deferred;
+pub mod op;
 pub(crate) mod par;
 
 pub(crate) use op::{Grouping, hashable, order_free, whole};

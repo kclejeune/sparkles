@@ -22,6 +22,7 @@ const MAX_TOOL_NAME: usize = 64;
 const MAX_CHANGES: usize = 100;
 
 /// One stored query offered as a tool.
+#[derive(Clone)]
 pub struct StoredTool {
     pub name: String,
     pub dataset: Arc<Dataset>,
@@ -121,6 +122,41 @@ fn param_schema(p: &sparkles::stored::Parameter) -> Value {
 }
 
 impl StoredTool {
+    /// Whether this stored query is eligible for the `sparkles://{ds}/queries/{query}/results`
+    /// data-change resource: read-only, no required parameters, and deterministic over local
+    /// RDF state (no `NOW()`, `RAND()`, `UUID()`, `STRUUID()`, `BNODE()`, `SAMPLE()`, or
+    /// federated `SERVICE`). Shared across listing, reading, watching, and completion.
+    pub fn is_result_eligible(&self) -> bool {
+        if self.kind == Kind::Update {
+            return false;
+        }
+        let no_required_params = self
+            .stored
+            .definition
+            .parameters
+            .values()
+            .all(|param| !param.is_required());
+        if !no_required_params {
+            return false;
+        }
+        self.parse_query()
+            .is_some_and(|q| is_deterministic_query(&q))
+    }
+
+    /// Whether this stored query specifies a top-level `ORDER BY` on its result rows.
+    pub fn has_top_level_order(&self) -> bool {
+        self.parse_query()
+            .is_some_and(|q| query_has_top_level_order(&q))
+    }
+
+    fn parse_query(&self) -> Option<spargebra::Query> {
+        let mut parser = spargebra::SparqlParser::new();
+        for (k, v) in super::tools::dataset_prefixes(&self.dataset) {
+            parser = parser.with_prefix(&k, &v).ok()?;
+        }
+        parser.parse_query(&self.stored.definition.query).ok()
+    }
+
     pub fn description(&self) -> String {
         let what = match self.kind {
             Kind::Select => "SELECT",
@@ -289,6 +325,37 @@ impl McpServer {
         }
         self.stored_tools(p).into_iter().find(|t| t.name == name)
     }
+
+    /// Run an already-resolved, read-only stored query definition directly (without
+    /// re-resolving by tool name) under normal MCP call admission and tool concurrency slots,
+    /// applying out-of-band resource rendering options (`render`).
+    pub(crate) async fn run_stored_query_def(
+        &self,
+        tool: StoredTool,
+        args: Map<String, Value>,
+        mut call: super::Call,
+        render: super::tools::ResourceRenderOpts,
+    ) -> Result<super::Outcome, ToolError> {
+        self.admit_call(&mut call).await?;
+        let Ok(permit) = self.shared.slots.clone().acquire_owned().await else {
+            return Err(ToolError::internal(&call.request_id));
+        };
+        let server = self.clone();
+        let request_id = call.request_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Tools {
+                server: &server,
+                call: &call,
+            }
+            .run_stored_query_def(&tool, args, render)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(target: "sparkles::mcp::stored", request_id, "MCP stored query resource panicked: {e}");
+            Err(ToolError::internal(&request_id))
+        })
+    }
 }
 
 impl Tools<'_> {
@@ -296,7 +363,7 @@ impl Tools<'_> {
     pub(super) fn stored_query(
         &self,
         name: &str,
-        mut args: Map<String, Value>,
+        args: Map<String, Value>,
     ) -> Result<super::Outcome, ToolError> {
         let Some(tool) = self.server.stored_tool(&self.call.principal, name) else {
             return Err(ToolError::internal(&self.call.request_id));
@@ -319,6 +386,23 @@ impl Tools<'_> {
 
         if tool.kind == Kind::Update {
             return self.stored_update(tool, args);
+        }
+        self.run_stored_query_def(&tool, args, super::tools::ResourceRenderOpts::default())
+    }
+
+    /// Execute an already-checked read-only stored query definition directly, refusing
+    /// updates explicitly so read-only resource dispatch never races with redefinition.
+    pub(super) fn run_stored_query_def(
+        &self,
+        tool: &StoredTool,
+        mut args: Map<String, Value>,
+        render: super::tools::ResourceRenderOpts,
+    ) -> Result<super::Outcome, ToolError> {
+        if tool.kind == Kind::Update {
+            return Err(ToolError::bad_argument(format!(
+                "stored update {} cannot run through read-only query dispatch",
+                tool.query
+            )));
         }
 
         let params = &tool.stored.definition.parameters;
@@ -358,7 +442,7 @@ impl Tools<'_> {
         rest.insert("dataset".into(), tool.dataset.name.clone().into());
         rest.insert("query".into(), tool.stored.definition.query.clone().into());
         let a: SparqlQueryArgs = super::tools::parse(rest)?;
-        self.run_sparql(a, bindings)
+        self.run_sparql_rendered(a, bindings, render)
     }
 
     /// Run a stored update tool with the preview-first flow of `sparql_update`, on the
@@ -494,5 +578,141 @@ fn control<T: serde::de::DeserializeOwned>(
         Some(v) => serde_json::from_value(v)
             .map(Some)
             .map_err(|e| ToolError::bad_argument(format!("{k}: {e}"))),
+    }
+}
+
+fn is_deterministic_query(q: &spargebra::Query) -> bool {
+    match q {
+        spargebra::Query::Select { pattern, .. }
+        | spargebra::Query::Construct { pattern, .. }
+        | spargebra::Query::Describe { pattern, .. }
+        | spargebra::Query::Ask { pattern, .. } => is_deterministic_pattern(pattern),
+    }
+}
+
+fn query_has_top_level_order(q: &spargebra::Query) -> bool {
+    let spargebra::Query::Select { pattern, .. } = q else {
+        return false;
+    };
+    let mut pattern = pattern;
+    loop {
+        match pattern {
+            spargebra::algebra::GraphPattern::OrderBy { .. } => return true,
+            spargebra::algebra::GraphPattern::Project { inner, .. }
+            | spargebra::algebra::GraphPattern::Distinct { inner }
+            | spargebra::algebra::GraphPattern::Reduced { inner }
+            | spargebra::algebra::GraphPattern::Slice { inner, .. } => pattern = inner.as_ref(),
+            _ => return false,
+        }
+    }
+}
+
+fn is_deterministic_pattern(p: &spargebra::algebra::GraphPattern) -> bool {
+    use spargebra::algebra::GraphPattern as GP;
+    match p {
+        GP::Bgp { .. } | GP::Path { .. } | GP::Values { .. } => true,
+        // `LIMIT`/`OFFSET` slices can drop rows on `ORDER BY` ties (including unprojected
+        // tie-breakers, blank nodes, or distinct lexical/numeric terms that compare equal),
+        // making the cut depend on scan/plan order. Conservatively exclude all slices.
+        GP::Service { .. } | GP::Reduced { .. } | GP::Slice { .. } => false,
+        GP::Join { left, right }
+        | GP::Union { left, right }
+        | GP::Minus { left, right }
+        | GP::Lateral { left, right }
+        | GP::SemiJoin { left, right }
+        | GP::AntiJoin { left, right } => {
+            is_deterministic_pattern(left) && is_deterministic_pattern(right)
+        }
+        GP::LeftJoin {
+            left,
+            right,
+            expression,
+        } => {
+            is_deterministic_pattern(left)
+                && is_deterministic_pattern(right)
+                && expression.as_ref().is_none_or(is_deterministic_expr)
+        }
+        GP::Filter { expr, inner } => {
+            is_deterministic_expr(expr) && is_deterministic_pattern(inner)
+        }
+        GP::Graph { inner, .. } | GP::Project { inner, .. } | GP::Distinct { inner } => {
+            is_deterministic_pattern(inner)
+        }
+        GP::Extend {
+            inner, expression, ..
+        }
+        | GP::Assign {
+            inner, expression, ..
+        }
+        | GP::Unfold {
+            inner, expression, ..
+        } => is_deterministic_pattern(inner) && is_deterministic_expr(expression),
+        GP::OrderBy { inner, expression } => {
+            is_deterministic_pattern(inner) && expression.iter().all(is_deterministic_order)
+        }
+        GP::Group {
+            inner, aggregates, ..
+        } => {
+            is_deterministic_pattern(inner)
+                && aggregates
+                    .iter()
+                    .all(|(_, agg)| is_deterministic_aggregate(agg))
+        }
+    }
+}
+
+fn is_deterministic_order(o: &spargebra::algebra::OrderExpression) -> bool {
+    match o {
+        spargebra::algebra::OrderExpression::Asc(e)
+        | spargebra::algebra::OrderExpression::Desc(e) => is_deterministic_expr(e),
+    }
+}
+
+fn is_deterministic_aggregate(agg: &spargebra::algebra::AggregateExpression) -> bool {
+    use spargebra::algebra::{AggregateExpression as AE, AggregateFunction as AF};
+    match agg {
+        AE::CountSolutions { .. } => true,
+        AE::FunctionCall { name, expr, .. } => {
+            !matches!(name, AF::Sample | AF::GroupConcat { .. }) && is_deterministic_expr(expr)
+        }
+        // Even ordered `FOLD` can encounter ties on its sort keys, making the folded
+        // result depend on scan/plan order. Conservatively exclude all folds.
+        AE::Fold { .. } => false,
+    }
+}
+
+fn is_deterministic_expr(e: &spargebra::algebra::Expression) -> bool {
+    use spargebra::algebra::{Expression as E, Function};
+    match e {
+        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => true,
+        E::Or(a, b)
+        | E::And(a, b)
+        | E::Equal(a, b)
+        | E::SameTerm(a, b)
+        | E::Greater(a, b)
+        | E::GreaterOrEqual(a, b)
+        | E::Less(a, b)
+        | E::LessOrEqual(a, b)
+        | E::Add(a, b)
+        | E::Subtract(a, b)
+        | E::Multiply(a, b)
+        | E::Divide(a, b) => is_deterministic_expr(a) && is_deterministic_expr(b),
+        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => is_deterministic_expr(a),
+        E::In(a, list) => is_deterministic_expr(a) && list.iter().all(is_deterministic_expr),
+        E::If(a, b, c) => {
+            is_deterministic_expr(a) && is_deterministic_expr(b) && is_deterministic_expr(c)
+        }
+        E::Coalesce(args) => args.iter().all(is_deterministic_expr),
+        E::Exists(inner) => is_deterministic_pattern(inner),
+        E::FunctionCall(f, args) => {
+            !matches!(
+                f,
+                Function::Now
+                    | Function::Rand
+                    | Function::Uuid
+                    | Function::StrUuid
+                    | Function::BNode
+            ) && args.iter().all(is_deterministic_expr)
+        }
     }
 }

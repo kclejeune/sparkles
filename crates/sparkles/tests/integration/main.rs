@@ -11,6 +11,7 @@ mod catalog;
 #[cfg(feature = "backup")]
 mod catalog_backup;
 mod catalog_pool;
+mod compat_api;
 mod dataset;
 mod dataset_handles;
 #[cfg(all(feature = "shacl", feature = "shex"))]

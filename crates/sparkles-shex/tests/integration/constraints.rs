@@ -1,7 +1,7 @@
 //! The constraints layer of a schema report from the schema of a ShEx guard.
 
-use sparkles_core::schema::constraints::{Enforcement, SourceKind};
 use sparkles_core::store::{Store, StoreOptions};
+use sparkles_schema::constraints::{Enforcement, SourceKind};
 use sparkles_shex::NoImports;
 use sparkles_shex::constraints::guard_source;
 use sparkles_shex::guard::{SetOutcome, ShexValidationConfig, set_config};
@@ -33,7 +33,7 @@ fn config(mode: &str) -> ShexValidationConfig {
     c
 }
 
-fn source(mode: &str) -> sparkles_core::schema::constraints::ConstraintSource {
+fn source(mode: &str) -> sparkles_schema::constraints::ConstraintSource {
     let store = Store::in_memory(StoreOptions::default());
     let SetOutcome::Installed(g, _) = set_config(&store, Some(config(mode)), &NoImports).unwrap()
     else {
@@ -139,7 +139,7 @@ fn warn_mode_only_reports() {
     );
 }
 
-fn class_of(schema: &str, class: &str) -> sparkles_core::schema::constraints::ClassConstraints {
+fn class_of(schema: &str, class: &str) -> sparkles_schema::constraints::ClassConstraints {
     let c: ShexValidationConfig = serde_json::from_value(serde_json::json!({
         "language": "shex",
         "mode": "reject",

@@ -49,6 +49,19 @@ fn delta(days: f64) -> TimeDelta {
     TimeDelta::milliseconds((days * 86_400_000.0) as i64)
 }
 
+fn has_compact_queue_suffix(name: &str, suffix: &str) -> bool {
+    let Some(prefix) = name.strip_suffix(suffix) else {
+        return false;
+    };
+    let Some((_, hash)) = prefix.rsplit_once('.') else {
+        return false;
+    };
+    hash.len() == 12
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 /// The branch name prefixes of review work, as the memory inbox reads them.
 fn review_kind(name: &str) -> Option<&'static str> {
     if name.starts_with("ingest.") || name.starts_with("ingest-") {
@@ -58,14 +71,29 @@ fn review_kind(name: &str) -> Option<&'static str> {
     } else if name.starts_with("consolidation.") {
         Some("consolidation")
     } else if name.starts_with("proposals.") || name.starts_with("proposals-") {
-        Some(if name.contains("consolidat") {
-            "consolidation"
+        if name.ends_with(".inbox") || has_compact_queue_suffix(name, ".i") {
+            Some("inbox")
+        } else if name.ends_with(".updates") || has_compact_queue_suffix(name, ".u") {
+            Some("proposal")
+        } else if name.contains("consolidat") {
+            Some("consolidation")
         } else {
-            "proposal"
-        })
+            Some("proposal")
+        }
     } else {
         None
     }
+}
+
+fn branch_review_kind(info: &sparkles::branch::BranchInfo) -> Option<&'static str> {
+    if let Some(q) = info.scratch.as_ref().and_then(|s| s.review_queue.as_ref()) {
+        match q.kind.as_str() {
+            "conversationFacts" => return Some("inbox"),
+            "sparqlUpdates" => return Some("proposal"),
+            _ => {}
+        }
+    }
+    review_kind(&info.name)
 }
 
 fn days_text(d: TimeDelta) -> String {
@@ -99,7 +127,7 @@ pub fn memory_review(st: &Arc<AppState>, name: &str, now: DateTime<Utc>) -> Opti
         .branches()
         .ok()?
         .into_iter()
-        .filter(|b| review_kind(&b.name).is_some() && b.ahead > 0)
+        .filter(|b| branch_review_kind(b).is_some() && b.ahead > 0)
         .collect();
     if open.is_empty() {
         clear(st, &key);
@@ -138,7 +166,7 @@ pub fn memory_review(st: &Arc<AppState>, name: &str, now: DateTime<Utc>) -> Opti
             "open": n,
             "oldest": {
                 "branch": oldest.name,
-                "kind": review_kind(&oldest.name),
+                "kind": branch_review_kind(oldest),
                 "created": super::rfc3339(created),
             },
             "branches": open.iter().take(MAX_BRANCHES).map(|b| b.name.clone()).collect::<Vec<_>>(),

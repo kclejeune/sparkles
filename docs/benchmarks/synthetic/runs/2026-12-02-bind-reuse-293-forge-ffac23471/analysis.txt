@@ -1,0 +1,390 @@
+=== ARM VALIDITY AND ANSWERS ===
+all-control         : valid=False spread=13.57% (queries>=0.3ms=152, unjudged=0) speed=[0.9919, 1.0160] N=166 ans_diff=0 err=0 gm_exec=0.9988 gm_wall=0.9981
+all-candidate       : valid=False spread=13.03% (queries>=0.3ms=152, unjudged=0) speed=[0.9882, 1.0143] N=166 ans_diff=0 err=0 gm_exec=0.8660 gm_wall=0.8700
+one-control         : valid=True  spread= 2.46% (queries>=0.3ms=70, unjudged=0) speed=[0.9977, 1.0044] N= 84 ans_diff=0 err=0 gm_exec=1.0001 gm_wall=1.0054
+one-candidate       : valid=True  spread= 2.64% (queries>=0.3ms=70, unjudged=0) speed=[0.9980, 1.0103] N= 84 ans_diff=0 err=0 gm_exec=1.0400 gm_wall=1.0152
+one-candidate/rerun : valid=True  spread= 2.01% (queries>=0.3ms=46, unjudged=0) speed=[0.9967, 1.0032] N= 59 ans_diff=0 err=0 gm_exec=1.0639 gm_wall=1.0254
+eager-control       : valid=False spread=18.59% (queries>=0.3ms=64, unjudged=0) speed=[0.9885, 1.0213] N= 78 ans_diff=0 err=0 gm_exec=0.9959 gm_wall=0.9965
+eager-candidate     : valid=False spread=18.09% (queries>=0.3ms=64, unjudged=0) speed=[0.9574, 1.0874] N= 78 ans_diff=0 err=0 gm_exec=1.0075 gm_wall=1.0039
+
+=== PAIR one (VALID, N=84) ===
+  >=1.10x=15 real_costs(<1.10x)=44 faster=9 noise=16 sub300us_misses=14
+  --- FAILURES (>=1.10x) (15) ---
+    int-global-repeat-2048             a=  0.2711ms b=  0.3070ms r=1.1324x [1.1304,1.1347]     +35.9us ctrl=0.9954x rerun=True
+    int-late-skew-2048                 a=  0.2437ms b=  0.2804ms r=1.1507x [1.1435,1.1553]     +36.7us ctrl=1.0051x rerun=True
+    int-low-repeat-2048                a=  0.2430ms b=  0.2804ms r=1.1537x [1.1494,1.1560]     +37.4us ctrl=0.9969x rerun=True
+    int-low-repeat-262144              a= 28.9785ms b= 33.5982ms r=1.1594x [1.1592,1.1597]   +4619.6us ctrl=1.0000x rerun=True
+    int-low-repeat-65536               a=  7.2605ms b=  8.4150ms r=1.1590x [1.1580,1.1595]   +1154.5us ctrl=1.0002x rerun=True
+    int-moderate-repeat-2048           a=  0.2433ms b=  0.2806ms r=1.1533x [1.1461,1.1573]     +37.3us ctrl=1.0019x rerun=True
+    int-one-early-duplicate-2048       a=  0.2421ms b=  0.2803ms r=1.1577x [1.1519,1.1607]     +38.2us ctrl=1.0001x rerun=True
+    int-random-60-2048                 a=  0.1731ms b=  0.1929ms r=1.1144x [1.1087,1.1193]     +19.8us ctrl=1.0039x rerun=True
+    int-stride-16-2048                 a=  0.2444ms b=  0.2814ms r=1.1512x [1.1469,1.1552]     +37.0us ctrl=0.9976x rerun=True
+    int-stride-16-262144               a= 29.0663ms b= 33.5854ms r=1.1555x [1.1548,1.1562]   +4519.1us ctrl=0.9995x rerun=True
+    int-stride-16-65536                a=  7.2835ms b=  8.4151ms r=1.1554x [1.1543,1.1562]   +1131.6us ctrl=0.9997x rerun=True
+    int-stride-8-2048                  a=  0.2440ms b=  0.2814ms r=1.1535x [1.1496,1.1549]     +37.5us ctrl=0.9926x rerun=True
+    int-unique-2048                    a=  0.2436ms b=  0.2809ms r=1.1532x [1.1473,1.1590]     +37.3us ctrl=0.9944x rerun=True
+    int-unique-262144                  a= 28.9407ms b= 33.5521ms r=1.1593x [1.1591,1.1595]   +4611.4us ctrl=1.0002x rerun=True
+    int-unique-65536                   a=  7.2499ms b=  8.4061ms r=1.1595x [1.1585,1.1602]   +1156.3us ctrl=1.0007x rerun=True
+  --- REAL COSTS (low>1.0, >+0.5us, <1.10x) (44) ---
+    date-global-repeat-2048            a=  1.4254ms b=  1.5088ms r=1.0585x [1.0575,1.0612]     +83.4us ctrl=1.0010x rerun=True
+    date-late-skew-2048                a=  1.2448ms b=  1.3174ms r=1.0583x [1.0570,1.0596]     +72.6us ctrl=1.0016x rerun=True
+    date-low-repeat-2048               a=  1.2434ms b=  1.3145ms r=1.0572x [1.0555,1.0599]     +71.1us ctrl=1.0023x rerun=True
+    date-low-repeat-262144             a=157.8419ms b=166.3348ms r=1.0538x [1.0517,1.0543]   +8492.9us ctrl=1.0005x rerun=True
+    date-low-repeat-65536              a= 38.7316ms b= 40.8929ms r=1.0558x [1.0544,1.0582]   +2161.3us ctrl=1.0007x rerun=True
+    date-one-early-duplicate-2048      a=  1.2477ms b=  1.3192ms r=1.0573x [1.0567,1.0584]     +71.5us ctrl=0.9990x rerun=True
+    date-stride-16-2048                a=  1.2302ms b=  1.2986ms r=1.0556x [1.0541,1.0571]     +68.4us ctrl=1.0008x rerun=True
+    date-stride-16-262144              a=155.8823ms b=164.0651ms r=1.0525x [1.0502,1.0546]   +8182.9us ctrl=1.0045x rerun=True
+    date-stride-16-65536               a= 38.2360ms b= 40.4371ms r=1.0576x [1.0561,1.0595]   +2201.1us ctrl=0.9987x rerun=True
+    date-stride-8-2048                 a=  1.1990ms b=  1.2668ms r=1.0565x [1.0555,1.0578]     +67.8us ctrl=1.0006x rerun=True
+    date-sustained-skew-2048           a=  0.1448ms b=  0.1501ms r=1.0364x [1.0262,1.0411]      +5.3us ctrl=0.9962x rerun=True
+    date-unique-2048                   a=  1.2501ms b=  1.3218ms r=1.0574x [1.0549,1.0597]     +71.7us ctrl=1.0002x rerun=True
+    date-unique-262144                 a=159.0412ms b=167.3590ms r=1.0523x [1.0495,1.0535]   +8317.8us ctrl=0.9986x rerun=True
+    date-unique-65536                  a= 38.8446ms b= 41.1099ms r=1.0583x [1.0575,1.0595]   +2265.3us ctrl=0.9999x rerun=True
+    iri-global-repeat-2048             a=  1.5477ms b=  1.6084ms r=1.0392x [1.0387,1.0425]     +60.7us ctrl=1.0010x rerun=True
+    iri-late-skew-2048                 a=  1.4946ms b=  1.5489ms r=1.0363x [1.0331,1.0396]     +54.3us ctrl=0.9988x rerun=True
+    iri-low-repeat-2048                a=  1.4903ms b=  1.5445ms r=1.0364x [1.0337,1.0415]     +54.2us ctrl=1.0008x rerun=True
+    iri-low-repeat-262144              a=220.4765ms b=225.4876ms r=1.0227x [1.0201,1.0268]   +5011.2us ctrl=1.0011x rerun=True
+    iri-low-repeat-65536               a= 48.7665ms b= 50.1223ms r=1.0278x [1.0226,1.0322]   +1355.7us ctrl=1.0009x rerun=True
+    iri-one-early-duplicate-2048       a=  1.5051ms b=  1.5563ms r=1.0340x [1.0312,1.0362]     +51.2us ctrl=1.0027x rerun=True
+    iri-stride-16-2048                 a=  1.4927ms b=  1.5395ms r=1.0314x [1.0286,1.0345]     +46.8us ctrl=1.0042x rerun=True
+    iri-stride-16-262144               a=205.2164ms b=210.3334ms r=1.0249x [1.0199,1.0310]   +5117.0us ctrl=1.0015x rerun=True
+    iri-stride-16-65536                a= 48.2847ms b= 49.6217ms r=1.0277x [1.0221,1.0341]   +1337.0us ctrl=1.0031x rerun=True
+    iri-stride-8-2048                  a=  1.4443ms b=  1.4934ms r=1.0340x [1.0302,1.0381]     +49.1us ctrl=1.0025x rerun=True
+    iri-sustained-skew-2048            a=  0.0905ms b=  0.0930ms r=1.0270x [1.0164,1.0428]      +2.4us ctrl=1.0188x rerun=True
+    iri-unique-2048                    a=  1.5087ms b=  1.5625ms r=1.0357x [1.0313,1.0412]     +53.8us ctrl=1.0013x rerun=True
+    iri-unique-262144                  a=221.2341ms b=226.7449ms r=1.0249x [1.0224,1.0268]   +5510.8us ctrl=1.0017x rerun=True
+    iri-unique-65536                   a= 48.8895ms b= 50.4442ms r=1.0318x [1.0255,1.0388]   +1554.8us ctrl=1.0007x rerun=True
+    join-str-unique-262144             a= 74.4985ms b= 75.9497ms r=1.0195x [1.0151,1.0240]   +1451.1us ctrl=1.0026x rerun=True
+    join-str-unique-65536              a= 18.7254ms b= 19.1712ms r=1.0238x [1.0207,1.0270]    +445.8us ctrl=0.9989x rerun=True
+    sha-sustained-skew-2048            a=  0.2329ms b=  0.2397ms r=1.0290x [1.0246,1.0350]      +6.7us ctrl=0.9994x rerun=True
+    str-global-repeat-2048             a=  1.3706ms b=  1.4010ms r=1.0221x [1.0187,1.0257]     +30.3us ctrl=1.0007x rerun=True
+    str-late-skew-2048                 a=  1.1795ms b=  1.2073ms r=1.0235x [1.0216,1.0266]     +27.8us ctrl=1.0003x rerun=True
+    str-low-repeat-2048                a=  1.1812ms b=  1.2046ms r=1.0198x [1.0156,1.0213]     +23.4us ctrl=1.0005x rerun=True
+    str-low-repeat-262144              a=145.4352ms b=148.1494ms r=1.0187x [1.0186,1.0208]   +2714.2us ctrl=1.0002x rerun=True
+    str-one-early-duplicate-2048       a=  1.1819ms b=  1.2108ms r=1.0245x [1.0209,1.0291]     +28.9us ctrl=1.0051x rerun=True
+    str-stride-16-2048                 a=  1.1641ms b=  1.1915ms r=1.0235x [1.0204,1.0260]     +27.4us ctrl=1.0004x rerun=True
+    str-stride-16-262144               a=144.1357ms b=147.1797ms r=1.0211x [1.0186,1.0229]   +3044.0us ctrl=0.9968x rerun=True
+    str-stride-16-65536                a= 35.8782ms b= 36.8580ms r=1.0273x [1.0246,1.0300]    +979.7us ctrl=0.9995x rerun=True
+    str-stride-8-2048                  a=  1.1390ms b=  1.1660ms r=1.0237x [1.0204,1.0261]     +26.9us ctrl=0.9996x rerun=True
+    str-sustained-skew-2048            a=  0.0840ms b=  0.0867ms r=1.0329x [1.0160,1.0426]      +2.8us ctrl=0.9949x rerun=True
+    str-unique-2048                    a=  1.1843ms b=  1.2100ms r=1.0217x [1.0189,1.0242]     +25.7us ctrl=1.0000x rerun=True
+    str-unique-262144                  a=145.7558ms b=148.6019ms r=1.0195x [1.0142,1.0240]   +2846.1us ctrl=0.9999x rerun=True
+    str-unique-65536                   a= 36.2842ms b= 37.1249ms r=1.0232x [1.0215,1.0256]    +840.6us ctrl=0.9979x rerun=True
+  --- FASTER (high<1.0) (9) ---
+    str-moderate-repeat-2048           a=  1.0831ms b=  1.0065ms r=0.9293x [0.9242,0.9348]     -76.6us ctrl=0.9971x rerun=False
+    str-random-60-2048                 a=  0.7644ms b=  0.7136ms r=0.9336x [0.9215,0.9388]     -50.8us ctrl=1.0004x rerun=False
+    sha-moderate-repeat-2048           a=  2.0370ms b=  1.9121ms r=0.9387x [0.9360,0.9453]    -124.9us ctrl=1.0001x rerun=False
+    iri-random-60-2048                 a=  0.9445ms b=  0.8889ms r=0.9411x [0.9367,0.9446]     -55.6us ctrl=1.0018x rerun=False
+    iri-moderate-repeat-2048           a=  1.3383ms b=  1.2622ms r=0.9431x [0.9317,0.9495]     -76.1us ctrl=1.0005x rerun=False
+    sha-random-60-2048                 a=  1.4404ms b=  1.3600ms r=0.9441x [0.9417,0.9483]     -80.5us ctrl=1.0012x rerun=False
+    date-moderate-repeat-2048          a=  1.1265ms b=  1.0990ms r=0.9756x [0.9722,0.9815]     -27.5us ctrl=0.9994x rerun=False
+    date-random-60-2048                a=  0.8089ms b=  0.7938ms r=0.9812x [0.9774,0.9881]     -15.2us ctrl=0.9982x rerun=False
+    sha-stride-16-262144               a=323.8960ms b=321.9090ms r=0.9939x [0.9919,0.9986]   -1987.0us ctrl=0.9992x rerun=False
+  --- NOISE (16) ---
+    int-sustained-skew-2048            a=  0.0385ms b=  0.0414ms r=1.0752x [0.9851,1.0905]      +2.9us ctrl=0.9986x rerun=False
+    join-sha-unique-262144             a=160.9953ms b=160.9736ms r=0.9999x [0.9989,1.0038]     -21.7us ctrl=0.9994x rerun=False
+    join-sha-unique-65536              a= 39.5111ms b= 39.4881ms r=0.9994x [0.9833,1.0099]     -23.0us ctrl=0.9962x rerun=False
+    sha-global-repeat-2048             a=  2.4939ms b=  2.4953ms r=1.0006x [0.9963,1.0057]      +1.5us ctrl=0.9991x rerun=False
+    sha-late-skew-2048                 a=  2.4447ms b=  2.4382ms r=0.9974x [0.9940,1.0033]      -6.5us ctrl=1.0010x rerun=False
+    sha-low-repeat-2048                a=  2.4329ms b=  2.4315ms r=0.9994x [0.9971,1.0082]      -1.4us ctrl=1.0011x rerun=False
+    sha-low-repeat-262144              a=325.3842ms b=325.2173ms r=0.9995x [0.9973,1.0047]    -166.9us ctrl=1.0006x rerun=False
+    sha-low-repeat-65536               a= 78.3223ms b= 78.7265ms r=1.0052x [0.9999,1.0096]    +404.1us ctrl=0.9927x rerun=False
+    sha-one-early-duplicate-2048       a=  2.4434ms b=  2.4399ms r=0.9986x [0.9976,1.0056]      -3.5us ctrl=0.9986x rerun=False
+    sha-stride-16-2048                 a=  2.4218ms b=  2.4279ms r=1.0025x [0.9951,1.0116]      +6.0us ctrl=1.0031x rerun=False
+    sha-stride-16-65536                a= 77.7821ms b= 78.0030ms r=1.0028x [0.9985,1.0072]    +220.9us ctrl=0.9943x rerun=False
+    sha-stride-8-2048                  a=  2.3768ms b=  2.3784ms r=1.0007x [0.9965,1.0068]      +1.6us ctrl=1.0002x rerun=False
+    sha-unique-2048                    a=  2.4371ms b=  2.4400ms r=1.0012x [0.9967,1.0050]      +2.8us ctrl=1.0007x rerun=False
+    sha-unique-262144                  a=326.8263ms b=325.3699ms r=0.9955x [0.9937,1.0009]   -1456.5us ctrl=0.9982x rerun=False
+    sha-unique-65536                   a= 79.0636ms b= 79.1272ms r=1.0008x [0.9947,1.0091]     +63.6us ctrl=0.9945x rerun=False
+    str-low-repeat-65536               a= 35.8865ms b= 36.7096ms r=1.0229x [0.9984,1.0335]    +823.2us ctrl=1.0072x rerun=False
+  --- SUB-0.3ms THRESHOLD MISSES (base<0.3ms, high>1.02, >+0.5us) (14) ---
+    date-sustained-skew-2048           a=  0.1448ms b=  0.1501ms r=1.0364x [1.0262,1.0411]      +5.3us ctrl=0.9962x rerun=True
+    int-global-repeat-2048             a=  0.2711ms b=  0.3070ms r=1.1324x [1.1304,1.1347]     +35.9us ctrl=0.9954x rerun=True
+    int-late-skew-2048                 a=  0.2437ms b=  0.2804ms r=1.1507x [1.1435,1.1553]     +36.7us ctrl=1.0051x rerun=True
+    int-low-repeat-2048                a=  0.2430ms b=  0.2804ms r=1.1537x [1.1494,1.1560]     +37.4us ctrl=0.9969x rerun=True
+    int-moderate-repeat-2048           a=  0.2433ms b=  0.2806ms r=1.1533x [1.1461,1.1573]     +37.3us ctrl=1.0019x rerun=True
+    int-one-early-duplicate-2048       a=  0.2421ms b=  0.2803ms r=1.1577x [1.1519,1.1607]     +38.2us ctrl=1.0001x rerun=True
+    int-random-60-2048                 a=  0.1731ms b=  0.1929ms r=1.1144x [1.1087,1.1193]     +19.8us ctrl=1.0039x rerun=True
+    int-stride-16-2048                 a=  0.2444ms b=  0.2814ms r=1.1512x [1.1469,1.1552]     +37.0us ctrl=0.9976x rerun=True
+    int-stride-8-2048                  a=  0.2440ms b=  0.2814ms r=1.1535x [1.1496,1.1549]     +37.5us ctrl=0.9926x rerun=True
+    int-sustained-skew-2048            a=  0.0385ms b=  0.0414ms r=1.0752x [0.9851,1.0905]      +2.9us ctrl=0.9986x rerun=False
+    int-unique-2048                    a=  0.2436ms b=  0.2809ms r=1.1532x [1.1473,1.1590]     +37.3us ctrl=0.9944x rerun=True
+    iri-sustained-skew-2048            a=  0.0905ms b=  0.0930ms r=1.0270x [1.0164,1.0428]      +2.4us ctrl=1.0188x rerun=True
+    sha-sustained-skew-2048            a=  0.2329ms b=  0.2397ms r=1.0290x [1.0246,1.0350]      +6.7us ctrl=0.9994x rerun=True
+    str-sustained-skew-2048            a=  0.0840ms b=  0.0867ms r=1.0329x [1.0160,1.0426]      +2.8us ctrl=0.9949x rerun=True
+
+=== PAIR all (INVALID (diagnostic only), N=166) ===
+  >=1.10x=2 real_costs(<1.10x)=35 faster=63 noise=66 sub300us_misses=8
+  --- FAILURES (>=1.10x) (2) ---
+    int-global-repeat-2048             a=  0.2792ms b=  0.3142ms r=1.1254x [0.9699,1.3462]     +35.0us ctrl=0.9975x rerun=False
+    int-stride-16-2048                 a=  0.2481ms b=  0.2932ms r=1.1818x [0.9470,1.4928]     +45.1us ctrl=1.0007x rerun=False
+  --- REAL COSTS (low>1.0, >+0.5us, <1.10x) (35) ---
+    date-global-repeat-65536           a= 13.4281ms b= 13.8213ms r=1.0293x [1.0019,1.0545]    +393.2us ctrl=0.9977x rerun=False
+    date-low-repeat-65536              a= 14.8015ms b= 15.5767ms r=1.0524x [1.0312,1.0725]    +775.2us ctrl=1.0048x rerun=False
+    date-one-early-duplicate-65536     a= 16.0077ms b= 16.7830ms r=1.0484x [1.0419,1.0740]    +775.4us ctrl=1.0110x rerun=False
+    date-stride-8-65536                a= 14.4588ms b= 15.2204ms r=1.0527x [1.0087,1.0753]    +761.6us ctrl=1.0129x rerun=False
+    date-unique-262144                 a= 65.5985ms b= 68.4304ms r=1.0432x [1.0013,1.1109]   +2831.9us ctrl=0.9779x rerun=False
+    date-unique-65536                  a= 15.9236ms b= 16.6134ms r=1.0433x [1.0173,1.0600]    +689.7us ctrl=0.9969x rerun=False
+    int-global-repeat-262144           a= 12.1979ms b= 12.8499ms r=1.0535x [1.0403,1.0613]    +652.0us ctrl=1.0006x rerun=False
+    int-global-repeat-65536            a=  3.1562ms b=  3.3097ms r=1.0486x [1.0345,1.0634]    +153.5us ctrl=1.0058x rerun=False
+    int-low-repeat-262144              a=  8.4204ms b=  9.0796ms r=1.0783x [1.0623,1.1005]    +659.2us ctrl=0.9928x rerun=False
+    int-low-repeat-65536               a=  2.1633ms b=  2.3084ms r=1.0671x [1.0558,1.0752]    +145.1us ctrl=1.0030x rerun=False
+    int-moderate-repeat-262144         a=  8.3731ms b=  8.9337ms r=1.0669x [1.0625,1.0857]    +560.5us ctrl=0.9967x rerun=False
+    int-moderate-repeat-65536          a=  2.1465ms b=  2.3134ms r=1.0777x [1.0617,1.0877]    +166.9us ctrl=1.0068x rerun=False
+    int-one-early-duplicate-262144     a=  8.3251ms b=  9.0278ms r=1.0844x [1.0628,1.1017]    +702.6us ctrl=1.0030x rerun=False
+    int-one-early-duplicate-65536      a=  2.1589ms b=  2.3233ms r=1.0761x [1.0549,1.1080]    +164.4us ctrl=1.0032x rerun=False
+    int-random-60-2048                 a=  0.1814ms b=  0.1987ms r=1.0958x [1.0588,1.1391]     +17.4us ctrl=0.9805x rerun=False
+    int-random-60-262144               a= 12.4224ms b= 12.9338ms r=1.0412x [1.0316,1.0547]    +511.4us ctrl=0.9958x rerun=False
+    int-random-60-65536                a=  3.1828ms b=  3.3286ms r=1.0458x [1.0287,1.0666]    +145.9us ctrl=1.0039x rerun=False
+    int-stride-16-262144               a=  8.4576ms b=  8.9962ms r=1.0637x [1.0549,1.0911]    +538.6us ctrl=0.9958x rerun=False
+    int-stride-16-65536                a=  2.1984ms b=  2.3173ms r=1.0541x [1.0240,1.0811]    +118.9us ctrl=0.9968x rerun=False
+    int-stride-8-262144                a=  8.4291ms b=  9.0081ms r=1.0687x [1.0509,1.0846]    +579.0us ctrl=0.9958x rerun=False
+    int-stride-8-65536                 a=  2.1692ms b=  2.3038ms r=1.0620x [1.0523,1.0821]    +134.6us ctrl=1.0041x rerun=False
+    int-sustained-skew-2048            a=  0.0403ms b=  0.0431ms r=1.0702x [1.0320,1.1212]      +2.8us ctrl=0.9771x rerun=False
+    int-unique-262144                  a=  8.3891ms b=  9.0117ms r=1.0742x [1.0634,1.0816]    +622.6us ctrl=0.9960x rerun=False
+    int-unique-65536                   a=  2.1619ms b=  2.3162ms r=1.0714x [1.0639,1.0812]    +154.3us ctrl=1.0007x rerun=False
+    iri-random-60-2048                 a=  0.9898ms b=  1.0304ms r=1.0411x [1.0181,1.0569]     +40.7us ctrl=1.0025x rerun=False
+    join-str-global-repeat-65536       a=  6.5550ms b=  6.8444ms r=1.0442x [1.0384,1.0543]    +289.4us ctrl=1.0004x rerun=False
+    join-str-moderate-repeat-65536     a=  6.4762ms b=  6.5941ms r=1.0182x [1.0134,1.0269]    +117.9us ctrl=1.0033x rerun=False
+    join-str-random-60-65536           a=  7.0554ms b=  7.2187ms r=1.0231x [1.0016,1.0425]    +163.3us ctrl=0.9918x rerun=False
+    sha-sustained-skew-65536           a=  5.3534ms b=  5.4553ms r=1.0190x [1.0022,1.0321]    +101.8us ctrl=0.9994x rerun=False
+    str-global-repeat-65536            a= 12.6395ms b= 13.1056ms r=1.0369x [1.0005,1.0532]    +466.2us ctrl=0.9996x rerun=False
+    str-low-repeat-65536               a= 11.4193ms b= 11.7151ms r=1.0259x [1.0110,1.0464]    +295.8us ctrl=1.0004x rerun=False
+    str-one-early-duplicate-262144     a= 87.9826ms b= 90.7978ms r=1.0320x [1.0121,1.0497]   +2815.3us ctrl=1.0118x rerun=False
+    str-stride-16-65536                a= 11.3835ms b= 11.5172ms r=1.0117x [1.0017,1.0211]    +133.7us ctrl=1.0062x rerun=False
+    str-stride-8-65536                 a= 11.2505ms b= 11.5216ms r=1.0241x [1.0062,1.0438]    +271.1us ctrl=1.0063x rerun=False
+    str-unique-65536                   a= 12.3227ms b= 12.8599ms r=1.0436x [1.0262,1.0981]    +537.2us ctrl=0.9962x rerun=False
+  --- FASTER (high<1.0) (63) ---
+    str-moderate-repeat-65536          a= 31.4904ms b= 11.6205ms r=0.3690x [0.3557,0.3931]  -19869.8us ctrl=1.0055x rerun=False
+    date-moderate-repeat-262144        a=149.4239ms b= 56.4668ms r=0.3779x [0.3673,0.3877]  -92957.1us ctrl=0.9980x rerun=False
+    date-moderate-repeat-65536         a= 36.9718ms b= 14.9457ms r=0.4042x [0.3753,0.4232]  -22026.0us ctrl=0.9792x rerun=False
+    date-random-60-262144              a=120.3476ms b= 54.8767ms r=0.4560x [0.4511,0.4602]  -65471.0us ctrl=1.0010x rerun=False
+    iri-global-repeat-262144           a=149.9977ms b= 68.4345ms r=0.4562x [0.4349,0.4713]  -81563.3us ctrl=1.0075x rerun=False
+    iri-stride-8-262144                a=511.8609ms b=234.2003ms r=0.4575x [0.4388,0.4673] -277660.7us ctrl=0.9893x rerun=False
+    str-random-60-65536                a= 26.4264ms b= 12.3021ms r=0.4655x [0.4320,0.4953]  -14124.3us ctrl=0.9578x rerun=False
+    date-random-60-65536               a= 27.2392ms b= 13.0852ms r=0.4804x [0.4473,0.5100]  -14154.0us ctrl=0.9981x rerun=False
+    iri-stride-16-262144               a=507.3908ms b=248.0767ms r=0.4889x [0.4668,0.5088] -259314.1us ctrl=0.9767x rerun=False
+    iri-unique-65536                   a=149.8955ms b= 73.8322ms r=0.4926x [0.4779,0.5219]  -76063.3us ctrl=1.0097x rerun=False
+    iri-stride-16-65536                a=140.0280ms b= 70.8374ms r=0.5059x [0.4867,0.5177]  -69190.7us ctrl=1.0011x rerun=False
+    iri-low-repeat-262144              a=546.0432ms b=276.6494ms r=0.5066x [0.4925,0.5135] -269393.7us ctrl=0.9671x rerun=False
+    iri-low-repeat-65536               a=143.4124ms b= 73.3725ms r=0.5116x [0.4919,0.5501]  -70039.9us ctrl=0.9926x rerun=False
+    iri-one-early-duplicate-65536      a=147.6574ms b= 75.6223ms r=0.5121x [0.5086,0.5289]  -72035.1us ctrl=0.9944x rerun=False
+    join-str-global-repeat-262144      a= 31.2101ms b= 16.0434ms r=0.5140x [0.5053,0.5534]  -15166.7us ctrl=0.9717x rerun=False
+    str-random-60-262144               a=118.9552ms b= 61.3411ms r=0.5157x [0.4973,0.5234]  -57614.2us ctrl=1.0065x rerun=False
+    iri-one-early-duplicate-262144     a=562.5548ms b=291.3988ms r=0.5180x [0.5094,0.5287] -271156.0us ctrl=0.9957x rerun=False
+    str-global-repeat-262144           a= 61.0656ms b= 31.7251ms r=0.5195x [0.5039,0.5290]  -29340.5us ctrl=1.0004x rerun=False
+    iri-stride-8-65536                 a=134.7941ms b= 70.3071ms r=0.5216x [0.4903,0.5510]  -64487.1us ctrl=0.9975x rerun=False
+    iri-unique-262144                  a=559.9935ms b=293.0359ms r=0.5233x [0.5090,0.5384] -266957.5us ctrl=1.0051x rerun=False
+    str-moderate-repeat-262144         a=123.7105ms b= 73.1661ms r=0.5914x [0.5830,0.6075]  -50544.4us ctrl=1.0065x rerun=False
+    sha-global-repeat-262144           a=158.5438ms b= 95.2149ms r=0.6006x [0.5876,0.6220]  -63329.0us ctrl=0.9984x rerun=False
+    date-global-repeat-262144          a= 44.6669ms b= 27.5374ms r=0.6165x [0.6106,0.6380]  -17129.5us ctrl=1.0187x rerun=False
+    date-moderate-repeat-2048          a=  1.1653ms b=  0.7273ms r=0.6242x [0.6035,0.6581]    -438.0us ctrl=1.0047x rerun=False
+    str-moderate-repeat-2048           a=  1.1580ms b=  0.7392ms r=0.6384x [0.5949,0.6862]    -418.8us ctrl=1.0060x rerun=False
+    sha-stride-8-65536                 a=125.9487ms b= 83.0071ms r=0.6591x [0.6437,0.6713]  -42941.5us ctrl=1.0007x rerun=False
+    sha-stride-16-65536                a=135.7005ms b= 91.4788ms r=0.6741x [0.6470,0.6922]  -44221.7us ctrl=1.0028x rerun=False
+    iri-global-repeat-65536            a= 83.5568ms b= 56.4683ms r=0.6758x [0.6193,0.7543]  -27088.4us ctrl=0.9815x rerun=False
+    sha-low-repeat-65536               a=137.2043ms b= 93.4004ms r=0.6807x [0.6722,0.6979]  -43803.9us ctrl=1.0086x rerun=False
+    sha-unique-65536                   a=136.1201ms b= 93.0462ms r=0.6836x [0.6600,0.6975]  -43073.8us ctrl=0.9909x rerun=False
+    join-sha-random-60-262144          a=191.9105ms b=131.6678ms r=0.6861x [0.6727,0.7014]  -60242.7us ctrl=1.0131x rerun=False
+    join-sha-moderate-repeat-65536     a= 72.8067ms b= 50.6315ms r=0.6954x [0.6701,0.7150]  -22175.2us ctrl=0.9968x rerun=False
+    sha-one-early-duplicate-65536      a=132.8323ms b= 93.9061ms r=0.7070x [0.6975,0.7167]  -38926.2us ctrl=1.0026x rerun=False
+    sha-stride-8-262144                a=460.2796ms b=327.7847ms r=0.7121x [0.6907,0.7319] -132494.9us ctrl=1.0077x rerun=False
+    join-sha-global-repeat-262144      a= 83.1323ms b= 59.2316ms r=0.7125x [0.7073,0.7313]  -23900.7us ctrl=1.0095x rerun=False
+    sha-low-repeat-262144              a=505.3447ms b=360.7833ms r=0.7139x [0.7070,0.7218] -144561.4us ctrl=1.0011x rerun=False
+    join-sha-unique-65536              a= 71.3664ms b= 51.2341ms r=0.7179x [0.6737,0.7585]  -20132.3us ctrl=0.9837x rerun=False
+    sha-stride-16-262144               a=492.4486ms b=359.0564ms r=0.7291x [0.7154,0.7473] -133392.3us ctrl=1.0092x rerun=False
+    join-sha-random-60-65536           a= 56.6485ms b= 41.3556ms r=0.7300x [0.6971,0.8046]  -15292.9us ctrl=1.0043x rerun=False
+    sha-moderate-repeat-2048           a=  2.1501ms b=  1.5774ms r=0.7337x [0.6896,0.7628]    -572.6us ctrl=1.0001x rerun=False
+    join-sha-moderate-repeat-262144    a=252.5907ms b=186.7215ms r=0.7392x [0.6885,0.7733]  -65869.3us ctrl=0.9980x rerun=False
+    join-sha-unique-262144             a=254.0587ms b=188.7395ms r=0.7429x [0.7229,0.7811]  -65319.2us ctrl=1.0075x rerun=False
+    sha-one-early-duplicate-262144     a=493.0881ms b=373.4088ms r=0.7573x [0.7488,0.7631] -119679.3us ctrl=0.9812x rerun=False
+    sha-unique-262144                  a=476.2656ms b=373.8260ms r=0.7849x [0.7619,0.7961] -102439.5us ctrl=1.0223x rerun=False
+    sha-random-60-262144               a=249.0446ms b=197.5272ms r=0.7931x [0.7885,0.8010]  -51517.3us ctrl=1.0031x rerun=False
+    sha-global-repeat-65536            a= 88.4580ms b= 70.5768ms r=0.7979x [0.7776,0.8352]  -17881.1us ctrl=1.0339x rerun=False
+    sha-moderate-repeat-262144         a=297.0154ms b=245.1951ms r=0.8255x [0.8148,0.8330]  -51820.4us ctrl=1.0027x rerun=False
+    iri-moderate-repeat-2048           a=  1.4609ms b=  1.2177ms r=0.8335x [0.8211,0.9009]    -243.2us ctrl=1.0441x rerun=False
+    str-late-skew-262144               a=  5.2814ms b=  4.4875ms r=0.8497x [0.8381,0.8614]    -793.9us ctrl=0.9989x rerun=False
+    sha-random-60-2048                 a=  1.5243ms b=  1.3025ms r=0.8545x [0.8249,0.9059]    -221.7us ctrl=0.9956x rerun=False
+    int-stride-8-2048                  a=  0.2462ms b=  0.2113ms r=0.8580x [0.7650,0.9912]     -35.0us ctrl=1.0024x rerun=False
+    iri-late-skew-262144               a=  9.4485ms b=  8.4403ms r=0.8933x [0.8761,0.9084]   -1008.2us ctrl=0.9858x rerun=False
+    iri-moderate-repeat-262144         a=199.4239ms b=178.2182ms r=0.8937x [0.8818,0.8994]  -21205.8us ctrl=0.9936x rerun=False
+    date-random-60-2048                a=  0.8463ms b=  0.7592ms r=0.8970x [0.8528,0.9362]     -87.2us ctrl=1.0011x rerun=False
+    int-one-early-duplicate-2048       a=  0.2469ms b=  0.2230ms r=0.9033x [0.8050,0.9818]     -23.9us ctrl=0.9968x rerun=False
+    str-late-skew-65536                a=  1.9894ms b=  1.8187ms r=0.9142x [0.8480,0.9434]    -170.7us ctrl=1.0038x rerun=False
+    iri-random-60-262144               a=169.0129ms b=154.9725ms r=0.9169x [0.8994,0.9231]  -14040.4us ctrl=0.9948x rerun=False
+    iri-moderate-repeat-65536          a= 47.4669ms b= 44.6405ms r=0.9405x [0.9142,0.9894]   -2826.4us ctrl=1.0122x rerun=False
+    date-late-skew-65536               a=  4.2750ms b=  4.0953ms r=0.9580x [0.9420,0.9771]    -179.6us ctrl=0.9979x rerun=False
+    iri-late-skew-65536                a=  5.9330ms b=  5.7206ms r=0.9642x [0.9495,0.9871]    -212.4us ctrl=0.9898x rerun=False
+    sha-moderate-repeat-65536          a= 66.4599ms b= 64.3358ms r=0.9680x [0.9409,0.9840]   -2124.0us ctrl=1.0000x rerun=False
+    int-sustained-skew-65536           a=  0.5919ms b=  0.5787ms r=0.9778x [0.9538,0.9886]     -13.2us ctrl=1.0109x rerun=False
+    int-sustained-skew-262144          a=  2.2596ms b=  2.2142ms r=0.9799x [0.9666,0.9859]     -45.4us ctrl=1.0261x rerun=False
+  --- NOISE (66) ---
+    date-global-repeat-2048            a=  0.8934ms b=  0.8906ms r=0.9968x [0.9697,1.0534]      -2.8us ctrl=1.0139x rerun=False
+    date-late-skew-2048                a=  0.7622ms b=  0.7687ms r=1.0085x [0.9122,1.0738]      +6.5us ctrl=0.9680x rerun=False
+    date-late-skew-262144              a= 14.7573ms b= 14.0523ms r=0.9522x [0.9073,1.0271]    -705.0us ctrl=0.9928x rerun=False
+    date-low-repeat-2048               a=  0.7624ms b=  0.7658ms r=1.0044x [0.9550,1.0611]      +3.3us ctrl=0.9084x rerun=False
+    date-low-repeat-262144             a= 66.2231ms b= 67.5438ms r=1.0199x [0.9730,1.0581]   +1320.8us ctrl=1.0193x rerun=False
+    date-one-early-duplicate-2048      a=  0.7930ms b=  0.7749ms r=0.9772x [0.8949,1.0716]     -18.1us ctrl=0.9767x rerun=False
+    date-one-early-duplicate-262144    a= 65.9341ms b= 67.7105ms r=1.0269x [0.9408,1.0735]   +1776.5us ctrl=1.0045x rerun=False
+    date-stride-16-2048                a=  0.7555ms b=  0.7335ms r=0.9709x [0.9312,1.0145]     -22.0us ctrl=0.9798x rerun=False
+    date-stride-16-262144              a= 64.9231ms b= 67.0380ms r=1.0326x [0.9794,1.0746]   +2114.9us ctrl=1.0061x rerun=False
+    date-stride-16-65536               a= 14.8592ms b= 15.2415ms r=1.0257x [0.9812,1.0548]    +382.3us ctrl=1.0046x rerun=False
+    date-stride-8-2048                 a=  0.7003ms b=  0.7527ms r=1.0748x [0.9843,1.1056]     +52.4us ctrl=0.9566x rerun=False
+    date-stride-8-262144               a= 62.8905ms b= 64.1842ms r=1.0206x [0.9988,1.0451]   +1293.7us ctrl=1.0180x rerun=False
+    date-sustained-skew-2048           a=  0.1508ms b=  0.1535ms r=1.0179x [0.9887,1.0295]      +2.7us ctrl=1.0067x rerun=False
+    date-sustained-skew-262144         a= 13.5247ms b= 12.9176ms r=0.9551x [0.9022,1.0261]    -607.1us ctrl=1.0813x rerun=False
+    date-sustained-skew-65536          a=  3.3223ms b=  3.3184ms r=0.9988x [0.9865,1.0042]      -3.9us ctrl=0.9989x rerun=False
+    date-unique-2048                   a=  0.7466ms b=  0.8011ms r=1.0729x [0.9417,1.1568]     +54.5us ctrl=0.9919x rerun=False
+    int-late-skew-2048                 a=  0.2464ms b=  0.2336ms r=0.9480x [0.8660,1.1326]     -12.8us ctrl=0.9930x rerun=False
+    int-late-skew-262144               a=  2.5336ms b=  2.5109ms r=0.9910x [0.9639,1.0254]     -22.7us ctrl=0.9797x rerun=False
+    int-late-skew-65536                a=  0.8031ms b=  0.8129ms r=1.0122x [0.9316,1.1133]      +9.8us ctrl=0.9748x rerun=False
+    int-low-repeat-2048                a=  0.2460ms b=  0.2158ms r=0.8771x [0.7747,1.2181]     -30.2us ctrl=0.9933x rerun=False
+    int-moderate-repeat-2048           a=  0.2480ms b=  0.2280ms r=0.9190x [0.8138,1.0946]     -20.1us ctrl=1.0064x rerun=False
+    int-unique-2048                    a=  0.2492ms b=  0.2630ms r=1.0552x [0.9041,1.2934]     +13.8us ctrl=1.0048x rerun=False
+    iri-global-repeat-2048             a=  1.7366ms b=  1.7046ms r=0.9815x [0.9628,1.0259]     -32.1us ctrl=0.9874x rerun=False
+    iri-late-skew-2048                 a=  1.6148ms b=  1.6165ms r=1.0010x [0.9942,1.0171]      +1.7us ctrl=1.0177x rerun=False
+    iri-low-repeat-2048                a=  1.6681ms b=  1.6461ms r=0.9868x [0.9620,1.0333]     -22.0us ctrl=0.9712x rerun=False
+    iri-one-early-duplicate-2048       a=  1.6606ms b=  1.6394ms r=0.9872x [0.9471,1.0491]     -21.2us ctrl=0.9983x rerun=False
+    iri-random-60-65536                a= 34.7689ms b= 36.2575ms r=1.0428x [0.9377,1.0830]   +1488.6us ctrl=0.9820x rerun=False
+    iri-stride-16-2048                 a=  1.6040ms b=  1.6540ms r=1.0312x [0.9535,1.0996]     +50.0us ctrl=0.9895x rerun=False
+    iri-stride-8-2048                  a=  1.5848ms b=  1.5664ms r=0.9884x [0.9680,1.0212]     -18.4us ctrl=1.0200x rerun=False
+    iri-sustained-skew-2048            a=  0.0984ms b=  0.0993ms r=1.0095x [0.9956,1.0273]      +0.9us ctrl=0.9813x rerun=False
+    iri-sustained-skew-262144          a=  4.0561ms b=  4.0654ms r=1.0023x [0.9956,1.0263]      +9.2us ctrl=1.0005x rerun=False
+    iri-sustained-skew-65536           a=  1.0695ms b=  1.0710ms r=1.0014x [0.9865,1.0158]      +1.5us ctrl=0.9988x rerun=False
+    iri-unique-2048                    a=  1.6632ms b=  1.6623ms r=0.9995x [0.9255,1.0605]      -0.9us ctrl=1.0290x rerun=False
+    join-sha-global-repeat-65536       a= 45.9860ms b= 47.7987ms r=1.0394x [0.9793,1.1606]   +1812.6us ctrl=1.0009x rerun=False
+    join-str-moderate-repeat-262144    a= 44.6369ms b= 44.4753ms r=0.9964x [0.9898,1.0074]    -161.6us ctrl=0.9982x rerun=False
+    join-str-random-60-262144          a= 42.8385ms b= 42.7094ms r=0.9970x [0.9686,1.0337]    -129.1us ctrl=0.9943x rerun=False
+    join-str-unique-262144             a= 44.7403ms b= 44.9909ms r=1.0056x [0.9804,1.0236]    +250.5us ctrl=0.9994x rerun=False
+    join-str-unique-65536              a=  6.5507ms b=  6.6004ms r=1.0076x [0.9914,1.0294]     +49.7us ctrl=1.0075x rerun=False
+    sha-global-repeat-2048             a=  2.0318ms b=  1.9938ms r=0.9813x [0.9326,1.0489]     -38.0us ctrl=0.9877x rerun=False
+    sha-late-skew-2048                 a=  2.0075ms b=  2.0105ms r=1.0015x [0.9589,1.0273]      +3.0us ctrl=1.0068x rerun=False
+    sha-late-skew-262144               a= 31.2491ms b= 30.0582ms r=0.9619x [0.9039,1.0174]   -1190.9us ctrl=1.0244x rerun=False
+    sha-late-skew-65536                a= 11.6350ms b= 11.5533ms r=0.9930x [0.9605,1.0302]     -81.7us ctrl=0.9844x rerun=False
+    sha-low-repeat-2048                a=  1.9811ms b=  1.9426ms r=0.9805x [0.9299,1.0235]     -38.5us ctrl=0.9848x rerun=False
+    sha-one-early-duplicate-2048       a=  2.0592ms b=  1.9735ms r=0.9584x [0.9315,1.0105]     -85.7us ctrl=0.9766x rerun=False
+    sha-random-60-65536                a= 48.8594ms b= 47.2036ms r=0.9661x [0.9211,1.0244]   -1655.8us ctrl=1.0062x rerun=False
+    sha-stride-16-2048                 a=  1.9711ms b=  1.9075ms r=0.9677x [0.9234,1.0004]     -63.7us ctrl=1.0364x rerun=False
+    sha-stride-8-2048                  a=  1.8472ms b=  1.8268ms r=0.9890x [0.9290,1.0584]     -20.3us ctrl=0.9981x rerun=False
+    sha-sustained-skew-2048            a=  0.2552ms b=  0.2531ms r=0.9917x [0.9745,1.0207]      -2.1us ctrl=0.9880x rerun=False
+    sha-sustained-skew-262144          a= 21.6538ms b= 22.3092ms r=1.0303x [0.9882,1.0789]    +655.3us ctrl=1.0024x rerun=False
+    sha-unique-2048                    a=  2.0451ms b=  2.0640ms r=1.0092x [0.9697,1.0640]     +18.9us ctrl=0.9895x rerun=False
+    str-global-repeat-2048             a=  0.9234ms b=  0.8645ms r=0.9362x [0.8554,1.0923]     -58.9us ctrl=0.9792x rerun=False
+    str-late-skew-2048                 a=  0.7127ms b=  0.7447ms r=1.0449x [0.9396,1.0939]     +32.0us ctrl=1.0518x rerun=False
+    str-low-repeat-2048                a=  0.7353ms b=  0.7429ms r=1.0103x [0.8881,1.0941]      +7.6us ctrl=1.0164x rerun=False
+    str-low-repeat-262144              a= 89.1682ms b= 89.6328ms r=1.0052x [0.9841,1.0182]    +464.6us ctrl=0.9995x rerun=False
+    str-one-early-duplicate-2048       a=  0.7627ms b=  0.7766ms r=1.0181x [0.9023,1.1301]     +13.8us ctrl=0.9486x rerun=False
+    str-one-early-duplicate-65536      a= 12.5343ms b= 12.8161ms r=1.0225x [0.9967,1.0359]    +281.8us ctrl=0.9992x rerun=False
+    str-random-60-2048                 a=  0.8173ms b=  0.8073ms r=0.9878x [0.9060,1.0773]     -10.0us ctrl=0.9931x rerun=False
+    str-stride-16-2048                 a=  0.7526ms b=  0.7519ms r=0.9991x [0.9001,1.0758]      -0.7us ctrl=1.0260x rerun=False
+    str-stride-16-262144               a= 87.8378ms b= 87.8773ms r=1.0005x [0.9662,1.0178]     +39.6us ctrl=1.0007x rerun=False
+    str-stride-8-2048                  a=  0.7518ms b=  0.7427ms r=0.9880x [0.8683,1.0866]      -9.0us ctrl=0.9626x rerun=False
+    str-stride-8-262144                a= 85.0034ms b= 83.4486ms r=0.9817x [0.9674,1.0042]   -1554.8us ctrl=1.0138x rerun=False
+    str-sustained-skew-2048            a=  0.0911ms b=  0.0921ms r=1.0106x [0.9982,1.0265]      +1.0us ctrl=1.0115x rerun=False
+    str-sustained-skew-262144          a=  4.0186ms b=  4.0145ms r=0.9990x [0.9958,1.0003]      -4.2us ctrl=1.0010x rerun=False
+    str-sustained-skew-65536           a=  1.0558ms b=  1.0578ms r=1.0019x [0.9977,1.0028]      +2.0us ctrl=0.9996x rerun=False
+    str-unique-2048                    a=  0.7704ms b=  0.8354ms r=1.0844x [0.9897,1.2181]     +65.0us ctrl=1.0047x rerun=False
+    str-unique-262144                  a= 89.1578ms b= 89.6861ms r=1.0059x [0.9952,1.0218]    +528.3us ctrl=1.0036x rerun=False
+  --- SUB-0.3ms THRESHOLD MISSES (base<0.3ms, high>1.02, >+0.5us) (8) ---
+    date-sustained-skew-2048           a=  0.1508ms b=  0.1535ms r=1.0179x [0.9887,1.0295]      +2.7us ctrl=1.0067x rerun=False
+    int-global-repeat-2048             a=  0.2792ms b=  0.3142ms r=1.1254x [0.9699,1.3462]     +35.0us ctrl=0.9975x rerun=False
+    int-random-60-2048                 a=  0.1814ms b=  0.1987ms r=1.0958x [1.0588,1.1391]     +17.4us ctrl=0.9805x rerun=False
+    int-stride-16-2048                 a=  0.2481ms b=  0.2932ms r=1.1818x [0.9470,1.4928]     +45.1us ctrl=1.0007x rerun=False
+    int-sustained-skew-2048            a=  0.0403ms b=  0.0431ms r=1.0702x [1.0320,1.1212]      +2.8us ctrl=0.9771x rerun=False
+    int-unique-2048                    a=  0.2492ms b=  0.2630ms r=1.0552x [0.9041,1.2934]     +13.8us ctrl=1.0048x rerun=False
+    iri-sustained-skew-2048            a=  0.0984ms b=  0.0993ms r=1.0095x [0.9956,1.0273]      +0.9us ctrl=0.9813x rerun=False
+    str-sustained-skew-2048            a=  0.0911ms b=  0.0921ms r=1.0106x [0.9982,1.0265]      +1.0us ctrl=1.0115x rerun=False
+
+=== PAIR eager (INVALID (diagnostic only), N=78) ===
+  >=1.10x=1 real_costs(<1.10x)=4 faster=2 noise=71 sub300us_misses=8
+  --- FAILURES (>=1.10x) (1) ---
+    str-low-repeat-2048                a=  0.6918ms b=  0.7721ms r=1.1160x [0.9977,1.2228]     +80.3us ctrl=0.9972x rerun=False
+  --- REAL COSTS (low>1.0, >+0.5us, <1.10x) (4) ---
+    int-random-60-2048                 a=  0.1983ms b=  0.2161ms r=1.0900x [1.0512,1.1021]     +17.8us ctrl=1.0062x rerun=False
+    iri-sustained-skew-2048            a=  0.1065ms b=  0.1095ms r=1.0285x [1.0101,1.0489]      +3.0us ctrl=1.0083x rerun=False
+    join-str-global-repeat-262144      a=  7.4869ms b=  7.9497ms r=1.0618x [1.0140,1.1329]    +462.8us ctrl=1.0066x rerun=False
+    sha-global-repeat-2048             a=  1.8299ms b=  1.8955ms r=1.0358x [1.0191,1.0716]     +65.6us ctrl=1.0025x rerun=False
+  --- FASTER (high<1.0) (2) ---
+    str-global-repeat-65536            a= 11.1079ms b= 10.8200ms r=0.9741x [0.9560,0.9998]    -287.9us ctrl=0.9816x rerun=False
+    sha-late-skew-2048                 a=  1.7993ms b=  1.7624ms r=0.9795x [0.9568,0.9908]     -36.8us ctrl=0.9854x rerun=False
+  --- NOISE (71) ---
+    date-global-repeat-2048            a=  0.9182ms b=  0.9265ms r=1.0090x [0.9484,1.0861]      +8.3us ctrl=0.9688x rerun=False
+    date-late-skew-2048                a=  0.7836ms b=  0.8121ms r=1.0364x [0.9955,1.0918]     +28.5us ctrl=0.9405x rerun=False
+    date-low-repeat-2048               a=  0.7815ms b=  0.7992ms r=1.0226x [0.9745,1.0871]     +17.6us ctrl=0.9778x rerun=False
+    date-moderate-repeat-2048          a=  0.7143ms b=  0.7595ms r=1.0634x [0.9353,1.1395]     +45.3us ctrl=0.9483x rerun=False
+    date-one-early-duplicate-2048      a=  0.7653ms b=  0.7892ms r=1.0312x [0.9068,1.1117]     +23.9us ctrl=0.9880x rerun=False
+    date-random-60-2048                a=  0.7096ms b=  0.7161ms r=1.0091x [0.8007,1.2376]      +6.5us ctrl=0.9950x rerun=False
+    date-stride-16-2048                a=  0.7542ms b=  0.7598ms r=1.0074x [0.9141,1.1106]      +5.6us ctrl=1.0044x rerun=False
+    date-stride-8-2048                 a=  0.7208ms b=  0.7434ms r=1.0313x [0.9146,1.1377]     +22.5us ctrl=0.9514x rerun=False
+    date-sustained-skew-2048           a=  0.1538ms b=  0.1555ms r=1.0113x [0.9893,1.0294]      +1.7us ctrl=0.9970x rerun=False
+    date-unique-2048                   a=  0.7613ms b=  0.7634ms r=1.0027x [0.9377,1.1060]      +2.1us ctrl=0.9807x rerun=False
+    int-global-repeat-2048             a=  0.2907ms b=  0.2816ms r=0.9685x [0.9239,1.1684]      -9.1us ctrl=1.0047x rerun=False
+    int-late-skew-2048                 a=  0.2588ms b=  0.2496ms r=0.9648x [0.8710,1.1651]      -9.1us ctrl=1.0246x rerun=False
+    int-low-repeat-2048                a=  0.2581ms b=  0.2607ms r=1.0099x [0.8725,1.2781]      +2.6us ctrl=1.0084x rerun=False
+    int-moderate-repeat-2048           a=  0.2577ms b=  0.2821ms r=1.0950x [0.8988,1.2580]     +24.5us ctrl=0.9980x rerun=False
+    int-one-early-duplicate-2048       a=  0.2624ms b=  0.2856ms r=1.0887x [0.9689,1.2190]     +23.3us ctrl=1.0077x rerun=False
+    int-stride-16-2048                 a=  0.2617ms b=  0.2500ms r=0.9553x [0.9372,1.1582]     -11.7us ctrl=1.0054x rerun=False
+    int-stride-8-2048                  a=  0.2633ms b=  0.2507ms r=0.9519x [0.8780,1.1588]     -12.7us ctrl=0.9971x rerun=False
+    int-sustained-skew-2048            a=  0.0518ms b=  0.0521ms r=1.0072x [0.9875,1.0618]      +0.4us ctrl=1.0069x rerun=False
+    int-unique-2048                    a=  0.2552ms b=  0.2334ms r=0.9149x [0.8316,1.3032]     -21.7us ctrl=1.0013x rerun=False
+    iri-global-repeat-2048             a=  1.8141ms b=  1.7948ms r=0.9893x [0.9519,1.0393]     -19.3us ctrl=1.0246x rerun=False
+    iri-late-skew-2048                 a=  1.6774ms b=  1.6761ms r=0.9992x [0.9730,1.0187]      -1.3us ctrl=1.0006x rerun=False
+    iri-low-repeat-2048                a=  1.6654ms b=  1.6864ms r=1.0126x [0.9760,1.0465]     +21.0us ctrl=0.9860x rerun=False
+    iri-moderate-repeat-2048           a=  1.3940ms b=  1.3875ms r=0.9953x [0.9689,1.0929]      -6.5us ctrl=0.9917x rerun=False
+    iri-one-early-duplicate-2048       a=  1.6391ms b=  1.6430ms r=1.0024x [0.9790,1.0322]      +3.9us ctrl=1.0180x rerun=False
+    iri-random-60-2048                 a=  0.9253ms b=  0.9570ms r=1.0342x [0.9683,1.1268]     +31.6us ctrl=1.0160x rerun=False
+    iri-stride-16-2048                 a=  1.6285ms b=  1.6387ms r=1.0062x [0.9839,1.0503]     +10.1us ctrl=0.9779x rerun=False
+    iri-stride-8-2048                  a=  1.5681ms b=  1.5465ms r=0.9862x [0.9626,1.0052]     -21.6us ctrl=0.9908x rerun=False
+    iri-unique-2048                    a=  1.6489ms b=  1.6568ms r=1.0048x [0.9616,1.0684]      +7.9us ctrl=1.0201x rerun=False
+    join-str-global-repeat-65536       a=  6.7193ms b=  6.7255ms r=1.0009x [0.9581,1.0467]      +6.2us ctrl=0.9808x rerun=False
+    join-str-moderate-repeat-262144    a= 25.2179ms b= 25.0360ms r=0.9928x [0.9642,1.0345]    -181.9us ctrl=0.9810x rerun=False
+    join-str-moderate-repeat-65536     a=  5.8021ms b=  5.7131ms r=0.9847x [0.9718,1.0041]     -88.9us ctrl=0.9849x rerun=False
+    join-str-random-60-262144          a= 31.8875ms b= 32.6426ms r=1.0237x [0.9949,1.0498]    +755.1us ctrl=0.9805x rerun=False
+    join-str-random-60-65536           a=  7.6970ms b=  7.8628ms r=1.0215x [0.9987,1.0384]    +165.8us ctrl=0.9706x rerun=False
+    join-str-unique-262144             a= 25.2729ms b= 25.1053ms r=0.9934x [0.9849,1.0057]    -167.6us ctrl=1.0070x rerun=False
+    join-str-unique-65536              a=  5.6651ms b=  5.7288ms r=1.0113x [0.9747,1.0271]     +63.7us ctrl=1.0035x rerun=False
+    sha-low-repeat-2048                a=  1.8063ms b=  1.7741ms r=0.9822x [0.9322,1.0305]     -32.1us ctrl=1.0062x rerun=False
+    sha-moderate-repeat-2048           a=  1.5539ms b=  1.5300ms r=0.9846x [0.9752,1.0144]     -23.9us ctrl=0.9997x rerun=False
+    sha-one-early-duplicate-2048       a=  1.7841ms b=  1.7554ms r=0.9839x [0.9590,1.0715]     -28.7us ctrl=0.9879x rerun=False
+    sha-random-60-2048                 a=  1.1238ms b=  1.1630ms r=1.0348x [0.9527,1.1335]     +39.2us ctrl=1.0107x rerun=False
+    sha-stride-16-2048                 a=  1.7572ms b=  1.7177ms r=0.9775x [0.9508,1.0094]     -39.5us ctrl=1.0064x rerun=False
+    sha-stride-8-2048                  a=  1.6762ms b=  1.6641ms r=0.9928x [0.9587,1.0282]     -12.1us ctrl=0.9777x rerun=False
+    sha-sustained-skew-2048            a=  0.2341ms b=  0.2379ms r=1.0162x [0.9870,1.0458]      +3.8us ctrl=0.9983x rerun=False
+    sha-unique-2048                    a=  1.8144ms b=  1.8320ms r=1.0097x [0.9714,1.0321]     +17.6us ctrl=0.9974x rerun=False
+    str-global-repeat-2048             a=  0.8139ms b=  0.8399ms r=1.0319x [0.9480,1.0988]     +26.0us ctrl=1.0099x rerun=False
+    str-global-repeat-262144           a= 43.4331ms b= 42.9626ms r=0.9892x [0.9687,1.0365]    -470.5us ctrl=1.0088x rerun=False
+    str-late-skew-2048                 a=  0.7402ms b=  0.7827ms r=1.0574x [0.9405,1.1772]     +42.5us ctrl=0.9987x rerun=False
+    str-late-skew-262144               a=  2.8017ms b=  2.8377ms r=1.0129x [0.9804,1.0511]     +36.1us ctrl=1.0141x rerun=False
+    str-late-skew-65536                a=  8.2023ms b=  8.2096ms r=1.0009x [0.9854,1.0128]      +7.3us ctrl=1.0077x rerun=False
+    str-low-repeat-262144              a= 47.4774ms b= 47.3688ms r=0.9977x [0.9304,1.0859]    -108.6us ctrl=0.9564x rerun=False
+    str-low-repeat-65536               a= 11.6815ms b= 11.6155ms r=0.9943x [0.9636,1.0605]     -66.0us ctrl=1.0010x rerun=False
+    str-moderate-repeat-2048           a=  0.6721ms b=  0.6939ms r=1.0325x [0.9933,1.0928]     +21.9us ctrl=0.9928x rerun=False
+    str-moderate-repeat-262144         a= 45.4558ms b= 44.3494ms r=0.9757x [0.9590,1.0134]   -1106.4us ctrl=0.9891x rerun=False
+    str-moderate-repeat-65536          a= 10.4886ms b= 10.4483ms r=0.9962x [0.9707,1.0190]     -40.3us ctrl=1.0164x rerun=False
+    str-one-early-duplicate-2048       a=  0.7056ms b=  0.7405ms r=1.0495x [0.9580,1.0975]     +34.9us ctrl=0.9496x rerun=False
+    str-one-early-duplicate-262144     a= 48.7659ms b= 48.3276ms r=0.9910x [0.9067,1.0906]    -438.3us ctrl=1.0149x rerun=False
+    str-one-early-duplicate-65536      a= 11.8234ms b= 11.8032ms r=0.9983x [0.9821,1.0313]     -20.2us ctrl=0.9933x rerun=False
+    str-random-60-2048                 a=  0.7571ms b=  0.7363ms r=0.9724x [0.9152,1.0708]     -20.9us ctrl=0.9880x rerun=False
+    str-random-60-262144               a= 49.6046ms b= 51.9689ms r=1.0477x [0.9676,1.1335]   +2364.3us ctrl=1.0156x rerun=False
+    str-random-60-65536                a= 12.0837ms b= 12.3328ms r=1.0206x [0.9949,1.0485]    +249.1us ctrl=1.0102x rerun=False
+    str-stride-16-2048                 a=  0.7091ms b=  0.7048ms r=0.9939x [0.8727,1.0796]      -4.3us ctrl=0.9132x rerun=False
+    str-stride-16-262144               a= 47.1382ms b= 46.5185ms r=0.9869x [0.9368,1.0798]    -619.8us ctrl=0.9771x rerun=False
+    str-stride-16-65536                a= 11.2081ms b= 11.3346ms r=1.0113x [0.9655,1.0318]    +126.5us ctrl=1.0069x rerun=False
+    str-stride-8-2048                  a=  0.7546ms b=  0.6961ms r=0.9225x [0.8439,1.0613]     -58.5us ctrl=1.0937x rerun=False
+    str-stride-8-262144                a= 46.2958ms b= 46.0211ms r=0.9941x [0.9347,1.0502]    -274.7us ctrl=1.0048x rerun=False
+    str-stride-8-65536                 a= 11.0393ms b= 10.8064ms r=0.9789x [0.9411,1.0217]    -232.9us ctrl=0.9863x rerun=False
+    str-sustained-skew-2048            a=  0.1010ms b=  0.1022ms r=1.0124x [0.9946,1.0348]      +1.3us ctrl=1.0019x rerun=False
+    str-sustained-skew-262144          a=  1.8449ms b=  1.8856ms r=1.0221x [0.9595,1.0748]     +40.7us ctrl=0.9903x rerun=False
+    str-sustained-skew-65536           a=  0.8604ms b=  0.9111ms r=1.0589x [0.9602,1.2028]     +50.7us ctrl=1.0034x rerun=False
+    str-unique-2048                    a=  0.7380ms b=  0.7227ms r=0.9794x [0.8947,1.0733]     -15.2us ctrl=1.0493x rerun=False
+    str-unique-262144                  a= 44.6079ms b= 45.4318ms r=1.0185x [0.9906,1.0400]    +823.9us ctrl=0.9792x rerun=False
+    str-unique-65536                   a=  9.0970ms b=  8.8758ms r=0.9757x [0.9506,1.0090]    -221.2us ctrl=1.0185x rerun=False
+  --- SUB-0.3ms THRESHOLD MISSES (base<0.3ms, high>1.02, >+0.5us) (8) ---
+    date-sustained-skew-2048           a=  0.1538ms b=  0.1555ms r=1.0113x [0.9893,1.0294]      +1.7us ctrl=0.9970x rerun=False
+    int-low-repeat-2048                a=  0.2581ms b=  0.2607ms r=1.0099x [0.8725,1.2781]      +2.6us ctrl=1.0084x rerun=False
+    int-moderate-repeat-2048           a=  0.2577ms b=  0.2821ms r=1.0950x [0.8988,1.2580]     +24.5us ctrl=0.9980x rerun=False
+    int-one-early-duplicate-2048       a=  0.2624ms b=  0.2856ms r=1.0887x [0.9689,1.2190]     +23.3us ctrl=1.0077x rerun=False
+    int-random-60-2048                 a=  0.1983ms b=  0.2161ms r=1.0900x [1.0512,1.1021]     +17.8us ctrl=1.0062x rerun=False
+    iri-sustained-skew-2048            a=  0.1065ms b=  0.1095ms r=1.0285x [1.0101,1.0489]      +3.0us ctrl=1.0083x rerun=False
+    sha-sustained-skew-2048            a=  0.2341ms b=  0.2379ms r=1.0162x [0.9870,1.0458]      +3.8us ctrl=0.9983x rerun=False
+    str-sustained-skew-2048            a=  0.1010ms b=  0.1022ms r=1.0124x [0.9946,1.0348]      +1.3us ctrl=1.0019x rerun=False

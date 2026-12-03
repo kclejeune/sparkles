@@ -4994,7 +4994,9 @@ mod tests {
         let geoms = |crs| {
             Arc::new(Geom::from_geometry(
                 super::super::crs::CrsRef::Unknown(Arc::from(crs)),
-                georust::Geometry::Point(georust::Point::new(0.0, 0.0)),
+                sparkles_geometry::georust::Geometry::Point(
+                    sparkles_geometry::georust::Point::new(0.0, 0.0),
+                ),
             ))
         };
         let mut side = JoinSideData::new(vec![0]);

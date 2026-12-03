@@ -3,8 +3,8 @@
 
 use sparkles_core::guard::{GuardMode, Severity};
 use sparkles_core::io::{RdfFormat, Source};
-use sparkles_core::schema::constraints::{ClassConstraints, Enforcement, SourceKind};
 use sparkles_core::store::{Store, StoreOptions};
+use sparkles_schema::constraints::{ClassConstraints, Enforcement, SourceKind};
 use sparkles_shacl::Shapes;
 use sparkles_shacl::constraints::{Checked, class_constraints, graphs_source};
 

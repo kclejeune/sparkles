@@ -2192,6 +2192,8 @@ fn scratch_marks_persist() {
     let mark = crate::branch::Scratch {
         creator: "user:agent-7".into(),
         keep: false,
+        shared_with: Vec::new(),
+        review_queue: None,
     };
     let info = s.set_branch_scratch("try", Some(mark.clone())).unwrap();
     assert_eq!(info.scratch.as_ref().unwrap().creator, "user:agent-7");
@@ -2267,6 +2269,8 @@ fn kept_scratch_marks_need_table_format_three() {
     let mark = |keep| crate::branch::Scratch {
         creator: "user:agent-7".into(),
         keep,
+        shared_with: Vec::new(),
+        review_queue: None,
     };
     s.set_branch_scratch("try", Some(mark(false))).unwrap();
     assert_eq!(table()["format"], 1, "a scratch mark alone is format 1");
@@ -2277,20 +2281,258 @@ fn kept_scratch_marks_need_table_format_three() {
     assert_eq!(t["format"], 3, "{t}");
     assert_eq!(t["branches"][0]["scratch"]["keep"], true, "{t}");
     // a release that reads format 2 refuses the table instead of expiring the branch,
-    // and this one refuses a format past its own (6, for change requests)
+    // and this one refuses a format past its own (7, for scratch handoffs)
     crate::formats::check_settings(BRANCHES_FILE, &t).unwrap();
     let mut newer = t.clone();
-    newer["format"] = 7.into();
+    newer["format"] = 8.into();
     assert!(matches!(
         crate::formats::check_settings(BRANCHES_FILE, &newer),
         Err(Error::Unsupported(_))
     ));
+    // handing off a scratch branch stamps format 7 and persists across reopen
+    let handoff = crate::branch::Scratch {
+        creator: "user:agent-7".into(),
+        keep: true,
+        shared_with: vec!["user:reviewer".into()],
+        review_queue: None,
+    };
+    let info = s.set_branch_scratch("try", Some(handoff)).unwrap();
+    assert_eq!(
+        info.scratch.as_ref().unwrap().shared_with,
+        vec!["user:reviewer"]
+    );
+    let t7 = table();
+    assert_eq!(t7["format"], 7, "{t7}");
+    assert_eq!(
+        t7["branches"][0]["scratch"]["sharedWith"],
+        serde_json::json!(["user:reviewer"]),
+        "{t7}"
+    );
+    crate::formats::check_settings(BRANCHES_FILE, &t7).unwrap();
     drop(s);
     let s = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
-    assert!(s.branch_info("try").unwrap().scratch.unwrap().keep);
+    let persisted = s.branch_info("try").unwrap().scratch.unwrap();
+    assert!(persisted.keep);
+    assert_eq!(persisted.shared_with, vec!["user:reviewer"]);
+    assert!(persisted.allows_participant("user:agent-7"));
+    assert!(persisted.allows_participant("user:reviewer"));
+    assert!(!persisted.allows_participant("user:other"));
     // clearing the mark returns the table to format 1
     s.set_branch_scratch("try", None).unwrap();
     assert_eq!(table()["format"], 1);
+}
+
+/// P2-5: reparent-deleting a handed-off scratch branch with a child clears its scratch
+/// mark on retirement and never serializes format-7 fields under an older table format.
+#[test]
+fn scratch_marks_reparent_delete_clears_handoff_and_keeps_format_valid() {
+    let (dir, s) = setup();
+    let table = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(dir.path().join("ds").join(BRANCHES_FILE)).unwrap())
+            .unwrap()
+    };
+    s.create_branch("parent", &BranchOptions::default())
+        .unwrap();
+    s.set_branch_scratch(
+        "parent",
+        Some(crate::branch::Scratch {
+            creator: "user:worker".into(),
+            keep: true,
+            shared_with: vec!["user:reviewer".into()],
+            review_queue: Some(crate::branch::ReviewQueue {
+                kind: "sparqlUpdates".into(),
+                agent: "worker".into(),
+                target: "main".into(),
+            }),
+        }),
+    )
+    .unwrap();
+    assert_eq!(table()["format"], 7);
+    s.create_branch(
+        "child",
+        &BranchOptions {
+            from: "parent".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.delete_branch_with(
+        "parent",
+        &crate::branch::DeleteOptions {
+            force: true,
+            reparent: true,
+            release_holds: false,
+        },
+    )
+    .unwrap();
+    let t = table();
+    assert_eq!(t["retired"].as_array().unwrap().len(), 1, "{t}");
+    assert!(
+        t["retired"][0].get("scratch").is_none(),
+        "retired branch must clear active scratch/handoff mark: {t}"
+    );
+    assert_eq!(
+        t["format"], 2,
+        "retired without format-7 fields stays format 2: {t}"
+    );
+    crate::formats::check_settings(BRANCHES_FILE, &t).unwrap();
+    drop(s);
+    let s = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
+    assert!(s.branch_info("child").is_ok());
+    assert!(s.branch_info("parent").is_err());
+}
+
+/// P2-6: a handoff or revocation concurrent with branch creation must not be overwritten
+/// on disk by a stale branch-table clone.
+#[test]
+fn scratch_marks_handoff_concurrent_with_branch_create_persists() {
+    let (dir, s) = setup();
+    s.create_branch("handed", &BranchOptions::default())
+        .unwrap();
+    s.set_branch_scratch(
+        "handed",
+        Some(crate::branch::Scratch {
+            creator: "user:worker".into(),
+            keep: false,
+            shared_with: Vec::new(),
+            review_queue: None,
+        }),
+    )
+    .unwrap();
+    s.set_failpoint(
+        "branch-create-before-table-write",
+        Some(std::sync::Arc::new(|s_hook| {
+            // Persist a handoff while `create_branch` is about to write `branches.json`.
+            s_hook
+                .set_branch_scratch(
+                    "handed",
+                    Some(crate::branch::Scratch {
+                        creator: "user:worker".into(),
+                        keep: true,
+                        shared_with: vec!["user:reviewer".into()],
+                        review_queue: None,
+                    }),
+                )
+                .unwrap();
+        })),
+    );
+    s.create_branch("other", &BranchOptions::default()).unwrap();
+    s.set_failpoint("branch-create-before-table-write", None);
+    drop(s);
+    let reopened = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
+    assert!(reopened.branch_info("other").is_ok());
+    let handed = reopened.branch_info("handed").unwrap().scratch.unwrap();
+    assert!(handed.keep);
+    assert_eq!(handed.shared_with, vec!["user:reviewer"]);
+}
+
+/// P2-8: canonical principal ID validation for `Scratch::validate_shared_with`.
+#[test]
+fn scratch_marks_validate_shared_with_canonical_ids() {
+    use crate::branch::Scratch;
+    let ok = Scratch::validate_shared_with(&[
+        "user:claire".into(),
+        " token:tok_1 ".into(),
+        "user:claire".into(),
+        "oidc:alice@example.org".into(),
+        "proxy:svc".into(),
+        "anonymous".into(),
+        "local".into(),
+    ])
+    .unwrap();
+    assert_eq!(
+        ok,
+        vec![
+            "anonymous",
+            "local",
+            "oidc:alice@example.org",
+            "proxy:svc",
+            "token:tok_1",
+            "user:claire",
+        ]
+    );
+    for bad in [
+        "",
+        "   ",
+        "claire",
+        "user:",
+        "user:   ",
+        "user: leading",
+        "unknown:bob",
+        "anonymous:extra",
+        "local:extra",
+        "user:bad\nline",
+        &format!("user:{}", "a".repeat(200)),
+    ] {
+        assert!(
+            Scratch::validate_shared_with(&[bad.to_string()]).is_err(),
+            "expected invalid principal id: {bad:?}"
+        );
+    }
+    let too_many: Vec<String> = (0..=crate::branch::MAX_HANDOFF_RECIPIENTS)
+        .map(|i| format!("user:u{i}"))
+        .collect();
+    assert!(Scratch::validate_shared_with(&too_many).is_err());
+}
+
+/// P1-3 (core): UUID-bound scratch update and delete refuse a replacement branch.
+#[test]
+fn scratch_marks_uuid_bound_update_and_delete_refuse_replacement() {
+    let (_dir, s) = setup();
+    let orig = s
+        .create_branch("ephemeral", &BranchOptions::default())
+        .unwrap();
+    s.set_branch_scratch(
+        "ephemeral",
+        Some(crate::branch::Scratch {
+            creator: "user:alice".into(),
+            keep: false,
+            shared_with: Vec::new(),
+            review_queue: None,
+        }),
+    )
+    .unwrap();
+    // Replace branch under the same name.
+    s.delete_branch("ephemeral", true).unwrap();
+    let replacement = s
+        .create_branch("ephemeral", &BranchOptions::default())
+        .unwrap();
+    assert_ne!(orig.id, replacement.id);
+    s.set_branch_scratch(
+        "ephemeral",
+        Some(crate::branch::Scratch {
+            creator: "user:bob".into(),
+            keep: false,
+            shared_with: Vec::new(),
+            review_queue: None,
+        }),
+    )
+    .unwrap();
+    let err = s
+        .update_branch_scratch_id("ephemeral", orig.id, None, |sc| {
+            if let Some(sc) = sc {
+                sc.shared_with = vec!["user:evil".into()];
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), "branch-changed");
+    let err_del = s
+        .delete_branch_with_id(
+            "ephemeral",
+            orig.id,
+            &crate::branch::DeleteOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(code(&err_del), "branch-changed");
+    // Bob's replacement branch is untouched.
+    let current = s.branch_info("ephemeral").unwrap();
+    assert_eq!(current.id, replacement.id);
+    assert_eq!(current.scratch.as_ref().unwrap().creator, "user:bob");
+    assert!(current.scratch.as_ref().unwrap().shared_with.is_empty());
 }
 
 // Run potentially self-deadlocking operations in a child so the failing control
@@ -3028,4 +3270,1265 @@ fn unchanged_target_merges_only_over_the_base_quads() {
     ] {
         assert!(s.merge("dev", "main", &o).is_err());
     }
+}
+
+#[test]
+fn delete_empty_branch_with_id_refuses_concurrent_commit_after_empty_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(&dir.path().join("ds"), Default::default()).unwrap());
+    let info = s.create_branch("queue", &Default::default()).unwrap();
+    let s_hook = s.clone();
+    s.set_failpoint(
+        "branch-delete-head-checked",
+        Some(Arc::new(move |_| {
+            let b = s_hook.branch("queue").unwrap();
+            crate::sparql::update::update(
+                &b,
+                "INSERT DATA { <urn:s> <urn:p> \"concurrent-commit\" }",
+                &Default::default(),
+            )
+            .unwrap();
+        })),
+    );
+    let err = s
+        .delete_empty_branch_with_id("queue", info.id)
+        .expect_err("concurrent commit after empty check must prevent deletion");
+    s.set_failpoint("branch-delete-head-checked", None);
+    assert_eq!(code(&err), "unmerged", "{err}");
+    let after = s.branch_info("queue").expect("queue branch must survive");
+    assert_eq!(after.id, info.id);
+    assert_eq!(after.ahead, 1);
+    let b = s.branch("queue").unwrap();
+    assert!(
+        has(&b, "concurrent-commit"),
+        "second submission's committed triple must remain intact"
+    );
+}
+
+#[test]
+fn diff_changes_and_branches_until_honor_cancel_while_writer_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(&dir.path().join("ds"), Default::default()).unwrap());
+    crate::sparql::update::update(
+        &s,
+        "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+        &Default::default(),
+    )
+    .unwrap();
+    s.create_branch("dev", &Default::default()).unwrap();
+    let _writer = s.write();
+
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let s_bg = s.clone();
+    let handle = std::thread::spawn(move || {
+        let d = s_bg.diff(
+            &crate::history::At::Commit(0),
+            &crate::history::At::Commit(1),
+            &crate::store::DiffOptions {
+                cancel: Some(cancel_bg.clone()),
+                ..Default::default()
+            },
+        );
+        let c = s_bg.changes(
+            0,
+            &crate::store::ChangesOptions {
+                cancel: Some(cancel_bg.clone()),
+                ..Default::default()
+            },
+        );
+        let b = s_bg.branches_until(&crate::guard::WriteOptions {
+            cancel: Some(cancel_bg),
+            ..Default::default()
+        });
+        (d.err(), c.err(), b.err())
+    });
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (d, c, b) = handle.join().unwrap();
+    assert!(matches!(d, Some(Error::Cancelled)), "diff: {d:?}");
+    assert!(matches!(c, Some(Error::Cancelled)), "changes: {c:?}");
+    assert!(matches!(b, Some(Error::Cancelled)), "branches_until: {b:?}");
+}
+
+/// r3 P1.1: Branch deletion takes `holds.publishing.write()` and `holds.state` before
+/// `metadata_publish_gate.write()`. Ordinary hold-taking publish hooks (jobs/evidence)
+/// must not acquire `metadata_publish_gate`, and composed hooks must run ordinary
+/// hold-taking hooks before taking `metadata_publish_gate.read()`, preventing deadlock.
+#[test]
+fn branch_delete_does_not_deadlock_with_hold_taking_and_composed_publish_hooks() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(&dir.path().join("ds"), Default::default()).unwrap());
+    let r1 = apply(&s, "+<urn:seed> <urn:p> \"v1\" .");
+    let main_ref = CommitRef {
+        branch_id: s.dataset_id(),
+        seq: r1.commit.seq,
+    };
+
+    for composed in [false, true] {
+        let branch_name = if composed {
+            "other-composed"
+        } else {
+            "other-hold"
+        };
+        s.create_branch(branch_name, &Default::default()).unwrap();
+        let hold_id = uuid::Uuid::new_v4();
+        s.acquire_hold(crate::managed::OwnerKind::Jobs, hold_id, &[main_ref])
+            .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let resume_rx = Mutex::new(resume_rx);
+
+        let s_hook = s.clone();
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let order_hold = order.clone();
+        let hold_hook = crate::guard::PublishHook::new(move || {
+            entered_tx.lock().send(()).unwrap();
+            let _ = resume_rx.lock().recv_timeout(Duration::from_secs(5));
+            order_hold.lock().push("hold");
+            let _guard =
+                s_hook.hold_publication(crate::managed::OwnerKind::Jobs, hold_id, &[main_ref])?;
+            Ok(())
+        });
+        let hook = if composed {
+            let order_meta = order.clone();
+            // Deliberately compose branch_metadata FIRST and hold_hook SECOND to prove
+            // `PublishHook::compose` preserves phase order (ordinary before gated).
+            crate::guard::PublishHook::compose(
+                crate::guard::PublishHook::branch_metadata(move || {
+                    order_meta.lock().push("branch_metadata");
+                    Ok(())
+                }),
+                hold_hook,
+            )
+        } else {
+            hold_hook
+        };
+
+        let s_commit = s.clone();
+        let commit_thread = std::thread::spawn(move || {
+            let opts = crate::guard::WriteOptions {
+                before_publish: Some(hook),
+                ..Default::default()
+            };
+            let mut txn = s_commit
+                .try_write_with(crate::commit::CommitKind::Transaction, opts)
+                .unwrap();
+            let q = oxttl::NQuadsParser::new()
+                .for_slice(format!("<urn:after-{composed}> <urn:p> \"ok\" .").as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+            txn.insert(ids).unwrap();
+            txn.commit()
+        });
+
+        // Wait until the commit thread is paused right before `hold_publication`.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("commit hook should start");
+
+        // Concurrently delete an unrelated branch (takes holds.publishing.write(),
+        // holds.state, and metadata_publish_gate.write()). Without scoped gating this
+        // deadlocks against the paused commit thread.
+        let s_del = s.clone();
+        let del_name = branch_name.to_string();
+        let del_thread = std::thread::spawn(move || s_del.delete_branch(&del_name, false));
+
+        // Unblock the commit thread after giving deletion time to enter its lock sequence.
+        std::thread::sleep(Duration::from_millis(40));
+        let _ = resume_tx.send(());
+
+        let (commit_tx, commit_rx) = mpsc::channel();
+        let (del_tx, del_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = commit_tx.send(commit_thread.join());
+        });
+        std::thread::spawn(move || {
+            let _ = del_tx.send(del_thread.join());
+        });
+
+        let del_res = del_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("branch deletion must not deadlock with hold-taking publish hook")
+            .expect("delete thread must not panic");
+        del_res.expect("unrelated branch deletion should succeed");
+
+        let commit_res = commit_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("commit must not deadlock with branch deletion")
+            .expect("commit thread must not panic");
+        commit_res.expect("commit with hold-taking hook should succeed");
+
+        if composed {
+            assert_eq!(
+                *order.lock(),
+                vec!["hold", "branch_metadata"],
+                "composed hook must execute ordinary hold hook before branch-metadata hook"
+            );
+        }
+        s.release_holds(crate::managed::OwnerKind::Jobs, &[hold_id])
+            .unwrap();
+    }
+}
+
+/// r3 P1.2: Empty-queue cleanup must recheck live child dependencies at deletion's commit
+/// point, and concurrent fork registration must verify the captured source/segments are
+/// still present in the branch table before inserting a child entry.
+#[test]
+fn delete_empty_branch_rechecks_concurrent_fork_and_fork_rechecks_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ds");
+    {
+        let s = Arc::new(Store::open(&path, Default::default()).unwrap());
+        apply(&s, "+<urn:seed> <urn:p> \"base\" .");
+
+        // Side A: pause cleanup at `branch-delete-head-checked`, fork child from queue head.
+        let q1 = s.create_branch("queue-a", &Default::default()).unwrap();
+        let s_hook = s.clone();
+        s.set_failpoint(
+            "branch-delete-head-checked",
+            Some(Arc::new(move |_| {
+                s_hook
+                    .create_branch(
+                        "child-a",
+                        &BranchOptions {
+                            from: "queue-a".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            })),
+        );
+        let err = s
+            .delete_empty_branch_with_id("queue-a", q1.id)
+            .expect_err("cleanup must refuse after child was forked concurrently");
+        s.set_failpoint("branch-delete-head-checked", None);
+        assert_eq!(code(&err), "has-children", "{err}");
+        assert_eq!(s.branch_info("queue-a").unwrap().id, q1.id);
+        let child = s.branch("child-a").unwrap();
+        assert!(has(&child, "urn:seed"));
+
+        // Side B: pause `create_branch` after capturing start and before table insert,
+        // delete the empty queue branch to completion, then resume fork -> must refuse.
+        let q2 = s.create_branch("queue-b", &Default::default()).unwrap();
+        let s_hook2 = s.clone();
+        s.set_failpoint(
+            "branch-create-before-table-insert",
+            Some(Arc::new(move |_| {
+                s_hook2
+                    .delete_empty_branch_with_id("queue-b", q2.id)
+                    .unwrap();
+            })),
+        );
+        let fork_err = s
+            .create_branch(
+                "child-b",
+                &BranchOptions {
+                    from: "queue-b".into(),
+                    ..Default::default()
+                },
+            )
+            .expect_err("fork captured before queue deletion must fail cleanly");
+        s.set_failpoint("branch-create-before-table-insert", None);
+        assert!(
+            matches!(code(&fork_err), "no-such-branch" | "branch-changed"),
+            "unexpected fork error: {fork_err}"
+        );
+        assert!(s.branch_info("queue-b").is_err());
+        assert!(s.branch_info("child-b").is_err());
+    }
+
+    // Reopen from disk to prove `child-a`'s persisted link still opens cleanly and no
+    // dangling `child-b` entry was persisted.
+    let reopened = Store::open(&path, Default::default()).unwrap();
+    let child_reopened = reopened.branch("child-a").unwrap();
+    assert!(has(&child_reopened, "urn:seed"));
+    assert!(reopened.branch_info("queue-a").is_ok());
+    assert!(reopened.branch_info("child-b").is_err());
+}
+
+/// r3 P2.3 (core): `branch_info_until` honors cancellation/deadline while `BranchSet::opening`
+/// is held on a cold branch, and `diff_controlled` honors cancellation on state-dependent
+/// triple masks.
+#[test]
+fn branch_info_until_and_diff_controlled_honor_cancellation() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ds");
+    {
+        let s = Store::open(&path, Default::default()).unwrap();
+        apply(&s, "+<urn:s> <urn:p> \"v1\" .");
+        s.create_branch("cold", &Default::default()).unwrap();
+    }
+    // Reopen so `cold` is not cached in `BranchSet::stores`.
+    let s = Arc::new(Store::open(&path, Default::default()).unwrap());
+    let (hit_tx, hit_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let hit_tx = Mutex::new(hit_tx);
+    let go_rx = Mutex::new(go_rx);
+    s.set_failpoint(
+        "branch-create-before-table-write",
+        Some(Arc::new(move |_| {
+            hit_tx.lock().send(()).unwrap();
+            let _ = go_rx.lock().recv_timeout(Duration::from_secs(5));
+        })),
+    );
+    let s_create = s.clone();
+    let creator =
+        std::thread::spawn(move || s_create.create_branch("slow-create", &Default::default()));
+    hit_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("create_branch should hold BranchSet::opening");
+
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let s_info = s.clone();
+    let reader = std::thread::spawn(move || {
+        s_info.branch_info_until(
+            "cold",
+            &crate::guard::WriteOptions {
+                cancel: Some(cancel_bg),
+                ..Default::default()
+            },
+        )
+    });
+    std::thread::sleep(Duration::from_millis(40));
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let info_err = reader
+        .join()
+        .unwrap()
+        .expect_err("cold branch_info_until must cancel instead of blocking behind opening");
+    assert!(matches!(info_err, Error::Cancelled), "{info_err:?}");
+
+    s.set_failpoint("branch-create-before-table-write", None);
+    let _ = go_tx.send(());
+    creator.join().unwrap().unwrap();
+
+    // Part 2: `diff_controlled` honors a cancelled `Preparation` on state-dependent triple rules.
+    apply(&s, "+<urn:s2> <urn:p> \"v2\" .");
+    let cancel_diff = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let prep = crate::access::Preparation::new(
+        crate::task::Control::with_cancel(cancel_diff.clone()),
+        1 << 20,
+    )
+    .unwrap();
+    cancel_diff.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut access = crate::access::GraphAccess::all();
+    access.triples = Some(Arc::new(crate::access::triples::TripleRules {
+        rules: vec![crate::access::triples::Rule {
+            protection: Arc::new(crate::access::triples::Protection {
+                name: "hide-class".into(),
+                predicates: None,
+                classes: Some(vec!["urn:Secret".into()]),
+                subclasses: false,
+                graphs: None,
+                pattern: None,
+                prefixes: Default::default(),
+                hide_inferences: false,
+            }),
+            read: crate::access::Graphs::none(),
+            write: crate::access::Graphs::All,
+        }],
+        caller: crate::access::triples::Caller::default(),
+        limits: crate::access::triples::Limits::default(),
+    }));
+    let diff_res = s.diff_controlled(
+        &crate::history::At::Commit(1),
+        &crate::history::At::Commit(2),
+        &crate::store::DiffOptions {
+            graphs: Some(Arc::new(access)),
+            ..Default::default()
+        },
+        &prep,
+    );
+    assert!(
+        matches!(diff_res, Err(Error::Cancelled)),
+        "diff_controlled must honor cancelled Preparation, got {:?}",
+        diff_res.err()
+    );
+}
+
+/// r3 P2.4: Historical reads (`snapshot_at(Head)`) settle pending grouped commits under
+/// control instead of resolving against an unfenced `writer.head` and failing `HistoryGone`.
+#[test]
+fn snapshot_at_head_waits_for_grouped_commit_at_group_appended() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(
+        Store::open(
+            &dir.path().join("ds"),
+            StoreOptions {
+                group_commit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let r1 = apply(&s, "+<urn:seed> <urn:p> \"v1\" .");
+    assert_eq!(r1.commit.seq, 1);
+
+    let (hit_tx, hit_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let hit_tx = Mutex::new(hit_tx);
+    let go_rx = Mutex::new(go_rx);
+    s.set_failpoint(
+        "group-appended",
+        Some(Arc::new(move |_| {
+            hit_tx.lock().send(()).unwrap();
+            let _ = go_rx.lock().recv_timeout(Duration::from_secs(5));
+        })),
+    );
+    let s_w = s.clone();
+    let writer = std::thread::spawn(move || apply(&s_w, "+<urn:s2> <urn:p> \"v2\" ."));
+    hit_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("commit 2 should pause at group-appended");
+
+    // Bounded read times out cleanly rather than returning `HistoryGone` for pending seq 2.
+    let bounded = s.snapshot_at(
+        &crate::history::At::Head,
+        &crate::history::HistoryOptions {
+            deadline: Some(Instant::now() + Duration::from_millis(120)),
+            cancel: None,
+        },
+    );
+    assert!(
+        matches!(bounded, Err(Error::Timeout)),
+        "expected Timeout while commit 2 is paused at group-appended, got {:?}",
+        bounded.err()
+    );
+
+    // Default unbudgeted `snapshot_at(Head)` waits for commit 2 to publish and succeeds.
+    let s_r = s.clone();
+    let reader =
+        std::thread::spawn(move || s_r.snapshot_at(&crate::history::At::Head, &Default::default()));
+    std::thread::sleep(Duration::from_millis(40));
+    s.set_failpoint("group-appended", None);
+    let _ = go_tx.send(());
+
+    let r2 = writer.join().unwrap();
+    assert_eq!(r2.commit.seq, 2);
+    let (snap, resolved) = reader
+        .join()
+        .unwrap()
+        .expect("snapshot_at(Head) must succeed");
+    assert_eq!(snap.commit, 2);
+    assert_eq!(resolved.commit.seq, 2);
+}
+
+/// r3 P2.5: Unchanged bulk loads (both dry-run and real, including input-only prefixes)
+/// and report-only replay (`preview_merge` with `replay: true`) must run `before_publish`.
+#[test]
+fn unchanged_bulk_load_and_report_only_replay_run_before_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&dir.path().join("ds"), Default::default()).unwrap();
+    let ttl = "@prefix ex: <urn:ex:> .\nex:s ex:p \"same\" .\n";
+    let base_src = crate::io::Source::from_bytes(
+        b"<urn:ex:s> <urn:ex:p> \"same\" .\n".to_vec(),
+        oxrdfio::RdfFormat::NTriples,
+        None,
+    );
+    s.load(&[base_src]).unwrap();
+    assert!(!s.prefixes().contains_key("ex"));
+
+    // (1) Unchanged bulk load dry-run must run `before_publish` and refuse.
+    let dry_src =
+        crate::io::Source::from_bytes(ttl.as_bytes().to_vec(), oxrdfio::RdfFormat::Turtle, None);
+    let dry_err = s
+        .load_with(
+            &[dry_src],
+            crate::commit::CommitKind::Load,
+            &crate::guard::WriteOptions {
+                dry_run: Some(crate::preview::DryRun::default()),
+                before_publish: Some(crate::guard::PublishHook::branch_metadata(|| {
+                    Err(Error::PreconditionFailed("hook-refused-dry".into()))
+                })),
+                ..Default::default()
+            },
+        )
+        .expect_err("unchanged bulk dry-run must invoke before_publish");
+    assert!(
+        matches!(dry_err, Error::PreconditionFailed(ref m) if m == "hook-refused-dry"),
+        "expected hook refusal, got {dry_err:?}"
+    );
+
+    // (2) Real unchanged bulk load with input-only `@prefix` must refuse and add no prefix.
+    let real_src =
+        crate::io::Source::from_bytes(ttl.as_bytes().to_vec(), oxrdfio::RdfFormat::Turtle, None);
+    let real_err = s
+        .load_with(
+            &[real_src],
+            crate::commit::CommitKind::Load,
+            &crate::guard::WriteOptions {
+                before_publish: Some(crate::guard::PublishHook::branch_metadata(|| {
+                    Err(Error::PreconditionFailed("hook-refused-real".into()))
+                })),
+                ..Default::default()
+            },
+        )
+        .expect_err("unchanged bulk real load must invoke before_publish");
+    assert!(
+        matches!(real_err, Error::PreconditionFailed(ref m) if m == "hook-refused-real"),
+        "expected hook refusal, got {real_err:?}"
+    );
+    assert!(
+        !s.prefixes().contains_key("ex"),
+        "refused unchanged bulk load must not publish input prefixes"
+    );
+
+    // (3) Report-only replay (`preview_merge` with `replay: true`) must invoke `before_publish`.
+    s.create_branch("dev", &Default::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    apply(&dev, "+<urn:dev> <urn:p> \"c1\" .");
+    let replay_err = s
+        .preview_merge(
+            "dev",
+            MAIN,
+            &crate::branch::MergeOptions {
+                replay: true,
+                write: crate::guard::WriteOptions {
+                    before_publish: Some(crate::guard::PublishHook::branch_metadata(|| {
+                        Err(Error::PreconditionFailed("hook-refused-replay".into()))
+                    })),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect_err("report-only replay must invoke before_publish");
+    assert!(
+        matches!(replay_err, Error::PreconditionFailed(ref m) if m == "hook-refused-replay"),
+        "expected hook refusal on report-only replay, got {replay_err:?}"
+    );
+}
+
+/// r4 P2.1: `branch_info_until` and `branches_matching_until` must carry request controls
+/// through ancestry traversal (`frontiers_until` / `merge_bases_until` -> `open_store_until`)
+/// so a cold merge ancestor behind `BranchSet::opening` cannot block past the deadline, and
+/// filtered listings skip non-matching cold branches without opening them.
+#[test]
+fn branch_info_until_bounds_cold_merge_ancestor_open() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ds");
+    {
+        let s = Store::open(&root, Default::default()).unwrap();
+        apply(&s, "+<urn:base> <urn:p> \"0\" .");
+        s.create_branch("src", &Default::default()).unwrap();
+        s.create_branch("target", &Default::default()).unwrap();
+        let src = s.branch("src").unwrap();
+        apply(&src, "+<urn:src> <urn:p> \"1\" .");
+        let target = s.branch("target").unwrap();
+        apply(&target, "+<urn:target> <urn:p> \"1\" .");
+        s.merge("src", "target", &Default::default()).unwrap();
+    }
+
+    // Reopen so both branches are cold, then warm ONLY `target` (leaving merge ancestor `src` cold).
+    let s = Arc::new(Store::open(&root, Default::default()).unwrap());
+    let _warm_target = s.branch("target").unwrap();
+
+    // Pause an unrelated `create_branch` while it holds `BranchSet::opening`.
+    let (hit_tx, hit_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let hit_tx = Mutex::new(hit_tx);
+    let go_rx = Mutex::new(go_rx);
+    s.set_failpoint(
+        "branch-create-before-table-write",
+        Some(Arc::new(move |_| {
+            hit_tx.lock().send(()).unwrap();
+            let _ = go_rx.lock().recv_timeout(Duration::from_secs(5));
+        })),
+    );
+    let s_c = s.clone();
+    let creator = std::thread::spawn(move || s_c.create_branch("unrelated", &Default::default()));
+    hit_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("unrelated create_branch should pause holding BranchSet::opening");
+
+    // (1) Filtered listing that excludes `target`/`src` completes immediately without opening stores.
+    let fast_start = Instant::now();
+    let matched = s
+        .branches_matching_until(
+            &crate::guard::WriteOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(200)),
+                ..Default::default()
+            },
+            |name, _| name == "does-not-exist",
+        )
+        .expect("filtered listing with no matches must not block on BranchSet::opening");
+    assert!(matched.is_empty());
+    assert!(
+        fast_start.elapsed() < Duration::from_millis(150),
+        "filtered listing took {:?}",
+        fast_start.elapsed()
+    );
+
+    // (2) `branch_info_until("target")` needs cold merge ancestor `src`, so it must honor its
+    // 75 ms deadline rather than blocking behind `BranchSet::opening`.
+    let start = Instant::now();
+    let err = s
+        .branch_info_until(
+            "target",
+            &crate::guard::WriteOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(75)),
+                ..Default::default()
+            },
+        )
+        .expect_err("branch_info_until must time out while opening is held");
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(err, Error::Timeout),
+        "expected Timeout on cold merge ancestor open, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "branch_info_until blocked past its 75 ms deadline ({elapsed:?})"
+    );
+
+    // Release the creator and verify `branch_info_until("target")` succeeds afterward.
+    s.set_failpoint("branch-create-before-table-write", None);
+    let _ = go_tx.send(());
+    creator.join().unwrap().unwrap();
+
+    let info = s
+        .branch_info_until(
+            "target",
+            &crate::guard::WriteOptions {
+                deadline: Some(Instant::now() + Duration::from_secs(5)),
+                ..Default::default()
+            },
+        )
+        .expect("branch_info_until must succeed once opening is released");
+    assert_eq!(info.name, "target");
+    assert_eq!(info.ahead, 3);
+}
+
+/// r4 P2.2: `diff`, `diff_controlled` (two-mask path), and `changes` must honor request
+/// controls and avoid reacquiring `writer` after their initial controlled head sample.
+#[test]
+fn diff_and_changes_honor_controls_under_post_head_contention() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(&dir.path().join("ds"), Default::default()).unwrap());
+    apply(&s, "+<urn:s1> <urn:p> \"v1\" .");
+    apply(&s, "+<urn:s2> <urn:p> \"v2\" .");
+
+    // Helper: install `fp` to hand off to a background thread that acquires a lock before
+    // letting the reader proceed, returning the release sender and join handle.
+    let hold_history_after = |store: &Arc<Store>, fp: &'static str| {
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let s_bg = store.clone();
+        let locked_tx = Mutex::new(Some(locked_tx));
+        let locked_rx = Mutex::new(locked_rx);
+        let release_rx = Mutex::new(Some(release_rx));
+        let bg_handle = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
+        let bg_slot = bg_handle.clone();
+        store.set_failpoint(
+            fp,
+            Some(Arc::new(move |_| {
+                let Some(ltx) = locked_tx.lock().take() else {
+                    return;
+                };
+                let Some(rrx) = release_rx.lock().take() else {
+                    return;
+                };
+                let s_lock = s_bg.clone();
+                let h = std::thread::spawn(move || {
+                    let _guard = s_lock.history.as_ref().unwrap().lock();
+                    ltx.send(()).unwrap();
+                    let _ = rrx.recv_timeout(Duration::from_secs(5));
+                });
+                *bg_slot.lock() = Some(h);
+                locked_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("helper must acquire history lock");
+            })),
+        );
+        (release_tx, bg_handle)
+    };
+
+    // (1) Ordinary persistent `diff` under post-head `history` lock contention must time out.
+    {
+        let (release_tx, bg) = hold_history_after(&s, "diff-after-head");
+        let start = Instant::now();
+        let err = match s.diff(
+            &crate::history::At::Commit(1),
+            &crate::history::At::Commit(2),
+            &crate::store::DiffOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(80)),
+                ..Default::default()
+            },
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("persistent diff must time out on post-head history lock contention"),
+        };
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(err, Error::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "persistent diff blocked past deadline: {elapsed:?}"
+        );
+        s.set_failpoint("diff-after-head", None);
+        let _ = release_tx.send(());
+        if let Some(h) = bg.lock().take() {
+            h.join().unwrap();
+        }
+    }
+
+    // (2) Ordinary persistent `diff` under post-head `writer` lock contention must still
+    // succeed without waiting on `writer` (`diff_plan_until` uses the sampled head cut).
+    {
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let s_bg = s.clone();
+        let locked_tx = Mutex::new(Some(locked_tx));
+        let locked_rx = Mutex::new(locked_rx);
+        let release_rx = Mutex::new(Some(release_rx));
+        let bg = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
+        let bg_slot = bg.clone();
+        s.set_failpoint(
+            "diff-after-head",
+            Some(Arc::new(move |_| {
+                let Some(ltx) = locked_tx.lock().take() else {
+                    return;
+                };
+                let Some(rrx) = release_rx.lock().take() else {
+                    return;
+                };
+                let s_lock = s_bg.clone();
+                let h = std::thread::spawn(move || {
+                    let _guard = s_lock.writer.lock();
+                    ltx.send(()).unwrap();
+                    let _ = rrx.recv_timeout(Duration::from_secs(5));
+                });
+                *bg_slot.lock() = Some(h);
+                locked_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("helper must acquire writer lock");
+            })),
+        );
+        let d = s
+            .diff(
+                &crate::history::At::Commit(1),
+                &crate::history::At::Commit(2),
+                &crate::store::DiffOptions {
+                    deadline: Some(Instant::now() + Duration::from_millis(500)),
+                    ..Default::default()
+                },
+            )
+            .expect("persistent diff must not reacquire writer after initial head sample");
+        assert_eq!(d.added, 1);
+        s.set_failpoint("diff-after-head", None);
+        let _ = release_tx.send(());
+        if let Some(h) = bg.lock().take() {
+            h.join().unwrap();
+        }
+    }
+
+    // (3) Two-mask `diff_controlled` under post-head `history` lock contention must time out.
+    {
+        let (release_tx, bg) = hold_history_after(&s, "diff-after-head");
+        let prot = Arc::new(crate::access::triples::Protection {
+            name: "secret-class".into(),
+            predicates: None,
+            classes: Some(vec!["urn:Secret".into()]),
+            subclasses: false,
+            graphs: None,
+            pattern: None,
+            prefixes: Default::default(),
+            hide_inferences: false,
+        });
+        let mut access = crate::access::GraphAccess::all();
+        access.triples = Some(Arc::new(crate::access::triples::TripleRules {
+            rules: vec![crate::access::triples::Rule {
+                protection: prot,
+                read: crate::access::Graphs::none(),
+                write: crate::access::Graphs::none(),
+            }],
+            caller: Default::default(),
+            limits: Default::default(),
+        }));
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let prep = crate::access::Preparation::for_query_controls(
+            &crate::sparql::QueryOptions::default(),
+            Some(deadline),
+            None,
+            None,
+        )
+        .unwrap();
+        let start = Instant::now();
+        let err = match s.diff_controlled(
+            &crate::history::At::Commit(1),
+            &crate::history::At::Commit(2),
+            &crate::store::DiffOptions {
+                deadline: Some(deadline),
+                graphs: Some(Arc::new(access)),
+                ..Default::default()
+            },
+            &prep,
+        ) {
+            Err(e) => e,
+            Ok(_) => {
+                panic!("two-mask diff_controlled must time out on post-head history contention")
+            }
+        };
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(err, Error::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "two-mask diff_controlled blocked past deadline: {elapsed:?}"
+        );
+        s.set_failpoint("diff-after-head", None);
+        let _ = release_tx.send(());
+        if let Some(h) = bg.lock().take() {
+            h.join().unwrap();
+        }
+    }
+
+    // (4) Persistent `changes` under post-head `history` lock contention must time out.
+    {
+        let (release_tx, bg) = hold_history_after(&s, "changes-after-head");
+        let start = Instant::now();
+        let err = match s.changes(
+            1,
+            &crate::store::ChangesOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(80)),
+                ..Default::default()
+            },
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("changes must time out on post-head history lock contention"),
+        };
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(err, Error::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "changes blocked past deadline: {elapsed:?}"
+        );
+        s.set_failpoint("changes-after-head", None);
+        let _ = release_tx.send(());
+        if let Some(h) = bg.lock().take() {
+            h.join().unwrap();
+        }
+    }
+}
+
+/// Regression test for r5 P2.2: persistent `changes` (both retained-WAL metadata lookup
+/// and `HistoryGone` fallback) and change-log fallbacks in `changes` / `diff` must bound
+/// catalog and change-log lock waits to the caller's deadline after the head sample.
+#[test]
+fn r5_p22_changes_and_diff_respect_controls_under_catalog_and_changelog_contention() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let hold_catalog_after = |store: &Arc<Store>, fp: &'static str| {
+        let (locked_tx, locked_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let bg: Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let locked_tx = Arc::new(parking_lot::Mutex::new(Some(locked_tx)));
+        let locked_rx = Arc::new(parking_lot::Mutex::new(locked_rx));
+        let release_rx = Arc::new(parking_lot::Mutex::new(Some(release_rx)));
+        let s_bg = Arc::clone(store);
+        let bg_slot = Arc::clone(&bg);
+        store.set_failpoint(
+            fp,
+            Some(Arc::new(move |_| {
+                let Some(ltx) = locked_tx.lock().take() else {
+                    return;
+                };
+                let Some(rrx) = release_rx.lock().take() else {
+                    return;
+                };
+                let s_thread = Arc::clone(&s_bg);
+                let h = std::thread::spawn(move || {
+                    let _g = s_thread.catalog.lock();
+                    let _ = ltx.send(());
+                    let _ = rrx.recv_timeout(Duration::from_secs(5));
+                });
+                *bg_slot.lock() = Some(h);
+                locked_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("helper must acquire catalog lock");
+            })),
+        );
+        (release_tx, bg)
+    };
+
+    let hold_changelog_after = |store: &Arc<Store>, fp: &'static str| {
+        let (locked_tx, locked_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let bg: Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let locked_tx = Arc::new(parking_lot::Mutex::new(Some(locked_tx)));
+        let locked_rx = Arc::new(parking_lot::Mutex::new(locked_rx));
+        let release_rx = Arc::new(parking_lot::Mutex::new(Some(release_rx)));
+        let s_bg = Arc::clone(store);
+        let bg_slot = Arc::clone(&bg);
+        store.set_failpoint(
+            fp,
+            Some(Arc::new(move |_| {
+                let Some(ltx) = locked_tx.lock().take() else {
+                    return;
+                };
+                let Some(rrx) = release_rx.lock().take() else {
+                    return;
+                };
+                let s_thread = Arc::clone(&s_bg);
+                let h = std::thread::spawn(move || {
+                    let log = s_thread.change_log().expect("change log enabled");
+                    let _g = log.hold_inner_for_test();
+                    let _ = ltx.send(());
+                    let _ = rrx.recv_timeout(Duration::from_secs(5));
+                });
+                *bg_slot.lock() = Some(h);
+                locked_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("helper must acquire changelog inner lock");
+            })),
+        );
+        (release_tx, bg)
+    };
+
+    // Part 1: Persistent store without change log -> retained-WAL metadata lookup AND
+    // `HistoryGone` fallback must time out on post-head `catalog` lock contention.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(
+            Store::open(
+                dir.path(),
+                StoreOptions {
+                    change_log: false,
+                    ..StoreOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        apply(&s, "+<urn:s1> <urn:p> <urn:o1> ."); // commit 1
+        apply(&s, "+<urn:s2> <urn:p> <urn:o2> ."); // commit 2
+        s.compact().unwrap(); // drops gen-1; gen-2 starts at 2
+        apply(&s, "+<urn:s3> <urn:p> <urn:o3> ."); // commit 3 in retained WAL of gen-2
+
+        // (1a) Normal retained-WAL `changes(2)` hits `meta(3)` -> `commit_until` on `catalog`.
+        {
+            let (release_tx, bg) = hold_catalog_after(&s, "changes-after-head");
+            let start = Instant::now();
+            let err = match s.changes(
+                2,
+                &crate::store::ChangesOptions {
+                    deadline: Some(Instant::now() + Duration::from_millis(80)),
+                    ..Default::default()
+                },
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("retained-WAL changes must time out under catalog contention"),
+            };
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(err, Error::Timeout),
+                "expected Timeout, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "retained-WAL changes blocked past deadline: {elapsed:?}"
+            );
+            s.set_failpoint("changes-after-head", None);
+            let _ = release_tx.send(());
+            if let Some(h) = bg.lock().take() {
+                h.join().unwrap();
+            }
+        }
+
+        // (1b) `HistoryGone` fallback `changes(0)` hits `commit_until` before locking `hist`.
+        {
+            let (release_tx, bg) = hold_catalog_after(&s, "changes-after-head");
+            let start = Instant::now();
+            let err = match s.changes(
+                0,
+                &crate::store::ChangesOptions {
+                    deadline: Some(Instant::now() + Duration::from_millis(80)),
+                    ..Default::default()
+                },
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("HistoryGone fallback must time out under catalog contention"),
+            };
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(err, Error::Timeout),
+                "expected Timeout, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "HistoryGone fallback blocked past deadline: {elapsed:?}"
+            );
+            s.set_failpoint("changes-after-head", None);
+            let _ = release_tx.send(());
+            if let Some(h) = bg.lock().take() {
+                h.join().unwrap();
+            }
+        }
+        // Without contention, `changes(0)` reports `HistoryGone` as expected.
+        assert!(matches!(
+            s.changes(0, &crate::store::ChangesOptions::default()),
+            Err(Error::HistoryGone(_))
+        ));
+    }
+
+    // Part 2: Persistent store WITH change log -> compacted commits fall back to the
+    // change log in both `changes` and `diff`, and both must time out on post-head
+    // `changelog.inner` lock contention.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(
+            Store::open(
+                dir.path(),
+                StoreOptions {
+                    change_log: true,
+                    ..StoreOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        apply(&s, "+<urn:s1> <urn:p> <urn:o1> ."); // commit 1
+        apply(&s, "+<urn:s2> <urn:p> <urn:o2> ."); // commit 2
+        s.flush_change_log().unwrap();
+        s.compact().unwrap(); // drops gen-1; commits 1..=2 now live only in change log
+        apply(&s, "+<urn:s3> <urn:p> <urn:o3> ."); // commit 3
+        s.flush_change_log().unwrap();
+
+        // (2a) `changes(0)` change-log fallback under `changelog.inner` contention.
+        {
+            let (release_tx, bg) = hold_changelog_after(&s, "changes-after-head");
+            let start = Instant::now();
+            let err = match s.changes(
+                0,
+                &crate::store::ChangesOptions {
+                    deadline: Some(Instant::now() + Duration::from_millis(80)),
+                    ..Default::default()
+                },
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("changes change-log fallback must time out under log contention"),
+            };
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(err, Error::Timeout),
+                "expected Timeout, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "changes change-log fallback blocked past deadline: {elapsed:?}"
+            );
+            s.set_failpoint("changes-after-head", None);
+            let _ = release_tx.send(());
+            if let Some(h) = bg.lock().take() {
+                h.join().unwrap();
+            }
+        }
+        // Without contention, `changes(0)` succeeds via the change log.
+        let page = s
+            .changes(0, &crate::store::ChangesOptions::default())
+            .expect("changes from change log must succeed once lock is released");
+        assert!(!page.commits.is_empty());
+
+        // (2b) `diff(0 -> 3)` change-log fallback under `changelog.inner` contention.
+        {
+            let (release_tx, bg) = hold_changelog_after(&s, "diff-after-head");
+            let start = Instant::now();
+            let err = match s.diff(
+                &crate::history::At::Commit(0),
+                &crate::history::At::Commit(3),
+                &crate::store::DiffOptions {
+                    deadline: Some(Instant::now() + Duration::from_millis(80)),
+                    ..Default::default()
+                },
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("diff change-log fallback must time out under log contention"),
+            };
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(err, Error::Timeout),
+                "expected Timeout, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "diff change-log fallback blocked past deadline: {elapsed:?}"
+            );
+            s.set_failpoint("diff-after-head", None);
+            let _ = release_tx.send(());
+            if let Some(h) = bg.lock().take() {
+                h.join().unwrap();
+            }
+        }
+        // Without contention, `diff(0 -> 3)` succeeds via the change log.
+        let diff = s
+            .diff(
+                &crate::history::At::Commit(0),
+                &crate::history::At::Commit(3),
+                &crate::store::DiffOptions::default(),
+            )
+            .expect("diff from change log must succeed once lock is released");
+        assert_eq!(diff.added, 3);
+
+        // (2c) Direct contention checks for `commits_until` and `scan_with_control`
+        // (independent of `flush_until`) under `no_wait` and tight deadlines.
+        {
+            let log = s.change_log().expect("change log enabled").clone();
+            let (locked_tx, locked_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let log_bg = Arc::clone(&log);
+            let holder = std::thread::spawn(move || {
+                let _g = log_bg.hold_inner_for_test();
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            locked_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("helper must acquire changelog inner lock");
+
+            let wo_timeout = crate::guard::WriteOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(80)),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let err = log
+                .commits_until(1, 3, &wo_timeout, &mut || Ok(()), &mut |_| Ok(true))
+                .unwrap_err();
+            assert!(matches!(err, Error::Timeout), "commits_until: {err:?}");
+            assert!(start.elapsed() < Duration::from_millis(400));
+
+            let wo_timeout2 = crate::guard::WriteOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(80)),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let err = log
+                .scan_with_control(
+                    1,
+                    3,
+                    &super::changelog::LogFilter::default(),
+                    false,
+                    true,
+                    false,
+                    Some(&wo_timeout2),
+                    None,
+                    &mut || Ok(()),
+                    None,
+                    &mut |_, _, _| Ok(true),
+                )
+                .unwrap_err();
+            assert!(matches!(err, Error::Timeout), "scan_with_control: {err:?}");
+            assert!(start.elapsed() < Duration::from_millis(400));
+
+            let _ = release_tx.send(());
+            holder.join().unwrap();
+        }
+    }
+}
+
+/// Regression test for r5 P3.1: `BranchSet::merges_of_until` must use `Control::read_lock`
+/// on `self.merges` so `no_wait` and tight deadlines never block behind a merge-record writer.
+#[test]
+fn r5_p31_merges_of_until_respects_no_wait_and_deadline_under_merges_lock() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(dir.path(), StoreOptions::default()).unwrap());
+    apply(&s, "+<urn:s0> <urn:p> <urn:o0> .");
+    s.create_branch("work", &BranchOptions::default()).unwrap();
+    let work = s.branch("work").unwrap();
+    apply(&work, "+<urn:s1> <urn:p> <urn:o1> .");
+
+    let set = s.branching.set().expect("branch set");
+    let (locked_tx, locked_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let set_bg = Arc::clone(&set);
+    let holder = std::thread::spawn(move || {
+        let _g = set_bg.hold_merges_write_for_test();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+    locked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("helper must acquire merges write lock");
+
+    let start = Instant::now();
+    let err = s
+        .branch_info_until(
+            "work",
+            &crate::guard::WriteOptions {
+                no_wait: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::WriterBusy),
+        "expected WriterBusy under no_wait, got {err:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "no_wait branch_info_until blocked: {:?}",
+        start.elapsed()
+    );
+
+    let start = Instant::now();
+    let err = s
+        .branch_info_until(
+            "work",
+            &crate::guard::WriteOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(80)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Timeout),
+        "expected Timeout under deadline, got {err:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "deadline branch_info_until blocked past deadline: {:?}",
+        start.elapsed()
+    );
+
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+
+    let info = s
+        .branch_info_until("work", &crate::guard::WriteOptions::default())
+        .expect("branch_info_until must succeed after merges write lock is released");
+    assert_eq!(info.ahead, 1);
 }

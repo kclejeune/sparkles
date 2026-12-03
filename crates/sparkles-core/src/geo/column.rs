@@ -1019,7 +1019,9 @@ mod tests {
             };
             assert_eq!(
                 geom.g,
-                georust::Geometry::Point(georust::Point::new(2.25, 48.84))
+                sparkles_geometry::georust::Geometry::Point(
+                    sparkles_geometry::georust::Point::new(2.25, 48.84)
+                )
             );
             let bbox = entry.bbox84();
             assert!(bbox[0] <= 2.25 && 2.25 <= bbox[2] && bbox[1] <= 48.84 && 48.84 <= bbox[3]);

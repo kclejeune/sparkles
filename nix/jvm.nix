@@ -1,65 +1,79 @@
 # The JVM bindings (spec docs/specs/P04-jvm-bindings.md).
 #
-# `ffi` is the native library (crates/sparkles-ffi), built from the crate's own Cargo.lock,
-# with the Kotlin bindings that its uniffi-bindgen generates in share/uniffi. `jar` is the
-# sparkles-jena jar, built by Gradle from jvm/ with the host's library inside. Its Maven
-# dependencies come from nix/jvm-deps.json, which `mise run jvm:nix-deps` refreshes.
-# `check` runs the library's tests (Jena's contract tests among them) and the Java sample's.
+# `ffi` is the native library (crates/sparkles-ffi), built in two Crane layers from the
+# crate's own Cargo.lock (`ffiDeps` for third-party crates, then `ffi` for the binding's
+# transitive `binding-deps` workspace closure), with the Kotlin bindings that its
+# uniffi-bindgen generates in share/uniffi. `jar` is the sparkles-jena jar, built by
+# Gradle from jvm/ with the host's library inside. Its Maven dependencies come from
+# nix/jvm-deps.json, which `mise run jvm:nix-deps` refreshes. `check` runs the library's
+# tests (Jena's contract tests among them) and the Java sample's.
 {
   lib,
   stdenv,
-  rustPlatform,
+  craneLib,
   gradle_9,
   jdk17_headless,
 }:
 let
   crate = (lib.importTOML ../crates/sparkles-ffi/Cargo.toml).package;
+  sources = import ./sources.nix { inherit lib craneLib; };
   # Gradle runs on Java 17, which is the toolchain the build asks for
   gradle = gradle_9.override { java = jdk17_headless; };
   libName = "libsparkles_ffi${stdenv.hostPlatform.extensions.sharedLibrary}";
 
-  ffi = rustPlatform.buildRustPackage {
+  ffiCommonArgs = {
     pname = "sparkles-ffi";
     inherit (crate) version;
-
-    src = lib.fileset.toSource {
-      root = ../.;
-      fileset = lib.fileset.unions [
-        # the root workspace, which the library crates inherit their dependencies from
-        ../Cargo.toml
-        ../LICENSE
-        (lib.fileset.difference ../crates (
-          lib.fileset.unions [
-            (lib.fileset.maybeMissing ../crates/sparkles-ffi/target)
-            ../crates/sparkles-node
-            ../crates/sparkles-py
-          ]
-        ))
-        ../vendor
-      ];
-    };
-
-    cargoRoot = "crates/sparkles-ffi";
-    buildAndTestSubdir = "crates/sparkles-ffi";
-    cargoLock.lockFile = ../crates/sparkles-ffi/Cargo.lock;
-    # one build makes the library and the generator; the feature only adds the generator
-    buildFeatures = [ "bindgen" ];
-    # the crate's tests run in `mise run jvm:rust-test`; the jar's check exercises the library
-    doCheck = false;
-
-    postInstall = ''
-      $out/bin/uniffi-bindgen generate --library $out/lib/${libName} --language kotlin \
-        --no-format --metadata-no-deps --config crates/sparkles-ffi/bindgen.toml \
-        --out-dir $out/share/uniffi
-    '';
-
-    meta = {
-      description = "The native library of the Sparkles JVM bindings";
-      homepage = "https://github.com/kclejeune/sparkles";
-      license = lib.licenses.asl20;
-      platforms = lib.platforms.unix;
-    };
+    strictDeps = true;
+    sourceRoot = "source/crates/sparkles-ffi";
+    cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ../crates/sparkles-ffi/Cargo.lock; };
   };
+
+  ffiDeps = craneLib.buildDepsOnly (
+    ffiCommonArgs
+    // {
+      dummySrc = sources.mkBindingDummySrc {
+        bindingCrate = "sparkles-ffi";
+        cargoLock = ../crates/sparkles-ffi/Cargo.lock;
+      };
+      buildPhaseCargoCommand = "cargoWithProfile build --locked --features bindgen";
+      doCheck = false;
+    }
+  );
+
+  ffiSrc = sources.mkBindingSrc {
+    bindingCrate = "sparkles-ffi";
+    cargoLock = ../crates/sparkles-ffi/Cargo.lock;
+  };
+
+  ffi = craneLib.buildPackage (
+    ffiCommonArgs
+    // {
+      src = ffiSrc;
+      cargoArtifacts = ffiDeps;
+      # one build makes the library and the generator; the feature only adds the generator
+      cargoExtraArgs = "--locked --features bindgen";
+      # the crate's tests run in `mise run jvm:rust-test`; the jar's check exercises the library
+      doCheck = false;
+
+      postInstall = ''
+        $out/bin/uniffi-bindgen generate --library $out/lib/${libName} --language kotlin \
+          --no-format --metadata-no-deps --config bindgen.toml \
+          --out-dir $out/share/uniffi
+      '';
+
+      passthru = {
+        cargoArtifacts = ffiDeps;
+      };
+
+      meta = {
+        description = "The native library of the Sparkles JVM bindings";
+        homepage = "https://github.com/kclejeune/sparkles";
+        license = lib.licenses.asl20;
+        platforms = lib.platforms.unix;
+      };
+    }
+  );
 
   jar = stdenv.mkDerivation (finalAttrs: {
     pname = "sparkles-jena";

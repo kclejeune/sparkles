@@ -2,6 +2,11 @@
 # wheel by maturin from the crate's own Cargo.lock and installed for nixpkgs' Python. The
 # check phase runs the pytest suite, with mypy's stubtest and the rdflib tests, on the
 # installed package (`checks.python-bindings`).
+#
+# Its fileset includes only the binding's transitive `binding-deps` crate closure,
+# `vendor/spargebra`, `crates/sparkles/bindings.toml` (read by `test_parity.py`), and
+# `crates/sparkles-py`, so edits to `sparkles-server`, other bindings, docs, or unrelated
+# tests never invalidate the wheel build.
 {
   lib,
   cacert,
@@ -10,20 +15,24 @@
 }:
 let
   crate = (lib.importTOML ../crates/sparkles-py/Cargo.toml).package;
+  sources = import ./sources.nix { inherit lib; };
 in
 python3.pkgs.buildPythonPackage {
   pname = "sparkles-rdf";
   inherit (crate) version;
   pyproject = true;
 
-  src = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      # the root workspace, which the library crates inherit their dependencies from
-      ../Cargo.toml
+  src = sources.mkBindingSrc {
+    bindingCrate = "sparkles-py";
+    cargoLock = ../crates/sparkles-py/Cargo.lock;
+    extraFilesets = [
       ../LICENSE
-      ../crates
-      ../vendor
+      ../crates/sparkles/bindings.toml
+      ../crates/sparkles-py/LICENSE
+      ../crates/sparkles-py/pyproject.toml
+      ../crates/sparkles-py/THIRD_PARTY_LICENSES.md
+      ../crates/sparkles-py/python
+      ../crates/sparkles-py/tests
     ];
   };
 

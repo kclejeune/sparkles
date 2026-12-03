@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Reproducible analysis of the archived forge item 293 confirmation run."""
+
+import json
+import math
+import random
+import statistics
+import sys
+from pathlib import Path
+
+
+def interval(ratios, n=10000):
+    if len(ratios) < 2:
+        return float("nan"), float("nan")
+    rng = random.Random(42)
+    boots = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(n))
+    return boots[int(0.025 * n)], boots[int(0.975 * n) - 1]
+
+
+def main():
+    runs = Path(sys.argv[1])
+    arms = [
+        "all-control",
+        "all-candidate",
+        "one-control",
+        "one-candidate",
+        "one-candidate/rerun",
+        "eager-control",
+        "eager-candidate",
+    ]
+    print("=== ARM VALIDITY AND ANSWERS ===")
+    for arm in arms:
+        d = json.loads((runs / arm / "summary.json").read_text())
+        v = d.get("validity") or {}
+        ans = d.get("answers") or {}
+        not_same = {k: val for k, val in ans.items() if val != "same"}
+        qs = d.get("queries") or {}
+        exec_ratios = [m["exec_ms"]["ratio"] for m in qs.values() if m.get("exec_ms")]
+        wall_ratios = [m["wall_ms"]["ratio"] for m in qs.values() if m.get("wall_ms")]
+        gm_exec = math.exp(sum(math.log(r) for r in exec_ratios) / len(exec_ratios))
+        gm_wall = math.exp(sum(math.log(r) for r in wall_ratios) / len(wall_ratios))
+        print(
+            f"{arm:20s}: valid={str(v.get('valid')):5s} "
+            f"spread={v.get('spread', float('nan'))*100:5.2f}% "
+            f"(queries>=0.3ms={v.get('queries')}, unjudged={v.get('unjudged')}) "
+            f"speed=[{v.get('speed_min', float('nan')):.4f}, {v.get('speed_max', float('nan')):.4f}] "
+            f"N={len(qs):3d} ans_diff={len(not_same)} err={len(d.get('errors') or {})} "
+            f"gm_exec={gm_exec:.4f} gm_wall={gm_wall:.4f}"
+        )
+
+    def measured(name):
+        base = json.loads((runs / name / "summary.json").read_text())["queries"]
+        rp = runs / name / "rerun" / "summary.json"
+        rerun = json.loads(rp.read_text())["queries"] if rp.exists() else {}
+        return {q: (rerun.get(q, m).get("exec_ms"), q in rerun) for q, m in base.items()}
+
+    for pair in ("one", "all", "eager"):
+        ctrl = measured(f"{pair}-control")
+        cand = measured(f"{pair}-candidate")
+        ctrl_v = json.loads((runs / f"{pair}-control" / "summary.json").read_text())["validity"]
+        cand_v = json.loads((runs / f"{pair}-candidate" / "summary.json").read_text())["validity"]
+        ge110, costs, faster, noise, sub300 = [], [], [], [], []
+        for q in sorted(cand):
+            cs, _ = ctrl[q]
+            bs, is_rr = cand[q]
+            lo, hi = interval(bs["rounds"])
+            added_us = (bs["b"] - bs["a"]) * 1000.0
+            row = (q, bs["a"], bs["b"], bs["ratio"], lo, hi, added_us, cs["ratio"], is_rr)
+            if bs["ratio"] >= 1.10:
+                ge110.append(row)
+            elif lo > 1.0 and added_us > 0.5:
+                costs.append(row)
+            elif hi < 1.0:
+                faster.append(row)
+            else:
+                noise.append(row)
+            if bs["a"] < 0.3 and hi > 1.02 and added_us > 0.5:
+                sub300.append(row)
+        status_label = "VALID" if (ctrl_v["valid"] and cand_v["valid"]) else "INVALID (diagnostic only)"
+        print(f"\n=== PAIR {pair} ({status_label}, N={len(cand)}) ===")
+        print(
+            f"  >=1.10x={len(ge110)} real_costs(<1.10x)={len(costs)} "
+            f"faster={len(faster)} noise={len(noise)} sub300us_misses={len(sub300)}"
+        )
+        for heading, rows in (
+            ("FAILURES (>=1.10x)", ge110),
+            ("REAL COSTS (low>1.0, >+0.5us, <1.10x)", costs),
+            ("FASTER (high<1.0)", sorted(faster, key=lambda x: x[3])),
+            ("NOISE", noise),
+            ("SUB-0.3ms THRESHOLD MISSES (base<0.3ms, high>1.02, >+0.5us)", sub300),
+        ):
+            print(f"  --- {heading} ({len(rows)}) ---")
+            for q, a, b, r, lo, hi, du, cr, rr in rows:
+                print(
+                    f"    {q:34s} a={a:8.4f}ms b={b:8.4f}ms r={r:.4f}x "
+                    f"[{lo:.4f},{hi:.4f}] {du:+9.1f}us ctrl={cr:.4f}x rerun={rr}"
+                )
+
+
+if __name__ == "__main__":
+    main()

@@ -7328,10 +7328,12 @@ export interface components {
             note?: string | null;
             ordinal?: number;
             protected: boolean;
-            /** @description Set on a scratch branch that the MCP tool create_branch made (C17 §5.7): the principal that created it, and `keep` when the branch never expires. */
+            /** @description Set on a scratch branch that the MCP tool create_branch made (C17 §5.7, C33): the principal that created it, `keep` when the branch never expires, and `sharedWith` when handed off to reviewer principals. */
             scratch?: {
                 creator?: string;
                 keep?: boolean;
+                /** @description Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16). Stored sorted and deduplicated after trimming outer whitespace; each trimmed ID is at most 200 UTF-8 bytes (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. */
+                sharedWith?: string[];
             } | null;
             storage: {
                 generation?: string;
@@ -7367,6 +7369,8 @@ export interface components {
              * @enum {boolean}
              */
             scratch?: false;
+            /** @description Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 limit per ID (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. Creator or branch `admin` only; cannot be combined with `scratch: false`. */
+            sharedWith?: string[];
         };
         /** @description What a review branch proposes and retracts, its new entities and the text of the sources it cites. */
         BranchReview: {
@@ -11766,6 +11770,11 @@ export interface components {
                 [key: string]: {
                     /** @enum {string} */
                     conversationFacts?: "immediate" | "review";
+                    /**
+                     * @description When `review`, MCP `sparql_update` calls on `main` are redirected to review branch `proposals.{agent}.updates` instead of committing to `main`. Written as `format` 5 of `memory.json`.
+                     * @enum {string}
+                     */
+                    sparqlUpdates?: "immediate" | "review";
                 };
             };
             /** @description The graph that promoted facts are written to. */

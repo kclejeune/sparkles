@@ -1,5 +1,5 @@
 //! Witnesses of the facts of a closure (spec F18 §7.1), kept with the provenance algebra
-//! of F13 §5.1 ([`sparkles_core::incr::prov`]).
+//! of F13 §5.1 ([`sparkles_incremental::prov`]).
 //!
 //! **What is kept.** For each fact of a closure, at most `max` supports, each a set of
 //! input quads ([`FactKey`]s) from which the rules derive the fact, and a flag that says
@@ -66,14 +66,14 @@ use crate::incremental::{Closure, Plans, bind_head};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::Id;
-use sparkles_core::incr::prov::{Ann, Annotation, Atom, FactKey, Why, Witness};
+use sparkles_incremental::prov::{Ann, Annotation, Atom, FactKey, Why, Witness};
 use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub use sparkles_core::incr::prov::{DEFAULT_MAX_WITNESSES, MAX_WITNESSES_LIMIT};
+pub use sparkles_incremental::prov::{DEFAULT_MAX_WITNESSES, MAX_WITNESSES_LIMIT};
 
 /// Rule instances read per fact before the fact is truncated.
 pub(crate) const MAX_INSTANCES: usize = 4096;
@@ -835,6 +835,37 @@ impl Witnesses {
         debug_assert_eq!(prepared.bytes(), 0);
         drop(prepared);
         Ok(())
+    }
+
+    /// Clone these witnesses while charging the copy's estimated heap to `budget` before
+    /// allocation, so an aborted maintenance pass can restore prior witnesses without
+    /// losing them or bypassing memory limits.
+    pub(crate) fn try_clone_with_budget(
+        &self,
+        budget: &Arc<Budget>,
+    ) -> Result<Witnesses, BudgetFailure> {
+        let mut held = Held::try_new(budget, self.heap_bytes_now())?;
+        let nodes = self.nodes.clone();
+        let node_bytes = nodes.iter().map(Node::bytes).sum();
+        let rev = self.rev.clone();
+        let rev_cap = rev.values().map(Vec::capacity).sum();
+        let mut copy = Witnesses {
+            max: self.max,
+            nodes,
+            index: self.index.clone(),
+            free: self.free.clone(),
+            rev,
+            rev_entries: self.rev_entries,
+            rev_cap,
+            node_bytes,
+            opaque: self.opaque,
+            held: Held::new(&Budget::unlimited()),
+            report: self.report.clone(),
+        };
+        let actual = copy.heap_bytes_now();
+        held.set(actual)?;
+        copy.held = held;
+        Ok(copy)
     }
 
     /// Validate domain rules and compute the exact witness bytes to move onto `budget`.

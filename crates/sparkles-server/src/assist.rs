@@ -36,7 +36,7 @@ type St = State<Arc<AppState>>;
 #[derive(Default)]
 pub struct Volatile(Mutex<HashMap<(uuid::Uuid, &'static str), Value>>);
 
-/// How an agent's conversation facts are written (§8.8).
+/// How an agent's conversation facts or SPARQL updates are written (C18 §8.8, C33).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConversationFacts {
@@ -45,11 +45,21 @@ pub enum ConversationFacts {
     Review,
 }
 
+impl ConversationFacts {
+    pub(crate) fn is_immediate(&self) -> bool {
+        matches!(self, ConversationFacts::Immediate)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AgentPolicy {
     #[serde(default)]
     pub conversation_facts: ConversationFacts,
+    /// When `review`, `sparql_update` calls on `main` are redirected to a review branch
+    /// (`proposals.{agent}.updates`) instead of committing to `main` (C33 approval queue).
+    #[serde(default, skip_serializing_if = "ConversationFacts::is_immediate")]
+    pub sparql_updates: ConversationFacts,
 }
 
 /// `memory.json` (§8.8).
@@ -740,6 +750,83 @@ pub fn memory_settings(st: &AppState, ds: &Dataset) -> MemorySettings {
     crate::settings::effective(st, ds, &crate::settings::MEMORY)
 }
 
+/// Fail-closed memory settings read for review-policy enforcement: refuses when
+/// `memory.json` is unreadable, corrupt, invalid, or stamped with an unsupported future
+/// format instead of reverting to immediate mode.
+pub fn try_memory_settings(
+    st: &AppState,
+    ds: &Dataset,
+) -> std::result::Result<MemorySettings, String> {
+    crate::settings::try_effective(st, ds, &crate::settings::MEMORY)
+}
+
+/// The agent key in `memory.json` matching `p` (user name first, then roles) whose policy
+/// satisfies `pred`, along with whether the match came from a role (`true`) or user (`false`).
+pub fn matched_agent_policy(
+    p: &Principal,
+    settings: &MemorySettings,
+    pred: impl Fn(&AgentPolicy) -> bool,
+) -> Option<(String, bool)> {
+    let c = p.caller();
+    if let Some(user) = &c.user
+        && settings.agents.get(user).is_some_and(&pred)
+    {
+        return Some((user.clone(), false));
+    }
+    c.roles
+        .iter()
+        .find(|role| settings.agents.get(*role).is_some_and(&pred))
+        .map(|role| (role.clone(), true))
+}
+
+/// Whether `p` matches `agent_key` as its user name or one of its roles.
+pub fn principal_matches_agent_key(p: &Principal, agent_key: &str) -> bool {
+    let c = p.caller();
+    c.user.as_deref() == Some(agent_key) || c.roles.iter().any(|r| r == agent_key)
+}
+
+/// Enforce reviewer eligibility when publishing (merging or cherry-picking) changes into
+/// `main` (C33 approval queue). Refuses self-approval by any principal subject to
+/// `sparqlUpdates: "review"`, or by the creator/agent of a `sparqlUpdates` review-queue
+/// branch, and fails closed if `memory.json` cannot be read.
+pub fn check_publish_to_main(
+    st: &AppState,
+    ds: &Dataset,
+    p: &Principal,
+    source_info: Option<&sparkles::branch::BranchInfo>,
+) -> std::result::Result<(), (u16, &'static str, String)> {
+    let settings = try_memory_settings(st, ds).map_err(|msg| (500, "invalid-settings", msg))?;
+    if let Some((agent, _)) = matched_agent_policy(p, &settings, |a| {
+        a.sparql_updates == ConversationFacts::Review
+    }) {
+        return Err((
+            403,
+            "forbidden",
+            format!(
+                "sparqlUpdates is review for {agent}: another reviewer must approve and merge changes into main"
+            ),
+        ));
+    }
+    if let Some(info) = source_info
+        && let Some(scratch) = &info.scratch
+        && let Some(queue) = &scratch.review_queue
+        && queue.kind == "sparqlUpdates"
+        && queue.target == sparkles::branch::MAIN
+        && !p.is_local()
+        && (scratch.creator == p.id() || principal_matches_agent_key(p, &queue.agent))
+    {
+        return Err((
+            403,
+            "forbidden",
+            format!(
+                "branch {} is a sparqlUpdates review queue for {}: another reviewer must approve and merge it into main",
+                info.name, queue.agent
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/$/memory/{ds}", get(get_memory).put(put_memory))
@@ -1008,6 +1095,7 @@ mod tests {
             json!({"agentGraphs": [], "unknown": 1}),
             json!({"agentGraphs": ["https://x.example/*"], "consolidatedGraph": "https://x.example/c"}),
             json!({"agents": {"a": {"conversationFacts": "later"}}}),
+            json!({"agents": {"a": {"sparqlUpdates": "later"}}}),
             json!({"redaction": {"personal": ["ssn"]}}),
             json!({"redaction": {"entropy": {"minLength": 4}}}),
             json!({"redaction": {"entropy": {"minLength": 1025}}}),
@@ -1046,6 +1134,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(disk["format"], 4, "{disk}");
+        // With `sparqlUpdates: "review"`, memory.json stamps format 5.
+        let with_review_updates = json!({
+            "agents": {"agent-7": {"sparqlUpdates": "review"}}
+        });
+        let (s, v) = send(&app, json_req("PUT", "/$/memory/org", with_review_updates)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["agents"]["agent-7"]["sparqlUpdates"], "review", "{v}");
+        let disk: Value = serde_json::from_slice(
+            &std::fs::read(ds.store.root().unwrap().join(MEMORY_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disk["format"], 5, "{disk}");
         for entropy in [
             json!({"minLength": 8, "minBitsPerChar": 8.0}),
             json!({"minLength": 1024, "minBitsPerChar": 0.0}),

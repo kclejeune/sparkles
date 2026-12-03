@@ -1,0 +1,333 @@
+{
+  "suite": "synthetic",
+  "scale": "13.32m-bind-reuse",
+  "kind": "manual isolated A/B confirmation",
+  "scope": "roadmap item 293, isolated cursor BIND reuse admission confirmation on forge",
+  "host": {
+    "name": "forge",
+    "cpu": "Intel Core i5-13500",
+    "kernel": "7.3.3",
+    "role": "canonical Intel benchmark host",
+    "locks": [
+      "~/lanes/.heavy.lock"
+    ],
+    "memory_max": "12G",
+    "unit": "wd-x14-293-forge.service (invocation 520c8a284e684469bf9cc75a050c5c92, 2026-12-02T19:18:24Z to 2026-12-02T22:57:02Z)",
+    "preflight": {
+      "timestamp_utc": "2026-12-02T19:18:39Z",
+      "sample_seconds": 15.001,
+      "idle_pct": 99.6901,
+      "steal_pct": 0.0,
+      "loadavg": "0.06 0.08 0.09 1/669 633052",
+      "uname": "Linux forge 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64 GNU/Linux"
+    }
+  },
+  "source": {
+    "base": {
+      "commit": "944f62c4f9b7da4acc11cf7606a3bf49e6ca8f79",
+      "tree": "8c0bff3c71a3e6602696dcfdb195d28a290580d8",
+      "note": "first parent of ffac23471, immediately before Wave A item 293 merged; isolates the exact 18-file item 293 diff (identical crates/ diff to 17674a34..775d3d670)"
+    },
+    "tip": {
+      "commit": "ffac2347142a64d1afd11f522929c6f59c244be5",
+      "tree": "f1336ab23656adeabbfb0b9b8553130447c463b6",
+      "note": "Merge Wave A Item 293 (cursor BIND reuse); second parent 775d3d670 based on 17674a34"
+    },
+    "commits_between": 34
+  },
+  "native_sha256": {
+    "sparkles-base": "fa394652b89b48adece80e47a32f3f858d4210eb9bbb6c8ea99a29ae5265118c",
+    "sparkles-tip": "62a7218fae5c09dc61baf89c4110dad3dca4e126d5ad15cea310934364c9dfc7"
+  },
+  "native_compiler": [
+    "rustc version 1.99.1 (58cf8f9c3 2026-10-13)",
+    "Linker: LLD 23.1.1",
+    "GCC: (GNU) 16.2.0",
+    "clang version 21.1.8"
+  ],
+  "provenance": {
+    "build_host": "wally",
+    "data": {
+      "generator": "scripts/gen-bind-reuse.py",
+      "triples": 13320192,
+      "sha256": "6543a1fabf9d07cef3b1edecb63e9e3cb57e5bb8132c6428f681b8edbe670cbd"
+    },
+    "harness": {
+      "gen_bind_reuse_sha256": "114a0a214df23f6e7bc1980fa37660c7b31ff6dff3ed17d40874f709707e5831",
+      "nsc_bench_remote_sha256": "21d56b7ee28f9ad85efdb70b4ddfd0c0ced8af210c900a8f3d3b1ba408afea2a",
+      "nsc_bench_summary_sha256": "68d81bc64df927bec7205b1680d7c20e330fd5e732599449f930699b7a26361d",
+      "run_confirm_sha256": "6de78671ef24680abf953fa1bccced6a91e4e9a30878d295d684f6191f61ea61",
+      "ratio_interval_sha256": "761be28b6b552e8673ee50fcaafb84d29104f6e00c18ec288bd55cf233d0e2fa"
+    }
+  },
+  "method": {
+    "format": "application/x-sparkles+json",
+    "client": "curl",
+    "loader": "DYNAMIC_A=0 and DYNAMIC_B=0 so Nix-linked release binaries execute directly through their embedded glibc 2.44-57 interpreter on NixOS forge",
+    "real_cost_classification": "lower 95% bootstrap interval (10,000 resamples, seed 42) of the median per-round execution ratio above 1.0 and median added time above 0.5 us",
+    "failure_rule": "SPEC.md item 293 confirmation: exit non-zero on invalid summary, answer mismatch, or any control or candidate query staying >= 1.10x slower after its rerun",
+    "validity_rule": "nsc-bench-summary.py: same-binary spread at most 3% over queries >= 0.3 ms and every server process within 5% of the median process speed"
+  },
+  "measurement": {
+    "cells": {
+      "all-control": {
+        "rounds": 6,
+        "reps": 8,
+        "warmup": 3,
+        "rayon_threads": "default",
+        "server_cpu": "0-10,12-19",
+        "client_cpu": "11",
+        "spinners": false,
+        "spin_loop": null,
+        "execution": "streaming",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "query_count": 166,
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.13566102651951495,
+              "queries": 152,
+              "unjudged": 0,
+              "speed_min": 0.9918887321396703,
+              "speed_max": 1.0160419287589164,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "all-candidate": {
+        "rounds": 6,
+        "reps": 8,
+        "warmup": 3,
+        "rayon_threads": "default",
+        "server_cpu": "0-10,12-19",
+        "client_cpu": "11",
+        "spinners": false,
+        "spin_loop": null,
+        "execution": "streaming",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "query_count": 166,
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.1302582163052426,
+              "queries": 152,
+              "unjudged": 0,
+              "speed_min": 0.9882049405649164,
+              "speed_max": 1.0143248085233947,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "one-control": {
+        "rounds": 6,
+        "reps": 8,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "spin_loop": "user",
+        "execution": "streaming",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "query_count": 84,
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.02463951133501341,
+              "queries": 70,
+              "unjudged": 0,
+              "speed_min": 0.9977278625452407,
+              "speed_max": 1.0043918676799135,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": true
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "one-candidate": {
+        "rounds": 6,
+        "reps": 8,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "spin_loop": "user",
+        "execution": "streaming",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "query_count": 84,
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.026394880831404177,
+              "queries": 70,
+              "unjudged": 0,
+              "speed_min": 0.9980064879831045,
+              "speed_max": 1.010255177920023,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": true
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "one-candidate/rerun": {
+        "rounds": 12,
+        "reps": 16,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "spin_loop": "user",
+        "execution": "streaming",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "query_count": 59,
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.02011240705213435,
+              "queries": 46,
+              "unjudged": 0,
+              "speed_min": 0.9967343374713471,
+              "speed_max": 1.0032169264837896,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": true
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "eager-control": {
+        "rounds": 6,
+        "reps": 8,
+        "warmup": 3,
+        "rayon_threads": "default",
+        "server_cpu": "0-10,12-19",
+        "client_cpu": "11",
+        "spinners": false,
+        "spin_loop": null,
+        "execution": "eager",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "query_count": 78,
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.18587502286225754,
+              "queries": 64,
+              "unjudged": 0,
+              "speed_min": 0.9884591330372792,
+              "speed_max": 1.0213198569270647,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "eager-candidate": {
+        "rounds": 6,
+        "reps": 8,
+        "warmup": 3,
+        "rayon_threads": "default",
+        "server_cpu": "0-10,12-19",
+        "client_cpu": "11",
+        "spinners": false,
+        "spin_loop": null,
+        "execution": "eager",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "query_count": 78,
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.1808895390664792,
+              "queries": 64,
+              "unjudged": 0,
+              "speed_min": 0.9574260173392681,
+              "speed_max": 1.087417895534576,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      }
+    },
+    "answers": "Every arm and rerun returned identical sorted TSV answers across every exercised query with zero errors and zero missing rows (166 in all-*, 84 in one-*, 59 in one-candidate/rerun, 78 in eager-*).",
+    "validity_authority": "per-cell pairs.A-B.validity",
+    "valid_cells": [
+      "one-control",
+      "one-candidate",
+      "one-candidate/rerun"
+    ],
+    "invalid_cells": [
+      "all-control",
+      "all-candidate",
+      "eager-control",
+      "eager-candidate"
+    ],
+    "all_cells_valid": false,
+    "valid_one_thread_outcome": {
+      "queries": 84,
+      "control_ge_110": 0,
+      "candidate_ge_110_failures": 15,
+      "candidate_real_costs_below_110": 44,
+      "candidate_faster": 9,
+      "candidate_noise": 16,
+      "sub300us_threshold_misses": 14,
+      "geomean_exec_pass1": 1.04,
+      "geomean_exec_rerun_59": 1.0639
+    },
+    "valid_note": "All three one-thread arms (one-control 2.46% spread, one-candidate 2.64% spread, one-candidate/rerun 2.01% spread; process speeds 0.9967 to 1.0103) passed validity and recorded 15 confirmed >= 1.10x regressions, all of them int-* queries (1.1144x to 1.1595x; int-sustained-skew-2048 read as noise), plus 44 confirmed real costs below 1.10x (14 date-*, 14 iri-*, 13 str-*, 2 join-str-unique-*, 1 sha-sustained-skew-2048). All four multi-thread SPIN=0 arms failed the 3% same-binary spread bound (all-control 13.57%, all-candidate 13.03%, eager-control 18.59%, eager-candidate 18.09% with process speed drift 0.9574 to 1.0874), skipped reruns under SPEC.md's --check gate, and remain inconclusive diagnostic observations."
+  },
+  "assessment_version": 1
+}

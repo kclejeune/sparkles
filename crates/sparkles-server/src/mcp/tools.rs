@@ -42,28 +42,35 @@ pub fn run(
     };
     let on_branch = super::branches::branch_call(server, as_tool, &mut args, call)?;
     let call = on_branch.as_ref().unwrap_or(call);
-    // C18 §8.8: an agent whose conversation facts wait for review writes on its branch
+    // C18 §8.8: an agent whose conversation facts wait for review writes on its inbox
+    // branch instead of main. C33 `sparql_update` redirection is planned and applied
+    // inside `Tools::sparql_update` after argument parsing, cancellation and branch auth.
     let held = match name {
         "assert_facts" => super::memory::policy::redirect(server, &args, call)?,
         _ => None,
     };
-    let (call, notice) = match &held {
-        Some((c, n)) => (c, Some(n.as_str())),
-        None => (call, None),
+    let call = match &held {
+        Some(r) => &r.call,
+        None => call,
     };
     let t = Tools { server, call };
     if call.cancel.load(Ordering::Relaxed) {
         return Err(t.ctx(&[], 0.0).engine(Error::Cancelled));
     }
-    // the tools that change a review inbox count it again when they succeed
-    let inbox = INBOX_TOOLS.contains(&name).then(|| {
+    // the tools that change a review inbox count it again when they succeed (never on dryRun)
+    let dry_run = args.get("dryRun") == Some(&Value::Bool(true));
+    let inbox = (!dry_run && INBOX_TOOLS.contains(&name)).then(|| {
         args.get("dataset")
             .and_then(Value::as_str)
             .map(str::to_string)
     });
     let bound_evidence =
         name == "link_entities" && args.get("evidence") == Some(&Value::Bool(true));
-    let out = dispatch(&t, name, args);
+    let out = if name == "assert_facts" {
+        t.assert_facts_with_binding(args, held.as_ref().map(|r| &r.binding))
+    } else {
+        dispatch(&t, name, args)
+    };
     if let Some(ds) = inbox
         && out.is_ok()
     {
@@ -72,8 +79,8 @@ pub fn run(
             super::memory::pending::touch(&server.state, &ds);
         }
     }
-    let out = match notice {
-        Some(n) => super::memory::policy::with_notice(out, n),
+    let out = match &held {
+        Some(r) => super::memory::policy::apply_redirect(out, r),
         None => out,
     };
     let out = super::branches::name_branch(out, call)?;
@@ -130,7 +137,8 @@ pub(crate) fn sparql_query_full(
         return Err(t.ctx(&[], 0.0).engine(Error::Cancelled));
     }
     let a: SparqlQueryArgs = parse(args)?;
-    let (out, whole) = t.run_sparql_with(a, Default::default(), true)?;
+    let (out, whole) =
+        t.run_sparql_with(a, Default::default(), true, ResourceRenderOpts::default())?;
     Ok((out, whole.unwrap_or(Value::Null)))
 }
 
@@ -216,6 +224,7 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
         "ingest_profile" => t.ingest_profile(args),
         "list_branches" => t.list_branches(args),
         "create_branch" => t.create_branch(args),
+        "handoff_branch" => t.handoff_branch(args),
         "merge_branch" => t.merge_branch(args),
         "delete_branch" => t.delete_branch(args),
         // `POST /{ds}/memory/brief`, never offered as a tool
@@ -507,11 +516,22 @@ struct Cursor {
     a: String,
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Format {
+pub(crate) enum Format {
     Table,
     Json,
+}
+
+/// Out-of-band rendering overrides for MCP resource reads (`sparkles://{ds}/queries/{q}/results`)
+/// so resource formatting and commit/timing omission never collide with stored-query
+/// parameters (such as an optional `format` parameter) or rely on post-hoc JSON rewriting.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ResourceRenderOpts {
+    pub force_format: Option<Format>,
+    pub omit_commit: bool,
+    pub omit_elapsed_ms: bool,
+    pub omit_reasoning: bool,
 }
 
 /// The `reasoning` argument of `sparql_query` and `explain_query`: a boolean, as the other
@@ -791,6 +811,28 @@ impl Tools<'_> {
             d.dataset
                 .stored_inference_view(reasoning)
                 .apply(&mut defaults);
+        }
+        self.query_options_with_defaults(ds, endpoint, defaults, deadline, prefixes)
+    }
+
+    pub(super) fn query_options_with_defaults(
+        &self,
+        ds: &str,
+        endpoint: crate::auth::Endpoint,
+        defaults: QueryOptions,
+        deadline: Instant,
+        prefixes: &BTreeMap<String, String>,
+    ) -> Result<QueryOptions, Error> {
+        // a grant limited to other endpoints does not reach this tool
+        if !self
+            .call
+            .principal
+            .can_at(ds, endpoint, crate::auth::Level::Read)
+        {
+            return Err(Error::NotPermitted(format!(
+                "the {} endpoint of /{ds} is not allowed",
+                endpoint.as_str()
+            )));
         }
         // the MCP memory budget, and no spill, which MCP calls do not use
         let budgets = sparkles::Budgets {
@@ -1327,7 +1369,18 @@ impl Tools<'_> {
         a: SparqlQueryArgs,
         bindings: sparkles::stored::Bindings,
     ) -> Result<Outcome, ToolError> {
-        self.run_sparql_with(a, bindings, false).map(|(o, _)| o)
+        self.run_sparql_rendered(a, bindings, ResourceRenderOpts::default())
+    }
+
+    /// [`Tools::run_sparql`] with out-of-band resource rendering controls (r2 P3.1).
+    pub(super) fn run_sparql_rendered(
+        &self,
+        a: SparqlQueryArgs,
+        bindings: sparkles::stored::Bindings,
+        render: ResourceRenderOpts,
+    ) -> Result<Outcome, ToolError> {
+        self.run_sparql_with(a, bindings, false, render)
+            .map(|(o, _)| o)
     }
 
     /// [`Tools::run_sparql`], and with `full` the same result in the
@@ -1338,6 +1391,7 @@ impl Tools<'_> {
         a: SparqlQueryArgs,
         bindings: sparkles::stored::Bindings,
         full: bool,
+        render: ResourceRenderOpts,
     ) -> Result<(Outcome, Option<Value>), ToolError> {
         let cfg = self.cfg();
         query_text(&a.query)?;
@@ -1358,7 +1412,7 @@ impl Tools<'_> {
         let max_chars = bounded("maxTermChars", a.max_term_chars, 500, 16, 100_000)? as usize;
         let offset = bounded("offset", a.offset, 0, 0, u64::MAX >> 1)? as usize;
         let exact_total = a.exact_total.unwrap_or(true);
-        let format = a.format.unwrap_or(Format::Table);
+        let format = render.force_format.or(a.format).unwrap_or(Format::Table);
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
         let prefix_map = dataset_prefixes(&ds);
@@ -1441,15 +1495,19 @@ impl Tools<'_> {
                     .map_err(|e| ctx.engine(e))
             })
             .transpose()?;
-        let derived = r.reasoning().and_then(|a| a.header());
+        let derived = (!render.omit_reasoning)
+            .then(|| r.reasoning().and_then(|a| a.header()))
+            .flatten();
         let budget = sparkles::sparql::output::NativeBudget::from_preparation(&controlled)
             .map_err(|e| ctx.engine(e))?;
+        let commit = (!render.omit_commit).then_some(snap.commit);
+        let elapsed_field = (!render.omit_elapsed_ms).then_some(elapsed_ms);
         let rendered = match r.kind {
             QueryKind::Ask => render::owned_ask(
                 &ds.name,
-                snap.commit,
+                commit,
                 r.boolean,
-                elapsed_ms,
+                elapsed_field,
                 derived.as_deref(),
                 format == Format::Json,
                 &budget,
@@ -1467,7 +1525,7 @@ impl Tools<'_> {
                 };
                 let page = QueryPage {
                     dataset: &ds.name,
-                    commit: snap.commit,
+                    commit,
                     query_type: query_type(&parsed),
                     vars,
                     rows,
@@ -1478,7 +1536,7 @@ impl Tools<'_> {
                     max_rows,
                     max_bytes,
                     max_chars,
-                    elapsed_ms,
+                    elapsed_ms: elapsed_field,
                     reasoning: derived.as_deref(),
                 };
                 render::owned_page(&page, &prefixes, format == Format::Json, &budget)

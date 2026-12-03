@@ -2780,6 +2780,9 @@ pub struct Store {
     /// the dataset's own reading of errors in aggregates (`aggregate-errors.json` of a
     /// persistent store)
     aggregate_errors: parking_lot::RwLock<Option<crate::sparql::AggregateErrors>>,
+    /// monotonic counter bumped on every query-affecting store setting change (prefixes,
+    /// DESCRIBE, aggregate error mode) so watchers detect A -> B -> A races
+    query_config_revision: AtomicU64,
     /// the branch this store is, and the dataset's branches
     branching: branching::Branching,
     /// who keeps the dataset-managed definitions that captures record
@@ -3461,6 +3464,7 @@ impl Store {
             compaction: compaction::Track::new(0, None, Some(root.timestamp_ms)),
             describe: Default::default(),
             aggregate_errors: Default::default(),
+            query_config_revision: AtomicU64::new(0),
             definitions: Default::default(),
             #[cfg(any(test, feature = "failpoints"))]
             failpoints: Default::default(),
@@ -4192,6 +4196,7 @@ impl Store {
             ),
             describe: parking_lot::RwLock::new(describe::read_settings(root)?),
             aggregate_errors: parking_lot::RwLock::new(aggregates::read_setting(root)?),
+            query_config_revision: AtomicU64::new(0),
             definitions: Default::default(),
             #[cfg(any(test, feature = "failpoints"))]
             failpoints: Default::default(),
@@ -5999,6 +6004,34 @@ impl Store {
         self.mem_history.as_ref()?.lock().kept_commit(seq)
     }
 
+    /// Like [`commit`](Self::commit), bounding catalog and in-memory history locks to
+    /// `o`'s deadline, cancellation, and `no_wait` controls.
+    pub(crate) fn commit_until(
+        &self,
+        seq: u64,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<CommitInfo>> {
+        o.check()?;
+        if let Some(c) = crate::budgeted::Control::lock(o, &self.catalog)?.get(seq) {
+            return Ok(Some(c));
+        }
+        let Some(mem) = self.mem_history.as_ref() else {
+            return Ok(None);
+        };
+        Ok(crate::budgeted::Control::lock(o, mem)?.kept_commit(seq))
+    }
+
+    /// Monotonic revision that advances on every change to query-affecting store settings
+    /// (prefixes, DESCRIBE options, aggregate error mode), including changes that restore
+    /// a previous value.
+    pub fn query_config_revision(&self) -> u64 {
+        self.query_config_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_query_config_revision(&self) {
+        self.query_config_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Whether a commit after `after`, up to and including `at`, may have changed the
     /// default graph. Commits that changed named graphs alone do not count. A commit
     /// whose record is no longer retained, or was written before the flag existed,
@@ -6653,6 +6686,34 @@ impl Store {
         w
     }
 
+    /// Run `opts.before_publish` under the scoped lock hierarchy:
+    /// 1. Ordinary hooks (`PublishHook::new`) run before `metadata_publish_gate`, so
+    ///    hold-taking hooks (jobs, evidence) never invert lock order with branch deletion.
+    /// 2. Only when a branch-metadata phase (`PublishHook::branch_metadata`) is present is
+    ///    `BranchSet::metadata_publish_gate.read_arc()` acquired and returned to be held
+    ///    across publication.
+    pub(crate) fn check_publish_gated(
+        &self,
+        opts: &crate::guard::WriteOptions,
+    ) -> Result<Option<parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>>> {
+        opts.check()?;
+        let Some(hook) = &opts.before_publish else {
+            return Ok(None);
+        };
+        hook.run_ordinary()?;
+        opts.check()?;
+        if !hook.has_branch_metadata() {
+            return Ok(None);
+        }
+        let gate = self
+            .branching
+            .set()
+            .map(|s| s.metadata_publish_gate.read_arc());
+        hook.run_branch_metadata()?;
+        opts.check()?;
+        Ok(gate)
+    }
+
     /// Current read snapshot.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
@@ -6686,6 +6747,7 @@ impl Store {
         if let Some(next) = next {
             self.save_prefixes(&next)?;
             *cur = next;
+            self.bump_query_config_revision();
         }
         drop(cur);
         drop(_removed);
@@ -6883,6 +6945,7 @@ impl Store {
         }
         self.save_prefixes(&next)?;
         *cur = next;
+        self.bump_query_config_revision();
         Ok(())
     }
 
@@ -6902,6 +6965,7 @@ impl Store {
         next.remove(prefix);
         self.save_prefixes(&next)?;
         *cur = next;
+        self.bump_query_config_revision();
         Ok(true)
     }
 
@@ -6953,6 +7017,7 @@ impl Store {
         if *cur != bindings {
             self.save_prefixes(&bindings)?;
             *cur = bindings;
+            self.bump_query_config_revision();
         }
         Ok(())
     }
@@ -8092,7 +8157,9 @@ impl Store {
         };
         let check = (crate::guard::Changes::Unknown, o);
         // the quads parsed, as a transactional replace counts them
-        self.rebuild_locked(&mut w, &snap, sources, &[], &graphs, bulk, check)
+        let (parsed, receipt, _) =
+            self.rebuild_locked(&mut w, &snap, sources, &[], &graphs, bulk, check)?;
+        Ok((parsed, receipt))
     }
 
     /// Compact: merge base ⊕ delta into a new generation. The data does not change, so
@@ -8108,7 +8175,8 @@ impl Store {
     /// transaction), less the graphs in `drop_graphs`. A compaction keeps the head and
     /// builds and catches up on its own (see [`compact_with`](Self::compact_with)); both
     /// publish through [`switch_generation`](Self::switch_generation).
-    /// Returns the number of quads its sources parsed, duplicates included, and the receipt.
+    /// Returns the number of quads its sources parsed, duplicates included, the receipt
+    /// and the exact published snapshot.
     #[allow(clippy::too_many_arguments)]
     fn rebuild_locked(
         &self,
@@ -8119,7 +8187,7 @@ impl Store {
         drop_graphs: &[Id],
         bulk: BulkCommit<'_>,
         check: (crate::guard::Changes<'_>, &crate::guard::WriteOptions),
-    ) -> Result<(u64, Receipt)> {
+    ) -> Result<(u64, Receipt, Arc<Snapshot>)> {
         self.rebuild_locked_classified(w, snap, extra, extra_quads, drop_graphs, bulk, check)
             .map_err(SparqlLoadError::into_inner)
     }
@@ -8134,7 +8202,7 @@ impl Store {
         drop_graphs: &[Id],
         bulk: BulkCommit<'_>,
         check: (crate::guard::Changes<'_>, &crate::guard::WriteOptions),
-    ) -> std::result::Result<(u64, Receipt), SparqlLoadError> {
+    ) -> std::result::Result<(u64, Receipt, Arc<Snapshot>), SparqlLoadError> {
         let (changes, o) = check;
         // The graphs it drops are checked here, and its sources are checked quad by quad
         // while the build reads them. When `skip_if_unchanged` is set, branch protection
@@ -8268,6 +8336,11 @@ impl Store {
                 drop(candidate);
                 drop(gen_);
                 cleanup_dir(&dir);
+                self.failpoint("before-publish-gate");
+                let publish_gate = self
+                    .check_publish_gated(o)
+                    .map_err(SparqlLoadError::Store)?;
+                drop(publish_gate);
                 return Err(SparqlLoadError::Store(Error::DryRun(Box::new(
                     preview.map_err(SparqlLoadError::Store)?,
                 ))));
@@ -8276,9 +8349,12 @@ impl Store {
             drop(tmp);
             cleanup_dir(&dir);
             checked.map_err(SparqlLoadError::Store)?;
+            self.failpoint("before-publish-gate");
+            let _publish_gate = self
+                .check_publish_gated(o)
+                .map_err(SparqlLoadError::Store)?;
             let mut combined = meta.prefixes;
             if !bulk.staged_prefixes.is_empty() {
-                o.check_publish().map_err(SparqlLoadError::Store)?;
                 combined.extend(bulk.staged_prefixes);
             }
             self.add_prefixes(combined)
@@ -8292,6 +8368,7 @@ impl Store {
                     validation: None,
                     annotation: self.annotation(w.head.seq).unwrap_or_default(),
                 },
+                prior,
             ));
         }
         if bulk.skip_if_unchanged
@@ -8390,18 +8467,30 @@ impl Store {
             }
             // a walk of the directory during the build counted the candidate
             self.quota.invalidate();
+            self.failpoint("before-publish-gate");
+            let publish_gate = self
+                .check_publish_gated(o)
+                .map_err(SparqlLoadError::Store)?;
+            drop(publish_gate);
             return Err(SparqlLoadError::Store(Error::DryRun(Box::new(
                 preview.map_err(SparqlLoadError::Store)?,
             ))));
         }
-        // the last check of the bulk commit, before anything of it becomes durable
-        if let Err(e) = o.check_publish() {
-            drop(gen_);
-            if self.root.is_some() {
-                let _ = std::fs::remove_dir_all(&dir);
+        // the last check of the bulk commit, before anything of it becomes durable.
+        // Hold the branch-metadata publish gate (when required by a branch-metadata hook)
+        // across `check_publish_gated` and generation publication so concurrent scratch
+        // revocations or renames linearize strictly before or after this commit.
+        self.failpoint("before-publish-gate");
+        let publish_gate = match self.check_publish_gated(o) {
+            Ok(gate) => gate,
+            Err(e) => {
+                drop(gen_);
+                if self.root.is_some() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                return Err(SparqlLoadError::Store(e));
             }
-            return Err(SparqlLoadError::Store(e));
-        }
+        };
         // Prepare any prefixes contributed by sources or `WriteTxn::stage_prefixes` ONLY
         // after generation build, validation guard, dry-run, quota, and `check_publish`
         // have succeeded, and stage them durably before `switch_generation`.
@@ -8574,6 +8663,7 @@ impl Store {
                 }
                 prep.disarm_staged_fence();
                 *prep.cur = next;
+                self.bump_query_config_revision();
             }
             let skipped = prep.skipped;
             drop(prep);
@@ -8612,15 +8702,19 @@ impl Store {
         self.rebuild_geo_locked(&mut new_snap, snap);
         // The bulk commit has no change list, so the tail announces no delta, and it
         // schedules its own index work below.
+        let published_snap = Arc::new(new_snap);
         self.publish_committed(Publication::Commit(Committed {
             info: head,
-            snapshot: Arc::new(new_snap),
+            snapshot: published_snap.clone(),
             configuration,
             log_end: None,
             changes: None,
             change,
             validated: validation.is_some(),
         }));
+        // Release the branch-metadata publish gate before history collection or link
+        // release so neither can acquire holds or table locks under `metadata_publish_gate`.
+        drop(publish_gate);
         self.disarm_switch(w);
         if tracked {
             w.poisoned = false;
@@ -8674,7 +8768,7 @@ impl Store {
             validation,
             annotation,
         };
-        Ok((parsed, receipt))
+        Ok((parsed, receipt, published_snap))
     }
 
     /// Build the generation of a bulk commit next to the current one: the quads of
@@ -9970,6 +10064,13 @@ impl WriteTxn<'_> {
         !self.log.is_empty() || !self.bulk.is_empty()
     }
 
+    /// Read-only view of quads buffered via [`insert_bulk`](Self::insert_bulk) that will
+    /// be merged into a freshly built generation on commit and are not yet visible through
+    /// [`view`](Self::view).
+    pub fn staged_bulk_quads(&self) -> &[[Id; 4]] {
+        &self.bulk
+    }
+
     /// Insert many quads. Batches above the store's `bulk_threshold` are not
     /// applied to the delta; on commit they are merged into a freshly built generation
     /// (QLever-style rebuild), which is much faster than per-quad delta inserts. Staged
@@ -10022,6 +10123,15 @@ impl WriteTxn<'_> {
         self.commit_with_hook(None)
     }
 
+    /// Durably commit and publish a new snapshot, returning both the [`Receipt`] and the
+    /// exact published [`Snapshot`] captured before releasing the writer lock.
+    ///
+    /// When the transaction has no net effect (`receipt.committed == false`), the returned
+    /// snapshot is the unchanged base snapshot at which the transaction executed.
+    pub fn commit_with_snapshot(self) -> Result<(Receipt, Arc<Snapshot>)> {
+        self.commit_with_required_prefixes_and_snapshot(None, BTreeSet::new())
+    }
+
     pub(crate) fn commit_with_hook(
         self,
         hook: Option<crate::guard::CommitHook<'_>>,
@@ -10034,6 +10144,15 @@ impl WriteTxn<'_> {
         hook: Option<crate::guard::CommitHook<'_>>,
         required_prefixes: BTreeSet<String>,
     ) -> Result<Receipt> {
+        self.commit_with_required_prefixes_and_snapshot(hook, required_prefixes)
+            .map(|(r, _)| r)
+    }
+
+    fn commit_with_required_prefixes_and_snapshot(
+        self,
+        hook: Option<crate::guard::CommitHook<'_>>,
+        required_prefixes: BTreeSet<String>,
+    ) -> Result<(Receipt, Arc<Snapshot>)> {
         let span = tracing::info_span!(
             target: "sparkles::commit",
             "commit",
@@ -10049,7 +10168,7 @@ impl WriteTxn<'_> {
         };
         let r = self.commit_inner(&mut observation.sample, hook, required_prefixes);
         drop(observation);
-        if let Ok(r) = &r
+        if let Ok((r, _)) = &r
             && r.committed
         {
             // as i64: exporters render u64 fields as strings
@@ -10065,7 +10184,7 @@ impl WriteTxn<'_> {
         sync: &mut Option<(SyncPath, std::time::Duration)>,
         hook: Option<crate::guard::CommitHook<'_>>,
         required_prefixes: BTreeSet<String>,
-    ) -> Result<Receipt> {
+    ) -> Result<(Receipt, Arc<Snapshot>)> {
         self.store.check_writable_role()?;
         self._callback_owner.check()?;
         if self.guard.poisoned
@@ -10127,6 +10246,9 @@ impl WriteTxn<'_> {
         }
         if self.bulk.is_empty() {
             if let Some(dr) = self.opts.dry_run.clone() {
+                self.store.failpoint("before-publish-gate");
+                let publish_gate = self.store.check_publish_gated(&self.opts)?;
+                drop(publish_gate);
                 return Err(Error::DryRun(Box::new(self.preview_log(&dr)?)));
             }
             if self.net_ins == 0 && self.net_del == 0 && !self.force {
@@ -10135,23 +10257,31 @@ impl WriteTxn<'_> {
                     // prefixes are reconciled against the control frame sequence inside
                     // `publish_control_only` so a refused control frame never publishes
                     // them.
-                    self.opts.check_publish()?;
+                    self.store.failpoint("before-publish-gate");
+                    let _publish_gate = self.store.check_publish_gated(&self.opts)?;
                     return self.publish_control_only();
                 }
                 // no net change: no commit, nothing to validate or publish
                 if !self.staged_prefixes.is_empty() {
-                    self.opts.check_publish()?;
+                    self.store.failpoint("before-publish-gate");
+                    let _publish_gate = self.store.check_publish_gated(&self.opts)?;
                     let staged = std::mem::take(&mut self.staged_prefixes);
                     self.store.add_prefixes(staged)?;
+                } else if self.opts.before_publish.is_some() {
+                    self.store.failpoint("before-publish-gate");
+                    let _publish_gate = self.store.check_publish_gated(&self.opts)?;
                 }
                 let head = self.guard.head;
-                return Ok(Receipt {
-                    dataset_id: self.store.owner_dataset_id(),
-                    committed: false,
-                    commit: head,
-                    validation: None,
-                    annotation: self.store.annotation(head.seq).unwrap_or_default(),
-                });
+                return Ok((
+                    Receipt {
+                        dataset_id: self.store.owner_dataset_id(),
+                        committed: false,
+                        commit: head,
+                        validation: None,
+                        annotation: self.store.annotation(head.seq).unwrap_or_default(),
+                    },
+                    self.base.clone(),
+                ));
             }
             let head = self.guard.head.seq;
             let validation = self.store.run_guard(
@@ -10170,8 +10300,13 @@ impl WriteTxn<'_> {
                 }
                 other => other?,
             };
-            // the last check, after the validation, right before publication
-            self.opts.check_publish()?;
+            // the last check, after the validation, right before publication. Hold the
+            // branch-metadata publish gate (only when a branch-metadata hook is present)
+            // across publication so a concurrent scratch revocation or rename linearizes
+            // strictly before or after this commit (global lock order:
+            // writer -> holds.publishing -> holds.state -> metadata_publish_gate -> table).
+            self.store.failpoint("before-publish-gate");
+            let _publish_gate = self.store.check_publish_gated(&self.opts)?;
             let staged_prefixes = std::mem::take(&mut self.staged_prefixes);
             if staged_prefixes.is_empty() {
                 if self.guard.wal.is_none() {
@@ -10206,6 +10341,7 @@ impl WriteTxn<'_> {
                         }
                         prep.disarm_staged_fence();
                         *prep.cur = next;
+                        store.bump_query_config_revision();
                         let skipped = prep.skipped;
                         drop(prep);
                         store.warn_skipped_prefixes(skipped);
@@ -10262,10 +10398,10 @@ impl WriteTxn<'_> {
             },
             &self.opts,
         );
-        let (_, receipt) =
+        let (_, receipt, published_snap) =
             self.store
                 .rebuild_locked(&mut self.guard, &view, &[], &bulk, &[], commit, check)?;
-        Ok(receipt)
+        Ok((receipt, published_snap))
     }
 
     /// Whether this commit joins a group. A commit of a store with group commit on that
@@ -10319,7 +10455,7 @@ impl WriteTxn<'_> {
         &mut self,
         validation: Option<Arc<crate::guard::ValidationSummary>>,
         hook: Option<crate::guard::CommitHook<'_>>,
-    ) -> Result<Receipt> {
+    ) -> Result<(Receipt, Arc<Snapshot>)> {
         let gen_ = &self.base.generation;
         let message = match &self.opts.message {
             Some(m) => crate::annotations::validate_message(m)?,
@@ -10384,7 +10520,7 @@ impl WriteTxn<'_> {
         let snap = Arc::new(snap);
         self.store.publish_committed(Publication::Commit(Committed {
             info: c,
-            snapshot: snap,
+            snapshot: snap.clone(),
             configuration: self.configuration,
             log_end: None,
             changes: Some(&self.log),
@@ -10397,13 +10533,16 @@ impl WriteTxn<'_> {
         if tracked {
             self.guard.poisoned = false;
         }
-        Ok(Receipt {
-            dataset_id: self.store.owner_dataset_id(),
-            committed: true,
-            commit: c,
-            validation,
-            annotation,
-        })
+        Ok((
+            Receipt {
+                dataset_id: self.store.owner_dataset_id(),
+                committed: true,
+                commit: c,
+                validation,
+                annotation,
+            },
+            snap,
+        ))
     }
 
     /// The bytes the commit appends to the WAL.
@@ -10869,6 +11008,20 @@ impl crate::budgeted::Control for HistoryCeiling<'_> {
 
     fn read_limit(&self) -> crate::history::ReadLimit<'_> {
         self.limit
+    }
+
+    fn no_wait(&self) -> bool {
+        self.limit.options.no_wait()
+    }
+
+    fn lock<'m, T>(
+        &self,
+        mutex: &'m parking_lot::Mutex<T>,
+    ) -> Result<parking_lot::MutexGuard<'m, T>> {
+        if let Some(guard) = mutex.try_lock() {
+            return Ok(guard);
+        }
+        self.limit.lock(mutex)
     }
 
     fn read_lock<'m, T>(

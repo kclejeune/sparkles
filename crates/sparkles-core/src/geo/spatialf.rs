@@ -26,7 +26,7 @@ use super::{DistanceModel, GeomRef, memo, write};
 use crate::sparql::ctx::Ctx;
 use crate::sparql::expr::{Expr, Row, Val, arg};
 use crate::sparql::value::{EvalResult, Num, TypeError, Value};
-use georust::{Coord, Geometry, LineString, Point, Polygon};
+use sparkles_geometry::georust::{Coord, Geometry, LineString, Point, Polygon};
 
 const XSD_ANY_URI: &str = "http://www.w3.org/2001/XMLSchema#anyURI";
 

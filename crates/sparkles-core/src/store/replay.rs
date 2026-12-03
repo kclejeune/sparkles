@@ -102,12 +102,55 @@ impl Store {
             let lo = if k == j { base.seq } else { after };
             commits.extend((lo + 1..=through).map(|s| (bid, s)));
         }
-        if !preview && let Some(dry) = &o.write.dry_run {
-            return self.preview_replay(tgt, &commits, &report, o, &dopts, dry);
-        }
         let inferred: Arc<[u8]> = crate::id::iri_key(INFERRED_GRAPH).into();
         // run records stay on the branch whose gated merge wrote them (C31)
         let runs: Arc<[u8]> = crate::id::iri_key(crate::guard::RUNS_GRAPH).into();
+        // Preflight source visibility across the entire chosen replay range before the
+        // first write so a later hidden commit never fails after publishing earlier ones
+        // (r2 P2.6).
+        let source_restricted = o
+            .source_graphs
+            .as_ref()
+            .is_some_and(|a| !a.reads_everything());
+        if source_restricted {
+            for &(bid, seq) in &commits {
+                if let Some(c) = &o.cancel
+                    && c.load(Ordering::Relaxed)
+                {
+                    return Err(Error::Cancelled);
+                }
+                if o.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    return Err(Error::Timeout);
+                }
+                let src = self.branch_by_id(bid)?;
+                let d = src
+                    .diff(&At::Commit(seq - 1), &At::Commit(seq), &dopts)
+                    .map_err(super::merge::gone)?;
+                let toggles: super::merge::Toggles = d
+                    .keys()
+                    .filter(|(_, k)| k[0] != runs && (o.include_inferences || k[0] != inferred))
+                    .map(|(op, k)| (k.clone(), op == DiffOp::Add))
+                    .collect();
+                if !toggles.is_empty() {
+                    self.check_source_visibility(
+                        CommitRef {
+                            branch_id: bid,
+                            seq,
+                        },
+                        CommitRef {
+                            branch_id: bid,
+                            seq: seq - 1,
+                        },
+                        false,
+                        &toggles,
+                        o,
+                    )?;
+                }
+            }
+        }
+        if !preview && let Some(dry) = &o.write.dry_run {
+            return self.preview_replay(tgt, &commits, &report, o, &dopts, dry);
+        }
         let mut excluded = 0u64;
         let mut expected = report.target.seq;
         let n = commits.len();
@@ -139,6 +182,26 @@ impl Store {
                     continue;
                 }
                 changes.push((k.clone(), op == DiffOp::Add));
+            }
+            if o.source_graphs
+                .as_ref()
+                .is_some_and(|a| !a.reads_everything())
+                && !changes.is_empty()
+            {
+                let toggles: super::merge::Toggles = changes.iter().cloned().collect();
+                self.check_source_visibility(
+                    CommitRef {
+                        branch_id: bid,
+                        seq,
+                    },
+                    CommitRef {
+                        branch_id: bid,
+                        seq: seq - 1,
+                    },
+                    false,
+                    &toggles,
+                    o,
+                )?;
             }
             let ins = changes.iter().filter(|c| c.1).count() as u64;
             report.inserted += ins;
@@ -217,9 +280,12 @@ impl Store {
                 receipt: Some(receipt),
             });
         }
+        if preview {
+            let _publish_gate = tgt.check_publish_gated(&o.write)?;
+        }
         o.progress.report(1.0, "replayed");
         report.merged = !preview;
-        if !o.include_inferences {
+        if !o.include_inferences && !source_restricted {
             report.inferences_excluded = Some(excluded);
         }
         Ok(MergeOutcome::Merged(report))
@@ -287,6 +353,29 @@ impl Store {
             let changes = source
                 .diff(&At::Commit(seq - 1), &At::Commit(seq), diff_options)
                 .map_err(super::merge::gone)?;
+            if options
+                .source_graphs
+                .as_ref()
+                .is_some_and(|a| !a.reads_everything())
+            {
+                let toggles: super::merge::Toggles = changes
+                    .keys()
+                    .filter(|(_, k)| {
+                        k[0] != runs && (options.include_inferences || k[0] != inferred)
+                    })
+                    .map(|(op, k)| (k.clone(), op == DiffOp::Add))
+                    .collect();
+                self.check_source_visibility(
+                    CommitRef { branch_id, seq },
+                    CommitRef {
+                        branch_id,
+                        seq: seq - 1,
+                    },
+                    false,
+                    &toggles,
+                    options,
+                )?;
+            }
             let mut before = txn.view();
             before.commit = report.target.seq + index as u64;
             let before = Arc::new(before);
@@ -383,6 +472,9 @@ impl Store {
                 let mut preview = txn.preview_log_checked(dry, checks)?;
                 if let Some(commit) = &mut preview.commit {
                     commit.seq = before.commit + 1;
+                }
+                {
+                    let _publish_gate = target.check_publish_gated(&txn.opts)?;
                 }
                 return Err(Error::DryRun(Box::new(preview)));
             }
@@ -684,5 +776,51 @@ mod tests {
         let (annotation_end, annotation_alloc) = main.annotations.lock().file_lengths();
         assert!(annotation_alloc > annotation_end);
         assert_eq!(candidate.outcome(), Outcome::StorageRefused);
+    }
+
+    #[test]
+    fn replay_preflights_source_visibility_before_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = target(dir.path(), StoreOptions::default());
+        let dev = main.branch("dev").unwrap();
+        // Commit 1 touches only a readable graph.
+        update(
+            &dev,
+            "INSERT DATA { GRAPH <urn:g:pub> { <urn:s> <urn:p> \"visible\" } }",
+            &Default::default(),
+        )
+        .unwrap();
+        // Commit 2 touches a graph hidden from the caller.
+        update(
+            &dev,
+            "INSERT DATA { GRAPH <urn:g:sec> { <urn:s> <urn:p> \"secret\" } }",
+            &Default::default(),
+        )
+        .unwrap();
+        let head_before = main.head_commit().seq;
+        let restricted = Arc::new(crate::access::GraphAccess {
+            read: crate::access::Graphs::Only(crate::access::GraphRule {
+                iris: vec!["urn:g:pub".into()],
+                ..Default::default()
+            }),
+            ..crate::access::GraphAccess::all()
+        });
+        let opts = MergeOptions {
+            replay: true,
+            source_graphs: Some(restricted),
+            ..Default::default()
+        };
+        let err = main
+            .merge("dev", "main", &opts)
+            .expect_err("replay with hidden later commit must be refused");
+        assert!(
+            matches!(err, Error::NotPermitted(_)),
+            "expected NotPermitted, got {err:?}"
+        );
+        assert_eq!(
+            main.head_commit().seq,
+            head_before,
+            "replay must preflight visibility before publishing earlier commits"
+        );
     }
 }

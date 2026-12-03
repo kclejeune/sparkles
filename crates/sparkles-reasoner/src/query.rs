@@ -25,7 +25,6 @@ use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::error::ComponentError;
 use sparkles_core::id::{Id, Tag};
-use sparkles_core::incr::footprint::Resolved as FootprintResolved;
 use sparkles_core::index::Perm;
 use sparkles_core::sparql::reasoning::{
     Demand, DemandInfo, DemandReport, DemandTerm, Derived, LocalTerm as OutTerm, ReasoningProvider,
@@ -33,6 +32,7 @@ use sparkles_core::sparql::reasoning::{
 };
 use sparkles_core::store::Snapshot;
 use sparkles_core::{Error, Result};
+use sparkles_incremental::footprint::Resolved as FootprintResolved;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;

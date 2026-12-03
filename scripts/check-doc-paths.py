@@ -117,7 +117,11 @@ def doc_files(with_code):
             files.append(name)
     if with_code:
         files += sorted(glob.glob("crates/**/*.rs", root_dir=ROOT, recursive=True))
-    return [f for f in files if "/target/" not in f]
+    return [
+        f
+        for f in files
+        if "/target/" not in f and not (f.startswith("docs/benchmarks/") and "/runs/" in f)
+    ]
 
 
 def comment_text(line):

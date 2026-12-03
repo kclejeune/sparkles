@@ -11,9 +11,17 @@ thread_local! {
     static NOW: Cell<isize> = const { Cell::new(0) };
     static PEAK: Cell<isize> = const { Cell::new(0) };
     static LARGEST: Cell<usize> = const { Cell::new(0) };
+    static PAUSED: Cell<usize> = const { Cell::new(0) };
+}
+
+fn is_paused() -> bool {
+    PAUSED.try_with(|p| p.get() > 0).unwrap_or(false)
 }
 
 fn note_size(size: usize) {
+    if is_paused() {
+        return;
+    }
     let _ = LARGEST.try_with(|largest| {
         if size > largest.get() {
             largest.set(size);
@@ -22,6 +30,9 @@ fn note_size(size: usize) {
 }
 
 fn add(n: isize) {
+    if is_paused() {
+        return;
+    }
     let _ = NOW.try_with(|now| {
         let v = now.get() + n;
         now.set(v);
@@ -31,6 +42,21 @@ fn add(n: isize) {
             }
         });
     });
+}
+
+/// Suspend allocation counting on the current thread while `f` runs (for example,
+/// when constructing an `anyhow::Error` whose backtrace capture allocates depending
+/// on `RUST_BACKTRACE` and call-stack depth).
+pub(crate) fn without_counting<R>(f: impl FnOnce() -> R) -> R {
+    struct Resume;
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            let _ = PAUSED.try_with(|p| p.set(p.get().saturating_sub(1)));
+        }
+    }
+    let _ = PAUSED.try_with(|p| p.set(p.get() + 1));
+    let _guard = Resume;
+    f()
 }
 
 unsafe impl GlobalAlloc for Counting {

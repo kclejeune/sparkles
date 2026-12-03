@@ -219,10 +219,7 @@ impl WriteGuardContract {
         };
         if let Some(next) = self.before_publish.clone() {
             opts.before_publish = Some(match opts.before_publish.take() {
-                Some(prev) => PublishHook::new(move || {
-                    (prev.0)()?;
-                    (next.0)()
-                }),
+                Some(prev) => PublishHook::compose(prev, next),
                 None => next,
             });
         }

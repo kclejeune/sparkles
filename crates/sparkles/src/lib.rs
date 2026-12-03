@@ -5,11 +5,13 @@
 
 pub use sparkles_core::{
     access, algo, annotations, branch, builder, check, codec, commit, disk, duration, error,
-    explain, formats, fsutil, geo, guard, history, holds, id, incr, index, io, ioacct,
-    jena_formats, managed, mapping, migrate, nesting, outbound, patch, patterns, preview, rank,
-    replication, schema, sparql, spill, store, stored, stored_mappings, syntaxes, tabular, task,
-    text, threads, trix, validation, vector, vocab, xsd,
+    explain, formats, fsutil, geo, guard, history, holds, id, index, io, ioacct, jena_formats,
+    managed, migrate, nesting, outbound, patch, patterns, preview, rank, replication, sparql,
+    spill, store, stored, syntaxes, task, text, threads, trix, validation, vector, vocab, xsd,
 };
+pub use sparkles_incremental as incr;
+pub use sparkles_mapping::{mapping, stored_mappings, tabular};
+pub use sparkles_schema as schema;
 
 #[cfg(feature = "backup")]
 pub mod backup;

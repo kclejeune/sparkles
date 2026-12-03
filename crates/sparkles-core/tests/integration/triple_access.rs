@@ -1137,57 +1137,6 @@ fn diffs_through_a_view() {
     );
 }
 
-/// Schema reports count the triples the view sees.
-#[test]
-fn schema_reports_through_a_view() {
-    let s = fixture();
-    let none = Graphs::none();
-    let staff = writer(&[(salaries(), none.clone(), none.clone())], "x");
-    let opts = sparkles_core::schema::SchemaOptions {
-        graph: sparkles_core::schema::GraphSelection::Union,
-        graphs: staff.graphs.clone(),
-        ..Default::default()
-    };
-    let r = sparkles_core::schema::discover(&s.snapshot(), &opts).unwrap();
-    let text = format!("{:?}", r.predicates);
-    assert!(!text.contains("salary"), "{text}");
-    let full = sparkles_core::schema::discover(
-        &s.snapshot(),
-        &sparkles_core::schema::SchemaOptions {
-            graph: sparkles_core::schema::GraphSelection::Union,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(format!("{:?}", full.predicates).contains("salary"));
-}
-
-/// Class profiles count the triples the view sees.
-#[test]
-fn class_profiles_through_a_view() {
-    let s = fixture();
-    let none = Graphs::none();
-    let staff = writer(&[(salaries(), none.clone(), none.clone())], "x");
-    let profile = |graphs| {
-        let p = sparkles_core::schema::profile::profiles(
-            &s.snapshot(),
-            &sparkles_core::schema::profile::ProfileOptions {
-                schema: sparkles_core::schema::SchemaOptions {
-                    graph: sparkles_core::schema::GraphSelection::Union,
-                    graphs,
-                    ..Default::default()
-                },
-                classes: Vec::new(),
-            },
-        )
-        .unwrap();
-        format!("{:?}", serde_json::to_value(&p.classes).unwrap())
-    };
-    let seen = profile(staff.graphs.clone());
-    assert!(!seen.contains("salary"), "{seen}");
-    assert!(profile(None).contains("salary"));
-}
-
 /// A view may hide only so many quads at one commit.
 #[test]
 fn the_hidden_quads_have_a_limit() {

@@ -2505,6 +2505,7 @@ fn memory(put: &mut dyn FnMut(&str, J)) {
                     "consolidatedGraph": with_desc(string(), "The graph that promoted facts are written to."),
                     "agents": { "type": "object", "description": "Per-agent policies by agent name.", "additionalProperties": closed(&[], json!({
                         "conversationFacts": string_enum(&["immediate", "review"]),
+                        "sparqlUpdates": with_desc(string_enum(&["immediate", "review"]), "When `review`, MCP `sparql_update` calls on `main` are redirected to review branch `proposals.{agent}.updates` instead of committing to `main`. Written as `format` 5 of `memory.json`."),
                     })) },
                     "imports": with_desc(closed(&["base"], json!({
                         "base": with_desc(string(), "The prefix of every import graph, an IRI that ends in `/` or `#`. `agentGraphs` must cover it."),

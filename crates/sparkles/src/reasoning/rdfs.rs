@@ -144,7 +144,11 @@ pub fn set(ds: &Dataset, new: Option<NewSchema>) -> Result<()> {
             Some(RdfsOnRead::fixed(schema))
         }
     };
-    *state.rdfs.write() = r.map(Arc::new);
+    {
+        let mut current = state.rdfs.write();
+        *current = r.map(Arc::new);
+        state.bump_query_config_revision();
+    }
     // views and live queries switch to the new setting
     state.views.mode_changed();
     Ok(())

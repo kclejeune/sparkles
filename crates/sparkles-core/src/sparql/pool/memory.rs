@@ -101,7 +101,8 @@ impl QueryPool {
     /// pool's accounting domain. Reservations check and update the outer query's live
     /// budget first, then reserve from this pool (rolling back the outer lease if the
     /// pool refuses). Releases drop both leases outside the internal lock.
-    pub(crate) fn combine_unpooled_parent(self: &Arc<Self>, outer: ParentHandle) -> ParentHandle {
+    #[doc(hidden)]
+    pub fn combine_unpooled_parent(self: &Arc<Self>, outer: ParentHandle) -> ParentHandle {
         debug_assert_eq!(
             outer.domain(),
             MemoryDomain::unpooled().id(),

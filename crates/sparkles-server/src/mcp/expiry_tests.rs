@@ -42,6 +42,8 @@ fn dataset_with_scratch(st: &Arc<AppState>, name: &str, setting: Option<&str>) -
             Some(Scratch {
                 creator: "agent".into(),
                 keep: false,
+                shared_with: Vec::new(),
+                review_queue: None,
             }),
         )
         .unwrap();
@@ -154,6 +156,8 @@ async fn stdio_expires_on_open_and_then_on_a_cadence() {
             Some(Scratch {
                 creator: "agent".into(),
                 keep: false,
+                shared_with: Vec::new(),
+                review_queue: None,
             }),
         )
         .unwrap();

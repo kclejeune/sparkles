@@ -763,7 +763,7 @@ mod operation_controls {
         let worker_store = s.clone();
         let worker = std::thread::spawn(move || {
             set_check_observer(Some(Arc::new(move |file, line, outcome, deadline| {
-                if !file.ends_with("algo/components.rs") {
+                if !file.ends_with("sparkles-graph/src/components.rs") {
                     return;
                 }
                 observed.lock().unwrap().push((line, outcome));
@@ -802,7 +802,7 @@ mod operation_controls {
                 "query timeout must reach native work"
             );
         }
-        assert!(file.ends_with("algo/components.rs"));
+        assert!(file.ends_with("sparkles-graph/src/components.rs"));
         let expected_outcome = match source {
             Source::TaskDeadline | Source::QueryTimeout => CheckOutcome::Timeout,
             _ => CheckOutcome::Cancelled,

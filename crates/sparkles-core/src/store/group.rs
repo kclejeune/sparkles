@@ -421,9 +421,23 @@ impl Coordinator {
     /// the next writer would, and only then does a fence run past its controls. A failed
     /// group answers as [`drain`](Self::drain) does.
     pub fn await_led(&self, store: &Store, o: &crate::guard::WriteOptions) -> Result<()> {
+        self.await_led_under(store, o)
+    }
+
+    pub(crate) fn await_led_under<C: crate::budgeted::Control>(
+        &self,
+        store: &Store,
+        limit: &C,
+    ) -> Result<()> {
         store.failpoint("group-settling");
+        {
+            let s = self.state.lock();
+            if !s.failed && !s.busy() && s.queue.is_empty() {
+                return Ok(());
+            }
+        }
         loop {
-            o.check()?;
+            limit.check(0)?;
             let orphaned = {
                 let mut s = self.state.lock();
                 if s.failed {
@@ -435,7 +449,7 @@ impl Coordinator {
                     false
                 } else if !s.busy() && s.queue.is_empty() {
                     return Ok(());
-                } else if o.no_wait {
+                } else if limit.no_wait() {
                     return Err(Error::WriterBusy);
                 } else if !s.busy() && s.queue.iter().all(|p| Arc::strong_count(&p.ticket) == 1) {
                     true
@@ -909,7 +923,7 @@ impl WriteTxn<'_> {
         grouped: bool,
         sync: &mut Option<(SyncPath, Duration)>,
         hook: Option<crate::guard::CommitHook<'_>>,
-    ) -> Result<Receipt> {
+    ) -> Result<(Receipt, Arc<Snapshot>)> {
         let store = self.store;
         let group = store
             .group
@@ -1088,6 +1102,7 @@ impl WriteTxn<'_> {
         let wal_start = w.wal_len;
         w.wal_len += data_len;
         let snapshot = Arc::new(snapshot);
+        let published_snapshot = snapshot.clone();
         // A compaction that is building carries this commit into its new generation. It
         // takes commits only after the writer lock's drain has made the queue durable, so
         // a commit that a failed fence drops never reaches the new generation: the drain
@@ -1203,13 +1218,16 @@ impl WriteTxn<'_> {
             group.wait(store, &ticket)?;
             store.commit_stats.waited(queued.elapsed());
         }
-        Ok(Receipt {
-            dataset_id: store.owner_dataset_id(),
-            committed: true,
-            commit: c,
-            validation,
-            annotation,
-        })
+        Ok((
+            Receipt {
+                dataset_id: store.owner_dataset_id(),
+                committed: true,
+                commit: c,
+                validation,
+                annotation,
+            },
+            published_snapshot,
+        ))
     }
 }
 
@@ -5153,7 +5171,9 @@ mod tests {
                 .unwrap();
             txn.insert(ids).unwrap();
             let mut sync = None;
-            let err = txn.publish_grouped(None, group_commit, &mut sync, None);
+            let err = txn
+                .publish_grouped(None, group_commit, &mut sync, None)
+                .map(|(r, _)| r);
             drop(txn);
             assert!(
                 matches!(err, Err(Error::Corrupt(_))),
