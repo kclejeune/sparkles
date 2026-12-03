@@ -44,37 +44,45 @@ fn graph_source(g: &str) -> SchemaSource {
     SchemaSource::Graph((g != "default").then(|| g.to_string()))
 }
 
+/// Strict reader for `<root>/rdfs.json` (and `<root>/rdfs-schema.nt` when configured),
+/// returning `Ok(None)` if absent and `Err` on any malformed JSON, unsupported format,
+/// missing schema file, or invalid N-Triples.
+pub(crate) fn try_load_dir(root: &std::path::Path) -> Result<Option<Arc<RdfsOnRead>>> {
+    let bytes = match std::fs::read(root.join(SETTING_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::invalid(format!("{SETTING_FILE}: {e}")))?;
+    crate::formats::check_settings(SETTING_FILE, &v)?;
+    let s: Setting =
+        serde_json::from_value(v).map_err(|e| Error::invalid(format!("{SETTING_FILE}: {e}")))?;
+    let loaded = match s.graph {
+        Some(g) => RdfsOnRead::new(graph_source(&g)),
+        None => {
+            let nt = std::fs::read(root.join(SCHEMA_FILE)).map_err(|e| {
+                Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("reading {SCHEMA_FILE}: {e}"),
+                ))
+            })?;
+            let (quads, _) =
+                crate::io::parse_to_vec(&Source::from_bytes(nt, RdfFormat::NTriples, None))?;
+            let triples: Vec<oxrdf::Triple> = quads.into_iter().map(oxrdf::Triple::from).collect();
+            RdfsOnRead::fixed(RdfsSchema::from_triples(&triples))
+        }
+    };
+    Ok(Some(Arc::new(loaded)))
+}
+
 /// The setting kept in a store's directory, if any. The store refused a newer file at
 /// open, so this fallback covers a file that does not parse: it is logged and ignored,
 /// and queries run without it.
 pub(crate) fn load(store: &Store) -> Option<Arc<RdfsOnRead>> {
     let root = store.root()?;
-    let bytes = std::fs::read(root.join(SETTING_FILE)).ok()?;
-    let open = || -> Result<RdfsOnRead> {
-        let v: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::invalid(format!("{SETTING_FILE}: {e}")))?;
-        crate::formats::check_settings(SETTING_FILE, &v)?;
-        let s: Setting = serde_json::from_value(v)
-            .map_err(|e| Error::invalid(format!("{SETTING_FILE}: {e}")))?;
-        Ok(match s.graph {
-            Some(g) => RdfsOnRead::new(graph_source(&g)),
-            None => {
-                let nt = std::fs::read(root.join(SCHEMA_FILE)).map_err(|e| {
-                    Error::Io(std::io::Error::new(
-                        e.kind(),
-                        format!("reading {SCHEMA_FILE}: {e}"),
-                    ))
-                })?;
-                let (quads, _) =
-                    crate::io::parse_to_vec(&Source::from_bytes(nt, RdfFormat::NTriples, None))?;
-                let triples: Vec<oxrdf::Triple> =
-                    quads.into_iter().map(oxrdf::Triple::from).collect();
-                RdfsOnRead::fixed(RdfsSchema::from_triples(&triples))
-            }
-        })
-    };
-    match open() {
-        Ok(r) => Some(Arc::new(r)),
+    match try_load_dir(root) {
+        Ok(r) => r,
         Err(e) => {
             tracing::error!(
                 "RDFS on read of {}: {e}; queries run without it",

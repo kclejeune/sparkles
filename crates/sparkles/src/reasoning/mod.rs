@@ -218,6 +218,22 @@ pub struct AutoSetting {
 /// triples, by default (`serve --reason-cache-triples`).
 pub const DEFAULT_CLOSURE_CACHE_TRIPLES: usize = 10_000_000;
 
+/// Strict reader for `<root>/reasoning.json`: returns `Ok(None)` when absent and `Err` on
+/// any malformed JSON, unsupported format, or invalid record structure.
+pub(crate) fn try_read_record(root: &Path) -> Result<Option<ReasoningRecord>> {
+    let bytes = match std::fs::read(root.join(RECORD_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| crate::Error::invalid(format!("{RECORD_FILE}: {e}")))?;
+    crate::formats::check_settings(RECORD_FILE, &v)?;
+    let rec: ReasoningRecord = serde_json::from_value(v)
+        .map_err(|e| crate::Error::invalid(format!("{RECORD_FILE}: {e}")))?;
+    Ok(Some(rec))
+}
+
 /// The record kept in a database directory, if it has one that reads. The record lives
 /// in the directory, so it survives restarts however the database is opened.
 pub fn read_record(root: &Path) -> Option<ReasoningRecord> {

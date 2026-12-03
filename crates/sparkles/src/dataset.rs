@@ -1174,37 +1174,70 @@ impl Dataset {
         self.inner.store.promote()
     }
 
+    /// Validate every typed followed settings file staged in `dir` BEFORE touching live
+    /// dataset files or prefixes (spec F10 §4.6, R14a; P1-5).
+    pub fn validate_followed_settings_dir(&self, dir: &std::path::Path) -> Result<()> {
+        crate::formats::check_dataset_dir(dir)?;
+        // Stored queries (`queries.json`).
+        let _ = crate::stored::Catalog::open(Some(dir))?;
+        // RDFS on read (`rdfs.json` + optional `rdfs-schema.nt`).
+        let _ = crate::reasoning::rdfs::try_load_dir(dir)?;
+        // Query-time reasoning (`query-reasoning.json`).
+        let _ = crate::reasoning::setting::try_read(dir)?;
+        // Materialized reasoning record (`reasoning.json`) + memory admission.
+        if let Some(rec) = crate::reasoning::try_read_record(dir)? {
+            let _ = RecordedReasoning::admit(Some(rec), self.inner.pool.as_ref())?;
+        }
+        // Write-time validation (`validation.json` + shapes/schema files).
+        crate::write_guard::validate_dir(dir)?;
+        // Auxiliary index configs (`text.json`, `geo.json`, `vector.json`).
+        if let Ok(bytes) = std::fs::read(dir.join("text.json")) {
+            let _cfg: crate::text::TextConfig =
+                crate::formats::settings_from_slice("text.json", &bytes)?;
+        }
+        let _ = crate::geo::read_config(dir)?;
+        if let Ok(bytes) = std::fs::read(dir.join(crate::vector::config::CONFIG_FILE)) {
+            let cfg: crate::vector::config::VectorConfigFile = serde_json::from_slice(&bytes)
+                .map_err(|e| {
+                    Error::invalid(format!("{}: {e}", crate::vector::config::CONFIG_FILE))
+                })?;
+            cfg.validate()?;
+        }
+        Ok(())
+    }
+
     /// Reload live in-memory dataset settings (`queries.json`, `rdfs.json`,
     /// `query-reasoning.json`, `reasoning.json`, `validation.json`) from disk after a
     /// read replica installs followed settings from its primary (spec F10 §4.6, R14a).
     pub fn reload_followed_settings(&self) -> Result<()> {
         self.inner.queries.reload_from_disk()?;
-        let rdfs = crate::reasoning::rdfs::load(&self.inner.store);
+        let (rdfs, query_reasoning, raw_record) = match self.inner.store.root() {
+            Some(root) => (
+                crate::reasoning::rdfs::try_load_dir(root)?,
+                crate::reasoning::setting::try_read(root)?,
+                crate::reasoning::try_read_record(root)?,
+            ),
+            None => (None, None, None),
+        };
+        let record = RecordedReasoning::admit(raw_record, self.inner.pool.as_ref())?;
         *self.inner.rdfs.write() = rdfs;
-        let query_reasoning = crate::reasoning::setting::load(&self.inner.store);
         *self.inner.query_reasoning.write() = query_reasoning;
-        let record = RecordedReasoning::admit(
-            self.inner
-                .store
-                .root()
-                .and_then(crate::reasoning::read_record),
-            self.inner.pool.as_ref(),
-        )?;
         *self.inner.reasoning.write() = Arc::new(record);
         match crate::write_guard::install(&self.inner.store) {
             Ok(g) => {
                 *self.inner.validation.write() = g;
                 *self.inner.guard_error.write() = None;
                 self.inner.store.set_guard_missing_reason(None);
+                Ok(())
             }
             Err(e) => {
                 let why = e.to_string();
                 *self.inner.validation.write() = None;
                 *self.inner.guard_error.write() = Some(why.clone());
                 self.inner.store.set_guard_missing_reason(Some(why));
+                Err(e)
             }
         }
-        Ok(())
     }
 
     /// The latest commit.

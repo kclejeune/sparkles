@@ -188,21 +188,28 @@ pub(crate) fn load(store: &Store) -> Option<QuerySetting> {
     read(store.root()?)
 }
 
+/// Strict reader for `<root>/query-reasoning.json`: returns `Ok(None)` when absent and
+/// `Err` on any malformed JSON, unsupported format, or validation failure.
+pub(crate) fn try_read(root: &Path) -> Result<Option<QuerySetting>> {
+    let bytes = match std::fs::read(root.join(SETTING_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::invalid(format!("{SETTING_FILE}: {e}")))?;
+    crate::formats::check_settings(SETTING_FILE, &v)?;
+    let s: QuerySetting =
+        serde_json::from_value(v).map_err(|e| Error::invalid(format!("{SETTING_FILE}: {e}")))?;
+    s.validate()?;
+    Ok(Some(s))
+}
+
 /// The setting kept in a database directory, if it has one that reads, as
 /// [`read_record`](super::read_record) reads the reasoning record.
 pub fn read(root: &Path) -> Option<QuerySetting> {
-    let bytes = std::fs::read(root.join(SETTING_FILE)).ok()?;
-    let open = || -> Result<QuerySetting> {
-        let v: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::invalid(format!("{SETTING_FILE}: {e}")))?;
-        crate::formats::check_settings(SETTING_FILE, &v)?;
-        let s: QuerySetting = serde_json::from_value(v)
-            .map_err(|e| Error::invalid(format!("{SETTING_FILE}: {e}")))?;
-        s.validate()?;
-        Ok(s)
-    };
-    match open() {
-        Ok(s) => Some(s),
+    match try_read(root) {
+        Ok(s) => s,
         Err(e) => {
             tracing::error!(
                 "query-time reasoning setting of {}: {e}; queries run without it",
