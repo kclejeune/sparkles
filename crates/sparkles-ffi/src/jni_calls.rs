@@ -16,7 +16,7 @@
 
 use crate::error::{ErrorKind, FfiError, FfiResult};
 use crate::query::{Execution, FfiQuery, QueryOpts};
-use crate::read::FfiCursor;
+use crate::read::{DeliverResult, FfiCursor};
 use crate::{FfiDataset, FfiReadTxn, UniFfiTag};
 use jni_sys::{
     JNIEnv, JNINativeInterface__1_6, jboolean, jbyte, jbyteArray, jclass, jint, jlong, jlongArray,
@@ -98,7 +98,13 @@ unsafe fn read_bytes(env: Env, array: jbyteArray) -> FfiResult<Vec<u8>> {
     }
 }
 
-fn checked_jni_len(len: usize) -> FfiResult<jsize> {
+fn checked_jni_len_with(len: usize, max: usize) -> FfiResult<jsize> {
+    if len > max {
+        return Err(FfiError::new(
+            ErrorKind::Other,
+            "result byte array exceeds JVM maximum length",
+        ));
+    }
     jsize::try_from(len).map_err(|_| {
         FfiError::new(
             ErrorKind::Other,
@@ -108,10 +114,9 @@ fn checked_jni_len(len: usize) -> FfiResult<jsize> {
 }
 
 /// A new Java `byte[]` with these bytes, or `Ok(null)` with an `OutOfMemoryError` pending
-/// when the JVM allocation fails. Returns an error when `bytes.len() > i32::MAX` so the
-/// caller throws a Java exception instead of returning a silent `null`.
-unsafe fn new_bytes(env: Env, bytes: &[u8]) -> FfiResult<jbyteArray> {
-    let n = checked_jni_len(bytes.len())?;
+/// when the JVM allocation fails. Returns an error when `bytes.len()` exceeds `max_bytes`.
+unsafe fn new_bytes_with_limit(env: Env, bytes: &[u8], max_bytes: usize) -> FfiResult<jbyteArray> {
+    let n = checked_jni_len_with(bytes.len(), max_bytes)?;
     unsafe {
         let f = jni(env);
         let array = (f.NewByteArray)(env, n);
@@ -120,6 +125,13 @@ unsafe fn new_bytes(env: Env, bytes: &[u8]) -> FfiResult<jbyteArray> {
         }
         Ok(array)
     }
+}
+
+/// A new Java `byte[]` with these bytes, or `Ok(null)` with an `OutOfMemoryError` pending
+/// when the JVM allocation fails. Returns an error when `bytes.len() > i32::MAX` so the
+/// caller throws a Java exception instead of returning a silent `null`.
+unsafe fn new_bytes(env: Env, bytes: &[u8]) -> FfiResult<jbyteArray> {
+    unsafe { new_bytes_with_limit(env, bytes, i32::MAX as usize) }
 }
 
 /// Validate `out` is a non-null `long[]` of length at least 1 before mutating cursor state.
@@ -409,9 +421,39 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     })
 }
 
+fn cursor_next_with_limit(
+    env: Env,
+    cursor: jlong,
+    max_rows: jint,
+    out: jlongArray,
+    max_bytes: usize,
+) -> jbyteArray {
+    call(env, null_mut(), || {
+        let c = unsafe { borrow::<FfiCursor>(cursor) }?;
+        unsafe { check_out(env, out) }?;
+        let array = c.next_batch_deliver(max_rows.max(0) as u32, |b| {
+            let array = match unsafe { new_bytes_with_limit(env, &b.batch, max_bytes) } {
+                Ok(array) => array,
+                Err(err) => return DeliverResult::Terminal(err),
+            };
+            if array.is_null() {
+                // Pending JVM OutOfMemoryError: keep the encoded batch staged for retry.
+                return DeliverResult::Retryable(None);
+            }
+            if let Err(err) = unsafe { set_out(env, out, b.done as jlong) } {
+                return DeliverResult::Retryable(Some(err));
+            }
+            DeliverResult::Delivered(array)
+        })?;
+        Ok(array.unwrap_or(null_mut()))
+    })
+}
+
 /// The next batch of a cursor; `out[0]` is 1 when no quads follow it.
-/// Validates `out` before advancing, and keeps the encoded batch staged if JNI allocation
-/// or output-array write fails so a subsequent retry sees the exact batch and dictionary.
+/// Validates `out` before advancing, keeps the encoded batch staged on transient JNI
+/// failures (rejecting incompatible smaller retry row limits before delivery), and
+/// transitions the cursor into a terminal error state releasing its buffer if the encoded
+/// batch permanently exceeds JNI's `byte[]` length limit.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
     env: Env,
@@ -420,20 +462,7 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     max_rows: jint,
     out: jlongArray,
 ) -> jbyteArray {
-    call(env, null_mut(), || {
-        let c = unsafe { borrow::<FfiCursor>(cursor) }?;
-        unsafe { check_out(env, out) }?;
-        let array = c.next_batch_deliver(max_rows.max(0) as u32, |b| {
-            let array = unsafe { new_bytes(env, &b.batch) }?;
-            if array.is_null() {
-                // Pending JVM OutOfMemoryError: keep the encoded batch staged for retry.
-                return Ok(None);
-            }
-            unsafe { set_out(env, out, b.done as jlong) }?;
-            Ok(Some(array))
-        })?;
-        Ok(array.unwrap_or(null_mut()))
-    })
+    cursor_next_with_limit(env, cursor, max_rows, out, i32::MAX as usize)
 }
 
 #[unsafe(no_mangle)]
@@ -1057,9 +1086,10 @@ mod tests {
 
     #[test]
     fn oversized_byte_array_length_returns_error_instead_of_silent_null() {
-        assert_eq!(checked_jni_len(0).unwrap(), 0);
-        assert_eq!(checked_jni_len(i32::MAX as usize).unwrap(), i32::MAX);
-        let err = checked_jni_len(i32::MAX as usize + 1).unwrap_err();
+        let max = i32::MAX as usize;
+        assert_eq!(checked_jni_len_with(0, max).unwrap(), 0);
+        assert_eq!(checked_jni_len_with(max, max).unwrap(), i32::MAX);
+        let err = checked_jni_len_with(max + 1, max).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Other);
         assert!(err.to_string().contains("maximum length"), "{err:?}");
     }
@@ -1226,5 +1256,147 @@ mod tests {
         assert_eq!(h.bytes_of(arr3), ref_b3.batch);
         assert_eq!(h.last_long_out(), Some(1));
         unsafe { free::<FfiCursor>(c3) };
+    }
+
+    #[test]
+    fn staged_batch_rejects_smaller_retry_and_honors_same_size_retry() {
+        let ds = FfiDataset::memory(crate::DatasetOptions {
+            blank_node_labels: crate::BlankNodeMode::Dataset,
+            read_only: false,
+            term_cache_size: 1000,
+        });
+        ds.load_bytes(
+            concat!(
+                "<http://e/s1> <http://e/p> <http://e/o1> .\n",
+                "<http://e/s2> <http://e/p> <http://e/o2> .\n",
+                "<http://e/s3> <http://e/p> <http://e/o3> .\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            "nt".into(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let ref_two = ds
+            .find(vec![0, 0, 0, 0], 1)
+            .unwrap()
+            .cursor
+            .unwrap()
+            .next_batch(2)
+            .unwrap();
+        assert!(ref_two.done);
+
+        let mut h = mock_jni::Harness::new();
+        let c = handle(ds.find(vec![0, 0, 0, 0], 1).unwrap().cursor.unwrap());
+        let ok_out = h.set_long_array(1, false);
+
+        // Stage a 2-row batch via transient NewByteArray OOM.
+        h.set_fail_new_byte_array(true);
+        assert!(
+            Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+                h.env(),
+                null_mut(),
+                c,
+                2,
+                ok_out
+            )
+            .is_null()
+        );
+        let (pending, _, _) = h.take_thrown_error();
+        assert!(pending);
+        h.set_fail_new_byte_array(false);
+
+        // Retrying with a smaller row limit (`1 < 2`) must be rejected explicitly before
+        // delivery rather than returning 2 rows and marking the cursor done.
+        assert!(
+            Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+                h.env(),
+                null_mut(),
+                c,
+                1,
+                ok_out
+            )
+            .is_null()
+        );
+        let (pending, kind, err) = h.take_thrown_error();
+        assert!(pending && kind == Some(FAILURE_ERROR));
+        let err = err.expect("expected lifted FfiError");
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+        assert!(err.to_string().contains("staged batch"), "{err:?}");
+
+        // Retrying with the original compatible row limit (`2`) succeeds byte-for-byte.
+        let arr = Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+            h.env(),
+            null_mut(),
+            c,
+            2,
+            ok_out,
+        );
+        assert!(!arr.is_null());
+        assert_eq!(h.bytes_of(arr), ref_two.batch);
+        assert_eq!(h.last_long_out(), Some(1));
+        unsafe { free::<FfiCursor>(c) };
+    }
+
+    #[test]
+    fn oversized_jni_batch_releases_cursor_state_into_terminal_error() {
+        let ds = FfiDataset::memory(crate::DatasetOptions {
+            blank_node_labels: crate::BlankNodeMode::Dataset,
+            read_only: false,
+            term_cache_size: 1000,
+        });
+        ds.load_bytes(
+            concat!(
+                "<http://e/s1> <http://e/p> <http://e/o1> .\n",
+                "<http://e/s2> <http://e/p> <http://e/o2> .\n",
+                "<http://e/s3> <http://e/p> <http://e/o3> .\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            "nt".into(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut h = mock_jni::Harness::new();
+        let cursor_arc = ds.find(vec![0, 0, 0, 0], 1).unwrap().cursor.unwrap();
+        let c = handle(cursor_arc.clone());
+        let ok_out = h.set_long_array(1, false);
+
+        // Inject a small JNI byte-array limit so the encoded batch hits the permanent
+        // size refusal path.
+        assert!(cursor_next_with_limit(h.env(), c, 2, ok_out, 8).is_null());
+        let (pending, kind, err) = h.take_thrown_error();
+        assert!(pending && kind == Some(FAILURE_ERROR));
+        let err = err.expect("expected lifted FfiError");
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert!(err.to_string().contains("maximum length"), "{err:?}");
+
+        // Subsequent calls must observe the terminal error rather than silently skipping
+        // the undelivered rows or returning an empty `done` batch.
+        let Err(again) = cursor_arc.next_batch(1) else {
+            panic!("expected terminal error after oversized JNI batch");
+        };
+        assert_eq!(again.kind(), ErrorKind::Other);
+        assert!(again.to_string().contains("maximum length"), "{again:?}");
+
+        assert!(
+            Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+                h.env(),
+                null_mut(),
+                c,
+                1,
+                ok_out
+            )
+            .is_null()
+        );
+        let (pending, kind, err) = h.take_thrown_error();
+        assert!(pending && kind == Some(FAILURE_ERROR));
+        assert_eq!(err.unwrap().kind(), ErrorKind::Other);
+
+        unsafe { free::<FfiCursor>(c) };
     }
 }

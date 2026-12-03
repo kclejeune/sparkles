@@ -1036,6 +1036,33 @@ fn query_result_row(r: &QueryResult, pos: usize) -> sparkles::Result<Option<Vec<
     })
 }
 
+/// Close and drop a cursor after a wire-encoding failure (such as a `u32` UTF-16 offset
+/// overflow) while preserving final statistics for streaming cursors.
+fn close_cursor_for_wire_error(
+    lock: &mut Option<Cursor>,
+    statistics: &Mutex<Option<String>>,
+    failed_rows: usize,
+) {
+    if let Some(mut cursor) = lock.take() {
+        let sent = cursor.pos.saturating_sub(failed_rows);
+        match &mut cursor.rows {
+            Rows::Streaming(state) => {
+                state.cursor.close();
+                if let Ok(json) = state.stats_json(sent, false) {
+                    *statistics.lock() = Some(json);
+                }
+            }
+            Rows::Graph(state) => {
+                state.cursor.close();
+                if let Ok(json) = state.stats_json(sent, false) {
+                    *statistics.lock() = Some(json);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// One batch of a result in the binary form of `wire`, or `None` once it is drained.
 /// The batch holds each distinct term once, and each row is a list of indexes into those
 /// terms (0 for unbound). A quad is a row of four cells, subject, predicate, object and
@@ -1099,7 +1126,7 @@ fn pull(
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    lock.take();
+                    close_cursor_for_wire_error(&mut lock, statistics, rows);
                     return Err(e);
                 }
             }
@@ -1135,18 +1162,27 @@ fn pull(
             for column in 0..width {
                 cells.push(match batch.key(state.row, column)? {
                     // The table keeps its own copy of the term's text, so the handle
-                    // and its credit end with the decode.
-                    Some(key) => match table.keyed(key, || {
-                        Ok(batch
-                            .term(state.row, column)?
-                            .map(|term| term.as_term().clone()))
-                    }) {
-                        Ok(entry) => entry,
-                        Err(e) => {
-                            lock.take();
-                            return Err(e);
+                    // and its credit end with the decode. Only wire-encoding failures
+                    // drop the cursor; decode errors (such as `Cancelled` during an
+                    // explicit `close()`) leave the cursor intact for `close()` to
+                    // finalize its statistics.
+                    Some(key) => {
+                        let mut decode_failed = false;
+                        match table.keyed(key, || {
+                            batch
+                                .term(state.row, column)
+                                .map(|term| term.map(|t| t.as_term().clone()))
+                                .inspect_err(|_| decode_failed = true)
+                        }) {
+                            Ok(entry) => entry,
+                            Err(e) => {
+                                if !decode_failed {
+                                    close_cursor_for_wire_error(&mut lock, statistics, rows);
+                                }
+                                return Err(e);
+                            }
                         }
-                    },
+                    }
                     None => 0,
                 });
             }
@@ -1186,20 +1222,20 @@ fn pull(
             drained = true;
             break;
         };
-        c.pos += 1;
         width = row.len();
         for cell in row {
             cells.push(match cell {
                 Some(cell) => match table.cell(cell) {
                     Ok(entry) => entry,
                     Err(e) => {
-                        lock.take();
+                        close_cursor_for_wire_error(&mut lock, statistics, rows);
                         return Err(e);
                     }
                 },
                 None => 0,
             });
         }
+        c.pos += 1;
         rows += 1;
     }
     // Materialized results and scans know they are drained once a row is missing. A
@@ -1898,5 +1934,103 @@ mod history_error_tests {
             assert_eq!(wire["kind"], "NotFoundError");
             assert_eq!(wire["message"], "retained state is gone");
         }
+    }
+
+    #[test]
+    fn closing_streaming_select_during_term_decode_preserves_final_statistics() {
+        let ds = Dataset::memory();
+        ds.load_str(
+            "<http://e/s> <http://e/p> <http://e/o1> .\n<http://e/s> <http://e/p> <http://e/o2> .\n",
+            sparkles::io::RdfFormat::NTriples,
+        )
+        .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let exec = open_query_cursor(
+            &ds,
+            "SELECT ?o WHERE { <http://e/s> <http://e/p> ?o }",
+            &json!({}),
+            cancel.clone(),
+            sparkles::sparql::ExecutionMode::Streaming,
+        )
+        .unwrap();
+        let sparkles::sparql::QueryExecution::Select(mut select_cursor) = exec else {
+            panic!("expected streaming SELECT cursor");
+        };
+        // Preload the first batch so `pull` enters term decoding without calling `next_batch`.
+        let preloaded = select_cursor.next_batch().unwrap().expect("expected batch");
+        let cursor = Arc::new(Mutex::new(Some(Cursor {
+            rows: Rows::Streaming(Box::new(SelectCursor {
+                cursor: *select_cursor,
+                batch: Some(preloaded),
+                row: 0,
+                closed_by_cancel: false,
+            })),
+            pos: 0,
+            returned: None,
+        })));
+        let statistics: Arc<Mutex<Option<String>>> = Default::default();
+        let close_requested = AtomicBool::new(true);
+        // Set the query's cancel flag while passing `cancel: &None` to `pull` to model a
+        // concurrent `close()` arriving after `pull`'s outer check and before `batch.term()`.
+        cancel.store(true, Ordering::Release);
+
+        let res = pull(&cursor, &statistics, &None, &close_requested, 10, 65536);
+        assert!(matches!(res, Err(EngineError::Cancelled)));
+        assert!(
+            cursor.lock().is_some(),
+            "decode cancellation must leave cursor intact for close() finalization"
+        );
+
+        // Finalize via the same close path `NativeResult::close` executes.
+        let mut taken = cursor.lock().take().expect("cursor still present");
+        let Rows::Streaming(state) = &mut taken.rows else {
+            unreachable!();
+        };
+        state.cursor.close();
+        let final_json = state.stats_json(taken.pos, true).unwrap();
+        let parsed: Value = serde_json::from_str(&final_json).unwrap();
+        assert_eq!(parsed["stats"]["status"], "stopped");
+        assert_eq!(parsed["sentRows"], 0);
+    }
+
+    #[test]
+    fn wire_error_on_streaming_select_records_final_statistics_and_closes_cursor() {
+        let ds = Dataset::memory();
+        ds.load_str(
+            "<http://e/s> <http://e/p> <http://e/o1> .\n",
+            sparkles::io::RdfFormat::NTriples,
+        )
+        .unwrap();
+        let exec = open_query_cursor(
+            &ds,
+            "SELECT ?o WHERE { <http://e/s> <http://e/p> ?o }",
+            &json!({}),
+            Arc::new(AtomicBool::new(false)),
+            sparkles::sparql::ExecutionMode::Streaming,
+        )
+        .unwrap();
+        let sparkles::sparql::QueryExecution::Select(select_cursor) = exec else {
+            panic!("expected streaming SELECT cursor");
+        };
+        let mut lock = Some(Cursor {
+            rows: Rows::Streaming(Box::new(SelectCursor {
+                cursor: *select_cursor,
+                batch: None,
+                row: 0,
+                closed_by_cancel: false,
+            })),
+            pos: 3,
+            returned: None,
+        });
+        let statistics: Mutex<Option<String>> = Default::default();
+        close_cursor_for_wire_error(&mut lock, &statistics, 1);
+        assert!(lock.is_none());
+        let saved = statistics
+            .lock()
+            .clone()
+            .expect("final statistics must be recorded on wire error");
+        let parsed: Value = serde_json::from_str(&saved).unwrap();
+        assert!(parsed["stats"].is_object());
+        assert_eq!(parsed["sentRows"], 2);
     }
 }
