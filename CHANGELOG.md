@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+### Adherent sub-0.3 ms Intel gate and 12-thread spread diagnostic for item 534
+
+An adherent X14 sub-0.3 ms Intel gate run on quiet `atlas` (`scripts/x08-gates/latency.sh`
+without `--force`, twelve `A,B,B,A` rounds of 200 requests, paired `wally` `nix develop`
+release builds of `5369883f` and `fbe62c12` with `MBX_LEARNED_INCREMENTAL=false`, identical
+compilers and `build-config` JSONs, both orders combined via `combine.py`, same-binary
+control, and untimed plus 316,800 timed native JSON answer digests per mode across all
+eleven stage-4 sub-0.3 ms queries including `predicate-subjects`) returned identical
+answers in every mode (`99.70%` to `99.80%` idle preflights, `0.00%` steal). Streaming
+execution passed all eleven queries (`0.9045` to `0.9978`, upper 95% bounds `0.9257` to
+`1.0044`), resolving the earlier short-sample `subquery-agg` miss (`0.9960`, −0.66 µs) and
+passing `predicate-subjects` (`0.9856`, −0.12 µs). Default execution passed all eleven
+queries (`minus` `0.8080`, −50.18 µs; `subquery-agg` `0.9878`, −2.01 µs;
+`predicate-subjects` `1.0025`, +0.02 µs; sub-15 µs queries within +0.02 to +0.24 µs). Eager
+execution passed nine queries and failed two: `path-plus` (`1.0501`, 95% interval `1.0319`
+to `1.0642`, +0.59 µs) and `types-grouped` (`1.0736`, 95% interval `1.0542` to `1.0833`,
++0.57 µs), while eager `minus` (`1.0104`, `1.0079` to `1.0136`, +3.82 µs) passed X14's
+1.02 upper bound while recording a real small cost. Targeted hardware instruction counts on
+the paired binaries returned zero flags (`verdict: clean`) on eager `path-plus` (`1.0013`
+instructions, `0.997` CPU time), `types-grouped` (`1.0002` instructions, `0.999` CPU time)
+and `minus` (`1.0001` instructions, `1.005` CPU time). Seven controlled same-binary
+multi-thread streaming runs on quiet `atlas` (`curl` and persistent clients, no spinners,
+six-P-core and twelve-CPU `SCHED_IDLE` spinners, and a six-thread non-SMT P-core control)
+all failed `scripts/nsc-bench-summary.py`'s 3% same-binary spread bound (`9.7%` to `25.2%`),
+establishing that multi-thread `nsc-bench-remote.sh` runs on `atlas` are structurally above
+3% spread under its current host setup. Roadmap item 534 stays open for the two eager
+sub-0.3 ms misses, valid multi-thread confirmation, and item 1680 resolution or maintainer
+decision. See the
+[synthetic results](docs/benchmarks/synthetic/RESULTS.md#adherent-sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12)
+and the
+[sub-0.3 ms gate run record](docs/benchmarks/synthetic/runs/2026-12-03-sub300us-gate-atlas-fbe62c12/README.md).
+
 ### Isolated atlas evidence for the streamed response hand-off (item 534)
 
 An isolated quiet `atlas` comparison of `fbe62c12` against its first parent `5369883f` at

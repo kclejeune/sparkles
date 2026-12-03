@@ -1672,3 +1672,91 @@ the 28 confirmed one-thread slower observations across 13 queries (`class-predic
 `star-join` and `order-by-full`), all of which had zero instruction-increase flags and are
 tracked per query alongside unresolved diagnostic and `5369883f..dcdf4726` observations in
 [item 1680's ledger](../../ROADMAP.md#query-costs-and-observations-in-item-1680).
+
+#### Adherent sub-0.3 ms Intel gate and 12-thread diagnostic for fbe62c12
+
+A follow-up quiet atlas run executed the adherent X14 sub-0.3 ms Intel gate for `fbe62c12`
+against `5369883f` and ran a controlled seven-configuration multi-thread spread diagnostic.
+Both binaries for the sub-0.3 ms gate were built on wally inside `nix develop` with
+`MBX_LEARNED_INCREMENTAL=false` using
+`mbx build --release --locked -p sparkles-server --bin sparkles` and stripped of debuginfo
+while preserving `.comment`, giving identical compilers (GCC 15.3.0, LLD 23.1.1, Clang
+23.1.0git and rustc 1.99.1) and identical paired build-configuration JSON files (SHA-256
+`3d5fbe7622ce7a3f8ef0eb6729083e830c8d91ef664861d3d9e400de69aa5fcd`). The
+[sub-0.3 ms gate run record](runs/2026-12-03-sub300us-gate-atlas-fbe62c12/README.md) holds
+both build-configuration files, preflight reports (99.76% idle before streaming, 99.70%
+before default and 99.80% before eager, 0.00% steal across all nine sub-runs), raw samples,
+answer digests and diagnostic outputs.
+
+Each mode (`streaming`, `default` and `eager`) ran unmodified `scripts/x08-gates/latency.sh`
+without `--force` over all eleven queries under 0.3 ms in the stage-4 forge baseline
+(including `predicate-subjects`), with twelve `A,B,B,A` rounds of 200 timed requests per
+server process (three warm-up requests, server on CPU 2, client on CPU 4, one Rayon thread,
+user-space spinners on) in both comparison orders (`tip-second` and `tip-first`) plus a
+same-binary control (`same`). `scripts/x08-gates/answers.py` verified identical untimed
+sorted TSV answers and all 316,800 timed native JSON answer digests per mode across every
+sub-run, and `scripts/x08-gates/combine.py --labels base,tip` estimated tip over base with
+position bias cancelled against X14's threshold (upper 95% confidence bound at most 1.02
+or median added time at most 0.5 µs).
+
+Streaming and default execution passed all eleven queries, while eager execution passed
+nine and failed two (`path-plus` at `+0.59 µs` and `types-grouped` at `+0.57 µs`). In
+streaming execution, every query ran faster at the tip (`0.9045` to `0.9978`, upper 95%
+bounds `0.9257` to `1.0044`), resolving the earlier short-sample `1t-streaming` increase on
+`subquery-agg` (`0.9960`, −0.66 µs) and passing `predicate-subjects` (`0.9856`, −0.12 µs).
+In default execution, `minus` dropped to `0.8080` (−50.18 µs), every query above 15 µs ran
+faster than the base, and the five sub-15 µs queries remained within +0.02 to +0.24 µs. In
+eager execution, `minus` (`0.3661` ms) passed the X14 gate at `1.0104` (upper bound
+`1.0136`, +3.82 µs) while meeting the repository's real-cost classification, whereas
+`path-plus` (`1.0501`, upper bound `1.0642`, +0.59 µs) and `types-grouped` (`1.0736`, upper
+bound `1.0833`, +0.57 µs) exceeded both bounds with strong order asymmetry between
+`tip-second` (`1.0057` and `1.0278`) and `tip-first` (`0.9120` and `0.8917`).
+
+| query | streaming tip/base (95% CI, µs) | streaming | default tip/base (95% CI, µs) | default | eager tip/base (95% CI, µs) | eager |
+|---|---:|---|---:|---|---:|---|
+| `count-all` | 0.9520 (0.9324–0.9711, −0.30) | pass | 1.0288 (1.0145–1.0418, +0.14) | pass | 1.0274 (1.0094–1.0429, +0.13) | pass |
+| `distinct-obj` | 0.9275 (0.9169–0.9379, −0.41) | pass | 1.0169 (0.9962–1.0272, +0.07) | pass | 1.0376 (1.0137–1.0550, +0.16) | pass |
+| `employee-docs` | 0.9493 (0.9404–0.9585, −2.18) | pass | 0.9971 (0.9908–1.0018, −0.11) | pass | 0.9937 (0.9823–1.0020, −0.23) | pass |
+| `minus` | 0.9978 (0.9960–0.9984, −0.57) | pass | 0.8080 (0.7448–0.9955, −50.18) | pass | 1.0104 (1.0079–1.0136, +3.82) | pass |
+| `path-plus` | 0.9045 (0.9001–0.9257, −1.11) | pass | 1.0200 (1.0015–1.0371, +0.24) | pass | 1.0501 (1.0319–1.0642, +0.59) | FAIL |
+| `predicate-counts` | 0.9692 (0.9539–0.9814, −0.20) | pass | 1.0111 (1.0000–1.0348, +0.05) | pass | 1.0219 (1.0128–1.0416, +0.10) | pass |
+| `predicate-subjects` | 0.9856 (0.9763–0.9970, −0.12) | pass | 1.0025 (0.9955–1.0139, +0.02) | pass | 1.0401 (1.0228–1.0528, +0.26) | pass |
+| `star-lookup` | 0.9518 (0.9474–0.9621, −3.25) | pass | 0.9947 (0.9900–1.0000, −0.34) | pass | 0.9897 (0.9823–0.9996, −0.66) | pass |
+| `subquery-agg` | 0.9960 (0.9921–1.0044, −0.66) | pass | 0.9878 (0.9840–0.9951, −2.01) | pass | 1.0015 (0.9952–1.0061, +0.24) | pass |
+| `types-grouped` | 0.9615 (0.9556–0.9730, −0.50) | pass | 1.0316 (1.0197–1.0511, +0.24) | pass | 1.0736 (1.0542–1.0833, +0.57) | FAIL |
+| `values-star` | 0.9348 (0.9290–0.9432, −1.34) | pass | 0.9809 (0.9737–0.9893, −0.32) | pass | 0.9977 (0.9903–1.0080, −0.04) | pass |
+
+A targeted hardware-counter run (`scripts/request-insn.py` on atlas over four `A,B,B,A`
+rounds of 50 requests on the exact paired wally binaries, kernel instructions unavailable
+at `perf_event_paranoid 2`) returned zero flags (`verdict: clean`) on eager `path-plus`
+(`1.0013` user instructions, `0.997` CPU time, `3.50` vs `3.50` context switches),
+`types-grouped` (`1.0002` user instructions, `0.999` CPU time, `3.50` vs `3.50` context
+switches) and `minus` (`1.0001` user instructions, `1.005` CPU time, `3.50` vs `3.50`
+context switches). All three eager entries are tracked under
+[item 1680's ledger](../../ROADMAP.md#query-costs-and-observations-in-item-1680).
+
+Seven controlled same-binary (`sparkles-tip` `fbe62c12` against itself with `SHARE_STORE=1`)
+multi-thread streaming runs on quiet atlas (`scaling_governor=powersave`,
+`energy_performance_preference=balance_performance`, `no_turbo=0`, 6 P-cores with SMT on
+CPUs 0 to 11, client on E-core CPU 12) tested whether CPU pinning, higher warm-up,
+persistent HTTP connections or per-core `SCHED_IDLE` spinners could meet
+`scripts/nsc-bench-summary.py`'s 3% same-binary spread bound. Every configuration failed
+validity at 9.7% to 25.2% spread, including a six-thread non-SMT P-core control pinned to
+CPUs `0,2,4,6,8,10`:
+
+| configuration | threads | server CPUs | client | rounds × reps (warm-up) | spinners | spread | process speed | valid |
+|---|--:|---|---|---|---:|--:|---|---|
+| `c1-curl-nospin` | 12 | `0-11` | curl | 3 × 10 (3) | none | 9.7% | 0.982 to 1.027 | false |
+| `p1-12t-persist-nospin` | 12 | `0-11` | persistent | 3 × 20 (10) | none | 16.6% | 0.889 to 1.037 | false |
+| `p2-12t-persist-6pcore-sys` | 12 | `0-11` | persistent | 3 × 20 (10) | syscall (7 CPUs) | 25.2% | 0.911 to 1.104 | false |
+| `p3-12t-persist-12cpu-sys` | 12 | `0-11` | persistent | 3 × 20 (10) | syscall (13 CPUs) | 20.7% | 0.978 to 1.019 | false |
+| `p4-12t-persist-6pcore-usr` | 12 | `0-11` | persistent | 3 × 20 (10) | user (7 CPUs) | 10.3% | 0.946 to 1.072 | false |
+| `p5-6t-persist-6pcore-sys` | 6 | `0,2,4,6,8,10` | persistent | 3 × 20 (10) | syscall (7 CPUs) | 15.3% | 0.971 to 1.023 | false |
+| `p6-12t-curl-6pcore-sys` | 12 | `0-11` | curl | 2 × 10 (10) | syscall (7 CPUs) | 15.5% | 0.910 to 1.091 | false |
+
+Without spinners, short parallel Rayon queries ramp from idle C-states and low P-states
+between requests (`9.7%` and `16.6%` spread), while `SCHED_IDLE` spinners across multiple
+P-cores contend with parallel Rayon worker wakeups under Linux 7.3's scheduler and dynamic
+turbo (`10.3%` to `25.2%` spread, with twelve-CPU syscall spinners slowing `order-by-full`
+from 9.3 to 48.7 ms). Multi-thread `nsc-bench-remote.sh` runs on atlas therefore remain
+structurally above the 3% same-binary spread bound under its current host configuration.
