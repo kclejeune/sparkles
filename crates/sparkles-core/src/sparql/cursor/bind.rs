@@ -658,8 +658,16 @@ impl Reuse {
         counted: Option<(usize, usize)>,
         expr: &Expr,
     ) {
-        let expr_parallel = expr.parallel();
         let multi_worker = rayon::current_num_threads() > 1;
+        if !multi_worker && self.mode != Mode::Probe && self.batch_probe_window.is_none() {
+            #[cfg(test)]
+            if eval.evaluated_rows > 0 {
+                self.last_fallback_dispatch =
+                    Some((eval.evaluated_rows, eval.parallel_allowed, eval.split));
+            }
+            return;
+        }
+        let expr_parallel = expr.parallel();
         self.observe_fallback_with(batch_rows, eval, counted, expr_parallel, multi_worker);
     }
 
@@ -1081,6 +1089,7 @@ impl Reuse {
         missed: &mut Vec<u32>,
         distinct: &mut Vec<Id>,
     ) -> Result<bool> {
+        let cap = keys.len();
         let mut slots: Option<FxHashMap<Id, Id>> =
             (self.values.len() >= self.max_entries).then(FxHashMap::default);
         for (row, key) in keys.iter().enumerate() {
@@ -1089,7 +1098,7 @@ impl Reuse {
             }
             if let Some(value) = self.values.get(key) {
                 if value.0 & !PAYLOAD_MASK == PENDING {
-                    missed.push(row as u32);
+                    push_capped(missed, row as u32, cap);
                 }
                 output.push(*value);
                 continue;
@@ -1103,9 +1112,9 @@ impl Reuse {
                 }
             };
             if slot == next {
-                distinct.push(*key);
+                push_capped(distinct, *key, cap);
             }
-            missed.push(row as u32);
+            push_capped(missed, row as u32, cap);
             output.push(slot);
         }
         Ok(slots.is_none())
@@ -1135,8 +1144,8 @@ impl Reuse {
             return Ok(false);
         };
         let mut output = Vec::with_capacity(n);
-        let mut missed: Vec<u32> = Vec::with_capacity(n);
-        let mut distinct = Vec::with_capacity(n);
+        let mut missed: Vec<u32> = Vec::new();
+        let mut distinct = Vec::new();
         // Every pending entry is resolved before this returns, and an error releases the
         // whole map.
         let pending = match self.answer(
@@ -1333,19 +1342,30 @@ fn all_stored_iris(ctx: &Ctx, keys: &[Id]) -> bool {
         .all(|id| id.tag() == Tag::Vocab && vocab.is_iri(id.payload()))
 }
 
+/// Push onto `v` while keeping `v.capacity() <= cap`, so hit-heavy batches allocate only
+/// for their misses without letting doubling growth exceed the batch scratch charge.
+#[inline]
+fn push_capped<T>(v: &mut Vec<T>, item: T, cap: usize) {
+    if v.len() == v.capacity() {
+        let grow = v.capacity().max(64).min(cap - v.len());
+        v.reserve_exact(grow);
+    }
+    v.push(item);
+}
+
 /// Whether a batch of inline integers spans few enough values for the integer map, or
 /// `None` when the batch holds another kind of term.
 fn dense_integers(ctx: &Ctx, keys: &[Id]) -> Result<Option<bool>> {
     let (mut lo, mut hi) = (u64::MAX, 0);
-    for (row, id) in keys.iter().enumerate() {
-        if row.is_multiple_of(1024) {
-            ctx.check()?;
+    for chunk in keys.chunks(1024) {
+        ctx.check()?;
+        for id in chunk {
+            if id.tag() != Tag::Int {
+                return Ok(None);
+            }
+            lo = lo.min(id.payload());
+            hi = hi.max(id.payload());
         }
-        if id.tag() != Tag::Int {
-            return Ok(None);
-        }
-        lo = lo.min(id.payload());
-        hi = hi.max(id.payload());
     }
     Ok(Some(
         hi.saturating_sub(lo) < (keys.len() / 2).min(65536) as u64,
@@ -4675,5 +4695,22 @@ mod tests {
         drop(batch);
         assert!(operator.next(&ctx, &options, 4096).unwrap().is_none());
         ctx.check().unwrap();
+    }
+
+    #[test]
+    fn push_capped_never_exceeds_batch_capacity_bound() {
+        for cap in [0usize, 1, 32, 64, 65, 129, 2049, 4096] {
+            let mut v = Vec::new();
+            for i in 0..cap {
+                push_capped(&mut v, i as u32, cap);
+                assert!(
+                    v.capacity() <= cap,
+                    "capacity {} exceeded cap {cap} at len {}",
+                    v.capacity(),
+                    v.len()
+                );
+            }
+            assert_eq!(v.len(), cap);
+        }
     }
 }

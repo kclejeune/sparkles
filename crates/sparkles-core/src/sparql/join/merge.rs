@@ -10,7 +10,7 @@
 //! boundaries and the spooling of long runs to itself.
 use super::gallop;
 use super::hash::NO_ROW;
-use super::zipper::lower_bounds;
+use super::zipper::{anti_keep as zipper_anti_keep, lower_bounds};
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::sparql::ctx::Ctx;
@@ -20,6 +20,12 @@ use crate::sparql::exec::run_end;
 /// key is not less than the left row's, or `rk.len()`.
 pub(crate) fn bounds(ctx: &Ctx, lk: &[Id], rk: &[Id]) -> Result<Vec<u32>> {
     lower_bounds(ctx, lk, rk)
+}
+
+/// Which rows of sorted `lk` have no equal key in sorted `rk`, computed directly in one
+/// pass without materializing intermediate lower bounds.
+pub(crate) fn anti_keep(ctx: &Ctx, lk: &[Id], rk: &[Id]) -> Result<Vec<bool>> {
+    zipper_anti_keep(ctx, lk, rk)
 }
 
 /// Pair the left rows from `from` with the right runs of their keys, given the lower
@@ -589,5 +595,72 @@ mod tests {
             2
         );
         assert_eq!((l, r), (vec![0, 1], vec![NO_ROW, NO_ROW]));
+    }
+
+    #[test]
+    fn anti_keep_matches_bounds_and_filter_across_all_strategies() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+
+        // Empty sides, small zipper, galloping a >> b, galloping b >> a, and 4-lane zipper
+        // including long duplicate runs that straddle lane boundaries.
+        let mut dup_a = Vec::with_capacity(5000);
+        for k in 0..500 {
+            for _ in 0..10 {
+                dup_a.push(k * 3);
+            }
+        }
+        let mut dup_b = Vec::with_capacity(5000);
+        for k in 0..500 {
+            if k % 2 == 0 {
+                for _ in 0..10 {
+                    dup_b.push(k * 3);
+                }
+            } else {
+                for _ in 0..10 {
+                    dup_b.push(k * 3 + 1);
+                }
+            }
+        }
+        let cases: Vec<(Vec<i64>, Vec<i64>)> = vec![
+            (vec![], vec![]),
+            (vec![], vec![1, 2, 3]),
+            (vec![1, 2, 3], vec![]),
+            (
+                vec![1, 2, 2, 4, 5, 5, 5, 9],
+                vec![0, 2, 2, 2, 3, 5, 6, 6, 9, 9],
+            ),
+            ((0..100).map(|i| i * 10).collect(), (0..2000).collect()),
+            ((0..2000).collect(), (0..100).map(|i| i * 10).collect()),
+            (
+                (0..3000).map(|i| i * 2).collect(),
+                (0..3000).map(|i| i * 3).collect(),
+            ),
+            (dup_a, dup_b),
+            (vec![7; 4500], vec![7; 4500]),
+            (
+                vec![7; 4500],
+                vec![6; 2250].into_iter().chain(vec![7; 2250]).collect(),
+            ),
+            (
+                vec![7; 4500],
+                vec![6; 2250].into_iter().chain(vec![8; 2250]).collect(),
+            ),
+        ];
+
+        for (a_vals, b_vals) in cases {
+            let a = ids(&a_vals);
+            let b = ids(&b_vals);
+            let first = bounds(&ctx, &a, &b).unwrap();
+            let expected = filter(&a, &b, &first, false);
+            let actual = anti_keep(&ctx, &a, &b).unwrap();
+            assert_eq!(
+                actual,
+                expected,
+                "mismatch for len ({}, {})",
+                a.len(),
+                b.len()
+            );
+        }
     }
 }

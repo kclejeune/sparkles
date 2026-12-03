@@ -140,3 +140,145 @@ fn zip_lower_bounds(
     first[i..a.len()].fill(b.len() as u32);
     Ok(())
 }
+
+/// Which rows of the sorted column `a` have no equal id in the sorted column `b`.
+///
+/// Uses the same galloping and [`ZIP_LANES`]-way branch-free zipper strategy as
+/// [`lower_bounds`], writing the 1-byte keep mask directly without allocating an
+/// intermediate lower-bound vector or reloading `b` in a second pass.
+pub(crate) fn anti_keep(ctx: &Ctx, a: &[Id], b: &[Id]) -> Result<Vec<bool>> {
+    if a.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keep = vec![true; a.len()];
+    if b.is_empty() {
+        return Ok(keep);
+    }
+    if b.len() > 8 * a.len() {
+        let mut j = 0;
+        for (i, &x) in a.iter().enumerate() {
+            if i.is_multiple_of(ZIP_CHECK_STEPS) {
+                ctx.check()?;
+            }
+            if j < b.len() && b[j] < x {
+                j = gallop(b, j, |y| *y < x);
+            }
+            keep[i] = j >= b.len() || b[j] != x;
+        }
+        return Ok(keep);
+    }
+    if a.len() > 8 * b.len() {
+        let mut i = 0;
+        for (j, &y) in b.iter().enumerate() {
+            if j.is_multiple_of(ZIP_CHECK_STEPS) {
+                ctx.check()?;
+            }
+            if j > 0 && b[j - 1] == y {
+                continue;
+            }
+            let below = gallop(a, i, |x| *x < y);
+            let equal = gallop(a, below, |x| *x <= y);
+            keep[below..equal].fill(false);
+            i = equal;
+            if i == a.len() {
+                break;
+            }
+        }
+        return Ok(keep);
+    }
+    if a.len() + b.len() < ZIP_LANES_MIN_ROWS {
+        zip_anti_keep(ctx, a, b, None, &mut keep, 0, 0)?;
+        return Ok(keep);
+    }
+    let total = a.len() + b.len();
+    let mut start = [(0, 0); ZIP_LANES + 1];
+    for (k, s) in start.iter_mut().enumerate().skip(1) {
+        let target = total * k / ZIP_LANES;
+        let (mut lo, mut hi) = (0, a.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if mid + b.partition_point(|y| *y < a[mid]) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        *s = if lo < a.len() {
+            (lo, b.partition_point(|y| *y < a[lo]))
+        } else {
+            (a.len(), b.len())
+        };
+    }
+    let (mut i, mut j) = ([0; ZIP_LANES], [0; ZIP_LANES]);
+    let (mut end_a, mut end_b) = ([0; ZIP_LANES], [0; ZIP_LANES]);
+    for k in 0..ZIP_LANES {
+        (i[k], j[k]) = start[k];
+        (end_a[k], end_b[k]) = start[k + 1];
+    }
+    loop {
+        ctx.check()?;
+        let mut steps = ZIP_CHECK_STEPS / ZIP_LANES;
+        for k in 0..ZIP_LANES {
+            steps = steps.min(end_a[k] - i[k]).min(end_b[k] - j[k]);
+        }
+        if steps == 0 {
+            break;
+        }
+        for _ in 0..steps {
+            for k in 0..ZIP_LANES {
+                let (x, y) = (a[i[k]], b[j[k]]);
+                keep[i[k]] = x != y;
+                i[k] += (x <= y) as usize;
+                j[k] += (x > y) as usize;
+            }
+        }
+    }
+    for k in 0..ZIP_LANES {
+        let (ea, eb) = (end_a[k], end_b[k]);
+        zip_anti_keep(
+            ctx,
+            &a[..ea],
+            &b[..eb],
+            b.get(eb).copied(),
+            &mut keep[..ea],
+            i[k],
+            j[k],
+        )?;
+    }
+    Ok(keep)
+}
+
+/// One branch-free anti-join zipper lane over `a[i..]` and `b[j..]`. When `b` runs out
+/// before `a`, a key in `a[i..]` can still match `sentinel` (the first element of `b`
+/// after this lane's slice, when a duplicate key in `a` straddles a lane boundary).
+fn zip_anti_keep(
+    ctx: &Ctx,
+    a: &[Id],
+    b: &[Id],
+    sentinel: Option<Id>,
+    keep: &mut [bool],
+    mut i: usize,
+    mut j: usize,
+) -> Result<()> {
+    while i < a.len() && j < b.len() {
+        ctx.check()?;
+        let steps = (a.len() - i).min(b.len() - j).min(ZIP_CHECK_STEPS);
+        for _ in 0..steps {
+            let (x, y) = (a[i], b[j]);
+            keep[i] = x != y;
+            i += (x <= y) as usize;
+            j += (x > y) as usize;
+        }
+    }
+    if i < a.len() {
+        match sentinel {
+            Some(s) => {
+                for r in i..a.len() {
+                    keep[r] = a[r] != s;
+                }
+            }
+            None => keep[i..a.len()].fill(true),
+        }
+    }
+    Ok(())
+}

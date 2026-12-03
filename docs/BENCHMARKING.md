@@ -1109,7 +1109,10 @@ For queries under 0.3 ms, `scripts/x08-gates/latency.sh --base BASE_BIN --tip TI
 WORK` applies the Intel rule after `scripts/x08-gates/prepare.sh WORK`. It runs the base
 against the tip, the tip against the base and the tip against itself, one Rayon thread
 each, with at least ten rounds of A, B, B and A and 300 timed requests per query and
-server by default. `--base-execution` and `--tip-execution` set each binary's execution
+server by default. By default the base and tip binaries each load their own store in `tip-second` and
+`tip-first` so format-changing comparisons succeed, while `same` shares one store.
+Passing `--share-store` serves both binaries from one shared store in all three runs
+when their store formats match, as X14's Intel rule specifies. `--base-execution` and `--tip-execution` set each binary's execution
 field, and `--queries` takes names from `WORK/queries` or paths to other query files,
 such as ASK shapes, whose file names must differ. Each run checks the untimed TSV answer
 of each binary and a digest of every timed native answer, and `answers.py` fails the gate

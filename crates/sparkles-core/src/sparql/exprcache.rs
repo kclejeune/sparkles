@@ -530,10 +530,13 @@ pub(super) fn cursor_numeric_values(
     let Ok(mut charge) = ctx.retained_charge(bytes) else {
         return Ok(None);
     };
-    let d = match cursor_integer_distinct(ctx, t, &[e], v, report)? {
-        Some(d) => Some(d),
-        None if large => None,
-        None => cursor_key_distinct(ctx, t, &[e], v, false, report)?,
+    let d = match cursor_integer_distinct_scan(ctx, t, &[e], v, report)? {
+        IntDistinct::Dense(d) => Some(d),
+        IntDistinct::NonDense { .. } | IntDistinct::NotInt if large => None,
+        IntDistinct::NonDense { runs } => {
+            cursor_key_distinct_with_runs(ctx, t, &[e], v, false, runs, report)?
+        }
+        IntDistinct::NotInt => cursor_key_distinct_with_runs(ctx, t, &[e], v, false, None, report)?,
     };
     let Some(d) = d else {
         return Ok(None);
@@ -608,9 +611,14 @@ pub(super) fn column(
         return Ok(None);
     };
     let d = match v {
-        Some(v) => match cursor_integer_distinct(ctx, t, &[e], v, report)? {
-            Some(d) => Some(d),
-            None => cursor_key_distinct(ctx, t, &[e], v, false, report)?,
+        Some(v) => match cursor_integer_distinct_scan(ctx, t, &[e], v, report)? {
+            IntDistinct::Dense(d) => Some(d),
+            IntDistinct::NonDense { runs } => {
+                cursor_key_distinct_with_runs(ctx, t, &[e], v, false, runs, report)?
+            }
+            IntDistinct::NotInt => {
+                cursor_key_distinct_with_runs(ctx, t, &[e], v, false, None, report)?
+            }
         },
         None => distinct(ctx, t, &[e], false, report)?,
     };
@@ -1032,6 +1040,16 @@ const DENSE_SPAN: usize = 1 << 16;
 /// amortize on the pool.
 const DENSE_PAR_ROWS: usize = 1 << 18;
 
+/// Outcome of [`cursor_integer_distinct_scan`]: either a dense integer mapping, a
+/// non-dense all-integer batch (with its exact run count when monotonically
+/// non-decreasing in [`Id`] order), or a column containing another term tag.
+enum IntDistinct {
+    Dense(Distinct),
+    NonDense { runs: Option<usize> },
+    NotInt,
+}
+
+#[cfg(test)]
 fn cursor_integer_distinct(
     ctx: &Ctx,
     t: &Table,
@@ -1039,34 +1057,67 @@ fn cursor_integer_distinct(
     v: VarId,
     report: &mut Report,
 ) -> Result<Option<Distinct>> {
+    match cursor_integer_distinct_scan(ctx, t, exprs, v, report)? {
+        IntDistinct::Dense(d) => Ok(Some(d)),
+        IntDistinct::NonDense { .. } | IntDistinct::NotInt => Ok(None),
+    }
+}
+
+fn cursor_integer_distinct_scan(
+    ctx: &Ctx,
+    t: &Table,
+    exprs: &[&Expr],
+    v: VarId,
+    report: &mut Report,
+) -> Result<IntDistinct> {
     let Some(column) = t.col_of(v) else {
-        return Ok(None);
+        return Ok(IntDistinct::NotInt);
     };
     if t.len() > DENSE_PAR_ROWS {
-        return par_integer_distinct(ctx, t, exprs, v, column, report);
+        return Ok(
+            match par_integer_distinct(ctx, t, exprs, v, column, report)? {
+                Some(d) => IntDistinct::Dense(d),
+                None => IntDistinct::NotInt,
+            },
+        );
     }
+    let col = &t.cols[column];
+    let Some(&first) = col.first() else {
+        return Ok(IntDistinct::NotInt);
+    };
     let mut lo = u64::MAX;
     let mut hi = 0;
-    for (row, id) in t.cols[column].iter().enumerate() {
-        if row.is_multiple_of(1024) {
-            ctx.check()?;
+    let mut prev = first;
+    let mut non_decreasing = true;
+    let mut runs = 1usize;
+    for chunk in col.chunks(1024) {
+        ctx.check()?;
+        for &id in chunk {
+            if id.tag() != Tag::Int {
+                return Ok(IntDistinct::NotInt);
+            }
+            lo = lo.min(id.payload());
+            hi = hi.max(id.payload());
+            if id < prev {
+                non_decreasing = false;
+            } else if id != prev {
+                runs += 1;
+            }
+            prev = id;
         }
-        if id.tag() != Tag::Int {
-            return Ok(None);
-        }
-        lo = lo.min(id.payload());
-        hi = hi.max(id.payload());
     }
     let span = hi.saturating_sub(lo).saturating_add(1);
     if span > (t.len() / 2).min(DENSE_SPAN) as u64 {
-        return Ok(None);
+        return Ok(IntDistinct::NonDense {
+            runs: non_decreasing.then_some(runs),
+        });
     }
     let mut positions = vec![u32::MAX; span as usize];
-    for (row, id) in t.cols[column].iter().enumerate() {
-        if row.is_multiple_of(1024) {
-            ctx.check()?;
+    for chunk in col.chunks(1024) {
+        ctx.check()?;
+        for &id in chunk {
+            positions[(id.payload() - lo) as usize] = 0;
         }
-        positions[(id.payload() - lo) as usize] = 0;
     }
     let mut values = Table::new(vec![v]);
     for (offset, slot) in positions.iter_mut().enumerate() {
@@ -1081,15 +1132,15 @@ fn cursor_integer_distinct(
     // Evaluate only observed IDs, never hypothetical holes in the integer range.
     // Direct slot lookup avoids hashing or sorting thousands of repeated numerals.
     let mut slot = Vec::with_capacity(t.len());
-    for (row, id) in t.cols[column].iter().enumerate() {
-        if row.is_multiple_of(1024) {
-            ctx.check()?;
+    for chunk in col.chunks(1024) {
+        ctx.check()?;
+        for &id in chunk {
+            slot.push(positions[(id.payload() - lo) as usize]);
         }
-        slot.push(positions[(id.payload() - lo) as usize]);
     }
     values.sorted = vec![v];
     report.push(ctx, exprs, t.len(), Ok(values.len));
-    Ok(Some(Distinct {
+    Ok(IntDistinct::Dense(Distinct {
         values,
         slot: Some(slot),
     }))
@@ -1172,20 +1223,93 @@ fn cursor_key_distinct(
     always: bool,
     report: &mut Report,
 ) -> Result<Option<Distinct>> {
+    cursor_key_distinct_with_runs(ctx, t, exprs, v, always, None, report)
+}
+
+fn non_decreasing_runs(ctx: &Ctx, col: &[Id]) -> Result<Option<usize>> {
+    let Some(&first) = col.first() else {
+        return Ok(Some(0));
+    };
+    let mut prev = first;
+    let mut runs = 1usize;
+    for chunk in col.chunks(1024) {
+        ctx.check()?;
+        for &id in chunk {
+            if id < prev {
+                return Ok(None);
+            }
+            if id != prev {
+                runs += 1;
+                prev = id;
+            }
+        }
+    }
+    Ok(Some(runs))
+}
+
+fn cursor_key_distinct_with_runs(
+    ctx: &Ctx,
+    t: &Table,
+    exprs: &[&Expr],
+    v: VarId,
+    always: bool,
+    known_runs: Option<usize>,
+    report: &mut Report,
+) -> Result<Option<Distinct>> {
     let Some(c) = t.col_of(v) else {
         return distinct(ctx, t, exprs, always, report);
     };
-    if t.sorted.first() == Some(&v) {
-        return distinct(ctx, t, exprs, always, report);
-    }
     let n = t.len();
     if n > u32::MAX as usize {
         report.push(ctx, exprs, n, Err("too many row positions".into()));
         return Ok(None);
     }
+    let col = &t.cols[c];
+    // A column that is already non-decreasing in Id order (whether marked sorted on `v`
+    // or monotone by index order, e.g. PSO scan order on correlated values) needs neither
+    // a pair buffer nor a sort to count its distinct keys or build its slots.
+    let sorted_runs = match known_runs {
+        Some(runs) => Some(runs),
+        None => non_decreasing_runs(ctx, col)?,
+    };
+    if let Some(runs) = sorted_runs {
+        report.2 = Some((n, runs));
+        if !always && runs > n / 4 * 3 {
+            report.push(ctx, exprs, n, Err(format!("{runs} distinct of {n} rows")));
+            return Ok(None);
+        }
+        let mut uniq = Vec::with_capacity(runs);
+        let mut slot = Vec::with_capacity(n);
+        if let Some(&first) = col.first() {
+            let mut prev = first;
+            uniq.push(prev);
+            let mut cur = 0u32;
+            for chunk in col.chunks(1024) {
+                ctx.check()?;
+                for &id in chunk {
+                    if id != prev {
+                        prev = id;
+                        uniq.push(id);
+                        cur += 1;
+                    }
+                    slot.push(cur);
+                }
+            }
+        }
+        ctx.check()?;
+        report.push(ctx, exprs, n, Ok(uniq.len()));
+        let mut values = Table::new(vec![v]);
+        values.len = uniq.len();
+        values.cols[0] = uniq;
+        values.sorted = vec![v];
+        return Ok(Some(Distinct {
+            values,
+            slot: Some(slot),
+        }));
+    }
     // Key tests admit unique inputs too: sort IDs with row positions once,
     // avoiding a reuse estimate and two temporary hash tables.
-    let mut pairs: Vec<(Id, u32)> = t.cols[c]
+    let mut pairs: Vec<(Id, u32)> = col
         .iter()
         .enumerate()
         .map(|(i, id)| (*id, i as u32))
@@ -1195,7 +1319,32 @@ fn cursor_key_distinct(
     } else {
         pairs.par_sort_unstable_by_key(|p| p.0);
     }
-    let mut uniq = Vec::with_capacity(n);
+    let mut distinct_count = 0usize;
+    if let Some(&(first, _)) = pairs.first() {
+        distinct_count = 1;
+        let mut prev = first;
+        for chunk in pairs.chunks(4096) {
+            ctx.check()?;
+            for &(id, _) in chunk {
+                if id != prev {
+                    distinct_count += 1;
+                    prev = id;
+                }
+            }
+        }
+    }
+    ctx.check()?;
+    report.2 = Some((n, distinct_count));
+    if !always && distinct_count > n / 4 * 3 {
+        report.push(
+            ctx,
+            exprs,
+            n,
+            Err(format!("{distinct_count} distinct of {n} rows")),
+        );
+        return Ok(None);
+    }
+    let mut uniq = Vec::with_capacity(distinct_count);
     let mut slot = vec![0; n];
     for (at, (id, row)) in pairs.into_iter().enumerate() {
         if at.is_multiple_of(1024) {
@@ -1207,16 +1356,6 @@ fn cursor_key_distinct(
         slot[row as usize] = (uniq.len() - 1) as u32;
     }
     ctx.check()?;
-    report.2 = Some((n, uniq.len()));
-    if !always && uniq.len() > n / 4 * 3 {
-        report.push(
-            ctx,
-            exprs,
-            n,
-            Err(format!("{} distinct of {n} rows", uniq.len())),
-        );
-        return Ok(None);
-    }
     report.push(ctx, exprs, n, Ok(uniq.len()));
     let mut values = Table::new(vec![v]);
     values.len = uniq.len();
@@ -2596,5 +2735,44 @@ mod tests {
             matches!(ctx.check_memory_failure(), Err(crate::Error::BudgetExceeded(b))
             if b.kind == crate::BudgetKind::Memory)
         );
+    }
+
+    #[test]
+    fn cursor_key_distinct_handles_monotone_and_unsorted_rejections() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let v = ctx.var("k");
+        let e = Expr::Var(v);
+
+        // Monotonically non-decreasing without t.sorted metadata, rejected (> 3/4 distinct)
+        let mut t = Table::new(vec![v]);
+        t.cols[0] = ids(&(0..4096).map(|i| i * 100).collect::<Vec<_>>());
+        t.len = 4096;
+        let mut report = Report::default();
+        let d = cursor_key_distinct(&ctx, &t, &[&e], v, false, &mut report).unwrap();
+        assert!(d.is_none());
+        assert_eq!(report.counted(), Some((4096, 4096)));
+
+        // Monotonically non-decreasing without t.sorted metadata, accepted (stride-2 = 2048 distinct)
+        t.cols[0] = ids(&(0..4096).map(|i| (i / 2) * 1000).collect::<Vec<_>>());
+        let mut report = Report::default();
+        let d = cursor_key_distinct(&ctx, &t, &[&e], v, false, &mut report)
+            .unwrap()
+            .expect("monotone repeats should be admitted");
+        assert_eq!(report.counted(), Some((4096, 2048)));
+        assert_eq!(d.values.len, 2048);
+        let slots = d.slot.as_ref().unwrap();
+        for (row, &id) in t.cols[0].iter().enumerate() {
+            assert_eq!(d.values.cols[0][slots[row] as usize], id);
+        }
+
+        // Unsorted high-distinct rejected without allocating uniq/slot
+        t.cols[0] = ids(&(0..4096)
+            .map(|i| ((i * 2654435761u64) % 4096) as i64 * 100)
+            .collect::<Vec<_>>());
+        let mut report = Report::default();
+        let d = cursor_key_distinct(&ctx, &t, &[&e], v, false, &mut report).unwrap();
+        assert!(d.is_none());
+        assert_eq!(report.counted(), Some((4096, 4096)));
     }
 }
