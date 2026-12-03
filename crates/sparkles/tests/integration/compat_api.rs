@@ -150,6 +150,19 @@ fn algo_compat_preserves_core_result_error_variants_and_untyped_none() {
 }
 
 #[cfg(feature = "text-cjk-dict")]
+static DICT_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(feature = "text-cjk-dict")]
+struct DictDirGuard(std::path::PathBuf);
+
+#[cfg(feature = "text-cjk-dict")]
+impl Drop for DictDirGuard {
+    fn drop(&mut self) {
+        sparkles::text::dict::set_dir(&self.0);
+    }
+}
+
+#[cfg(feature = "text-cjk-dict")]
 #[test]
 fn text_dict_compat_preserves_core_result_and_error_variants() {
     use sparkles::text::dict;
@@ -191,14 +204,95 @@ fn text_dict_compat_preserves_core_result_and_error_variants() {
     ));
 
     // Loading an unchanged installed dictionary must share the same cached `Arc<Dictionary>`.
-    let prev_dir = dict::dir();
+    let _turn = DICT_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = DictDirGuard(dict::dir());
     let dicts = tmp.path().join("dicts");
     dict::set_dir(&dicts);
     let installed_sha = install_dict("zh-dict", &bytes).unwrap();
     assert_eq!(installed_sha, decoded.sha256);
     let first = load_dict("zh-dict").unwrap();
     let second = load_dict("zh-dict").unwrap();
-    dict::set_dir(prev_dir);
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(first.sha256, installed_sha);
+}
+
+#[cfg(feature = "text-cjk-dict")]
+#[test]
+fn text_dict_reload_releases_retired_version_when_readers_drop() {
+    use sparkles::text::dict;
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let _turn = DICT_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = DictDirGuard(dict::dir());
+    let tmp = tempfile::tempdir().unwrap();
+    let dicts = tmp.path().join("dicts");
+    dict::set_dir(&dicts);
+
+    let src_v1 = tmp.path().join("v1.txt");
+    std::fs::write(&src_v1, "研究 100\n生命 100\n").unwrap();
+    let bytes_v1 = dict::compile(&src_v1, dict::Layout::Frequency).unwrap();
+
+    let src_v2 = tmp.path().join("v2.txt");
+    std::fs::write(&src_v2, "研究 200\n起源 100\n").unwrap();
+    let bytes_v2 = dict::compile(&src_v2, dict::Layout::Frequency).unwrap();
+
+    // 1. Install v1, load it, and keep a Weak handle while the reader holds d1.
+    let sha_v1 = dict::install("zh-dict", &bytes_v1).unwrap();
+    File::open(dict::path_of("zh-dict"))
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
+        .unwrap();
+    let d1 = dict::load("zh-dict").unwrap();
+    assert_eq!(d1.sha256, sha_v1);
+    let weak_d1 = Arc::downgrade(&d1);
+    assert!(weak_d1.upgrade().is_some());
+
+    // 2. Install v2 at the same path and load it twice; both loads share one Arc.
+    let sha_v2 = dict::install("zh-dict", &bytes_v2).unwrap();
+    assert_ne!(sha_v1, sha_v2);
+    File::open(dict::path_of("zh-dict"))
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(2)))
+        .unwrap();
+    let d2a = dict::load("zh-dict").unwrap();
+    let d2b = dict::load("zh-dict").unwrap();
+    assert!(Arc::ptr_eq(&d2a, &d2b));
+    assert_eq!(d2a.sha256, sha_v2);
+    assert!(weak_d1.upgrade().is_some());
+
+    // Canonicalized equivalent path shares the same cached Arc.
+    let sub = dicts.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    dict::set_dir(sub.join(".."));
+    let d2_alias = dict::load("zh-dict").unwrap();
+    assert!(Arc::ptr_eq(&d2a, &d2_alias));
+    dict::set_dir(&dicts);
+
+    // 3. Dropping d1 must reclaim v1 immediately, even while continuing to hit d2.
+    drop(d1);
+    assert!(weak_d1.upgrade().is_none());
+    let d2c = dict::load("zh-dict").unwrap();
+    assert!(Arc::ptr_eq(&d2a, &d2c));
+    assert!(weak_d1.upgrade().is_none());
+
+    // 4. An external file replacement (mtime change without dict::install) also detaches d2.
+    let weak_d2 = Arc::downgrade(&d2a);
+    drop(d2b);
+    drop(d2_alias);
+    drop(d2c);
+    std::fs::write(dict::path_of("zh-dict"), &bytes_v1).unwrap();
+    File::open(dict::path_of("zh-dict"))
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(3)))
+        .unwrap();
+    let d3a = dict::load("zh-dict").unwrap();
+    let d3b = dict::load("zh-dict").unwrap();
+    assert!(Arc::ptr_eq(&d3a, &d3b));
+    assert_eq!(d3a.sha256, sha_v1);
+    drop(d2a);
+    assert!(weak_d2.upgrade().is_none());
+    let d3c = dict::load("zh-dict").unwrap();
+    assert!(Arc::ptr_eq(&d3a, &d3c));
+    assert!(weak_d2.upgrade().is_none());
 }

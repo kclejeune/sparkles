@@ -36,6 +36,7 @@
 use crate::DictError as Error;
 type Result<T> = std::result::Result<T, Error>;
 use sha2::Digest;
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1041,10 +1042,15 @@ fn hex(b: &[u8]) -> String {
 
 // ------------------------------------------------------------------- installed files
 
+struct CachedDict {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    dict: Arc<Dictionary>,
+    wrapper: Option<Arc<dyn Any + Send + Sync>>,
+}
+
 static DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
-#[allow(clippy::type_complexity)]
-static LOADED: Mutex<Vec<(PathBuf, std::time::SystemTime, Arc<Dictionary>)>> =
-    Mutex::new(Vec::new());
+static LOADED: Mutex<Vec<CachedDict>> = Mutex::new(Vec::new());
 
 /// Sets the directory of installed dictionaries for this process. Without it, the
 /// directory is `$SPARKLES_TEXT_DICTS`, or `data/text-dicts`.
@@ -1067,8 +1073,35 @@ pub fn path_of(name: &str) -> PathBuf {
     dir().join(format!("{name}.sdict"))
 }
 
-/// The installed dictionary of an analyzer (`ja-dict`, …), read once per file version.
-pub fn load(name: &str) -> Result<Arc<Dictionary>> {
+fn cache_key(path: &Path) -> PathBuf {
+    if let Some(name) = path.file_name() {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn detach_path(loaded: &mut Vec<CachedDict>, key: &Path, detached: &mut Vec<CachedDict>) {
+    let mut i = 0;
+    while i < loaded.len() {
+        if loaded[i].path == key {
+            detached.reserve(1);
+            detached.push(loaded.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn load_entry<T, F>(name: &str, extract: F) -> Result<T>
+where
+    F: FnOnce(&mut CachedDict) -> T,
+{
     let path = path_of(name);
     let modified = std::fs::metadata(&path)
         .and_then(|m| m.modified())
@@ -1078,21 +1111,63 @@ pub fn load(name: &str) -> Result<Arc<Dictionary>> {
                 path.display()
             ))
         })?;
-    let mut loaded = LOADED.lock().unwrap();
-    if let Some((_, _, d)) = loaded.iter().find(|(p, m, _)| *p == path && *m == modified) {
-        return Ok(d.clone());
-    }
-    let bytes = std::fs::read(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
-    let d = Arc::new(Dictionary::from_bytes(&bytes)?);
-    if Some(d.layout) != Layout::of(name) {
-        return Err(bad(format!(
-            "{} is not a dictionary for {name}",
-            path.display()
-        )));
-    }
-    loaded.retain(|(p, ..)| *p != path);
-    loaded.push((path, modified, d.clone()));
-    Ok(d)
+    let key = cache_key(&path);
+    let mut detached = Vec::new();
+    let result = {
+        let mut loaded = LOADED.lock().unwrap();
+        if let Some(entry) = loaded
+            .iter_mut()
+            .find(|e| e.path == key && e.modified == modified)
+        {
+            return Ok(extract(entry));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+        let dict = Arc::new(Dictionary::from_bytes(&bytes)?);
+        if Some(dict.layout) != Layout::of(name) {
+            return Err(bad(format!(
+                "{} is not a dictionary for {name}",
+                path.display()
+            )));
+        }
+        detach_path(&mut loaded, &key, &mut detached);
+        loaded.push(CachedDict {
+            path: key,
+            modified,
+            dict,
+            wrapper: None,
+        });
+        extract(loaded.last_mut().expect("just pushed"))
+    };
+    drop(detached);
+    Ok(result)
+}
+
+/// The installed dictionary of an analyzer (`ja-dict`, …), read once per file version.
+pub fn load(name: &str) -> Result<Arc<Dictionary>> {
+    load_entry(name, |entry| entry.dict.clone())
+}
+
+/// Loads the installed dictionary and caches a caller-provided wrapper on the same
+/// per-path cache entry so replacing the dictionary detaches both together.
+#[doc(hidden)]
+pub fn load_with_wrapper<T: Send + Sync + 'static>(
+    name: &str,
+    wrap: impl FnOnce(Arc<Dictionary>) -> Arc<T>,
+) -> Result<Arc<T>> {
+    let mut replaced_wrapper: Option<Arc<dyn Any + Send + Sync>> = None;
+    let result = load_entry(name, |entry| {
+        if let Some(existing) = entry.wrapper.as_ref()
+            && existing.as_ref().is::<T>()
+            && let Ok(typed) = Arc::downcast::<T>(existing.clone())
+        {
+            return typed;
+        }
+        let wrapped = wrap(entry.dict.clone());
+        replaced_wrapper = entry.wrapper.replace(wrapped.clone());
+        wrapped
+    });
+    drop(replaced_wrapper);
+    result
 }
 
 /// Writes a compiled dictionary as an analyzer's installed one, replacing any, and
@@ -1121,6 +1196,13 @@ pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
     tmp.as_file().sync_all()?;
     tmp.persist(&path).map_err(|e| Error::from(e.error))?;
     sync_dir(parent)?;
+    let key = cache_key(&path);
+    let mut detached = Vec::new();
+    {
+        let mut loaded = LOADED.lock().unwrap();
+        detach_path(&mut loaded, &key, &mut detached);
+    }
+    drop(detached);
     Ok(d.sha256)
 }
 

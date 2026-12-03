@@ -53,8 +53,6 @@ pub mod dict {
 
     pub use sparkles_text::dict::{FORMAT_VERSION, Layout, dir, path_of, set_dir};
 
-    static LOADED: parking_lot::Mutex<Vec<Arc<Dictionary>>> = parking_lot::Mutex::new(Vec::new());
-
     /// A compiled dictionary in memory.
     pub struct Dictionary {
         inner: Arc<sparkles_text::dict::Dictionary>,
@@ -94,33 +92,70 @@ pub mod dict {
 
     /// The installed dictionary of an analyzer (`ja-dict`, …), read once per file version.
     pub fn load(name: &str) -> Result<Arc<Dictionary>> {
-        let inner = sparkles_text::dict::load(name)?;
-        let mut stale = Vec::new();
-        let d = {
-            let mut loaded = LOADED.lock();
-            if let Some(d) = loaded.iter().find(|d| Arc::ptr_eq(&d.inner, &inner)) {
-                return Ok(d.clone());
-            }
-            let mut i = 0;
-            while i < loaded.len() {
-                if Arc::strong_count(&loaded[i].inner) <= 1 {
-                    stale.push(loaded.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-            let d = Arc::new(Dictionary::from_arc(inner));
-            loaded.push(d.clone());
-            d
-        };
-        drop(stale);
-        Ok(d)
+        Ok(sparkles_text::dict::load_with_wrapper(name, |inner| {
+            Arc::new(Dictionary::from_arc(inner))
+        })?)
     }
 
     /// Writes a compiled dictionary as an analyzer's installed one, replacing any, and
     /// returns its SHA-256.
     pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
         Ok(sparkles_text::dict::install(name, bytes)?)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                set_dir(&self.0);
+            }
+        }
+
+        #[test]
+        fn reload_releases_wrapper_and_inner_when_pinned_tokenizer_drops() {
+            let _restore = DirGuard(dir());
+            let tmp = tempfile::tempdir().unwrap();
+            let dicts = tmp.path().join("dicts");
+            set_dir(&dicts);
+
+            let source = tmp.path().join("dict.txt");
+            std::fs::write(&source, "研究 100\n生命 100\n").unwrap();
+            let bytes = compile(&source, Layout::Frequency).unwrap();
+
+            install("zh-dict", &bytes).unwrap();
+            File::open(path_of("zh-dict"))
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
+                .unwrap();
+
+            let old = load("zh-dict").unwrap();
+            let weak_old = Arc::downgrade(&old);
+            let old_inner = sparkles_text::dict::load("zh-dict").unwrap();
+            let weak_old_inner = Arc::downgrade(&old_inner);
+            drop(old);
+
+            // External replacement without install() exercises mtime-driven eviction.
+            std::fs::write(path_of("zh-dict"), &bytes).unwrap();
+            File::open(path_of("zh-dict"))
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(2)))
+                .unwrap();
+
+            let current = load("zh-dict").unwrap();
+            assert!(weak_old.upgrade().is_none());
+            assert!(weak_old_inner.upgrade().is_some());
+
+            drop(old_inner);
+            let hit = load("zh-dict").unwrap();
+            assert!(Arc::ptr_eq(&current, &hit));
+            assert!(weak_old.upgrade().is_none());
+            assert!(weak_old_inner.upgrade().is_none());
+        }
     }
 }
 

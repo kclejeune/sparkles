@@ -20,11 +20,12 @@ static LIMIT: AtomicU64 = AtomicU64::new(256 << 20);
 /// cache off.
 pub fn set_limit(bytes: u64) {
     LIMIT.store(bytes, Ordering::Relaxed);
-    let evicted = {
+    let mut detached = Vec::new();
+    {
         let mut c = CACHE.lock();
-        c.shrink(bytes)
-    };
-    drop(evicted);
+        c.shrink_into(bytes, &mut detached);
+    }
+    drop(detached);
 }
 
 struct Entry {
@@ -41,8 +42,7 @@ struct Cache {
 }
 
 impl Cache {
-    fn shrink(&mut self, limit: u64) -> Vec<Entry> {
-        let mut evicted = Vec::new();
+    fn shrink_into(&mut self, limit: u64, detached: &mut Vec<Entry>) {
         while self.bytes > limit {
             let Some(k) = self
                 .map
@@ -52,12 +52,12 @@ impl Cache {
             else {
                 break;
             };
+            detached.reserve(1);
             if let Some(e) = self.map.remove(&k) {
                 self.bytes -= e.bytes;
-                evicted.push(e);
+                detached.push(e);
             }
         }
-        evicted
     }
 }
 
@@ -78,7 +78,7 @@ pub fn get_owner<T: Send + Sync + 'static>(key: &str) -> Option<Arc<T>> {
         return None;
     }
     let value = Arc::downcast::<T>(entry.value.clone()).ok()?;
-    cache.tick += 1;
+    cache.tick = cache.tick.wrapping_add(1);
     entry.used = cache.tick;
     Some(value)
 }
@@ -102,11 +102,24 @@ fn put_entry(key: String, bytes: u64, value: Arc<dyn Any + Send + Sync>) {
     if bytes > limit {
         return;
     }
-    let (replaced, evicted) = {
+    let mut detached = Vec::new();
+    {
         let mut c = CACHE.lock();
-        c.tick += 1;
+        let limit = LIMIT.load(Ordering::Relaxed);
+        if bytes > limit {
+            return;
+        }
+        if c.map.contains_key(&key) {
+            detached.reserve(1);
+            if let Some(old) = c.map.remove(&key) {
+                c.bytes -= old.bytes;
+                detached.push(old);
+            }
+        }
+        c.shrink_into(limit - bytes, &mut detached);
+        c.tick = c.tick.wrapping_add(1);
         let tick = c.tick;
-        let replaced = c.map.insert(
+        c.map.insert(
             key,
             Entry {
                 value,
@@ -114,15 +127,9 @@ fn put_entry(key: String, bytes: u64, value: Arc<dyn Any + Send + Sync>) {
                 used: tick,
             },
         );
-        if let Some(old) = &replaced {
-            c.bytes -= old.bytes;
-        }
         c.bytes += bytes;
-        let evicted = c.shrink(limit);
-        (replaced, evicted)
-    };
-    drop(replaced);
-    drop(evicted);
+    }
+    drop(detached);
 }
 
 /// The bytes and the number of projections the cache holds.
@@ -133,11 +140,12 @@ pub fn stats() -> (u64, usize) {
 
 /// Drop every cached projection.
 pub fn clear() {
-    let entries = {
+    let mut entries = HashMap::new();
+    {
         let mut c = CACHE.lock();
         c.bytes = 0;
-        std::mem::take(&mut c.map)
-    };
+        std::mem::swap(&mut c.map, &mut entries);
+    }
     drop(entries);
 }
 
@@ -261,6 +269,16 @@ mod tests {
         // 4. Shrinking via set_limit must drop evicted owners outside the lock.
         set_limit(50);
 
+        // 5. Replacing an entry near u64::MAX must neither overflow nor drop under the lock.
+        clear();
+        set_limit(u64::MAX);
+        put_owner("large".into(), u64::MAX - 1, owner("max-large"));
+        put_owner("replace".into(), 1, owner("max-replaced"));
+        assert_eq!(stats(), (u64::MAX, 2));
+        put_owner("replace".into(), 2, owner("max-replacement"));
+        assert_eq!(stats(), (2, 1));
+        clear();
+
         assert_eq!(
             *observed.lock(),
             vec![
@@ -268,6 +286,9 @@ mod tests {
                 ("replaced", (200, 1)),
                 ("replacement", (150, 1)),
                 ("evicted-by-put", (0, 0)),
+                ("max-replaced", (2, 1)),
+                ("max-large", (2, 1)),
+                ("max-replacement", (0, 0)),
             ]
         );
     }
