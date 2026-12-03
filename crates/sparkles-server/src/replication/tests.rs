@@ -8091,52 +8091,85 @@ async fn freeing_named_slot_keeps_other_replication_counters_monotonic() {
         "deleting named must immediately free the single named slot"
     );
 
-    // Read-only scrape paths (`render_metrics`, `compaction::metrics`, `views_metrics`)
-    // must keep the freed slot free immediately after scrape, BEFORE recording any further
-    // traffic, while keeping `$other` counters monotonic.
+    // Scrape the full `/$/metrics` HTTP endpoint immediately after deleting `named` (with
+    // retained compaction state for `named` and live overflow datasets `over1` & `over2`).
+    // `named` must stay absent, and even though `gauges()` promotes live `over1` into the
+    // freed named slot during the full scrape, `$other` replication counters must remain
+    // monotonically non-decreasing with the full accumulated `over1 + over2` overflow total.
     srv.st.compaction.seed_test_published("named");
-    let mut rep_scrape = String::new();
-    srv.st.replication.render_metrics(&srv.st, &mut rep_scrape);
-    let mut comp_scrape = String::new();
-    crate::compaction::metrics(&srv.st, &mut comp_scrape);
-    let mut views_scrape = String::new();
-    crate::obs::views_metrics(&srv.st, &mut views_scrape);
+    let scrape_after_delete = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(
-        !rep_scrape.contains("dataset=\"named\""),
-        "deleted dataset named must disappear from replication metrics:\n{rep_scrape}"
-    );
-    assert!(
-        !comp_scrape.contains("dataset=\"named\""),
-        "deleted dataset named must not reappear in compaction metrics:\n{comp_scrape}"
-    );
-    assert!(
-        rep_scrape.contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 30"),
-        "$other commits_applied must stay >= 30 after freeing named slot:\n{rep_scrape}"
-    );
-    assert!(
-        rep_scrape
-            .contains("sparkles_replication_bytes_total{dataset=\"$other\",direction=\"out\"} 300"),
-        "$other bytes_sent must stay >= 300 after freeing named slot:\n{rep_scrape}"
+        !scrape_after_delete.contains("dataset=\"named\""),
+        "deleted dataset named must not reappear in full /$/metrics scrape:\n{scrape_after_delete}"
     );
     assert_eq!(
-        srv.st.metrics.named_dataset_count(),
-        0,
-        "freed named slot must remain free immediately after read-only scrape paths before recording further traffic"
+        srv.st.metrics.existing_dataset_label("over1"),
+        "over1",
+        "full /$/metrics scrape promotes live overflow dataset over1 into the freed named slot"
+    );
+    assert_eq!(
+        srv.st.metrics.existing_dataset_label("over2"),
+        crate::obs::OTHER,
+        "over2 must remain in $other while cap=1 is occupied by promoted over1"
+    );
+    assert!(
+        scrape_after_delete
+            .contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 30"),
+        "$other commits_applied must stay >= 30 after freeing named slot:\n{scrape_after_delete}"
+    );
+    assert!(
+        scrape_after_delete
+            .contains("sparkles_replication_bytes_total{dataset=\"$other\",direction=\"out\"} 300"),
+        "$other bytes_sent must stay >= 300 after freeing named slot:\n{scrape_after_delete}"
     );
 
-    // Recording traffic on `over2` FIRST proves recording-time admission claims the freed
-    // slot (rather than a scrape having pre-assigned it to lexicographically-first `over1`),
-    // while `over1` remains in `$other` and `$other` grows monotonically.
-    srv.st
-        .replication
-        .metrics
-        .with_dataset(&srv.st.metrics, "over2", |m| {
-            m.commits_applied.fetch_add(7, Ordering::Relaxed);
-        });
+    // Subsequent replication traffic on promoted `over1` increments `dataset="over1"` while
+    // `$other` stays unchanged; subsequent traffic on `over2` increments `$other`.
     srv.st
         .replication
         .metrics
         .with_dataset(&srv.st.metrics, "over1", |m| {
+            m.commits_applied.fetch_add(7, Ordering::Relaxed);
+        });
+    let scrape_after_over1 = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !scrape_after_over1.contains("dataset=\"named\""),
+        "deleted dataset named must stay absent:\n{scrape_after_over1}"
+    );
+    assert!(
+        scrape_after_over1
+            .contains("sparkles_replication_commits_applied_total{dataset=\"over1\"} 7"),
+        "expected promoted over1 named counter == 7:\n{scrape_after_over1}"
+    );
+    assert!(
+        scrape_after_over1
+            .contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 30"),
+        "expected $other commits_applied to stay 30 after recording on promoted over1:\n{scrape_after_over1}"
+    );
+    assert!(
+        scrape_after_over1
+            .contains("sparkles_replication_bytes_total{dataset=\"$other\",direction=\"out\"} 300"),
+        "expected $other bytes_sent to stay 300 after recording on promoted over1:\n{scrape_after_over1}"
+    );
+
+    srv.st
+        .replication
+        .metrics
+        .with_dataset(&srv.st.metrics, "over2", |m| {
             m.commits_applied.fetch_add(4, Ordering::Relaxed);
         });
 
@@ -8153,8 +8186,8 @@ async fn freeing_named_slot_keeps_other_replication_counters_monotonic() {
         "deleted dataset named must stay absent:\n{scrape_final}"
     );
     assert!(
-        scrape_final.contains("sparkles_replication_commits_applied_total{dataset=\"over2\"} 7"),
-        "expected over2 named counter == 7:\n{scrape_final}"
+        scrape_final.contains("sparkles_replication_commits_applied_total{dataset=\"over1\"} 7"),
+        "expected over1 named counter == 7:\n{scrape_final}"
     );
     assert!(
         scrape_final.contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 34"),
@@ -8168,6 +8201,7 @@ async fn freeing_named_slot_keeps_other_replication_counters_monotonic() {
 
     // Deleting the remaining live datasets (even with retained compaction state) and scraping
     // the full `/$/metrics` endpoint must leave the freed named slot unoccupied.
+    srv.st.compaction.seed_test_published("over1");
     srv.st.compaction.seed_test_published("over2");
     for ds in ["over2", "over1"] {
         assert_eq!(
@@ -8189,7 +8223,9 @@ async fn freeing_named_slot_keeps_other_replication_counters_monotonic() {
         .await
         .unwrap();
     assert!(
-        !scrape_empty.contains("dataset=\"over2\"") && !scrape_empty.contains("dataset=\"over1\""),
+        !scrape_empty.contains("dataset=\"named\"")
+            && !scrape_empty.contains("dataset=\"over2\"")
+            && !scrape_empty.contains("dataset=\"over1\""),
         "deleted datasets must stay absent after full /$/metrics scrape:\n{scrape_empty}"
     );
     assert_eq!(

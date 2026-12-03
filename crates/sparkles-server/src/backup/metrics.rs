@@ -368,11 +368,19 @@ pub fn render(st: &AppState, out: &mut String) {
         "gauge",
         "Time of the last successful backup of a dataset into a repository (Unix seconds).",
     );
-    for ((ds, r), t) in &m.last_success {
+    let mut last_success: BTreeMap<(String, String), f64> = BTreeMap::new();
+    for ((ds, r), &t) in &m.last_success {
+        let ds_label = st.metrics.existing_dataset_label(ds);
+        last_success
+            .entry((ds_label, r.clone()))
+            .and_modify(|prev| *prev = prev.max(t))
+            .or_insert(t);
+    }
+    for ((ds, r), t) in &last_success {
         let _ = writeln!(
             o,
             "sparkles_backup_last_success_timestamp_seconds{{dataset=\"{}\",repository=\"{}\"}} {t:.3}",
-            esc(&st.metrics.existing_dataset_label(ds)),
+            esc(ds),
             esc(r)
         );
     }
@@ -498,6 +506,108 @@ mod tests {
         assert!(
             o.contains("sparkles_backup_last_success_timestamp_seconds{dataset=\"ds\",repository=\"local\"}"),
             "{o}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_datasets_merge_backup_last_success_timestamp_into_single_other_sample() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = AppState::new(
+            dir.path(),
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        st.metrics = crate::obs::Metrics::new(true, 4);
+        st.backup = Some(std::sync::Arc::new(
+            crate::backup::BackupState::new(dir.path(), None, 2).unwrap(),
+        ));
+        let st = std::sync::Arc::new(st);
+        st.create("alpha", crate::state::DbType::Mem).unwrap();
+        st.create("beta", crate::state::DbType::Mem).unwrap();
+        assert_eq!(st.metrics.dataset_label(Some("alpha")), "alpha");
+        assert_eq!(st.metrics.dataset_label(Some("beta")), "beta");
+        assert_eq!(st.metrics.named_dataset_count(), 2);
+
+        let m = &st.backup.as_ref().unwrap().metrics;
+        for ds in ["alpha", "beta"] {
+            let ok = Outcome {
+                uploaded: 64,
+                blobs_uploaded: 1,
+                dataset: Some(ds.into()),
+                ..Default::default()
+            };
+            m.operation(
+                4,
+                "local",
+                Operation::Create,
+                Ok(&ok),
+                Duration::from_millis(50),
+            );
+        }
+        // Assign strictly larger timestamp to lexicographically earlier `alpha` so
+        // merging must take `max` rather than keeping the last iterated entry.
+        {
+            let mut inner = m.inner.lock();
+            inner
+                .last_success
+                .insert(("alpha".into(), "local".into()), 1_700_000_200.500);
+            inner
+                .last_success
+                .insert(("beta".into(), "local".into()), 1_700_000_100.250);
+        }
+
+        assert!(st.delete("alpha").unwrap());
+        assert!(st.delete("beta").unwrap());
+        assert_eq!(st.metrics.named_dataset_count(), 0);
+
+        st.set_phase(crate::obs::Phase::Ready);
+        let app = crate::http::router(st.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/$/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+
+        assert!(
+            !body.contains("dataset=\"alpha\"") && !body.contains("dataset=\"beta\""),
+            "deleted dataset labels must not reappear in /$/metrics:\n{body}"
+        );
+        let matching: Vec<&str> = body
+            .lines()
+            .filter(|line| {
+                line.starts_with(
+                    "sparkles_backup_last_success_timestamp_seconds{dataset=\"$other\",repository=\"local\"} ",
+                )
+            })
+            .collect();
+        assert_eq!(
+            matching,
+            vec![
+                "sparkles_backup_last_success_timestamp_seconds{dataset=\"$other\",repository=\"local\"} 1700000200.500"
+            ],
+            "expected exactly one merged $other timestamp sample with max value:\n{body}"
+        );
+        assert_eq!(
+            st.metrics.named_dataset_count(),
+            0,
+            "scraping retained backup timestamps must not re-allocate deleted dataset slots"
         );
     }
 }
