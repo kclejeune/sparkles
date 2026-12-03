@@ -30,9 +30,23 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 use crate::state::AppState;
 
+#[cfg(not(sparkles_ui_built))]
+const PLACEHOLDER_INDEX_HTML: &[u8] = b"<!doctype html><title>Sparkles</title><p>The UI has not been built. Run <code>pnpm -C ui install &amp;&amp; pnpm -C ui build</code> and rebuild the server.</p>";
+
+#[cfg(sparkles_ui_built)]
 #[derive(rust_embed::RustEmbed)]
 #[folder = "$CARGO_MANIFEST_DIR/../../ui/build"]
 struct Assets;
+
+#[cfg(sparkles_ui_built)]
+fn embedded_asset(path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+    Assets::get(path).map(|f| f.data)
+}
+
+#[cfg(not(sparkles_ui_built))]
+fn embedded_asset(path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+    (path == "index.html").then_some(std::borrow::Cow::Borrowed(PLACEHOLDER_INDEX_HTML))
+}
 
 /// The directory the UI is read from instead of the embedded build
 /// (`SPARKLES_UI_DIR`), read once.
@@ -50,7 +64,7 @@ fn ui_dir() -> Option<&'static std::path::Path> {
 fn asset(path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
     match ui_dir() {
         Some(dir) => read_under(dir, path).map(std::borrow::Cow::Owned),
-        None => Assets::get(path).map(|f| f.data),
+        None => embedded_asset(path),
     }
 }
 
@@ -269,19 +283,31 @@ pub async fn serve(
 }
 
 /// An embedded web worker script, if the UI build has one.
-#[cfg(test)]
+#[cfg(all(test, sparkles_ui_built))]
 pub(crate) fn worker_asset() -> Option<String> {
     Assets::iter()
         .find(|p| p.starts_with("_app/immutable/workers/") && p.ends_with(".js"))
         .map(|p| p.into_owned())
 }
 
+/// An embedded web worker script, if the UI build has one.
+#[cfg(all(test, not(sparkles_ui_built)))]
+pub(crate) fn worker_asset() -> Option<String> {
+    None
+}
+
 /// An embedded asset with a brotli sibling, if the UI build has one.
-#[cfg(test)]
+#[cfg(all(test, sparkles_ui_built))]
 pub(crate) fn precompressed_asset() -> Option<String> {
     Assets::iter()
         .find(|p| Assets::get(&format!("{p}.br")).is_some())
         .map(|p| p.into_owned())
+}
+
+/// An embedded asset with a brotli sibling, if the UI build has one.
+#[cfg(all(test, not(sparkles_ui_built)))]
+pub(crate) fn precompressed_asset() -> Option<String> {
+    None
 }
 
 #[cfg(test)]
