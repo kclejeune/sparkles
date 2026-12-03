@@ -148,14 +148,64 @@ enum ResourcePoll {
 }
 
 #[cfg(test)]
-pub(crate) type WatchHeadCaptureHook = Box<dyn Fn(&str, u64) + Send + Sync>;
+pub(crate) type WatchHeadCaptureHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
 
 #[cfg(test)]
-pub(crate) static AFTER_WATCH_HEAD_CAPTURE: parking_lot::Mutex<Option<WatchHeadCaptureHook>> =
-    parking_lot::Mutex::new(None);
+static AFTER_WATCH_HEAD_CAPTURE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<(uuid::Uuid, String), WatchHeadCaptureHook>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(test)]
-pub(crate) static FAIL_NEXT_WATCH_QUERY: AtomicBool = AtomicBool::new(false);
+pub(crate) struct WatchHeadCaptureGuard {
+    key: (uuid::Uuid, String),
+}
+
+#[cfg(test)]
+impl Drop for WatchHeadCaptureGuard {
+    fn drop(&mut self) {
+        AFTER_WATCH_HEAD_CAPTURE.lock().remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_after_watch_head_capture(
+    dataset_id: uuid::Uuid,
+    uri: impl Into<String>,
+    hook: impl Fn(&str, u64) + Send + Sync + 'static,
+) -> WatchHeadCaptureGuard {
+    let key = (dataset_id, uri.into());
+    AFTER_WATCH_HEAD_CAPTURE
+        .lock()
+        .insert(key.clone(), Arc::new(hook));
+    WatchHeadCaptureGuard { key }
+}
+
+#[cfg(test)]
+static FAIL_NEXT_WATCH_QUERY: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<(uuid::Uuid, String)>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(test)]
+pub(crate) struct FailNextWatchQueryGuard {
+    key: (uuid::Uuid, String),
+}
+
+#[cfg(test)]
+impl Drop for FailNextWatchQueryGuard {
+    fn drop(&mut self) {
+        FAIL_NEXT_WATCH_QUERY.lock().remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_fail_next_watch_query(
+    dataset_id: uuid::Uuid,
+    query: impl Into<String>,
+) -> FailNextWatchQueryGuard {
+    let key = (dataset_id, query.into());
+    FAIL_NEXT_WATCH_QUERY.lock().insert(key.clone());
+    FailNextWatchQueryGuard { key }
+}
 
 fn cancelled_or_expired(deadline: Instant, cancel: &Arc<AtomicBool>) -> bool {
     cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
@@ -179,6 +229,7 @@ fn head_commit_bounded(
 
 /// Check whether ANY caller-visible quad on `ds` changed between commits `from` and `to`.
 fn caller_visible_dataset_changed(
+    server: &McpServer,
     ds: &crate::state::Dataset,
     p: &Principal,
     from: u64,
@@ -216,8 +267,11 @@ fn caller_visible_dataset_changed(
     if cancelled_or_expired(deadline, cancel) {
         return VisibilityDiff::Failed;
     }
-    // Exact caller-visible diff fallback (handles evidence visibility and state-dependent
-    // triple protections where raw `changes()` is refused).
+    let Some(prep) = server.prepare_watch_control(p, deadline, cancel) else {
+        return VisibilityDiff::Failed;
+    };
+    // Exact caller-visible diff fallback under controlled mask preparation (handles
+    // evidence visibility and state-dependent triple protections where `changes()` is refused).
     let d_opts = DiffOptions {
         graph: None,
         max_quads: 1,
@@ -227,25 +281,30 @@ fn caller_visible_dataset_changed(
         graphs,
         terms: None,
     };
-    match ds.store.diff(&At::Commit(from), &At::Commit(to), &d_opts) {
+    match ds
+        .store
+        .diff_controlled(&At::Commit(from), &At::Commit(to), &d_opts, &prep)
+    {
         Ok(d) if d.added > 0 || d.removed > 0 => VisibilityDiff::Changed,
         Ok(_) => VisibilityDiff::Unchanged,
-        Err(sparkles::Error::BudgetExceeded(_)) => VisibilityDiff::Changed,
-        Err(sparkles::Error::HistoryGone(_)) => VisibilityDiff::HistoryUnavailable,
+        Err(sparkles::Error::HistoryGone(_) | sparkles::Error::BudgetExceeded(_)) => {
+            VisibilityDiff::HistoryUnavailable
+        }
         Err(_) => VisibilityDiff::Failed,
     }
 }
 
-/// Check whether `target` graph had any caller-visible change between `from` and `to`.
+/// Check whether `target` graph had any caller-visible change between commits `range.0` and `range.1`.
 fn caller_visible_graph_changed(
+    server: &McpServer,
     ds: &crate::state::Dataset,
     p: &Principal,
     target: &oxrdf::GraphName,
-    from: u64,
-    to: u64,
+    range: (u64, u64),
     deadline: Instant,
     cancel: &Arc<AtomicBool>,
 ) -> VisibilityDiff {
+    let (from, to) = range;
     if cancelled_or_expired(deadline, cancel) {
         return VisibilityDiff::Failed;
     }
@@ -280,8 +339,13 @@ fn caller_visible_graph_changed(
     if cancelled_or_expired(deadline, cancel) {
         return VisibilityDiff::Failed;
     }
-    // Exact bounded caller-visible diff for `target` (handles evidence visibility and
-    // state-dependent triple protections without sample truncation).
+    let Some(prep) = server.prepare_watch_control(p, deadline, cancel) else {
+        return VisibilityDiff::Failed;
+    };
+    // Exact bounded caller-visible diff for `target` under controlled mask preparation.
+    // A sort-buffer `BudgetExceeded` on cross-generation state comparison is inconclusive
+    // (two unchanged visible quads can hit `max_quads: 1`), so fall through to pinned
+    // streaming fingerprint comparison before notifying (r3 P2.6).
     let d_opts = DiffOptions {
         graph: Some(target.clone()),
         max_quads: 1,
@@ -291,11 +355,15 @@ fn caller_visible_graph_changed(
         graphs,
         terms: None,
     };
-    match ds.store.diff(&At::Commit(from), &At::Commit(to), &d_opts) {
+    match ds
+        .store
+        .diff_controlled(&At::Commit(from), &At::Commit(to), &d_opts, &prep)
+    {
         Ok(d) if d.added > 0 || d.removed > 0 => VisibilityDiff::Changed,
         Ok(_) => VisibilityDiff::Unchanged,
-        Err(sparkles::Error::BudgetExceeded(_)) => VisibilityDiff::Changed,
-        Err(sparkles::Error::HistoryGone(_)) => VisibilityDiff::HistoryUnavailable,
+        Err(sparkles::Error::HistoryGone(_) | sparkles::Error::BudgetExceeded(_)) => {
+            VisibilityDiff::HistoryUnavailable
+        }
         Err(_) => VisibilityDiff::Failed,
     }
 }
@@ -307,16 +375,17 @@ fn quad_mentions_entity(q: &oxrdf::Quad, entity: &oxrdf::NamedNode) -> bool {
 }
 
 /// Check whether `entity` (in subject, predicate, or object position) had any
-/// caller-visible change between `from` and `to`.
+/// caller-visible change between commits `range.0` and `range.1`.
 fn caller_visible_entity_changed(
+    server: &McpServer,
     ds: &crate::state::Dataset,
     p: &Principal,
     entity: &oxrdf::NamedNode,
-    from: u64,
-    to: u64,
+    range: (u64, u64),
     deadline: Instant,
     cancel: &Arc<AtomicBool>,
 ) -> VisibilityDiff {
+    let (from, to) = range;
     if cancelled_or_expired(deadline, cancel) {
         return VisibilityDiff::Failed;
     }
@@ -351,8 +420,12 @@ fn caller_visible_entity_changed(
     if cancelled_or_expired(deadline, cancel) {
         return VisibilityDiff::Failed;
     }
-    // Exact bounded caller-visible diff across all graphs (handles evidence visibility
-    // and state-dependent triple protections, including predicate matches).
+    let Some(prep) = server.prepare_watch_control(p, deadline, cancel) else {
+        return VisibilityDiff::Failed;
+    };
+    // Exact bounded caller-visible diff across all graphs under controlled mask
+    // preparation (handles evidence visibility and state-dependent triple protections,
+    // including predicate matches).
     let d_opts = DiffOptions {
         graph: None,
         max_quads: 100_000,
@@ -362,7 +435,10 @@ fn caller_visible_entity_changed(
         graphs,
         terms: None,
     };
-    match ds.store.diff(&At::Commit(from), &At::Commit(to), &d_opts) {
+    match ds
+        .store
+        .diff_controlled(&At::Commit(from), &At::Commit(to), &d_opts, &prep)
+    {
         Ok(d) if d.iter().any(|(_, q)| quad_mentions_entity(&q, entity)) => VisibilityDiff::Changed,
         Ok(_) => VisibilityDiff::Unchanged,
         Err(sparkles::Error::HistoryGone(_) | sparkles::Error::BudgetExceeded(_)) => {
@@ -418,24 +494,17 @@ impl McpServer {
         Some(hash(&names))
     }
 
-    /// Prepare a caller-scoped read-only view pinned to exact `commit` under the
-    /// watcher's deadline, cancellation, and memory controls.
-    fn prepare_watch_view_at(
+    /// Prepare a controlled [`sparkles::access::Preparation`] under the watcher's memory,
+    /// pool, deadline, and cancellation controls.
+    fn prepare_watch_control(
         &self,
-        ds: &crate::state::Dataset,
         p: &Principal,
-        commit: u64,
         deadline: Instant,
         cancel: &Arc<AtomicBool>,
-    ) -> Option<sparkles::access::PreparedView> {
+    ) -> Option<sparkles::access::Preparation> {
         if cancelled_or_expired(deadline, cancel) {
             return None;
         }
-        let hopts = HistoryOptions {
-            cancel: Some(cancel.clone()),
-            deadline: Some(deadline),
-        };
-        let (snap, _) = ds.store.snapshot_at(&At::Commit(commit), &hopts).ok()?;
         let mut call = Call {
             arrived: Instant::now(),
             cancel: cancel.clone(),
@@ -456,16 +525,39 @@ impl McpServer {
             deadline: Some(deadline),
             ..Default::default()
         };
-        let controlled = prep.checked_for_query(&opts).ok()?;
+        prep.checked_for_query(&opts).ok()
+    }
+
+    /// Prepare a caller-scoped read-only view pinned to exact `commit` under the
+    /// watcher's deadline, cancellation, and memory controls.
+    fn prepare_watch_view_at(
+        &self,
+        ds: &crate::state::Dataset,
+        p: &Principal,
+        commit: u64,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<sparkles::access::PreparedView> {
+        if cancelled_or_expired(deadline, cancel) {
+            return None;
+        }
+        let hopts = HistoryOptions {
+            cancel: Some(cancel.clone()),
+            deadline: Some(deadline),
+        };
+        let (snap, _) = ds.store.snapshot_at(&At::Commit(commit), &hopts).ok()?;
+        let controlled = self.prepare_watch_control(p, deadline, cancel)?;
         let all = sparkles::access::GraphAccess::all();
         let policy = p.view(&ds.name, Endpoint::Query);
         let access = policy.as_deref().unwrap_or(&all);
         access.masked_controlled_read_only(&snap, &controlled).ok()
     }
 
-    /// Controlled, streaming hash of an eligible stored query pinned to `commit`.
+    /// Controlled, streaming hash of an eligible stored query pinned to `commit`, using
+    /// the same dataset query defaults, reasoning mode (materialized inference overlay or
+    /// demand derivation), bindings, and caller access policy as `resources/read` (r3 P2.1).
     /// Never truncates unordered results at MCP page limits, never calls `rows()`, and
-    /// checks cancellation and deadline on every decoded chunk (r2 P2.2 & P2.3).
+    /// checks cancellation and deadline on every decoded chunk.
     fn stored_query_fingerprint_at(
         &self,
         ds: &crate::state::Dataset,
@@ -476,48 +568,81 @@ impl McpServer {
         cancel: &Arc<AtomicBool>,
     ) -> Option<u64> {
         #[cfg(test)]
-        if FAIL_NEXT_WATCH_QUERY.swap(false, Ordering::AcqRel) {
+        if FAIL_NEXT_WATCH_QUERY
+            .lock()
+            .remove(&(ds.store.owner_dataset_id(), tool.query.clone()))
+        {
             return None;
         }
         if cancelled_or_expired(deadline, cancel) {
             return None;
         }
-        let view = self.prepare_watch_view_at(ds, p, commit, deadline, cancel)?;
+        let hopts = HistoryOptions {
+            cancel: Some(cancel.clone()),
+            deadline: Some(deadline),
+        };
+        let (snap, _) = ds.store.snapshot_at(&At::Commit(commit), &hopts).ok()?;
+        let mut call = Call {
+            arrived: Instant::now(),
+            cancel: cancel.clone(),
+            request_id: "watch-stored-query".into(),
+            principal: p.clone(),
+            headers: None,
+            held: None,
+            grant: None,
+            preparation: None,
+            stored_writes: None,
+        };
+        self.prepare_call(&mut call).ok()?;
+        let tools = super::tools::Tools {
+            server: self,
+            call: &call,
+        };
         let prefix_map = super::tools::dataset_prefixes(ds);
         let bindings = tool
             .stored
             .definition
             .bind(&BTreeMap::new(), &prefix_map)
             .ok()?;
-        let mut parse_opts = sparkles::sparql::QueryOptions {
-            prefixes: prefix_map.into_iter().collect(),
-            list_bindings: bindings.lists,
-            max_memory_bytes: self.cfg().query_memory_bytes,
-            pool: self.state.catalog.pool().cloned(),
-            cancel: Some(cancel.clone()),
-            deadline: Some(deadline),
-            ..Default::default()
-        };
-        let (parsed, _) =
-            sparkles::sparql::parse_query_for(&tool.stored.definition.query, &parse_opts).ok()?;
-        parse_opts.list_bindings.clear();
-        parse_opts.initial_bindings = bindings.initial;
-        let mut res = sparkles::sparql::execute_source(
-            view.read_source(),
-            &ds.store,
-            &parsed,
-            &parse_opts,
-            0.0,
+        let mode = super::tools::Tools::reasoning_mode(ds, None).ok()?;
+        let reasoning = mode.reads_inferences() && ds.read_reasoning().is_some();
+        let pv: Vec<(String, String)> = prefix_map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let parsed = sparkles::sparql::parse_query_listed(
+            &tool.stored.definition.query,
+            None,
+            &pv,
+            &bindings.lists,
         )
         .ok()?;
+        let mut opts = tools
+            .query_options(&ds.name, Endpoint::Query, reasoning, deadline, &prefix_map)
+            .ok()?;
+        tools.apply_demand(ds, mode, None, None, &mut opts).ok()?;
+        opts.initial_bindings = bindings.initial;
+        if opts.pool.is_none() {
+            opts.pool = self.state.catalog.pool().cloned();
+        }
+        let prep = call.preparation.as_ref()?;
+        let controlled = prep.checked_for_query(&opts).ok()?;
+        let all = sparkles::access::GraphAccess::all();
+        let policy = opts.graphs.take();
+        let access = policy.as_deref().unwrap_or(&all);
+        let view = access
+            .masked_controlled_read_only(&snap, &controlled)
+            .ok()?;
+        let mut res =
+            sparkles::sparql::execute_source(view.read_source(), &ds.store, &parsed, &opts, 0.0)
+                .ok()?;
+        let derived = res.reasoning().and_then(|a| a.header());
         let ordered = tool.has_top_level_order();
         match res.kind {
-            sparkles::sparql::QueryKind::Ask => Some(hash(&("ask", res.boolean))),
+            sparkles::sparql::QueryKind::Ask => Some(hash(&("ask", res.boolean, derived))),
             sparkles::sparql::QueryKind::Select => {
-                if ordered {
-                    sparkles::sparql::select_star_order(&tool.stored.definition.query, &mut res)
-                        .ok()?;
-                }
+                sparkles::sparql::select_star_order(&tool.stored.definition.query, &mut res)
+                    .ok()?;
                 let vars: Vec<String> = res.variables().to_vec();
                 let len = res.len();
                 const CHUNK: usize = 256;
@@ -526,6 +651,7 @@ impl McpServer {
                     "select-ordered".hash(&mut h);
                     vars.hash(&mut h);
                     len.hash(&mut h);
+                    derived.hash(&mut h);
                     let mut start = 0usize;
                     while start < len {
                         if cancelled_or_expired(deadline, cancel) {
@@ -576,7 +702,14 @@ impl McpServer {
                         }
                         start = end;
                     }
-                    Some(hash(&("select-unordered", vars, count, xor_acc, sum_acc)))
+                    Some(hash(&(
+                        "select-unordered",
+                        vars,
+                        count,
+                        xor_acc,
+                        sum_acc,
+                        derived,
+                    )))
                 }
             }
             sparkles::sparql::QueryKind::Construct | sparkles::sparql::QueryKind::Describe => {
@@ -596,7 +729,7 @@ impl McpServer {
                     xor_acc ^= rh;
                     sum_acc = sum_acc.wrapping_add(rh.wrapping_mul(0x9e37_79b9_7f4a_7c15));
                 }
-                Some(hash(&("graph", count, xor_acc, sum_acc)))
+                Some(hash(&("graph", count, xor_acc, sum_acc, derived)))
             }
         }
     }
@@ -698,8 +831,14 @@ impl McpServer {
                     return ResourcePoll::TransientError;
                 };
                 #[cfg(test)]
-                if let Some(hook) = AFTER_WATCH_HEAD_CAPTURE.lock().as_ref() {
-                    hook(uri, head);
+                {
+                    let hook = AFTER_WATCH_HEAD_CAPTURE
+                        .lock()
+                        .get(&(ds.store.owner_dataset_id(), uri.to_string()))
+                        .cloned();
+                    if let Some(hook) = hook {
+                        hook(uri, head);
+                    }
                 }
                 if let Some(c) = *cursor
                     && c.instance == instance
@@ -710,7 +849,13 @@ impl McpServer {
                 let (next_fp, next_rev) = match *cursor {
                     Some(c) if c.instance == instance && head > c.commit => {
                         match caller_visible_graph_changed(
-                            &ds, p, &target, c.commit, head, deadline, cancel,
+                            self,
+                            &ds,
+                            p,
+                            &target,
+                            (c.commit, head),
+                            deadline,
+                            cancel,
                         ) {
                             VisibilityDiff::Changed => {
                                 // Pin fingerprint strictly to `head` (r2 P2.4); on transient
@@ -772,8 +917,14 @@ impl McpServer {
                     return ResourcePoll::TransientError;
                 };
                 #[cfg(test)]
-                if let Some(hook) = AFTER_WATCH_HEAD_CAPTURE.lock().as_ref() {
-                    hook(uri, head);
+                {
+                    let hook = AFTER_WATCH_HEAD_CAPTURE
+                        .lock()
+                        .get(&(ds.store.owner_dataset_id(), uri.to_string()))
+                        .cloned();
+                    if let Some(hook) = hook {
+                        hook(uri, head);
+                    }
                 }
                 if let Some(c) = *cursor
                     && c.instance == instance
@@ -784,7 +935,13 @@ impl McpServer {
                 let (next_fp, next_rev) = match *cursor {
                     Some(c) if c.instance == instance && head > c.commit => {
                         match caller_visible_entity_changed(
-                            &ds, p, &entity, c.commit, head, deadline, cancel,
+                            self,
+                            &ds,
+                            p,
+                            &entity,
+                            (c.commit, head),
+                            deadline,
+                            cancel,
                         ) {
                             VisibilityDiff::Changed => {
                                 let Some(fp) = self
@@ -868,8 +1025,11 @@ impl McpServer {
                     && c.instance == instance
                     && c.extra == Some(ver)
                     && head > c.commit
+                    && ds.read_reasoning().is_none()
                 {
-                    match caller_visible_dataset_changed(&ds, p, c.commit, head, deadline, cancel) {
+                    match caller_visible_dataset_changed(
+                        self, &ds, p, c.commit, head, deadline, cancel,
+                    ) {
                         VisibilityDiff::Unchanged => {
                             *cursor = Some(DataCursor { commit: head, ..c });
                             return ResourcePoll::State(c.state);

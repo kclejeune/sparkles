@@ -38,7 +38,7 @@ impl QueueBinding {
         let id = self.id;
         let creator = self.creator.clone();
         let queue = self.queue.clone();
-        sparkles::guard::PublishHook::new(move || {
+        sparkles::guard::PublishHook::branch_metadata(move || {
             let Some((live_name, live_scratch)) = main.store.branch_name_and_scratch_by_id(id)?
             else {
                 return Err(sparkles::Error::PreconditionFailed(format!(
@@ -122,10 +122,12 @@ fn principal_slug(p: &Principal) -> String {
 
 /// Compute the queue branch name for `(agent, by_role, suffix)` (staying within the
 /// 64-byte branch name limit and matching `proposals.{agent}.*` grants). Role-matched
-/// queues always carry a stable hash suffix derived from the full `Principal::id()` so
-/// principals with colliding normalized labels or shared labels across auth kinds never
-/// contend for one branch.
-fn queue_branch_name(p: &Principal, agent: &str, by_role: bool, suffix: &str) -> String {
+/// queues always carry the full 12-hex-digit SHA-256 suffix derived from `Principal::id()`
+/// so principals with colliding normalized labels or shared labels across auth kinds never
+/// contend for one branch. For longer role names (up to 39 bytes), the trailing kind tag
+/// compacts to a single letter (`u` for `updates`, `i` for `inbox`) rather than shortening
+/// the 12-hex principal hash.
+pub(crate) fn queue_branch_name(p: &Principal, agent: &str, by_role: bool, suffix: &str) -> String {
     if !by_role {
         return format!("proposals.{agent}.{suffix}");
     }
@@ -142,11 +144,25 @@ fn queue_branch_name(p: &Principal, agent: &str, by_role: bool, suffix: &str) ->
             }
         }
     }
-    let fallback = format!("proposals.{agent}.p{hash}.{suffix}");
-    if fallback.len() <= 64 && sparkles::branch::valid_name(&fallback) {
-        return fallback;
+    let compact_p = format!("proposals.{agent}.p{hash}.{suffix}");
+    if compact_p.len() <= 64 && sparkles::branch::valid_name(&compact_p) {
+        return compact_p;
     }
-    format!("proposals.{agent}.p{}.{suffix}", &hash[..8])
+    let compact = format!("proposals.{agent}.{hash}.{suffix}");
+    if compact.len() <= 64 && sparkles::branch::valid_name(&compact) {
+        return compact;
+    }
+    let short_suffix = match suffix {
+        "updates" => "u",
+        "inbox" => "i",
+        other => &other[..other.len().min(1)],
+    };
+    let short_tag = format!("proposals.{agent}.{hash}.{short_suffix}");
+    if short_tag.len() <= 64 && sparkles::branch::valid_name(&short_tag) {
+        return short_tag;
+    }
+    // Never truncate the 12-hex principal hash; callers reject names that fail `valid_name`.
+    compact
 }
 
 /// The branch of an agent's held conversation facts (user-matched default name).

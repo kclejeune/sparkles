@@ -749,7 +749,8 @@ impl Tools<'_> {
             let expected_source_name = source.clone();
             let check_main = target == MAIN;
             let check_restricted = restricted;
-            o.write.before_publish = Some(sparkles::guard::PublishHook::new(move || {
+            let prev = o.write.before_publish.take();
+            let hook = sparkles::guard::PublishHook::branch_metadata(move || {
                 let Some((live_name, scratch)) =
                     check_ds.store.branch_name_and_scratch_by_id(source_id)?
                 else {
@@ -804,11 +805,21 @@ impl Tools<'_> {
                     }
                 }
                 #[cfg(test)]
-                if let Some(hook) = BEFORE_MERGE_PUBLISH.lock().as_ref() {
-                    hook(&check_ds, source_id);
+                {
+                    let hook = BEFORE_MERGE_PUBLISH
+                        .lock()
+                        .get(&(check_ds.store.owner_dataset_id(), source_id))
+                        .cloned();
+                    if let Some(hook) = hook {
+                        hook(&check_ds, source_id);
+                    }
                 }
                 Ok(())
-            }));
+            });
+            o.write.before_publish = Some(match prev {
+                Some(prev) => sparkles::guard::PublishHook::compose(prev, hook),
+                None => hook,
+            });
         }
         o.write.message = self.commit_message(a.message.as_deref())?;
         o.write.author = crate::http::author(&p);
@@ -1163,7 +1174,7 @@ fn writes_some_graph(p: &Principal, q: &str) -> bool {
 }
 
 /// The definitions of the branch tools.
-pub(super) fn tool_defs(cfg: &McpConfig) -> Vec<ToolDef> {
+pub(crate) fn tool_defs(cfg: &McpConfig) -> Vec<ToolDef> {
     let branch_item = json!({"type":"object","required":["name","created","lastChange","ahead","behind","protected","scratch"],"properties":{
         "name":{"type":"string"},"head":{"type":["integer","null"]},
         "created":{"type":"string"},"lastChange":{"type":"string"},
@@ -1217,7 +1228,7 @@ pub(super) fn tool_defs(cfg: &McpConfig) -> Vec<ToolDef> {
             input: json!({"type":"object","additionalProperties":false,"required":["name","to"],"properties":{
                 "dataset": ds(),
                 "name": {"type":"string","description":"The scratch branch to hand off"},
-                "to": {"type":"array","maxItems":MAX_HANDOFF_RECIPIENTS,"items":{"type":"string","minLength":1,"maxLength":200,"pattern":"^(local|anonymous|(user|token|oidc|proxy):([^\\s\\u0000-\\u001f\\u007f-\\u009f]|[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f]))$"},"description":"Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to share the scratch branch with (replaces the current handoff list). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 length limit (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`."},
+                "to": {"type":"array","maxItems":MAX_HANDOFF_RECIPIENTS,"items":{"type":"string","minLength":1,"maxLength":200,"pattern":sparkles::branch::PRINCIPAL_ID_PATTERN},"description":"Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to share the scratch branch with (replaces the current handoff list). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 length limit (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`."},
                 "note": {"type":"string","maxLength":1024,"description":"Optional handoff note recorded on the branch"},
                 "keep": {"type":"boolean","description":"Optional keep flag to protect the branch from scratch expiry while awaiting review"}}}),
             output: Some(
@@ -1300,12 +1311,36 @@ pub(crate) static AFTER_RECHECK: parking_lot::Mutex<Option<BeforeExpiry>> =
     parking_lot::Mutex::new(None);
 
 /// A test's step right before a restricted or main-targeting merge publishes its commit,
-/// used to test concurrent handoff revocation deterministically.
+/// scoped to a specific `(dataset_id, source_id)` so parallel tests never interfere.
 #[cfg(test)]
-pub(crate) type BeforeMergePublish = Box<dyn Fn(&Dataset, uuid::Uuid) + Send>;
+pub(crate) type BeforeMergePublish = Arc<dyn Fn(&Dataset, uuid::Uuid) + Send + Sync>;
 #[cfg(test)]
-pub(crate) static BEFORE_MERGE_PUBLISH: parking_lot::Mutex<Option<BeforeMergePublish>> =
-    parking_lot::Mutex::new(None);
+static BEFORE_MERGE_PUBLISH: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<(uuid::Uuid, uuid::Uuid), BeforeMergePublish>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) struct BeforeMergePublishGuard {
+    key: (uuid::Uuid, uuid::Uuid),
+}
+
+#[cfg(test)]
+impl Drop for BeforeMergePublishGuard {
+    fn drop(&mut self) {
+        BEFORE_MERGE_PUBLISH.lock().remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_before_merge_publish(
+    dataset_id: uuid::Uuid,
+    source_id: uuid::Uuid,
+    hook: impl Fn(&Dataset, uuid::Uuid) + Send + Sync + 'static,
+) -> BeforeMergePublishGuard {
+    let key = (dataset_id, source_id);
+    BEFORE_MERGE_PUBLISH.lock().insert(key, Arc::new(hook));
+    BeforeMergePublishGuard { key }
+}
 
 /// Scratch branches the expiry deleted.
 static EXPIRED: AtomicU64 = AtomicU64::new(0);

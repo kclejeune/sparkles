@@ -192,6 +192,14 @@ pub struct Scratch {
 /// Most principals a single scratch branch may be handed off to (C33).
 pub const MAX_HANDOFF_RECIPIENTS: usize = 16;
 
+/// ECMA-262 JSON Schema / OpenAPI regex pattern matching [`is_valid_principal_id`]'s
+/// canonical principal ID format and boundary character class.
+///
+/// The boundary class excludes exactly Unicode `White_Space` and C0/C1 control
+/// characters (`char::is_whitespace() || char::is_control()` in Rust), avoiding
+/// ECMAScript `\s`'s inclusion of U+FEFF (which Rust `str::trim()` preserves).
+pub const PRINCIPAL_ID_PATTERN: &str = r"^(local|anonymous|(user|token|oidc|proxy):([^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]|[^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000][^\u0000-\u001f\u007f-\u009f]*[^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]))$";
+
 /// Canonical `Principal::id` validation for scratch-branch handoff recipients.
 ///
 /// Accepts `"local"`, `"anonymous"`, or `"<kind>:<identity>"` where `<kind>` is one of

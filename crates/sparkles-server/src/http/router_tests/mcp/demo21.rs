@@ -2518,48 +2518,74 @@ graphs = ["{g_pub}"]
             .unwrap();
     }
 
-    // (3) r2 P1.2 (Side B): revocation arriving AFTER the publish hook enters
-    // `metadata_publish_gate.read()` and checks membership MUST block until the merge
-    // finishes publishing, so revocation never completes before a merge that still commits.
-    let revoked_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen_head_after_revoke = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // (3) r2 P1.2 & r3 P3.3 (Side B): revocation arriving AFTER the publish hook enters
+    // `metadata_publish_gate.read()` and checks membership MUST block before entering
+    // the table-save path (`update_branch_scratch_id` closure) until the merge finishes
+    // publishing. We observe `entered_table_save` and lock-free `snapshot().commit` directly
+    // inside the table-save closure (plus `branch_name_and_scratch_by_id` directly on `table`)
+    // rather than relying on `branch_info()`'s writer-blocked head read.
+    let entered_table_save = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_snap_in_save = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let side_b_handle: std::sync::Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>> =
         std::sync::Arc::new(parking_lot::Mutex::new(None));
-    {
+    let _merge_hook_guard = {
         let ds_for_hook = ds.clone();
-        let revoked_done_hook = revoked_done.clone();
-        let seen_head_hook = seen_head_after_revoke.clone();
+        let entered_hook = entered_table_save.clone();
+        let snap_hook = seen_snap_in_save.clone();
         let handle_slot = side_b_handle.clone();
-        *crate::mcp::branches::BEFORE_MERGE_PUBLISH.lock() = Some(Box::new(move |_, sid| {
-            let ds_rev = ds_for_hook.clone();
-            let done_flag = revoked_done_hook.clone();
-            let head_out = seen_head_hook.clone();
-            let h = std::thread::spawn(move || {
-                ds_rev
-                    .store
-                    .update_branch_scratch_id("scratch-rev", sid, None, |sc| {
-                        if let Some(s) = sc.as_mut() {
-                            s.shared_with.clear();
-                        }
-                        Ok(())
-                    })
-                    .unwrap();
-                head_out.store(
-                    ds_rev.store.head_commit().seq,
-                    std::sync::atomic::Ordering::Release,
+        crate::mcp::branches::install_before_merge_publish(
+            ds.store.owner_dataset_id(),
+            src_id,
+            move |_, sid| {
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let ds_rev = ds_for_hook.clone();
+                let entered = entered_hook.clone();
+                let snap_out = snap_hook.clone();
+                let h = std::thread::spawn(move || {
+                    let _ = started_tx.send(());
+                    ds_rev
+                        .store
+                        .update_branch_scratch_id("scratch-rev", sid, None, |sc| {
+                            // Runs strictly AFTER `metadata_publish_gate.write()` is acquired
+                            // and BEFORE `branch_info` readback. `snapshot()` is a lock-free
+                            // atomic load of `current` (never blocks on `writer`).
+                            snap_out.store(
+                                ds_rev.store.snapshot().commit,
+                                std::sync::atomic::Ordering::Release,
+                            );
+                            entered.store(true, std::sync::atomic::Ordering::Release);
+                            if let Some(s) = sc.as_mut() {
+                                s.shared_with.clear();
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                });
+                *handle_slot.lock() = Some(h);
+                started_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("revoker thread should start");
+                // Give the revoker thread time to hit `metadata_publish_gate.write()`.
+                // It MUST NOT enter the table-save closure or clear `shared_with` while
+                // the merge holds `metadata_publish_gate.read()`.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert!(
+                    !entered_hook.load(std::sync::atomic::Ordering::Acquire),
+                    "concurrent revocation must block on metadata_publish_gate before entering table save"
                 );
-                done_flag.store(true, std::sync::atomic::Ordering::Release);
-            });
-            *handle_slot.lock() = Some(h);
-            // Give the revoker thread time to hit `metadata_publish_gate.write()`; it MUST
-            // stay blocked until this merge completes publication and drops the read guard.
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            assert!(
-                !revoked_done_hook.load(std::sync::atomic::Ordering::Acquire),
-                "concurrent revocation must block on metadata_publish_gate while merge publishes"
-            );
-        }));
-    }
+                let live_scratch = ds_for_hook
+                    .store
+                    .branch_name_and_scratch_by_id(sid)
+                    .unwrap()
+                    .and_then(|(_, sc)| sc)
+                    .expect("scratch mark must still exist");
+                assert!(
+                    live_scratch.allows_participant("user:reviewer"),
+                    "sharedWith must remain intact in branch table until merge publishes"
+                );
+            },
+        )
+    };
     let side_b_res = tool(
         &s.app,
         "merge_branch",
@@ -2572,7 +2598,7 @@ graphs = ["{g_pub}"]
         &[("authorization", &b("reviewer"))],
     )
     .await;
-    *crate::mcp::branches::BEFORE_MERGE_PUBLISH.lock() = None;
+    drop(_merge_hook_guard);
     if let Some(h) = side_b_handle.lock().take() {
         h.join().expect("side B revoker thread should finish");
     }
@@ -2581,13 +2607,13 @@ graphs = ["{g_pub}"]
         "merge that entered publish gate before revocation must commit cleanly: {side_b_res}"
     );
     assert!(
-        revoked_done.load(std::sync::atomic::Ordering::Acquire),
-        "revoker must complete once merge releases publish gate"
+        entered_table_save.load(std::sync::atomic::Ordering::Acquire),
+        "revoker must enter table save once merge releases publish gate"
     );
     assert_eq!(
-        seen_head_after_revoke.load(std::sync::atomic::Ordering::Acquire),
+        seen_snap_in_save.load(std::sync::atomic::Ordering::Acquire),
         head_before + 1,
-        "revoker must strictly observe the committed merge head"
+        "lock-free snapshot observed inside table save must already reflect committed merge head"
     );
 }
 
@@ -3827,8 +3853,16 @@ async fn demo21_r3_p2_2_stored_query_eligibility_failure_preservation_and_unorde
             "SELECT REDUCED ?s WHERE { GRAPH <urn:x-sparkles:demo:agent-memory:graph:entities> { ?s <urn:p> ?o } }",
         ),
         (
-            "ok_ordered_slice",
+            "bad_tied_order_slice",
+            "SELECT ?s WHERE { GRAPH <urn:x-sparkles:demo:agent-memory:graph:entities> { ?s <urn:p> ?rank } } ORDER BY ?rank LIMIT 1",
+        ),
+        (
+            "bad_ordered_slice",
             "SELECT ?s WHERE { GRAPH <urn:x-sparkles:demo:agent-memory:graph:entities> { ?s <urn:p> ?o } } ORDER BY ?s LIMIT 5",
+        ),
+        (
+            "ok_ordered_full",
+            "SELECT ?s WHERE { GRAPH <urn:x-sparkles:demo:agent-memory:graph:entities> { ?s <urn:p> ?o } } ORDER BY ?s",
         ),
         (
             "ok_unordered_large",
@@ -3846,8 +3880,15 @@ async fn demo21_r3_p2_2_stored_query_eligibility_failure_preservation_and_unorde
         assert!(put.status.is_success(), "{name}: {}", put.text());
     }
 
-    // Ineligible queries are refused by resources/read, while ordered slice + unordered full pass.
-    for bad in ["bad_group_concat", "bad_unordered_slice", "bad_reduced"] {
+    // Ineligible queries (including tied/ordered slices) are refused by resources/read,
+    // while un-sliced ordered + unordered full queries pass (r3 P2.2).
+    for bad in [
+        "bad_group_concat",
+        "bad_unordered_slice",
+        "bad_tied_order_slice",
+        "bad_ordered_slice",
+        "bad_reduced",
+    ] {
         let r = modern(
             &s.app,
             "resources/read",
@@ -3861,14 +3902,18 @@ async fn demo21_r3_p2_2_stored_query_eligibility_failure_preservation_and_unorde
             r.rpc()
         );
     }
-    let ok_slice = modern(
+    let ok_ordered = modern(
         &s.app,
         "resources/read",
-        json!({"uri": format!("sparkles://{DS}/queries/ok_ordered_slice/results")}),
+        json!({"uri": format!("sparkles://{DS}/queries/ok_ordered_full/results")}),
         &[("authorization", &b("public-agent"))],
     )
     .await;
-    assert!(ok_slice.rpc().get("error").is_none(), "{}", ok_slice.rpc());
+    assert!(
+        ok_ordered.rpc().get("error").is_none(),
+        "{}",
+        ok_ordered.rpc()
+    );
 
     // Watch `ok_unordered_large` (120 rows > default maxRows 100) as restricted `public-agent`.
     let mcp = McpServer::new(
@@ -3907,11 +3952,11 @@ async fn demo21_r3_p2_2_stored_query_eligibility_failure_preservation_and_unorde
         },
     );
 
-    // 1. Force a transient evaluation failure on the next poll after a hidden-only commit
-    //    (and even if a visible commit happened, failure must preserve last good state):
-    //    write a hidden triple, then bump the query version to force re-evaluation, inject
-    //    one transient failure, then allow the next poll to succeed on the unchanged result!
-    crate::mcp::notify::FAIL_NEXT_WATCH_QUERY.store(true, std::sync::atomic::Ordering::Release);
+    // 1. Force a transient evaluation failure scoped to THIS dataset + query (r3 P2.7).
+    let _fail_guard_1 = crate::mcp::notify::install_fail_next_watch_query(
+        ds.store.owner_dataset_id(),
+        "ok_unordered_large",
+    );
     // Re-put the exact same query (same content, version bumps -> forces evaluation path).
     let reput = http_json(
         &s,
@@ -3926,14 +3971,11 @@ async fn demo21_r3_p2_2_stored_query_eligibility_failure_preservation_and_unorde
     )
     .await;
     assert!(reput.status.is_success(), "{}", reput.text());
-    // Wait a couple ticks: first tick hits FAIL_NEXT_WATCH_QUERY (preserves previous state),
-    // second tick re-evaluates all 120 rows; version changed so that's expected only if version
-    // is in state hash — instead test unchanged version + forced transient failure!
     let _ = tokio::time::timeout(Duration::from_millis(150), watcher.next()).await;
+    drop(_fail_guard_1);
 
-    // Now test strictly unchanged query version: inject a hidden-only commit AND fail one
-    // evaluation when re-evaluated -> must emit ZERO notifications on both the failed tick
-    // and the subsequent successful unchanged tick!
+    // Now test strictly unchanged query version: inject a hidden-only commit -> must emit
+    // ZERO notifications!
     sparkles::sparql::update::update(
         &ds.store,
         &format!("INSERT DATA {{ GRAPH <{G_ACCEPTED_RES}> {{ <urn:sec:x> <urn:p> \"h\" }} }}"),
@@ -3946,11 +3988,13 @@ async fn demo21_r3_p2_2_stored_query_eligibility_failure_preservation_and_unorde
         "hidden-only commit must not notify unordered >100-row stored query: {hidden_evt:?}"
     );
 
-    // Trigger a genuine re-evaluation (by adding and removing a visible triple in one commit
-    // or a no-op visible toggle across two commits -> net result identical!) with a transient
-    // failure on the first poll, then verify the retry computes the EXACT same 120-row
-    // multiset hash and emits ZERO spurious notifications!
-    crate::mcp::notify::FAIL_NEXT_WATCH_QUERY.store(true, std::sync::atomic::Ordering::Release);
+    // Trigger a genuine re-evaluation with a scoped transient failure on the first poll,
+    // then verify the retry computes the EXACT same 120-row multiset hash and emits ZERO
+    // spurious notifications!
+    let _fail_guard_2 = crate::mcp::notify::install_fail_next_watch_query(
+        ds.store.owner_dataset_id(),
+        "ok_unordered_large",
+    );
     sparkles::sparql::update::update(
         &ds.store,
         "INSERT DATA { GRAPH <urn:x-sparkles:demo:agent-memory:graph:entities> { <urn:tmp:a> <urn:other> \"1\" } }",
@@ -3962,7 +4006,7 @@ async fn demo21_r3_p2_2_stored_query_eligibility_failure_preservation_and_unorde
         spurious.is_err(),
         "transient evaluation failure followed by unchanged 120-row multiset retry must not emit spurious update: {spurious:?}"
     );
-    crate::mcp::notify::FAIL_NEXT_WATCH_QUERY.store(false, std::sync::atomic::Ordering::Release);
+    drop(_fail_guard_2);
 }
 
 /// r2 P2.3: An admitted `subscriptions/listen` HTTP request blocked on a held dataset
@@ -4090,19 +4134,21 @@ async fn demo21_r3_p2_4_pinned_fingerprint_survives_interleaved_writer_and_histo
     let ds_interleave = ds.clone();
     let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let injected_hook = injected.clone();
-    *crate::mcp::notify::AFTER_WATCH_HEAD_CAPTURE.lock() = Some(Box::new(move |u, captured| {
-        if u == "sparkles://pin/graphs/default"
-            && !injected_hook.swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            assert_eq!(captured, 1);
-            sparkles::sparql::update::update(
-                &ds_interleave.store,
-                "INSERT DATA { <urn:e:2> <urn:p> \"interleaved-visible\" }",
-                &Default::default(),
-            )
-            .unwrap();
-        }
-    }));
+    let _head_hook_guard = crate::mcp::notify::install_after_watch_head_capture(
+        ds.store.owner_dataset_id(),
+        uri.clone(),
+        move |_, captured| {
+            if !injected_hook.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                assert_eq!(captured, 1);
+                sparkles::sparql::update::update(
+                    &ds_interleave.store,
+                    "INSERT DATA { <urn:e:2> <urn:p> \"interleaved-visible\" }",
+                    &Default::default(),
+                )
+                .unwrap();
+            }
+        },
+    );
 
     let mut watcher = mcp.watcher(
         Principal::local(),
@@ -4112,7 +4158,7 @@ async fn demo21_r3_p2_4_pinned_fingerprint_survives_interleaved_writer_and_histo
             uris: vec![uri.clone()],
         },
     );
-    *crate::mcp::notify::AFTER_WATCH_HEAD_CAPTURE.lock() = None;
+    drop(_head_hook_guard);
     assert!(
         injected.load(std::sync::atomic::Ordering::Acquire),
         "interleaved commit hook should have fired"
@@ -4490,11 +4536,60 @@ async fn demo21_r3_p3_1_format_param_and_byte_exact_restricted_query_resource() 
     );
 }
 
-/// r2 P3.2: Runtime principal-ID validation and OpenAPI/MCP schemas agree on rejecting
-/// spaces-only identities, leading/trailing whitespace in `<identity>`, and C1 controls,
-/// and document normalization and the 200-byte UTF-8 length bound.
+/// r2 P3.2 & r3 P3.2: Runtime principal-ID validation and OpenAPI/MCP schemas agree
+/// across every Unicode scalar value (including U+FEFF, C0/C1 controls, and all Unicode
+/// `White_Space` characters), and document normalization and the 200-byte UTF-8 bound.
 #[test]
 fn demo21_r3_p3_2_recipient_schema_matches_runtime_validator() {
+    fn ecma_to_rust_regex(ecma: &str) -> regex::Regex {
+        let mut out = String::with_capacity(ecma.len() + 32);
+        let bytes = ecma.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 5 < bytes.len() && bytes[i + 1] == b'u' {
+                out.push_str("\\u{");
+                out.push_str(&ecma[i + 2..i + 6]);
+                out.push('}');
+                i += 6;
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        regex::Regex::new(&out).expect("translated schema pattern must compile")
+    }
+
+    let spec = crate::openapi::build("test");
+    let openapi_pats = [
+        &spec["components"]["schemas"]["BranchPatch"]["properties"]["sharedWith"],
+        &spec["components"]["schemas"]["Branch"]["properties"]["scratch"]["properties"]["sharedWith"],
+    ];
+    let mut compiled = Vec::new();
+    for path in openapi_pats {
+        let pat = path["items"]["pattern"].as_str().unwrap();
+        assert_eq!(pat, sparkles::branch::PRINCIPAL_ID_PATTERN);
+        assert!(
+            !pat.contains("\\s"),
+            "ECMA \\s includes U+FEFF and diverges from Rust trim(): {pat}"
+        );
+        compiled.push(ecma_to_rust_regex(pat));
+        let desc = path["description"].as_str().unwrap();
+        assert!(
+            desc.contains("200") && desc.contains("UTF-8") && desc.contains("trim"),
+            "OpenAPI sharedWith description must document trimming and 200-byte UTF-8 limit: {desc}"
+        );
+    }
+    // Also exercise the MCP `handoff_branch` schema pattern directly.
+    let handoff_tool = crate::mcp::branches::tool_defs(&McpConfig::default())
+        .into_iter()
+        .find(|t| t.name == "handoff_branch")
+        .expect("handoff_branch tool must exist");
+    let mcp_pat = handoff_tool.input["properties"]["to"]["items"]["pattern"]
+        .as_str()
+        .unwrap();
+    assert_eq!(mcp_pat, sparkles::branch::PRINCIPAL_ID_PATTERN);
+    compiled.push(ecma_to_rust_regex(mcp_pat));
+
     for bad in [
         "user:   ",
         "user: alice",
@@ -4504,32 +4599,333 @@ fn demo21_r3_p3_2_recipient_schema_matches_runtime_validator() {
         "proxy:\u{009f}name",
         "user:\u{0000}nul",
         "user:\u{007f}del",
+        "user:\u{00a0}nbsp",
+        "user:\u{3000}ideographic",
     ] {
         assert!(
             !sparkles::branch::is_valid_principal_id(bad),
             "runtime must reject {bad:?}"
         );
+        for re in &compiled {
+            assert!(!re.is_match(bad), "schema regex must reject {bad:?}");
+        }
     }
-    assert!(sparkles::branch::is_valid_principal_id("user:a"));
-    assert!(sparkles::branch::is_valid_principal_id("proxy:Jane Doe"));
-    assert!(sparkles::branch::is_valid_principal_id("local"));
-    assert!(sparkles::branch::is_valid_principal_id("anonymous"));
-
-    // Verify OpenAPI schemas and MCP handoff tool schema carry the aligned regex & docs.
-    let spec = crate::openapi::build("test");
-    for path in [
-        &spec["components"]["schemas"]["BranchPatch"]["properties"]["sharedWith"],
-        &spec["components"]["schemas"]["Branch"]["properties"]["scratch"]["properties"]["sharedWith"],
+    for good in [
+        "user:a",
+        "proxy:Jane Doe",
+        "local",
+        "anonymous",
+        "user:\u{feff}alice",
+        "user:alice\u{feff}",
     ] {
-        let pat = path["items"]["pattern"].as_str().unwrap();
         assert!(
-            pat.contains("\\u007f-\\u009f") && pat.contains("\\s"),
-            "OpenAPI sharedWith regex must exclude whitespace-only/edge spaces and C1 controls: {pat}"
+            sparkles::branch::is_valid_principal_id(good),
+            "runtime must accept {good:?}"
         );
-        let desc = path["description"].as_str().unwrap();
-        assert!(
-            desc.contains("200") && desc.contains("UTF-8") && desc.contains("trim"),
-            "OpenAPI sharedWith description must document trimming and 200-byte UTF-8 limit: {desc}"
+        for re in &compiled {
+            assert!(re.is_match(good), "schema regex must accept {good:?}");
+        }
+    }
+
+    // Exhaustively verify boundary and interior acceptance against `is_valid_principal_id`
+    // across all 1,114,112 Unicode scalar values!
+    let re = &compiled[0];
+    for code in 0u32..=0x10FFFF {
+        let Some(c) = char::from_u32(code) else {
+            continue;
+        };
+        let single = format!("user:{c}");
+        assert_eq!(
+            re.is_match(&single),
+            sparkles::branch::is_valid_principal_id(&single),
+            "single-char mismatch at U+{code:04X}"
+        );
+        let leading = format!("user:{c}a");
+        assert_eq!(
+            re.is_match(&leading),
+            sparkles::branch::is_valid_principal_id(&leading),
+            "leading-char mismatch at U+{code:04X}"
+        );
+        let interior = format!("user:a{c}b");
+        assert_eq!(
+            re.is_match(&interior),
+            sparkles::branch::is_valid_principal_id(&interior),
+            "interior-char mismatch at U+{code:04X}"
         );
     }
+}
+
+/// r3 P2.1: Stored-results watches execute with dataset query defaults and configured
+/// reasoning (including materialized default-graph inference overlays), matching
+/// `resources/read` when an entailment appears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demo21_r4_p2_1_stored_ask_watch_uses_materialized_inference_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let state = Arc::new(st);
+    let ds = state.attach("infwatch", DbType::Persistent, None).unwrap();
+    let app = crate::http::router(state.clone());
+    // Seed only the RDFS subclass axiom (no instance yet), and enable materialized RDFS
+    // reasoning so the default graph overlays materialized inferences.
+    sparkles::sparql::update::update(
+        &ds.store,
+        "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         INSERT DATA { <urn:Sub> rdfs:subClassOf <urn:Super> . }",
+        &Default::default(),
+    )
+    .unwrap();
+    let reason1 = send(
+        &app,
+        axum::http::Request::post("/$/reason/infwatch")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"profile":"rdfs"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert!(reason1.status.is_success(), "{}", reason1.text());
+    let wait_reason = |st: Arc<AppState>, id: String| async move {
+        for _ in 0..400 {
+            if let Some(t) = st.tasks.lock().iter().find(|t| t.id == id).cloned()
+                && t.state != "running"
+                && t.state != "queued"
+            {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("reasoning task {id} did not finish");
+    };
+    let t1 = wait_reason(
+        state.clone(),
+        reason1.json()["id"].as_str().unwrap().to_string(),
+    )
+    .await;
+    assert_eq!(t1.state, "done", "{t1:?}");
+
+    // Register a stored ASK over the default graph checking the entailed type `<urn:Super>`.
+    let put = send(
+        &app,
+        axum::http::Request::put("/$/queries/infwatch/has_super")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "query": "ASK { <urn:x> a <urn:Super> }",
+                    "mcp": true
+                }))
+                .unwrap(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(put.status.is_success(), "{}", put.text());
+
+    let uri = "sparkles://infwatch/queries/has_super/results".to_string();
+    let before = modern(&app, "resources/read", json!({"uri": uri}), &[]).await;
+    let before_json: J = serde_json::from_str(
+        before.rpc()["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(before_json["boolean"], false, "{before_json}");
+
+    let mcp = McpServer::new(
+        state.clone(),
+        McpConfig {
+            watch_interval: Duration::from_millis(25),
+            ..McpConfig::default()
+        },
+    );
+    let mut watcher = mcp.watcher(
+        Principal::local(),
+        &Watch {
+            tools: false,
+            resources: false,
+            uris: vec![uri.clone()],
+        },
+    );
+
+    // Assert `<urn:x> a <urn:Sub>` (still not directly `<urn:Super>`), then materialize
+    // RDFS inferences so `<urn:x> a <urn:Super>` appears ONLY in the materialized overlay.
+    sparkles::sparql::update::update(
+        &ds.store,
+        "INSERT DATA { <urn:x> a <urn:Sub> . }",
+        &Default::default(),
+    )
+    .unwrap();
+    let reason2 = send(
+        &app,
+        axum::http::Request::post("/$/reason/infwatch")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"profile":"rdfs"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert!(reason2.status.is_success(), "{}", reason2.text());
+    let t2 = wait_reason(
+        state.clone(),
+        reason2.json()["id"].as_str().unwrap().to_string(),
+    )
+    .await;
+    assert_eq!(t2.state, "done", "{t2:?}");
+
+    let evt = tokio::time::timeout(Duration::from_secs(3), watcher.next())
+        .await
+        .expect("watcher must emit notification when entailed ASK result becomes true");
+    assert_eq!(
+        evt,
+        Change::Updated(uri.clone()),
+        "expected stored-query resource notification: {evt:?}"
+    );
+    let after = modern(&app, "resources/read", json!({"uri": uri}), &[]).await;
+    let after_json: J = serde_json::from_str(
+        after.rpc()["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after_json["boolean"], true, "{after_json}");
+}
+
+/// r3 P2.6: A restricted graph watch with >= 2 visible quads under evidence visibility
+/// must not emit a spurious notification after a hidden-only write + compaction triggers
+/// cross-generation state comparison (`BudgetExceeded` on `max_quads: 1`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demo21_r4_p2_6_restricted_graph_watch_ignores_hidden_only_change_after_compaction() {
+    let s = demo_server(vec!["--mcp-allow-update", "--mcp-profile", "all"]);
+    configure_evidence_from_manifest(&s).await;
+    let ds = s.state.get(DS).unwrap();
+
+    // Seed two visible quads in `G_ENTITIES` so cross-generation `compare_states` hits
+    // `max_quads: 1` while sorting the unchanged visible quads.
+    sparkles::sparql::update::update(
+        &ds.store,
+        &format!(
+            "INSERT DATA {{ GRAPH <{G_ENTITIES}> {{ <urn:e:vis1> <urn:p> \"1\" . <urn:e:vis2> <urn:p> \"2\" . }} }}"
+        ),
+        &Default::default(),
+    )
+    .unwrap();
+
+    let mcp = McpServer::new(
+        s.state.clone(),
+        McpConfig {
+            watch_interval: Duration::from_millis(25),
+            ..McpConfig::default()
+        },
+    );
+    let pub_grants = s
+        .state
+        .auth
+        .as_ref()
+        .unwrap()
+        .policy()
+        .identity_grants(&Identity {
+            kind: AuthKind::User,
+            name: "public-agent".into(),
+            display_name: None,
+            groups: Vec::new(),
+        })
+        .unwrap();
+    let pub_principal = Principal::new(
+        AuthKind::User,
+        "public-agent",
+        Scheme::Basic,
+        Access::of(pub_grants),
+    );
+    let uri = format!("sparkles://{DS}/graphs/{}", pct_encode(G_ENTITIES));
+    let mut watcher = mcp.watcher(
+        pub_principal,
+        &Watch {
+            tools: false,
+            resources: false,
+            uris: vec![uri.clone()],
+        },
+    );
+
+    // Write ONLY to an unmanaged hidden graph outside `public-agent`'s read grants, then
+    // compact at the newer head so the watcher compares across generations with 2 unchanged
+    // visible quads in `G_ENTITIES`.
+    sparkles::sparql::update::update(
+        &ds.store,
+        "INSERT DATA { GRAPH <urn:x-sparkles:demo:agent-memory:graph:hidden-private> { <urn:sec:only> <urn:p> \"hidden\" } }",
+        &Default::default(),
+    )
+    .unwrap();
+    ds.store.compact().unwrap();
+
+    let evt = tokio::time::timeout(Duration::from_millis(200), watcher.next()).await;
+    assert!(
+        evt.is_err(),
+        "hidden-only write + compaction must not emit a spurious graph watch notification: {evt:?}"
+    );
+}
+
+/// r3 P3.1: Role-matched approval-queue branch names must always keep all 12 hex digits
+/// of the principal hash within the 64-byte branch limit, never falling back to 8 digits.
+#[test]
+fn demo21_r4_p3_1_long_role_queue_names_keep_12_hex_digits() {
+    let p_a = Principal::new(
+        AuthKind::User,
+        "agent-alpha",
+        Scheme::Basic,
+        Access::of(crate::auth::Grants::default()),
+    );
+    let p_b = Principal::new(
+        AuthKind::Token,
+        "agent-alpha",
+        Scheme::Bearer,
+        Access::of(crate::auth::Grants::default()),
+    );
+
+    for role_len in [10usize, 32, 33, 35, 39] {
+        let role = "r".repeat(role_len);
+        for suffix in ["updates", "inbox"] {
+            let a = crate::mcp::memory::policy::queue_branch_name(&p_a, &role, true, suffix);
+            let b = crate::mcp::memory::policy::queue_branch_name(&p_b, &role, true, suffix);
+            assert!(
+                a.len() <= 64 && sparkles::branch::valid_name(&a),
+                "role_len={role_len} suffix={suffix}: invalid name {a:?} (len={})",
+                a.len()
+            );
+            assert!(
+                a.starts_with(&format!("proposals.{role}.")),
+                "must match proposals.{{role}}.* grant: {a:?}"
+            );
+            assert_ne!(
+                a, b,
+                "distinct principals must not collide for role_len={role_len}"
+            );
+            // Verify the hash component carries all 12 lowercase hex digits.
+            let rest = a.strip_prefix(&format!("proposals.{role}.")).unwrap();
+            let mid = rest.split('.').next().unwrap();
+            let hex_part = mid
+                .rsplit_once('-')
+                .map(|(_, h)| h)
+                .unwrap_or_else(|| mid.strip_prefix('p').unwrap_or(mid));
+            assert_eq!(
+                hex_part.len(),
+                12,
+                "role_len={role_len} suffix={suffix}: expected 12 hex digits in {a:?}, got {hex_part:?}"
+            );
+            assert!(
+                hex_part
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "expected lowercase hex in {a:?}"
+            );
+        }
+    }
+
+    // Beyond 39 bytes, a 12-hex name under `proposals.{role}.*` cannot fit in 64 bytes:
+    // it must refuse via `valid_name` rather than silently truncating to 8 hex digits.
+    let too_long_role = "r".repeat(40);
+    let too_long =
+        crate::mcp::memory::policy::queue_branch_name(&p_a, &too_long_role, true, "updates");
+    assert!(
+        !sparkles::branch::valid_name(&too_long),
+        "40-byte role must fail valid_name instead of truncating hash below 12 hex digits: {too_long:?}"
+    );
 }

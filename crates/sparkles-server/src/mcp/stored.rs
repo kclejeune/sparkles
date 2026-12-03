@@ -590,18 +590,6 @@ fn is_deterministic_query(q: &spargebra::Query) -> bool {
     }
 }
 
-fn pattern_has_order(mut pattern: &spargebra::algebra::GraphPattern) -> bool {
-    loop {
-        match pattern {
-            spargebra::algebra::GraphPattern::OrderBy { .. } => return true,
-            spargebra::algebra::GraphPattern::Project { inner, .. }
-            | spargebra::algebra::GraphPattern::Distinct { inner }
-            | spargebra::algebra::GraphPattern::Reduced { inner } => pattern = inner.as_ref(),
-            _ => return false,
-        }
-    }
-}
-
 fn query_has_top_level_order(q: &spargebra::Query) -> bool {
     let spargebra::Query::Select { pattern, .. } = q else {
         return false;
@@ -623,7 +611,10 @@ fn is_deterministic_pattern(p: &spargebra::algebra::GraphPattern) -> bool {
     use spargebra::algebra::GraphPattern as GP;
     match p {
         GP::Bgp { .. } | GP::Path { .. } | GP::Values { .. } => true,
-        GP::Service { .. } | GP::Reduced { .. } => false,
+        // `LIMIT`/`OFFSET` slices can drop rows on `ORDER BY` ties (including unprojected
+        // tie-breakers, blank nodes, or distinct lexical/numeric terms that compare equal),
+        // making the cut depend on scan/plan order. Conservatively exclude all slices.
+        GP::Service { .. } | GP::Reduced { .. } | GP::Slice { .. } => false,
         GP::Join { left, right }
         | GP::Union { left, right }
         | GP::Minus { left, right }
@@ -647,7 +638,6 @@ fn is_deterministic_pattern(p: &spargebra::algebra::GraphPattern) -> bool {
         GP::Graph { inner, .. } | GP::Project { inner, .. } | GP::Distinct { inner } => {
             is_deterministic_pattern(inner)
         }
-        GP::Slice { inner, .. } => pattern_has_order(inner) && is_deterministic_pattern(inner),
         GP::Extend {
             inner, expression, ..
         }
@@ -685,14 +675,9 @@ fn is_deterministic_aggregate(agg: &spargebra::algebra::AggregateExpression) -> 
         AE::FunctionCall { name, expr, .. } => {
             !matches!(name, AF::Sample | AF::GroupConcat { .. }) && is_deterministic_expr(expr)
         }
-        AE::Fold {
-            expr, value, order, ..
-        } => {
-            !order.is_empty()
-                && is_deterministic_expr(expr)
-                && value.as_ref().is_none_or(is_deterministic_expr)
-                && order.iter().all(is_deterministic_order)
-        }
+        // Even ordered `FOLD` can encounter ties on its sort keys, making the folded
+        // result depend on scan/plan order. Conservatively exclude all folds.
+        AE::Fold { .. } => false,
     }
 }
 
