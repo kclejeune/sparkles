@@ -122,8 +122,8 @@ unsafe fn new_bytes(env: Env, bytes: &[u8]) -> FfiResult<jbyteArray> {
     }
 }
 
-/// Store `value` in `out[0]`, refusing null or empty arrays and surfacing JNI exceptions.
-unsafe fn set_out(env: Env, out: jlongArray, value: jlong) -> FfiResult<()> {
+/// Validate `out` is a non-null `long[]` of length at least 1 before mutating cursor state.
+unsafe fn check_out(env: Env, out: jlongArray) -> FfiResult<()> {
     if out.is_null() {
         return Err(FfiError::new(ErrorKind::Malformed, "a null output array"));
     }
@@ -142,6 +142,15 @@ unsafe fn set_out(env: Env, out: jlongArray, value: jlong) -> FfiResult<()> {
                 "an output array must have length at least 1",
             ));
         }
+        Ok(())
+    }
+}
+
+/// Store `value` in `out[0]`, refusing null or empty arrays and surfacing JNI exceptions.
+unsafe fn set_out(env: Env, out: jlongArray, value: jlong) -> FfiResult<()> {
+    unsafe { check_out(env, out) }?;
+    unsafe {
+        let f = jni(env);
         (f.SetLongArrayRegion)(env, out, 0, 1, &value);
         if (f.ExceptionCheck)(env) {
             return Err(FfiError::new(
@@ -150,6 +159,24 @@ unsafe fn set_out(env: Env, out: jlongArray, value: jlong) -> FfiResult<()> {
             ));
         }
         Ok(())
+    }
+}
+
+/// Bounded replacement payload matching `kind`'s wire format when the original failure
+/// payload exceeds JNI's `i32::MAX` `byte[]` limit.
+fn fallback_throw_payload(kind: jint) -> Vec<u8> {
+    if kind == FAILURE_ERROR {
+        let mut buf = Vec::new();
+        <FfiError as Lower<UniFfiTag>>::write(
+            FfiError::new(
+                ErrorKind::Other,
+                "JNI error payload exceeds JVM maximum byte array length",
+            ),
+            &mut buf,
+        );
+        buf
+    } else {
+        b"JNI panic payload exceeds JVM maximum byte array length".to_vec()
     }
 }
 
@@ -174,8 +201,8 @@ unsafe fn throw(env: Env, kind: jint, payload: &[u8]) {
         let bytes = match new_bytes(env, payload) {
             Ok(bytes) => bytes,
             Err(_) => {
-                let fallback = b"JNI failure payload exceeds JVM maximum byte array length";
-                match new_bytes(env, fallback) {
+                let fallback = fallback_throw_payload(kind);
+                match new_bytes(env, &fallback) {
                     Ok(bytes) => bytes,
                     Err(_) => return,
                 }
@@ -357,6 +384,7 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
 ) -> jbyteArray {
     call(env, null_mut(), || {
         let pattern = unsafe { read_bytes(env, pattern) }?;
+        unsafe { check_out(env, out) }?;
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         let r = ds.find(pattern, first_rows.max(0) as u32)?;
         unsafe { find_result(env, r, out) }
@@ -374,6 +402,7 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
 ) -> jbyteArray {
     call(env, null_mut(), || {
         let pattern = unsafe { read_bytes(env, pattern) }?;
+        unsafe { check_out(env, out) }?;
         let t = unsafe { borrow::<FfiReadTxn>(txn) }?;
         let r = t.find(pattern, first_rows.max(0) as u32)?;
         unsafe { find_result(env, r, out) }
@@ -381,6 +410,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
 }
 
 /// The next batch of a cursor; `out[0]` is 1 when no quads follow it.
+/// Validates `out` before advancing, and keeps the encoded batch staged if JNI allocation
+/// or output-array write fails so a subsequent retry sees the exact batch and dictionary.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
     env: Env,
@@ -391,12 +422,17 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
 ) -> jbyteArray {
     call(env, null_mut(), || {
         let c = unsafe { borrow::<FfiCursor>(cursor) }?;
-        let b = c.next_batch(max_rows.max(0) as u32)?;
-        let array = unsafe { new_bytes(env, &b.batch) }?;
-        if !array.is_null() {
+        unsafe { check_out(env, out) }?;
+        let array = c.next_batch_deliver(max_rows.max(0) as u32, |b| {
+            let array = unsafe { new_bytes(env, &b.batch) }?;
+            if array.is_null() {
+                // Pending JVM OutOfMemoryError: keep the encoded batch staged for retry.
+                return Ok(None);
+            }
             unsafe { set_out(env, out, b.done as jlong) }?;
-        }
-        Ok(array)
+            Ok(Some(array))
+        })?;
+        Ok(array.unwrap_or(null_mut()))
     })
 }
 
@@ -584,6 +620,7 @@ mod tests {
             pub pending_exception: bool,
             pub thrown_kind: Option<jint>,
             pub thrown_payload: Vec<u8>,
+            pub fail_new_byte_array: bool,
             pub fail_set_long: bool,
             pub last_long_out: Option<jlong>,
             pub arrays: Vec<Vec<u8>>,
@@ -618,6 +655,10 @@ mod tests {
         unsafe extern "system" fn new_byte_array(_env: Env, len: jsize) -> jbyteArray {
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
+                if st.fail_new_byte_array {
+                    st.pending_exception = true;
+                    return null_mut();
+                }
                 st.arrays.push(vec![0u8; len.max(0) as usize]);
                 st.arrays.len() as jbyteArray
             })
@@ -762,6 +803,19 @@ mod tests {
                     st.fail_set_long = fail_write;
                 });
                 LONG_ARRAY_TAG as jlongArray
+            }
+
+            pub fn set_fail_new_byte_array(&self, fail: bool) {
+                STATE.with(|s| s.borrow_mut().fail_new_byte_array = fail);
+            }
+
+            pub fn bytes_of(&self, array: jbyteArray) -> Vec<u8> {
+                let idx = (array as usize).checked_sub(1).unwrap();
+                STATE.with(|s| s.borrow().arrays[idx].clone())
+            }
+
+            pub fn last_long_out(&self) -> Option<jlong> {
+                STATE.with(|s| s.borrow().last_long_out)
             }
 
             pub fn take_thrown_error(&self) -> (bool, Option<jint>, Option<FfiError>) {
@@ -1008,5 +1062,169 @@ mod tests {
         let err = checked_jni_len(i32::MAX as usize + 1).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Other);
         assert!(err.to_string().contains("maximum length"), "{err:?}");
+    }
+
+    #[test]
+    fn fallback_throw_payload_matches_kind_wire_format() {
+        let err_bytes = fallback_throw_payload(FAILURE_ERROR);
+        let mut slice = err_bytes.as_slice();
+        let lifted = <FfiError as Lift<UniFfiTag>>::try_read(&mut slice)
+            .expect("FAILURE_ERROR fallback must decode as a UniFFI FfiError");
+        assert!(slice.is_empty());
+        assert_eq!(lifted.kind(), ErrorKind::Other);
+        assert!(lifted.to_string().contains("maximum byte array length"));
+
+        let panic_bytes = fallback_throw_payload(FAILURE_PANIC);
+        let text = std::str::from_utf8(&panic_bytes).unwrap();
+        assert!(text.contains("maximum byte array length"));
+    }
+
+    #[test]
+    fn cursor_next_preserves_batch_and_dictionary_across_jni_failures() {
+        let ds = FfiDataset::memory(crate::DatasetOptions {
+            blank_node_labels: crate::BlankNodeMode::Dataset,
+            read_only: false,
+            term_cache_size: 1000,
+        });
+        // Quads 2 and 3 share `<http://e/shared>`, which is not in batch 1, so losing
+        // batch 2 would also drop `<http://e/shared>`'s dictionary definition.
+        ds.load_bytes(
+            concat!(
+                "<http://e/s1> <http://e/p> <http://e/o1> .\n",
+                "<http://e/s2> <http://e/p> <http://e/shared> .\n",
+                "<http://e/s3> <http://e/p> <http://e/shared> .\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            "nt".into(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let ref_find = ds.find(vec![0, 0, 0, 0], 1).unwrap();
+        let ref_cursor = ref_find.cursor.unwrap();
+        let ref_b2 = ref_cursor.next_batch(1).unwrap();
+        assert!(!ref_b2.done);
+        let ref_b3 = ref_cursor.next_batch(1).unwrap();
+        assert!(ref_b3.done);
+
+        // 1. Short `out` array fails before advancing; retry returns exact batch 2 and 3.
+        let mut h = mock_jni::Harness::new();
+        let c1 = handle(ds.find(vec![0, 0, 0, 0], 1).unwrap().cursor.unwrap());
+        let short_out = h.set_long_array(0, false);
+        assert!(
+            Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+                h.env(),
+                null_mut(),
+                c1,
+                1,
+                short_out
+            )
+            .is_null()
+        );
+        let (pending, kind, _) = h.take_thrown_error();
+        assert!(pending && kind == Some(FAILURE_ERROR));
+        let ok_out = h.set_long_array(1, false);
+        let arr2 = Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+            h.env(),
+            null_mut(),
+            c1,
+            1,
+            ok_out,
+        );
+        assert!(!arr2.is_null());
+        assert_eq!(h.bytes_of(arr2), ref_b2.batch);
+        assert_eq!(h.last_long_out(), Some(0));
+        let arr3 = Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+            h.env(),
+            null_mut(),
+            c1,
+            1,
+            ok_out,
+        );
+        assert!(!arr3.is_null());
+        assert_eq!(h.bytes_of(arr3), ref_b3.batch);
+        assert_eq!(h.last_long_out(), Some(1));
+        unsafe { free::<FfiCursor>(c1) };
+
+        // 2. `NewByteArray` OOM stages batch 2; retry delivers the exact staged batch 2 and 3.
+        let mut h = mock_jni::Harness::new();
+        let c2 = handle(ds.find(vec![0, 0, 0, 0], 1).unwrap().cursor.unwrap());
+        let ok_out = h.set_long_array(1, false);
+        h.set_fail_new_byte_array(true);
+        assert!(
+            Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+                h.env(),
+                null_mut(),
+                c2,
+                1,
+                ok_out
+            )
+            .is_null()
+        );
+        let (pending, _, _) = h.take_thrown_error();
+        assert!(pending);
+        h.set_fail_new_byte_array(false);
+        let arr2 = Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+            h.env(),
+            null_mut(),
+            c2,
+            1,
+            ok_out,
+        );
+        assert!(!arr2.is_null());
+        assert_eq!(h.bytes_of(arr2), ref_b2.batch);
+        assert_eq!(h.last_long_out(), Some(0));
+        let arr3 = Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+            h.env(),
+            null_mut(),
+            c2,
+            1,
+            ok_out,
+        );
+        assert!(!arr3.is_null());
+        assert_eq!(h.bytes_of(arr3), ref_b3.batch);
+        assert_eq!(h.last_long_out(), Some(1));
+        unsafe { free::<FfiCursor>(c2) };
+
+        // 3. `SetLongArrayRegion` exception stages batch 2; retry delivers exact batch 2 and 3.
+        let mut h = mock_jni::Harness::new();
+        let c3 = handle(ds.find(vec![0, 0, 0, 0], 1).unwrap().cursor.unwrap());
+        let fail_out = h.set_long_array(1, true);
+        assert!(
+            Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+                h.env(),
+                null_mut(),
+                c3,
+                1,
+                fail_out
+            )
+            .is_null()
+        );
+        let (pending, _, _) = h.take_thrown_error();
+        assert!(pending);
+        let ok_out = h.set_long_array(1, false);
+        let arr2 = Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+            h.env(),
+            null_mut(),
+            c3,
+            1,
+            ok_out,
+        );
+        assert!(!arr2.is_null());
+        assert_eq!(h.bytes_of(arr2), ref_b2.batch);
+        assert_eq!(h.last_long_out(), Some(0));
+        let arr3 = Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
+            h.env(),
+            null_mut(),
+            c3,
+            1,
+            ok_out,
+        );
+        assert!(!arr3.is_null());
+        assert_eq!(h.bytes_of(arr3), ref_b3.batch);
+        assert_eq!(h.last_long_out(), Some(1));
+        unsafe { free::<FfiCursor>(c3) };
     }
 }

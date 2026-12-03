@@ -202,6 +202,15 @@ pub struct TermTable {
     datatypes: Vec<(String, u32)>,
 }
 
+#[derive(Clone, Copy)]
+struct TableMark {
+    text_len: usize,
+    units: u32,
+    ascii: bool,
+    entries_len: usize,
+    datatypes_len: usize,
+}
+
 impl TermTable {
     /// A table sized for a batch of about `rows` rows. It grows as needed, and a small
     /// first batch, such as a lookup's, allocates little.
@@ -220,6 +229,28 @@ impl TermTable {
             round: 0,
             datatypes: Vec::new(),
         }
+    }
+
+    fn mark(&self) -> TableMark {
+        TableMark {
+            text_len: self.text.len(),
+            units: self.units,
+            ascii: self.ascii,
+            entries_len: self.entries.len(),
+            datatypes_len: self.datatypes.len(),
+        }
+    }
+
+    fn rollback(&mut self, m: TableMark) {
+        let old_count = (m.entries_len / 4) as u32;
+        self.text.truncate(m.text_len);
+        self.units = m.units;
+        self.ascii = m.ascii;
+        self.entries.truncate(m.entries_len);
+        self.datatypes.truncate(m.datatypes_len);
+        self.index.retain(|_, id| *id < old_count);
+        self.ids.retain(|_, id| *id < old_count);
+        self.keys.retain(|_, (id, _)| *id < old_count);
     }
 
     pub fn len(&self) -> usize {
@@ -260,16 +291,26 @@ impl TermTable {
     }
 
     /// The entry of a cell, added if the batch does not have it yet.
+    /// Rolls back all partial text/entry writes if a composite term overflows.
     pub fn cell(&mut self, cell: Cell) -> sparkles::Result<u32> {
         if let Some(id) = self.index.get(&cell) {
             return Ok(*id);
         }
-        let id = match &cell {
-            Cell::DefaultGraph => self.push_entry(DEFAULT_GRAPH, 0, 0, 0),
-            Cell::Term(t) => self.term(t)?,
+        let mark = self.mark();
+        let res = match &cell {
+            Cell::DefaultGraph => Ok(self.push_entry(DEFAULT_GRAPH, 0, 0, 0)),
+            Cell::Term(t) => self.term(t),
         };
-        self.index.insert(cell, id);
-        Ok(id)
+        match res {
+            Ok(id) => {
+                self.index.insert(cell, id);
+                Ok(id)
+            }
+            Err(e) => {
+                self.rollback(mark);
+                Err(e)
+            }
+        }
     }
 
     fn term(&mut self, t: &Term) -> sparkles::Result<u32> {
@@ -312,24 +353,34 @@ impl TermTable {
     }
 
     /// The entries of a quad of engine ids, each id decoded once per batch; `None` when
-    /// one of them has no term.
+    /// one of them has no term. Rolls back partial additions if encoding overflows.
     pub fn quad_ids(&mut self, snap: &Snapshot, q: [Id; 4]) -> sparkles::Result<Option<[u32; 4]>> {
+        let mark = self.mark();
         let mut out = [0; 4];
         for (cell, id) in out.iter_mut().zip(q) {
             *cell = match self.ids.get(&id.0) {
                 Some(e) => *e,
                 None => {
-                    let e = if id == Id::DEFAULT_GRAPH {
-                        self.cell(Cell::DefaultGraph)?
+                    let res = if id == Id::DEFAULT_GRAPH {
+                        self.cell(Cell::DefaultGraph)
                     } else {
                         // an id is one term, so the id map alone keeps it once
                         let Some(term) = snap.term(id) else {
+                            self.rollback(mark);
                             return Ok(None);
                         };
-                        self.term(&term)?
+                        self.term(&term)
                     };
-                    self.ids.insert(id.0, e);
-                    e
+                    match res {
+                        Ok(e) => {
+                            self.ids.insert(id.0, e);
+                            e
+                        }
+                        Err(err) => {
+                            self.rollback(mark);
+                            return Err(err);
+                        }
+                    }
                 }
             };
         }
@@ -361,8 +412,15 @@ impl TermTable {
             }
             return Ok(*entry);
         }
+        let mark = self.mark();
         let entry = match decode()? {
-            Some(t) => self.term(&t)?,
+            Some(t) => match self.term(&t) {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.rollback(mark);
+                    return Err(e);
+                }
+            },
             None => 0,
         };
         self.keys.insert(key, (entry, round));
@@ -425,5 +483,16 @@ mod tests {
             table.ascii,
             "failed non-ASCII push must not mutate ascii flag"
         );
+
+        // Composite terms (e.g. language-tagged literals) must roll back earlier fields
+        // when a later field overflows.
+        let mut table = TermTable::new(4);
+        table.units = u32::MAX - 1;
+        let lit = oxrdf::Literal::new_language_tagged_literal("a", "en").unwrap();
+        let err = table.cell(Cell::Term(Term::Literal(lit))).unwrap_err();
+        assert!(err.to_string().contains("UTF-16 offset"), "{err}");
+        assert_eq!(table.units, u32::MAX - 1);
+        assert!(table.text.is_empty());
+        assert_eq!(table.len(), 1);
     }
 }

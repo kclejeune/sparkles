@@ -1090,11 +1090,18 @@ fn pull(
                 drained = true;
                 break;
             };
-            if let Some(ids) = table.quad_ids(scan.snapshot(), q)? {
-                cells.extend_from_slice(&ids);
-                c.pos += 1;
-                width = 4;
-                rows += 1;
+            match table.quad_ids(scan.snapshot(), q) {
+                Ok(Some(ids)) => {
+                    cells.extend_from_slice(&ids);
+                    c.pos += 1;
+                    width = 4;
+                    rows += 1;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    lock.take();
+                    return Err(e);
+                }
             }
             continue;
         }
@@ -1129,11 +1136,17 @@ fn pull(
                 cells.push(match batch.key(state.row, column)? {
                     // The table keeps its own copy of the term's text, so the handle
                     // and its credit end with the decode.
-                    Some(key) => table.keyed(key, || {
+                    Some(key) => match table.keyed(key, || {
                         Ok(batch
                             .term(state.row, column)?
                             .map(|term| term.as_term().clone()))
-                    })?,
+                    }) {
+                        Ok(entry) => entry,
+                        Err(e) => {
+                            lock.take();
+                            return Err(e);
+                        }
+                    },
                     None => 0,
                 });
             }
@@ -1177,7 +1190,13 @@ fn pull(
         width = row.len();
         for cell in row {
             cells.push(match cell {
-                Some(cell) => table.cell(cell)?,
+                Some(cell) => match table.cell(cell) {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        lock.take();
+                        return Err(e);
+                    }
+                },
                 None => 0,
             });
         }

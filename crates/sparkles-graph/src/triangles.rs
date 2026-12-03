@@ -20,16 +20,18 @@ pub fn count(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<u32>> {
 pub fn count_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Vec<u32>> {
     let s = g.simple(ctl)?;
     let counts = count_in_u64(&s, par, ctl)?;
-    checked_u32_counts(&counts, ctl)
+    let out = checked_u32_counts(&counts, ctl)?;
+    drop(counts);
+    Ok(out)
 }
 
-fn checked_u32_counts(counts: &[u64], ctl: &Control) -> Result<Vec<u32>> {
+fn checked_u32_counts(counts: &[AtomicU64], ctl: &Control) -> Result<Vec<u32>> {
     let mut out = Buffer::<u32>::new("triangles-u32", counts.len(), ctl)?;
     let mut work = Work::new(ctl)?;
     for chunk in counts.chunks(CHECK_EVERY) {
         work.tick_n(chunk.len(), "triangles-u32")?;
-        for &c in chunk {
-            let v = u32::try_from(c)
+        for c in chunk {
+            let v = u32::try_from(c.load(Ordering::Relaxed))
                 .map_err(|_| bad("triangles", "triangle count exceeds u32::MAX"))?;
             out.push_within(v);
         }
@@ -37,7 +39,7 @@ fn checked_u32_counts(counts: &[u64], ctl: &Control) -> Result<Vec<u32>> {
     Ok(out.into_output())
 }
 
-fn count_in_u64(s: &Csr, par: &Par, ctl: &Control) -> Result<Vec<u64>> {
+fn count_in_u64(s: &Csr, par: &Par, ctl: &Control) -> Result<Buffer<AtomicU64>> {
     let n = s.n();
     let mut work = Work::new(ctl)?;
     // rank by (degree, index)
@@ -131,15 +133,7 @@ fn count_in_u64(s: &Csr, par: &Par, ctl: &Control) -> Result<Vec<u64>> {
         Ok(())
     })?;
     drop((order, rank, off, adj));
-    Ok(into_values(tri_buffer.into_output()))
-}
-
-/// The counts as plain values, in the allocation that held them, so the output keeps
-/// its charge and is not copied. The standard library collects a map over a vector's
-/// own iterator in place when the two types share a layout, as `AtomicU64` and `u64`
-/// do, and a test checks that it still does.
-fn into_values(counts: Vec<AtomicU64>) -> Vec<u64> {
-    counts.into_iter().map(AtomicU64::into_inner).collect()
+    Ok(tri_buffer)
 }
 
 /// The merges of a node whose merges can pass one polling interval: each merge is
@@ -186,9 +180,10 @@ pub fn clustering_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Clu
         coefficient.push(if d < 2.0 {
             0.0
         } else {
-            2.0 * counts[u as usize] as f64 / (d * (d - 1.0))
+            2.0 * counts[u as usize].load(Ordering::Relaxed) as f64 / (d * (d - 1.0))
         })?;
     }
+    drop(counts);
     Ok(Clustering {
         coefficient: coefficient.into_output(),
         triangles,
@@ -496,7 +491,6 @@ pub fn clustering_graphalytics_view(
 
     drop((order, off, adj));
     mult.take();
-    let counts = into_values(dir_tri.into_output());
     let mut out = Buffer::<f64>::new("clustering-output", n, ctl)?;
     for u in 0..n {
         work.tick("clustering-output")?;
@@ -504,9 +498,10 @@ pub fn clustering_graphalytics_view(
         out.push_within(if d < 2.0 {
             0.0
         } else {
-            counts[u] as f64 / (d * (d - 1.0))
+            dir_tri[u].load(Ordering::Relaxed) as f64 / (d * (d - 1.0))
         });
     }
+    drop(dir_tri);
     Ok(out.into_output())
 }
 
@@ -516,21 +511,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counts_become_the_output_without_a_copy() {
-        let counts: Vec<AtomicU64> = (0..1000).map(AtomicU64::new).collect();
-        let (ptr, capacity) = (counts.as_ptr() as usize, counts.capacity());
-        let values = into_values(counts);
-        assert_eq!(values.as_ptr() as usize, ptr);
-        assert_eq!(values.capacity(), capacity);
-        assert_eq!(values, (0..1000).collect::<Vec<u64>>());
+    fn checked_u32_counts_rejects_overflow_instead_of_wrapping() {
+        let ok_in = [
+            AtomicU64::new(0),
+            AtomicU64::new(1),
+            AtomicU64::new(u32::MAX as u64),
+        ];
+        let ok = checked_u32_counts(&ok_in, &Control::unlimited()).unwrap();
+        assert_eq!(ok, vec![0, 1, u32::MAX]);
+        let bad_in = [AtomicU64::new(0), AtomicU64::new(u32::MAX as u64 + 1)];
+        let err = checked_u32_counts(&bad_in, &Control::unlimited()).unwrap_err();
+        assert!(err.to_string().contains("u32::MAX"), "{err}");
     }
 
     #[test]
-    fn checked_u32_counts_rejects_overflow_instead_of_wrapping() {
-        let ok = checked_u32_counts(&[0, 1, u32::MAX as u64], &Control::unlimited()).unwrap();
-        assert_eq!(ok, vec![0, 1, u32::MAX]);
-        let err = checked_u32_counts(&[0, u32::MAX as u64 + 1], &Control::unlimited()).unwrap_err();
-        assert!(err.to_string().contains("u32::MAX"), "{err}");
+    fn scratch_triangle_counters_release_their_memory_charge() {
+        let g = ugraph(100, &[]);
+        let make_ctl = |budget: u64| {
+            Control::new(
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                None,
+                budget,
+            )
+        };
+
+        // Graphalytics clustering returns only the 100 * 8 = 800-byte coefficient vector;
+        // its 800-byte scratch AtomicU64 counter buffer must be released before return.
+        let ctl = make_ctl(10_000);
+        let _lcc = clustering_graphalytics(&g, &Par::single(), &ctl).unwrap();
+        assert_eq!(10_000 - ctl.remaining(), 800);
+
+        // `count` retains only the simple CSR (808 bytes) and returned Vec<u32> (400 bytes),
+        // not the dropped 800-byte scratch AtomicU64 counter buffer.
+        let ctl = make_ctl(10_000);
+        let _t = count(&g, &Par::single(), &ctl).unwrap();
+        assert_eq!(10_000 - ctl.remaining(), 808 + 400);
+
+        // `clustering` retains simple CSR (808) + Vec<u32> (400) + Vec<f64> (800) = 2,008.
+        let ctl = make_ctl(10_000);
+        let _c = clustering(&g, &Par::single(), &ctl).unwrap();
+        assert_eq!(10_000 - ctl.remaining(), 808 + 400 + 800);
+
+        // Two clustering calls sharing a 5,500-byte budget both succeed once the first
+        // call releases its 800-byte scratch counter charge.
+        let ctl = make_ctl(5_500);
+        let _c1 = clustering(&g, &Par::single(), &ctl).unwrap();
+        let _c2 = clustering(&g, &Par::single(), &ctl).unwrap();
+
+        // A conversion error in `checked_u32_counts` must also release its charge.
+        let ctl = make_ctl(1_000);
+        let overflow = [AtomicU64::new(u32::MAX as u64 + 1)];
+        assert!(checked_u32_counts(&overflow, &ctl).is_err());
+        assert_eq!(ctl.remaining(), 1_000);
     }
 
     #[test]

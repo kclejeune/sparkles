@@ -145,25 +145,33 @@ fn add_scaled(a: (f64, i64), b: (f64, i64)) -> (f64, i64) {
     normalize_scaled(m1 + m2 * scale, e1)
 }
 
-/// Multiply a finite non-negative `val` by `2^shift` without intermediate underflow or overflow.
+/// Multiply a finite `val` by `2^shift` with a single IEEE-754 rounding even when the
+/// result lands in the subnormal range.
 #[inline]
 fn scale_pow2(mut val: f64, mut shift: i64) -> f64 {
-    if val == 0.0 || shift == 0 {
+    if val == 0.0 || !val.is_finite() || shift == 0 {
         return val;
     }
-    if shift < -1150 {
-        return 0.0;
+    if val.is_subnormal() {
+        val *= f64::from_bits(((1023 + 54) as u64) << 52);
+        shift -= 54;
     }
-    while shift < -1022 {
-        val *= f64::from_bits(1u64 << 52); // 2^-1022
-        shift += 1022;
-    }
-    while shift > 1023 {
-        val *= f64::from_bits(2046u64 << 52); // 2^1023
-        shift -= 1023;
-    }
-    let factor = f64::from_bits(((1023 + shift) as u64) << 52);
-    val * factor
+    let neg = val.is_sign_negative();
+    let (m, e) = normalize_scaled(val.abs(), shift);
+    let out = if e > 1023 {
+        f64::INFINITY
+    } else if e >= -1022 {
+        m * f64::from_bits(((1023 + e) as u64) << 52)
+    } else if e >= -1074 {
+        // Exact subnormal power of two `2^e`: enters subnormal range with a single rounding.
+        m * f64::from_bits(1u64 << (e + 1074))
+    } else if e == -1075 {
+        // `m * 0.5` is exact (normal in `[0.5, 1.0)`); multiplying by `2^-1074` rounds once.
+        (m * 0.5) * f64::from_bits(1u64)
+    } else {
+        0.0
+    };
+    if neg { -out } else { out }
 }
 
 /// The arrays of one single-source search.
@@ -743,5 +751,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scale_pow2_single_rounds_subnormal_boundary() {
+        // `val = 1 / (2 - 2^-51)` is strictly above 0.5, so `val * 2^-1074` is strictly
+        // above `0.5 * 2^-1074` and rounds to the smallest positive subnormal (`bits == 1`).
+        let val = 1.0 / (2.0 - 2.0_f64.powi(-51));
+        assert_eq!(scale_pow2(val, -1074).to_bits(), 1);
+        // Exact midpoint `0.5 * 2^-1074` rounds to even (`0`).
+        assert_eq!(scale_pow2(0.5, -1074).to_bits(), 0);
+        // Normal result with negative shift.
+        assert_eq!(scale_pow2(1.5, -1022), 1.5 * f64::MIN_POSITIVE);
     }
 }
