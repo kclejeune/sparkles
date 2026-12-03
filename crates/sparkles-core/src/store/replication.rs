@@ -12,9 +12,9 @@ use crate::error::{Error, Result};
 use crate::history::{ConfigurationBinding, LeaseKind, ReplicaHold};
 use crate::replication::{
     EnvelopeVariant, FollowerRecord, LineageCheck, LineageEntry, PendingBatch, PendingBatchEntry,
-    PendingGenerationAdoption, PendingLineageAdoption, PendingPromotion, PrimaryRef,
-    REPLICATION_RECORD_FORMAT, ReplicatedCommit, ReplicationEnvelope, ReplicationFile, Role,
-    SEED_DIR_PREFIX, check_lineage, hex_decode_32, hex_encode, read_replication_file,
+    PendingCommitMeta, PendingGenerationAdoption, PendingLineageAdoption, PendingPromotion,
+    PrimaryRef, REPLICATION_RECORD_FORMAT, ReplicatedCommit, ReplicationEnvelope, ReplicationFile,
+    Role, SEED_DIR_PREFIX, check_lineage, hex_decode_32, hex_encode, read_replication_file,
     write_replication_file,
 };
 use crate::sparql::cdt;
@@ -112,6 +112,28 @@ pub(super) fn load_and_recover_replication(root: &Path) -> Result<ReplicationFil
         sync_dir(root)?;
     }
     Ok(rep)
+}
+
+/// Overlay canonical catalog metadata from an in-flight `pending_batch` onto WAL-replayed
+/// commits BEFORE `Catalog::open` persists missing entries, so a crash between WAL fsync and
+/// catalog publication preserves streamed bulk flags and exact counts identically.
+pub(super) fn apply_pending_batch_metadata(rep: &ReplicationFile, replayed: &mut [CommitInfo]) {
+    let Some(pb) = &rep.pending_batch else {
+        return;
+    };
+    for commit in replayed.iter_mut() {
+        if let Some(entry) = pb.entries.iter().find(|e| e.seq == commit.seq)
+            && let Some(meta) = entry.commit_meta
+        {
+            commit.bulk = meta.bulk;
+            commit.exact = meta.exact;
+            commit.inserted = meta.inserted;
+            commit.deleted = meta.deleted;
+            commit.quads = meta.quads;
+            commit.default_graph = meta.default_graph;
+            commit.unvalidated = meta.unvalidated;
+        }
+    }
 }
 
 /// Reconcile any in-flight replicated batch or generation adoption recorded in
@@ -1282,7 +1304,11 @@ impl Store {
                     commit_info.default_graph = touches_default_graph || rc.commit.default_graph;
 
                     // Optional F06 chained digest verification (§4.2 step 7).
-                    let computed_digest = if digests_on {
+                    // Bulk commits on the primary omit F06 change digests (`rc.digest == None`);
+                    // never synthesize a digest that the primary did not emit, so cascade
+                    // replicas keep identical annotations and canonical `recordHash` values (P1-4).
+                    let computed_digest = if digests_on && (!rc.commit.bulk || rc.digest.is_some())
+                    {
                         let d = change_digest(
                             dataset_id,
                             &commit_info,
@@ -1303,6 +1329,7 @@ impl Store {
                         parent_digest = Some(d);
                         Some(d)
                     } else {
+                        parent_digest = rc.digest;
                         rc.digest
                     };
 
@@ -1365,17 +1392,18 @@ impl Store {
         }
 
         // Batched crash-safe durability (P1-3):
-        // 1) Persist `pending_batch` intent (seq, streamPos, recordHash, annotation) in
-        //    `replication.json` BEFORE mutating annotations or WAL.
+        // 1) Persist `pending_batch` intent (seq, streamPos, recordHash, annotation,
+        //    commitMeta) in `replication.json` BEFORE mutating annotations or WAL.
         // 2) Flush & sync delta vocabulary once for the batch.
         // 3) Append batch annotations BEFORE WAL (so `WAL_FLAG_ANNOTATED` records always
         //    have durable annotations; if we crash before WAL fsync, `Annotations::open`
         //    truncates any `seq > head.seq` cleanly).
         // 4) Write all WAL bytes in one contiguous buffer and fsync ONCE (the atomic commit
         //    point). Any I/O error at or after step 3 poisons `w.poisoned = true`.
-        // 5) Commit cursor & hashes and clear `pending_batch` in `replication.json` while
-        //    preserving concurrent `followers` under `self.replication.lock()`.
-        // 6) Publish commits in order.
+        // 5) Note canonical hashes in memory, publish commits in order, and fsync `commits.bin`
+        //    so canonical bulk/exact catalog metadata is durable BEFORE clearing `pending_batch`.
+        // 6) Persist updated cursor & hashes and clear `pending_batch` in `replication.json`
+        //    while preserving concurrent `followers` under `self.replication.lock()`.
         if let Some(root) = &self.root {
             let pending_entries: Vec<PendingBatchEntry> = prepared
                 .iter()
@@ -1385,6 +1413,7 @@ impl Store {
                     record_hash: hex_encode(&p.record_hash),
                     message: p.annotation.message.as_deref().map(str::to_string),
                     digest: p.annotation.digest.as_ref().map(|d| hex_encode(d)),
+                    commit_meta: Some(PendingCommitMeta::from(&p.info)),
                 })
                 .collect();
 
@@ -1446,7 +1475,8 @@ impl Store {
                 w.wal_len = cursor;
             }
 
-            // 5. Commit cursor & clear pending_batch atomically without clobbering `followers`.
+            // 5. Record canonical hashes in memory, publish each commit in order, and fsync
+            //    `commits.bin` BEFORE clearing `pending_batch` on disk (P1-4).
             {
                 let mut rep = self.replication.lock();
                 for &(pos, hash) in &settings_updates {
@@ -1455,16 +1485,7 @@ impl Store {
                 for p in &prepared {
                     rep.file.note_record_hash(p.stream_pos, p.record_hash);
                 }
-                rep.file.pending_batch = None;
-                let write_res =
-                    write_replication_file(root, &rep.file).and_then(|()| sync_dir(root));
-                if let Err(e) = write_res {
-                    w.poisoned = true;
-                    return Err(e);
-                }
             }
-
-            // 6. Publish each commit in order.
             w.head = working_head;
             w.next_bnode = working_next_bnode;
             for (p, end) in prepared.into_iter().zip(log_ends) {
@@ -1479,6 +1500,22 @@ impl Store {
                     change,
                     validated: false,
                 }));
+            }
+            if let Err(e) = self.catalog.lock().sync() {
+                w.poisoned = true;
+                return Err(e);
+            }
+
+            // 6. Commit cursor & clear pending_batch atomically without clobbering `followers`.
+            {
+                let mut rep = self.replication.lock();
+                rep.file.pending_batch = None;
+                let write_res =
+                    write_replication_file(root, &rep.file).and_then(|()| sync_dir(root));
+                if let Err(e) = write_res {
+                    w.poisoned = true;
+                    return Err(e);
+                }
             }
         } else {
             // In-memory replica support (primarily for unit tests).
@@ -1634,22 +1671,9 @@ impl Store {
                 staged_head.seq, old_head.seq
             )));
         }
-        if staged_head.seq == old_head.seq {
-            // Already at this commit; still repair/persist the replication cut if supplied.
-            if cut_stream_pos.is_some() || cut_record_hash.is_some() {
-                let mut rep = self.replication.lock();
-                let pos = cut_stream_pos.unwrap_or(old_head.seq);
-                if let Some(hash) = cut_record_hash {
-                    rep.file.note_record_hash(pos, hash);
-                } else if pos > rep.file.applied_stream_pos {
-                    rep.file.applied_stream_pos = pos;
-                    rep.file.last_record_hash = None;
-                }
-                write_replication_file(root, &rep.file)?;
-                sync_dir(root)?;
-            }
-            return Ok(old_head);
-        }
+        // Always install the verified staged generation even when `staged_head.seq == old_head.seq`,
+        // so a same-head capture never certifies divergent local quads without replacing them (P1-3).
+        let is_same_head = staged_head.seq == old_head.seq;
 
         let staged_catalog_map: BTreeMap<u64, CommitInfo> =
             staged_catalog.1.iter().map(|c| (c.seq, *c)).collect();
@@ -1807,9 +1831,114 @@ impl Store {
             )));
         }
 
-        // Append missing catalog records with local generation remapping (0 for commits
-        // never held locally, `local_gen_no` for commits held by this generation; §4.1).
+        // Fsync every file and subdirectory in the adopted generation tree and read WAL
+        // metadata BEFORE touching live catalog, annotations, or `replication.json` (P1-2).
+        if let Err(e) = sync_tree_files(&local_gen_dir) {
+            let _ = std::fs::remove_dir_all(&local_gen_dir);
+            return Err(e);
+        }
+        let wal_size = match wal_file.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&local_gen_dir);
+                return Err(e.into());
+            }
+        };
+
+        // Persist `pending_adoption` intent BEFORE touching live catalog/annotations or
+        // switching `CURRENT` (P1-2, P1-5).
+        let cut_pos = cut_stream_pos.unwrap_or(adopted_head.seq);
         {
+            let mut rep = self.replication.lock();
+            rep.file.pending_adoption = Some(PendingGenerationAdoption {
+                target_generation: local_gen_name.clone(),
+                head_seq: adopted_head.seq,
+                cut_stream_pos: cut_pos,
+                cut_record_hash: cut_record_hash.as_ref().map(|h| hex_encode(h)),
+            });
+            if let Err(e) = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root)) {
+                rep.file.pending_adoption = None;
+                let _ = std::fs::remove_dir_all(&local_gen_dir);
+                return Err(e);
+            }
+        }
+
+        // Snapshot prior catalog/annotations for same-head rollback before mutating them.
+        let prev_catalog_records = if is_same_head {
+            Some(self.catalog.lock().snapshot_records())
+        } else {
+            None
+        };
+        let prev_annotations = if is_same_head {
+            Some(self.annotations.lock().snapshot_map())
+        } else {
+            None
+        };
+
+        // Helper to cleanly roll back any pre-`CURRENT` mutations on failure, poisoning the
+        // writer if rollback itself fails so live retries never see a dirty catalog (P1-2).
+        let rollback_pre_switch =
+            |w: &mut WriterState,
+             cat_dirty: bool,
+             ann_dirty: bool,
+             prev_cat: Option<Vec<CommitInfo>>,
+             prev_ann: Option<BTreeMap<u64, Annotation>>| {
+                let mut clean = true;
+                if cat_dirty {
+                    let res = if let Some(recs) = prev_cat {
+                        self.catalog.lock().replace_records(local_id, recs)
+                    } else {
+                        self.catalog.lock().truncate_to(old_head.seq)
+                    };
+                    if res.is_err() {
+                        clean = false;
+                    }
+                }
+                if ann_dirty {
+                    let res = if let Some(map) = prev_ann {
+                        self.annotations.lock().replace_from_map(local_id, map)
+                    } else {
+                        self.annotations
+                            .lock()
+                            .reopen_after_reidentify(local_id, old_head.seq)
+                    };
+                    if res.is_err() {
+                        clean = false;
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&local_gen_dir);
+                {
+                    let mut rep = self.replication.lock();
+                    rep.file.pending_adoption = None;
+                    if write_replication_file(root, &rep.file)
+                        .and_then(|()| sync_dir(root))
+                        .is_err()
+                    {
+                        clean = false;
+                    }
+                }
+                if !clean {
+                    w.poisoned = true;
+                }
+            };
+
+        // Update catalog records with local generation remapping (0 for commits never held
+        // locally, `local_gen_no` for commits held by this generation; §4.1).
+        let cat_res: Result<()> = if is_same_head {
+            let remapped: Vec<CommitInfo> = staged_catalog
+                .1
+                .into_iter()
+                .map(|mut rec| {
+                    rec.generation = if rec.seq >= remapped_base.seq {
+                        local_gen_no
+                    } else {
+                        0
+                    };
+                    rec
+                })
+                .collect();
+            self.catalog.lock().replace_records(local_id, remapped)
+        } else {
             let mut cat = self.catalog.lock();
             for mut rec in staged_catalog
                 .1
@@ -1823,43 +1952,48 @@ impl Store {
                 };
                 cat.append(rec);
             }
-            cat.sync()?;
+            cat.sync()
+        };
+        if let Err(e) = cat_res {
+            rollback_pre_switch(
+                &mut w,
+                !is_same_head,
+                false,
+                prev_catalog_records,
+                prev_annotations,
+            );
+            return Err(e);
         }
 
-        // Append missing annotations and sync.
-        {
+        // Update annotations.
+        let ann_res: Result<()> = if is_same_head {
+            self.annotations
+                .lock()
+                .replace_from_map(local_id, staged_annotations)
+        } else {
             let mut anns = self.annotations.lock();
+            let mut r = Ok(());
             for (seq, ann) in staged_annotations {
-                if seq > old_head.seq && !ann.is_empty() {
-                    anns.append(seq, ann, local_id, || 0)?;
+                if seq > old_head.seq
+                    && !ann.is_empty()
+                    && let Err(e) = anns.append(seq, ann, local_id, || 0)
+                {
+                    r = Err(e);
+                    break;
                 }
             }
+            r
+        };
+        if let Err(e) = ann_res {
+            rollback_pre_switch(&mut w, true, true, prev_catalog_records, prev_annotations);
+            return Err(e);
         }
 
-        // Fsync every file and subdirectory in the adopted generation tree BEFORE switching
-        // `CURRENT`, and persist `pending_adoption` in `replication.json` so a crash right
-        // after switching `CURRENT` reconciles the generation and cut atomically (P1-5).
-        sync_tree_files(&local_gen_dir)?;
-        let cut_pos = cut_stream_pos.unwrap_or(adopted_head.seq);
-        {
-            let mut rep = self.replication.lock();
-            rep.file.pending_adoption = Some(PendingGenerationAdoption {
-                target_generation: local_gen_name.clone(),
-                head_seq: adopted_head.seq,
-                cut_stream_pos: cut_pos,
-                cut_record_hash: cut_record_hash.as_ref().map(|h| hex_encode(h)),
-            });
-            write_replication_file(root, &rep.file)?;
-            sync_dir(root)?;
-        }
-
-        let wal_size = wal_file.metadata()?.len();
         if let Err(f) = self.switch_generation(&mut w, root, &local_gen_name) {
-            if !f.maybe_switched {
-                let _ = std::fs::remove_dir_all(&local_gen_dir);
-                let mut rep = self.replication.lock();
-                rep.file.pending_adoption = None;
-                let _ = write_replication_file(root, &rep.file);
+            if f.maybe_switched {
+                w.poisoned = true;
+            } else {
+                rollback_pre_switch(&mut w, true, true, prev_catalog_records, prev_annotations);
             }
             return Err(f.error);
         }
@@ -1882,11 +2016,15 @@ impl Store {
         w.tap = None;
 
         // Register adopted generation in history (old generation stays alive for readers/GC).
+        // On a same-head replacement, drop prior generations from history so historical reads
+        // cannot serve quads from the replaced (potentially divergent) generation (P1-3).
         let old_snap = self.current.load_full();
         let old_gen_no = commit::generation_number(&old_snap.generation.name);
         if let Some(hist) = &self.history {
             let mut h = hist.lock();
-            if let Some(old_entry) = h.gens.get_mut(&old_gen_no) {
+            if is_same_head {
+                h.gens.clear();
+            } else if let Some(old_entry) = h.gens.get_mut(&old_gen_no) {
                 old_entry.end = old_head.seq;
                 old_entry.bytes = dir_bytes(old_entry.dir.as_path());
             }
@@ -2217,4 +2355,249 @@ fn dir_bytes(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::At;
+    use crate::io::{RdfFormat, Source};
+    use crate::store::DiffOptions;
+    use oxrdf::{Literal, NamedNode};
+    use tempfile::TempDir;
+
+    fn test_primary_ref() -> PrimaryRef {
+        PrimaryRef {
+            url: "http://127.0.0.1:3030".into(),
+            dataset: "ds".into(),
+        }
+    }
+
+    fn materialize_test_capture(src: &Store, dst: &Path) {
+        let cap = src.replication_capture("test-cap").unwrap();
+        std::fs::create_dir_all(dst).unwrap();
+        for f in &cap.files {
+            let out = dst.join(&f.path);
+            if let Some(p) = out.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            let mut buf = vec![0u8; f.len as usize];
+            if !buf.is_empty() {
+                let mut off = 0usize;
+                while off < buf.len() {
+                    let n = f.read_at(off as u64, &mut buf[off..]).unwrap();
+                    assert!(n > 0);
+                    off += n;
+                }
+            }
+            std::fs::write(&out, &buf).unwrap();
+        }
+    }
+
+    fn make_quad(s: &str, p: &str, o: &str) -> Quad {
+        Quad::new(
+            NamedNode::new(format!("http://example.org/{s}")).unwrap(),
+            NamedNode::new(format!("http://example.org/{p}")).unwrap(),
+            Literal::new_simple_literal(o),
+            GraphName::DefaultGraph,
+        )
+    }
+
+    fn insert_test_quad(store: &Store, q: &Quad, msg: Option<&str>) {
+        let opts = crate::guard::WriteOptions {
+            message: msg.map(Arc::from),
+            ..Default::default()
+        };
+        let mut tx = store.write_with(CommitKind::Update, opts);
+        let ids = [
+            tx.intern(&q.subject.clone().into()).unwrap(),
+            tx.intern(&q.predicate.clone().into()).unwrap(),
+            tx.intern(&q.object).unwrap(),
+            Id::DEFAULT_GRAPH,
+        ];
+        tx.insert(ids).unwrap();
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn adopt_generation_pre_switch_catalog_failure_rolls_back_and_retries_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let p_dir = dir.path().join("primary");
+        let r_dir = dir.path().join("replica");
+        let stage1 = dir.path().join("stage1");
+        let stage2 = dir.path().join("stage2");
+
+        let primary = Store::open(&p_dir, StoreOptions::default()).unwrap();
+        materialize_test_capture(&primary, &r_dir);
+        let replica = Store::open(&r_dir, StoreOptions::default()).unwrap();
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+
+        // Advance primary by 2 commits with annotations.
+        insert_test_quad(&primary, &make_quad("s1", "p", "v1"), Some("m1"));
+        insert_test_quad(&primary, &make_quad("s2", "p", "v2"), Some("m2"));
+
+        // Inject catalog write failure BEFORE CURRENT switch.
+        materialize_test_capture(&primary, &stage1);
+        replica.fail_catalog_writes(true);
+        let err = replica
+            .adopt_generation_with_cut(&stage1, Some(2), Some([0xAAu8; 32]))
+            .expect_err("adoption must fail when catalog sync fails");
+        assert!(matches!(err, Error::Invalid(_)));
+
+        // Rollback must leave live catalog, annotations, head, and pending_adoption clean.
+        assert_eq!(replica.head_commit().seq, 0);
+        assert!(replica.commit(1).is_none());
+        assert!(replica.commit(2).is_none());
+        assert!(replica.annotation(1).is_none());
+        assert!(replica.annotation(2).is_none());
+        assert!(replica.replication_file().pending_adoption.is_none());
+        let on_disk_cat = commit::read_catalog(&r_dir.join("commits.bin"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(on_disk_cat.1.len(), 1);
+        assert_eq!(on_disk_cat.1[0].seq, 0);
+
+        // Clear fault and retry live: must succeed with zero duplicate catalog rows.
+        replica.fail_catalog_writes(false);
+        materialize_test_capture(&primary, &stage2);
+        let adopted = replica
+            .adopt_generation_with_cut(&stage2, Some(2), Some([0xAAu8; 32]))
+            .unwrap();
+        assert_eq!(adopted.seq, 2);
+        assert_eq!(replica.head_commit().seq, 2);
+        assert_eq!(replica.commit(1).unwrap().seq, 1);
+        assert_eq!(replica.commit(2).unwrap().seq, 2);
+        assert_eq!(
+            replica.annotation(2).and_then(|a| a.message).as_deref(),
+            Some("m2")
+        );
+
+        let on_disk_after = commit::read_catalog(&r_dir.join("commits.bin"))
+            .unwrap()
+            .unwrap();
+        let seqs: Vec<u64> = on_disk_after.1.iter().map(|c| c.seq).collect();
+        assert_eq!(seqs, vec![0, 1, 2], "catalog must have no duplicate rows");
+    }
+
+    #[test]
+    fn streamed_bulk_mid_apply_io_failure_recovers_canonical_metadata_and_hash() {
+        let dir = TempDir::new().unwrap();
+        let p_dir = dir.path().join("primary");
+        let r_dir = dir.path().join("replica");
+        let opts = StoreOptions {
+            commit_digests: true,
+            bulk_threshold: 1,
+            ..StoreOptions::default()
+        };
+
+        let primary = Store::open(&p_dir, opts.clone()).unwrap();
+        materialize_test_capture(&primary, &r_dir);
+        let replica = Store::open(&r_dir, opts.clone()).unwrap();
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+
+        // Commit 1 on primary: real bulk commit (`bulk = true`).
+        primary
+            .load(&[Source::from_bytes(
+                b"<http://example.org/b1> <http://example.org/p> \"v1\" .\n<http://example.org/b2> <http://example.org/p> \"v2\" .\n".to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let p_c1 = primary.commit(1).unwrap();
+        assert!(p_c1.bulk, "expected commit 1 to be a bulk commit");
+        let diff1 = primary
+            .diff(&At::Commit(0), &At::Commit(1), &DiffOptions::default())
+            .unwrap();
+        let ann1 = primary.annotation(1);
+        let env1 = ReplicationEnvelope::data_commit(
+            primary.dataset_id(),
+            1,
+            [0u8; 32],
+            ReplicatedCommit {
+                commit: p_c1,
+                next_bnode: primary.commit_next_bnode(1).unwrap(),
+                message: ann1.as_ref().and_then(|a| a.message.clone()),
+                digest: ann1.as_ref().and_then(|a| a.digest),
+                changes: diff1.iter().collect(),
+            },
+        );
+
+        // Inject catalog sync failure mid-apply (AFTER WAL fsync, BEFORE commits.bin sync
+        // and BEFORE pending_batch is cleared).
+        replica.fail_catalog_writes(true);
+        let err = replica
+            .apply_replicated_envelopes(std::slice::from_ref(&env1))
+            .expect_err("mid-apply catalog sync failure must fail apply");
+        assert!(matches!(err, Error::Invalid(_)));
+
+        // Writer must be poisoned after post-WAL I/O failure.
+        assert!(matches!(
+            replica.apply_replicated_envelopes(std::slice::from_ref(&env1)),
+            Err(Error::Poisoned)
+        ));
+
+        // On disk before reopen: commits.bin still only has commit 0, while pending_batch is set.
+        let disk_cat_before = commit::read_catalog(&r_dir.join("commits.bin"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(disk_cat_before.1.len(), 1);
+        assert!(
+            read_replication_file(&r_dir)
+                .unwrap()
+                .unwrap()
+                .pending_batch
+                .is_some()
+        );
+        drop(replica);
+
+        // Reopen: WAL replays commit 1, pending_batch restores canonical `bulk: true` metadata
+        // into commits.bin, and replication cursor/hash reconciles cleanly.
+        let recovered = Store::open(&r_dir, opts).unwrap();
+        assert_eq!(recovered.head_commit().seq, 1);
+        let r_c1 = recovered.commit(1).unwrap();
+        assert!(
+            r_c1.bulk,
+            "recovered streamed bulk commit must retain bulk=true"
+        );
+        assert_eq!(r_c1.exact, p_c1.exact);
+        assert_eq!(r_c1.inserted, p_c1.inserted);
+        assert_eq!(r_c1.deleted, p_c1.deleted);
+        assert_eq!(r_c1.quads, p_c1.quads);
+        assert_eq!(r_c1.default_graph, p_c1.default_graph);
+        assert_eq!(recovered.annotation(1), ann1);
+        let rec_rep = recovered.replication_file();
+        assert!(rec_rep.pending_batch.is_none());
+        assert_eq!(rec_rep.applied_stream_pos, 1);
+        assert_eq!(rec_rep.last_hash_bytes().unwrap(), Some(env1.record_hash));
+
+        // Regenerating the envelope on a cascade replica must yield the exact canonical hash.
+        let r_diff1 = recovered
+            .diff(&At::Commit(0), &At::Commit(1), &DiffOptions::default())
+            .unwrap();
+        let r_ann1 = recovered.annotation(1);
+        let cascade_env1 = ReplicationEnvelope::data_commit(
+            recovered.origin_dataset_id(1),
+            1,
+            [0u8; 32],
+            ReplicatedCommit {
+                commit: r_c1,
+                next_bnode: recovered.commit_next_bnode(1).unwrap(),
+                message: r_ann1.as_ref().and_then(|a| a.message.clone()),
+                digest: r_ann1.as_ref().and_then(|a| a.digest),
+                changes: r_diff1.iter().collect(),
+            },
+        );
+        assert_eq!(
+            cascade_env1.record_hash, env1.record_hash,
+            "cascade envelope hash after WAL/catalog crash recovery must match primary"
+        );
+    }
 }

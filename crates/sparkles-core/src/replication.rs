@@ -192,9 +192,38 @@ pub struct PendingLineageAdoption {
     pub lineage: Vec<LineageEntry>,
 }
 
+/// Canonical commit catalog metadata preserved across the WAL/catalog boundary in
+/// `pending_batch` so a crash after WAL fsync recovers streamed bulk flags and counts
+/// identically (spec F10 §4.2, §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCommitMeta {
+    pub bulk: bool,
+    pub exact: bool,
+    pub inserted: u64,
+    pub deleted: u64,
+    pub quads: u64,
+    pub default_graph: bool,
+    pub unvalidated: bool,
+}
+
+impl From<&CommitInfo> for PendingCommitMeta {
+    fn from(c: &CommitInfo) -> Self {
+        Self {
+            bulk: c.bulk,
+            exact: c.exact,
+            inserted: c.inserted,
+            deleted: c.deleted,
+            quads: c.quads,
+            default_graph: c.default_graph,
+            unvalidated: c.unvalidated,
+        }
+    }
+}
+
 /// Durable metadata for one commit in an in-flight replicated batch, persisted before WAL
-/// fsync so crash recovery reconciles WAL, annotations, and replication cursor to the exact
-/// same replayed prefix.
+/// fsync so crash recovery reconciles WAL, catalog metadata, annotations, and replication
+/// cursor to the exact same replayed prefix.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingBatchEntry {
@@ -205,6 +234,8 @@ pub struct PendingBatchEntry {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_meta: Option<PendingCommitMeta>,
 }
 
 /// Durable in-flight batch intent written before annotations and WAL fsync.
@@ -1248,8 +1279,13 @@ fn build_envelope_from_patch(
         .get("prev")
         .and_then(term_str)
         .ok_or_else(|| Error::Corrupt(format!("commit {seq}: missing required H prev header")))?;
-    let (_prev_ds, prev_seq) = parse_commit_iri(prev_iri)
+    let (prev_ds, prev_seq) = parse_commit_iri(prev_iri)
         .ok_or_else(|| Error::Corrupt(format!("commit {seq}: invalid H prev IRI '{prev_iri}'")))?;
+    if prev_ds != dataset_id {
+        return Err(Error::Corrupt(format!(
+            "commit {seq}: H prev dataset {prev_ds} does not match H id dataset {dataset_id}"
+        )));
+    }
     if prev_seq != seq - 1 {
         return Err(Error::Corrupt(format!(
             "commit {seq}: H prev commit {prev_seq} does not equal expected parent {}",

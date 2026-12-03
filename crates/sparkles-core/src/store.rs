@@ -3900,6 +3900,9 @@ impl Store {
             None => {}
         }
         reject_symlink_if_exists(&catalog_path, "commits.bin")?;
+        if ctx.is_none() {
+            replication::apply_pending_batch_metadata(&rep_file, &mut replayed);
+        }
         let catalog = Catalog::open(&catalog_path, dataset_id, base, &replayed)?;
         // the catalog's record of the head: a commit that a compaction carried into this
         // generation's log keeps the generation it was made in

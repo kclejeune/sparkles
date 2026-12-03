@@ -2052,6 +2052,72 @@ impl Catalog {
         Ok(())
     }
 
+    /// Snapshot every retained catalog record in sequence order (for pre-switch rollback).
+    pub(crate) fn snapshot_records(&self) -> Vec<CommitInfo> {
+        self.records.iter().copied().collect()
+    }
+
+    /// Roll back any records beyond `max_seq` in memory and on disk (for pre-`CURRENT`
+    /// failure recovery during online generation adoption).
+    pub(crate) fn truncate_to(&mut self, max_seq: u64) -> Result<()> {
+        self.records.retain(|c| c.seq <= max_seq);
+        self.pending.retain(|c| c.seq <= max_seq);
+        self.provenance_breaks.retain(|&seq| seq <= max_seq);
+        self.last_default = self
+            .records
+            .iter()
+            .rev()
+            .find(|c| c.default_graph)
+            .map_or(self.first.saturating_sub(1), |c| c.seq);
+        if let Some(path) = &self.path {
+            let target_len = ((self.records.len() + 1) * REC) as u64;
+            let f = OpenOptions::new().write(true).open(path)?;
+            f.set_len(target_len)?;
+            f.sync_data()?;
+            self.file = Some(OpenOptions::new().append(true).open(path)?);
+        }
+        Ok(())
+    }
+
+    /// Atomically replace the catalog contents in `commits.bin` and memory with `records`
+    /// (used for same-head verified generation adoption and its pre-switch rollback).
+    pub(crate) fn replace_records(
+        &mut self,
+        dataset_id: uuid::Uuid,
+        records: Vec<CommitInfo>,
+    ) -> Result<()> {
+        #[cfg(any(test, feature = "failpoints"))]
+        if self.fail_writes {
+            return Err(Error::Invalid(
+                "the commit catalog could not be written".into(),
+            ));
+        }
+        let first = records.first().map_or(0, |c| c.seq);
+        if let Some(path) = &self.path {
+            let mut buf = Vec::with_capacity((records.len() + 1) * REC);
+            buf.extend_from_slice(&encode_header(dataset_id, first));
+            for c in &records {
+                buf.extend_from_slice(&encode_record(c));
+            }
+            crate::store::write_synced(path, &buf)?;
+            self.file = Some(OpenOptions::new().append(true).open(path)?);
+        }
+        self.first = first;
+        self.last_default = records
+            .iter()
+            .rev()
+            .find(|c| c.default_graph)
+            .map_or(first.saturating_sub(1), |c| c.seq);
+        self.provenance_breaks = records
+            .iter()
+            .filter(|commit| breaks_provenance(commit))
+            .map(|commit| commit.seq)
+            .collect();
+        self.records = records.into();
+        self.pending.clear();
+        Ok(())
+    }
+
     pub fn complete(&self) -> bool {
         self.pending.is_empty()
     }

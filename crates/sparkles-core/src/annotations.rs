@@ -279,6 +279,54 @@ impl Annotations {
         Ok(())
     }
 
+    /// Snapshot all in-memory annotations (for pre-switch rollback on same-head adoption).
+    pub(crate) fn snapshot_map(&self) -> BTreeMap<u64, Annotation> {
+        self.map.clone()
+    }
+
+    /// Atomically replace `annotations.bin` and in-memory state with `map`.
+    pub(crate) fn replace_from_map(
+        &mut self,
+        dataset_id: uuid::Uuid,
+        map: BTreeMap<u64, Annotation>,
+    ) -> Result<()> {
+        let Some(path) = self.path.clone() else {
+            self.map = map;
+            self.source_manifests.clear();
+            self.saw_source_manifest = false;
+            for (&seq, ann) in &self.map {
+                if crate::store::source_manifests::has_reference(ann) {
+                    self.saw_source_manifest = true;
+                    self.source_manifests.insert(seq);
+                }
+            }
+            return Ok(());
+        };
+        let Some(root) = path.parent().map(Path::to_path_buf) else {
+            return Ok(());
+        };
+        if map.is_empty() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => crate::store::sync_dir(&root)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            let flags = if self.digests { FLAG_DIGESTS } else { 0 };
+            let mut buf = encode_header(dataset_id, flags).to_vec();
+            for (&seq, ann) in &map {
+                if !ann.is_empty() {
+                    buf.extend_from_slice(&encode_record(seq, ann));
+                }
+            }
+            crate::store::write_atomic(&path, &buf)?;
+            crate::store::sync_dir(&root)?;
+        }
+        let reopened = Annotations::open(&root, dataset_id, u64::MAX, self.digests, self.direct)?;
+        *self = reopened;
+        Ok(())
+    }
+
     pub fn get(&self, seq: u64) -> Option<&Annotation> {
         self.map.get(&seq)
     }

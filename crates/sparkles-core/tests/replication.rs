@@ -1017,6 +1017,17 @@ fn strict_wire_grammar_rejects_malformed_envelopes() {
     let bad_prev = valid_text.replace(":0>", ":99>");
     assert_ne!(bad_prev, valid_text);
     assert!(read_envelopes(bad_prev.as_bytes(), false, primary.dataset_id()).is_err());
+
+    // 9. Mismatched `H prev` dataset UUID with matching sequence rejected (P2-4).
+    let wrong_ds = uuid::Uuid::new_v4();
+    let orig_prev = format!("<urn:uuid:{}#commit:0>", primary.dataset_id());
+    let forged_prev = format!("<urn:uuid:{wrong_ds}#commit:0>");
+    let bad_prev_ds = valid_text.replace(&orig_prev, &forged_prev);
+    assert_ne!(bad_prev_ds, valid_text);
+    assert!(
+        read_envelopes(bad_prev_ds.as_bytes(), false, primary.dataset_id()).is_err(),
+        "H prev with a foreign dataset UUID must be rejected"
+    );
 }
 
 #[test]
@@ -1074,6 +1085,7 @@ fn pending_batch_crash_recovery_reconciles_cursor_annotations_and_digests() {
                     .annotation(2)
                     .and_then(|a| a.digest)
                     .map(|d| hex_encode(&d)),
+                commit_meta: None,
             },
             PendingBatchEntry {
                 seq: 3,
@@ -1084,6 +1096,7 @@ fn pending_batch_crash_recovery_reconciles_cursor_annotations_and_digests() {
                     .annotation(3)
                     .and_then(|a| a.digest)
                     .map(|d| hex_encode(&d)),
+                commit_meta: None,
             },
         ],
     });
@@ -1427,4 +1440,88 @@ fn follower_holds_restored_on_reopen_before_gc_and_bounded() {
             .followers
             .contains_key("ephemeral")
     );
+}
+
+#[test]
+fn same_head_adopt_generation_replaces_divergent_local_quads() {
+    let dir = TempDir::new().unwrap();
+    let p_dir = dir.path().join("primary");
+    let r_dir = dir.path().join("replica");
+    let stage_dir = dir.path().join("stage");
+
+    let primary = Store::open(&p_dir, StoreOptions::default()).unwrap();
+    // Clone empty dataset at commit 0 so both share the exact same dataset_id.
+    materialize_capture(&primary, &r_dir);
+
+    // Commit 1 on primary writes ("s1", "p", "primary-value").
+    insert_quad(
+        &primary,
+        &quad("s1", "p", "primary-value"),
+        Some("primary-c1"),
+    );
+    let env1 = build_envelope_from_primary(&primary, 1, [0u8; 32]);
+
+    // Diverge replica locally at the SAME (dataset_id, seq=1) with DIFFERENT data.
+    let replica = Store::open(&r_dir, StoreOptions::default()).unwrap();
+    insert_quad(
+        &replica,
+        &quad("s1", "p", "divergent-local"),
+        Some("local-c1"),
+    );
+    replica
+        .set_role(Role::Replica {
+            primary: primary_ref(),
+        })
+        .unwrap();
+    assert_eq!(replica.dataset_id(), primary.dataset_id());
+    assert_eq!(replica.head_commit().seq, 1);
+    assert_ne!(dump_quads(&replica), dump_quads(&primary));
+
+    // Same-head adoption MUST replace the local generation's data along with the cut hash,
+    // never certifying the divergent local snapshot.
+    materialize_capture(&primary, &stage_dir);
+    let adopted = replica
+        .adopt_generation_with_cut(&stage_dir, Some(1), Some(env1.record_hash))
+        .unwrap();
+    assert_eq!(adopted.seq, 1);
+    assert_eq!(dump_quads(&replica), dump_quads(&primary));
+    assert_eq!(
+        replica.annotation(1).and_then(|a| a.message).as_deref(),
+        Some("primary-c1")
+    );
+    assert_eq!(
+        replica.replication_file().last_hash_bytes().unwrap(),
+        Some(env1.record_hash)
+    );
+
+    // Subsequent commit 2 deleting the primary's quad must apply cleanly on top.
+    {
+        let mut tx = primary.write();
+        let q_del = quad("s1", "p", "primary-value");
+        let del_ids = [
+            tx.intern(&q_del.subject.clone().into()).unwrap(),
+            tx.intern(&q_del.predicate.clone().into()).unwrap(),
+            tx.intern(&q_del.object).unwrap(),
+            sparkles_core::id::Id::DEFAULT_GRAPH,
+        ];
+        tx.delete(del_ids).unwrap();
+        let q_add = quad("s2", "p", "v2");
+        let add_ids = [
+            tx.intern(&q_add.subject.clone().into()).unwrap(),
+            tx.intern(&q_add.predicate.clone().into()).unwrap(),
+            tx.intern(&q_add.object).unwrap(),
+            sparkles_core::id::Id::DEFAULT_GRAPH,
+        ];
+        tx.insert(add_ids).unwrap();
+        tx.commit().unwrap();
+    }
+    let env2 = build_envelope_from_primary(&primary, 2, env1.record_hash);
+    assert_eq!(replica.apply_replicated_envelopes(&[env2]).unwrap(), 2);
+    assert_eq!(dump_quads(&replica), dump_quads(&primary));
+
+    // Reopen must also preserve the adopted snapshot and catalog.
+    drop(replica);
+    let reopened = Store::open(&r_dir, StoreOptions::default()).unwrap();
+    assert_eq!(reopened.head_commit().seq, 2);
+    assert_eq!(dump_quads(&reopened), dump_quads(&primary));
 }
