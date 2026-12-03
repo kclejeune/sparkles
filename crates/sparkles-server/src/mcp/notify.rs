@@ -108,6 +108,15 @@ fn hash<T: Hash>(t: &T) -> u64 {
     h.finish()
 }
 
+/// Monotonic configuration revisions and semantic configuration fingerprint cached in a
+/// stored-query watch cursor (r4 P2.3, r6 P2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueryConfigCursor {
+    store_rev: u64,
+    dataset_rev: u64,
+    fingerprint: u64,
+}
+
 /// Cached commit cursor for one watched data-change resource so idle ticks cost O(1).
 #[derive(Clone, Copy, Debug)]
 struct DataCursor {
@@ -117,16 +126,17 @@ struct DataCursor {
     /// only when unavailable, never a fake `0` or stale baseline).
     /// For QueryResults: stored query version.
     extra: Option<u64>,
-    /// For QueryResults: hash of the dataset's semantic query configuration
-    /// (query-time reasoning setting, reasoning record, RDFS on read, prefixes,
-    /// aggregate error mode, DESCRIBE settings) sampled consistently with execution.
-    config: Option<u64>,
+    /// For QueryResults: monotonic `(store_rev, dataset_rev)` revisions and semantic
+    /// configuration fingerprint (query-time reasoning setting, reasoning record, RDFS
+    /// on read, prefixes, aggregate error mode, DESCRIBE settings) sampled consistently
+    /// with execution.
+    config: Option<QueryConfigCursor>,
     revision: u64,
     state: u64,
 }
 
 /// Snapshot of a dataset's semantic query configuration sampled consistently with a
-/// stored-query watch evaluation (r4 P2.3, r5 P1.1 & P2.1).
+/// stored-query watch evaluation (r4 P2.3, r5 P1.1 & P2.1, r6 P2.1).
 struct QueryConfigSample {
     prefixes: BTreeMap<String, String>,
     mode: sparkles::reasoning::ReasoningMode,
@@ -137,6 +147,16 @@ struct QueryConfigSample {
     store_rev: u64,
     dataset_rev: u64,
     fingerprint: u64,
+}
+
+impl QueryConfigSample {
+    fn cursor(&self) -> QueryConfigCursor {
+        QueryConfigCursor {
+            store_rev: self.store_rev,
+            dataset_rev: self.dataset_rev,
+            fingerprint: self.fingerprint,
+        }
+    }
 }
 
 fn sample_query_config(ds: &crate::state::Dataset) -> Option<QueryConfigSample> {
@@ -191,8 +211,11 @@ fn sample_query_config(ds: &crate::state::Dataset) -> Option<QueryConfigSample> 
         }
         // Sample RDFS on read directly rather than via `Dataset::query_options()` so
         // `DatasetState::reasoning` is never locked twice or held across another lock.
+        // Never key RDFS by `Arc::as_ptr`: two schema replacements between polls can
+        // reuse the freed `Arc` address at the same data head. `QueryConfigCursor`
+        // tracks `(store_rev, dataset_rev)` directly so any schema replacement
+        // invalidates cursor reuse.
         let rdfs = ds.dataset.reasoning().rdfs().get();
-        let rdfs_ptr = rdfs.as_ref().map_or(0usize, |r| Arc::as_ptr(r) as usize);
         let aggregate_errors = ds.store.aggregate_errors();
         let describe = ds.store.describe_settings();
 
@@ -211,7 +234,7 @@ fn sample_query_config(ds: &crate::state::Dataset) -> Option<QueryConfigSample> 
             &prefixes,
             query_setting_json,
             record_fp,
-            rdfs_ptr,
+            rdfs.is_some(),
             aggregate_errors_str,
             describe_json,
         ));
@@ -1224,11 +1247,12 @@ impl McpServer {
                 let Some(config) = sample_query_config(&ds) else {
                     return ResourcePoll::TransientError;
                 };
+                let config_cursor = config.cursor();
                 if let Some(c) = *cursor
                     && c.instance == instance
                     && c.commit == head
                     && c.extra == Some(ver)
-                    && c.config == Some(config.fingerprint)
+                    && c.config == Some(config_cursor)
                 {
                     return ResourcePoll::State(c.state);
                 }
@@ -1245,7 +1269,7 @@ impl McpServer {
                 if let Some(c) = *cursor
                     && c.instance == instance
                     && c.extra == Some(ver)
-                    && c.config == Some(config.fingerprint)
+                    && c.config == Some(config_cursor)
                     && head > c.commit
                     && !config.has_reasoning_record
                     && config.rdfs.is_none()
@@ -1272,7 +1296,7 @@ impl McpServer {
                     instance,
                     commit: head,
                     extra: Some(ver),
-                    config: Some(config.fingerprint),
+                    config: Some(config_cursor),
                     revision: 0,
                     state,
                 });
@@ -1471,4 +1495,52 @@ fn look_blocking(
         }
     }
     (tools, resources, states, found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{AppState, DbType};
+    use sparkles::reasoning::{ReasoningRecord, rdfs::NewSchema};
+    use sparkles::store::StoreOptions;
+    use std::time::Duration;
+
+    #[test]
+    fn sample_query_config_cursor_tracks_revisions_across_rdfs_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let st =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        let ds = st.attach("notify_cfg", DbType::Memory, None).unwrap();
+        ds.set_reasoning(Some(ReasoningRecord {
+            profile: "rdfs".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let rdfs = ds.dataset.reasoning().rdfs();
+        rdfs.set(NewSchema::Graph("urn:one".into())).unwrap();
+
+        let s1 = sample_query_config(&ds).expect("initial sample");
+        let s1_repeat = sample_query_config(&ds).expect("unchanged repeat sample");
+        assert_eq!(
+            s1.cursor(),
+            s1_repeat.cursor(),
+            "unchanged config must produce an identical cursor key"
+        );
+        // Drop both samples so subsequent schema replacements may reuse the freed Arc address.
+        let c1 = s1.cursor();
+        drop(s1);
+        drop(s1_repeat);
+
+        rdfs.set(NewSchema::Graph("urn:two".into())).unwrap();
+        rdfs.set(NewSchema::Graph("urn:tri".into())).unwrap();
+
+        let s2 = sample_query_config(&ds).expect("post-replacement sample");
+        let c2 = s2.cursor();
+        assert_eq!(c2.store_rev, c1.store_rev);
+        assert_eq!(c2.dataset_rev, c1.dataset_rev + 2);
+        assert_ne!(
+            c2, c1,
+            "double RDFS replacement must invalidate the query config cursor"
+        );
+    }
 }

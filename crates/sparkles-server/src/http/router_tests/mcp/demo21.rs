@@ -5836,3 +5836,198 @@ async fn demo21_r6_p2_1_stored_query_watch_rejects_aba_config_race() {
         assert!(verify_fired.load(Ordering::Acquire));
     }
 }
+
+/// r6 P2.1: Replacing RDFS schemas twice between stored-query watch polls at the same
+/// data head must invalidate the same-head cursor shortcut (even if the `Arc` heap
+/// address is reused) and emit an update when the deterministic ASK result flips, while
+/// unchanged RDFS/config continues to hit the same-head shortcut without spurious updates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demo21_r7_p2_1_stored_query_watch_detects_double_rdfs_replacement_at_same_head() {
+    use sparkles::reasoning::{ReasoningRecord, rdfs::NewSchema};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut st =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let state = Arc::new(st);
+    let ds = state.attach("r7rdfs", DbType::Memory, None).unwrap();
+    let app = crate::http::router(state.clone());
+
+    sparkles::sparql::update::update(
+        &ds.store,
+        "INSERT DATA {
+            <urn:s> a <urn:Sub> .
+            GRAPH <urn:one> { <urn:Sub> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:Super> . }
+        }",
+        &Default::default(),
+    )
+    .unwrap();
+
+    ds.set_reasoning(Some(ReasoningRecord {
+        profile: "rdfs".into(),
+        ..Default::default()
+    }))
+    .unwrap();
+    ds.dataset
+        .reasoning()
+        .rdfs()
+        .set(NewSchema::Graph("urn:one".into()))
+        .unwrap();
+
+    let put_q = send(
+        &app,
+        axum::http::Request::put("/$/queries/r7rdfs/has_super")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "query": "ASK { <urn:s> a <urn:Super> }",
+                    "mcp": true
+                }))
+                .unwrap(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(put_q.status.is_success(), "{}", put_q.text());
+
+    let uri = "sparkles://r7rdfs/queries/has_super/results".to_string();
+
+    // Confirm baseline ASK result is `true` under schema graph `urn:one`.
+    let initial_read = modern(&app, "resources/read", json!({"uri": uri}), &[]).await;
+    let initial_json: J = serde_json::from_str(
+        initial_read.rpc()["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(initial_json["boolean"], true, "{initial_json}");
+
+    let mcp = McpServer::new(
+        state.clone(),
+        McpConfig {
+            watch_interval: Duration::from_millis(25),
+            ..McpConfig::default()
+        },
+    );
+    let mut watcher = mcp.watcher(
+        Principal::local(),
+        &Watch {
+            tools: false,
+            resources: false,
+            uris: vec![uri.clone()],
+        },
+    );
+
+    // Count actual query evaluations (only reached when the same-head shortcut is bypassed).
+    let eval_count = Arc::new(AtomicUsize::new(0));
+    let eval_counter = Arc::clone(&eval_count);
+    let _hooks = crate::mcp::notify::install_watch_query_config_hooks(
+        ds.store.owner_dataset_id(),
+        "has_super",
+        Some(Arc::new(move || {
+            eval_counter.fetch_add(1, Ordering::AcqRel);
+        })),
+        None,
+    );
+
+    // Unchanged head and unchanged RDFS/config must hit the same-head shortcut cleanly
+    // across multiple poll ticks with zero re-evaluations and no spurious notifications.
+    let idle = tokio::time::timeout(Duration::from_millis(150), watcher.next()).await;
+    assert!(
+        idle.is_err(),
+        "unchanged RDFS/config must not emit a spurious notification: {idle:?}"
+    );
+    assert_eq!(
+        eval_count.load(Ordering::Acquire),
+        0,
+        "unchanged RDFS/config at the same head must hit the same-head cursor shortcut"
+    );
+
+    // Replace RDFS schemas twice between polls without advancing the data head, flipping
+    // the deterministic ASK result from `true` to `false`.
+    let head_before = ds.store.head_commit().seq;
+    let rev_before = ds.dataset.query_config_revision();
+    ds.dataset
+        .reasoning()
+        .rdfs()
+        .set(NewSchema::Graph("urn:two".into()))
+        .unwrap();
+    ds.dataset
+        .reasoning()
+        .rdfs()
+        .set(NewSchema::Graph("urn:tri".into()))
+        .unwrap();
+    assert_eq!(ds.store.head_commit().seq, head_before);
+    assert_eq!(ds.dataset.query_config_revision(), rev_before + 2);
+
+    let evt = tokio::time::timeout(Duration::from_secs(3), watcher.next())
+        .await
+        .expect("watcher must detect double RDFS replacement at the same head and notify");
+    assert_eq!(evt, Change::Updated(uri.clone()));
+    let evals_after_flip = eval_count.load(Ordering::Acquire);
+    assert!(
+        evals_after_flip >= 1,
+        "watcher must re-evaluate after double RDFS replacement"
+    );
+
+    let after_read = modern(&app, "resources/read", json!({"uri": uri}), &[]).await;
+    let after_json: J = serde_json::from_str(
+        after_read.rpc()["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after_json["boolean"], false, "{after_json}");
+
+    // Once steady again at the new revision and same head, idle polls must hit the
+    // same-head shortcut again with no re-evaluations or spurious notifications.
+    let steady = tokio::time::timeout(Duration::from_millis(150), watcher.next()).await;
+    assert!(
+        steady.is_err(),
+        "steady post-replacement state must not emit a spurious notification: {steady:?}"
+    );
+    assert_eq!(
+        eval_count.load(Ordering::Acquire),
+        evals_after_flip,
+        "steady post-replacement state must hit the same-head cursor shortcut"
+    );
+
+    // Replacing RDFS schemas twice at the same head when the ASK result stays `false`
+    // must re-evaluate once, advance the cached cursor revision, and emit no spurious update.
+    let rev_before_noop = ds.dataset.query_config_revision();
+    ds.dataset
+        .reasoning()
+        .rdfs()
+        .set(NewSchema::Graph("urn:four".into()))
+        .unwrap();
+    ds.dataset
+        .reasoning()
+        .rdfs()
+        .set(NewSchema::Graph("urn:five".into()))
+        .unwrap();
+    assert_eq!(ds.store.head_commit().seq, head_before);
+    assert_eq!(ds.dataset.query_config_revision(), rev_before_noop + 2);
+
+    let noop = tokio::time::timeout(Duration::from_millis(200), watcher.next()).await;
+    assert!(
+        noop.is_err(),
+        "RDFS replacement with unchanged ASK result must not emit a spurious notification: {noop:?}"
+    );
+    let evals_after_noop = eval_count.load(Ordering::Acquire);
+    assert!(
+        evals_after_noop > evals_after_flip,
+        "RDFS replacement must invalidate the cursor and re-evaluate even when the result is unchanged"
+    );
+
+    let settled = tokio::time::timeout(Duration::from_millis(150), watcher.next()).await;
+    assert!(
+        settled.is_err(),
+        "settled post-noop state must not emit a spurious notification: {settled:?}"
+    );
+    assert_eq!(
+        eval_count.load(Ordering::Acquire),
+        evals_after_noop,
+        "settled post-noop state must resume hitting the same-head cursor shortcut"
+    );
+}
