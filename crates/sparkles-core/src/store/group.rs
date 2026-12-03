@@ -504,7 +504,7 @@ impl Coordinator {
             });
             batch
         };
-        self.drive_sealed(store, batch, None, None)
+        self.drive_sealed(store, batch, None, PublishFences::default())
     }
 
     /// Write, synchronize and publish an already-sealed prefix (`s.syncing`).
@@ -518,7 +518,7 @@ impl Coordinator {
         store: &Store,
         mut batch: Vec<Pending>,
         solo_sync: Option<&mut Option<(SyncPath, Duration)>>,
-        mut solo_liveness: Option<BranchPublishFence>,
+        mut solo_fences: PublishFences,
     ) -> Result<bool> {
         let grouped = batch[0].grouped;
         let has_control = batch.iter().any(|p| p.control.is_some());
@@ -544,7 +544,7 @@ impl Coordinator {
                 &batch,
                 &mut self.vocab.lock(),
                 solo_sync,
-                solo_liveness.is_some(),
+                solo_fences.liveness.is_some(),
             )
         };
         if grouped {
@@ -574,11 +574,12 @@ impl Coordinator {
             // ticket before parking is woken, and an old waiter never leads an unrelated
             // prefix.
             Ok(_) => {
-                // Every commit in this batch is now durable on disk. Release any solo
-                // per-branch publish fence BEFORE waiting on an earlier publishing
-                // prefix or invoking `CommitGuard::committed` so callbacks acquiring
-                // family hold locks cannot invert against branch deletion.
-                drop(solo_liveness.take());
+                // Every commit in this batch is now durable on disk. Release both the
+                // per-branch publish fence and any branch-metadata gate BEFORE waiting
+                // on an earlier publishing prefix or invoking `CommitGuard::committed`
+                // so callbacks acquiring family hold locks cannot invert against branch
+                // deletion.
+                drop(std::mem::take(&mut solo_fences));
                 if has_control {
                     store.failpoint("control-commit-synced");
                 }
@@ -925,7 +926,7 @@ impl Store {
             changes: Some(&p.changes),
             change,
             validated: p.validation.is_some(),
-            release_fence: None,
+            release_fences: PublishFences::default(),
         }));
         // The control state becomes visible strictly after the snapshot (spec C26 §7.1).
         if let Some(state) = p.control.take() {
@@ -949,8 +950,8 @@ impl WriteTxn<'_> {
         validation: Option<Arc<crate::guard::ValidationSummary>>,
         grouped: bool,
         sync: &mut Option<(SyncPath, Duration)>,
-        hook: Option<crate::guard::CommitHook<'_>>,
-        liveness_fence: Option<BranchPublishFence>,
+        armed: ArmedCommitHook<'_>,
+        fences: PublishFences,
     ) -> Result<(Receipt, Arc<Snapshot>)> {
         let store = self.store;
         let group = store
@@ -958,7 +959,14 @@ impl WriteTxn<'_> {
             .as_ref()
             .expect("persistent store has a commit coordinator");
         let message = match &self.opts.message {
-            Some(m) => crate::annotations::validate_message(m)?,
+            Some(m) => match crate::annotations::validate_message(m) {
+                Ok(msg) => msg,
+                Err(e) => {
+                    drop(fences);
+                    armed.retire(&mut self.guard);
+                    return Err(e);
+                }
+            },
             None => None,
         };
         let bytes = self.wal_bytes();
@@ -972,12 +980,30 @@ impl WriteTxn<'_> {
         let reserved = store
             .quota
             .reserve(bytes.saturating_add(vocab).saturating_add(annotation));
-        self.check_storage_for(self.net_ins > 0, 0, 0)?;
+        if let Err(e) = self.check_storage_for(self.net_ins > 0, 0, 0) {
+            drop(fences);
+            armed.retire(&mut self.guard);
+            return Err(e);
+        }
         let c = self.next_commit(validation.as_deref());
         // the control frame the commit carries, which names it (spec C26 §7.1)
-        let control = self.control_frame(c.seq, c.timestamp_ms)?;
+        let control = match self.control_frame(c.seq, c.timestamp_ms) {
+            Ok(control) => control,
+            Err(e) => {
+                drop(fences);
+                armed.retire(&mut self.guard);
+                return Err(e);
+            }
+        };
         let control_bytes = match &control {
-            Some((frame, _)) => frame.encode()?,
+            Some((frame, _)) => match frame.encode() {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    drop(fences);
+                    armed.retire(&mut self.guard);
+                    return Err(e);
+                }
+            },
             None => Vec::new(),
         };
         let mut snapshot = SnapshotBuilder::after(&self.base, c.seq)
@@ -1055,13 +1081,20 @@ impl WriteTxn<'_> {
         } else {
             0
         };
-        let data = wal::encode_txn_with_control(
+        let data = match wal::encode_txn_with_control(
             &self.log,
             &control_bytes,
             self.configuration,
             self.guard.next_bnode,
             wal::Seal::of(&c, annotated, unfenced),
-        )?;
+        ) {
+            Ok(data) => data,
+            Err(e) => {
+                drop(fences);
+                armed.retire(&mut self.guard);
+                return Err(e);
+            }
+        };
         let data_len = data.len() as u64;
         if control_bytes.is_empty() {
             debug_assert_eq!(data_len, bytes, "the queued bytes are the records'");
@@ -1071,7 +1104,7 @@ impl WriteTxn<'_> {
                 "control_wal_bytes ({bytes}) underestimated encoded records ({data_len})"
             );
         }
-        store.arm_commit_hook(&mut self.guard, hook, c.seq, &self.opts)?;
+        let _ = armed;
         // A merge's record is durable before its commit (open drops one above the head).
         if let Some(m) = self.merge.as_mut() {
             m.seq = c.seq;
@@ -1205,7 +1238,7 @@ impl WriteTxn<'_> {
                 w,
                 committed: c,
             };
-            group.drive_sealed(store, batch, Some(sync), liveness_fence)?;
+            group.drive_sealed(store, batch, Some(sync), fences)?;
             drop(solo_head);
             debug_assert_eq!(w.head.seq, c.seq);
             if arm_control {
@@ -1227,7 +1260,7 @@ impl WriteTxn<'_> {
             };
             drop(self.guard.0.take());
             let queued = std::time::Instant::now();
-            group.drive_sealed(store, batch, None, liveness_fence)?;
+            group.drive_sealed(store, batch, None, fences)?;
             store.commit_stats.waited(queued.elapsed());
         } else {
             w.head = c;
@@ -5199,8 +5232,15 @@ mod tests {
                 .unwrap();
             txn.insert(ids).unwrap();
             let mut sync = None;
+            let armed = ArmedCommitHook::none(&txn.guard);
             let err = txn
-                .publish_grouped(None, group_commit, &mut sync, None, None)
+                .publish_grouped(
+                    None,
+                    group_commit,
+                    &mut sync,
+                    armed,
+                    PublishFences::default(),
+                )
                 .map(|(r, _)| r);
             drop(txn);
             assert!(

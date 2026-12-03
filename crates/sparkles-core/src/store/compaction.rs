@@ -916,8 +916,7 @@ impl Store {
     pub fn set_compaction_settings(&self, s: Option<CompactionSettings>) -> Result<()> {
         let s = s.unwrap_or_default();
         s.validate()?;
-        let _fence = self.branching.sidecar_fence.read();
-        self.check_branch_writable()?;
+        let _fence = self.lock_branch_publish_fence()?;
         let mut cur = self.compaction.settings.lock();
         if let Some(root) = &self.root {
             let path = root.join(COMPACTION_FILE);
@@ -1391,6 +1390,23 @@ impl Store {
         // the commits up to the new base are in the old generation's log only: the change
         // log must hold them durably before that log can go
         self.sync_change_log()?;
+        // Evaluate user-supplied `prefix_filter` OUTSIDE the writer lock and OUTSIDE
+        // `publish_fence`, skipping any names already bound or removed so a filter that
+        // reads `head_commit()` cannot self-deadlock on `writer` and existing bindings
+        // are never re-filtered. Admission is revalidated under `removed_prefixes` and
+        // `prefixes` at switch time.
+        let candidate_prefixes: BTreeMap<String, String> = if meta.prefixes.is_empty() {
+            BTreeMap::new()
+        } else {
+            let removed = self.removed_prefixes.lock();
+            let cur = self.prefixes.lock();
+            meta.prefixes
+                .iter()
+                .filter(|(k, _)| !cur.contains_key(*k) && !removed.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        let prefix_rejected = self.evaluate_prefix_filter(&candidate_prefixes);
         // the switch, under the writer lock
         let mut w = self.lock_writer(&crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
@@ -1442,9 +1458,6 @@ impl Store {
                 }
             }
         }
-        // Evaluate user-supplied `prefix_filter` before acquiring `publish_fence` so no
-        // user callback ever executes under the switch fence.
-        let prefix_rejected = self.evaluate_prefix_filter(&meta.prefixes);
         // Serialize the final liveness check and the durable (`CURRENT`) + in-memory
         // snapshot switch against branch deletion/retirement under this branch's
         // per-branch `publish_fence`. `Publication::Switch` releases the fence right
@@ -1491,7 +1504,7 @@ impl Store {
         }
         w.tap = None;
         run.published = true;
-        if let Err(e) = self.add_prefixes_already_fenced(&meta.prefixes, &prefix_rejected) {
+        if let Err(e) = self.add_prefixes_already_fenced(&candidate_prefixes, &prefix_rejected) {
             w.poisoned = true;
             return Err(e);
         }

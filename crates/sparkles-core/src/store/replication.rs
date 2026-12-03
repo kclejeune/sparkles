@@ -770,8 +770,7 @@ impl Store {
     /// the administrative transition kind (`"promote"`, `"demote"`, `"follow"`).
     pub fn set_role_with_transition(&self, role: Role, transition: Option<&str>) -> Result<()> {
         let _w = self.writer.lock();
-        let _fence = self.branching.sidecar_fence.read();
-        self.check_branch_writable()?;
+        let _fence = self.lock_branch_publish_fence()?;
         let mut rep = self.replication.lock();
         rep.file.set_role(&role);
         if let Some(t) = transition {
@@ -899,8 +898,7 @@ impl Store {
         hash: [u8; 32],
         persist: bool,
     ) -> Result<()> {
-        let _fence = self.branching.sidecar_fence.read();
-        self.check_branch_writable()?;
+        let _fence = self.lock_branch_publish_fence()?;
         let mut rep = self.replication.lock();
         rep.file.record_hashes.insert(seq, hex_encode(&hash));
         while rep.file.record_hashes.len() > crate::replication::MAX_RETAINED_RECORD_HASHES {
@@ -927,8 +925,7 @@ impl Store {
         persist: bool,
         expected: HistoryEpoch,
     ) -> Result<bool> {
-        let _fence = self.branching.sidecar_fence.read();
-        self.check_branch_writable()?;
+        let _fence = self.lock_branch_publish_fence()?;
         if !expected.is_stable() {
             return Ok(false);
         }
@@ -956,8 +953,7 @@ impl Store {
 
     /// Record the last applied followed settings tag in `replication.json`.
     pub fn set_replication_settings_tag(&self, tag: Option<String>) -> Result<()> {
-        let _fence = self.branching.sidecar_fence.read();
-        self.check_branch_writable()?;
+        let _fence = self.lock_branch_publish_fence()?;
         let mut rep = self.replication.lock();
         rep.file.settings_tag = tag;
         if let Some(root) = &self.root {
@@ -985,8 +981,7 @@ impl Store {
                 "apply_replicated_prefixes requires a replica dataset".into(),
             ));
         }
-        let _fence = self.branching.sidecar_fence.read();
-        self.check_branch_writable()?;
+        let _fence = self.lock_branch_publish_fence()?;
         // Acquire `removed_prefixes` before `prefixes` (matching `set_prefix` lock order).
         let mut cur_removed = self.removed_prefixes.lock();
         let mut cur_prefixes = self.prefixes.lock();
@@ -1026,9 +1021,12 @@ impl Store {
         address: Option<String>,
         hold_ttl_ms: u64,
     ) -> Result<()> {
-        let _fence = self.branching.sidecar_fence.read();
         self.check_branch_writable()?;
+        // Read the clock (which may invoke a test/custom clock callback) BEFORE acquiring
+        // `publish_fence`, then linearize the durable `replication.json` write against
+        // branch deletion/retirement under `publish_fence`.
         let now = self.now_ms();
+        let _fence = self.lock_branch_publish_fence()?;
         let expire_window = if hold_ttl_ms > 0 {
             hold_ttl_ms.min(i64::MAX as u64) as i64
         } else {
@@ -1108,11 +1106,13 @@ impl Store {
     /// Initialize persisted follower holds on open with a configured hold TTL, evicting
     /// expired followers and enforcing [`MAX_FOLLOWER_RECORDS`] before history GC runs.
     pub fn refresh_follower_holds(&self, hold_ttl_ms: u64) {
-        let _fence = self.branching.sidecar_fence.read();
         if self.check_branch_writable().is_err() {
             return;
         }
         let now = self.now_ms();
+        let Ok(_fence) = self.lock_branch_publish_fence() else {
+            return;
+        };
         let expire_window = if hold_ttl_ms > 0 {
             hold_ttl_ms.min(i64::MAX as u64) as i64
         } else {
@@ -1883,7 +1883,7 @@ impl Store {
                     changes: Some(&p.ops),
                     change,
                     validated: false,
-                    release_fence: None,
+                    release_fences: PublishFences::default(),
                 }));
             }
             if let Err(e) = self.catalog.lock().sync() {
@@ -1935,7 +1935,7 @@ impl Store {
                     changes: Some(&p.ops),
                     change,
                     validated: false,
-                    release_fence: None,
+                    release_fences: PublishFences::default(),
                 }));
             }
         }
@@ -2530,52 +2530,20 @@ impl Store {
             },
         );
         self.disarm_switch(&mut w);
-        drop(publish_fence);
 
         w.head = adopted_head;
         w.next_bnode = w.next_bnode.max(replayed_next_bnode);
         w.tap = None;
 
-        // Register adopted generation in history. On a same-head replacement, move every
-        // superseded generation out of `h.gens` into `h.superseded_gens` so it is immediately
-        // ineligible for main history reads and cascade reconstruction while `collect_history`
-        // (after `replication.json` durably records `min_history_generation`) retires only
-        // unheld directories and preserves files still needed by linked branches or leases.
         let old_snap = self.current.load_full();
         let old_gen_no = commit::generation_number(&old_snap.generation.name);
-        if let Some(hist) = &self.history {
-            let mut h = hist.lock();
-            if is_same_head {
-                let superseded: Vec<(u32, PathBuf)> = h
-                    .gens
-                    .iter()
-                    .filter(|(no, _)| **no < local_gen_no)
-                    .map(|(&no, g)| (no, g.dir.clone()))
-                    .collect();
-                for (no, dir) in superseded {
-                    h.gens.remove(&no);
-                    h.open.retain(|(n, _)| *n != no);
-                    h.cache.retain(|c| c.generation != no);
-                    h.superseded_gens.insert(no, dir);
-                }
-            } else if let Some(old_entry) = h.gens.get_mut(&old_gen_no) {
-                old_entry.end = old_head.seq;
-                old_entry.bytes = dir_bytes(old_entry.dir.as_path());
-            }
-            h.gens.insert(
-                local_gen_no,
-                crate::history::GenEntry {
-                    name: local_gen_name.clone(),
-                    dir: local_gen_dir.clone(),
-                    base: remapped_base,
-                    end: adopted_head.seq,
-                    bytes: 0,
-                },
-            );
-        }
 
         // Build and publish new snapshot BEFORE clearing `pending_adoption` so live
         // readers and writer always see the same generation even if clearing fails.
+        // Hold `publish_fence` through the durable `replication.json` cut finalization
+        // and rollback cleanup, then release it BEFORE taking `self.history.lock()` or
+        // `collect_history` so retirement linearizes cleanly with every durable write
+        // without creating a `history -> table -> publish_fence` cycle.
         let mut new_snap = self
             .snapshot_of(gen_, adopted_head.seq)
             .version(old_snap.version + 1)
@@ -2612,15 +2580,52 @@ impl Store {
                 rep.history_epoch = rep.history_epoch.wrapping_add(1);
                 return Err(e);
             }
-            if let Some(guard) = same_head_guard.as_mut() {
-                guard.finish_locked(&mut rep);
-            }
         }
         cleanup_adopt_rollback_files(
             root,
             rollback_commits_file.as_deref(),
             rollback_annotations_file.as_deref(),
         );
+        drop(publish_fence);
+
+        // Register adopted generation in history outside `publish_fence`. On a same-head
+        // replacement, move every superseded generation out of `h.gens` into
+        // `h.superseded_gens` before releasing `same_head_guard` so cascade readers never
+        // observe superseded generations while `collect_history` retires unheld dirs.
+        if let Some(hist) = &self.history {
+            let mut h = hist.lock();
+            if is_same_head {
+                let superseded: Vec<(u32, PathBuf)> = h
+                    .gens
+                    .iter()
+                    .filter(|(no, _)| **no < local_gen_no)
+                    .map(|(&no, g)| (no, g.dir.clone()))
+                    .collect();
+                for (no, dir) in superseded {
+                    h.gens.remove(&no);
+                    h.open.retain(|(n, _)| *n != no);
+                    h.cache.retain(|c| c.generation != no);
+                    h.superseded_gens.insert(no, dir);
+                }
+            } else if let Some(old_entry) = h.gens.get_mut(&old_gen_no) {
+                old_entry.end = old_head.seq;
+                old_entry.bytes = dir_bytes(old_entry.dir.as_path());
+            }
+            h.gens.insert(
+                local_gen_no,
+                crate::history::GenEntry {
+                    name: local_gen_name.clone(),
+                    dir: local_gen_dir.clone(),
+                    base: remapped_base,
+                    end: adopted_head.seq,
+                    bytes: 0,
+                },
+            );
+        }
+        if let Some(guard) = same_head_guard.as_mut() {
+            let mut rep = self.replication.lock();
+            guard.finish_locked(&mut rep);
+        }
 
         // Run history GC (which refreshes branch holds and retires unheld superseded
         // generations while preserving directories held by linked branches or active leases).

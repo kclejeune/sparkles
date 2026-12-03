@@ -61,9 +61,9 @@ pub(super) struct Committed<'a> {
     pub change: Option<changelog::Pending>,
     /// the guard checked the commit and learns of its publication
     pub validated: bool,
-    /// Per-branch publish fence released once the commit is durable and recorded in
-    /// the catalog, before `CommitGuard::committed` runs.
-    pub release_fence: Option<BranchPublishFence>,
+    /// Per-branch publish fence and optional branch-metadata gate released once the
+    /// commit is durable and recorded in the catalog, before `CommitGuard::committed` runs.
+    pub release_fences: PublishFences,
 }
 
 impl Store {
@@ -157,11 +157,12 @@ impl Store {
         if self.root.is_none() {
             self.forget_annotations();
         }
-        // Drop the per-branch publish fence before invoking the public guard callback so
-        // `CommitGuard::committed` cannot invert against branch deletion's
-        // `holds.state -> publish_fence`. The commit is already durable and recorded in
-        // the catalog, and the writer/group drain still protects storage cleanup.
-        drop(c.release_fence);
+        // Drop both the per-branch publish fence and any branch-metadata publish gate
+        // before invoking the public guard callback so `CommitGuard::committed` cannot
+        // invert against branch deletion's `holds.state -> metadata_publish_gate ->
+        // publish_fence`. The commit is already durable and recorded in the catalog,
+        // and the writer/group drain still protects storage cleanup.
+        drop(c.release_fences);
         // The guard learns of the commit before anyone can see it published, so a writer
         // that waited for the publication checks against the state this commit left.
         if c.validated {
