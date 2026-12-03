@@ -181,3 +181,32 @@ The ORE 2015 sample is `ore2015_sample.zip` of the ORE 2015 Reasoner Competition
 Corpus, Zenodo record 18578. The 298 ontologies that
 `pool_sample/el/classification/fileorder.txt` lists are functional-style files under
 `pool_sample/files`, which both tools read as they are.
+
+## Consistency and realization runs
+
+`scripts/elk-compare/ore-dl.py scan` accepts `--task classification`, `--task consistency`
+and `--task realization` (mapping to the corpus `instantiation` track). It derives one
+deterministic split assignment from the shared inventory across tasks, preserving the
+classification split, and projects each task onto that assignment so task membership
+differences do not shift the development, held-out and final boundaries.
+
+`el_classify` accepts `--task consistency` and `--task realization`. Under `--task consistency`
+it writes the consistency verdict in its JSON line on standard output and optionally to
+`--output FILE`; under `--task realization` it writes the canonical realization output to
+`--realization FILE` (or `--output FILE`).
+`scripts/elk-compare/konclude.py`, `scripts/elk-compare/ElkClassify.java` and
+`scripts/elk-compare/elk.sh` accept `--task consistency` with `--output FILE` for consistency
+verdicts and `--task realization` with `--realization FILE` (or `--output FILE`) for realization
+outputs.
+
+`scripts/elk-compare/dl-oracle.py` checks consistency and realization equivalence directly
+between two reasoners, and `scripts/elk-compare/ours-compare.py --task` judges Sparkles
+consistency and realization runs against HermiT or Konclude under the `equal`, `equal-common`,
+`differs`, `sound` and `unsound` outcomes, enforcing exact named-individual signature agreement
+when `--strict` is set. `scripts/elk-compare/ore-dl-bench.py` runs interleaved native Sparkles
+and Konclude timing rounds with aligned per-round output writing (running Konclude canonical
+conversion outside the timed window), optionally runs HermiT once beforehand (or reads a
+recorded `--hermit-dir`) as a reference oracle outside the interleaved timing loop, binds
+round-one verdicts to `runId`, and summarizes aligned outer wall ratios for accepted, complete,
+judged-equal pairs alongside per-engine inner diagnostics and rejected rows in JSONL and
+Markdown.

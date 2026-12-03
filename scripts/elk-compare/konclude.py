@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Classify an ontology with Konclude and write its taxonomy in el-oracle's reference form.
+"""Run Konclude for classification, consistency or realization and convert its outputs
+into the canonical reference forms that el-oracle.py, dl-oracle.py and ours-compare.py read.
 
-    konclude.py run --konclude BIN [--threads N] [--repeat N] [--taxonomy FILE]
+    konclude.py run --konclude BIN [--task classification|consistency|realization]
+        [--threads N] [--repeat N] [--taxonomy FILE] [--realization FILE] [--output FILE]
         [--raw FILE] INPUT
-    konclude.py convert [--input ONTOLOGY] [--reduce] RAW TAXONOMY
+    konclude.py convert [--task classification|realization] [--input ONTOLOGY] [--reduce]
+        RAW OUT
 
-`run` starts `BIN classification -w N -v -i INPUT -o RAW` N times, one process each, and
-prints one JSON line in the manner of ElkClassify's. wallMs is each process's wall time,
-from the start of the process to its exit, and so covers the parse, the classification and
-the written output. parseMs and totalMs are the parse time and the total processing time
-that Konclude's own log reports, and classifyMs is their difference, the time from the
-parsed ontology to the written hierarchy. peakRssKib is each process's peak resident set.
-The class hierarchy of the last run stays in RAW, which defaults to TAXONOMY with the
-suffix .konclude.owx, and `run` converts it into TAXONOMY.
+`run` starts `BIN <task> -w N -v -i INPUT -o RAW` N times, one process each, and prints
+one JSON line in the manner of ElkClassify's. wallMs is each process's wall time, from
+the start of the process to its exit, and so covers the parse, reasoning and written
+output. parseMs and totalMs are the parse time and total processing time that Konclude's
+own log reports, and classifyMs / consistencyMs / realizeMs is their difference, the time
+from the parsed ontology to the written result. peakRssKib is each process's peak resident
+set. For classification, RAW defaults to TAXONOMY with suffix .konclude.owx and `run`
+converts it into TAXONOMY. For consistency, RAW defaults to OUTPUT with suffix
+.konclude.txt and holds `true` or `false`. For realization, RAW defaults to REALIZATION
+with suffix .konclude.owx and `run` converts it into canonical functional-style
+Declaration(NamedIndividual) and ClassAssertion lines (or SubClassOf(owl:Thing owl:Nothing)
+plus Declaration(NamedIndividual) for an inconsistent ontology).
 
 `convert` reads Konclude's class hierarchy, in OWL/XML or functional-style syntax, and
 writes the form that scripts/el-oracle.py reads and ElkClassify writes:
@@ -46,6 +53,15 @@ from urllib.parse import urljoin
 THING = "http://www.w3.org/2002/07/owl#Thing"
 NOTHING = "http://www.w3.org/2002/07/owl#Nothing"
 OWL_NS = "http://www.w3.org/2002/07/owl#"
+RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+RDFS_NS = "http://www.w3.org/2000/01/rdf-schema#"
+XSD_NS = "http://www.w3.org/2001/XMLSchema#"
+DEFAULT_PREFIXES = {
+    "owl": OWL_NS,
+    "rdf": RDF_NS,
+    "rdfs": RDFS_NS,
+    "xsd": XSD_NS,
+}
 XML_BASE = "{http://www.w3.org/XML/1998/namespace}base"
 TOKEN = re.compile(r"<([^>]*)>|([A-Za-z][\w.-]*)?:([\w.-]*)")
 
@@ -56,26 +72,47 @@ def expand(term, prefixes):
         return term
     if m.group(1) is not None:
         return m.group(1)
-    return prefixes.get(m.group(2) or "", "") + m.group(3)
+    p = m.group(2) or ""
+    if p not in prefixes:
+        raise ValueError(f"unresolved prefix {p!r} in {term!r}")
+    return prefixes[p] + m.group(3)
+
+
+def _resolve_owx_iri(el, prefixes, el_bases, fallback_base):
+    eff_base = el_bases.get(id(el), fallback_base)
+    if "IRI" in el.attrib:
+        raw = el.attrib["IRI"]
+        return urljoin(eff_base, raw) if eff_base else raw
+    if "abbreviatedIRI" in el.attrib:
+        abbr = el.attrib["abbreviatedIRI"]
+        if ":" not in abbr:
+            raise ValueError(f"malformed OWL/XML abbreviatedIRI: {abbr!r}")
+        p, _, n = abbr.partition(":")
+        if p not in prefixes:
+            raise ValueError(f"unresolved OWL/XML prefix {p!r} in {abbr!r}")
+        return prefixes[p] + n
+    return None
+
+
+def _clear_owx_el(el, el_bases):
+    for node in el.iter():
+        el_bases.pop(id(node), None)
+    el.clear()
 
 
 def read_owx(path):
     """Declared classes, subclass pairs and equivalence groups of an OWL/XML file."""
     declared, subs, eqs = set(), [], []
-    prefixes = {"owl": OWL_NS}
+    prefixes = dict(DEFAULT_PREFIXES)
 
     def local(tag):
         return tag.rsplit("}", 1)[-1]
 
-    base = [""]
+    base_stack = [""]
+    el_bases = {}
 
     def iri(el):
-        if "IRI" in el.attrib:
-            return urljoin(base[0], el.attrib["IRI"]) if base[0] else el.attrib["IRI"]
-        if "abbreviatedIRI" in el.attrib:
-            p, _, n = el.attrib["abbreviatedIRI"].partition(":")
-            return prefixes.get(p, "") + n
-        return None
+        return _resolve_owx_iri(el, prefixes, el_bases, base_stack[-1])
 
     def classes(el):
         out = []
@@ -90,34 +127,49 @@ def read_owx(path):
 
     for event, el in ET.iterparse(path, events=("start", "end")):
         if event == "start":
-            if local(el.tag) == "Ontology":
-                base[0] = el.attrib.get(XML_BASE, "")
+            parent_base = base_stack[-1]
+            raw_base = el.attrib.get(XML_BASE)
+            eff_base = (
+                (urljoin(parent_base, raw_base) if parent_base else raw_base)
+                if raw_base is not None
+                else parent_base
+            )
+            base_stack.append(eff_base)
+            el_bases[id(el)] = eff_base
             continue
         tag = local(el.tag)
         if tag == "Prefix":
-            prefixes[el.attrib.get("name", "")] = el.attrib.get("IRI", "")
+            raw_iri = el.attrib.get("IRI")
+            if raw_iri is None:
+                raise ValueError(f"OWL/XML Prefix element missing IRI attribute: {el.attrib!r}")
+            eff_base = el_bases.get(id(el), base_stack[-1])
+            prefixes[el.attrib.get("name", "")] = urljoin(eff_base, raw_iri) if eff_base else raw_iri
+            _clear_owx_el(el, el_bases)
         elif tag == "Declaration":
             for c in el:
-                if local(c.tag) == "Class" and iri(c) is not None:
-                    declared.add(iri(c))
-            el.clear()
+                if local(c.tag) == "Class":
+                    i = iri(c)
+                    if i is not None:
+                        declared.add(i)
+            _clear_owx_el(el, el_bases)
         elif tag == "SubClassOf":
             cs = classes(el)
             if cs and len(cs) == 2:
                 subs.append((cs[0], cs[1]))
-            el.clear()
+            _clear_owx_el(el, el_bases)
         elif tag == "EquivalentClasses":
             cs = classes(el)
             if cs:
                 eqs.append(cs)
-            el.clear()
+            _clear_owx_el(el, el_bases)
+        base_stack.pop()
     return declared, subs, eqs
 
 
 def read_ofn(path):
     """Declared classes, subclass pairs and equivalence groups of a functional-style file."""
     declared, subs, eqs = set(), [], []
-    prefixes = {"owl": OWL_NS}
+    prefixes = dict(DEFAULT_PREFIXES)
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -143,7 +195,23 @@ def read_ofn(path):
     return declared, subs, eqs
 
 
+def is_non_blank_file(path):
+    """Return True iff `path` is a regular file containing at least one non-whitespace character."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for chunk in iter(lambda: f.read(65536), ""):
+                if chunk.strip():
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def read_hierarchy(path):
+    if not is_non_blank_file(path):
+        raise ValueError(f"Konclude raw hierarchy file is blank or missing: {path}")
     with open(path, "rb") as f:
         head = f.read(512).lstrip()
     return read_owx(path) if head.startswith(b"<") else read_ofn(path)
@@ -152,6 +220,277 @@ def read_hierarchy(path):
 def declared_classes(path):
     """The classes an ontology file declares, by the reader of its syntax."""
     return read_hierarchy(path)[0]
+
+
+def read_realization_owx(path):
+    """Declared individuals, declared classes, ClassAssertion (class, individual) pairs,
+    and whether SubClassOf(owl:Thing owl:Nothing) is present in an OWL/XML file."""
+    declared_inds, declared_classes, assertions = set(), set(), set()
+    sub_inconsistent = False
+    prefixes = dict(DEFAULT_PREFIXES)
+    base_stack = [""]
+    el_bases = {}
+
+    def local(tag):
+        return tag.rsplit("}", 1)[-1]
+
+    def iri(el):
+        return _resolve_owx_iri(el, prefixes, el_bases, base_stack[-1])
+
+    for event, el in ET.iterparse(path, events=("start", "end")):
+        if event == "start":
+            parent_base = base_stack[-1]
+            raw_base = el.attrib.get(XML_BASE)
+            eff_base = (
+                (urljoin(parent_base, raw_base) if parent_base else raw_base)
+                if raw_base is not None
+                else parent_base
+            )
+            base_stack.append(eff_base)
+            el_bases[id(el)] = eff_base
+            continue
+        tag = local(el.tag)
+        if tag == "Prefix":
+            raw_iri = el.attrib.get("IRI")
+            if raw_iri is None:
+                raise ValueError(f"OWL/XML Prefix element missing IRI attribute: {el.attrib!r}")
+            eff_base = el_bases.get(id(el), base_stack[-1])
+            prefixes[el.attrib.get("name", "")] = urljoin(eff_base, raw_iri) if eff_base else raw_iri
+            _clear_owx_el(el, el_bases)
+        elif tag == "Declaration":
+            for c in el:
+                ct = local(c.tag)
+                i = iri(c)
+                if i is None:
+                    continue
+                if ct == "NamedIndividual":
+                    declared_inds.add(i)
+                elif ct == "Class":
+                    declared_classes.add(i)
+            _clear_owx_el(el, el_bases)
+        elif tag == "ClassAssertion":
+            children = [c for c in el if local(c.tag) != "Annotation"]
+            if (
+                len(children) == 2
+                and local(children[0].tag) == "Class"
+                and local(children[1].tag) == "NamedIndividual"
+            ):
+                cls = iri(children[0])
+                ind = iri(children[1])
+                if cls is not None and ind is not None:
+                    assertions.add((cls, ind))
+                    declared_inds.add(ind)
+            _clear_owx_el(el, el_bases)
+        elif tag == "SubClassOf":
+            children = [c for c in el if local(c.tag) != "Annotation"]
+            if (
+                len(children) == 2
+                and local(children[0].tag) == "Class"
+                and local(children[1].tag) == "Class"
+            ):
+                if iri(children[0]) == THING and iri(children[1]) == NOTHING:
+                    sub_inconsistent = True
+            _clear_owx_el(el, el_bases)
+        elif tag == "NamedIndividual":
+            # Also catch NamedIndividual occurrences in other axioms when reading input files
+            i = iri(el)
+            if i is not None:
+                declared_inds.add(i)
+        base_stack.pop()
+    return declared_inds, declared_classes, assertions, sub_inconsistent
+
+
+def read_realization_ofn(path):
+    """Declared individuals, declared classes, ClassAssertion (class, individual) pairs,
+    and whether SubClassOf(owl:Thing owl:Nothing) is present in a functional-style file."""
+    declared_inds, declared_classes, assertions = set(), set(), set()
+    sub_inconsistent = False
+    prefixes = dict(DEFAULT_PREFIXES)
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            m = re.match(r"Prefix\(([\w.-]*):=<([^>]*)>\)", line)
+            if m:
+                prefixes[m.group(1)] = m.group(2)
+                continue
+            m = re.match(r"Declaration\(NamedIndividual\((.*)\)\)$", line)
+            if m and "(" not in m.group(1):
+                ts = [expand(t.group(0), prefixes) for t in TOKEN.finditer(m.group(1))]
+                if len(ts) == 1:
+                    declared_inds.add(ts[0])
+                continue
+            m = re.match(r"Declaration\(Class\((.*)\)\)$", line)
+            if m and "(" not in m.group(1):
+                ts = [expand(t.group(0), prefixes) for t in TOKEN.finditer(m.group(1))]
+                if len(ts) == 1:
+                    declared_classes.add(ts[0])
+                continue
+            m = re.match(r"ClassAssertion\((.*)\)$", line)
+            if m and "(" not in m.group(1):
+                ts = [expand(t.group(0), prefixes) for t in TOKEN.finditer(m.group(1))]
+                if len(ts) == 2 and not ts[1].startswith("_:"):
+                    assertions.add((ts[0], ts[1]))
+                    declared_inds.add(ts[1])
+                continue
+            m = re.match(r"SubClassOf\((.*)\)$", line)
+            if m and "(" not in m.group(1):
+                ts = [expand(t.group(0), prefixes) for t in TOKEN.finditer(m.group(1))]
+                if len(ts) == 2 and ts[0] == THING and ts[1] == NOTHING:
+                    sub_inconsistent = True
+    return declared_inds, declared_classes, assertions, sub_inconsistent
+
+
+def read_realization(path):
+    if not is_non_blank_file(path):
+        raise ValueError(f"Konclude raw realization file is blank or missing: {path}")
+    with open(path, "rb") as f:
+        head = f.read(512).lstrip()
+    return read_realization_owx(path) if head.startswith(b"<") else read_realization_ofn(path)
+
+
+def input_individuals(path):
+    """Named individuals declared or referenced in an input ontology (OFN or OWX)."""
+    with open(path, "rb") as f:
+        head = f.read(512).lstrip()
+    if head.startswith(b"<"):
+        return read_realization_owx(path)[0]
+    inds = set()
+    prefixes = dict(DEFAULT_PREFIXES)
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            m = re.match(r"Prefix\(([\w.-]*):=<([^>]*)>\)", line)
+            if m:
+                prefixes[m.group(1)] = m.group(2)
+                continue
+            m = re.match(r"Declaration\(NamedIndividual\((.*)\)\)$", line)
+            if m and "(" not in m.group(1):
+                ts = [expand(t.group(0), prefixes) for t in TOKEN.finditer(m.group(1))]
+                if len(ts) == 1 and not ts[0].startswith("_:"):
+                    inds.add(ts[0])
+                continue
+            if line.startswith(("SameIndividual(", "DifferentIndividuals(")) and line.endswith(")"):
+                body = line[line.index("(") + 1 : -1]
+                if "(" not in body:
+                    for t in TOKEN.finditer(body):
+                        v = expand(t.group(0), prefixes)
+                        if not v.startswith("_:"):
+                            inds.add(v)
+                continue
+            if line.startswith(("ObjectPropertyAssertion(", "NegativeObjectPropertyAssertion(")) and line.endswith(")"):
+                body = line[line.index("(") + 1 : -1]
+                if "(" not in body:
+                    ts = [expand(t.group(0), prefixes) for t in TOKEN.finditer(body)]
+                    if len(ts) == 3:
+                        for v in ts[1:]:
+                            if not v.startswith("_:"):
+                                inds.add(v)
+                continue
+            if line.startswith(("DataPropertyAssertion(", "NegativeDataPropertyAssertion(")) and line.endswith(")"):
+                body = line[line.index("(") + 1 : -1]
+                q = body.find('"')
+                prefix_part = body[:q] if q >= 0 else body
+                if "(" not in prefix_part:
+                    ts = [expand(t.group(0), prefixes) for t in TOKEN.finditer(prefix_part)]
+                    if len(ts) == 2 and not ts[1].startswith("_:"):
+                        inds.add(ts[1])
+                continue
+            if line.startswith("ClassAssertion(") and line.endswith(")"):
+                body = line[len("ClassAssertion(") : -1]
+                # Individual is the final argument (after the class expression)
+                last = body.rsplit(" ", 1)[-1]
+                if last and "(" not in last and ")" not in last and not last.startswith("_:"):
+                    m_tok = TOKEN.fullmatch(last)
+                    if m_tok:
+                        inds.add(expand(last, prefixes))
+    return inds
+
+
+def realization_lines(declared_inds, declared_classes, assertions, sub_inconsistent=False,
+                      extra_inds=(), log_inconsistent=False):
+    """(consistent, lines, individuals_count, assertions_count) in canonical reference form."""
+    all_inds = set(declared_inds) | set(extra_inds) | {ind for _, ind in assertions}
+    has_nothing_assertion = any(cls == NOTHING for cls, _ in assertions)
+    has_non_nothing_assertion = any(cls != NOTHING for cls, _ in assertions)
+    inconsistent = (
+        log_inconsistent
+        or sub_inconsistent
+        or has_nothing_assertion
+        or (NOTHING in declared_classes and not has_non_nothing_assertion)
+    )
+    if inconsistent:
+        lines = [f"SubClassOf(<{THING}> <{NOTHING}>)"]
+        for ind in sorted(all_inds):
+            lines.append(f"Declaration(NamedIndividual(<{ind}>))")
+        return False, sorted(set(lines)), len(all_inds), 0
+    kept = {(cls, ind) for cls, ind in assertions if cls != NOTHING}
+    for ind in all_inds:
+        kept.add((THING, ind))
+    lines = [f"Declaration(NamedIndividual(<{ind}>))" for ind in all_inds]
+    for cls, ind in kept:
+        lines.append(f"ClassAssertion(<{cls}> <{ind}>)")
+    return True, sorted(set(lines)), len(all_inds), len(kept)
+
+
+def convert_realization(raw, out=None, input_path=None, log_inconsistent=False):
+    declared_inds, declared_classes, assertions, sub_inconsistent = read_realization(raw)
+    extra = input_individuals(input_path) if input_path else ()
+    consistent, lines, ind_count, assertion_count = realization_lines(
+        declared_inds,
+        declared_classes,
+        assertions,
+        sub_inconsistent=sub_inconsistent,
+        extra_inds=extra,
+        log_inconsistent=log_inconsistent,
+    )
+    if out is not None:
+        with open(out, "w", encoding="utf-8") as f:
+            for line in lines:
+                f.write(line + "\n")
+    return consistent, ind_count, assertion_count
+
+
+TERMINAL_LOAD_ERRORS = (
+    re.compile(r"All parsers failed\b", re.IGNORECASE),
+    re.compile(r"File ['\"].*?['\"] not found", re.IGNORECASE),
+    re.compile(r"(?:Could not|Cannot|Failed to) (?:open|load)\b", re.IGNORECASE),
+)
+
+
+def check_konclude_log(log_text):
+    """Verify Konclude loaded and processed the input without a terminal parser/load failure.
+
+    Konclude tries multiple format parsers in sequence, so an individual parser error
+    followed by a successful fallback (`Ontology parsed in ... ms.` without `All parsers
+    failed`) is accepted. Terminal failures (`All parsers failed`, missing file, or absence
+    of `Ontology parsed in ... ms.` / `Total processing time: ... ms.`) raise ValueError.
+    """
+    for pat in TERMINAL_LOAD_ERRORS:
+        m = pat.search(log_text)
+        if m:
+            raise ValueError(f"Konclude terminal load failure: {m.group(0)}")
+    if log_ms(log_text, r"[Oo]ntology parsed in (\d+(?:\.\d+)?) ms") is None:
+        raise ValueError("Konclude log missing 'Ontology parsed in ... ms' confirmation")
+    if log_ms(log_text, r"Total processing time: (\d+(?:\.\d+)?) ms") is None:
+        raise ValueError("Konclude log missing 'Total processing time: ... ms' confirmation")
+
+
+def parse_consistency(raw_path=None, log_text=""):
+    """Parse Konclude's consistency verdict from its output file and/or verbose log."""
+    if raw_path and os.path.exists(raw_path):
+        with open(raw_path, encoding="utf-8", errors="replace") as f:
+            body = f.read().strip().lower()
+        if body:
+            if body in ("true", "consistent"):
+                return True
+            if body in ("false", "inconsistent"):
+                return False
+            raise ValueError(f"unrecognized Konclude consistency verdict: {body!r}")
+    if re.search(r"\bis inconsistent\.", log_text):
+        return False
+    if re.search(r"\bis consistent\.", log_text):
+        return True
+    raise ValueError("could not determine consistency verdict from Konclude output")
 
 
 def sccs(graph):
@@ -311,11 +650,32 @@ def log_ms(text, pattern):
     return float(m[-1]) if m else None
 
 
+def _remove_if_exists(path):
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
 def run(args):
-    raw = args.raw or ((args.taxonomy or "konclude") + ".konclude.owx")
+    task = args.task
+    if task == "classification":
+        out_path = args.taxonomy or args.output
+        raw = args.raw or ((out_path or "konclude") + ".konclude.owx")
+    elif task == "realization":
+        out_path = args.realization or args.output
+        raw = args.raw or ((out_path or "konclude") + ".konclude.owx")
+    else:
+        out_path = args.output
+        raw = args.raw or ((out_path or "konclude") + ".konclude.txt")
+    _remove_if_exists(out_path)
     wall, parse, total, rss = [], [], [], []
+    last_log = ""
     for _ in range(args.repeat):
-        cmd = [args.konclude, "classification", "-w", str(args.threads), "-v", "-i", args.input, "-o", raw]
+        _remove_if_exists(raw)
+        cmd = [args.konclude, task, "-w", str(args.threads), "-v", "-i", args.input, "-o", raw]
         t0 = time.monotonic()
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         log = p.stdout.read().decode("utf-8", "replace")
@@ -324,62 +684,154 @@ def run(args):
         p.returncode = os.waitstatus_to_exitcode(status)
         sys.stderr.write(log)
         if p.returncode != 0:
+            _remove_if_exists(raw)
             print(f"Konclude exited with status {p.returncode}", file=sys.stderr)
             sys.exit(p.returncode if p.returncode > 0 else 1)
+        try:
+            check_konclude_log(log)
+        except ValueError as exc:
+            _remove_if_exists(raw)
+            print(f"Konclude failed to load ontology: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if not is_non_blank_file(raw):
+            _remove_if_exists(raw)
+            print(f"Konclude did not write a fresh non-blank raw output file: {raw}", file=sys.stderr)
+            sys.exit(1)
+        last_log = log
         rss.append(usage.ru_maxrss)
         parse.append(log_ms(log, r"[Oo]ntology parsed in (\d+(?:\.\d+)?) ms"))
         total.append(log_ms(log, r"Total processing time: (\d+(?:\.\d+)?) ms"))
-    consistent, classes, unsat = convert(raw, args.taxonomy, args.input) if args.taxonomy else (None, None, None)
-    classify = [t - p if t is not None and p is not None else None for t, p in zip(total, parse)]
+    reason = [t - p if t is not None and p is not None else None for t, p in zip(total, parse)]
 
     def med(xs):
         xs = [x for x in xs if x is not None]
         return round(statistics.median(xs), 1) if xs else None
 
-    print(
-        json.dumps(
-            {
-                "input": args.input,
-                "reasoner": args.label,
-                "threads": args.threads,
-                "classes": classes,
-                "consistent": consistent,
-                "unsatisfiable": unsat,
-                "wallMs": [round(x, 1) for x in wall],
-                "parseMs": parse,
-                "totalMs": total,
-                "classifyMs": classify,
-                "medianWallMs": med(wall),
-                "medianParseMs": med(parse),
-                "medianClassifyMs": med(classify),
-                "peakRssKib": rss,
-                "raw": raw,
-            }
+    if task == "classification":
+        try:
+            consistent, classes, unsat = convert(raw, out_path, args.input) if out_path else (None, None, None)
+        except (OSError, ValueError, ET.ParseError) as exc:
+            print(f"Konclude classification output invalid: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(
+            json.dumps(
+                {
+                    "input": args.input,
+                    "reasoner": args.label,
+                    "threads": args.threads,
+                    "classes": classes,
+                    "consistent": consistent,
+                    "unsatisfiable": unsat,
+                    "wallMs": [round(x, 1) for x in wall],
+                    "parseMs": parse,
+                    "totalMs": total,
+                    "classifyMs": reason,
+                    "medianWallMs": med(wall),
+                    "medianParseMs": med(parse),
+                    "medianClassifyMs": med(reason),
+                    "peakRssKib": rss,
+                    "raw": raw,
+                }
+            )
         )
-    )
+    elif task == "consistency":
+        try:
+            consistent = parse_consistency(raw, last_log)
+        except (OSError, ValueError) as exc:
+            print(f"Konclude consistency output invalid: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if out_path:
+            with open(out_path, "w", encoding="utf-8") as f:
+                f.write("consistent\n" if consistent else "inconsistent\n")
+        print(
+            json.dumps(
+                {
+                    "task": "consistency",
+                    "input": args.input,
+                    "reasoner": args.label,
+                    "threads": args.threads,
+                    "consistent": consistent,
+                    "wallMs": [round(x, 1) for x in wall],
+                    "parseMs": parse,
+                    "totalMs": total,
+                    "consistencyMs": reason,
+                    "medianWallMs": med(wall),
+                    "medianParseMs": med(parse),
+                    "medianConsistencyMs": med(reason),
+                    "peakRssKib": rss,
+                    "raw": raw,
+                }
+            )
+        )
+    else:
+        log_inc = bool(re.search(r"\bis inconsistent\.", last_log))
+        try:
+            if out_path:
+                consistent, ind_count, assertion_count = convert_realization(
+                    raw, out_path, args.input, log_inconsistent=log_inc
+                )
+            else:
+                consistent, ind_count, assertion_count = (not log_inc, None, None)
+        except (OSError, ValueError, ET.ParseError) as exc:
+            print(f"Konclude realization output invalid: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(
+            json.dumps(
+                {
+                    "task": "realization",
+                    "input": args.input,
+                    "reasoner": args.label,
+                    "threads": args.threads,
+                    "consistent": consistent,
+                    "individuals": ind_count,
+                    "classAssertions": assertion_count,
+                    "wallMs": [round(x, 1) for x in wall],
+                    "parseMs": parse,
+                    "totalMs": total,
+                    "realizeMs": reason,
+                    "medianWallMs": med(wall),
+                    "medianParseMs": med(parse),
+                    "medianRealizeMs": med(reason),
+                    "peakRssKib": rss,
+                    "raw": raw,
+                }
+            )
+        )
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--konclude", required=True)
+    r.add_argument("--task", choices=("classification", "consistency", "realization"), default="classification")
     r.add_argument("--label", default="Konclude")
     r.add_argument("--threads", type=int, default=os.cpu_count() or 1)
     r.add_argument("--repeat", type=int, default=1)
     r.add_argument("--taxonomy")
+    r.add_argument("--realization")
+    r.add_argument("--output")
     r.add_argument("--raw")
     r.add_argument("input")
     c = sub.add_parser("convert")
+    c.add_argument("--task", choices=("classification", "realization"), default="classification")
     c.add_argument("--input")
     c.add_argument("--reduce", action="store_true")
     c.add_argument("raw")
     c.add_argument("taxonomy")
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
     if args.cmd == "run":
         if args.threads < 1 or args.repeat < 1:
             ap.error("--threads and --repeat take a positive integer")
         run(args)
+    elif args.task == "realization":
+        consistent, ind_count, assertion_count = convert_realization(args.raw, args.taxonomy, args.input)
+        print(json.dumps({"consistent": consistent, "individuals": ind_count, "classAssertions": assertion_count}))
     else:
         consistent, classes, unsat = convert(args.raw, args.taxonomy, args.input, args.reduce)
         print(json.dumps({"consistent": consistent, "classes": classes, "unsatisfiable": unsat}))

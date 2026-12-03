@@ -721,19 +721,25 @@ pub(super) fn build(
     let mut top: Vec<u32> = Vec::new();
     let mut top_hidden: Vec<Ex> = Vec::new();
     let mut seed_steps = 0usize;
-    k.visit_satisfiable_named_subsumers(TOP, |x| {
-        if x == TOP {
-            return Ok(());
-        }
-        if seed_steps.is_multiple_of(POLL_EVERY) && stop() {
-            return Err(Halt::Stopped);
-        }
-        seed_steps += 1;
-        match pos.get(x as usize).copied().unwrap_or(NONE) {
-            NONE => push_budgeted(&mut top_hidden, x, &mut top_live, budget),
-            p => push_budgeted(&mut top, p, &mut top_live, budget),
-        }
-    })?;
+    k.visit_satisfiable_named_subsumers(
+        TOP,
+        || {
+            if seed_steps.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            seed_steps += 1;
+            Ok(())
+        },
+        |x| {
+            if x == TOP {
+                return Ok(());
+            }
+            match pos.get(x as usize).copied().unwrap_or(NONE) {
+                NONE => push_budgeted(&mut top_hidden, x, &mut top_live, budget),
+                p => push_budgeted(&mut top, p, &mut top_live, budget),
+            }
+        },
+    )?;
     if close {
         let seed_bytes = top.capacity() * std::mem::size_of::<u32>()
             + top_hidden.capacity() * std::mem::size_of::<Ex>();
@@ -1098,33 +1104,39 @@ fn lift_top(
                 }
             }
             if has_hidden {
-                k.visit_satisfiable_named_subsumers(e, |x| {
-                    poll(&mut steps)?;
-                    if pos.get(x as usize).copied().unwrap_or(NONE) == NONE {
-                        push_ex(
-                            x,
-                            at_top,
-                            &mut hidden_seen,
-                            &mut hidden_mem,
-                            &mut stack,
-                            live,
-                        )?;
-                    }
-                    Ok(())
-                })?;
+                k.visit_satisfiable_named_subsumers(
+                    e,
+                    || poll(&mut steps),
+                    |x| {
+                        if pos.get(x as usize).copied().unwrap_or(NONE) == NONE {
+                            push_ex(
+                                x,
+                                at_top,
+                                &mut hidden_seen,
+                                &mut hidden_mem,
+                                &mut stack,
+                                live,
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )?;
             }
         } else {
-            k.visit_satisfiable_named_subsumers(e, |x| {
-                poll(&mut steps)?;
-                push_ex(
-                    x,
-                    at_top,
-                    &mut hidden_seen,
-                    &mut hidden_mem,
-                    &mut stack,
-                    live,
-                )
-            })?;
+            k.visit_satisfiable_named_subsumers(
+                e,
+                || poll(&mut steps),
+                |x| {
+                    push_ex(
+                        x,
+                        at_top,
+                        &mut hidden_seen,
+                        &mut hidden_mem,
+                        &mut stack,
+                        live,
+                    )
+                },
+            )?;
         }
     }
     Ok(())

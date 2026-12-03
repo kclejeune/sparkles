@@ -157,7 +157,7 @@ use dl_root::marker_test_mode;
 #[path = "../../tests/internal/mod.rs"]
 mod differential_tests;
 pub use index::Gap;
-pub use query::Description;
+pub use query::{Description, Realization};
 pub use taxonomy::{BOTTOM_NODE, Node as TaxonomyNode, TOP_NODE, Taxonomy};
 
 use crate::model::*;
@@ -2922,6 +2922,49 @@ impl SplitAnswer {
             instances,
         })
     }
+
+    pub(super) fn realization(&self) -> Realization {
+        if !self.consistent {
+            return Realization {
+                consistent: false,
+                types: self
+                    .individuals
+                    .iter()
+                    .cloned()
+                    .map(|i| (i, Vec::new()))
+                    .collect(),
+            };
+        }
+        let mut top_classes: Vec<Class> = self.taxonomy.top().classes.clone();
+        top_classes.push(Class::thing());
+        top_classes.sort();
+        top_classes.dedup();
+        let mut by_ind: Vec<Vec<Class>> = vec![top_classes; self.individuals.len()];
+        for (node_idx, insts) in self.node_insts.iter().enumerate() {
+            if node_idx == taxonomy::TOP_NODE || node_idx == taxonomy::BOTTOM_NODE {
+                continue;
+            }
+            let classes = &self.taxonomy.node(node_idx).classes;
+            for &j in insts {
+                by_ind[j as usize].extend(classes.iter().cloned());
+            }
+        }
+        let types = self
+            .individuals
+            .iter()
+            .cloned()
+            .zip(by_ind)
+            .map(|(ind, mut cs)| {
+                cs.sort();
+                cs.dedup();
+                (ind, cs)
+            })
+            .collect();
+        Realization {
+            consistent: true,
+            types,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5205,6 +5248,15 @@ impl Classifier {
             return None;
         }
         self.sat.describe(c)
+    }
+
+    /// The realized named-class assertions of the last run ([`Saturation::realization`]),
+    /// or `None` also when axioms were added or removed since.
+    pub fn realization(&self) -> Option<Realization> {
+        if self.axioms.values().any(|h| h.ran != h.count) {
+            return None;
+        }
+        self.sat.realization()
     }
 
     fn with_held<T>(
@@ -17781,6 +17833,38 @@ impl Saturation {
                     }
                 }
             } else {
+                if let Some(root_ex) = rooted {
+                    let held = if charge_fn.is_some() || max_memory.is_some() {
+                        world_base(totals.memory, pending)?
+                            .checked_add(world_live)
+                            .ok_or(Error::Memory {
+                                limit: max_memory.unwrap_or(usize::MAX),
+                                used: usize::MAX,
+                            })?
+                    } else {
+                        totals
+                            .memory
+                            .saturating_add(d.bytes())
+                            .saturating_add(dynamic.as_ref().map_or(0, |dy| dy.unadmitted_bytes()))
+                            .saturating_add(world_live)
+                    };
+                    if let Err(err) = self.publish_root_ground_facts(
+                        &ix,
+                        root_ex,
+                        d,
+                        held,
+                        limits,
+                        max_memory,
+                        charge_fn,
+                        &mut totals,
+                    ) {
+                        self.dirty = true;
+                        if partial && matches!(err, Error::Memory { .. }) {
+                            self.partial_over = true;
+                        }
+                        return Err(err);
+                    }
+                }
                 totals.memory += d.bytes();
                 totals.peak = totals.peak.max(totals.memory);
             }
@@ -18434,6 +18518,483 @@ impl Saturation {
             && !ax.individuals.iter().any(|&i| bottom(i))
             && !nominals.iter().any(|&i| bottom(i))
             && !root.is_some_and(bottom)
+    }
+
+    /// Copy proved ground unit class assertions `→ B(u)` and ground equalities `→ u ≈ v`
+    /// from the root and named-nominal contexts of a completed rooted Tier D run into each
+    /// nominal context's subsumers, closed upward by each named class's saturated subsumers.
+    ///
+    /// All publication scratch and retained subsumer row growth are pre-admitted against
+    /// `max_memory` and `charge_fn`, and `limits` is polled throughout the clause, equality,
+    /// closure and pre-admission scans. No nominal context is mutated until every scratch
+    /// allocation, row growth pre-admission and stop poll has succeeded.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_root_ground_facts(
+        &self,
+        ix: &Index,
+        root_ex: Ex,
+        dl_run: &dl_rules::DlRun,
+        held: usize,
+        limits: &Limits,
+        max_memory: Option<usize>,
+        charge_fn: Option<&(dyn Fn(usize) -> bool + Sync)>,
+        totals: &mut saturate::Totals,
+    ) -> Result<(), Error> {
+        use dl_clause::{RTerm, XL, XLit};
+        poll(limits)?;
+        let Some(dx) = ix.dl.as_deref() else {
+            return Ok(());
+        };
+        let n_inds = self.interner.individuals.len();
+        if n_inds == 0 {
+            return Ok(());
+        }
+        let mem_err = |used: usize| Error::Memory {
+            limit: max_memory.unwrap_or(usize::MAX),
+            used,
+        };
+        let mut scratch_bytes = 0usize;
+        let admit_extra =
+            |totals: &mut saturate::Totals, scratch: usize, extra: usize| -> Result<(), Error> {
+                if extra == 0 {
+                    return Ok(());
+                }
+                let used = held
+                    .checked_add(scratch)
+                    .and_then(|u| u.checked_add(extra))
+                    .ok_or_else(|| mem_err(usize::MAX))?;
+                #[cfg(test)]
+                publish_root_test_hooks::emit(publish_root_test_hooks::Event::Admit {
+                    used,
+                    paid: totals.paid,
+                });
+                totals.peak = totals.peak.max(used);
+                if !cover_memory(used, max_memory, charge_fn, &mut totals.paid) {
+                    return Err(mem_err(used));
+                }
+                Ok(())
+            };
+        let add_scratch = |totals: &mut saturate::Totals,
+                           scratch: &mut usize,
+                           delta: usize|
+         -> Result<(), Error> {
+            if delta == 0 {
+                return Ok(());
+            }
+            admit_extra(totals, *scratch, delta)?;
+            *scratch = scratch.saturating_add(delta);
+            Ok(())
+        };
+        let reserve_vec = |v_len: usize,
+                           v_cap: usize,
+                           elem_size: usize,
+                           additional: usize,
+                           totals: &mut saturate::Totals,
+                           scratch: &mut usize|
+         -> Result<Option<usize>, Error> {
+            if v_cap.saturating_sub(v_len) >= additional {
+                return Ok(None);
+            }
+            let need = v_len
+                .checked_add(additional)
+                .ok_or_else(|| mem_err(usize::MAX))?;
+            let new_cap = need.max(v_cap.saturating_mul(2)).max(8);
+            let old_bytes = v_cap
+                .checked_mul(elem_size)
+                .ok_or_else(|| mem_err(usize::MAX))?;
+            let new_bytes = new_cap
+                .checked_mul(elem_size)
+                .ok_or_else(|| mem_err(usize::MAX))?;
+            let delta = new_bytes.saturating_sub(old_bytes);
+            // Admit `*scratch + new_bytes` so a relocating growth covers old and new buffers
+            // simultaneously before adding the retained net `delta` to `*scratch`.
+            admit_extra(totals, *scratch, new_bytes)?;
+            *scratch = scratch.saturating_add(delta);
+            Ok(Some(new_cap - v_len))
+        };
+        let mut ticks = 0usize;
+        let mut tick = |work: usize| -> Result<(), Error> {
+            ticks = ticks.saturating_add(work);
+            if ticks >= POLL_INVALIDATE {
+                ticks = 0;
+                #[cfg(test)]
+                publish_root_test_hooks::emit(publish_root_test_hooks::Event::PeriodicPoll);
+                poll(limits)?;
+            }
+            Ok(())
+        };
+
+        let find = |parent: &mut [usize], mut x: usize| -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        };
+        let mut parent: Vec<usize> = Vec::new();
+        let mut facts: Vec<(usize, Ex)> = Vec::new();
+        let mut has_eq = false;
+
+        // Scan the root context and every genuine named nominal context without
+        // pre-allocating a source vector. Every named individual denotes an element in
+        // every model (`∃x. N_k(x)` holds unconditionally), so any empty-body ground unit
+        // clause `→ B(u)` or `→ u ≈ v` derived in the root or in a named nominal context
+        // is soundly entailed by the ontology.
+        let sources = std::iter::once(root_ex).chain((0..n_inds).filter_map(|k| {
+            (!index::is_anonymous(&self.interner.individuals[k]))
+                .then(|| self.interner.get(&Node::Nominal(k as u32)))
+                .flatten()
+        }));
+        let inv = |r| dx.inv(ix, r);
+        for src_ex in sources {
+            tick(1)?;
+            let Some(src_ctx) = self.ctx.get(src_ex as usize).and_then(|c| c.get()) else {
+                continue;
+            };
+            let st = src_ctx.st.lock();
+            if st.bottom {
+                #[cfg(test)]
+                publish_root_test_hooks::emit(publish_root_test_hooks::Event::Completed);
+                return Ok(());
+            }
+            let Some(d_st) = st.extra.as_ref().and_then(|x| x.dl.as_deref()) else {
+                continue;
+            };
+            for s in &d_st.store.clauses {
+                #[cfg(test)]
+                publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClauseTick);
+                tick(1)?;
+                if s.dead || !s.c.body().is_empty() || s.c.head().len() != 1 {
+                    continue;
+                }
+                let l = s.c.head()[0];
+                if l.kind() != XL {
+                    continue;
+                }
+                match dl_run.lits.view(l, inv) {
+                    XLit::Atom(b, RTerm::C(u))
+                        if (u as usize) < n_inds && matches!(ix.head(b).node, Node::Class(_)) =>
+                    {
+                        if let Some(grow) = reserve_vec(
+                            facts.len(),
+                            facts.capacity(),
+                            std::mem::size_of::<(usize, Ex)>(),
+                            1,
+                            totals,
+                            &mut scratch_bytes,
+                        )? {
+                            facts
+                                .try_reserve_exact(grow)
+                                .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
+                        }
+                        facts.push((u as usize, b));
+                    }
+                    XLit::Eq(RTerm::C(u), RTerm::C(v))
+                        if (u as usize) < n_inds && (v as usize) < n_inds && u != v =>
+                    {
+                        if parent.is_empty() {
+                            let bytes = n_inds
+                                .checked_mul(std::mem::size_of::<usize>())
+                                .ok_or_else(|| mem_err(usize::MAX))?;
+                            add_scratch(totals, &mut scratch_bytes, bytes)?;
+                            parent
+                                .try_reserve_exact(n_inds)
+                                .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
+                            parent.extend(0..n_inds);
+                        }
+                        let ru = find(&mut parent, u as usize);
+                        let rv = find(&mut parent, v as usize);
+                        if ru != rv {
+                            parent[ru.max(rv)] = ru.min(rv);
+                            has_eq = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if facts.is_empty() && !has_eq {
+            #[cfg(test)]
+            publish_root_test_hooks::emit(publish_root_test_hooks::Event::Completed);
+            return Ok(());
+        }
+
+        let mut eq_size: Vec<usize> = Vec::new();
+        if has_eq {
+            let bytes = n_inds
+                .checked_mul(std::mem::size_of::<usize>())
+                .ok_or_else(|| mem_err(usize::MAX))?;
+            add_scratch(totals, &mut scratch_bytes, bytes)?;
+            eq_size
+                .try_reserve_exact(n_inds)
+                .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
+            eq_size.resize(n_inds, 0);
+            for u in 0..n_inds {
+                tick(1)?;
+                let r = find(&mut parent, u);
+                eq_size[r] += 1;
+            }
+        }
+
+        let mut by_rep: FxHashMap<usize, Vec<Ex>> = FxHashMap::default();
+        let mut by_rep_map_bytes = 0usize;
+        let ensure_rep_entry = |by_rep: &mut FxHashMap<usize, Vec<Ex>>,
+                                map_bytes: &mut usize,
+                                rep: usize,
+                                totals: &mut saturate::Totals,
+                                scratch: &mut usize|
+         -> Result<(), Error> {
+            if !by_rep.contains_key(&rep) && by_rep.len() >= by_rep.capacity() {
+                let cur_cap = by_rep.capacity();
+                let next_buckets = if cur_cap == 0 {
+                    saturate::hash_buckets_for(8).ok_or_else(|| mem_err(usize::MAX))?
+                } else {
+                    saturate::hash_buckets_for(cur_cap)
+                        .and_then(|b| b.checked_mul(2))
+                        .ok_or_else(|| mem_err(usize::MAX))?
+                };
+                let next_cap = saturate::hash_usable_cap(next_buckets);
+                let elem_size = std::mem::size_of::<(usize, Vec<Ex>)>();
+                let next_bytes = saturate::table_bytes_saturating(next_cap, elem_size);
+                if next_bytes == usize::MAX {
+                    return Err(mem_err(usize::MAX));
+                }
+                // Admit `*scratch + next_bytes` so old and replacement hash tables are both
+                // covered during the relocating rehash.
+                admit_extra(totals, *scratch, next_bytes)?;
+                by_rep
+                    .try_reserve(next_cap.saturating_sub(by_rep.len()))
+                    .map_err(|_| mem_err(held.saturating_add(*scratch)))?;
+                let actual_bytes = saturate::table_bytes_saturating(by_rep.capacity(), elem_size);
+                if actual_bytes > next_bytes {
+                    admit_extra(totals, *scratch, actual_bytes)?;
+                }
+                *scratch = scratch
+                    .saturating_sub(*map_bytes)
+                    .saturating_add(actual_bytes);
+                *map_bytes = actual_bytes;
+            }
+            Ok(())
+        };
+
+        let facts_bytes = facts
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(usize, Ex)>());
+        for (u, b) in facts {
+            tick(1)?;
+            let r = if has_eq { find(&mut parent, u) } else { u };
+            ensure_rep_entry(
+                &mut by_rep,
+                &mut by_rep_map_bytes,
+                r,
+                totals,
+                &mut scratch_bytes,
+            )?;
+            let entry = by_rep.entry(r).or_default();
+            if let Some(grow) = reserve_vec(
+                entry.len(),
+                entry.capacity(),
+                std::mem::size_of::<Ex>(),
+                1,
+                totals,
+                &mut scratch_bytes,
+            )? {
+                entry
+                    .try_reserve_exact(grow)
+                    .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
+            }
+            entry.push(b);
+        }
+        scratch_bytes = scratch_bytes.saturating_sub(facts_bytes);
+
+        if has_eq {
+            for u in 0..n_inds {
+                tick(1)?;
+                let r = find(&mut parent, u);
+                if eq_size[r] <= 1 {
+                    continue;
+                }
+                if let Some(nom_ex) = self.interner.get(&Node::Nominal(u as u32)) {
+                    self.visit_satisfiable_named_subsumers(
+                        nom_ex,
+                        || {
+                            #[cfg(test)]
+                            publish_root_test_hooks::emit(
+                                publish_root_test_hooks::Event::ClosureTick,
+                            );
+                            tick(1)
+                        },
+                        |s| {
+                            if matches!(ix.head(s).node, Node::Class(_)) {
+                                ensure_rep_entry(
+                                    &mut by_rep,
+                                    &mut by_rep_map_bytes,
+                                    r,
+                                    totals,
+                                    &mut scratch_bytes,
+                                )?;
+                                let entry = by_rep.entry(r).or_default();
+                                if let Some(grow) = reserve_vec(
+                                    entry.len(),
+                                    entry.capacity(),
+                                    std::mem::size_of::<Ex>(),
+                                    1,
+                                    totals,
+                                    &mut scratch_bytes,
+                                )? {
+                                    entry
+                                        .try_reserve_exact(grow)
+                                        .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
+                                }
+                                entry.push(s);
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+            }
+        }
+
+        // Deduplicate seeds in place before expanding superclasses so we never clone
+        // superclass lists in scratch or re-expand duplicate derived facts.
+        for cs in by_rep.values_mut() {
+            cs.sort_unstable();
+            cs.dedup();
+            let seed_len = cs.len();
+            for idx in 0..seed_len {
+                let b = cs[idx];
+                #[cfg(test)]
+                publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClosureTick);
+                tick(1)?;
+                self.visit_satisfiable_named_subsumers(
+                    b,
+                    || {
+                        #[cfg(test)]
+                        publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClosureTick);
+                        tick(1)
+                    },
+                    |s| {
+                        if matches!(ix.head(s).node, Node::Class(_)) {
+                            if let Some(grow) = reserve_vec(
+                                cs.len(),
+                                cs.capacity(),
+                                std::mem::size_of::<Ex>(),
+                                1,
+                                totals,
+                                &mut scratch_bytes,
+                            )? {
+                                cs.try_reserve_exact(grow)
+                                    .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
+                            }
+                            cs.push(s);
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            cs.sort_unstable();
+            cs.dedup();
+        }
+
+        // Pre-admit all retained subsumer row growth (plus transient promotion/rehash
+        // overlap) against the active budget and shared charge BEFORE mutating any
+        // nominal context, so a budget refusal or cancellation leaves zero leaked state.
+        let mut total_net_growth = 0usize;
+        let mut max_transient = 0usize;
+        for u in 0..n_inds {
+            tick(1)?;
+            let r = if has_eq { find(&mut parent, u) } else { u };
+            let Some(cs) = by_rep.get(&r) else {
+                continue;
+            };
+            if cs.is_empty() {
+                continue;
+            }
+            let Some(nom_ex) = self.interner.get(&Node::Nominal(u as u32)) else {
+                continue;
+            };
+            let Some(ctx) = self.ctx.get(nom_ex as usize).and_then(|c| c.get()) else {
+                continue;
+            };
+            let st = ctx.st.lock();
+            if st.bottom {
+                continue;
+            }
+            let mut new_count = 0usize;
+            for &b in cs {
+                tick(1)?;
+                if !st.subs.contains(&b) {
+                    new_count += 1;
+                }
+            }
+            if new_count > 0 {
+                let (net, transient) = st.subs.projected_growth_bytes(new_count);
+                total_net_growth = total_net_growth
+                    .checked_add(net)
+                    .ok_or_else(|| mem_err(usize::MAX))?;
+                max_transient = max_transient.max(transient);
+            }
+        }
+        let row_need = total_net_growth
+            .checked_add(max_transient)
+            .ok_or_else(|| mem_err(usize::MAX))?;
+        admit_extra(totals, scratch_bytes, row_need)?;
+        poll(limits)?;
+
+        // Commit phase: every allocation and row growth above has already been admitted.
+        // Keep polling `limits` across the final population pass so cancellation or timeout
+        // aborts promptly; the caller sets `self.dirty = true` on any error and discards
+        // partially updated rows on the next run.
+        let mut actual_net_growth = 0usize;
+        for u in 0..n_inds {
+            tick(1)?;
+            let r = if has_eq { find(&mut parent, u) } else { u };
+            let Some(cs) = by_rep.get(&r) else {
+                continue;
+            };
+            if cs.is_empty() {
+                continue;
+            }
+            let Some(nom_ex) = self.interner.get(&Node::Nominal(u as u32)) else {
+                continue;
+            };
+            let Some(ctx) = self.ctx.get(nom_ex as usize).and_then(|c| c.get()) else {
+                continue;
+            };
+            let mut st = ctx.st.lock();
+            if st.bottom {
+                continue;
+            }
+            let before = st.subs.bytes();
+            let mut aborted = None;
+            for &b in cs {
+                #[cfg(test)]
+                publish_root_test_hooks::emit(publish_root_test_hooks::Event::CommitTick);
+                if let Err(err) = tick(1) {
+                    aborted = Some(err);
+                    break;
+                }
+                if !st.subs.contains(&b) {
+                    st.subs.insert(b);
+                }
+            }
+            let after = st.subs.bytes();
+            if after > before {
+                let delta = after - before;
+                actual_net_growth = actual_net_growth.saturating_add(delta);
+                totals.memory = totals.memory.saturating_add(delta);
+                totals.peak = totals.peak.max(
+                    held.saturating_add(scratch_bytes)
+                        .saturating_add(actual_net_growth),
+                );
+            }
+            if let Some(err) = aborted {
+                return Err(err);
+            }
+        }
+        #[cfg(test)]
+        publish_root_test_hooks::emit(publish_root_test_hooks::Event::Completed);
+        Ok(())
     }
 
     #[cfg(not(test))]
@@ -20375,14 +20936,17 @@ impl Saturation {
     }
 
     /// Streams the named subsumers (`Node::Class` or `Node::Top`) of a saturated context
-    /// without allocating an intermediate vector. Returns `Ok(None)` when `e` has no
-    /// context, `Ok(Some(true))` when `e` is unsatisfiable (without calling `f`), or
+    /// without allocating an intermediate vector. Calls `on_entry` for every examined
+    /// subsumer before filtering by expression kind so wide rows of non-class expressions
+    /// still poll cancellation/timeout limits. Returns `Ok(None)` when `e` has no context,
+    /// `Ok(Some(true))` when `e` is unsatisfiable (without calling `on_entry` or `f`), or
     /// `Ok(Some(false))` after visiting every named subsumer.
     ///
-    /// Callers must not lock any context inside `f`.
+    /// Callers must not lock any context inside `on_entry` or `f`.
     fn visit_satisfiable_named_subsumers<E>(
         &self,
         e: Ex,
+        mut on_entry: impl FnMut() -> Result<(), E>,
         mut f: impl FnMut(Ex) -> Result<(), E>,
     ) -> Result<Option<bool>, E> {
         if let Some((bottom, subs)) = self.worlds.get(&e) {
@@ -20390,6 +20954,7 @@ impl Saturation {
                 return Ok(Some(true));
             }
             for &s in subs {
+                on_entry()?;
                 if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
                     f(s)?;
                 }
@@ -20403,9 +20968,22 @@ impl Saturation {
         if st.bottom {
             return Ok(Some(true));
         }
-        for &s in st.subs.iter() {
-            if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
-                f(s)?;
+        match &st.subs {
+            saturate::Subs::List(list) => {
+                for &s in list {
+                    on_entry()?;
+                    if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                        f(s)?;
+                    }
+                }
+            }
+            saturate::Subs::Set(set) => {
+                for &s in set {
+                    on_entry()?;
+                    if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                        f(s)?;
+                    }
+                }
             }
         }
         Ok(Some(false))
@@ -22629,6 +23207,47 @@ struct DlWorkAttempt {
     dl_per_holder: bool,
     no_counting: bool,
     dl_counted: bool,
+}
+
+#[cfg(test)]
+mod publish_root_test_hooks {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Event {
+        ClauseTick,
+        ClosureTick,
+        CommitTick,
+        PeriodicPoll,
+        Admit { used: usize, paid: usize },
+        Completed,
+    }
+
+    type Hook = Arc<dyn Fn(Event) + Send + Sync>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn emit(ev: Event) {
+        let cb = HOOK.with(|cell| cell.borrow().clone());
+        if let Some(cb) = cb {
+            cb(ev);
+        }
+    }
+
+    pub(super) fn with_hook<T>(hook: Option<Hook>, f: impl FnOnce() -> T) -> T {
+        struct Reset(Option<Hook>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                HOOK.with(|cell| *cell.borrow_mut() = self.0.take());
+            }
+        }
+        let prev = HOOK.with(|cell| cell.replace(hook));
+        let _reset = Reset(prev);
+        f()
+    }
 }
 
 #[cfg(test)]
@@ -38230,6 +38849,619 @@ Ontology(
             assert!(sat.el_deps.is_empty() && sat.entangled);
             assert_eq!(out.taxonomy, fresh_out.taxonomy);
         }
+    }
+
+    #[test]
+    fn publish_root_ground_facts_respects_tight_memory_budget_and_recovers() {
+        let c = |s: &str| Class::new(format!("http://ex.org/pub/{s}"));
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/pub/{s}"));
+        let mut axioms = Vec::new();
+        // Rooted DL ontology with disjunction, SameIndividual and a 24-class superclass chain
+        // so publish_root_ground_facts allocates scratch and promotes nominal Subs List -> Set.
+        axioms.push(Axiom::sub_class_of(c("A"), c("C0")));
+        axioms.push(Axiom::sub_class_of(c("B"), c("C0")));
+        for i in 0..24 {
+            axioms.push(Axiom::sub_class_of(
+                c(&format!("C{i}")),
+                c(&format!("C{}", i + 1)),
+            ));
+        }
+        for k in 0..16 {
+            axioms.push(Axiom::new(AxiomKind::ClassAssertion(
+                ClassExpression::ObjectUnionOf([c("A").into(), c("B").into()].into()),
+                Individual::Named(ind(&format!("i{k}"))),
+            )));
+            axioms.push(Axiom::new(AxiomKind::SameIndividual(
+                [
+                    Individual::Named(ind(&format!("i{k}"))),
+                    Individual::Named(ind(&format!("j{k}"))),
+                ]
+                .into(),
+            )));
+        }
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let unrestricted = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+
+        // 1. Calibration run: capture publication admission peaks and expected realization.
+        let admits = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<(usize, usize)>::new()));
+        let admits_cb = admits.clone();
+        let mut fresh = Saturation::new();
+        let fresh_out = publish_root_test_hooks::with_hook(
+            Some(std::sync::Arc::new(move |ev| {
+                if let publish_root_test_hooks::Event::Admit { used, paid } = ev {
+                    admits_cb.lock().push((used, paid));
+                }
+            })),
+            || {
+                let cal_lim = Limits {
+                    threads: 1,
+                    charge: Some(std::sync::Arc::new(|_| true)),
+                    ..Limits::default()
+                };
+                fresh.classify(&kinds, None, &cal_lim).unwrap()
+            },
+        );
+        assert!(fresh_out.complete && fresh_out.consistent);
+        let fresh_real = fresh.realization().expect("fresh realization");
+        let events = admits.lock().clone();
+        assert!(
+            !events.is_empty(),
+            "rooted ontology must trigger admission checks inside publish_root_ground_facts"
+        );
+        let (first_used, first_paid) = events[0];
+        let max_used = events.iter().map(|&(u, _)| u).max().unwrap();
+        assert!(
+            max_used > first_paid,
+            "publication must grow admitted memory past pre-publication paid peak (paid={first_paid}, max_used={max_used})"
+        );
+
+        // Pick a tight cap strictly between pre-publication paid bytes and publication's peak.
+        let cap = first_paid.max(first_used.saturating_sub(1));
+        assert!(
+            cap < max_used,
+            "cap {cap} must lie below publication peak {max_used}"
+        );
+
+        // 2. Partial mode with tight max_memory + shared charge pool: must fail cleanly inside
+        //    publish_root_ground_facts without completing publication or mutating retained rows,
+        //    then recover cleanly on retry.
+        let paid_pool = std::sync::Arc::new(AtomicUsize::new(0));
+        let paid_cb = paid_pool.clone();
+        let completed = std::sync::Arc::new(AtomicUsize::new(0));
+        let completed_cb = completed.clone();
+        let tight_partial = Limits {
+            threads: 1,
+            max_memory: Some(cap),
+            partial: true,
+            charge: Some(std::sync::Arc::new(move |more| {
+                let mut cur = paid_cb.load(Ordering::Relaxed);
+                loop {
+                    let next = cur.saturating_add(more);
+                    if next > cap {
+                        return false;
+                    }
+                    match paid_cb.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            })),
+            ..Limits::default()
+        };
+        let mut sat = Saturation::new();
+        let err = publish_root_test_hooks::with_hook(
+            Some(std::sync::Arc::new(move |ev| {
+                if ev == publish_root_test_hooks::Event::Completed {
+                    completed_cb.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+            || sat.classify(&kinds, None, &tight_partial),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Memory { .. }),
+            "expected Error::Memory, got {err:?}"
+        );
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+        assert!(paid_pool.load(Ordering::Acquire) <= cap);
+        assert!(sat.dirty && sat.partial_over);
+
+        // Clean subsequent retry on the same Saturation recovers full parity.
+        let recovered = sat.classify(&kinds, None, &unrestricted).unwrap();
+        assert!(recovered.complete && recovered.consistent);
+        assert!(!sat.reused);
+        assert_eq!(recovered.taxonomy, fresh_out.taxonomy);
+        assert_eq!(
+            sat.realization().expect("recovered realization"),
+            fresh_real
+        );
+
+        // 3. Non-partial mode with tight charge cap must also never exceed the shared pool.
+        let paid_np = std::sync::Arc::new(AtomicUsize::new(0));
+        let paid_np_cb = paid_np.clone();
+        let tight_non_partial = Limits {
+            threads: 1,
+            max_memory: Some(cap),
+            charge: Some(std::sync::Arc::new(move |more| {
+                let mut cur = paid_np_cb.load(Ordering::Relaxed);
+                loop {
+                    let next = cur.saturating_add(more);
+                    if next > cap {
+                        return false;
+                    }
+                    match paid_np_cb.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            })),
+            ..Limits::default()
+        };
+        let mut sat_np = Saturation::new();
+        let res_np = sat_np.classify(&kinds, None, &tight_non_partial);
+        assert!(
+            paid_np.load(Ordering::Acquire) <= cap,
+            "non-partial run exceeded shared charge cap {cap}: paid={}",
+            paid_np.load(Ordering::Acquire)
+        );
+        if let Ok(out_np) = res_np {
+            assert!(out_np.stats.dl_over_budget);
+        }
+        let recovered_np = sat_np.classify(&kinds, None, &unrestricted).unwrap();
+        assert!(recovered_np.complete && recovered_np.consistent);
+        assert_eq!(
+            sat_np
+                .realization()
+                .expect("recovered non-partial realization"),
+            fresh_real
+        );
+    }
+
+    #[test]
+    fn publish_root_ground_facts_polls_cancellation_in_clause_and_closure_scans_and_recovers() {
+        let c = |s: &str| Class::new(format!("http://ex.org/cancel/{s}"));
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/cancel/{s}"));
+        let mut axioms = Vec::new();
+        // Chain of 70 classes + 70 individuals with disjunctive assertions and extra ground
+        // assertions so BOTH the clause scan and the closure scan cross POLL_INVALIDATE (4096).
+        axioms.push(Axiom::sub_class_of(c("A"), c("C0")));
+        axioms.push(Axiom::sub_class_of(c("B"), c("C0")));
+        for i in 0..70 {
+            axioms.push(Axiom::sub_class_of(
+                c(&format!("C{i}")),
+                c(&format!("C{}", i + 1)),
+            ));
+        }
+        for k in 0..70 {
+            let ik = ind(&format!("i{k}"));
+            axioms.push(Axiom::new(AxiomKind::ClassAssertion(
+                ClassExpression::ObjectUnionOf([c("A").into(), c("B").into()].into()),
+                Individual::Named(ik.clone()),
+            )));
+            // Extra named assertions per individual to ensure >4096 clause-scan ticks.
+            for m in 0..64 {
+                axioms.push(Axiom::new(AxiomKind::ClassAssertion(
+                    c(&format!("C{m}")).into(),
+                    Individual::Named(ik.clone()),
+                )));
+            }
+        }
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let unrestricted = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+
+        let mut fresh = Saturation::new();
+        let fresh_out = fresh.classify(&kinds, None, &unrestricted).unwrap();
+        assert!(fresh_out.complete && fresh_out.consistent);
+        let fresh_real = fresh.realization().expect("fresh realization");
+
+        for (label, target_event) in [
+            ("clause_scan", publish_root_test_hooks::Event::ClauseTick),
+            ("closure_scan", publish_root_test_hooks::Event::ClosureTick),
+            ("commit_pass", publish_root_test_hooks::Event::CommitTick),
+        ] {
+            let seen = std::sync::Arc::new(AtomicUsize::new(0));
+            let polls = std::sync::Arc::new(AtomicUsize::new(0));
+            let completed = std::sync::Arc::new(AtomicUsize::new(0));
+            let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen_cb = seen.clone();
+            let polls_cb = polls.clone();
+            let completed_cb = completed.clone();
+            let armed_cb = armed.clone();
+            let armed_cancel = armed.clone();
+
+            let cancel_lim = Limits {
+                threads: 1,
+                cancelled: Some(std::sync::Arc::new(move || {
+                    armed_cancel.load(Ordering::Acquire)
+                })),
+                ..Limits::default()
+            };
+            let mut sat = Saturation::new();
+            let res = publish_root_test_hooks::with_hook(
+                Some(std::sync::Arc::new(move |ev| {
+                    if ev == target_event {
+                        let n = seen_cb.fetch_add(1, Ordering::AcqRel) + 1;
+                        if n >= 16 {
+                            armed_cb.store(true, Ordering::Release);
+                        }
+                    } else if ev == publish_root_test_hooks::Event::PeriodicPoll {
+                        polls_cb.fetch_add(1, Ordering::Relaxed);
+                    } else if ev == publish_root_test_hooks::Event::Completed {
+                        completed_cb.fetch_add(1, Ordering::Relaxed);
+                    }
+                })),
+                || sat.classify(&kinds, None, &cancel_lim),
+            );
+            assert!(
+                armed.load(Ordering::Acquire),
+                "{label}: expected >= 16 ticks before arming cancel (saw {})",
+                seen.load(Ordering::Acquire)
+            );
+            assert_eq!(
+                res.unwrap_err(),
+                Error::Cancelled,
+                "{label}: armed cancellation inside publish_root_ground_facts must return Error::Cancelled"
+            );
+            assert!(
+                polls.load(Ordering::Acquire) >= 1,
+                "{label}: periodic in-scan poll must fire inside publish_root_ground_facts"
+            );
+            assert_eq!(
+                completed.load(Ordering::Acquire),
+                0,
+                "{label}: publish_root_ground_facts must abort before normal completion"
+            );
+            assert!(
+                sat.dirty,
+                "{label}: interrupted publication must leave sat.dirty = true"
+            );
+
+            // Clean subsequent retry must complete and match fresh realization.
+            let recovered = sat.classify(&kinds, None, &unrestricted).unwrap();
+            assert!(recovered.complete && recovered.consistent);
+            assert!(!sat.reused);
+            assert_eq!(recovered.taxonomy, fresh_out.taxonomy);
+            assert_eq!(
+                sat.realization().expect("recovered realization"),
+                fresh_real,
+                "{label}: retry realization must match fresh run"
+            );
+        }
+    }
+
+    #[test]
+    fn subs_projected_growth_bounds_promotion_and_multi_rehash() {
+        let check_growth = |initial_len: usize, add_len: usize| {
+            let mut subs = saturate::Subs::default();
+            for i in 0..initial_len {
+                assert!(subs.insert(i as index::Ex));
+            }
+            let before = subs.bytes();
+            let (net, transient) = subs.projected_growth_bytes(add_len);
+            let admitted_final = before.saturating_add(net);
+            let admitted_peak = admitted_final.saturating_add(transient);
+
+            let mut prev = before;
+            let mut actual_peak = before;
+            for i in initial_len..(initial_len + add_len) {
+                assert!(subs.insert(i as index::Ex));
+                let cur = subs.bytes();
+                if cur > prev {
+                    // Relocating growth holds old and new allocations simultaneously.
+                    actual_peak = actual_peak.max(prev.saturating_add(cur));
+                }
+                prev = cur;
+            }
+            let actual_after = subs.bytes();
+            assert!(
+                admitted_final >= actual_after,
+                "initial={initial_len} add={add_len}: admitted_final {admitted_final} < actual_after {actual_after} (before={before}, net={net})"
+            );
+            assert!(
+                admitted_peak >= actual_peak,
+                "initial={initial_len} add={add_len}: admitted_peak {admitted_peak} < actual_peak {actual_peak} (before={before}, net={net}, transient={transient})"
+            );
+            (
+                before,
+                admitted_final,
+                admitted_peak,
+                actual_after,
+                actual_peak,
+            )
+        };
+
+        // Exact promotion + rehash case (12 -> 29): promotes List(16) -> Set(28) -> Set(56).
+        let (_, af12, ap12, act_a12, act_p12) = check_growth(12, 17);
+        assert_eq!(act_a12, 320);
+        assert_eq!(act_p12, 480);
+        assert!(af12 >= 320 && ap12 >= 480);
+
+        // Exact multi-rehash case (28 -> 57): Set(28) -> Set(56) -> Set(112).
+        let (_, af28, ap28, act_a28, act_p28) = check_growth(28, 29);
+        assert_eq!(act_a28, 640);
+        assert_eq!(act_p28, 960);
+        assert!(af28 >= 640 && ap28 >= 960);
+
+        // Sweep across list, promotion, and multi-rehash boundaries.
+        for initial in [0, 1, 7, 8, 11, 12, 13, 14, 27, 28, 29, 55, 56, 57] {
+            for add in [1, 2, 5, 8, 12, 17, 29, 45, 85] {
+                check_growth(initial, add);
+            }
+        }
+    }
+
+    #[test]
+    fn subs_duplicate_insert_never_rehashes_full_set() {
+        // 1. Already-full 28-entry and 56-entry Subs::Set rows receiving duplicates must
+        //    project zero growth and never rehash/grow on duplicate insertion.
+        for (full_len, expected_bytes) in [(28usize, 160usize), (56usize, 320usize)] {
+            let mut subs = saturate::Subs::default();
+            for i in 0..full_len {
+                assert!(subs.insert(i as index::Ex));
+            }
+            assert_eq!(subs.len(), full_len);
+            assert_eq!(subs.bytes(), expected_bytes);
+            assert_eq!(subs.projected_growth_bytes(0), (0, 0));
+
+            for i in 0..full_len {
+                assert!(
+                    !subs.insert(i as index::Ex),
+                    "duplicate {i} in full {full_len}-entry row must return false"
+                );
+                assert_eq!(
+                    subs.bytes(),
+                    expected_bytes,
+                    "duplicate {i} must not rehash full {full_len}-entry row"
+                );
+            }
+            assert_eq!(subs.len(), full_len);
+        }
+
+        // 2. 27-entry Subs::Set row receiving 1 new entry (filling to 28) followed by
+        //    duplicates must project zero net/transient growth and stay at 160 bytes.
+        let mut subs = saturate::Subs::default();
+        for i in 0..27u32 {
+            assert!(subs.insert(i));
+        }
+        assert_eq!(subs.len(), 27);
+        assert_eq!(subs.bytes(), 160);
+        assert_eq!(subs.projected_growth_bytes(1), (0, 0));
+
+        assert!(subs.insert(27));
+        assert_eq!(subs.len(), 28);
+        assert_eq!(subs.bytes(), 160);
+
+        for dup in [0u32, 13, 27] {
+            assert!(!subs.insert(dup));
+            assert_eq!(
+                subs.bytes(),
+                160,
+                "duplicate {dup} after filling 27 -> 28 must not rehash to 320/480 bytes"
+            );
+        }
+        assert_eq!(subs.len(), 28);
+    }
+
+    #[test]
+    fn visit_satisfiable_named_subsumers_polls_filtered_non_class_entries() {
+        // 1. Direct Subs::List and Subs::Set rows containing only filtered non-class
+        //    expressions must still invoke the per-entry poll hook before filtering.
+        let c = |s: &str| Class::new(format!("http://ex.org/filter_poll/{s}"));
+        let prop = |s: &str| ObjectProperty::new(format!("http://ex.org/filter_poll/{s}"));
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/filter_poll/{s}"));
+
+        let seed_axioms = [
+            Axiom::sub_class_of(c("ListHost"), c("Anchor")),
+            Axiom::sub_class_of(c("SetHost"), c("Anchor")),
+            Axiom::sub_class_of(
+                c("Anchor"),
+                ClassExpression::ObjectSomeValuesFrom(
+                    ObjectPropertyExpression::Property(prop("r")),
+                    Box::new(c("Anchor").into()),
+                ),
+            ),
+        ];
+        let seed_kinds: Vec<&AxiomKind> = seed_axioms.iter().map(|a| &a.kind).collect();
+        let unrestricted = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        let mut sat = Saturation::new();
+        sat.classify(&seed_kinds, None, &unrestricted).unwrap();
+
+        // Synthesize 5,000 non-class Exist nodes in the interner and populate a Subs::List
+        // row (8 entries) and a Subs::Set row (5,000 entries) with zero named classes.
+        let mut non_class_ex = Vec::with_capacity(5000);
+        for k in 0..5000u32 {
+            let ex = sat.interner.nodes.len() as index::Ex;
+            sat.interner.nodes.push(index::Node::Exist(k, TOP));
+            non_class_ex.push(ex);
+        }
+
+        let class_ex = |sat: &Saturation, name: &str| -> index::Ex {
+            let target = c(name);
+            let id = sat
+                .interner
+                .classes
+                .iter()
+                .position(|cls| cls == &target)
+                .unwrap() as u32;
+            sat.interner.get(&index::Node::Class(id)).unwrap()
+        };
+        let list_host = class_ex(&sat, "ListHost");
+        let set_host = class_ex(&sat, "SetHost");
+
+        {
+            let ctx = sat.ctx[list_host as usize].get().unwrap();
+            let mut st = ctx.st.lock();
+            st.subs = saturate::Subs::default();
+            for &ex in &non_class_ex[..8] {
+                assert!(st.subs.insert(ex));
+            }
+            assert!(matches!(st.subs, saturate::Subs::List(_)));
+        }
+        {
+            let ctx = sat.ctx[set_host as usize].get().unwrap();
+            let mut st = ctx.st.lock();
+            st.subs = saturate::Subs::default();
+            for &ex in &non_class_ex {
+                assert!(st.subs.insert(ex));
+            }
+            assert!(matches!(st.subs, saturate::Subs::Set(_)));
+        }
+
+        // Subs::List: polls all 8 filtered entries and aborts immediately when cancelled.
+        let mut list_polled = 0usize;
+        let mut list_named = 0usize;
+        let list_res = sat.visit_satisfiable_named_subsumers(
+            list_host,
+            || {
+                list_polled += 1;
+                if list_polled == 3 {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                list_named += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(list_res, Err(Error::Cancelled));
+        assert_eq!(list_polled, 3);
+        assert_eq!(list_named, 0);
+
+        // Subs::Set: crosses POLL_INVALIDATE (4096) on filtered non-class entries and aborts
+        // before scanning the full 5,000-entry row even with zero named-class hits.
+        let mut set_polled = 0usize;
+        let mut set_named = 0usize;
+        let mut work = 0usize;
+        let cancel_lim = Limits {
+            threads: 1,
+            cancelled: Some(std::sync::Arc::new(|| true)),
+            ..Limits::default()
+        };
+        let set_res = sat.visit_satisfiable_named_subsumers(
+            set_host,
+            || {
+                set_polled += 1;
+                work += 1;
+                if work >= POLL_INVALIDATE {
+                    work = 0;
+                    poll(&cancel_lim)?;
+                }
+                Ok(())
+            },
+            |_| {
+                set_named += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(set_res, Err(Error::Cancelled));
+        assert_eq!(set_polled, POLL_INVALIDATE);
+        assert_eq!(set_named, 0);
+
+        // 2. End-to-end publish_root_ground_facts cancellation on a class whose saturated
+        //    Subs::Set row is dominated by >4,096 filtered non-class SelfLoop restrictions.
+        let mut axioms = Vec::new();
+        axioms.push(Axiom::sub_class_of(c("A"), c("Wide")));
+        axioms.push(Axiom::sub_class_of(c("B"), c("Wide")));
+        for k in 0..4200 {
+            axioms.push(Axiom::sub_class_of(
+                c("Wide"),
+                ClassExpression::ObjectHasSelf(ObjectPropertyExpression::Property(prop(&format!(
+                    "s{k}"
+                )))),
+            ));
+        }
+        axioms.push(Axiom::new(AxiomKind::ClassAssertion(
+            ClassExpression::ObjectUnionOf([c("A").into(), c("B").into()].into()),
+            Individual::Named(ind("i0")),
+        )));
+        axioms.push(Axiom::new(AxiomKind::SameIndividual(
+            [Individual::Named(ind("i0")), Individual::Named(ind("j0"))].into(),
+        )));
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+        let mut fresh = Saturation::new();
+        let fresh_out = fresh.classify(&kinds, None, &unrestricted).unwrap();
+        assert!(
+            fresh_out.complete && fresh_out.consistent,
+            "complete={} consistent={} stats={:?}",
+            fresh_out.complete,
+            fresh_out.consistent,
+            fresh_out.stats
+        );
+        let wide_ex = class_ex(&fresh, "Wide");
+        let wide_non_class = {
+            let st = fresh.ctx[wide_ex as usize].get().unwrap().st.lock();
+            st.subs
+                .iter()
+                .filter(|&&s| {
+                    !matches!(
+                        fresh.interner.nodes[s as usize],
+                        index::Node::Class(_) | index::Node::Top
+                    )
+                })
+                .count()
+        };
+        assert!(
+            wide_non_class >= POLL_INVALIDATE,
+            "expected Wide row to hold >= {POLL_INVALIDATE} filtered non-class entries, got {wide_non_class}"
+        );
+
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        let completed = std::sync::Arc::new(AtomicUsize::new(0));
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let polls_cb = polls.clone();
+        let completed_cb = completed.clone();
+        let armed_cb = armed.clone();
+        let armed_cancel = armed.clone();
+        let pub_cancel_lim = Limits {
+            threads: 1,
+            cancelled: Some(std::sync::Arc::new(move || {
+                armed_cancel.load(Ordering::Acquire)
+            })),
+            ..Limits::default()
+        };
+        let mut sat_pub = Saturation::new();
+        let res = publish_root_test_hooks::with_hook(
+            Some(std::sync::Arc::new(move |ev| match ev {
+                publish_root_test_hooks::Event::ClosureTick => {
+                    armed_cb.store(true, Ordering::Release);
+                }
+                publish_root_test_hooks::Event::PeriodicPoll => {
+                    polls_cb.fetch_add(1, Ordering::Relaxed);
+                }
+                publish_root_test_hooks::Event::Completed => {
+                    completed_cb.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            })),
+            || sat_pub.classify(&kinds, None, &pub_cancel_lim),
+        );
+        assert!(armed.load(Ordering::Acquire));
+        assert_eq!(res.unwrap_err(), Error::Cancelled);
+        assert!(polls.load(Ordering::Acquire) >= 1);
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+        assert!(sat_pub.dirty);
     }
 }
 
