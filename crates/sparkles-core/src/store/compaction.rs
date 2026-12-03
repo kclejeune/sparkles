@@ -1391,22 +1391,11 @@ impl Store {
         // log must hold them durably before that log can go
         self.sync_change_log()?;
         // Evaluate user-supplied `prefix_filter` OUTSIDE the writer lock and OUTSIDE
-        // `publish_fence`, skipping any names already bound or removed so a filter that
-        // reads `head_commit()` cannot self-deadlock on `writer` and existing bindings
-        // are never re-filtered. Admission is revalidated under `removed_prefixes` and
-        // `prefixes` at switch time.
-        let candidate_prefixes: BTreeMap<String, String> = if meta.prefixes.is_empty() {
-            BTreeMap::new()
-        } else {
-            let removed = self.removed_prefixes.lock();
-            let cur = self.prefixes.lock();
-            meta.prefixes
-                .iter()
-                .filter(|(k, _)| !cur.contains_key(*k) && !removed.contains(*k))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        };
-        let prefix_rejected = self.evaluate_prefix_filter(&candidate_prefixes);
+        // `publish_fence` on a single snapshot of `removed_prefixes` and `prefixes`,
+        // skipping any names already bound or removed so a filter that reads
+        // `head_commit()` cannot self-deadlock on `writer`, existing bindings are never
+        // re-filtered, and no newly unbound name can slip past the filter at switch time.
+        let prefix_eval = self.evaluate_prefix_filter(&meta.prefixes);
         // the switch, under the writer lock
         let mut w = self.lock_writer(&crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
@@ -1504,7 +1493,7 @@ impl Store {
         }
         w.tap = None;
         run.published = true;
-        if let Err(e) = self.add_prefixes_already_fenced(&candidate_prefixes, &prefix_rejected) {
+        if let Err(e) = self.add_prefixes_already_fenced(&meta.prefixes, &prefix_eval) {
             w.poisoned = true;
             return Err(e);
         }

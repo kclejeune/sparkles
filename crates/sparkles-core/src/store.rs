@@ -2542,11 +2542,14 @@ impl<'a> ArmedCommitHook<'a> {
         self.hook.is_some()
     }
 
-    /// Retire the persisted intent (caller MUST NOT hold `publish_fence` or
-    /// `metadata_publish_gate`). Restores `w.poisoned` only if `retire` succeeds.
-    fn retire(self, w: &mut WriterState) {
+    /// Retire the persisted intent (caller MUST NOT hold prefix locks, `publish_fence`,
+    /// or `metadata_publish_gate`). Restores `w.poisoned` to `self.prior_poisoned` ONLY
+    /// when `allow_unpoison` is true and `retire` succeeds, so a failed rollback of other
+    /// durable state (such as staged-prefix cleanup) keeps the writer poisoned.
+    fn retire(self, w: &mut WriterState, allow_unpoison: bool) {
         if let Some(hook) = self.hook
             && hook.retire(self.seq).is_ok()
+            && allow_unpoison
         {
             w.poisoned = self.prior_poisoned;
         }
@@ -6779,6 +6782,24 @@ struct PublishFences {
     _metadata: Option<BranchPublishFence>,
 }
 
+/// Outcome of evaluating `Store::prefix_filter` outside store/branch locks on a single
+/// snapshot of currently unbound and unremoved candidate keys.
+pub(super) struct PrefixFilterEval {
+    filtered: bool,
+    allowed: BTreeSet<String>,
+    rejected: BTreeSet<String>,
+}
+
+impl PrefixFilterEval {
+    fn empty() -> Self {
+        Self {
+            filtered: false,
+            allowed: BTreeSet::new(),
+            rejected: BTreeSet::new(),
+        }
+    }
+}
+
 impl Store {
     /// Phase 1 of `before_publish`: run `opts.check()` and any ordinary (non-metadata-gated)
     /// hook without holding `metadata_publish_gate` or `publish_fence`, and fail fast if
@@ -6844,15 +6865,20 @@ impl Store {
     }
 
     /// Evaluate `self.prefix_filter` for candidate prefix keys in `p` that are not
-    /// already bound or removed, without holding `metadata_publish_gate`,
-    /// `publish_fence`, `removed_prefixes`, or `prefixes`. Returns the rejected keys.
-    pub(super) fn evaluate_prefix_filter(&self, p: &BTreeMap<String, String>) -> BTreeSet<String> {
+    /// already bound or removed, using a single snapshot of `removed_prefixes` and
+    /// `prefixes`, without holding `metadata_publish_gate`, `publish_fence`,
+    /// `removed_prefixes`, or `prefixes` across the callback.
+    pub(super) fn evaluate_prefix_filter(&self, p: &BTreeMap<String, String>) -> PrefixFilterEval {
         if p.is_empty() {
-            return BTreeSet::new();
+            return PrefixFilterEval::empty();
         }
         let filter = self.prefix_filter.lock().clone();
         let Some(f) = filter else {
-            return BTreeSet::new();
+            return PrefixFilterEval {
+                filtered: false,
+                allowed: BTreeSet::new(),
+                rejected: BTreeSet::new(),
+            };
         };
         let candidates: Vec<String> = {
             let removed = self.removed_prefixes.lock();
@@ -6862,7 +6888,20 @@ impl Store {
                 .cloned()
                 .collect()
         };
-        candidates.into_iter().filter(|k| !f(k)).collect()
+        let mut allowed = BTreeSet::new();
+        let mut rejected = BTreeSet::new();
+        for k in candidates {
+            if f(&k) {
+                allowed.insert(k);
+            } else {
+                rejected.insert(k);
+            }
+        }
+        PrefixFilterEval {
+            filtered: true,
+            allowed,
+            rejected,
+        }
     }
 
     /// Add the prefixes of loaded data, keeping the ones already defined. A name that the
@@ -6880,23 +6919,53 @@ impl Store {
             }
             return Ok(());
         }
-        // Run user-supplied filter callbacks before taking `publish_fence` so a pausing
-        // filter cannot block branch deletion/retirement and any concurrent retirement is
-        // observed immediately under the fence below.
-        let rejected = self.evaluate_prefix_filter(&p);
-        self.add_prefixes_pre_filtered(&p, &rejected)
+        // Run user-supplied filter callbacks outside `publish_fence` and prefix locks.
+        // If a previously bound name is removed concurrently between filtering and
+        // admission (or a filter is newly installed), release locks and re-evaluate so
+        // no name can slip past `prefix_filter`.
+        const MAX_FILTER_RETRIES: usize = 8;
+        for attempt in 0..=MAX_FILTER_RETRIES {
+            let eval = self.evaluate_prefix_filter(&p);
+            let _fence = self.lock_branch_publish_fence()?;
+            let prepared = self.prepare_added_prefixes_checked(
+                &p,
+                &BTreeSet::new(),
+                &eval,
+                attempt < MAX_FILTER_RETRIES,
+            )?;
+            let Some(PreparedPrefixes {
+                staged_fence: _,
+                _removed,
+                mut cur,
+                next,
+                skipped,
+            }) = prepared
+            else {
+                continue;
+            };
+            if let Some(next) = next {
+                self.save_prefixes(&next)?;
+                *cur = next;
+                self.bump_query_config_revision();
+            }
+            drop(cur);
+            drop(_removed);
+            self.warn_skipped_prefixes(skipped);
+            return Ok(());
+        }
+        Ok(())
     }
 
-    /// Add prefixes whose `prefix_filter` rejections were already evaluated outside
+    /// Add prefixes whose `prefix_filter` evaluation already ran outside
     /// `metadata_publish_gate` and `publish_fence`.
     pub(super) fn add_prefixes_pre_filtered(
         &self,
         p: &BTreeMap<String, String>,
-        filter_rejected: &BTreeSet<String>,
+        filter_eval: &PrefixFilterEval,
     ) -> Result<()> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         let _fence = self.lock_branch_publish_fence()?;
-        self.add_prefixes_inner(p, filter_rejected)
+        self.add_prefixes_inner(p, filter_eval)
     }
 
     /// Internal counterpart for compaction's generation switch, where liveness is already
@@ -6904,16 +6973,16 @@ impl Store {
     pub(super) fn add_prefixes_already_fenced(
         &self,
         p: &BTreeMap<String, String>,
-        filter_rejected: &BTreeSet<String>,
+        filter_eval: &PrefixFilterEval,
     ) -> Result<()> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
-        self.add_prefixes_inner(p, filter_rejected)
+        self.add_prefixes_inner(p, filter_eval)
     }
 
     fn add_prefixes_inner(
         &self,
         p: &BTreeMap<String, String>,
-        filter_rejected: &BTreeSet<String>,
+        filter_eval: &PrefixFilterEval,
     ) -> Result<()> {
         if p.is_empty() {
             if self.prefixes_poisoned.load(Ordering::Acquire) {
@@ -6927,7 +6996,7 @@ impl Store {
             mut cur,
             next,
             skipped,
-        } = self.prepare_added_prefixes_with_rejected(p, &BTreeSet::new(), filter_rejected)?;
+        } = self.prepare_added_prefixes_with_eval(p, &BTreeSet::new(), filter_eval)?;
         if let Some(next) = next {
             self.save_prefixes(&next)?;
             *cur = next;
@@ -6939,12 +7008,24 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn prepare_added_prefixes_with_rejected(
+    pub(super) fn prepare_added_prefixes_with_eval(
         &self,
         p: &BTreeMap<String, String>,
         required: &BTreeSet<String>,
-        filter_rejected: &BTreeSet<String>,
+        filter_eval: &PrefixFilterEval,
     ) -> Result<PreparedPrefixes<'_>> {
+        Ok(self
+            .prepare_added_prefixes_checked(p, required, filter_eval, false)?
+            .expect("retry_on_unchecked=false always returns Some"))
+    }
+
+    fn prepare_added_prefixes_checked(
+        &self,
+        p: &BTreeMap<String, String>,
+        required: &BTreeSet<String>,
+        filter_eval: &PrefixFilterEval,
+        retry_on_unchecked: bool,
+    ) -> Result<Option<PreparedPrefixes<'_>>> {
         // Acquire `removed_prefixes` before `prefixes` (matching `set_prefix` and
         // `set_prefix_layer`) and retain both guards through admission and publication.
         // User-supplied `prefix_filter` callbacks were evaluated outside all locks.
@@ -6953,6 +7034,9 @@ impl Store {
         if self.prefixes_poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
+        // Check whether a filter exists now (never invoking it under lock) so a filter
+        // installed after an unfiltered pre-check cannot be bypassed.
+        let has_live_filter = self.prefix_filter.lock().is_some();
         let mut next: Option<BTreeMap<String, String>> = None;
         let mut skipped = 0usize;
         let required = required.iter().map(|k| (k, &p[k], true));
@@ -6967,7 +7051,40 @@ impl Store {
                 }
                 continue;
             }
-            if removed.contains(k) || filter_rejected.contains(k) {
+            if removed.contains(k) {
+                if required {
+                    return Err(Error::NotPermitted(format!(
+                        "prefix {k} is removed or controlled by settings"
+                    )));
+                }
+                continue;
+            }
+            if filter_eval.filtered {
+                if filter_eval.rejected.contains(k) {
+                    if required {
+                        return Err(Error::NotPermitted(format!(
+                            "prefix {k} is removed or controlled by settings"
+                        )));
+                    }
+                    continue;
+                }
+                if !filter_eval.allowed.contains(k) {
+                    // `k` was bound or removed when `evaluate_prefix_filter` ran and
+                    // became newly eligible before admission; never admit unchecked.
+                    if retry_on_unchecked {
+                        return Ok(None);
+                    }
+                    if required {
+                        return Err(Error::NotPermitted(format!(
+                            "prefix {k} is removed or controlled by settings"
+                        )));
+                    }
+                    continue;
+                }
+            } else if has_live_filter {
+                if retry_on_unchecked {
+                    return Ok(None);
+                }
                 if required {
                     return Err(Error::NotPermitted(format!(
                         "prefix {k} is removed or controlled by settings"
@@ -6990,13 +7107,13 @@ impl Store {
             next.get_or_insert_with(|| cur.clone())
                 .insert(k.clone(), v.clone());
         }
-        Ok(PreparedPrefixes {
+        Ok(Some(PreparedPrefixes {
             staged_fence: None,
             _removed: removed,
             cur,
             next,
             skipped,
-        })
+        }))
     }
 
     fn preflight_prefixes_target(&self) -> Result<()> {
@@ -8671,7 +8788,7 @@ impl Store {
         // or `publish_fence` so a blocking filter cannot stall branch deletion/retirement.
         let mut combined_prefixes = meta.prefixes.clone();
         combined_prefixes.extend(bulk.staged_prefixes);
-        let filter_rejected = self.evaluate_prefix_filter(&combined_prefixes);
+        let filter_eval = self.evaluate_prefix_filter(&combined_prefixes);
         // Phase 1 of `before_publish` (ordinary hooks + controls + fast branch writability)
         // runs outside `metadata_publish_gate` and `publish_fence`.
         self.failpoint("before-publish-gate");
@@ -8741,7 +8858,7 @@ impl Store {
         let fences = match self.lock_publish_fences(o, true) {
             Ok(fences) => fences,
             Err(e) => {
-                armed.retire(w);
+                armed.retire(w, true);
                 drop(persistent_wal);
                 drop(gen_);
                 if self.root.is_some() {
@@ -8754,15 +8871,15 @@ impl Store {
         // after generation build, validation guard, dry-run, quota, and `check_publish`
         // have succeeded, and stage them durably before `switch_generation`.
         let mut prepared_prefixes = if !combined_prefixes.is_empty() {
-            match self.prepare_added_prefixes_with_rejected(
+            match self.prepare_added_prefixes_with_eval(
                 &combined_prefixes,
                 &bulk.required_prefixes,
-                &filter_rejected,
+                &filter_eval,
             ) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     drop(fences);
-                    armed.retire(w);
+                    armed.retire(w, true);
                     drop(persistent_wal);
                     drop(gen_);
                     if self.root.is_some() {
@@ -8779,14 +8896,15 @@ impl Store {
         {
             prep.arm_staged_fence(self);
             if let Err(e) = self.stage_prefixes_for_commit(head.seq, None, &next) {
-                if self.clear_staged_prefixes().is_ok() {
+                let cleaned = self.clear_staged_prefixes().is_ok();
+                if cleaned {
                     prep.disarm_staged_fence();
                 } else {
                     w.poisoned = true;
                 }
                 drop(prepared_prefixes);
                 drop(fences);
-                armed.retire(w);
+                armed.retire(w, cleaned);
                 drop(persistent_wal);
                 drop(gen_);
                 if self.root.is_some() {
@@ -8804,16 +8922,22 @@ impl Store {
         let annotation = match self.annotate(&head, message.clone(), || None) {
             Ok(ann) => ann,
             Err(e) => {
-                if self.clear_staged_prefixes().is_ok() {
-                    if let Some(prep) = prepared_prefixes.as_mut() {
-                        prep.disarm_staged_fence();
+                let cleaned = if prepared_prefixes.is_some() {
+                    let ok = self.clear_staged_prefixes().is_ok();
+                    if ok {
+                        if let Some(prep) = prepared_prefixes.as_mut() {
+                            prep.disarm_staged_fence();
+                        }
+                    } else {
+                        w.poisoned = true;
                     }
+                    ok
                 } else {
-                    w.poisoned = true;
-                }
+                    true
+                };
                 drop(prepared_prefixes);
                 drop(fences);
-                armed.retire(w);
+                armed.retire(w, cleaned);
                 drop(persistent_wal);
                 drop(gen_);
                 if self.root.is_some() {
@@ -9607,6 +9731,15 @@ impl<'a> PreparedPrefixes<'a> {
             f.disarm();
         }
     }
+}
+
+/// Staged prefixes prepared under `removed_prefixes` and `prefixes` mutexes, carried
+/// through the durable commit point so they are installed (or rolled back on pre-durable
+/// refusal) and both mutex guards are dropped BEFORE `CommitGuard::committed` or
+/// `CommitIntent::retire`.
+pub(super) struct StagedCommitPrefixes<'a> {
+    pub(super) prep: PreparedPrefixes<'a>,
+    pub(super) next: BTreeMap<String, String>,
 }
 
 /// The single write transaction. Changes are invisible until [`commit`](Self::commit).
@@ -10513,7 +10646,7 @@ impl WriteTxn<'_> {
             // Evaluate user-supplied `prefix_filter` before acquiring `metadata_publish_gate`
             // or `publish_fence` so a blocking filter cannot stall branch deletion/retirement
             // and any concurrent deletion is observed immediately under the fence.
-            let filter_rejected = self.store.evaluate_prefix_filter(&staged_prefixes);
+            let filter_eval = self.store.evaluate_prefix_filter(&staged_prefixes);
             // Phase 1 of `before_publish` runs outside `metadata_publish_gate` and
             // `publish_fence`, followed by `CommitIntent::persist` (also strictly outside
             // both gates), and then Phase 2 acquires both gates and rechecks writability.
@@ -10533,80 +10666,56 @@ impl WriteTxn<'_> {
             let fences = match self.store.lock_publish_fences(&self.opts, lock_liveness) {
                 Ok(fences) => fences,
                 Err(e) => {
-                    armed.retire(&mut self.guard);
+                    armed.retire(&mut self.guard, true);
                     return Err(e);
                 }
             };
             if staged_prefixes.is_empty() {
                 if self.guard.wal.is_none() {
-                    return self.publish_memory(validation, armed, fences);
+                    return self.publish_memory(validation, armed, fences, None);
                 }
-                return self.publish_grouped(validation, grouped, sync, armed, fences);
+                return self.publish_grouped(validation, grouped, sync, armed, fences, None);
             }
             let store = self.store;
-            let mut prep = match store.prepare_added_prefixes_with_rejected(
+            let mut prep = match store.prepare_added_prefixes_with_eval(
                 &staged_prefixes,
                 &required_prefixes,
-                &filter_rejected,
+                &filter_eval,
             ) {
                 Ok(prep) => prep,
                 Err(e) => {
                     drop(fences);
-                    armed.retire(&mut self.guard);
+                    armed.retire(&mut self.guard, true);
                     return Err(e);
                 }
             };
             if let Some(next) = prep.next.take() {
                 prep.arm_staged_fence(store);
                 if let Err(e) = store.stage_prefixes_for_commit(target_seq, None, &next) {
-                    if store.clear_staged_prefixes().is_ok() {
+                    let cleaned = store.clear_staged_prefixes().is_ok();
+                    if cleaned {
                         prep.disarm_staged_fence();
                     } else {
                         self.guard.poisoned = true;
                     }
                     drop(prep);
                     drop(fences);
-                    armed.retire(&mut self.guard);
+                    armed.retire(&mut self.guard, cleaned);
                     return Err(e);
                 }
-                let res = if self.guard.wal.is_none() {
-                    self.publish_memory(validation, armed, fences)
-                } else {
-                    self.publish_grouped(validation, grouped, sync, armed, fences)
-                };
-                match res {
-                    Ok(receipt) => {
-                        if let Err(e) = store.install_staged_prefixes(&next) {
-                            self.guard.poisoned = true;
-                            return Err(e);
-                        }
-                        prep.disarm_staged_fence();
-                        *prep.cur = next;
-                        store.bump_query_config_revision();
-                        let skipped = prep.skipped;
-                        drop(prep);
-                        store.warn_skipped_prefixes(skipped);
-                        return Ok(receipt);
-                    }
-                    Err(e) => {
-                        if !self.guard.poisoned {
-                            if store.clear_staged_prefixes().is_ok() {
-                                prep.disarm_staged_fence();
-                            } else {
-                                self.guard.poisoned = true;
-                            }
-                        }
-                        return Err(e);
-                    }
+                let staged = Some(StagedCommitPrefixes { prep, next });
+                if self.guard.wal.is_none() {
+                    return self.publish_memory(validation, armed, fences, staged);
                 }
+                return self.publish_grouped(validation, grouped, sync, armed, fences, staged);
             }
             let skipped = prep.skipped;
             drop(prep);
             store.warn_skipped_prefixes(skipped);
             if self.guard.wal.is_none() {
-                return self.publish_memory(validation, armed, fences);
+                return self.publish_memory(validation, armed, fences, None);
             }
-            return self.publish_grouped(validation, grouped, sync, armed, fences);
+            return self.publish_grouped(validation, grouped, sync, armed, fences, None);
         }
         // Build the new generation from this transaction's view (base + uncommitted delta)
         // plus the bulk quads; switching CURRENT is the atomic commit point, so the
@@ -10698,41 +10807,62 @@ impl WriteTxn<'_> {
         Ok(())
     }
 
+    /// Roll back staged prefixes, drop prefix locks and publish fences, and then retire
+    /// any armed `CommitIntent` strictly outside prefix locks, `publish_fence`, and
+    /// `metadata_publish_gate`, keeping the writer poisoned if any rollback failed.
+    fn abort_pre_durable(
+        &mut self,
+        staged: Option<StagedCommitPrefixes<'_>>,
+        fences: PublishFences,
+        armed: ArmedCommitHook<'_>,
+        other_rollback_ok: bool,
+    ) {
+        let mut cleaned = other_rollback_ok;
+        if let Some(mut staged) = staged {
+            if self.store.clear_staged_prefixes().is_ok() {
+                staged.prep.disarm_staged_fence();
+            } else {
+                cleaned = false;
+                self.guard.poisoned = true;
+            }
+            drop(staged);
+        }
+        drop(fences);
+        armed.retire(&mut self.guard, cleaned);
+    }
+
     /// Publish a commit of an in-memory store, which has no write-ahead log (X16 Phase 6).
     fn publish_memory(
         &mut self,
         validation: Option<Arc<crate::guard::ValidationSummary>>,
         armed: ArmedCommitHook<'_>,
         fences: PublishFences,
+        staged: Option<StagedCommitPrefixes<'_>>,
     ) -> Result<(Receipt, Arc<Snapshot>)> {
         let gen_ = &self.base.generation;
         let message = match &self.opts.message {
             Some(m) => match crate::annotations::validate_message(m) {
                 Ok(msg) => msg,
                 Err(e) => {
-                    drop(fences);
-                    armed.retire(&mut self.guard);
+                    self.abort_pre_durable(staged, fences, armed, true);
                     return Err(e);
                 }
             },
             None => None,
         };
         if let Err(e) = self.check_storage() {
-            drop(fences);
-            armed.retire(&mut self.guard);
+            self.abort_pre_durable(staged, fences, armed, true);
             return Err(e);
         }
         if let Err(e) = gen_.dvocab.sync() {
-            drop(fences);
-            armed.retire(&mut self.guard);
+            self.abort_pre_durable(staged, fences, armed, true);
             return Err(e);
         }
         let c = self.next_commit(validation.as_deref());
         let control = match self.control_frame(c.seq, c.timestamp_ms) {
             Ok(control) => control,
             Err(e) => {
-                drop(fences);
-                armed.retire(&mut self.guard);
+                self.abort_pre_durable(staged, fences, armed, true);
                 return Err(e);
             }
         };
@@ -10743,8 +10873,7 @@ impl WriteTxn<'_> {
         {
             Ok(ann) => ann,
             Err(e) => {
-                drop(fences);
-                armed.retire(&mut self.guard);
+                self.abort_pre_durable(staged, fences, armed, true);
                 return Err(e);
             }
         };
@@ -10753,9 +10882,11 @@ impl WriteTxn<'_> {
             m.seq = c.seq;
             let rec = *m;
             if let Err(e) = self.store.branching.merges.lock().append(rec) {
-                let _ = self.store.undo_annotation(c.seq);
-                drop(fences);
-                armed.retire(&mut self.guard);
+                let undone = self.store.undo_annotation(c.seq).is_ok();
+                if !undone {
+                    self.guard.poisoned = true;
+                }
+                self.abort_pre_durable(staged, fences, armed, undone);
                 return Err(e);
             }
             self.store.failpoint("merge-recorded");
@@ -10780,6 +10911,20 @@ impl WriteTxn<'_> {
             &self.log,
         );
         self.guard.head = c;
+        let mut skipped_prefixes = 0usize;
+        if let Some(StagedCommitPrefixes { mut prep, next }) = staged {
+            if let Err(e) = self.store.install_staged_prefixes(&next) {
+                self.guard.poisoned = true;
+                drop(prep);
+                drop(fences);
+                return Err(e);
+            }
+            prep.disarm_staged_fence();
+            *prep.cur = next;
+            self.store.bump_query_config_revision();
+            skipped_prefixes = prep.skipped;
+            drop(prep);
+        }
         self.store
             .replication
             .lock()
@@ -10807,6 +10952,7 @@ impl WriteTxn<'_> {
             validated: validation.is_some(),
             release_fences: fences,
         }));
+        self.store.warn_skipped_prefixes(skipped_prefixes);
         if let Some((_, state)) = control {
             self.store.control.store(Some(Arc::new(state)));
         }
@@ -14795,6 +14941,61 @@ mod ordinary_sync_tests {
         assert_eq!(reopened2.snapshot().len(), 0);
         assert!(!reopened2.prefixes().contains_key("ghost"));
         assert!(!dir2.path().join(STAGED_PREFIXES_FILE).exists());
+
+        // 3. Tracked write with post-rename staging error + failed cleanup + successful
+        //    `CommitIntent::retire`: writer MUST remain poisoned despite intent retirement
+        //    succeeding, so no later data-only commit can reuse seq 1 and reopen discards
+        //    the refused prefix sidecar.
+        struct OkIntent(std::sync::atomic::AtomicU64);
+        impl crate::guard::CommitIntent for OkIntent {
+            fn persist(&self, _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn retire(&self, seq: u64) -> Result<()> {
+                self.0.store(seq, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let dir3 = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open(dir3.path(), Default::default()).unwrap();
+            let intent = OkIntent(std::sync::atomic::AtomicU64::new(0));
+            {
+                let _g = staged_prefix_test_hooks::install(staged_prefix_test_hooks::Faults {
+                    fail_after_stage_rename: true,
+                    fail_clear_staged: true,
+                });
+                let mut tx = store.write();
+                insert_quad(&mut tx, 20);
+                tx.stage_prefixes(BTreeMap::from([(
+                    "ghost-tracked".into(),
+                    "http://example.org/ghost-tracked/".into(),
+                )]));
+                assert!(tx.commit_with_hook(Some(&intent)).is_err());
+            }
+            assert_eq!(intent.0.load(Ordering::SeqCst), 1);
+            assert!(dir3.path().join(STAGED_PREFIXES_FILE).is_file());
+            let mut unrelated = store.write();
+            let mut labels = std::collections::HashMap::new();
+            let q = Quad::new(
+                NamedNode::new_unchecked("http://example.org/r48s21"),
+                NamedNode::new_unchecked("http://example.org/p"),
+                Literal::from(21i64),
+                GraphName::DefaultGraph,
+            );
+            let res = unrelated
+                .encode_quad(&q, &mut labels)
+                .and_then(|id| unrelated.insert(id))
+                .and_then(|_| unrelated.commit());
+            assert!(
+                matches!(res, Err(Error::Poisoned)),
+                "tracked write with failed staged-prefix rollback must keep writer poisoned, got {res:?}"
+            );
+        }
+        let reopened3 = Store::open(dir3.path(), Default::default()).unwrap();
+        assert_eq!(reopened3.snapshot().len(), 0);
+        assert!(!reopened3.prefixes().contains_key("ghost-tracked"));
+        assert!(!dir3.path().join(STAGED_PREFIXES_FILE).exists());
     }
 
     #[test]

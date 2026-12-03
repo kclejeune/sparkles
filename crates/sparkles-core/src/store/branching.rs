@@ -7589,6 +7589,245 @@ mod source_tests {
             );
         }
     }
+
+    #[test]
+    fn staged_prefix_commit_releases_prefix_locks_before_committed_and_retire() {
+        use crate::guard::{
+            Candidate, CommitGuard, CommitIntent, GuardMode, GuardStatus, Severity,
+            ValidationSummary,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicU64;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct StagedCommittedGuard {
+            main: Arc<Store>,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            go_rx: Mutex<mpsc::Receiver<()>>,
+        }
+        impl CommitGuard for StagedCommittedGuard {
+            fn check(&self, _: &Candidate<'_>) -> Result<ValidationSummary> {
+                Ok(ValidationSummary::empty(
+                    GuardStatus::Passed,
+                    GuardMode::Reject,
+                    Severity::Violation,
+                ))
+            }
+            fn committed(&self, _: u64) {
+                if let Some(tx) = self.entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.go_rx.lock().recv_timeout(Duration::from_secs(30));
+                let _ = self.main.source_holds().unwrap();
+            }
+            fn describe(&self) -> String {
+                "staged-committed-guard".into()
+            }
+        }
+
+        // Part A: Solo WAL transaction with a staged prefix pauses in `CommitGuard::committed`
+        // while a second thread calls `dev.set_prefix(...)` and a third thread calls
+        // `main.delete_branch("dev", true)`. Neither prefix locks nor publish fences may be
+        // held during `committed()`, so all three threads complete without deadlocking.
+        let dir = tempfile::tempdir().unwrap();
+        let main = Arc::new(Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap());
+        crate::sparql::update::update(
+            &main,
+            "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+            &Default::default(),
+        )
+        .unwrap();
+        main.create_branch("dev", &BranchOptions::default())
+            .unwrap();
+        let dev = main.branch("dev").unwrap().shared().unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        dev.set_guard(Some(Arc::new(StagedCommittedGuard {
+            main: main.clone(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            go_rx: Mutex::new(go_rx),
+        })));
+
+        let dev_tx = dev.clone();
+        let committer = std::thread::spawn(move || {
+            let mut txn = dev_tx
+                .try_write_with(crate::commit::CommitKind::Transaction, Default::default())
+                .unwrap();
+            let q = oxttl::NQuadsParser::new()
+                .for_slice(b"<urn:staged> <urn:p> \"v\" .")
+                .next()
+                .unwrap()
+                .unwrap();
+            let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+            txn.insert(ids).unwrap();
+            txn.stage_prefixes(BTreeMap::from([("st".into(), "urn:st:".into())]));
+            txn.commit()
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("staged-prefix commit should reach CommitGuard::committed");
+
+        let dev_pref = dev.clone();
+        let prefix_writer =
+            std::thread::spawn(move || dev_pref.set_prefix("concurrent", "urn:concurrent:"));
+        let main_del = main.clone();
+        let deleter = std::thread::spawn(move || main_del.delete_branch("dev", true));
+
+        // Give `set_prefix` and `delete_branch` time to contend on `publish_fence` /
+        // `holds.state` before letting `committed()` acquire `holds.state`.
+        std::thread::sleep(Duration::from_millis(30));
+        go_tx.send(()).unwrap();
+
+        let (c_tx, c_rx) = mpsc::channel();
+        let (p_tx, p_rx) = mpsc::channel();
+        let (d_tx, d_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = c_tx.send(committer.join());
+        });
+        std::thread::spawn(move || {
+            let _ = p_tx.send(prefix_writer.join());
+        });
+        std::thread::spawn(move || {
+            let _ = d_tx.send(deleter.join());
+        });
+
+        c_rx.recv_timeout(Duration::from_secs(30))
+            .expect("staged-prefix commit must not deadlock with set_prefix + force-delete")
+            .unwrap()
+            .unwrap();
+        let _ = p_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("concurrent set_prefix must not deadlock")
+            .unwrap();
+        d_rx.recv_timeout(Duration::from_secs(30))
+            .expect("force-delete must not deadlock")
+            .unwrap()
+            .unwrap();
+
+        // Part B: Early pre-write error in `publish_grouped` on a tracked transaction with a
+        // staged prefix must drop `PreparedPrefixes` and fences before calling
+        // `CommitIntent::retire`, so `retire` can read `prefixes()` and `source_holds()`.
+        struct PrefixReadingIntent {
+            main: Arc<Store>,
+            branch: Arc<Store>,
+            retired: AtomicU64,
+        }
+        impl CommitIntent for PrefixReadingIntent {
+            fn persist(&self, _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn retire(&self, seq: u64) -> Result<()> {
+                let _ = self.branch.prefixes();
+                let _ = self.main.source_holds()?;
+                self.retired.store(seq, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let main2 = Arc::new(
+            Store::open(
+                &dir2.path().join("db"),
+                StoreOptions {
+                    max_disk_bytes: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        main2
+            .create_branch("dev", &BranchOptions::default())
+            .unwrap();
+        let dev2 = main2.branch("dev").unwrap().shared().unwrap();
+        let intent = Arc::new(PrefixReadingIntent {
+            main: main2.clone(),
+            branch: dev2.clone(),
+            retired: AtomicU64::new(0),
+        });
+        let dev2_tx = dev2.clone();
+        let intent_tx = intent.clone();
+        let (r_tx, r_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut txn = dev2_tx
+                .try_write_with(crate::commit::CommitKind::Transaction, Default::default())
+                .unwrap();
+            let q = oxttl::NQuadsParser::new()
+                .for_slice(b"<urn:quota> <urn:p> \"exceeds\" .")
+                .next()
+                .unwrap()
+                .unwrap();
+            let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+            txn.insert(ids).unwrap();
+            txn.stage_prefixes(BTreeMap::from([("q".into(), "urn:q:".into())]));
+            let _ = r_tx.send(txn.commit_with_hook(Some(intent_tx.as_ref())));
+        });
+        let err = r_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("retire reading branch.prefixes() must not self-deadlock on PreparedPrefixes")
+            .expect_err("quota-exceeded write must fail before WAL write");
+        assert!(matches!(err, Error::BudgetExceeded(_)), "{err:?}");
+        assert_eq!(intent.retired.load(Ordering::SeqCst), 1);
+        assert!(!dev2.prefixes().contains_key("q"));
+    }
+
+    #[test]
+    fn add_prefixes_never_installs_binding_removed_between_filter_and_admission() {
+        use std::collections::BTreeMap;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = Arc::new(Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap());
+        main.create_branch("dev", &BranchOptions::default())
+            .unwrap();
+        let dev = main.branch("dev").unwrap().shared().unwrap();
+        dev.set_prefix("blocked", "urn:old:").unwrap();
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let paused_tx = Mutex::new(Some(paused_tx));
+        let go_rx = Mutex::new(go_rx);
+        dev.set_prefix_filter(Some(Arc::new(move |name| {
+            if name == "blocked" {
+                return false;
+            }
+            if name == "fresh"
+                && let Some(tx) = paused_tx.lock().take()
+            {
+                let _ = tx.send(());
+                let _ = go_rx.lock().recv_timeout(Duration::from_secs(30));
+            }
+            true
+        })));
+
+        let dev_add = dev.clone();
+        let adder = std::thread::spawn(move || {
+            dev_add.add_prefixes(BTreeMap::from([
+                ("blocked".into(), "urn:new:".into()),
+                ("fresh".into(), "urn:fresh:".into()),
+            ]))
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("prefix filter should pause on fresh");
+
+        // Remove `blocked` while `add_prefixes` is paused between filtering and admission.
+        assert!(dev.remove_prefix("blocked").unwrap());
+        go_tx.send(()).unwrap();
+        adder.join().unwrap().unwrap();
+
+        let prefixes = dev.prefixes();
+        assert_eq!(
+            prefixes.get("fresh").map(String::as_str),
+            Some("urn:fresh:")
+        );
+        assert!(
+            !prefixes.contains_key("blocked"),
+            "prefix removed between filter and admission must not bypass prefix_filter: {prefixes:?}"
+        );
+    }
 }
 
 /// Take `mutex` under the cancellation, deadline and no-wait choice of `options`.

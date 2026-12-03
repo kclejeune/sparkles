@@ -690,7 +690,7 @@ impl WriteTxn<'_> {
     pub(super) fn publish_control_only(
         &mut self,
         staged_prefixes: BTreeMap<String, String>,
-        filter_rejected: BTreeSet<String>,
+        filter_eval: PrefixFilterEval,
     ) -> Result<(Receipt, Arc<Snapshot>)> {
         #[cfg(any(test, feature = "failpoints"))]
         if let Some(refusal) = self.store.control_refusal.lock().take() {
@@ -711,10 +711,10 @@ impl WriteTxn<'_> {
         // `metadata_publish_gate` and `publish_fence`.
         let _liveness = store.lock_branch_publish_fence()?;
         let mut prep = if !staged_prefixes.is_empty() {
-            Some(store.prepare_added_prefixes_with_rejected(
+            Some(store.prepare_added_prefixes_with_eval(
                 &staged_prefixes,
                 &BTreeSet::new(),
-                &filter_rejected,
+                &filter_eval,
             )?)
         } else {
             None

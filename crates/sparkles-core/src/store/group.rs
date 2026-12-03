@@ -504,7 +504,7 @@ impl Coordinator {
             });
             batch
         };
-        self.drive_sealed(store, batch, None, PublishFences::default())
+        self.drive_sealed(store, batch, None, PublishFences::default(), None)
     }
 
     /// Write, synchronize and publish an already-sealed prefix (`s.syncing`).
@@ -519,6 +519,7 @@ impl Coordinator {
         mut batch: Vec<Pending>,
         solo_sync: Option<&mut Option<(SyncPath, Duration)>>,
         mut solo_fences: PublishFences,
+        mut solo_staged: Option<StagedCommitPrefixes<'_>>,
     ) -> Result<bool> {
         let grouped = batch[0].grouped;
         let has_control = batch.iter().any(|p| p.control.is_some());
@@ -574,11 +575,29 @@ impl Coordinator {
             // ticket before parking is woken, and an old waiter never leads an unrelated
             // prefix.
             Ok(_) => {
-                // Every commit in this batch is now durable on disk. Release both the
-                // per-branch publish fence and any branch-metadata gate BEFORE waiting
-                // on an earlier publishing prefix or invoking `CommitGuard::committed`
-                // so callbacks acquiring family hold locks cannot invert against branch
-                // deletion.
+                // Every commit in this batch is now durable on disk. Install any solo
+                // staged prefixes under the prefix locks and publish fences, then drop
+                // BOTH prefix mutex guards AND both publish fences BEFORE waiting on an
+                // earlier publishing prefix or invoking `CommitGuard::committed` so no
+                // concurrent `set_prefix` + `delete_branch` + guard callback can cycle.
+                let mut skipped_prefixes = 0usize;
+                let mut staged_install_err: Option<Error> = None;
+                if let Some(StagedCommitPrefixes { mut prep, next }) = solo_staged.take() {
+                    match store.install_staged_prefixes(&next) {
+                        Ok(()) => {
+                            prep.disarm_staged_fence();
+                            *prep.cur = next;
+                            store.bump_query_config_revision();
+                            skipped_prefixes = prep.skipped;
+                        }
+                        Err(e) => {
+                            // `prep` drops with `staged_fence` still armed, poisoning
+                            // prefix mutators before unlocking `prefixes`/`removed_prefixes`.
+                            staged_install_err = Some(e);
+                        }
+                    }
+                    drop(prep);
+                }
                 drop(std::mem::take(&mut solo_fences));
                 if has_control {
                     store.failpoint("control-commit-synced");
@@ -627,6 +646,11 @@ impl Coordinator {
                 s.bytes -= stage.bytes;
                 leader.complete = true;
                 self.changed.notify_all();
+                drop(s);
+                if let Some(e) = staged_install_err {
+                    return Err(e);
+                }
+                store.warn_skipped_prefixes(skipped_prefixes);
                 Ok(true)
             }
             // Every commit of a grouped fence reports the same failure, the one that led
@@ -952,6 +976,7 @@ impl WriteTxn<'_> {
         sync: &mut Option<(SyncPath, Duration)>,
         armed: ArmedCommitHook<'_>,
         fences: PublishFences,
+        staged_prefixes: Option<StagedCommitPrefixes<'_>>,
     ) -> Result<(Receipt, Arc<Snapshot>)> {
         let store = self.store;
         let group = store
@@ -962,8 +987,7 @@ impl WriteTxn<'_> {
             Some(m) => match crate::annotations::validate_message(m) {
                 Ok(msg) => msg,
                 Err(e) => {
-                    drop(fences);
-                    armed.retire(&mut self.guard);
+                    self.abort_pre_durable(staged_prefixes, fences, armed, true);
                     return Err(e);
                 }
             },
@@ -981,8 +1005,7 @@ impl WriteTxn<'_> {
             .quota
             .reserve(bytes.saturating_add(vocab).saturating_add(annotation));
         if let Err(e) = self.check_storage_for(self.net_ins > 0, 0, 0) {
-            drop(fences);
-            armed.retire(&mut self.guard);
+            self.abort_pre_durable(staged_prefixes, fences, armed, true);
             return Err(e);
         }
         let c = self.next_commit(validation.as_deref());
@@ -990,8 +1013,7 @@ impl WriteTxn<'_> {
         let control = match self.control_frame(c.seq, c.timestamp_ms) {
             Ok(control) => control,
             Err(e) => {
-                drop(fences);
-                armed.retire(&mut self.guard);
+                self.abort_pre_durable(staged_prefixes, fences, armed, true);
                 return Err(e);
             }
         };
@@ -999,8 +1021,7 @@ impl WriteTxn<'_> {
             Some((frame, _)) => match frame.encode() {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    drop(fences);
-                    armed.retire(&mut self.guard);
+                    self.abort_pre_durable(staged_prefixes, fences, armed, true);
                     return Err(e);
                 }
             },
@@ -1090,8 +1111,7 @@ impl WriteTxn<'_> {
         ) {
             Ok(data) => data,
             Err(e) => {
-                drop(fences);
-                armed.retire(&mut self.guard);
+                self.abort_pre_durable(staged_prefixes, fences, armed, true);
                 return Err(e);
             }
         };
@@ -1104,7 +1124,6 @@ impl WriteTxn<'_> {
                 "control_wal_bytes ({bytes}) underestimated encoded records ({data_len})"
             );
         }
-        let _ = armed;
         // A merge's record is durable before its commit (open drops one above the head).
         if let Some(m) = self.merge.as_mut() {
             m.seq = c.seq;
@@ -1117,6 +1136,7 @@ impl WriteTxn<'_> {
             if let Err(e) = store.branching.merges.lock().append(rec) {
                 store.quota.invalidate();
                 group.fail();
+                self.abort_pre_durable(staged_prefixes, fences, armed, false);
                 return Err(e);
             }
             store.quota.account_append(
@@ -1135,13 +1155,16 @@ impl WriteTxn<'_> {
             match store.annotate_queued(&c, message, || Some(self.change_lines())) {
                 Ok(a) => a,
                 Err(e) => {
-                    if self.merge.is_some() {
+                    let merge_written = self.merge.is_some();
+                    if merge_written {
                         self.guard.poisoned = true;
                         group.fail();
                     }
+                    self.abort_pre_durable(staged_prefixes, fences, armed, !merge_written);
                     return Err(e);
                 }
             };
+        let _ = armed;
         debug_assert_eq!(ann.is_some(), will_annotate);
         let family = self.guard.family.clone();
         let w = &mut **self.guard;
@@ -1238,7 +1261,7 @@ impl WriteTxn<'_> {
                 w,
                 committed: c,
             };
-            group.drive_sealed(store, batch, Some(sync), fences)?;
+            group.drive_sealed(store, batch, Some(sync), fences, staged_prefixes)?;
             drop(solo_head);
             debug_assert_eq!(w.head.seq, c.seq);
             if arm_control {
@@ -1260,7 +1283,7 @@ impl WriteTxn<'_> {
             };
             drop(self.guard.0.take());
             let queued = std::time::Instant::now();
-            group.drive_sealed(store, batch, None, fences)?;
+            group.drive_sealed(store, batch, None, fences, staged_prefixes)?;
             store.commit_stats.waited(queued.elapsed());
         } else {
             w.head = c;
@@ -5240,6 +5263,7 @@ mod tests {
                     &mut sync,
                     armed,
                     PublishFences::default(),
+                    None,
                 )
                 .map(|(r, _)| r);
             drop(txn);

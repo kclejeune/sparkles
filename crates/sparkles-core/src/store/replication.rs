@@ -2538,25 +2538,13 @@ impl Store {
         let old_snap = self.current.load_full();
         let old_gen_no = commit::generation_number(&old_snap.generation.name);
 
-        // Build and publish new snapshot BEFORE clearing `pending_adoption` so live
-        // readers and writer always see the same generation even if clearing fails.
-        // Hold `publish_fence` through the durable `replication.json` cut finalization
-        // and rollback cleanup, then release it BEFORE taking `self.history.lock()` or
-        // `collect_history` so retirement linearizes cleanly with every durable write
-        // without creating a `history -> table -> publish_fence` cycle.
-        let mut new_snap = self
-            .snapshot_of(gen_, adopted_head.seq)
-            .version(old_snap.version + 1)
-            .delta(delta)
-            .build();
-        self.rebuild_text_locked(&mut new_snap, &old_snap);
-        self.rebuild_geo_locked(&mut new_snap, &old_snap);
-        self.current.store(Arc::new(new_snap));
-        self.commits.send_replace(adopted_head.seq);
-
         // Finalize replication.json cut, record `min_history_generation` on same-head
-        // replacement, and clear `pending_adoption`; poison writer on error.
-        {
+        // replacement, and clear `pending_adoption` while `publish_fence` is still held,
+        // then drop `publish_fence` BEFORE updating `self.history` and publishing
+        // `self.current`. Defer any final-sidecar write/sync error until AFTER history
+        // ownership and the live snapshot are updated coherently (since `CURRENT` has
+        // already switched on disk), keeping `same_head_guard` closed on error.
+        let final_sidecar_err: Option<Error> = {
             let mut rep = self.replication.lock();
             if is_same_head {
                 rep.file.min_history_generation = Some(
@@ -2574,24 +2562,37 @@ impl Store {
                 rep.file.last_record_hash = None;
             }
             rep.file.pending_adoption = None;
-            if let Err(e) = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root)) {
+            #[cfg(any(test, feature = "failpoints"))]
+            let injected_final_err = take_adopt_crash_point("final-sidecar")
+                .then(|| Error::Invalid("injected failure at final-sidecar".into()));
+            #[cfg(not(any(test, feature = "failpoints")))]
+            let injected_final_err: Option<Error> = None;
+            let write_res = match injected_final_err {
+                Some(e) => Err(e),
+                None => write_replication_file(root, &rep.file).and_then(|()| sync_dir(root)),
+            };
+            if let Err(e) = write_res {
                 w.poisoned = true;
                 rep.history_poisoned = true;
                 rep.history_epoch = rep.history_epoch.wrapping_add(1);
-                return Err(e);
+                Some(e)
+            } else {
+                None
             }
+        };
+        if final_sidecar_err.is_none() {
+            cleanup_adopt_rollback_files(
+                root,
+                rollback_commits_file.as_deref(),
+                rollback_annotations_file.as_deref(),
+            );
         }
-        cleanup_adopt_rollback_files(
-            root,
-            rollback_commits_file.as_deref(),
-            rollback_annotations_file.as_deref(),
-        );
         drop(publish_fence);
 
-        // Register adopted generation in history outside `publish_fence`. On a same-head
-        // replacement, move every superseded generation out of `h.gens` into
-        // `h.superseded_gens` before releasing `same_head_guard` so cascade readers never
-        // observe superseded generations while `collect_history` retires unheld dirs.
+        // Register adopted generation in history outside `publish_fence` and BEFORE
+        // publishing `self.current`, so point-in-time readers can never observe the new
+        // head while resolving historical commits through superseded generations — even
+        // when the final sidecar write above failed.
         if let Some(hist) = &self.history {
             let mut h = hist.lock();
             if is_same_head {
@@ -2622,6 +2623,24 @@ impl Store {
                 },
             );
         }
+
+        // Build and publish new snapshot AFTER history ownership is updated.
+        let mut new_snap = self
+            .snapshot_of(gen_, adopted_head.seq)
+            .version(old_snap.version + 1)
+            .delta(delta)
+            .build();
+        self.rebuild_text_locked(&mut new_snap, &old_snap);
+        self.rebuild_geo_locked(&mut new_snap, &old_snap);
+        self.current.store(Arc::new(new_snap));
+        self.commits.send_replace(adopted_head.seq);
+
+        if let Some(e) = final_sidecar_err {
+            // Keep `same_head_guard` un-finished so the cascade history epoch remains
+            // closed/poisoned until reopen.
+            return Err(e);
+        }
+
         if let Some(guard) = same_head_guard.as_mut() {
             let mut rep = self.replication.lock();
             guard.finish_locked(&mut rep);
@@ -3393,6 +3412,91 @@ mod tests {
             Some(old_hash)
         );
         assert!(recovered.replication_file().pending_adoption.is_none());
+    }
+
+    #[test]
+    fn same_head_adoption_final_sidecar_failure_keeps_history_and_head_coherent() {
+        let dir = TempDir::new().unwrap();
+        let p_dir = dir.path().join("primary");
+        let r_dir = dir.path().join("replica");
+        let stage = dir.path().join("stage");
+        let opts = StoreOptions::default();
+
+        let primary = Store::open(&p_dir, opts.clone()).unwrap();
+        materialize_test_capture(&primary, &r_dir);
+        let replica = Store::open(&r_dir, opts.clone()).unwrap();
+
+        insert_test_quad(&primary, &make_quad("s1", "p", "primary-v1"), Some("p1"));
+        insert_test_quad(&primary, &make_quad("s2", "p", "primary-v2"), Some("p2"));
+        insert_test_quad(&replica, &make_quad("s1", "p", "divergent-v1"), Some("r1"));
+        insert_test_quad(&replica, &make_quad("s2", "p", "divergent-v2"), Some("r2"));
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+
+        let new_hash = [0x55u8; 32];
+        materialize_test_capture(&primary, &stage);
+        set_adopt_crash_point(Some("final-sidecar"));
+        let err = replica
+            .adopt_generation_with_cut(&stage, Some(2), Some(new_hash))
+            .expect_err("injected final-sidecar write failure must return Err");
+        set_adopt_crash_point(None);
+        assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+
+        // Cascade history epoch must stay closed until reopen.
+        assert!(
+            !replica.history_epoch().is_stable(),
+            "final-sidecar failure after same-head switch must keep cascade epoch closed"
+        );
+
+        // Live head already shows primary's state after CURRENT switched.
+        let head_res = crate::sparql::query(
+            replica.snapshot(),
+            "SELECT ?o WHERE { <http://example.org/s2> <http://example.org/p> ?o }",
+            &Default::default(),
+        )
+        .unwrap();
+        let head_vals: Vec<String> = head_res
+            .test_application_rows()
+            .into_iter()
+            .map(|r| r[0].as_ref().unwrap().to_string())
+            .collect();
+        assert_eq!(head_vals, vec!["\"primary-v2\""]);
+
+        // Before reopen, point-in-time reads at commit 1 must NEVER serve pre-repair
+        // divergent data (`divergent-v1`): either primary's commit 1 or `HistoryGone`.
+        match replica.snapshot_at(&At::Commit(1), &Default::default()) {
+            Ok((snap1, _)) => {
+                let res1 = crate::sparql::query(
+                    snap1,
+                    "SELECT ?o WHERE { <http://example.org/s1> <http://example.org/p> ?o }",
+                    &Default::default(),
+                )
+                .unwrap();
+                let vals1: Vec<String> = res1
+                    .test_application_rows()
+                    .into_iter()
+                    .map(|r| r[0].as_ref().unwrap().to_string())
+                    .collect();
+                assert_eq!(
+                    vals1,
+                    vec!["\"primary-v1\""],
+                    "point-in-time read must never serve pre-repair divergent data"
+                );
+            }
+            Err(Error::HistoryGone(_)) => {}
+            Err(other) => panic!("unexpected point-in-time error: {other:?}"),
+        }
+        drop(replica);
+
+        let recovered = Store::open(&r_dir, opts).unwrap();
+        assert!(recovered.replication_file().pending_adoption.is_none());
+        assert_eq!(
+            recovered.replication_file().last_hash_bytes().unwrap(),
+            Some(new_hash)
+        );
     }
 
     #[test]
