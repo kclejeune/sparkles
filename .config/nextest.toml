@@ -147,7 +147,7 @@ prov_tests::annotations_match_a_brute_force_recomputation_part_[1-4]_of_4|\
 sparql::cursor::joinspill::tests::spilled_join_modes_match_eager_execution|\
 crash_images_during_background_full_text_checkpoints_(ordinary|grouped)|\
 crash_images_of_a_dataset_with_full_text_search_(grouped|ordinary)|\
-crash_images_keep_every_acknowledged_commit|\
+crash_images_keep_every_acknowledged_commit_(group|group_of_one|ordinary)_(direct|buffered)|\
 sparql::exprcache_tests::(the_table_and_batch_algorithms_agree_with_rows_on_both_sides_of_the_threshold|random_queries_agree_with_and_without_the_cache)|\
 morsel_filters_and_ordered_top_k_agree_with_eager_on_mixed_terms|\
 ordered_top_k_dedups_union_graph_rows_across_morsels|\

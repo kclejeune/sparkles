@@ -911,12 +911,16 @@ fn list_constraints_equal_full_validation() {
 /// incremental results equal full validation's, whether an expression is localized or
 /// the shape falls back.
 #[test]
-fn node_expressions_equal_full_validation() {
+fn node_expressions_equal_full_validation_warn_strict() {
     let t = run_with(GuardMode::Warn, BaselinePolicy::Strict, 500, false, true);
     assert!(
         t.strategies.get("Incremental").copied().unwrap_or(0) > t.writes / 4,
         "{t:?}"
     );
+}
+
+#[test]
+fn node_expressions_equal_full_validation_reject_grandfather() {
     let t = run_with(
         GuardMode::Reject,
         BaselinePolicy::Grandfather,
@@ -925,6 +929,10 @@ fn node_expressions_equal_full_validation() {
         true,
     );
     assert!(t.rejected > 0, "{t:?}");
+}
+
+#[test]
+fn node_expressions_equal_full_validation_reject_strict() {
     run_with(GuardMode::Reject, BaselinePolicy::Strict, 700, true, true);
 }
 

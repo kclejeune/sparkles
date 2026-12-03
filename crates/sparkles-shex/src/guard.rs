@@ -52,11 +52,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use sparkles_core::commit::CommitKind;
+use sparkles_core::commit::{CommitInfo, CommitKind};
 pub use sparkles_core::guard::config::BaselinePolicy;
 use sparkles_core::guard::config::{
-    Baseline, CONFIG_FILE, CheckHistory, CheckRecord, Counters, DataGraphSel, DecisionCounts,
-    STATUS_FILE, StatusFile, sha256_hex, write_atomic,
+    Baseline, CONFIG_FILE, CheckRecord, Counters, DataGraphSel, StatusFile, sha256_hex,
+    write_atomic,
+};
+use sparkles_core::guard::generic::{
+    self, Before, CheckAction, EvalContext, ExactState, GenericCommitGuard, GuardCheck, GuardEngine,
 };
 use sparkles_core::guard::{
     Candidate, Changes, CommitGuard, GuardLanguage, GuardMode, GuardStatus, Severity,
@@ -69,7 +72,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub use sparkles_core::guard::config::{SHEX_SCHEMA_SHEXC_FILE, SHEX_SCHEMA_SHEXJ_FILE};
 
@@ -263,13 +266,17 @@ struct Exact {
     total: u64,
 }
 
-struct Pending {
-    seq: u64,
-    baseline: Baseline,
-    exact: Option<Exact>,
-    typing: TypingUpdate,
-    /// the schema a write to the schema graphs leaves
-    model: Option<Arc<Model>>,
+impl ExactState for Exact {
+    fn commit(&self) -> u64 {
+        self.commit
+    }
+
+    fn with_commit(&self, seq: u64) -> Self {
+        Self {
+            commit: seq,
+            ..*self
+        }
+    }
 }
 
 /// The schema a guard validates against, with what it reads: replaced when a write
@@ -308,7 +315,7 @@ impl Model {
 /// The typing of the head: every pair the validations of its shape map discovered,
 /// with its value. It is exact for the head, and closed: the pairs any of its pairs
 /// reads are in it. Kept for schemas whose references follow arcs, so a write can
-/// propagate only the typings it changes ([`ShexGuard::propagated`]).
+/// propagate only the typings it changes ([`ShexEngine::propagated`]).
 struct HeadTyping {
     commit: u64,
     /// the generation whose ids it uses (a compaction renumbers terms)
@@ -351,28 +358,12 @@ enum TypingUpdate {
     Drop,
 }
 
-enum Before<'a> {
-    Establish,
-    Known(&'a Arc<Snapshot>, &'a Model),
-    Unproven,
-}
-
-/// Write-time ShEx validation of one store.
-pub struct ShexGuard {
+struct ShexEngine {
     cfg: ShexValidationConfig,
-    model: parking_lot::RwLock<Arc<Model>>,
-    pending: Mutex<Option<Pending>>,
-    baseline: Mutex<Option<Baseline>>,
-    exact: Mutex<Option<Exact>>,
     typing: Mutex<Option<HeadTyping>>,
     /// the commit whose typing `validation-typing.bin` holds (see [`persist`]), while it
     /// is there
     saved: Mutex<Option<u64>>,
-    /// the database directory and the SHA-256 of its `validation.json`, where the state
-    /// of each validated commit is kept
-    persist: Option<(PathBuf, String)>,
-    counters: DecisionCounts,
-    last_full: AtomicU64,
     /// associations of the last validation (`u64::MAX`: none yet)
     associations: AtomicU64,
     /// the last validation's warnings (semantic actions not run, …)
@@ -383,7 +374,11 @@ pub struct ShexGuard {
     graph_file: Option<Arc<Schema>>,
     /// A bypass may have changed the graphs that the active model came from.
     graph_dirty: AtomicBool,
-    history: CheckHistory,
+}
+
+/// Write-time ShEx validation of one store.
+pub struct ShexGuard {
+    inner: GenericCommitGuard<ShexEngine>,
 }
 
 impl ShexGuard {
@@ -399,23 +394,19 @@ impl ShexGuard {
             .as_ref()
             .and(loaded.source.as_ref())
             .map(|s| Arc::new(s.schema.clone()));
-        ShexGuard {
-            model: parking_lot::RwLock::new(Arc::new(Model::new(loaded, map))),
-            exact: Mutex::new(None),
+        let model = Arc::new(Model::new(loaded, map));
+        let engine = ShexEngine {
+            cfg,
             typing: Mutex::new(None),
             saved: Mutex::new(None),
-            persist,
-            cfg,
-            pending: Mutex::new(None),
-            baseline: Mutex::new(None),
-            counters: DecisionCounts::default(),
-            last_full: AtomicU64::new(u64::MAX),
             associations: AtomicU64::new(u64::MAX),
             warnings: Mutex::new(Vec::new()),
             copy: None,
             graph_file,
             graph_dirty: AtomicBool::new(false),
-            history: CheckHistory::default(),
+        };
+        ShexGuard {
+            inner: GenericCommitGuard::new(engine, model, persist),
         }
     }
 
@@ -429,46 +420,34 @@ impl ShexGuard {
 
     #[doc(hidden)]
     pub fn fork_detached(&self, snap: &Snapshot) -> Result<Arc<Self>> {
-        let model = if self.cfg.schema.graphs.is_some() {
-            Arc::new(self.load_graph_model(snap, &WriteOptions::default())?)
+        let eng = self.inner.engine();
+        let model = if eng.cfg.schema.graphs.is_some() {
+            Arc::new(eng.load_graph_model(snap, &WriteOptions::default())?)
         } else {
-            self.model.read().clone()
+            self.model()
         };
-        Ok(Arc::new(Self {
-            cfg: self.cfg.clone(),
-            model: parking_lot::RwLock::new(model),
-            pending: Mutex::new(None),
-            baseline: Mutex::new(None),
-            exact: Mutex::new(None),
+        let engine = ShexEngine {
+            cfg: eng.cfg.clone(),
             typing: Mutex::new(None),
             saved: Mutex::new(None),
-            persist: None,
-            counters: DecisionCounts::default(),
-            last_full: AtomicU64::new(u64::MAX),
             associations: AtomicU64::new(u64::MAX),
             warnings: Mutex::new(Vec::new()),
-            copy: self.copy.clone(),
-            graph_file: self.graph_file.clone(),
+            copy: eng.copy.clone(),
+            graph_file: eng.graph_file.clone(),
             graph_dirty: AtomicBool::new(false),
-            history: CheckHistory::default(),
+        };
+        Ok(Arc::new(Self {
+            inner: self.inner.fork_with(engine, model),
         }))
     }
 
-    fn load_graph_model(&self, snap: &Snapshot, opts: &WriteOptions) -> Result<Model> {
-        let schema = schema_from_graphs(&self.cfg, snap, opts)?;
-        let merged = compose_config(&self.cfg, self.graph_file.as_deref(), Some(schema))?;
-        let loaded = compile_schema(&merged, None)?;
-        let map = parse_map(&self.cfg.shape_map, &loaded.compiled)?;
-        Ok(Model::new(loaded, map))
-    }
-
     pub fn config(&self) -> &ShexValidationConfig {
-        &self.cfg
+        &self.inner.engine().cfg
     }
 
     /// The schema and shape map every write is validated against now.
     pub(crate) fn model(&self) -> Arc<Model> {
-        self.model.read().clone()
+        self.inner.model()
     }
 
     /// What a validation of `snap` under this guard reads: the compiled schema, the shape
@@ -479,10 +458,10 @@ impl ShexGuard {
         snap: &Snapshot,
     ) -> (Arc<CompiledSchema>, ShapeMap, Option<ValidateOptions>) {
         let m = self.model();
-        let opts = self
-            .cfg
+        let cfg = self.config();
+        let opts = cfg
             .data_graph
-            .graphs(snap, self.cfg.include_inferences, self.cfg.schema_graphs())
+            .graphs(snap, cfg.include_inferences, cfg.schema_graphs())
             .map(|g| ValidateOptions {
                 data_graph: g.data_graph,
                 extra_graphs: g.extra_graphs,
@@ -496,32 +475,51 @@ impl ShexGuard {
     /// (`schema.file` of the configuration) and its text. `None` for a persistent
     /// dataset, whose copy is in its directory.
     pub fn schema_copy(&self) -> Option<(&str, &str)> {
-        Some((self.cfg.schema.file.as_deref()?, self.copy.as_deref()?))
+        let eng = self.inner.engine();
+        Some((eng.cfg.schema.file.as_deref()?, eng.copy.as_deref()?))
     }
 
     pub fn status(&self) -> ShexValidationStatus {
-        let last = self.last_full.load(Ordering::Relaxed);
-        let associations = self.associations.load(Ordering::Relaxed);
-        let mut warnings = self.warnings.lock().clone();
+        let eng = self.inner.engine();
+        let last = self.inner.last_full_millis();
+        let associations = eng.associations.load(Ordering::Relaxed);
+        let mut warnings = eng.warnings.lock().clone();
         if associations == 0 {
             warnings.push("the shape map selects no nodes".to_string());
         }
-        if last != u64::MAX && last > 1000 {
+        if let Some(ms) = last
+            && ms > 1000
+        {
             warnings.push(format!(
-                "full validation took {last} ms; every write waits for it"
+                "full validation took {ms} ms; every write waits for it"
             ));
         }
         ShexValidationStatus {
-            mode: self.cfg.mode,
+            mode: eng.cfg.mode,
             shape_count: self.model().shape_count,
             associations: (associations != u64::MAX).then_some(associations),
-            baseline: self.baseline.lock().clone(),
-            last_full_millis: (last != u64::MAX).then_some(last),
-            counters: self.counters.get(),
+            baseline: self.inner.baseline(),
+            last_full_millis: last,
+            counters: self.inner.counters(),
             warnings,
-            last_check: self.history.last(),
-            recent_rejections: self.history.rejected(),
+            last_check: self.inner.history().last(),
+            recent_rejections: self.inner.history().rejected(),
         }
+    }
+
+    #[cfg(test)]
+    fn typing(&self) -> &Mutex<Option<HeadTyping>> {
+        &self.inner.engine().typing
+    }
+}
+
+impl ShexEngine {
+    fn load_graph_model(&self, snap: &Snapshot, opts: &WriteOptions) -> Result<Model> {
+        let schema = schema_from_graphs(&self.cfg, snap, opts)?;
+        let merged = compose_config(&self.cfg, self.graph_file.as_deref(), Some(schema))?;
+        let loaded = compile_schema(&merged, None)?;
+        let map = parse_map(&self.cfg.shape_map, &loaded.compiled)?;
+        Ok(Model::new(loaded, map))
     }
 
     fn grandfather(&self) -> bool {
@@ -529,9 +527,7 @@ impl ShexGuard {
     }
 
     fn limit(&self, o: &WriteOptions) -> usize {
-        o.report_limit
-            .unwrap_or(self.cfg.report_limit)
-            .clamp(1, 10_000)
+        generic::report_limit(self.cfg.report_limit, o)
     }
 
     /// The result map of all of `snap` under `m`, and its typing when the guard keeps
@@ -572,8 +568,9 @@ impl ShexGuard {
         &self,
         m: &Model,
         view: &Arc<Snapshot>,
-        before: Before<'_>,
+        before: Before<'_, Model>,
         o: &WriteOptions,
+        record_full: impl FnOnce(u64),
     ) -> sparkles_core::Result<(ValidationSummary, PairValues)> {
         let t0 = Instant::now();
         let deadline = self.deadline(t0, o);
@@ -590,7 +587,7 @@ impl ShexGuard {
         let ms = t0.elapsed().as_millis() as u64;
         // a dry run changes none of the status the guard reports
         if o.dry_run.is_none() {
-            self.last_full.store(ms, Ordering::Relaxed);
+            record_full(ms);
             self.associations
                 .store((rm.conformant + rm.nonconformant) as u64, Ordering::Relaxed);
             *self.warnings.lock() = rm.warnings.clone();
@@ -599,8 +596,7 @@ impl ShexGuard {
     }
 
     fn deadline(&self, t0: Instant, o: &WriteOptions) -> Instant {
-        let d = t0 + Duration::from_secs_f64(self.cfg.timeout_seconds);
-        o.deadline.map_or(d, |x| d.min(x))
+        generic::deadline(self.cfg.timeout_seconds, t0, o)
     }
 
     /// Validation options over `snap` (`None`: none of the listed data graphs exists).
@@ -641,10 +637,12 @@ impl ShexGuard {
         before: Option<&Model>,
         c: &Candidate<'_>,
         reason: &str,
+        ctx: &EvalContext<'_>,
     ) -> sparkles_core::Result<Checked> {
         let base = Arc::new(c.base.clone());
         let before = before.map_or(Before::Unproven, |model| Before::Known(&base, model));
-        let (mut s, typing) = self.validate_state(m, &c.view, before, c.opts)?;
+        let (mut s, typing) =
+            self.validate_state(m, &c.view, before, c.opts, |ms| ctx.record_full_millis(ms))?;
         s.fallback = Some(reason.to_string());
         s.focus_nodes = Some(s.total);
         let exact = Exact {
@@ -851,11 +849,7 @@ impl ShexGuard {
         s.total = total;
         s.by_severity.violation = nonconformant;
         s.conforms = nonconformant == 0;
-        s.status = match (s.introduced.unwrap_or(nonconformant) > 0, self.cfg.mode) {
-            (true, GuardMode::Reject) => GuardStatus::Rejected,
-            (true, _) => GuardStatus::Warned,
-            (false, _) => GuardStatus::Passed,
-        };
+        s.status = generic::decide_status(self.cfg.mode, nonconformant, s.introduced);
         s.focus_nodes = Some(focus);
         if c.opts.dry_run.is_none() {
             self.associations.store(total, Ordering::Relaxed);
@@ -870,21 +864,26 @@ impl ShexGuard {
 
     /// Validate a write to the data graph: the associations it can affect when the
     /// counts of the head are known, everything otherwise.
-    fn check_data(&self, m: &Model, c: &Candidate<'_>) -> sparkles_core::Result<Checked> {
+    fn check_data(
+        &self,
+        m: &Model,
+        c: &Candidate<'_>,
+        exact: Option<Exact>,
+        ctx: &EvalContext<'_>,
+    ) -> sparkles_core::Result<Checked> {
         let t0 = Instant::now();
         let Changes::Log(log) = c.changes else {
-            return self.full(m, Some(m), c, "bulk");
+            return self.full(m, Some(m), c, "bulk", ctx);
         };
         if m.plan.sparql {
-            return self.full(m, Some(m), c, "sparql");
+            return self.full(m, Some(m), c, "sparql", ctx);
         }
-        let exact = *self.exact.lock();
-        let Some(exact) = exact.filter(|e| e.commit == c.base.commit) else {
-            return self.full(m, Some(m), c, "baseline");
+        let Some(exact) = exact else {
+            return self.full(m, Some(m), c, "baseline", ctx);
         };
         if self.cfg.mode == GuardMode::Reject && !self.grandfather() && exact.nonconformant > 0 {
             // the report must show the associations that block every write
-            return self.full(m, Some(m), c, "baseline");
+            return self.full(m, Some(m), c, "baseline", ctx);
         }
         let mut graphs: FxHashMap<u64, bool> = FxHashMap::default();
         let mut seen: FxHashSet<[Id; 3]> = FxHashSet::default();
@@ -921,7 +920,7 @@ impl ShexGuard {
         let pre = state(&base)?;
         match self.propagated(m, c, &changes, &exact, &post, &pre, t0)? {
             Propagation::Done(checked) => return Ok(*checked),
-            Propagation::Budget => return self.full(m, Some(m), c, "budget"),
+            Propagation::Budget => return self.full(m, Some(m), c, "budget", ctx),
             Propagation::Unknown => {}
         }
         let affected = m.plan.affected(
@@ -931,7 +930,7 @@ impl ShexGuard {
             MAX_FOCUS,
         )?;
         let Some(affected) = affected else {
-            return self.full(m, Some(m), c, "budget");
+            return self.full(m, Some(m), c, "budget", ctx);
         };
         let nodes: Vec<(Id, oxrdf::Term)> = affected
             .into_iter()
@@ -958,7 +957,7 @@ impl ShexGuard {
         );
         match self.moved(c, &exact, after, &before.results, counts, t0) {
             Some(checked) => Ok(checked),
-            None => self.full(m, Some(m), c, "baseline"),
+            None => self.full(m, Some(m), c, "baseline", ctx),
         }
     }
 
@@ -970,9 +969,8 @@ impl ShexGuard {
         &self,
         c: &Candidate<'_>,
         old: Option<&Model>,
-        seq: u64,
-        live: bool,
-    ) -> sparkles_core::Result<ValidationSummary> {
+        ctx: &EvalContext<'_>,
+    ) -> sparkles_core::Result<CheckAction<Arc<Model>, Exact, TypingUpdate>> {
         let opts = WriteOptions {
             deadline: Some(self.deadline(Instant::now(), c.opts)),
             ..c.opts.clone()
@@ -990,38 +988,15 @@ impl ShexGuard {
         opts.check()?;
         let new = match loaded {
             Ok(m) => Arc::new(m),
-            Err(e) => {
-                let mut s = ValidationSummary::empty(
-                    GuardStatus::Rejected,
-                    self.cfg.mode,
-                    Severity::Violation,
-                );
-                s.language = GuardLanguage::Shex;
-                s.limit = self.cfg.report_limit;
-                s.shapes_error = Some(format!("{e:#}"));
-                if live {
-                    self.counters.count(GuardStatus::Rejected);
-                    self.history.record(c.kind, &s);
-                }
-                return Ok(s);
-            }
+            Err(e) => return Ok(CheckAction::ShapesError(format!("{e:#}"))),
         };
-        let (summary, exact, typing) = self.full(&new, old, c, "schema")?;
-        if !live {
-            return Ok(summary);
-        }
-        self.counters.count(summary.status);
-        self.history.record(c.kind, &summary);
-        if summary.status != GuardStatus::Rejected {
-            *self.pending.lock() = Some(Pending {
-                seq,
-                baseline: baseline_of(&summary, seq),
-                exact: Some(exact),
-                typing,
-                model: Some(new),
-            });
-        }
-        Ok(summary)
+        let (summary, exact, typing) = self.full(&new, old, c, "schema", ctx)?;
+        Ok(CheckAction::Checked(GuardCheck {
+            summary,
+            exact: Some(exact),
+            model: Some(new),
+            extra: typing,
+        }))
     }
 
     /// Count and bound the results, and decide: every nonconformant association blocks,
@@ -1048,11 +1023,7 @@ impl ShexGuard {
             ranked.sort_by_key(|(n, _)| !*n);
             rm.results = ranked.into_iter().map(|(_, r)| r).collect();
         }
-        let status = match (introduced_n.unwrap_or(blocking) > 0, self.cfg.mode) {
-            (true, GuardMode::Reject) => GuardStatus::Rejected,
-            (true, _) => GuardStatus::Warned,
-            (false, _) => GuardStatus::Passed,
-        };
+        let status = generic::decide_status(self.cfg.mode, blocking, introduced_n);
         let truncated = rm.results.len() > limit;
         rm.results.truncate(limit);
         let results = match rm.to_json()["results"].take() {
@@ -1162,17 +1133,47 @@ fn engine_error(e: anyhow::Error) -> sparkles_core::Error {
     }
 }
 
-impl CommitGuard for ShexGuard {
-    fn check(&self, c: &Candidate<'_>) -> sparkles_core::Result<ValidationSummary> {
-        let seq = c.base.commit + 1;
-        // a dry run validates like a write and records nothing: no counters, no history,
-        // no state for the next commit
-        let live = c.opts.dry_run.is_none();
+impl GuardEngine for ShexEngine {
+    type Model = Arc<Model>;
+    type Exact = Exact;
+    type Extra = TypingUpdate;
+
+    const LANGUAGE: GuardLanguage = GuardLanguage::Shex;
+    const SPECULATIVE: bool = false;
+
+    fn mode(&self) -> GuardMode {
+        self.cfg.mode
+    }
+
+    fn baseline_policy(&self) -> BaselinePolicy {
+        self.cfg.baseline
+    }
+
+    fn timeout_seconds(&self) -> f64 {
+        self.cfg.timeout_seconds
+    }
+
+    fn report_limit(&self) -> usize {
+        self.cfg.report_limit
+    }
+
+    fn skip_extra(&self) -> Self::Extra {
+        TypingUpdate::Keep
+    }
+
+    fn evaluate(
+        &self,
+        c: &Candidate<'_>,
+        ctx: &EvalContext<'_>,
+        published_model: &Arc<Model>,
+        _base_baseline: Option<&Baseline>,
+        base_exact: Option<Exact>,
+    ) -> sparkles_core::Result<CheckAction<Arc<Model>, Exact, TypingUpdate>> {
         // Replay predecessors are private transaction views. Their graph schema can
         // differ from the live cached model without any publication callback.
         // Rebuilt candidates can use a post-log base that already contains this write's
         // schema edits. Their old-model comparison must retain the committed cache.
-        let model = if !live
+        let model = if !ctx.live()
             && !c.base.cacheable
             && matches!(c.changes, Changes::Log(_))
             && self.cfg.schema.graphs.is_some()
@@ -1183,20 +1184,10 @@ impl CommitGuard for ShexGuard {
             c.opts.check()?;
             match loaded {
                 Ok(model) => Arc::new(model),
-                Err(error) => {
-                    let mut summary = ValidationSummary::empty(
-                        GuardStatus::Rejected,
-                        self.cfg.mode,
-                        Severity::Violation,
-                    );
-                    summary.language = GuardLanguage::Shex;
-                    summary.limit = self.cfg.report_limit;
-                    summary.shapes_error = Some(format!("{error:#}"));
-                    return Ok(summary);
-                }
+                Err(error) => return Ok(CheckAction::ShapesError(format!("{error:#}"))),
             }
         } else {
-            self.model()
+            published_model.clone()
         };
         // A rebuild renumbers terms in its candidate. Its log and bulk IDs still
         // belong to the pre-rebuild view, which contains every encoded input term.
@@ -1216,186 +1207,122 @@ impl CommitGuard for ShexGuard {
             } else {
                 None
             };
-            return self.schema_write(c, before.as_ref(), seq, live);
+            return self.schema_write(c, before.as_ref(), ctx);
         }
         if schema_changed {
-            return self.schema_write(c, Some(&model), seq, live);
+            return self.schema_write(c, Some(&model), ctx);
         }
         if !relevant {
-            if !live {
-                let mut s = ValidationSummary::empty(
-                    GuardStatus::Skipped,
-                    self.cfg.mode,
-                    Severity::Violation,
-                );
-                s.language = GuardLanguage::Shex;
-                s.limit = self.cfg.report_limit;
-                return Ok(s);
-            }
-            self.counters.count(GuardStatus::Skipped);
-            let baseline = self
-                .baseline
-                .lock()
-                .clone()
-                .map(|b| Baseline { commit: seq, ..b });
-            let exact = self.exact.lock().map(|e| Exact { commit: seq, ..e });
-            if let Some(baseline) = baseline {
-                *self.pending.lock() = Some(Pending {
-                    seq,
-                    baseline,
-                    exact,
-                    typing: TypingUpdate::Keep,
-                    model: None,
-                });
-            } else {
-                self.discard_pending(seq);
-            }
-            let mut s =
-                ValidationSummary::empty(GuardStatus::Skipped, self.cfg.mode, Severity::Violation);
-            s.language = GuardLanguage::Shex;
-            s.limit = self.cfg.report_limit;
-            return Ok(s);
+            return Ok(CheckAction::Skipped);
         }
-        let (summary, exact, typing) = self.check_data(&model, c)?;
-        if !live {
-            return Ok(summary);
-        }
-        self.counters.count(summary.status);
-        self.history.record(c.kind, &summary);
-        if summary.status != GuardStatus::Rejected {
-            *self.pending.lock() = Some(Pending {
-                seq,
-                baseline: baseline_of(&summary, seq),
-                exact: Some(exact),
-                typing,
-                model: None,
-            });
-        }
-        Ok(summary)
+        let (summary, exact, typing) = self.check_data(&model, c, base_exact, ctx)?;
+        Ok(CheckAction::Checked(GuardCheck {
+            summary,
+            exact: Some(exact),
+            model: None,
+            extra: typing,
+        }))
     }
 
-    fn committed(&self, seq: u64) {
-        self.forget_saved_typing();
-        let p = self.pending.lock().take();
-        match p {
-            Some(p) if p.seq == seq => {
-                if let (Some((root, hash)), Some(_)) = (&self.persist, &p.exact)
-                    && let Err(e) = StatusFile::of(&p.baseline, hash).write(root)
-                {
-                    tracing::warn!("cannot write {STATUS_FILE}: {e}");
-                }
-                if let Some(m) = p.model {
-                    *self.model.write() = m;
-                    self.graph_dirty.store(false, Ordering::Relaxed);
-                }
-                *self.baseline.lock() = Some(p.baseline);
-                *self.exact.lock() = p.exact;
-                let mut typing = self.typing.lock();
-                match p.typing {
-                    TypingUpdate::Keep => match typing.as_mut() {
-                        Some(t) if t.commit + 1 == seq => t.commit = seq,
-                        _ => *typing = None,
-                    },
-                    TypingUpdate::Replace(generation, values) => {
-                        *typing = Some(HeadTyping::new(seq, generation, values))
-                    }
-                    TypingUpdate::Delta(values) => match typing.as_mut() {
-                        Some(t) if t.commit + 1 == seq => {
-                            t.apply(values);
-                            t.commit = seq;
-                        }
-                        _ => *typing = None,
-                    },
-                    TypingUpdate::Drop => *typing = None,
-                }
+    fn on_committed(
+        &self,
+        seq: u64,
+        typing_update: TypingUpdate,
+        model_updated: bool,
+        persist: Option<&(PathBuf, String)>,
+    ) {
+        self.forget_saved_typing(persist);
+        if model_updated {
+            self.graph_dirty.store(false, Ordering::Relaxed);
+        }
+        let mut typing = self.typing.lock();
+        match typing_update {
+            TypingUpdate::Keep => match typing.as_mut() {
+                Some(t) if t.commit + 1 == seq => t.commit = seq,
+                _ => *typing = None,
+            },
+            TypingUpdate::Replace(generation, values) => {
+                *typing = Some(HeadTyping::new(seq, generation, values))
             }
-            // a commit the guard did not judge: the state is unknown
-            _ => {
-                if let Some(b) = self.baseline.lock().as_mut() {
-                    b.commit = seq;
-                    b.conforms = None;
+            TypingUpdate::Delta(values) => match typing.as_mut() {
+                Some(t) if t.commit + 1 == seq => {
+                    t.apply(values);
+                    t.commit = seq;
                 }
-                *self.exact.lock() = None;
-                *self.typing.lock() = None;
-            }
+                _ => *typing = None,
+            },
+            TypingUpdate::Drop => *typing = None,
         }
     }
 
-    fn close(&self, head: &sparkles_core::commit::CommitInfo, snapshot: &Snapshot) {
-        self.save_typing(head, snapshot);
-    }
-
-    fn rekey(&self, old: &Snapshot, new: &Snapshot) {
-        self.rekey_typing(old, new);
-    }
-
-    fn bypassed(&self, seq: u64) {
-        self.discard_pending(seq);
-        if !self.cfg.schema_graphs().is_empty() {
-            self.graph_dirty.store(true, Ordering::Relaxed);
-        }
-        self.forget_saved_typing();
-        self.counters.count(GuardStatus::Bypassed);
-        if let Some(b) = self.baseline.lock().as_mut() {
-            b.conforms = None;
-        }
-        *self.exact.lock() = None;
+    fn on_committed_unknown(&self, _seq: u64, persist: Option<&(PathBuf, String)>) {
+        self.forget_saved_typing(persist);
         *self.typing.lock() = None;
     }
 
+    fn on_bypassed(&self, _seq: u64, persist: Option<&(PathBuf, String)>) {
+        if !self.cfg.schema_graphs().is_empty() {
+            self.graph_dirty.store(true, Ordering::Relaxed);
+        }
+        self.forget_saved_typing(persist);
+        *self.typing.lock() = None;
+    }
+
+    fn on_close(
+        &self,
+        head: &CommitInfo,
+        snapshot: &Snapshot,
+        persist: Option<&(PathBuf, String)>,
+        model: &Arc<Model>,
+    ) {
+        self.save_typing(head, snapshot, persist, model);
+    }
+
+    fn on_rekey(&self, old: &Snapshot, new: &Snapshot) {
+        self.rekey_typing(old, new);
+    }
+}
+
+impl CommitGuard for ShexGuard {
+    fn check(&self, c: &Candidate<'_>) -> sparkles_core::Result<ValidationSummary> {
+        self.inner.check(c)
+    }
+
+    fn committed(&self, seq: u64) {
+        self.inner.committed(seq);
+    }
+
+    fn close(&self, head: &CommitInfo, snapshot: &Snapshot) {
+        self.inner.close(head, snapshot);
+    }
+
+    fn rekey(&self, old: &Snapshot, new: &Snapshot) {
+        self.inner.rekey(old, new);
+    }
+
+    fn bypassed(&self, seq: u64) {
+        self.inner.bypassed(seq);
+    }
+
     fn describe(&self) -> String {
-        format!(
-            "write-time ShEx validation ({})",
-            match self.cfg.mode {
-                GuardMode::Reject => "reject",
-                GuardMode::Warn => "warn",
-                GuardMode::Off => "off",
-            }
-        )
+        self.inner.describe()
     }
 
     fn language(&self) -> GuardLanguage {
-        GuardLanguage::Shex
+        self.inner.language()
     }
 }
 
 /// For each result of `after`: whether it is nonconformant and not among `before`
 /// (associations, by node and shape, are matched as a multiset).
 fn new_nonconformant(after: &[crate::ShapeResult], before: &[crate::ShapeResult]) -> Vec<bool> {
-    let key = |r: &crate::ShapeResult| (r.node.to_string(), format!("{:?}", r.shape));
-    let mut left: FxHashMap<(String, String), usize> = FxHashMap::default();
-    for r in before
-        .iter()
-        .filter(|r| r.status == crate::Status::Nonconformant)
-    {
-        *left.entry(key(r)).or_default() += 1;
-    }
-    after
-        .iter()
-        .map(|r| {
-            if r.status != crate::Status::Nonconformant {
-                return false;
-            }
-            match left.get_mut(&key(r)) {
-                Some(n) if *n > 0 => {
-                    *n -= 1;
-                    false
-                }
-                _ => true,
-            }
-        })
-        .collect()
-}
-
-fn baseline_of(s: &ValidationSummary, commit: u64) -> Baseline {
-    Baseline {
-        commit,
-        conforms: Some(s.blocking == 0),
-        blocking: s.blocking,
-        total: s.total,
-        by_severity: s.by_severity,
-        millis: s.millis,
-    }
+    generic::new_blocking_multiset(
+        after,
+        before,
+        |r| (r.node.to_string(), format!("{:?}", r.shape)),
+        |r| r.status == crate::Status::Nonconformant,
+        |r| r.status == crate::Status::Nonconformant,
+    )
 }
 
 // ------------------------------------------------------------ the schema ---------
@@ -1685,12 +1612,10 @@ pub fn read_config(root: &Path) -> Result<Option<ShexValidationConfig>> {
 
 /// [`read_config`], and the SHA-256 of the file.
 fn read_config_hashed(root: &Path) -> Result<Option<(ShexValidationConfig, String)>> {
-    let path = root.join(CONFIG_FILE);
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let Some(bytes) = generic::read_config_bytes(root)? else {
+        return Ok(None);
     };
+    let path = root.join(CONFIG_FILE);
     let raw = serde_json::from_slice(&bytes).with_context(|| format!("{}", path.display()))?;
     sparkles_core::formats::check_settings(CONFIG_FILE, &raw)?;
     let cfg: ShexValidationConfig = serde_json::from_value(raw)?;
@@ -1731,7 +1656,13 @@ pub fn validate_staged(dir: &Path, snap: &Arc<Snapshot>) -> Result<Option<Arc<Sh
     ));
     if legacy_copy {
         let model = g.model();
-        let _ = g.validate_state(&model, snap, Before::Establish, &WriteOptions::default())?;
+        let _ = g.inner.engine().validate_state(
+            &model,
+            snap,
+            Before::Establish,
+            &WriteOptions::default(),
+            |ms| g.inner.record_full_millis(ms),
+        )?;
     }
     Ok(Some(g))
 }
@@ -1782,27 +1713,40 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
         // legitimately differ from a converted or import-closed copy. Establish the
         // current copy's state without trusting either persisted baseline or typing.
         let model = g.model();
-        let (summary, typing) =
-            g.validate_state(&model, &snap, Before::Establish, &WriteOptions::default())?;
-        *g.exact.lock() = Some(Exact {
+        let (summary, typing) = g.inner.engine().validate_state(
+            &model,
+            &snap,
+            Before::Establish,
+            &WriteOptions::default(),
+            |ms| g.inner.record_full_millis(ms),
+        )?;
+        g.inner.set_exact(Some(Exact {
             commit: head,
             nonconformant: summary.blocking,
             total: summary.total,
-        });
-        *g.baseline.lock() = Some(baseline_of(&summary, head));
+        }));
+        g.inner
+            .set_baseline(Some(generic::baseline_of(&summary, head)));
         if model.keeps_typing() {
-            *g.typing.lock() = Some(HeadTyping::new(head, snap.generation.uid, typing));
+            *g.inner.engine().typing.lock() =
+                Some(HeadTyping::new(head, snap.generation.uid, typing));
         }
     } else if let Some(b) = StatusFile::read(root, head, &hash) {
-        *g.exact.lock() = Some(Exact {
+        g.inner.set_exact(Some(Exact {
             commit: head,
             nonconformant: b.blocking,
             total: b.total,
-        });
-        g.associations.store(b.total, Ordering::Relaxed);
-        *g.baseline.lock() = Some(b);
+        }));
+        g.inner
+            .engine()
+            .associations
+            .store(b.total, Ordering::Relaxed);
+        g.inner.set_baseline(Some(b));
         // the typing of the head, when the last close kept it
-        g.restore_typing(&snap, &head_commit);
+        let model = g.model();
+        g.inner
+            .engine()
+            .restore_typing(&snap, &head_commit, g.inner.persist(), &model);
     }
     store.set_guard(Some(g.clone()));
     store.set_guard_required(true);
@@ -1859,12 +1803,7 @@ pub fn set_config(
     let root = store.root().map(Path::to_path_buf);
     let txn = store.write_as(CommitKind::Transaction);
     let Some(cfg) = cfg.filter(|c| c.mode != GuardMode::Off) else {
-        store.set_guard(None);
-        store.set_guard_required(false);
-        if let Some(r) = &root {
-            sparkles_core::guard::config::remove_files(r, &[])?;
-            StatusFile::remove(r)?;
-        }
+        generic::remove_guard_config(store, root.as_deref())?;
         drop(txn);
         return Ok(SetOutcome::Removed);
     };
@@ -1874,22 +1813,22 @@ pub fn set_config(
         return Ok(SetOutcome::NotConforming(summary));
     }
     if let Some(r) = &root {
-        let file = guard.cfg.schema.file.as_deref();
+        let file = guard.config().schema.file.as_deref();
         let mut keep = vec![CONFIG_FILE];
         if let Some((file, text)) = guard.schema_copy() {
             keep.push(file);
             write_atomic(&r.join(file), text.as_bytes())?;
         }
-        let bytes = serde_json::to_vec_pretty(&guard.cfg)?;
+        let bytes = serde_json::to_vec_pretty(guard.config())?;
         write_atomic(&r.join(CONFIG_FILE), &bytes)?;
         sparkles_core::guard::config::remove_files(r, &keep)?;
         StatusFile::remove(r)?;
         if file.is_some() {
-            guard.copy = None;
+            guard.inner.engine_mut().copy = None;
         }
         let hash = sha256_hex(&bytes);
-        StatusFile::of(&baseline_of(&summary, view.commit), &hash).write(r)?;
-        guard.persist = Some((r.clone(), hash));
+        StatusFile::of(&generic::baseline_of(&summary, view.commit), &hash).write(r)?;
+        guard.inner.set_persist(Some((r.clone(), hash)));
     }
     let guard = Arc::new(guard);
     store.set_guard(Some(guard.clone()));
@@ -1969,24 +1908,36 @@ fn prepare(
         source.text.clone()
     });
     let mut guard = ShexGuard::new(cfg, loaded, map, None);
-    guard.copy = copy;
+    guard.inner.engine_mut().copy = copy;
     let summary = if establish {
         let model = guard.model();
-        let (summary, typing) =
-            guard.validate_state(&model, snap, Before::Establish, &WriteOptions::default())?;
+        let (summary, typing) = guard.inner.engine().validate_state(
+            &model,
+            snap,
+            Before::Establish,
+            &WriteOptions::default(),
+            |ms| guard.inner.record_full_millis(ms),
+        )?;
         let head = snap.commit;
-        *guard.exact.lock() = Some(Exact {
+        guard.inner.set_exact(Some(Exact {
             commit: head,
             nonconformant: summary.blocking,
             total: summary.total,
-        });
-        *guard.baseline.lock() = Some(baseline_of(&summary, head));
+        }));
+        guard
+            .inner
+            .set_baseline(Some(generic::baseline_of(&summary, head)));
         if model.keeps_typing() {
-            *guard.typing.lock() = Some(HeadTyping::new(head, snap.generation.uid, typing));
+            *guard.inner.engine().typing.lock() =
+                Some(HeadTyping::new(head, snap.generation.uid, typing));
         }
         summary
     } else {
-        ValidationSummary::empty(GuardStatus::Skipped, guard.cfg.mode, Severity::Violation)
+        ValidationSummary::empty(
+            GuardStatus::Skipped,
+            guard.config().mode,
+            Severity::Violation,
+        )
     };
     Ok((guard, summary))
 }
@@ -2001,45 +1952,30 @@ impl ShexGuard {
         hash: String,
         head: u64,
     ) -> (Arc<Self>, Option<StatusFile>) {
-        let baseline = self.baseline.lock().clone();
-        let exact = *self.exact.lock();
-        let status = baseline
-            .as_ref()
-            .filter(|b| b.commit == head && b.conforms.is_some() && exact.is_some())
-            .map(|b| StatusFile::of(b, &hash));
-        let guard = Self {
-            cfg: self.cfg.clone(),
-            model: parking_lot::RwLock::new(self.model()),
-            pending: Mutex::new(None),
-            baseline: Mutex::new(baseline),
-            exact: Mutex::new(exact),
-            typing: Mutex::new(self.typing.lock().take()),
+        let eng = self.inner.engine();
+        let engine = ShexEngine {
+            cfg: eng.cfg.clone(),
+            typing: Mutex::new(eng.typing.lock().take()),
             saved: Mutex::new(None),
-            persist: Some((root.to_path_buf(), hash)),
-            counters: self.counters.clone(),
-            last_full: AtomicU64::new(self.last_full.load(Ordering::Relaxed)),
-            associations: AtomicU64::new(self.associations.load(Ordering::Relaxed)),
-            warnings: Mutex::new(self.warnings.lock().clone()),
+            associations: AtomicU64::new(eng.associations.load(Ordering::Relaxed)),
+            warnings: Mutex::new(eng.warnings.lock().clone()),
             copy: None,
-            graph_file: self.graph_file.clone(),
-            graph_dirty: AtomicBool::new(self.graph_dirty.load(Ordering::Relaxed)),
-            history: self.history.clone(),
+            graph_file: eng.graph_file.clone(),
+            graph_dirty: AtomicBool::new(eng.graph_dirty.load(Ordering::Relaxed)),
         };
-        (Arc::new(guard), status)
+        let (inner, status) = self.inner.retain_persistent(engine, root, hash, head);
+        (Arc::new(Self { inner }), status)
     }
 
     /// Discard a candidate's state when a different guard refused it.
     #[doc(hidden)]
     pub fn discard_pending(&self, seq: u64) {
-        let mut pending = self.pending.lock();
-        if pending.as_ref().is_some_and(|p| p.seq >= seq) {
-            *pending = None;
-        }
+        self.inner.discard_pending(seq);
     }
 
     #[doc(hidden)]
     pub fn rejects_initial(&self, summary: &ValidationSummary) -> bool {
-        self.cfg.mode == GuardMode::Reject && !self.grandfather() && summary.blocking > 0
+        self.inner.rejects_initial(summary)
     }
 }
 

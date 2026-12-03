@@ -4,11 +4,12 @@ use oxrdf::{Literal, NamedNode, Term};
 use proptest::prelude::{Strategy as Gen, *};
 use sparkles_core::Error;
 use sparkles_core::guard::Strategy;
-use sparkles_core::guard::config::TYPING_FILE;
+use sparkles_core::guard::config::{STATUS_FILE, TYPING_FILE};
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::sparql::update::{UpdateStats, update};
 use sparkles_core::store::StoreOptions;
+use std::time::Duration;
 
 const P: &str = "PREFIX ex: <http://ex.org/> PREFIX foaf: <http://xmlns.com/foaf/0.1/> ";
 
@@ -1124,7 +1125,7 @@ fn ring(n: u64) -> String {
 }
 
 fn typing_commit(g: &ShexGuard) -> Option<u64> {
-    g.typing.lock().as_ref().map(|t| t.commit)
+    g.typing().lock().as_ref().map(|t| t.commit)
 }
 
 /// The typing of the head is written when the store closes and read when the guard is
@@ -1187,7 +1188,7 @@ fn the_typing_survives_a_restart() {
     let head = s.head_commit().seq;
     assert_eq!(typing_commit(&g), Some(head));
     assert_eq!(
-        g.typing.lock().as_ref().map(|t| t.generation),
+        g.typing().lock().as_ref().map(|t| t.generation),
         Some(s.snapshot().generation.uid),
         "the typing uses the new generation's ids"
     );
@@ -1728,7 +1729,7 @@ fn legacy_schema_copy_rebuilds_baseline_and_typing_before_install() {
         let model = g.model();
         assert_eq!(nonconformant(&verdicts(&g, &s.snapshot())).len() as u64, n);
         assert!(
-            g.typing
+            g.typing()
                 .lock()
                 .as_ref()
                 .unwrap()
@@ -1824,7 +1825,11 @@ fn operation_controls_survive_guard_adapter_and_runtime() {
         if source == 2 {
             opts.deadline = Some(Instant::now());
         }
-        let mut vo = guard.options(&snap, &opts, deadline).unwrap();
+        let mut vo = guard
+            .inner
+            .engine()
+            .options(&snap, &opts, deadline)
+            .unwrap();
         assert_eq!(vo.deadline, opts.deadline);
         assert!(vo.timeout.is_none());
         assert!(vo.cancellation.as_ref().unwrap().check().is_ok());
@@ -2244,4 +2249,15 @@ fn composed_schema_file_is_bounded_before_parsing() {
     let error = set_config(&store, Some(config), &NoImports).err().unwrap();
     assert!(error.to_string().contains("schema text exceeds"));
     assert!(store.guard().is_none());
+}
+
+#[test]
+fn read_config_preserves_io_error_type() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(CONFIG_FILE)).unwrap();
+    let err = read_config(dir.path()).unwrap_err();
+    let io = err
+        .downcast_ref::<std::io::Error>()
+        .expect("unreadable validation.json should preserve std::io::Error");
+    assert_ne!(io.kind(), std::io::ErrorKind::NotFound);
 }

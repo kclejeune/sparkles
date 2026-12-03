@@ -1,7 +1,7 @@
 //! The normalized text of the entity search: case and diacritics folded, every run of
 //! characters that are neither letters nor digits one space, and the words of the result.
 
-use super::fold_table::FOLD;
+use super::fold_table;
 use std::ops::Range;
 
 /// Whether `c` is a combining mark that folding drops (the combining diacritical mark
@@ -33,8 +33,8 @@ fn fold_into(s: &str, out: &mut String, mut mark: impl FnMut(Range<usize>, usize
             push(out, c.to_ascii_lowercase(), src, &mut space);
         } else if combining(c) {
             continue;
-        } else if let Ok(k) = FOLD.binary_search_by(|(f, _)| f.cmp(&c)) {
-            for r in FOLD[k].1.chars() {
+        } else if let Some(folded) = fold_table::lookup(c) {
+            for r in folded.chars() {
                 push(out, r, src.clone(), &mut space);
             }
         } else {

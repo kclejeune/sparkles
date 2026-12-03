@@ -74,6 +74,29 @@ fn nodes(ob: &Bound<'_, PyAny>) -> PyResult<Vec<Node>> {
     ob.try_iter()?.map(|x| node(&x?)).collect()
 }
 
+fn values_rows_input(
+    vars: &Bound<'_, PyAny>,
+    rows: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<Node>, Vec<Vec<Node>>)> {
+    let vars = nodes(vars)?;
+    let rows = rows
+        .try_iter()?
+        .map(|r| {
+            r?.try_iter()?
+                .map(|x| {
+                    let x = x?;
+                    if x.is_none() {
+                        Ok(qb::undef())
+                    } else {
+                        node(&x)
+                    }
+                })
+                .collect::<PyResult<Vec<Node>>>()
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((vars, rows))
+}
+
 /// The target of `CLEAR`, `DROP`, `ADD`, `COPY` and `MOVE`: `"DEFAULT"`, `"NAMED"`,
 /// `"ALL"`, `DefaultGraph()`, or a graph.
 fn target(ob: &Bound<'_, PyAny>) -> PyResult<qb::GraphTarget> {
@@ -275,22 +298,7 @@ impl PySelectBuilder {
 
     /// `VALUES (?a ?b …) { (…) … }`; `None` in a row is `UNDEF`.
     fn values_rows(&self, vars: &Bound<'_, PyAny>, rows: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let vars = nodes(vars)?;
-        let rows = rows
-            .try_iter()?
-            .map(|r| {
-                r?.try_iter()?
-                    .map(|x| {
-                        let x = x?;
-                        if x.is_none() {
-                            Ok(qb::undef())
-                        } else {
-                            node(&x)
-                        }
-                    })
-                    .collect::<PyResult<Vec<Node>>>()
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let (vars, rows) = values_rows_input(vars, rows)?;
         Ok(Self {
             b: self.b.clone().values_rows(vars, rows),
         })
@@ -583,22 +591,7 @@ impl PyAskBuilder {
 
     /// `VALUES (?a ?b …) { (…) … }`; `None` in a row is `UNDEF`.
     fn values_rows(&self, vars: &Bound<'_, PyAny>, rows: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let vars = nodes(vars)?;
-        let rows = rows
-            .try_iter()?
-            .map(|r| {
-                r?.try_iter()?
-                    .map(|x| {
-                        let x = x?;
-                        if x.is_none() {
-                            Ok(qb::undef())
-                        } else {
-                            node(&x)
-                        }
-                    })
-                    .collect::<PyResult<Vec<Node>>>()
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let (vars, rows) = values_rows_input(vars, rows)?;
         Ok(Self {
             b: self.b.clone().values_rows(vars, rows),
         })
@@ -808,22 +801,7 @@ impl PyConstructBuilder {
 
     /// `VALUES (?a ?b …) { (…) … }`; `None` in a row is `UNDEF`.
     fn values_rows(&self, vars: &Bound<'_, PyAny>, rows: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let vars = nodes(vars)?;
-        let rows = rows
-            .try_iter()?
-            .map(|r| {
-                r?.try_iter()?
-                    .map(|x| {
-                        let x = x?;
-                        if x.is_none() {
-                            Ok(qb::undef())
-                        } else {
-                            node(&x)
-                        }
-                    })
-                    .collect::<PyResult<Vec<Node>>>()
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let (vars, rows) = values_rows_input(vars, rows)?;
         Ok(Self {
             b: self.b.clone().values_rows(vars, rows),
         })
@@ -1073,22 +1051,7 @@ impl PyDescribeBuilder {
 
     /// `VALUES (?a ?b …) { (…) … }`; `None` in a row is `UNDEF`.
     fn values_rows(&self, vars: &Bound<'_, PyAny>, rows: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let vars = nodes(vars)?;
-        let rows = rows
-            .try_iter()?
-            .map(|r| {
-                r?.try_iter()?
-                    .map(|x| {
-                        let x = x?;
-                        if x.is_none() {
-                            Ok(qb::undef())
-                        } else {
-                            node(&x)
-                        }
-                    })
-                    .collect::<PyResult<Vec<Node>>>()
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let (vars, rows) = values_rows_input(vars, rows)?;
         Ok(Self {
             b: self.b.clone().values_rows(vars, rows),
         })
@@ -1336,22 +1299,7 @@ impl PyUpdateBuilder {
 
     /// `VALUES (?a ?b …) { (…) … }`; `None` in a row is `UNDEF`.
     fn values_rows(&self, vars: &Bound<'_, PyAny>, rows: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let vars = nodes(vars)?;
-        let rows = rows
-            .try_iter()?
-            .map(|r| {
-                r?.try_iter()?
-                    .map(|x| {
-                        let x = x?;
-                        if x.is_none() {
-                            Ok(qb::undef())
-                        } else {
-                            node(&x)
-                        }
-                    })
-                    .collect::<PyResult<Vec<Node>>>()
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let (vars, rows) = values_rows_input(vars, rows)?;
         Ok(Self {
             b: self.b.clone().values_rows(vars, rows),
         })
@@ -1675,22 +1623,7 @@ impl PyWhereBuilder {
 
     /// `VALUES (?a ?b …) { (…) … }`; `None` in a row is `UNDEF`.
     fn values_rows(&self, vars: &Bound<'_, PyAny>, rows: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let vars = nodes(vars)?;
-        let rows = rows
-            .try_iter()?
-            .map(|r| {
-                r?.try_iter()?
-                    .map(|x| {
-                        let x = x?;
-                        if x.is_none() {
-                            Ok(qb::undef())
-                        } else {
-                            node(&x)
-                        }
-                    })
-                    .collect::<PyResult<Vec<Node>>>()
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let (vars, rows) = values_rows_input(vars, rows)?;
         Ok(Self {
             b: self.b.clone().values_rows(vars, rows),
         })

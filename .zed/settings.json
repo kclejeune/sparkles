@@ -1,0 +1,22 @@
+{
+  "lsp": {
+    "rust-analyzer": {
+      "initialization_options": {
+        "check": {
+          "workspace": false,
+          "allTargets": false
+        },
+        "files": {
+          "excludeDirs": [
+            ".artifacts",
+            "ui/node_modules",
+            "js/node_modules",
+            "jvm/.gradle",
+            "target",
+            "vendor"
+          ]
+        }
+      }
+    }
+  }
+}
