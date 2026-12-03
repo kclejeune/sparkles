@@ -178,6 +178,52 @@ impl CrsId {
         self.def().projection == Projection::None
     }
 
+    /// Linear unit in metres for a projected CRS (`None` for geographic CRSs).
+    pub fn linear_unit_m(self) -> Option<f64> {
+        match self.def().projection {
+            Projection::None => None,
+            Projection::WebMercator | Projection::Utm { .. } => Some(1.0),
+            Projection::Registered(i) => {
+                let r = REGISTERED[usize::from(i)].get()?;
+                (r.def.kind == CrsKind::Projected).then_some(r.linear_unit_m)
+            }
+        }
+    }
+
+    /// Angular unit in radians for a geographic CRS (`PI / 180` for degree CRSs,
+    /// `PI / 200` for gradian CRSs such as EPSG:4807).
+    pub fn angular_unit_rad(self) -> f64 {
+        const DEG: f64 = std::f64::consts::PI / 180.0;
+        match self.def().projection {
+            Projection::Registered(i) => REGISTERED[usize::from(i)]
+                .get()
+                .map_or(DEG, |r| r.unit_to_rad),
+            _ => DEG,
+        }
+    }
+
+    /// Whether this CRS transforms through operator-supplied datum shift grids.
+    pub fn uses_grids(self) -> bool {
+        #[cfg(feature = "proj4")]
+        {
+            match self.def().projection {
+                Projection::Registered(i) => REGISTERED[usize::from(i)]
+                    .get()
+                    .is_some_and(|r| !r.grids.is_empty()),
+                _ => false,
+            }
+        }
+        #[cfg(not(feature = "proj4"))]
+        {
+            false
+        }
+    }
+
+    /// Whether this CRS is a registered proj4 definition (as opposed to a built-in).
+    pub fn is_registered(self) -> bool {
+        matches!(self.def().projection, Projection::Registered(_))
+    }
+
     /// The literal writes northing (latitude) first; internal coordinates are swapped.
     pub fn lat_first(self) -> bool {
         self.def().lat_first
@@ -281,6 +327,10 @@ struct Registered {
     /// how messages name the CRS: `EPSG:27700 (OSGB 1936 / British National Grid)` for one
     /// from the EPSG table, the IRI in angle brackets otherwise
     label: String,
+    /// linear unit in metres for projected CRSs (`1.0` for metres, `1200/3937` for `us-ft`, …)
+    linear_unit_m: f64,
+    /// angular unit in radians for geographic CRSs (`PI/180` for degrees, `PI/200` for gradians)
+    unit_to_rad: f64,
     #[cfg(feature = "proj4")]
     proj: proj4rs::Proj,
     /// operator-supplied datum shift grids (`+nadgrids` / `+datum=NAD27` / OSTN15) when
@@ -371,7 +421,18 @@ fn register_as(
         let r = &REGISTERED[id.registered_index().expect("registered")]
             .get()
             .expect("registered");
-        return if r.proj4 == proj4 && r.def.lat_first == lat_first {
+        let same_def = r.proj4 == proj4 && r.def.lat_first == lat_first;
+        #[cfg(feature = "proj4")]
+        let same_grids = {
+            let cur_hashes: Vec<u64> = r.grids.iter().map(|g| g.content_hash()).collect();
+            datum_accuracy_and_grids(proj4, wkt).is_ok_and(|(_, gs)| {
+                let next_hashes: Vec<u64> = gs.iter().map(|g| g.content_hash()).collect();
+                cur_hashes == next_hashes
+            })
+        };
+        #[cfg(not(feature = "proj4"))]
+        let same_grids = true;
+        return if same_def && same_grids {
             Ok(id)
         } else {
             Err("is registered with another definition".into())
@@ -387,6 +448,16 @@ fn register_as(
     let (proj, is_latlong) = proj::read(proj4, !grids.is_empty())?;
     #[cfg(not(feature = "proj4"))]
     let is_latlong = false;
+    let unit_to_rad = if is_latlong {
+        parse_wkt_angular_unit_rad(wkt)?
+    } else {
+        std::f64::consts::PI / 180.0
+    };
+    let linear_unit_m = if is_latlong {
+        1.0
+    } else {
+        parse_linear_unit_m(proj4, wkt)?
+    };
     let r = Registered {
         def: CrsDef {
             iri: Cow::Owned(n.clone()),
@@ -402,6 +473,8 @@ fn register_as(
         auto: auto.is_some(),
         accuracy,
         label,
+        linear_unit_m,
+        unit_to_rad,
         #[cfg(feature = "proj4")]
         proj,
         #[cfg(feature = "proj4")]
@@ -421,6 +494,126 @@ fn register_as(
         reg.ids.insert(n, id);
         Ok(id)
     }
+}
+
+/// Extract the top-level `UNIT["name", factor, ...]` (at bracket nesting depth 1) from
+/// an OGC WKT string, ignoring quoted text.
+fn top_level_wkt_unit(wkt: &str) -> Option<(String, Option<f64>)> {
+    let bytes = wkt.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if !in_quote {
+            if b == b'[' {
+                depth += 1;
+            } else if b == b']' {
+                depth = depth.saturating_sub(1);
+            } else if depth == 1 && wkt[i..].starts_with("UNIT[") {
+                let start = i + 5;
+                let mut inner_depth = 1usize;
+                let mut q = false;
+                let mut j = start;
+                while j < bytes.len() && inner_depth > 0 {
+                    if bytes[j] == b'"' {
+                        q = !q;
+                    } else if !q {
+                        if bytes[j] == b'[' {
+                            inner_depth += 1;
+                        } else if bytes[j] == b']' {
+                            inner_depth -= 1;
+                            if inner_depth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+                let body = &wkt[start..j];
+                let mut parts = body.split(',');
+                let name = parts
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"')
+                    .to_string();
+                let factor = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0);
+                return Some((name, factor));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Angular unit in radians per coordinate unit for a geographic CRS (defaults to degrees).
+fn parse_wkt_angular_unit_rad(wkt: Option<&str>) -> Result<f64, String> {
+    const DEG: f64 = std::f64::consts::PI / 180.0;
+    let Some(w) = wkt else {
+        return Ok(DEG);
+    };
+    let Some((name, factor)) = top_level_wkt_unit(w) else {
+        return Ok(DEG);
+    };
+    factor.ok_or_else(|| format!("unsupported geographic angular unit {name:?}"))
+}
+
+/// Linear unit in metres per coordinate unit for a projected CRS (defaults to metres).
+fn parse_linear_unit_m(proj4: &str, wkt: Option<&str>) -> Result<f64, String> {
+    for tok in proj4.split_whitespace() {
+        if let Some(val) = tok.strip_prefix("+to_meter=") {
+            let f: f64 = val
+                .parse()
+                .map_err(|_| format!("invalid +to_meter={val}"))?;
+            if !f.is_finite() || f <= 0.0 {
+                return Err(format!("invalid +to_meter={val}"));
+            }
+            return Ok(f);
+        }
+        if let Some(u) = tok.strip_prefix("+units=") {
+            let f = match u {
+                "m" => 1.0,
+                "km" => 1000.0,
+                "dm" => 0.1,
+                "cm" => 0.01,
+                "mm" => 0.001,
+                "kmi" => 1852.0,
+                "in" => 0.0254,
+                "ft" => 0.3048,
+                "yd" => 0.9144,
+                "mi" => 1609.344,
+                "fath" => 1.8288,
+                "ch" => 20.1168,
+                "link" => 0.201168,
+                "us-in" => 1.0 / 39.37,
+                "us-ft" => 1200.0 / 3937.0,
+                "us-yd" => 3600.0 / 3937.0,
+                "us-ch" => 20.11684023368047,
+                "us-mi" => 1609.347218694437,
+                "us-link" => 0.2011684023368047,
+                "ind-yd" => 0.91439523,
+                "ind-ft" => 0.30479841,
+                "ind-ch" => 20.11669506,
+                _ => return Err(format!("unknown +units={u}")),
+            };
+            return Ok(f);
+        }
+    }
+    if let Some(w) = wkt
+        && let Some((_, Some(factor))) = top_level_wkt_unit(w)
+    {
+        return Ok(factor);
+    }
+    Ok(1.0)
 }
 
 // ---------------------------------------------------------------- datum accuracy --
@@ -900,7 +1093,9 @@ mod proj {
         let r = get(i)?;
         if !r.grids.is_empty() {
             let (lon_src, lat_src) = if r.proj.is_latlong() {
-                (x, y)
+                let mut p = (x * r.unit_to_rad, y * r.unit_to_rad, 0.0);
+                proj4rs::transform::transform(&r.proj, &WGS84_NULL, &mut p).ok()?;
+                (p.0.to_degrees(), p.1.to_degrees())
             } else {
                 let mut p = (x, y, 0.0);
                 proj4rs::transform::transform(&r.proj, &WGS84_NULL, &mut p).ok()?;
@@ -909,7 +1104,7 @@ mod proj {
             return crate::grids::shift_forward(&r.grids, lon_src, lat_src);
         }
         let mut p = if r.proj.is_latlong() {
-            (x.to_radians(), y.to_radians(), 0.0)
+            (x * r.unit_to_rad, y * r.unit_to_rad, 0.0)
         } else {
             (x, y, 0.0)
         };
@@ -922,17 +1117,18 @@ mod proj {
         let r = get(i)?;
         if !r.grids.is_empty() {
             let (lon_src, lat_src) = crate::grids::shift_inverse(&r.grids, lon, lat)?;
-            if r.proj.is_latlong() {
-                return Some((lon_src, lat_src));
-            }
             let mut p = (lon_src.to_radians(), lat_src.to_radians(), 0.0);
             proj4rs::transform::transform(&WGS84_NULL, &r.proj, &mut p).ok()?;
-            return Some((p.0, p.1));
+            return if r.proj.is_latlong() {
+                Some((p.0 / r.unit_to_rad, p.1 / r.unit_to_rad))
+            } else {
+                Some((p.0, p.1))
+            };
         }
         let mut p = (lon.to_radians(), lat.to_radians(), 0.0);
         proj4rs::transform::transform(&WGS84, &r.proj, &mut p).ok()?;
         if r.proj.is_latlong() {
-            Some((p.0.to_degrees(), p.1.to_degrees()))
+            Some((p.0 / r.unit_to_rad, p.1 / r.unit_to_rad))
         } else {
             Some((p.0, p.1))
         }
@@ -1907,5 +2103,104 @@ mod tests {
         let (lon, lat) = transform(WEB_MERCATOR, CRS84, x, y).unwrap();
         assert!((lon - 2.3522).abs() < 1e-9 && (lat - 48.8566).abs() < 1e-9);
         assert_eq!(transform(EPSG_4326, CRS84, 1.0, 2.0), Some((1.0, 2.0)));
+    }
+
+    #[cfg(feature = "epsg")]
+    #[test]
+    fn epsg_gradian_geographic_crs_4807() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Review #4: EPSG:4807 (NTF (Paris)) uses gradians (400 grad = 360 deg) and
+        // Paris prime meridian (~2.33722917 E), latitude-first.
+        let id = lookup("http://www.opengis.net/def/crs/EPSG/0/4807").unwrap();
+        assert!(id.is_geographic() && id.lat_first());
+        assert!((id.angular_unit_rad() - std::f64::consts::PI / 200.0).abs() < 1e-12);
+        // WKT POINT(54 0) in lat-first EPSG:4807 -> internal (lon=0 grad, lat=54 grad)
+        let (lon84, lat84) = to_lonlat(id, 0.0, 54.0).unwrap();
+        assert!(
+            (lat84 - 48.6).abs() < 0.01,
+            "expected latitude near 48.6 deg, got {lat84}"
+        );
+        assert!(
+            (lon84 - 2.3372).abs() < 0.01,
+            "expected longitude near Paris meridian ~2.3372 deg, got {lon84}"
+        );
+        let (x_back, y_back) = from_lonlat(id, lon84, lat84).unwrap();
+        assert!(
+            x_back.abs() < 1e-6 && (y_back - 54.0).abs() < 1e-6,
+            "round-trip gradian mismatch: ({x_back}, {y_back})"
+        );
+    }
+
+    #[cfg(feature = "proj4")]
+    #[test]
+    fn conflicting_grid_replacement_is_rejected_and_preserves_fingerprint() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Review #6: registering a different grid under an existing name must fail
+        // without changing grids_fingerprint() or breaking registered CRSs.
+        let zero = b"Zero\n2 2 1 -80 2 35 2\n0: 0 0 0 0\n1: 0 0 0 0\n";
+        let shifted = b"Shifted\n2 2 1 -80 2 35 2\n0: 0 1000000 0 0\n1: 0 1000000 0 0\n";
+        crate::grids::register_bytes("replace-review.lla", zero).unwrap();
+        let crs = register(
+            "urn:review:replace-grid-crs",
+            "+proj=longlat +datum=WGS84 +nadgrids=replace-review.lla +no_defs",
+            false,
+        )
+        .unwrap();
+        let fp_before = grids_fingerprint();
+        let p_before = to_lonlat(crs, -79.0, 36.0).unwrap();
+        assert!((p_before.0 - (-79.0)).abs() < 1e-12 && (p_before.1 - 36.0).abs() < 1e-12);
+
+        // Identical re-registration is idempotent.
+        crate::grids::register_bytes("replace-review.lla", zero).unwrap();
+        assert_eq!(grids_fingerprint(), fp_before);
+
+        // Conflicting replacement is rejected and leaves fingerprint + CRS intact.
+        let err = crate::grids::register_bytes("replace-review.lla", shifted).unwrap_err();
+        assert!(err.0.contains("replace-review.lla"), "{err}");
+        assert_eq!(grids_fingerprint(), fp_before);
+        let p_after = to_lonlat(crs, -79.0, 36.0).unwrap();
+        assert_eq!(p_before, p_after);
+    }
+
+    #[cfg(all(feature = "epsg", feature = "geo"))]
+    #[test]
+    fn projected_us_survey_feet_measures_and_distance_scale_to_si() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Review #8: EPSG:2227 uses US survey feet (1200/3937 ≈ 0.3048006096 m).
+        let id = lookup("EPSG:2227").unwrap();
+        let ft = 1200.0 / 3937.0;
+        assert!((id.linear_unit_m().unwrap() - ft).abs() < 1e-12);
+
+        let line = crate::parse(
+            "<http://www.opengis.net/def/crs/EPSG/0/2227> LINESTRING(6500000 1800000, 6500001 1800000)",
+            crate::WKT_LITERAL,
+        )
+        .unwrap();
+        let len = crate::ops::measure::length_m(&line, crate::DistanceModel::Geodesic).unwrap();
+        assert!((len - ft).abs() < 1e-9, "length {len} vs {ft}");
+
+        let sq = crate::parse(
+            "<http://www.opengis.net/def/crs/EPSG/0/2227> POLYGON((6500000 1800000, 6500001 1800000, 6500001 1800001, 6500000 1800001, 6500000 1800000))",
+            crate::WKT_LITERAL,
+        )
+        .unwrap();
+        let area = crate::ops::measure::area_m2(&sq, crate::DistanceModel::Geodesic).unwrap();
+        assert!((area - ft * ft).abs() < 1e-9, "area {area} vs {}", ft * ft);
+        let perim = crate::ops::measure::perimeter_m(&sq, crate::DistanceModel::Geodesic).unwrap();
+        assert!((perim - 4.0 * ft).abs() < 1e-9, "perim {perim}");
+
+        let p1 = crate::parse(
+            "<http://www.opengis.net/def/crs/EPSG/0/2227> POINT(6500000 1800000)",
+            crate::WKT_LITERAL,
+        )
+        .unwrap();
+        let p2 = crate::parse(
+            "<http://www.opengis.net/def/crs/EPSG/0/2227> POINT(6500001 1800000)",
+            crate::WKT_LITERAL,
+        )
+        .unwrap();
+        let dist =
+            crate::ops::distance::distance_m(&p1, &p2, crate::DistanceModel::Geodesic).unwrap();
+        assert!((dist - ft).abs() < 1e-9, "distance {dist} vs {ft}");
     }
 }

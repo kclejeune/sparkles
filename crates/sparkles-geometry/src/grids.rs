@@ -53,10 +53,59 @@ struct Subgrid {
     n_lat: usize,
     /// `(dlon_deg, dlat_deg)` at `(row, col)` (East-positive, North-positive)
     shifts: Vec<(f64, f64)>,
+    /// Precomputed min/max of `shifts` for shifted-coverage inverse search.
+    min_dlon: f64,
+    max_dlon: f64,
+    min_dlat: f64,
+    max_dlat: f64,
     children: Vec<usize>,
 }
 
 impl Subgrid {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        parent: Option<String>,
+        min_lon: f64,
+        max_lon: f64,
+        min_lat: f64,
+        max_lat: f64,
+        d_lon: f64,
+        d_lat: f64,
+        n_lon: usize,
+        n_lat: usize,
+        shifts: Vec<(f64, f64)>,
+    ) -> Self {
+        let mut min_dlon = f64::INFINITY;
+        let mut max_dlon = f64::NEG_INFINITY;
+        let mut min_dlat = f64::INFINITY;
+        let mut max_dlat = f64::NEG_INFINITY;
+        for &(dlon, dlat) in &shifts {
+            min_dlon = min_dlon.min(dlon);
+            max_dlon = max_dlon.max(dlon);
+            min_dlat = min_dlat.min(dlat);
+            max_dlat = max_dlat.max(dlat);
+        }
+        Self {
+            name,
+            parent,
+            min_lon,
+            max_lon,
+            min_lat,
+            max_lat,
+            d_lon,
+            d_lat,
+            n_lon,
+            n_lat,
+            shifts,
+            min_dlon,
+            max_dlon,
+            min_dlat,
+            max_dlat,
+            children: Vec::new(),
+        }
+    }
+
     fn contains(&self, lon: f64, lat: f64) -> bool {
         // Small epsilon (1e-9 deg ≈ 0.1 mm) so points on the exact boundary match.
         const EPS: f64 = 1e-9;
@@ -64,6 +113,14 @@ impl Subgrid {
             && lon <= self.max_lon + EPS
             && lat >= self.min_lat - EPS
             && lat <= self.max_lat + EPS
+    }
+
+    fn contains_shifted(&self, lon_dst: f64, lat_dst: f64) -> bool {
+        const EPS: f64 = 1e-9;
+        lon_dst >= self.min_lon + self.min_dlon - EPS
+            && lon_dst <= self.max_lon + self.max_dlon + EPS
+            && lat_dst >= self.min_lat + self.min_dlat - EPS
+            && lat_dst <= self.max_lat + self.max_dlat + EPS
     }
 
     /// Bilinear interpolation of `(dlon_deg, dlat_deg)` at `(lon, lat)` inside this
@@ -266,20 +323,19 @@ impl ShiftGrid {
             } else {
                 Some(parent)
             };
-            subgrids.push(Subgrid {
+            subgrids.push(Subgrid::new(
                 name,
-                parent: parent_opt,
-                min_lon: -w_long / deg_scale,
-                max_lon: -e_long / deg_scale,
-                min_lat: s_lat / deg_scale,
-                max_lat: n_lat_bound / deg_scale,
-                d_lon: long_inc / deg_scale,
-                d_lat: lat_inc / deg_scale,
+                parent_opt,
+                -w_long / deg_scale,
+                -e_long / deg_scale,
+                s_lat / deg_scale,
+                n_lat_bound / deg_scale,
+                long_inc / deg_scale,
+                lat_inc / deg_scale,
                 n_lon,
                 n_lat,
                 shifts,
-                children: Vec::new(),
-            });
+            ));
         }
 
         let mut roots = Vec::new();
@@ -406,20 +462,19 @@ impl ShiftGrid {
             .zip(&la.values)
             .map(|(&dlon_w, &dlat)| (-f64::from(dlon_w) / 3600.0, f64::from(dlat) / 3600.0))
             .collect();
-        let sg = Subgrid {
-            name: "NADCON".into(),
-            parent: None,
-            min_lon: la.xmin,
-            max_lon: la.xmin + (la.nc - 1) as f64 * la.dx,
-            min_lat: la.ymin,
-            max_lat: la.ymin + (la.nr - 1) as f64 * la.dy,
-            d_lon: la.dx,
-            d_lat: la.dy,
-            n_lon: la.nc,
-            n_lat: la.nr,
+        let sg = Subgrid::new(
+            "NADCON".into(),
+            None,
+            la.xmin,
+            la.xmin + (la.nc - 1) as f64 * la.dx,
+            la.ymin,
+            la.ymin + (la.nr - 1) as f64 * la.dy,
+            la.dx,
+            la.dy,
+            la.nc,
+            la.nr,
             shifts,
-            children: Vec::new(),
-        };
+        );
         let mut h = Fnv::new();
         h.field(b"nadcon-bin");
         h.field(las);
@@ -434,8 +489,9 @@ impl ShiftGrid {
     /// Parse a PROJ ASCII `.lla` NADCON grid file.
     ///
     /// Header line 2: `n_lon n_lat 1 min_lon d_lon min_lat d_lat` (degrees, East-positive).
-    /// Each row `r:` contains delta-encoded micro-arc-second `(dlon, dlat)` integer pairs
-    /// (East-positive, North-positive).
+    /// Each row `r:` contains delta-encoded micro-arc-second `(dlon_west, dlat_north)`
+    /// integer pairs (West-positive longitude, North-positive latitude, matching PROJ's
+    /// `nad2bin` and NTv2/NADCON conventions).
     pub fn parse_lla(text: &str) -> Result<ShiftGrid, GridError> {
         let mut lines = text.lines();
         let _desc = lines
@@ -517,9 +573,11 @@ impl ShiftGrid {
                             }
                             acc_lon += dlon_delta;
                             acc_lat += v;
-                            // micro-arc-seconds → degrees (1 deg = 3,600,000,000 µas)
+                            // PROJ .lla stores West-positive longitude and North-positive
+                            // latitude shifts in micro-arc-seconds (1 deg = 3.6e9 µas);
+                            // negate longitude into internal East-positive degrees.
                             shifts[r * n_lon + col] =
-                                (acc_lon as f64 / 3.6e9, acc_lat as f64 / 3.6e9);
+                                (-(acc_lon as f64) / 3.6e9, acc_lat as f64 / 3.6e9);
                             col += 1;
                         }
                     }
@@ -532,20 +590,19 @@ impl ShiftGrid {
             )));
         }
 
-        let sg = Subgrid {
-            name: "LLA".into(),
-            parent: None,
+        let sg = Subgrid::new(
+            "LLA".into(),
+            None,
             min_lon,
-            max_lon: min_lon + (n_lon - 1) as f64 * d_lon,
+            min_lon + (n_lon - 1) as f64 * d_lon,
             min_lat,
-            max_lat: min_lat + (n_lat - 1) as f64 * d_lat,
+            min_lat + (n_lat - 1) as f64 * d_lat,
             d_lon,
             d_lat,
             n_lon,
             n_lat,
             shifts,
-            children: Vec::new(),
-        };
+        );
         let mut h = Fnv::new();
         h.field(b"lla");
         h.bytes(text.as_bytes());
@@ -589,22 +646,63 @@ impl ShiftGrid {
     }
 
     /// Inverse datum shift (WGS 84 / target datum → source datum) in degrees, solved by
-    /// fixed-point iteration (matching PROJ's `nad_cvt`).
+    /// fixed-point iteration over shifted subgrid coverage with forward-domain and
+    /// residual verification.
     pub fn inverse(&self, lon_dst: f64, lat_dst: f64) -> Option<(f64, f64)> {
-        let mut lon = lon_dst;
-        let mut lat = lat_dst;
-        for _ in 0..12 {
-            let (sg, adj_lon) = self.find_subgrid(lon, lat)?;
-            let (dlon, dlat) = sg.interpolate(adj_lon, lat);
-            let err_lon = (lon + dlon) - lon_dst;
-            let err_lat = (lat + dlat) - lat_dst;
-            lon -= err_lon;
-            lat -= err_lat;
-            if err_lon.abs() <= 1e-12 && err_lat.abs() <= 1e-12 {
-                return Some((lon, lat));
+        fn try_subgrid(
+            grid: &ShiftGrid,
+            idx: usize,
+            lon_dst: f64,
+            lat_dst: f64,
+            wrap: f64,
+        ) -> Option<(f64, f64)> {
+            let sg = &grid.subgrids[idx];
+            let adj_dst = lon_dst + wrap;
+            if !sg.contains_shifted(adj_dst, lat_dst) {
+                return None;
+            }
+            // Prefer more specific child subgrids before their parent.
+            for &child in &sg.children {
+                if let Some(hit) = try_subgrid(grid, child, lon_dst, lat_dst, wrap) {
+                    return Some(hit);
+                }
+            }
+            let mut lon = adj_dst.clamp(sg.min_lon, sg.max_lon);
+            let mut lat = lat_dst.clamp(sg.min_lat, sg.max_lat);
+            for _ in 0..16 {
+                let (dlon, dlat) = sg.interpolate(
+                    lon.clamp(sg.min_lon, sg.max_lon),
+                    lat.clamp(sg.min_lat, sg.max_lat),
+                );
+                let err_lon = (lon + dlon) - adj_dst;
+                let err_lat = (lat + dlat) - lat_dst;
+                lon -= err_lon;
+                lat -= err_lat;
+                if err_lon.abs() <= 1e-11 && err_lat.abs() <= 1e-11 {
+                    if !sg.contains(lon, lat) {
+                        return None;
+                    }
+                    let lon_clamped = lon.clamp(sg.min_lon, sg.max_lon);
+                    let lat_clamped = lat.clamp(sg.min_lat, sg.max_lat);
+                    let lon_out = lon_clamped - wrap;
+                    let (fl, fa) = grid.forward(lon_out, lat_clamped)?;
+                    if (fl - lon_dst).abs() <= 1e-10 && (fa - lat_dst).abs() <= 1e-10 {
+                        return Some((lon_out, lat_clamped));
+                    }
+                    return None;
+                }
+            }
+            None
+        }
+
+        for wrap in [0.0, -360.0, 360.0] {
+            for &r in &self.roots {
+                if let Some(hit) = try_subgrid(self, r, lon_dst, lat_dst, wrap) {
+                    return Some(hit);
+                }
             }
         }
-        Some((lon, lat))
+        None
     }
 
     /// Content hash of this grid.
@@ -627,17 +725,39 @@ fn norm_key(name: &str) -> String {
 }
 
 /// Register a parsed grid under `name` (e.g. `"OSTN15_NTv2_OSGBtoETRS.gsb"` or `"conus"`).
-/// Also indexes by stem when `name` has a `.gsb` or `.lla` extension so both `foo.gsb`
-/// and `foo` resolve.
-fn insert_grid(name: &str, grid: Arc<ShiftGrid>) {
+/// Also indexes by stem when `name` has a `.lla` extension so both `foo.lla` and `foo`
+/// resolve. Re-registering identical content is a no-op; conflicting content under an
+/// existing name is rejected without modifying the registry or its fingerprint.
+fn insert_grid(name: &str, grid: Arc<ShiftGrid>) -> Result<(), GridError> {
     let key = norm_key(name);
+    let stem = key.strip_suffix(".lla").map(str::to_string);
     let mut map = GRIDS.write();
-    map.insert(key.clone(), grid.clone());
-    if let Some(stem) = key.strip_suffix(".lla") {
-        map.entry(stem.to_string()).or_insert(grid);
+    if let Some(existing) = map.get(&key)
+        && existing.content_hash() != grid.content_hash()
+    {
+        return Err(GridError(format!(
+            "shift grid {name:?} is already registered with different content"
+        )));
+    }
+    if let Some(st) = &stem
+        && let Some(existing) = map.get(st)
+        && existing.content_hash() != grid.content_hash()
+    {
+        return Err(GridError(format!(
+            "shift grid alias {st:?} is already registered with different content"
+        )));
+    }
+    let changed = map
+        .insert(key.clone(), grid.clone())
+        .is_none_or(|prev| prev.content_hash() != grid.content_hash());
+    if let Some(st) = stem {
+        map.entry(st).or_insert(grid);
     }
     drop(map);
-    crate::crs::clear_epsg_misses();
+    if changed {
+        crate::crs::clear_epsg_misses();
+    }
+    Ok(())
 }
 
 /// Register a single NTv2 (`.gsb`) or PROJ ASCII NADCON (`.lla`) grid from bytes.
@@ -650,15 +770,13 @@ pub fn register_bytes(name: &str, bytes: &[u8]) -> Result<(), GridError> {
     } else {
         ShiftGrid::parse_ntv2(bytes)?
     };
-    insert_grid(name, Arc::new(grid));
-    Ok(())
+    insert_grid(name, Arc::new(grid))
 }
 
 /// Register a NADCON binary grid pair (`.las` and `.los`) under `name` (e.g. `"conus"`).
 pub fn register_nadcon_pair(name: &str, las: &[u8], los: &[u8]) -> Result<(), GridError> {
     let grid = ShiftGrid::parse_nadcon_binary(las, los)?;
-    insert_grid(name, Arc::new(grid));
-    Ok(())
+    insert_grid(name, Arc::new(grid))
 }
 
 /// Scan `dir` for NTv2 (`.gsb`) and NADCON (`.las`/`.los` pairs, `.lla`) grid files and
@@ -690,14 +808,14 @@ pub fn register_dir(dir: &Path) -> Result<usize, GridError> {
                 .map_err(|e| GridError(format!("cannot read {}: {e}", p.display())))?;
             let grid = ShiftGrid::parse_ntv2(&bytes)
                 .map_err(|e| GridError(format!("{}: {e}", p.display())))?;
-            insert_grid(fname, Arc::new(grid));
+            insert_grid(fname, Arc::new(grid))?;
             loaded += 1;
         } else if lower.ends_with(".lla") {
             let text = std::fs::read_to_string(&p)
                 .map_err(|e| GridError(format!("cannot read {}: {e}", p.display())))?;
             let grid = ShiftGrid::parse_lla(&text)
                 .map_err(|e| GridError(format!("{}: {e}", p.display())))?;
-            insert_grid(fname, Arc::new(grid));
+            insert_grid(fname, Arc::new(grid))?;
             loaded += 1;
         } else if let Some(stem) = lower.strip_suffix(".las") {
             las_files.insert(stem.to_string(), p);
@@ -714,7 +832,7 @@ pub fn register_dir(dir: &Path) -> Result<usize, GridError> {
                 .map_err(|e| GridError(format!("cannot read {}: {e}", los_path.display())))?;
             let grid = ShiftGrid::parse_nadcon_binary(&las, &los)
                 .map_err(|e| GridError(format!("NADCON pair {stem}: {e}")))?;
-            insert_grid(&stem, Arc::new(grid));
+            insert_grid(&stem, Arc::new(grid))?;
             loaded += 1;
         }
     }
@@ -914,10 +1032,65 @@ pub(crate) mod tests {
         let (lb, lab) = g.inverse(lon, lat).unwrap();
         assert!((lb - (-79.0)).abs() < 1e-11 && (lab - 36.0).abs() < 1e-11);
 
-        // Equivalent .lla ASCII grid (micro-arc-seconds, East-positive)
-        let lla = "Test LLA\n2 2 1 -80.0 2.0 35.0 2.0\n0: -2000000 1000000 0 0\n1: -2000000 1000000 0 0\n";
+        // Equivalent .lla ASCII grid (micro-arc-seconds, West-positive longitude as in PROJ nad2bin)
+        let lla =
+            "Test LLA\n2 2 1 -80.0 2.0 35.0 2.0\n0: 2000000 1000000 0 0\n1: 2000000 1000000 0 0\n";
         let g2 = ShiftGrid::parse_lla(lla).unwrap();
         let (lon2, lat2) = g2.forward(-79.0, 36.0).unwrap();
         assert!((lon2 - lon).abs() < 1e-12 && (lat2 - lat).abs() < 1e-12);
+    }
+
+    #[test]
+    fn lla_matches_ntv2_west_positive_longitude_convention() {
+        // Review #5: positive .lla longitude shifts are West-positive (same as NTv2).
+        let lla = "Test\n2 2 1 -80 2 35 2\n0: 2000000 1000000 1000000 500000\n1: 4000000 2000000 -1000000 500000\n";
+        let g_lla = ShiftGrid::parse_lla(lla).unwrap();
+        // Equivalent NTv2 grid (row 0 = lat 35, col 0 = eastmost lon -78, col 1 = westmost lon -80):
+        // row 0: lon -80 has (dlat=1.0", dlon_w=2.0"), lon -78 has (dlat=1.5", dlon_w=3.0")
+        // row 1: lon -80 has (dlat=2.0", dlon_w=4.0"), lon -78 has (dlat=2.5", dlon_w=3.0")
+        let gsb = build_ntv2(
+            35.0,
+            37.0,
+            -80.0,
+            -78.0,
+            2,
+            2,
+            &[(1.5, 3.0), (1.0, 2.0), (2.5, 3.0), (2.0, 4.0)],
+        );
+        let g_ntv2 = ShiftGrid::parse_ntv2(&gsb).unwrap();
+        for &(lon, lat) in &[(-80.0, 35.0), (-78.0, 35.0), (-80.0, 37.0), (-79.25, 36.4)] {
+            let (l1, a1) = g_lla.forward(lon, lat).unwrap();
+            let (l2, a2) = g_ntv2.forward(lon, lat).unwrap();
+            assert!(
+                (l1 - l2).abs() < 1e-12 && (a1 - a2).abs() < 1e-12,
+                "at ({lon}, {lat}): ({l1}, {a1}) vs ({l2}, {a2})"
+            );
+        }
+        // Sol's exact constant-shift fixture:
+        let exact = "Test\n2 2 1 -80 2 35 2\n0: 2000000 1000000 0 0\n1: 2000000 1000000 0 0\n";
+        let g = ShiftGrid::parse_lla(exact).unwrap();
+        let (lon, lat) = g.forward(-79.0, 36.0).unwrap();
+        assert!((lon - (-79.0 - 2.0 / 3600.0)).abs() < 1e-12, "{lon}");
+        assert!((lat - (36.0 + 1.0 / 3600.0)).abs() < 1e-12, "{lat}");
+    }
+
+    #[test]
+    fn inverse_grid_shift_succeeds_at_shifted_coverage_edge_and_rejects_outside() {
+        // Review #7: source edge (-80, 36) shifts westward outside [-80, -78].
+        let lla = "Test\n2 2 1 -80 2 35 2\n0: 2000000 1000000 0 0\n1: 2000000 1000000 0 0\n";
+        let g = ShiftGrid::parse_lla(lla).unwrap();
+        let (lon_dst, lat_dst) = g.forward(-80.0, 36.0).unwrap();
+        assert!(
+            lon_dst < -80.0,
+            "expected westward shift past min_lon: {lon_dst}"
+        );
+        let (lon_back, lat_back) = g
+            .inverse(lon_dst, lat_dst)
+            .expect("edge inverse must succeed");
+        assert!((lon_back - (-80.0)).abs() < 1e-11, "{lon_back}");
+        assert!((lat_back - 36.0).abs() < 1e-11, "{lat_back}");
+        // Far outside shifted coverage must return None.
+        assert!(g.inverse(-81.0, 36.0).is_none());
+        assert!(g.inverse(-77.0, 36.0).is_none());
     }
 }

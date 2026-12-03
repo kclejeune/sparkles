@@ -186,11 +186,14 @@ so a variable supplied by another join input cannot change an unbound test. When
 conditions cannot be established, the query keeps the generic plan. Differential tests
 cover volatile copy groups, scoped unbound probes and rejection before a cross product
 under the row budget.
-The per-row nearest-neighbour join described below remains open under item 24.
+The per-row nearest-neighbour join described below is implemented in `sparkles-core` (see
+[Item 24 core and geometry delivery](#item-24-core-and-geometry-delivery)).
 
-**The rest of Phase 3 and geometry limits** (item 24, Tier 3,
-[ROADMAP](../../ROADMAP.md)). The Outcome lists the first items below as not built, and
-FEATURES.md lists the geometry limits. The deliberate divergences in
+**The rest of Phase 3 and geometry limits** (item 24 historical scope from 2026-10-12;
+[ROADMAP](../../ROADMAP.md)). The bullets below record the original pre-delivery scope and
+acceptance criteria; current delivery status for `sparkles-geometry` and `sparkles-core`
+is recorded in [Item 24 core and geometry delivery](#item-24-core-and-geometry-delivery),
+leaving only server CLI `--geo-grids DIR` exposure open. The deliberate divergences in
 [COMPARISON.md](../../COMPARISON.md#geosparql) stay the default. Item 70 below would add an
 opt-in mode for Jena's answers, and it is not adopted.
 
@@ -329,10 +332,13 @@ pending the `sparkles-server` split.
   persist a `RegionApprox` combining the cell grid, a conservative simplified outer ring
   (at most 64 vertices), and up to eight maximal disjoint interior rectangles. The
   on-disk index format increments to version 2 (`FILE_VERSION = 2`) with explicit
-  versioned approximation records and clean refusal of unknown versions. On a join of
-  10,000 48-vertex administrative regions against 10,000 48-vertex parcels reopened from
-  v2 files without reparsing, `SpatialJoin` runs in 344.1 ms, matches the plain plan, and
-  skips 7,323 of 8,316 exact tests (88.1%, reported in `approxSkipped`).
+  versioned approximation records and clean refusal of unknown versions. In the test
+  harness (`crates/sparkles-core/tests/geo_item24.rs`, `test` profile with optimizations
+  and debug info on host `stanley`, Linux x86_64; not a benchmark-host run in
+  `docs/benchmarks/spatial/RESULTS.md`), a join of 10,000 48-vertex administrative regions
+  against 10,000 48-vertex parcels reopened from v2 files without reparsing runs in
+  344.1 ms, matches the plain plan, and skips 7,323 of 8,316 exact tests (88.1%, reported
+  in `approxSkipped`).
 * **Metric-property rewrites.** Under `queryRewrite`, `georewrite.rs` and both eager and
   streaming cursor `SpatialRelate` executors derive `geo:hasMetricArea`,
   `geo:hasMetricLength`, `geo:hasMetricPerimeterLength`, and `geo:hasMetricSize` from
@@ -343,7 +349,9 @@ pending the `sparkles-server` split.
   optional `OFFSET`, upper distance bounds, residual filters, and secondary `ORDER BY`
   keys) plan as a per-row `SpatialKnn` join (`SpatialKnnJoinSpec`) that evaluates the
   right pattern once, packs its distinct geometries into a `PackedTree`, and runs
-  parallel best-first k-NN searches per distinct left geometry. On 10,000 stations and
+  parallel best-first k-NN searches per distinct left geometry. In the test harness
+  (`crates/sparkles-core/tests/geo_item24.rs`, `test` profile with optimizations and debug
+  info on host `stanley`, Linux x86_64; not a benchmark-host run), on 10,000 stations and
   100,000 restaurants (`k = 5`), the optimized plan produces all 50,000 rows in 103.8 ms
   (evaluating 50,760 exact distances across 84,490 visited tree nodes). Head-to-head on
   20 stations against all 100,000 restaurants, the optimized plan runs in 37.2 ms against
@@ -352,9 +360,14 @@ pending the `sparkles-server` split.
 * **QLever `SERVICE spatialSearch:` syntax.** `spatialsearch.rs` recognizes
   `<https://qlever.cs.uni-freiburg.de/spatialSearch/>` before remote `SERVICE` planning
   (bypassing outbound policies) and translates `left`, `right`, `numNearestNeighbors`,
-  `maxDistance`, `bindDistance`, `joinType`, `payload`, and `algorithm` into the
-  corresponding `SpatialJoin`, `SpatialScan`, or per-row `SpatialKnn` forms, returning
-  `400` (`Error::Invalid`) naming any unknown or unsupported option.
+  `maxDistance` (always in metres), `bindDistance`, `distanceUnit`, `joinType`, `payload`,
+  and `algorithm` into the corresponding `SpatialJoin`, `SpatialScan`, or per-row
+  `SpatialKnn` forms, returning `400` (`Error::Invalid`) naming any unknown or unsupported
+  option. Matching QLever's documented defaults, `bindDistance` binds metres for
+  `libspatialjoin` (and pure `joinType` joins) and kilometres for `s2`, `baseline`,
+  `boundingBox`, and `s2pointPolyline` unless `distanceUnit` overrides the length unit.
+  Range and topological joins also accept an outer-bound `spatialSearch:right` variable
+  without a nested `{ ... }` group.
 
 #### Interop and query surfaces workstream
 

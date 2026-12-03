@@ -42,8 +42,17 @@ pub fn buffer(g: &Geom, radius: f64, u: &Unit) -> Result<Geom, OpError> {
     }
     match (u.kind, geographic) {
         (UnitKind::Length, true) => metric_buffer(g, radius * u.factor),
-        (UnitKind::Angle, true) => planar_buffer(g, (radius * u.factor).to_degrees()),
-        (UnitKind::Length, false) => planar_buffer(g, radius * u.factor),
+        (UnitKind::Angle, true) => {
+            let rad_per_unit = g
+                .crs
+                .known()
+                .map_or(std::f64::consts::PI / 180.0, |c| c.angular_unit_rad());
+            planar_buffer(g, (radius * u.factor) / rad_per_unit)
+        }
+        (UnitKind::Length, false) => {
+            let m_per_unit = g.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
+            planar_buffer(g, (radius * u.factor) / m_per_unit)
+        }
         (UnitKind::Angle, false) => Err(type_error("buffer: an angle unit needs a geographic CRS")),
         (UnitKind::Area, _) => Err(type_error("buffer: an area unit is not a length")),
     }

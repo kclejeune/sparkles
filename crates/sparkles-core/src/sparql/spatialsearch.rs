@@ -62,11 +62,12 @@ fn translate_impl(left_gp: Option<&GraphPattern>, inner: &GraphPattern) -> Resul
 mod on {
     use super::NS;
     use crate::error::{Error, Result};
-    use crate::geo::vocab::GEOF;
+    use crate::geo::vocab::{GEOF, UOM};
     use oxrdf::vocab::xsd;
     use oxrdf::{Literal, NamedNode};
     use spargebra::algebra::{Expression, Function, GraphPattern, OrderExpression};
     use spargebra::term::{NamedNodePattern, TermPattern, Variable};
+    use sparkles_geometry::units::{self, Unit, UnitKind};
     use std::collections::BTreeSet;
 
     /// Internal distance variable name used when `numNearestNeighbors` is set without
@@ -94,11 +95,35 @@ mod on {
     }
 
     /// Supported QLever `spatialSearch:algorithm` values.
-    fn is_known_algorithm(local: &str) -> bool {
-        matches!(
-            local,
-            "s2" | "libspatialjoin" | "boundingBox" | "baseline" | "s2pointPolyline"
-        )
+    fn parse_algorithm(local: &str) -> Option<&'static str> {
+        Some(match local {
+            "s2" => "s2",
+            "libspatialjoin" => "libspatialjoin",
+            "boundingBox" => "boundingBox",
+            "baseline" => "baseline",
+            "s2pointPolyline" => "s2pointPolyline",
+            _ => return None,
+        })
+    }
+
+    fn dist_expr_for(
+        left_expr: Expression,
+        right_expr: Expression,
+        unit: Unit,
+        unit_iri: &str,
+    ) -> Expression {
+        if unit.factor == 1.0 {
+            geof_call("metricDistance", vec![left_expr, right_expr])
+        } else {
+            geof_call(
+                "distance",
+                vec![
+                    left_expr,
+                    right_expr,
+                    Expression::NamedNode(NamedNode::new_unchecked(unit_iri.to_string())),
+                ],
+            )
+        }
     }
 
     fn parse_usize_literal(term: &TermPattern, opt: &str) -> Result<usize> {
@@ -153,9 +178,6 @@ mod on {
     ) -> Result<GraphPattern> {
         let (config, right_opt) =
             super::super::pathsearch::split_block(inner, NS, "spatialSearch")?;
-        let right_gp = right_opt.ok_or_else(|| {
-            bad("expected a nested graph pattern `{ ... }` for the right side of the spatial search")
-        })?;
         if config.is_empty() {
             return Err(bad("missing spatialSearch: configuration triples"));
         }
@@ -165,10 +187,11 @@ mod on {
         let mut num_nn: Option<usize> = None;
         let mut max_dist: Option<f64> = None;
         let mut bind_dist: Option<Variable> = None;
+        let mut dist_unit: Option<(Unit, String)> = None;
         let mut join_type: Option<&'static str> = None;
         let mut payload_all = false;
         let mut payload_vars: Vec<Variable> = Vec::new();
-        let mut algorithm_seen = false;
+        let mut algorithm: Option<&'static str> = None;
 
         for tp in config {
             let NamedNodePattern::NamedNode(p) = &tp.predicate else {
@@ -227,6 +250,23 @@ mod on {
                     };
                     bind_dist = Some(v);
                 }
+                "distanceUnit" => {
+                    if dist_unit.is_some() {
+                        return Err(bad("duplicate spatialSearch:distanceUnit"));
+                    }
+                    let TermPattern::NamedNode(n) = &tp.object else {
+                        return Err(bad("spatialSearch:distanceUnit expects a unit IRI"));
+                    };
+                    let u = units::unit(n.as_str()).ok_or_else(|| {
+                        bad(format!("unsupported spatialSearch:distanceUnit {n}"))
+                    })?;
+                    if u.kind != UnitKind::Length {
+                        return Err(bad(format!(
+                            "spatialSearch:distanceUnit expects a length unit, got {n}"
+                        )));
+                    }
+                    dist_unit = Some((u, n.as_str().to_string()));
+                }
                 "joinType" => {
                     if join_type.is_some() {
                         return Err(bad("duplicate spatialSearch:joinType"));
@@ -257,17 +297,18 @@ mod on {
                     }
                 },
                 "algorithm" => {
-                    if algorithm_seen {
+                    if algorithm.is_some() {
                         return Err(bad("duplicate spatialSearch:algorithm"));
                     }
                     let TermPattern::NamedNode(n) = &tp.object else {
                         return Err(bad("spatialSearch:algorithm expects a spatialSearch: IRI"));
                     };
-                    let ok = n.as_str().strip_prefix(NS).is_some_and(is_known_algorithm);
-                    if !ok {
-                        return Err(bad(format!("unsupported spatialSearch:algorithm {n}")));
-                    }
-                    algorithm_seen = true;
+                    let alg = n
+                        .as_str()
+                        .strip_prefix(NS)
+                        .and_then(parse_algorithm)
+                        .ok_or_else(|| bad(format!("unsupported spatialSearch:algorithm {n}")))?;
+                    algorithm = Some(alg);
                 }
                 other => {
                     return Err(bad(format!("unsupported option spatialSearch:{other}")));
@@ -283,12 +324,87 @@ mod on {
             ));
         }
 
+        // QLever binds `bindDistance` in metres for `libspatialjoin` (and pure topological
+        // `joinType` joins) and in kilometres for `s2` / `baseline` / `boundingBox` /
+        // `s2pointPolyline` unless `spatialSearch:distanceUnit` overrides it. `maxDistance`
+        // is always interpreted in metres.
+        let (bind_unit, bind_unit_iri) = match dist_unit {
+            Some((u, iri)) => (u, iri),
+            None if algorithm == Some("libspatialjoin")
+                || (algorithm.is_none()
+                    && join_type.is_some()
+                    && num_nn.is_none()
+                    && max_dist.is_none()) =>
+            {
+                (Unit::METRE, format!("{UOM}metre"))
+            }
+            None => (Unit::KILOMETRE, format!("{UOM}kilometre")),
+        };
+
         let (left_expr, left_var) = match left {
             TermPattern::Variable(v) => (Expression::Variable(v.clone()), Some(v)),
             TermPattern::Literal(l) => (Expression::Literal(l), None),
             _ => unreachable!(),
         };
         let right_expr = Expression::Variable(right_var.clone());
+        let explicit_payload = !payload_all && !payload_vars.is_empty();
+
+        // Outer-right-variable range/topological form (no nested `{ ... }` group):
+        // `right` is bound by the preceding outer pattern `left_gp`.
+        let Some(right_gp) = right_opt else {
+            if num_nn.is_some() {
+                return Err(bad(
+                    "spatialSearch:numNearestNeighbors requires a nested graph pattern `{ ... }` for the right side",
+                ));
+            }
+            if explicit_payload || payload_all {
+                return Err(bad(
+                    "spatialSearch:payload requires a nested graph pattern `{ ... }` for the right side",
+                ));
+            }
+            let lgp = left_gp.ok_or_else(|| {
+                bad(
+                    "expected a nested graph pattern `{ ... }` or preceding outer pattern binding spatialSearch:right",
+                )
+            })?;
+            let mut left_scope = BTreeSet::new();
+            lgp.on_in_scope_variable(|v| {
+                left_scope.insert(v.as_str().to_string());
+            });
+            if !left_scope.contains(right_var.as_str()) {
+                return Err(bad(format!(
+                    "spatialSearch:right variable ?{} is not bound in the outer group or a nested group",
+                    right_var.as_str()
+                )));
+            }
+            let mut gp = lgp.clone();
+            if let Some(rel_fn) = join_type {
+                gp = GraphPattern::Filter {
+                    expr: geof_call(rel_fn, vec![left_expr.clone(), right_expr.clone()]),
+                    inner: Box::new(gp),
+                };
+            }
+            if let Some(max_m) = max_dist {
+                gp = GraphPattern::Filter {
+                    expr: Expression::LessOrEqual(
+                        Box::new(geof_call(
+                            "metricDistance",
+                            vec![left_expr.clone(), right_expr.clone()],
+                        )),
+                        Box::new(double_lit(max_m)),
+                    ),
+                    inner: Box::new(gp),
+                };
+            }
+            if let Some(dv) = bind_dist {
+                gp = GraphPattern::Extend {
+                    inner: Box::new(gp),
+                    variable: dv,
+                    expression: dist_expr_for(left_expr, right_expr, bind_unit, &bind_unit_iri),
+                };
+            }
+            return Ok(gp);
+        };
 
         // Collect all in-scope variables of the right pattern (preserving deterministic order).
         let mut right_scope_set = BTreeSet::new();
@@ -305,8 +421,6 @@ mod on {
             )));
         }
 
-        let explicit_payload = !payload_all && !payload_vars.is_empty();
-
         if let Some(k) = num_nn {
             // Mode 2: k-NN (`numNearestNeighbors`) -> OrderBy + Slice + Project
             // (paired with LATERAL when `left` is a variable).
@@ -317,10 +431,15 @@ mod on {
                     inner: Box::new(gp),
                 };
             }
+            let (eff_unit, eff_unit_iri) = if bind_dist.is_some() {
+                (bind_unit, bind_unit_iri.as_str())
+            } else {
+                (Unit::METRE, "")
+            };
             let dist_var = bind_dist
                 .clone()
                 .unwrap_or_else(|| Variable::new_unchecked(INTERNAL_DIST_VAR));
-            let dist_expr = geof_call("metricDistance", vec![left_expr, right_expr]);
+            let dist_expr = dist_expr_for(left_expr, right_expr, eff_unit, eff_unit_iri);
             gp = GraphPattern::Extend {
                 inner: Box::new(gp),
                 variable: dist_var.clone(),
@@ -334,7 +453,7 @@ mod on {
                 gp = GraphPattern::Filter {
                     expr: Expression::LessOrEqual(
                         Box::new(Expression::Variable(dist_var.clone())),
-                        Box::new(double_lit(max_m)),
+                        Box::new(double_lit(eff_unit.from_base(max_m))),
                     ),
                     inner: Box::new(gp),
                 };
@@ -437,7 +556,7 @@ mod on {
                 gp = GraphPattern::Extend {
                     inner: Box::new(gp),
                     variable: dv,
-                    expression: geof_call("metricDistance", vec![left_expr, right_expr]),
+                    expression: dist_expr_for(left_expr, right_expr, bind_unit, &bind_unit_iri),
                 };
             }
             Ok(gp)

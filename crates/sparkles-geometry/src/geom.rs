@@ -249,6 +249,28 @@ impl Geom {
         if id.is_wgs84() {
             return Some(b);
         }
+        // For shift-grid and registered CRSs (where discrete grid spikes or non-linear
+        // projections can exceed perimeter samples or have out-of-domain envelope corners),
+        // bound the exact transformed vertices (matching `Geom::transformed(CRS84)` used by
+        // exact distance and relation ops).
+        if id.uses_grids() || id.is_registered() {
+            let mut out = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            let mut any = false;
+            for c in self.g.coords_iter() {
+                let (lon, lat) = crs::to_lonlat(id, c.x, c.y)?;
+                out[0] = out[0].min(lon);
+                out[1] = out[1].min(lat);
+                out[2] = out[2].max(lon);
+                out[3] = out[3].max(lat);
+                any = true;
+            }
+            return any.then_some(out);
+        }
         crs::box_to_lonlat(id, b)
     }
 

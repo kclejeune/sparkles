@@ -367,6 +367,7 @@ ex:zone2 a ex:Zone ; geo:asWKT "POLYGON((0.15 0.15, 0.25 0.15, 0.25 0.25, 0.15 0
     let snap = s.snapshot();
 
     // 1. k-NN with numNearestNeighbors + bindDistance + payload + algorithm (matches LATERAL).
+    // Under QLever's `s2` algorithm, `bindDistance` defaults to kilometres.
     let q_svc_knn = "SELECT ?st ?r ?lbl ?dist { \
         ?st a ex:Station ; geo:asWKT ?ws . \
         SERVICE spatialSearch: { \
@@ -384,7 +385,7 @@ ex:zone2 a ex:Zone ; geo:asWKT "POLYGON((0.15 0.15, 0.25 0.15, 0.25 0.25, 0.15 0
         LATERAL { \
           SELECT ?ws ?r ?lbl ?dist { \
             ?r a ex:Restaurant ; ex:label ?lbl ; geo:asWKT ?wr . \
-            BIND(geof:metricDistance(?ws, ?wr) AS ?dist) \
+            BIND(geof:distance(?ws, ?wr, uom:kilometre) AS ?dist) \
             FILTER(BOUND(?dist)) \
           } ORDER BY ?dist LIMIT 2 \
         } \
@@ -395,7 +396,7 @@ ex:zone2 a ex:Zone ; geo:asWKT "POLYGON((0.15 0.15, 0.25 0.15, 0.25 0.25, 0.15 0
     assert_eq!(sorted_rows(&r_svc), sorted_rows(&r_lat));
     assert_eq!(sorted_rows(&r_svc).len(), 4);
 
-    // 2. maxDistance + bindDistance + payload spatialSearch:all (matches FILTER + SpatialJoin).
+    // 2. maxDistance (metres) + bindDistance (defaults to km) + payload spatialSearch:all.
     let q_svc_max = "SELECT ?st ?r ?dist { \
         ?st a ex:Station ; geo:asWKT ?ws . \
         SERVICE spatialSearch: { \
@@ -410,8 +411,8 @@ ex:zone2 a ex:Zone ; geo:asWKT "POLYGON((0.15 0.15, 0.25 0.15, 0.25 0.25, 0.15 0
     let q_flt_max = "SELECT ?st ?r ?dist { \
         ?st a ex:Station ; geo:asWKT ?ws . \
         ?r a ex:Restaurant ; geo:asWKT ?wr . \
-        BIND(geof:metricDistance(?ws, ?wr) AS ?dist) \
-        FILTER(?dist <= 10000) \
+        FILTER(geof:metricDistance(?ws, ?wr) <= 10000) \
+        BIND(geof:distance(?ws, ?wr, uom:kilometre) AS ?dist) \
       }";
     let r_svc_m = run(&snap, q_svc_max, &opts(true));
     let r_flt_m = run(&snap, q_flt_max, &opts(false));
@@ -709,4 +710,411 @@ fn per_row_knn_10k_stations_x_100k_restaurants_50x_faster() {
         speedup_10k >= 50.0,
         "expected >= 50x speedup on 10k x 100k, got {speedup_10k:.1}x (fast={fast_full_ms:.1}ms, est_generic={est_generic_full_ms:.0}ms)"
     );
+}
+
+#[test]
+fn per_row_knn_cache_key_distinguishes_secondary_order_and_residual_filters() {
+    let s = Store::in_memory(StoreOptions {
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    });
+    let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:st1 a ex:Station ; geo:asWKT "POINT(0 0)"^^geo:wktLiteral .
+ex:a   a ex:Restaurant ; geo:asWKT "POINT(0 0)"^^geo:wktLiteral .
+ex:z   a ex:Restaurant ; geo:asWKT "POINT(0 0)"^^geo:wktLiteral .
+ex:far a ex:Restaurant ; geo:asWKT "POINT(1 0)"^^geo:wktLiteral .
+"#;
+    load_trig(&s, data);
+    let snap = s.snapshot();
+    let cached_opts = QueryOptions {
+        no_cache: false,
+        ..Default::default()
+    };
+
+    // Secondary ORDER BY direction (ASC(?r) vs DESC(?r)) must not collide in result cache.
+    let q_asc = "SELECT ?st ?r { \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        LATERAL { \
+          SELECT ?ws ?r { \
+            ?r a ex:Restaurant ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+            FILTER(BOUND(?d)) \
+          } ORDER BY ?d ASC(?r) LIMIT 1 \
+        } \
+      }";
+    let q_desc = "SELECT ?st ?r { \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        LATERAL { \
+          SELECT ?ws ?r { \
+            ?r a ex:Restaurant ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+            FILTER(BOUND(?d)) \
+          } ORDER BY ?d DESC(?r) LIMIT 1 \
+        } \
+      }";
+    let r_asc = run(&snap, q_asc, &cached_opts);
+    let r_desc = run(&snap, q_desc, &cached_opts);
+    assert!(find_op(r_asc.plan(), "SpatialKnn").is_some());
+    assert!(find_op(r_desc.plan(), "SpatialKnn").is_some());
+    assert_eq!(sorted_rows(&r_asc), vec!["st1 a"]);
+    assert_eq!(sorted_rows(&r_desc), vec!["st1 z"]);
+
+    // Residual post-filters (?d > 0 vs ?d > 200000) must not collide in result cache.
+    let q_gt0 = "SELECT ?st ?r { \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        LATERAL { \
+          SELECT ?ws ?r { \
+            ?r a ex:Restaurant ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+            FILTER(?d > 0) \
+          } ORDER BY ?d LIMIT 1 \
+        } \
+      }";
+    let q_gt200k = "SELECT ?st ?r { \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        LATERAL { \
+          SELECT ?ws ?r { \
+            ?r a ex:Restaurant ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+            FILTER(?d > 200000) \
+          } ORDER BY ?d LIMIT 1 \
+        } \
+      }";
+    let r_gt0 = run(&snap, q_gt0, &cached_opts);
+    let r_gt200k = run(&snap, q_gt200k, &cached_opts);
+    assert_eq!(sorted_rows(&r_gt0), vec!["st1 far"]);
+    assert!(sorted_rows(&r_gt200k).is_empty());
+}
+
+#[test]
+fn per_row_knn_grid_shifted_interior_vertex_not_pruned() {
+    // 3x3 .lla shift grid whose perimeter has zero shift while the interior node
+    // (0.001, 0.001) shifts east by +0.003 deg (West-positive -10,800,000 micro-arcsec)
+    // to (0.004, 0.001).
+    let lla = concat!(
+        "center spike\n",
+        "3 3 1 0.0 0.001 0.0 0.001\n",
+        "0: 0 0 0 0 0 0\n",
+        "1: 0 0 -10800000 0 10800000 0\n",
+        "2: 0 0 0 0 0 0\n",
+    );
+    sparkles_geometry::grids::register_bytes("item24-review-center.lla", lla.as_bytes()).unwrap();
+    sparkles_geometry::crs::register(
+        "urn:item24:grid-center",
+        "+proj=longlat +datum=WGS84 +nadgrids=item24-review-center.lla +no_defs",
+        false,
+    )
+    .unwrap();
+
+    let s = Store::in_memory(StoreOptions::default());
+    let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:l a ex:L ; geo:asWKT "POINT(0.004 0.001)"^^geo:wktLiteral .
+ex:r_hit a ex:R ; geo:asWKT "<urn:item24:grid-center> MULTIPOINT((0 0), (0.002 0), (0 0.002), (0.002 0.002), (0.001 0.001))"^^geo:wktLiteral .
+ex:r_decoy a ex:R ; geo:asWKT "POINT(0.003 0.001)"^^geo:wktLiteral .
+"#;
+    load_trig(&s, data);
+    let snap = s.snapshot();
+    let q = "SELECT ?r ?d { \
+        ?l a ex:L ; geo:asWKT ?wl . \
+        LATERAL { \
+          SELECT ?wl ?r ?d { \
+            ?r a ex:R ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+            FILTER(BOUND(?d)) \
+          } ORDER BY ?d LIMIT 1 \
+        } \
+      }";
+    let fast = run(&snap, q, &opts(true));
+    let slow = run(&snap, q, &opts(false));
+    assert!(find_op(fast.plan(), "SpatialKnn").is_some());
+    assert_eq!(sorted_rows(&fast), sorted_rows(&slow));
+    assert!(
+        sorted_rows(&fast)[0].starts_with("r_hit 0.000000"),
+        "expected r_hit at 0 m, got {:?}",
+        sorted_rows(&fast)
+    );
+}
+
+#[test]
+fn per_row_knn_enforces_memory_budget_bounded_ties_and_cancellation() {
+    use std::sync::atomic::AtomicBool;
+
+    let s = Store::in_memory(StoreOptions::default());
+    let mut nt = String::with_capacity(2_500_000);
+    // 1 left point + 20,000 tied right points in projected EPSG:3857 (exercises linear fallback
+    // and bounded TopNeed on ties).
+    nt.push_str(
+        "<http://example.org/l0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/L> .\n\
+         <http://example.org/l0> <http://www.opengis.net/ont/geosparql#asWKT> \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(0 0)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n",
+    );
+    for j in 0..20_000usize {
+        nt.push_str(&format!(
+            "<http://example.org/r{j}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/R> .\n\
+             <http://example.org/r{j}> <http://www.opengis.net/ont/geosparql#asWKT> \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(100 0)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
+        ));
+    }
+    load_nt(&s, &nt);
+    let snap = s.snapshot();
+
+    let q = "SELECT ?l ?r ?d { \
+        ?l a ex:L ; geo:asWKT ?wl . \
+        LATERAL { \
+          SELECT ?wl ?r ?d { \
+            ?r a ex:R ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+            FILTER(BOUND(?d)) \
+          } ORDER BY ?d ?r LIMIT 1 \
+        } \
+      }";
+
+    // 1. Tight memory budget fails with BudgetExceeded(Memory) instead of allocating silently.
+    let mut tight = opts(true);
+    tight.max_memory_bytes = Some(16 << 10);
+    let err = query(snap.clone(), &format!("{P}{q}"), &tight)
+        .err()
+        .expect("expected tight memory budget to fail");
+    assert!(
+        matches!(
+            err,
+            sparkles_core::Error::BudgetExceeded(ref b)
+                if b.kind == sparkles_core::BudgetKind::Memory
+        ),
+        "expected BudgetExceeded(Memory), got {err:?}"
+    );
+
+    // 2. Bounded tie heap lets 20,000 tied right rows under LIMIT 1 succeed cleanly with secondary ORDER BY.
+    let mut roomy = opts(true);
+    roomy.max_memory_bytes = Some(16 << 20);
+    let ok = run(&snap, q, &roomy);
+    assert!(find_op(ok.plan(), "SpatialKnn").is_some());
+    assert_eq!(sorted_rows(&ok), vec!["l0 r0 100.000000"]);
+
+    // 3. Cancellation flag is honored promptly.
+    let mut cancelled = opts(true);
+    cancelled.cancel = Some(Arc::new(AtomicBool::new(true)));
+    let err = query(snap.clone(), &format!("{P}{q}"), &cancelled)
+        .err()
+        .expect("expected cancelled query to fail");
+    assert!(
+        matches!(err, sparkles_core::Error::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+}
+
+#[cfg(feature = "geo-epsg")]
+#[test]
+fn metric_property_rewrite_scales_projected_us_survey_feet() {
+    let s = Store::in_memory(StoreOptions::default());
+    // EPSG:2227 (NAD83 / California zone 3, US survey feet).
+    // 1 ft × 1 ft square has area ≈ 0.09290341 m^2 and perimeter ≈ 1.21920244 m.
+    let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:line geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/2227> LINESTRING(6000000 2000000, 6000001 2000000)"^^geo:wktLiteral .
+ex:poly geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/2227> POLYGON((6000000 2000000, 6000001 2000000, 6000001 2000001, 6000000 2000001, 6000000 2000000))"^^geo:wktLiteral .
+"#;
+    load_trig(&s, data);
+    let cfg = GeoConfig {
+        query_rewrite: true,
+        ..Default::default()
+    };
+    s.enable_geo(cfg).unwrap();
+    let snap = s.snapshot();
+
+    let r_len = run(
+        &snap,
+        "SELECT ?len { ex:line geo:hasMetricLength ?len }",
+        &opts(true),
+    );
+    let len_m: f64 = match r_len.rows().unwrap().iter().next().unwrap().values()[0]
+        .as_ref()
+        .unwrap()
+    {
+        Term::Literal(l) => l.value().parse().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let ft = 1200.0 / 3937.0;
+    assert!(
+        (len_m - ft).abs() < 1e-6,
+        "EPSG:2227 hasMetricLength = {len_m}, expected {ft}"
+    );
+
+    let r_area = run(
+        &snap,
+        "SELECT ?area { ex:poly geo:hasMetricArea ?area }",
+        &opts(true),
+    );
+    let area_m2: f64 = match r_area.rows().unwrap().iter().next().unwrap().values()[0]
+        .as_ref()
+        .unwrap()
+    {
+        Term::Literal(l) => l.value().parse().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        (area_m2 - ft * ft).abs() < 1e-6,
+        "EPSG:2227 hasMetricArea = {area_m2}, expected {}",
+        ft * ft
+    );
+}
+
+#[test]
+fn qlever_spatial_search_default_units_distance_unit_and_outer_right_var() {
+    let s = Store::in_memory(StoreOptions::default());
+    // 0.01° east along equator ≈ 1113.195 m ≈ 1.113195 km.
+    let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:a a ex:A ; geo:asWKT "POINT(0.0 0.0)"^^geo:wktLiteral .
+ex:b a ex:B ; geo:asWKT "POINT(0.01 0.0)"^^geo:wktLiteral .
+ex:c a ex:B ; geo:asWKT "POINT(0.05 0.0)"^^geo:wktLiteral .
+"#;
+    load_trig(&s, data);
+    s.enable_geo(GeoConfig::default()).unwrap();
+    let snap = s.snapshot();
+
+    let first_f64 = |r: &QueryResult| -> f64 {
+        match r.rows().unwrap().iter().next().unwrap().values()[0]
+            .as_ref()
+            .unwrap()
+        {
+            Term::Literal(l) => l.value().parse().unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // 1. `s2` defaults `bindDistance` to kilometres while `maxDistance` stays in metres.
+    let r_s2 = run(
+        &snap,
+        "SELECT ?d { \
+           ?a a ex:A ; geo:asWKT ?wa . \
+           SERVICE spatialSearch: { \
+             _:c spatialSearch:algorithm spatialSearch:s2 ; \
+                 spatialSearch:left ?wa ; \
+                 spatialSearch:right ?wb ; \
+                 spatialSearch:numNearestNeighbors 2 ; \
+                 spatialSearch:maxDistance 2000 ; \
+                 spatialSearch:bindDistance ?d . \
+             { ?b a ex:B ; geo:asWKT ?wb . } \
+           } \
+         }",
+        &opts(true),
+    );
+    assert_eq!(r_s2.rows().unwrap().len(), 1);
+    let d_km = first_f64(&r_s2);
+    assert!(
+        (d_km - 1.113195).abs() < 0.01,
+        "s2 default bindDistance should be in km (~1.113), got {d_km}"
+    );
+
+    // 2. `spatialSearch:distanceUnit <http://qudt.org/vocab/unit/M>` overrides to metres.
+    let r_m = run(
+        &snap,
+        "SELECT ?d { \
+           ?a a ex:A ; geo:asWKT ?wa . \
+           SERVICE spatialSearch: { \
+             _:c spatialSearch:algorithm spatialSearch:s2 ; \
+                 spatialSearch:left ?wa ; \
+                 spatialSearch:right ?wb ; \
+                 spatialSearch:numNearestNeighbors 2 ; \
+                 spatialSearch:maxDistance 2000 ; \
+                 spatialSearch:distanceUnit <http://qudt.org/vocab/unit/M> ; \
+                 spatialSearch:bindDistance ?d . \
+             { ?b a ex:B ; geo:asWKT ?wb . } \
+           } \
+         }",
+        &opts(true),
+    );
+    assert_eq!(r_m.rows().unwrap().len(), 1);
+    let d_m = first_f64(&r_m);
+    assert!(
+        (d_m - 1113.195).abs() < 5.0,
+        "distanceUnit qudt:M should bind metres (~1113.2), got {d_m}"
+    );
+
+    // 3. `libspatialjoin` defaults `bindDistance` to metres.
+    let r_lsj = run(
+        &snap,
+        "SELECT ?d { \
+           ?a a ex:A ; geo:asWKT ?wa . \
+           SERVICE spatialSearch: { \
+             _:c spatialSearch:algorithm spatialSearch:libspatialjoin ; \
+                 spatialSearch:left ?wa ; \
+                 spatialSearch:right ?wb ; \
+                 spatialSearch:maxDistance 2000 ; \
+                 spatialSearch:bindDistance ?d . \
+             { ?b a ex:B ; geo:asWKT ?wb . } \
+           } \
+         }",
+        &opts(true),
+    );
+    assert_eq!(r_lsj.rows().unwrap().len(), 1);
+    let d_lsj = first_f64(&r_lsj);
+    assert!(
+        (d_lsj - 1113.195).abs() < 5.0,
+        "libspatialjoin default bindDistance should be metres (~1113.2), got {d_lsj}"
+    );
+
+    // 4. Outer-right-variable range form (no nested `{ ... }` group) with multiple rows per side
+    // compiles to SpatialJoin and binds distances in the default unit (km).
+    let s2 = Store::in_memory(StoreOptions::default());
+    load_trig(
+        &s2,
+        r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:a1 a ex:A ; geo:asWKT "POINT(0.0 0.0)"^^geo:wktLiteral .
+ex:a2 a ex:A ; geo:asWKT "POINT(0.05 0.0)"^^geo:wktLiteral .
+ex:b1 a ex:B ; geo:asWKT "POINT(0.01 0.0)"^^geo:wktLiteral .
+ex:b2 a ex:B ; geo:asWKT "POINT(0.06 0.0)"^^geo:wktLiteral .
+"#,
+    );
+    s2.enable_geo(GeoConfig::default()).unwrap();
+    let snap2 = s2.snapshot();
+    let r_outer = run(
+        &snap2,
+        "SELECT ?d ?a ?b { \
+           ?a a ex:A ; geo:asWKT ?wa . \
+           ?b a ex:B ; geo:asWKT ?wb . \
+           SERVICE spatialSearch: { \
+             _:c spatialSearch:left ?wa ; \
+                 spatialSearch:right ?wb ; \
+                 spatialSearch:maxDistance 2000 ; \
+                 spatialSearch:bindDistance ?d . \
+           } \
+         }",
+        &opts(true),
+    );
+    assert!(
+        find_op(r_outer.plan(), "SpatialJoin").is_some(),
+        "expected SpatialJoin for outer-right-var form: {:#?}",
+        r_outer.plan()
+    );
+    assert_eq!(r_outer.rows().unwrap().len(), 2);
+    assert!((first_f64(&r_outer) - 1.113195).abs() < 0.01);
+
+    // 5. Non-length distanceUnit and numNearestNeighbors without nested group return 400.
+    for bad_q in [
+        "SELECT * { ?a a ex:A ; geo:asWKT ?wa . SERVICE spatialSearch: { \
+           _:c spatialSearch:left ?wa ; spatialSearch:right ?wb ; \
+               spatialSearch:maxDistance 2000 ; \
+               spatialSearch:distanceUnit <http://qudt.org/vocab/unit/M2> . \
+           { ?b a ex:B ; geo:asWKT ?wb . } } }",
+        "SELECT * { ?a a ex:A ; geo:asWKT ?wa . ?b a ex:B ; geo:asWKT ?wb . \
+           SERVICE spatialSearch: { \
+             _:c spatialSearch:left ?wa ; spatialSearch:right ?wb ; \
+                 spatialSearch:numNearestNeighbors 1 . } }",
+    ] {
+        let err = query(snap.clone(), &format!("{P}{bad_q}"), &opts(true))
+            .err()
+            .unwrap_or_else(|| panic!("expected 400 Invalid for {bad_q}"));
+        assert!(
+            matches!(err, sparkles_core::Error::Invalid(_)),
+            "expected Error::Invalid, got {err:?}"
+        );
+    }
 }

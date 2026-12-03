@@ -1491,15 +1491,47 @@ mod on {
             .collect();
         let mut h = Fnv::new();
         h.field(b"spatial_knn_join");
+        h.field(ctx.var_name(left_geom_var).as_bytes());
+        h.field(ctx.var_name(right_geom_var).as_bytes());
         h.field(&[u8::from(left_first), u8::from(drop_errors)]);
         h.field(&metres_per_unit.to_bits().to_le_bytes());
         h.field(&(offset as u64).to_le_bytes());
         h.field(&(limit as u64).to_le_bytes());
-        if let Some((m, inc)) = max_metres {
-            h.field(&m.to_bits().to_le_bytes());
-            h.field(&[u8::from(inc)]);
+        match max_metres {
+            Some((m, inc)) => {
+                h.field(&[1]);
+                h.field(&m.to_bits().to_le_bytes());
+                h.field(&[u8::from(inc)]);
+            }
+            None => h.field(&[0]),
         }
-        let desc = format!(
+        match bind_dist_var {
+            Some(v) => {
+                h.field(&[1]);
+                h.field(ctx.var_name(v).as_bytes());
+            }
+            None => h.field(&[0]),
+        }
+        match &right_project {
+            Some(proj) => {
+                h.field(&[1]);
+                h.field(&(proj.len() as u64).to_le_bytes());
+                for &v in proj {
+                    h.field(ctx.var_name(v).as_bytes());
+                }
+            }
+            None => h.field(&[0]),
+        }
+        h.field(&(post_filters.len() as u64).to_le_bytes());
+        for f in &post_filters {
+            h.field(f.display(ctx).as_bytes());
+        }
+        h.field(&(rest_order.len() as u64).to_le_bytes());
+        for (e, asc) in &rest_order {
+            h.field(&[u8::from(*asc)]);
+            h.field(e.display(ctx).as_bytes());
+        }
+        let mut desc = format!(
             "per-row {} nearest {} to {}{}",
             limit,
             name(ctx, right_geom_var),
@@ -1508,6 +1540,19 @@ mod on {
                 format!(" ({} {m:.0}m)", if inc { "<=" } else { "<" })
             })
         );
+        if !post_filters.is_empty() {
+            let fs: Vec<_> = post_filters.iter().map(|f| f.display(ctx)).collect();
+            desc.push_str(&format!(" filter[{}]", fs.join(" && ")));
+        }
+        if !rest_order.is_empty() {
+            let os: Vec<_> = rest_order
+                .iter()
+                .map(|(e, asc)| {
+                    format!("{}({})", if *asc { "ASC" } else { "DESC" }, e.display(ctx))
+                })
+                .collect();
+            desc.push_str(&format!(" order[{}]", os.join(", ")));
+        }
         let spec = SpatialKnnJoinSpec {
             left_geom_var,
             right_geom_var,

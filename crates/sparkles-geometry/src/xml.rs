@@ -200,9 +200,14 @@ impl ArcTolerance {
     fn for_crs(crs: &CrsRef) -> ArcTolerance {
         match crs.known() {
             Some(id) if id.is_geographic() => {
-                ArcTolerance::Fixed(DEFAULT_ARC_TOLERANCE_M / METRES_PER_DEGREE)
+                let deg = DEFAULT_ARC_TOLERANCE_M / METRES_PER_DEGREE;
+                let tol = deg.to_radians() / id.angular_unit_rad();
+                ArcTolerance::Fixed(tol)
             }
-            Some(_) => ArcTolerance::Fixed(DEFAULT_ARC_TOLERANCE_M),
+            Some(id) => {
+                let unit_m = id.linear_unit_m().unwrap_or(1.0);
+                ArcTolerance::Fixed(DEFAULT_ARC_TOLERANCE_M / unit_m)
+            }
             None => ArcTolerance::Relative(DEFAULT_ARC_TOLERANCE_REL),
         }
     }
@@ -1601,5 +1606,43 @@ mod tests {
                </gml:Curve>"#,
             50
         ));
+    }
+
+    #[cfg(feature = "proj4")]
+    #[test]
+    fn gml_curved_arc_tolerance_respects_projected_linear_units() {
+        // Review #9: a projected CRS in kilometres (+units=km) must convert the 0.1 m
+        // chord tolerance into 0.0001 km, keeping maximum sagitta <= 0.1 m.
+        crate::crs::register(
+            "urn:review:kilometres",
+            "+proj=merc +datum=WGS84 +units=km +no_defs",
+            false,
+        )
+        .unwrap();
+        let curve = gml(
+            r#"<gml:Curve xmlns:gml="http://www.opengis.net/gml/3.2" srsName="urn:review:kilometres">
+                 <gml:segments>
+                   <gml:Arc><gml:posList>1 0 0 1 -1 0</gml:posList></gml:Arc>
+                 </gml:segments>
+               </gml:Curve>"#,
+        );
+        assert!(curve.linearized);
+        let Geometry::LineString(ls) = &curve.g else {
+            panic!("expected LineString");
+        };
+        // Exact arc has radius 1 km (= 1000 m) centred at (0, 0).
+        // Compute max sagitta across every chord in metres: (1 - midpoint_dist) * 1000.
+        let mut max_sagitta_m = 0.0f64;
+        for w in ls.0.windows(2) {
+            let mx = 0.5 * (w[0].x + w[1].x);
+            let my = 0.5 * (w[0].y + w[1].y);
+            let sag_m = (1.0 - mx.hypot(my)) * 1000.0;
+            max_sagitta_m = max_sagitta_m.max(sag_m);
+        }
+        assert!(
+            max_sagitta_m <= 0.1001,
+            "expected max sagitta <= 0.1 m for +units=km arc, got {max_sagitta_m} m ({} pts)",
+            ls.0.len()
+        );
     }
 }

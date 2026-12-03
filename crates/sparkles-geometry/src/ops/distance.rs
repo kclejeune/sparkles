@@ -32,7 +32,8 @@ pub fn distance_m(a: &Geom, b: &Geom, m: DistanceModel) -> Result<f64, OpError> 
         None => Err(unknown_crs()),
         Some(false) => {
             let b = pair(a, b)?;
-            euclidean(a, &b)
+            let u = a.crs.known().and_then(|c| c.linear_unit_m()).unwrap_or(1.0);
+            Ok(euclidean(a, &b)? * u)
         }
         Some(true) => {
             // Geographic CRSs on datums other than WGS 84 shift to WGS 84 for geodesic

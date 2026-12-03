@@ -28,9 +28,9 @@ use super::tree::PackedTree;
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::{G, O, S};
-use crate::sparql::ctx::Ctx;
+use crate::sparql::ctx::{Charge, Ctx};
 use crate::sparql::exec::{PlanInfo, execute_materialized};
-use crate::sparql::expr::{Row, ebv, eval};
+use crate::sparql::expr::{Expr, Row, ebv, eval};
 use crate::sparql::geojoin::{SpatialKnnJoinSpec, SpatialKnnSpec};
 use crate::sparql::geopf::{ScanShape, number};
 use crate::sparql::plan::{Kind, Node, PathEnd};
@@ -696,48 +696,199 @@ fn eval_rest_order(
     Ok(vals)
 }
 
-fn sort_candidates(
-    spec: &SpatialKnnJoinSpec,
-    right: &Table,
-    cands: &mut [(Option<f64>, usize)],
-    ctx: &Ctx,
-) -> Result<()> {
-    if spec.rest_order.is_empty() {
-        cands.sort_by(|a, b| match (a.0, b.0) {
-            (None, None) => a.1.cmp(&b.1),
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (Some(x), Some(y)) => x.total_cmp(&y).then(a.1.cmp(&b.1)),
-        });
-        return Ok(());
+struct TopEntry {
+    dist: Option<f64>,
+    rest: Vec<Option<Value>>,
+    ri: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Cutoff {
+    /// Fewer than `need` candidates retained so far.
+    Open,
+    /// `need` error (`None`) candidates already retained; no finite distance can enter.
+    ErrorOnly,
+    /// `need` candidates retained and the worst has this finite distance in query units.
+    Finite(f64),
+}
+
+fn cmp_top_entry(a: &TopEntry, b: &TopEntry, rest_order: &[(Expr, bool)]) -> std::cmp::Ordering {
+    let primary = match (a.dist, b.dist) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => x.total_cmp(&y),
+    };
+    if primary != std::cmp::Ordering::Equal {
+        return primary;
     }
-    let mut keyed: Vec<(Option<f64>, usize, Vec<Option<Value>>)> = Vec::with_capacity(cands.len());
-    for &(d, ri) in cands.iter() {
-        let sk = eval_rest_order(spec, right, ri, d, ctx)?;
-        keyed.push((d, ri, sk));
-    }
-    keyed.sort_by(|a, b| {
-        let primary = match (a.0, b.0) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (Some(x), Some(y)) => x.total_cmp(&y),
-        };
-        if primary != std::cmp::Ordering::Equal {
-            return primary;
+    for (i, (_, asc)) in rest_order.iter().enumerate() {
+        let ord = order_cmp(a.rest[i].as_ref(), b.rest[i].as_ref());
+        if ord != std::cmp::Ordering::Equal {
+            return if *asc { ord } else { ord.reverse() };
         }
-        for (i, (_, asc)) in spec.rest_order.iter().enumerate() {
-            let ord = order_cmp(a.2[i].as_ref(), b.2[i].as_ref());
-            if ord != std::cmp::Ordering::Equal {
-                return if *asc { ord } else { ord.reverse() };
+    }
+    a.ri.cmp(&b.ri)
+}
+
+/// Strictly bounded top-`need` accumulator (max-heap where `heap[0]` is the worst
+/// retained candidate). Keeps memory O(`need`) even when all right rows tie at equal
+/// distance or share an error key.
+struct TopNeed<'a> {
+    need: usize,
+    rest_order: &'a [(Expr, bool)],
+    heap: Vec<TopEntry>,
+}
+
+impl<'a> TopNeed<'a> {
+    fn new(need: usize, rest_order: &'a [(Expr, bool)]) -> Self {
+        Self {
+            need,
+            rest_order,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn cutoff(&self) -> Cutoff {
+        if self.heap.len() < self.need {
+            Cutoff::Open
+        } else {
+            match self.heap[0].dist {
+                None => Cutoff::ErrorOnly,
+                Some(d) => Cutoff::Finite(d),
             }
         }
-        a.1.cmp(&b.1)
-    });
-    for (dst, (d, ri, _)) in cands.iter_mut().zip(keyed) {
-        *dst = (d, ri);
     }
-    Ok(())
+
+    #[inline]
+    fn full_of_errors(&self) -> bool {
+        matches!(self.cutoff(), Cutoff::ErrorOnly)
+    }
+
+    #[inline]
+    fn can_beat_dist(&self, d_u: f64) -> bool {
+        match self.cutoff() {
+            Cutoff::Open => true,
+            Cutoff::ErrorOnly => false,
+            Cutoff::Finite(worst) => {
+                if self.rest_order.is_empty() {
+                    d_u < worst
+                } else {
+                    d_u <= worst
+                }
+            }
+        }
+    }
+
+    fn bytes_estimate(&self) -> u64 {
+        let base =
+            (self.heap.capacity() as u64).saturating_mul(std::mem::size_of::<TopEntry>() as u64);
+        let rest = if self.rest_order.is_empty() {
+            0
+        } else {
+            (self.heap.len() as u64)
+                .saturating_mul(self.rest_order.len() as u64)
+                .saturating_mul(std::mem::size_of::<Option<Value>>() as u64)
+        };
+        base.saturating_add(rest)
+    }
+
+    fn push(&mut self, entry: TopEntry) -> bool {
+        if self.need == 0 {
+            return false;
+        }
+        if self.heap.len() < self.need {
+            self.heap.push(entry);
+            self.sift_up(self.heap.len() - 1);
+            true
+        } else if cmp_top_entry(&entry, &self.heap[0], self.rest_order) == std::cmp::Ordering::Less
+        {
+            self.heap[0] = entry;
+            self.sift_down(0);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sift_up(&mut self, mut idx: usize) {
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if cmp_top_entry(&self.heap[idx], &self.heap[parent], self.rest_order)
+                == std::cmp::Ordering::Greater
+            {
+                self.heap.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn sift_down(&mut self, mut idx: usize) {
+        let len = self.heap.len();
+        loop {
+            let left = 2 * idx + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let largest = if right < len
+                && cmp_top_entry(&self.heap[right], &self.heap[left], self.rest_order)
+                    == std::cmp::Ordering::Greater
+            {
+                right
+            } else {
+                left
+            };
+            if cmp_top_entry(&self.heap[largest], &self.heap[idx], self.rest_order)
+                == std::cmp::Ordering::Greater
+            {
+                self.heap.swap(idx, largest);
+                idx = largest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn into_winners(mut self, offset: usize) -> Vec<(Option<f64>, usize)> {
+        let rest_order = self.rest_order;
+        self.heap.sort_by(|a, b| cmp_top_entry(a, b, rest_order));
+        if self.heap.len() <= offset {
+            return Vec::new();
+        }
+        self.heap
+            .into_iter()
+            .skip(offset)
+            .map(|e| (e.dist, e.ri))
+            .collect()
+    }
+}
+
+fn consider_row(
+    top: &mut TopNeed<'_>,
+    spec: &SpatialKnnJoinSpec,
+    right: &Table,
+    ri: usize,
+    dist_units: Option<f64>,
+    ctx: &Ctx,
+) -> Result<bool> {
+    match dist_units {
+        Some(d_u) if !top.can_beat_dist(d_u) => return Ok(false),
+        None if top.full_of_errors() && spec.rest_order.is_empty() => return Ok(false),
+        _ => {}
+    }
+    if !passes_post_filters(spec, right, ri, dist_units, ctx)? {
+        return Ok(false);
+    }
+    let rest = eval_rest_order(spec, right, ri, dist_units, ctx)?;
+    Ok(top.push(TopEntry {
+        dist: dist_units,
+        rest,
+        ri,
+    }))
 }
 
 /// Execute a per-row [`SpatialKnnJoinSpec`]: pack distinct right geometries into an
@@ -769,10 +920,14 @@ pub fn spatial_knn_join(
     };
     let model = config(ctx).distance;
     let op_vertices = ctx.geo.op_vertices();
+    let scratch = ctx.charge(0)?;
+    const GROUP_ENTRY_BYTES: u64 = (std::mem::size_of::<(Id, Vec<usize>)>() + 32) as u64;
 
     // 1. Group left rows by distinct geometry literal id (preserving first-seen order).
+    scratch.add((left.len() as u64).saturating_mul(std::mem::size_of::<usize>() as u64))?;
     let mut left_index: FxHashMap<Id, usize> = FxHashMap::default();
     let mut left_groups: Vec<(Id, Vec<usize>)> = Vec::new();
+    let mut charged_left_groups = 0usize;
     for i in 0..left.len() {
         if i.is_multiple_of(4096) {
             ctx.check()?;
@@ -782,14 +937,22 @@ pub fn spatial_knn_join(
             left_groups[idx].1.push(i);
         } else {
             let idx = left_groups.len();
+            if idx >= charged_left_groups {
+                let batch = 256usize.min(left.len().saturating_sub(idx)).max(1);
+                scratch.add((batch as u64).saturating_mul(GROUP_ENTRY_BYTES))?;
+                charged_left_groups = charged_left_groups.saturating_add(batch);
+            }
             left_index.insert(id, idx);
             left_groups.push((id, vec![i]));
         }
     }
+    drop(left_index);
 
     // 2. Group right rows by distinct geometry literal id and parse each once.
+    scratch.add((right.len() as u64).saturating_mul(std::mem::size_of::<usize>() as u64))?;
     let mut right_index: FxHashMap<Id, usize> = FxHashMap::default();
     let mut right_groups: Vec<(Id, Vec<usize>)> = Vec::new();
+    let mut charged_right_groups = 0usize;
     for i in 0..right.len() {
         if i.is_multiple_of(4096) {
             ctx.check()?;
@@ -799,11 +962,19 @@ pub fn spatial_knn_join(
             right_groups[idx].1.push(i);
         } else {
             let idx = right_groups.len();
+            if idx >= charged_right_groups {
+                let batch = 256usize.min(right.len().saturating_sub(idx)).max(1);
+                scratch.add((batch as u64).saturating_mul(GROUP_ENTRY_BYTES))?;
+                charged_right_groups = charged_right_groups.saturating_add(batch);
+            }
             right_index.insert(id, idx);
             right_groups.push((id, vec![i]));
         }
     }
+    drop(right_index);
 
+    scratch
+        .add((right_groups.len() as u64).saturating_mul(std::mem::size_of::<RightItem>() as u64))?;
     let mut placed: Vec<RightItem> = Vec::new();
     let mut unplaced: Vec<RightItem> = Vec::new();
     let mut error_right_rows: Vec<usize> = Vec::new();
@@ -838,10 +1009,14 @@ pub fn spatial_knn_join(
         }
     }
 
+    scratch.add(PackedTree::estimate_bytes(placed.len()))?;
     let tree = PackedTree::pack(placed.iter().map(|it| round_out(it.bbox84)));
 
     // Pre-parse distinct left geometries sequentially so any CRS / GML warnings and
     // memo charges run cleanly before parallel search.
+    scratch.add(
+        (left_groups.len() as u64).saturating_mul(std::mem::size_of::<Option<GeomRef>>() as u64),
+    )?;
     let mut left_geoms: Vec<Option<GeomRef>> = Vec::with_capacity(left_groups.len());
     for (i, (id, _)) in left_groups.iter().enumerate() {
         if i.is_multiple_of(1024) {
@@ -850,14 +1025,14 @@ pub fn spatial_knn_join(
         left_geoms.push(super::memo::by_id_checked(ctx, *id)?);
     }
 
-    let need = spec.offset.saturating_add(spec.limit);
+    let need = spec.offset.saturating_add(spec.limit).min(right.len());
     let total_candidates = AtomicU64::new(0);
     let total_refined = AtomicU64::new(0);
     let total_nodes = AtomicU64::new(0);
 
     // 3. Run one k-NN search per distinct left geometry in parallel.
     type KnnWinner = (Option<f64>, usize);
-    let per_group: Result<Vec<Vec<KnnWinner>>> = left_geoms
+    let per_group: Result<Vec<(Vec<KnnWinner>, Charge<'_>)>> = left_geoms
         .par_iter()
         .enumerate()
         .map(|(gi, q_opt)| {
@@ -867,26 +1042,30 @@ pub fn spatial_knn_join(
             let mut local_cands = 0u64;
             let mut local_refined = 0u64;
             let mut local_nodes = 0u64;
+            let wcharge = ctx.charge(0)?;
+            let mut top = TopNeed::new(need, &spec.rest_order);
 
-            let mut out: Vec<(Option<f64>, usize)> = Vec::new();
             let Some(q) = q_opt.as_ref().filter(|g| !g.empty) else {
                 if !spec.drop_errors {
                     for ri in 0..right.len() {
-                        if passes_post_filters(spec, right, ri, None, ctx)? {
-                            out.push((None, ri));
-                            if spec.rest_order.is_empty() && out.len() >= need {
-                                break;
-                            }
+                        if ri.is_multiple_of(256) {
+                            ctx.check()?;
+                        }
+                        if consider_row(&mut top, spec, right, ri, None, ctx)? {
+                            wcharge.cover(top.bytes_estimate(), 4096)?;
+                        }
+                        if top.full_of_errors() && spec.rest_order.is_empty() {
+                            break;
                         }
                     }
-                    sort_candidates(spec, right, &mut out, ctx)?;
-                    out.truncate(need);
                 }
-                return Ok(if out.len() > spec.offset {
-                    out.split_off(spec.offset)
-                } else {
-                    Vec::new()
-                });
+                let winners = top.into_winners(spec.offset);
+                drop(wcharge);
+                let wbytes = (winners.len() as u64)
+                    .saturating_mul(std::mem::size_of::<KnnWinner>() as u64)
+                    .saturating_add(std::mem::size_of::<Vec<KnnWinner>>() as u64);
+                let rcharge = ctx.charge(wbytes)?;
+                return Ok((winners, rcharge));
             };
 
             let q_geographic = q.crs.known().is_some_and(|c| c.is_geographic());
@@ -899,68 +1078,70 @@ pub fn spatial_knn_join(
                 let bound = QueryBound::of(q).unwrap();
                 let tree_ref = tree.as_ref().unwrap();
                 let tr = tree_ref.tree();
+                let mut steps = 0usize;
 
                 // Error rows sort first when `drop_errors` is false.
                 if !spec.drop_errors {
                     for &ri in &error_right_rows {
-                        if passes_post_filters(spec, right, ri, None, ctx)? {
-                            out.push((None, ri));
-                            if spec.rest_order.is_empty() && out.len() >= need {
-                                break;
-                            }
+                        steps += 1;
+                        if steps.is_multiple_of(256) {
+                            ctx.check()?;
+                        }
+                        if consider_row(&mut top, spec, right, ri, None, ctx)? {
+                            wcharge.cover(top.bytes_estimate(), 4096)?;
+                        }
+                        if top.full_of_errors() && spec.rest_order.is_empty() {
+                            break;
                         }
                     }
-                    if !(spec.rest_order.is_empty() && out.len() >= need) {
-                        for it in &unplaced {
+                    if !(top.full_of_errors() && spec.rest_order.is_empty()) {
+                        'unplaced: for it in &unplaced {
                             for &ri in &it.rows {
-                                if passes_post_filters(spec, right, ri, None, ctx)? {
-                                    out.push((None, ri));
-                                    if spec.rest_order.is_empty() && out.len() >= need {
-                                        break;
-                                    }
+                                steps += 1;
+                                if steps.is_multiple_of(256) {
+                                    ctx.check()?;
+                                }
+                                if consider_row(&mut top, spec, right, ri, None, ctx)? {
+                                    wcharge.cover(top.bytes_estimate(), 4096)?;
+                                }
+                                if top.full_of_errors() && spec.rest_order.is_empty() {
+                                    break 'unplaced;
                                 }
                             }
-                            if spec.rest_order.is_empty() && out.len() >= need {
-                                break;
-                            }
                         }
                     }
-                    if !(spec.rest_order.is_empty() && out.len() >= need)
+                    if !(top.full_of_errors() && spec.rest_order.is_empty())
                         && u64::from(q.vertices) + u64::from(max_placed_vertices) > op_vertices
                     {
-                        for it in &placed {
+                        'oversized: for it in &placed {
                             if u64::from(q.vertices) + u64::from(it.geom.vertices) > op_vertices {
                                 for &ri in &it.rows {
-                                    if passes_post_filters(spec, right, ri, None, ctx)? {
-                                        out.push((None, ri));
+                                    steps += 1;
+                                    if steps.is_multiple_of(256) {
+                                        ctx.check()?;
+                                    }
+                                    if consider_row(&mut top, spec, right, ri, None, ctx)? {
+                                        wcharge.cover(top.bytes_estimate(), 4096)?;
+                                    }
+                                    if top.full_of_errors() && spec.rest_order.is_empty() {
+                                        break 'oversized;
                                     }
                                 }
                             }
                         }
-                    }
-                    if out.len() >= need {
-                        sort_candidates(spec, right, &mut out, ctx)?;
-                        out.truncate(need);
-                        return Ok(if out.len() > spec.offset {
-                            out.split_off(spec.offset)
-                        } else {
-                            Vec::new()
-                        });
                     }
                 }
 
-                let rem_need = need.saturating_sub(out.len());
-                if rem_need > 0 {
+                if !top.full_of_errors() {
                     let mut pq: BinaryHeap<Reverse<(Key, usize)>> = BinaryHeap::new();
                     let root = tr.root();
                     pq.push(Reverse((Key(bound.of_box(tr.bbox(root))), root)));
-                    let mut best: BinaryHeap<Key> = BinaryHeap::new();
-                    let mut hits: Vec<(Option<f64>, usize)> = Vec::new();
-                    let mut steps = 0usize;
+                    let pq_entry_bytes = std::mem::size_of::<Reverse<(Key, usize)>>() as u64;
+                    let mut charged_pq_cap = 0usize;
 
                     while let Some(Reverse((Key(lb_m), pos))) = pq.pop() {
                         steps += 1;
-                        if steps.is_multiple_of(512) {
+                        if steps.is_multiple_of(256) {
                             ctx.check()?;
                         }
                         if let Some((lim, incl)) = spec.max_metres
@@ -968,10 +1149,14 @@ pub fn spatial_knn_join(
                         {
                             break;
                         }
-                        if best.len() >= rem_need {
-                            let cutoff_m = best.peek().unwrap().0 * spec.metres_per_unit;
-                            if lb_m > cutoff_m {
-                                break;
+                        match top.cutoff() {
+                            Cutoff::Open => {}
+                            Cutoff::ErrorOnly => break,
+                            Cutoff::Finite(worst_u) => {
+                                let cutoff_m = worst_u * spec.metres_per_unit;
+                                if lb_m > cutoff_m {
+                                    break;
+                                }
                             }
                         }
                         if tr.is_item(pos) {
@@ -990,26 +1175,32 @@ pub fn spatial_knn_join(
                                 continue;
                             }
                             let d_u = d_m / spec.metres_per_unit;
-                            if best.len() >= rem_need && d_u > best.peek().unwrap().0 {
+                            if !top.can_beat_dist(d_u) {
                                 continue;
                             }
                             for &ri in &it.rows {
-                                if passes_post_filters(spec, right, ri, Some(d_u), ctx)? {
-                                    hits.push((Some(d_u), ri));
-                                    if best.len() < rem_need {
-                                        best.push(Key(d_u));
-                                    } else if d_u < best.peek().unwrap().0 {
-                                        best.pop();
-                                        best.push(Key(d_u));
-                                    }
+                                steps += 1;
+                                if steps.is_multiple_of(256) {
+                                    ctx.check()?;
+                                }
+                                if consider_row(&mut top, spec, right, ri, Some(d_u), ctx)? {
+                                    let pq_bytes =
+                                        (pq.capacity() as u64).saturating_mul(pq_entry_bytes);
+                                    wcharge.cover(
+                                        top.bytes_estimate().saturating_add(pq_bytes),
+                                        4096,
+                                    )?;
+                                }
+                                if !top.can_beat_dist(d_u) {
+                                    break;
                                 }
                             }
                         } else {
                             local_nodes += 1;
-                            let cutoff_m = if best.len() >= rem_need {
-                                Some(best.peek().unwrap().0 * spec.metres_per_unit)
-                            } else {
-                                None
+                            let cutoff_m = match top.cutoff() {
+                                Cutoff::Open => None,
+                                Cutoff::ErrorOnly => break,
+                                Cutoff::Finite(worst_u) => Some(worst_u * spec.metres_per_unit),
                             };
                             for ch in tr.children(pos) {
                                 let clb = bound.of_box(tr.bbox(ch));
@@ -1025,42 +1216,80 @@ pub fn spatial_knn_join(
                                 }
                                 pq.push(Reverse((Key(clb), ch)));
                             }
+                            if pq.capacity() > charged_pq_cap {
+                                charged_pq_cap = pq.capacity();
+                                let pq_bytes =
+                                    (charged_pq_cap as u64).saturating_mul(pq_entry_bytes);
+                                wcharge
+                                    .cover(top.bytes_estimate().saturating_add(pq_bytes), 4096)?;
+                            }
                         }
                     }
-                    out.extend(hits);
                 }
             } else {
                 // Non-geographic left geometry or mixed projected CRS with right-first:
-                // exact linear evaluation over right items.
+                // exact linear evaluation over right items with bounded `TopNeed` and
+                // periodic cancellation/budget checks.
+                let mut steps = 0usize;
                 if !spec.drop_errors {
                     for &ri in &error_right_rows {
-                        if passes_post_filters(spec, right, ri, None, ctx)? {
-                            out.push((None, ri));
+                        steps += 1;
+                        if steps.is_multiple_of(256) {
+                            ctx.check()?;
+                        }
+                        if consider_row(&mut top, spec, right, ri, None, ctx)? {
+                            wcharge.cover(top.bytes_estimate(), 4096)?;
+                        }
+                        if top.full_of_errors() && spec.rest_order.is_empty() {
+                            break;
                         }
                     }
                 }
-                for it in placed.iter().chain(unplaced.iter()) {
-                    local_cands += 1;
-                    local_refined += 1;
-                    match exact_dist_m(q, &it.geom, spec.left_first, model, op_vertices) {
-                        Some(d_m) => {
-                            if let Some((lim, incl)) = spec.max_metres
-                                && !(d_m < lim || (incl && d_m == lim))
-                            {
-                                continue;
-                            }
-                            let d_u = d_m / spec.metres_per_unit;
-                            for &ri in &it.rows {
-                                if passes_post_filters(spec, right, ri, Some(d_u), ctx)? {
-                                    out.push((Some(d_u), ri));
+                if !(top.full_of_errors() && spec.rest_order.is_empty()) {
+                    'linear: for it in placed.iter().chain(unplaced.iter()) {
+                        steps += 1;
+                        if steps.is_multiple_of(256) {
+                            ctx.check()?;
+                        }
+                        local_cands += 1;
+                        local_refined += 1;
+                        match exact_dist_m(q, &it.geom, spec.left_first, model, op_vertices) {
+                            Some(d_m) => {
+                                if let Some((lim, incl)) = spec.max_metres
+                                    && !(d_m < lim || (incl && d_m == lim))
+                                {
+                                    continue;
+                                }
+                                let d_u = d_m / spec.metres_per_unit;
+                                if !top.can_beat_dist(d_u) {
+                                    continue;
+                                }
+                                for &ri in &it.rows {
+                                    steps += 1;
+                                    if steps.is_multiple_of(256) {
+                                        ctx.check()?;
+                                    }
+                                    if consider_row(&mut top, spec, right, ri, Some(d_u), ctx)? {
+                                        wcharge.cover(top.bytes_estimate(), 4096)?;
+                                    }
+                                    if !top.can_beat_dist(d_u) {
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        None => {
-                            if !spec.drop_errors {
-                                for &ri in &it.rows {
-                                    if passes_post_filters(spec, right, ri, None, ctx)? {
-                                        out.push((None, ri));
+                            None => {
+                                if !spec.drop_errors {
+                                    for &ri in &it.rows {
+                                        steps += 1;
+                                        if steps.is_multiple_of(256) {
+                                            ctx.check()?;
+                                        }
+                                        if consider_row(&mut top, spec, right, ri, None, ctx)? {
+                                            wcharge.cover(top.bytes_estimate(), 4096)?;
+                                        }
+                                        if top.full_of_errors() && spec.rest_order.is_empty() {
+                                            break 'linear;
+                                        }
                                     }
                                 }
                             }
@@ -1069,16 +1298,16 @@ pub fn spatial_knn_join(
                 }
             }
 
-            sort_candidates(spec, right, &mut out, ctx)?;
-            out.truncate(need);
+            let winners = top.into_winners(spec.offset);
+            drop(wcharge);
             total_candidates.fetch_add(local_cands, Ordering::Relaxed);
             total_refined.fetch_add(local_refined, Ordering::Relaxed);
             total_nodes.fetch_add(local_nodes, Ordering::Relaxed);
-            Ok(if out.len() > spec.offset {
-                out.split_off(spec.offset)
-            } else {
-                Vec::new()
-            })
+            let wbytes = (winners.len() as u64)
+                .saturating_mul(std::mem::size_of::<KnnWinner>() as u64)
+                .saturating_add(std::mem::size_of::<Vec<KnnWinner>>() as u64);
+            let rcharge = ctx.charge(wbytes)?;
+            Ok((winners, rcharge))
         })
         .collect();
 
@@ -1088,7 +1317,7 @@ pub fn spatial_knn_join(
     let total_rows: usize = left_groups
         .iter()
         .zip(&per_group)
-        .map(|((_, lrows), winners)| lrows.len().saturating_mul(winners.len()))
+        .map(|((_, lrows), (winners, _))| lrows.len().saturating_mul(winners.len()))
         .sum();
     ctx.check_rows(total_rows)?;
     ctx.check_output(total_rows, vars.len())?;
@@ -1127,7 +1356,8 @@ pub fn spatial_knn_join(
     let mut out = Table::new(vars.to_vec());
     let mut row = vec![Id::UNDEF; vars.len()];
     let mut interned_dists: Vec<Id> = Vec::new();
-    for ((_, lrows), winners) in left_groups.iter().zip(&per_group) {
+    let mut emitted = 0usize;
+    for ((_, lrows), (winners, _)) in left_groups.iter().zip(&per_group) {
         if winners.is_empty() {
             continue;
         }
@@ -1142,6 +1372,10 @@ pub fn spatial_knn_join(
         }
         for &li in lrows {
             for (wi, &(_, ri)) in winners.iter().enumerate() {
+                emitted += 1;
+                if emitted.is_multiple_of(1024) {
+                    ctx.check()?;
+                }
                 for (dst, src) in row.iter_mut().zip(&srcs) {
                     *dst = match *src {
                         ColSrc::Left(lc) => left.cols[lc][li],
