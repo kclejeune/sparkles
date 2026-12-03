@@ -945,6 +945,29 @@ fn whole_inner(
     let only_counts = keys.is_empty()
         && hashable(ctx, aggs)
         && aggs.iter().all(|(_, a)| a.expr.is_none() && !a.distinct);
+    if only_counts {
+        ctx.check()?;
+        if eager {
+            ctx.check_output(1, aggs.len())?;
+        } else {
+            ctx.check_rows(1)?;
+        }
+        let vars: Vec<VarId> = aggs.iter().map(|(v, _)| *v).collect();
+        let mut out = Table::new(vars);
+        if !aggs.is_empty() {
+            let count = match i64::try_from(table.len).ok().and_then(Id::from_i64) {
+                Some(id) => id,
+                None => ctx.try_intern_value(&super::super::value::Value::Integer(
+                    (table.len as i64).into(),
+                ))?,
+            };
+            for col in &mut out.cols {
+                col.push(count);
+            }
+        }
+        out.len = 1;
+        return Ok((out, false));
+    }
     if eager
         && !only_counts
         && table.len >= super::par::PAR_GROUP_THRESHOLD

@@ -893,11 +893,22 @@ impl Merge {
                 let covered = li + lk[li..].partition_point(|k| *k <= last);
                 let end = covered.min(li.saturating_add(cap - passed));
                 if end > li {
-                    let _scratch = ctx.charge((end - li) as u64 * 5 + 64)?;
-                    let first = kernel::bounds(ctx, &lk[li..end], &rk[ri..])?;
                     // Which left rows pass, decided without a branch per row, since
-                    // interleaved keys make the outcome unpredictable.
-                    let keep = kernel::filter(&lk[li..end], &rk[ri..], &first, keep_matched);
+                    // interleaved keys make the outcome unpredictable. MINUS / anti-join
+                    // writes the 1-byte mask directly without an intermediate lower-bound
+                    // buffer.
+                    let (keep, next_ri) = if keep_matched {
+                        let _scratch = ctx.charge((end - li) as u64 * 5 + 64)?;
+                        let first = kernel::bounds(ctx, &lk[li..end], &rk[ri..])?;
+                        let keep = kernel::filter(&lk[li..end], &rk[ri..], &first, true);
+                        let next_ri = first[first.len() - 1] as usize;
+                        (keep, next_ri)
+                    } else {
+                        let _scratch = ctx.charge((end - li) as u64 + 64)?;
+                        let keep = kernel::anti_keep(ctx, &lk[li..end], &rk[ri..])?;
+                        let next_ri = rk[ri..].partition_point(|k| *k < lk[end - 1]);
+                        (keep, next_ri)
+                    };
                     let n = keep.iter().filter(|&&k| k).count();
                     if let Some(out) = out.as_deref_mut() {
                         for (column, &(l, _)) in out.table.cols.iter_mut().zip(&self.columns) {
@@ -908,7 +919,7 @@ impl Merge {
                     }
                     passed += n;
                     // Later left keys are not less than the last one decided here.
-                    ri += first[first.len() - 1] as usize;
+                    ri += next_ri;
                     li = end;
                 }
                 if li == covered && covered < lk.len() {

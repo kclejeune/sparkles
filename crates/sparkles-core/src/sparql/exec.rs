@@ -2269,8 +2269,12 @@ fn metadata_counts(c: &super::stats::Counts, vars: &[VarId], naggs: usize) -> Ta
         .iter()
         .map(|&(_, n)| Id::from_i64(n as i64).unwrap_or(Id::UNDEF))
         .collect();
-    for a in 0..naggs {
-        t.cols[1 + a] = cnt.clone();
+    if naggs == 1 {
+        t.cols[1] = cnt;
+    } else {
+        for a in 0..naggs {
+            t.cols[1 + a] = cnt.clone();
+        }
     }
     t.len = c.counts.len();
     t
@@ -2287,8 +2291,12 @@ fn group_count_scan(ctx: &Ctx, spec: &ScanSpec, vars: &[VarId], naggs: usize) ->
         .collect();
     t.len = keys.len();
     t.cols[0] = keys;
-    for a in 0..naggs {
-        t.cols[1 + a] = cnt.clone();
+    if naggs == 1 {
+        t.cols[1] = cnt;
+    } else {
+        for a in 0..naggs {
+            t.cols[1 + a] = cnt.clone();
+        }
     }
     Ok(t)
 }
@@ -4880,6 +4888,11 @@ fn materialize(l: &Table, r: &Table, lay: &JoinLayout, li: &[u32], rj: &[u32]) -
 }
 
 fn has_undef(t: &Table, c: usize) -> bool {
+    // `Id::UNDEF` is `Id(0)`, the minimum id value, so a sorted column holds one iff its
+    // first row is unbound.
+    if sorted_on(t, c) {
+        return t.cols[c].first().is_some_and(|v| v.is_undef());
+    }
     t.cols[c].iter().any(|v| v.is_undef())
 }
 
@@ -6099,12 +6112,11 @@ fn minus(ctx: &Ctx, l: &Table, r: &Table, note: &mut Option<String>) -> Result<T
     kept_rows(ctx, l, &keep)
 }
 
-/// Which ids of the sorted column `a` are not in the sorted column `b`: a left row is
-/// kept when the first right id not less than its own differs.
+/// Which ids of the sorted column `a` are not in the sorted column `b`, computed in one
+/// branch-free pass without materializing an intermediate lower-bound buffer.
 fn merge_anti_join(ctx: &Ctx, a: &[Id], b: &[Id]) -> Result<Vec<bool>> {
-    let _bounds = ctx.charge(a.len() as u64 * 4 + 64)?;
-    let first = merge::bounds(ctx, a, b)?;
-    Ok(merge::filter(a, b, &first, false))
+    let _keep = ctx.charge(a.len() as u64 + 64)?;
+    merge::anti_keep(ctx, a, b)
 }
 
 // ------------------------------------------------------------ expressions ------
@@ -8686,6 +8698,47 @@ fn order_by_rows(
     limit: Option<usize>,
     report: &mut ExprReport,
 ) -> Result<Table> {
+    // Fast path for a single inline-integer variable key (such as grouped counts): sort
+    // directly on unpacked 60-bit signed integers without allocating `Option<Value>` keys
+    // or invoking Rayon on small tables.
+    if let [(Expr::Var(v), asc)] = keys
+        && let Some(c) = t.vars.iter().rposition(|var| var == v)
+        && t.cols[c].iter().all(|id| id.tag() == crate::id::Tag::Int)
+    {
+        ctx.check()?;
+        if matches!(limit, Some(0)) {
+            return Ok(Table::new(t.vars));
+        }
+        if t.len() <= 1 {
+            return Ok(t);
+        }
+        let _sort_charge = ctx.charge(
+            (t.len() as u64)
+                .saturating_mul(8)
+                .saturating_add(t.mem_bytes())
+                .saturating_add(256),
+        )?;
+        let col = &t.cols[c];
+        let asc = *asc;
+        let cmp = |&a: &usize, &b: &usize| {
+            let o = col[a].as_i64().cmp(&col[b].as_i64());
+            let o = if asc { o } else { o.reverse() };
+            o.then_with(|| a.cmp(&b))
+        };
+        let mut idx: Vec<usize> = (0..t.len()).collect();
+        match limit {
+            Some(k) if k < idx.len() => {
+                idx.select_nth_unstable_by(k - 1, cmp);
+                idx.truncate(k);
+                idx.sort_by(cmp);
+            }
+            _ if idx.len() <= PAR_THRESHOLD => idx.sort_by(cmp),
+            _ => idx.par_sort_by(cmp),
+        }
+        ctx.check()?;
+        ctx.check_output(idx.len(), t.width())?;
+        return Ok(t.take_rows(&idx));
+    }
     // the sort's positions and the sorted copy of the table
     let _sort_charge = ctx.charge(
         (t.len() as u64)
@@ -11008,6 +11061,9 @@ impl Graph<'_> {
         let Some((p, rev)) = self.spec.simple else {
             return true;
         };
+        if reached < WALK_WHOLE_PER_BLOCK {
+            return false;
+        }
         let perm = if forward != rev { Perm::Pso } else { Perm::Pos };
         let idx = self.ctx.snap.perm(perm);
         if !idx.segmented() {
@@ -11055,10 +11111,10 @@ impl Graph<'_> {
         grown: &mut Growth<'_>,
     ) -> Result<()> {
         let perm = if forward != rev { Perm::Pso } else { Perm::Pos };
-        let rows = self.ctx.snap.estimate(perm, &[p]);
         if !self.ctx.opt.batched_paths
             || frontier.len() < 64
-            || (frontier.len() as u64).saturating_mul(SWEEP_RATIO) < rows
+            || (frontier.len() as u64).saturating_mul(SWEEP_RATIO)
+                < self.ctx.snap.estimate(perm, &[p])
         {
             for (i, &x) in frontier.iter().enumerate() {
                 self.seek(p, rev, x, forward, out, grown)?;
@@ -11249,6 +11305,7 @@ impl Graph<'_> {
             seen.insert(start);
         }
         let mut frontier = vec![start];
+        let mut next = Vec::new();
         let mut depth = 0;
         let mut found = Vec::new();
         let mut found_charged = 0usize;
@@ -11259,8 +11316,10 @@ impl Graph<'_> {
             if !whole {
                 whole = self.read_walk_whole(forward, seen.len());
             }
-            let mut next = Vec::new();
-            frontier.sort_unstable();
+            next.clear();
+            if frontier.len() > 1 {
+                frontier.sort_unstable();
+            }
             found.clear();
             self.expand(&frontier, forward, &mut found)?;
             for &y in &found {
@@ -11280,7 +11339,7 @@ impl Graph<'_> {
             if self.spec.max_one && depth >= 1 {
                 break;
             }
-            frontier = next;
+            std::mem::swap(&mut frontier, &mut next);
             self.ctx.check_output_rows(out.len())?;
             if out.len() >= checked_rows.saturating_mul(2).max(1024) {
                 self.ctx.check_output_bytes(out.len(), 1)?;
@@ -11578,24 +11637,26 @@ fn path_graph(
     out: &mut Table,
 ) -> Result<()> {
     let (ctx, spec) = (g.ctx, g.spec);
+    let _ = pvars;
     let push = |s: u64, o: u64, out: &mut Table| {
-        let mut row = Vec::with_capacity(pvars.len());
-        if let Some(v) = sv {
-            let _ = v;
-            row.push(Id(s));
-        }
-        if let Some(v) = ov
-            && Some(v) != sv
-        {
-            row.push(Id(o));
-        }
         if sv.is_some() && sv == ov && s != o {
             return;
         }
-        if let Some(g) = gid {
-            row.push(g);
+        let mut row = [Id::UNDEF; 3];
+        let mut len = 0;
+        if sv.is_some() {
+            row[len] = Id(s);
+            len += 1;
         }
-        out.push_row(&row);
+        if ov.is_some() && ov != sv {
+            row[len] = Id(o);
+            len += 1;
+        }
+        if let Some(g) = gid {
+            row[len] = g;
+            len += 1;
+        }
+        out.push_row(&row[..len]);
     };
     match (&spec.subj, &spec.obj) {
         (PathEnd::Const(s), PathEnd::Const(o)) => {
@@ -11604,10 +11665,22 @@ fn path_graph(
                 push(s.0, o.0, out);
             }
         }
+        (PathEnd::Const(s), PathEnd::Var(_)) if gid.is_none() => {
+            let reached = g.reach(s.0, true)?;
+            out.cols[0].reserve(reached.len());
+            out.cols[0].extend(reached.into_iter().map(Id));
+            out.len = out.cols[0].len();
+        }
         (PathEnd::Const(s), PathEnd::Var(_)) => {
             for o in g.reach(s.0, true)? {
                 push(s.0, o, out);
             }
+        }
+        (PathEnd::Var(_), PathEnd::Const(o)) if gid.is_none() => {
+            let reached = g.reach(o.0, false)?;
+            out.cols[0].reserve(reached.len());
+            out.cols[0].extend(reached.into_iter().map(Id));
+            out.len = out.cols[0].len();
         }
         (PathEnd::Var(_), PathEnd::Const(o)) => {
             for s in g.reach(o.0, false)? {
@@ -11858,17 +11931,21 @@ impl PathWalk {
                 if sv.is_some() && sv == ov && s != o {
                     return;
                 }
-                let mut row = Vec::with_capacity(pvars.len());
+                let mut row = [Id::UNDEF; 3];
+                let mut len = 0;
                 if sv.is_some() {
-                    row.push(Id(s));
+                    row[len] = Id(s);
+                    len += 1;
                 }
                 if ov.is_some() && ov != sv {
-                    row.push(Id(o));
+                    row[len] = Id(o);
+                    len += 1;
                 }
                 if let Some(g) = gid {
-                    row.push(g);
+                    row[len] = g;
+                    len += 1;
                 }
-                out.push_row(&row);
+                out.push_row(&row[..len]);
             };
             match (&spec.subj, &spec.obj) {
                 (PathEnd::Const(s), PathEnd::Const(o)) => {
@@ -19241,5 +19318,46 @@ mod map_batch_tests {
         });
         assert!(matches!(result, Err(crate::Error::Cancelled)));
         assert_eq!(visited.load(Ordering::Relaxed), BATCH_SAMPLE_ROWS + 1024);
+    }
+
+    #[test]
+    fn order_by_rows_inline_int_fast_path_handles_signs_ties_limit_and_undef_fallback() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let k = ctx.var("k");
+        let c = ctx.var("c");
+        let mut t = Table::new(vec![k, c]);
+        for (i, val) in [10i64, -5, 0, 10, -100, 42].into_iter().enumerate() {
+            t.push_row(&[Id::from_i64(i as i64).unwrap(), Id::from_i64(val).unwrap()]);
+        }
+        let mut report = ExprReport::default();
+        let desc =
+            order_by_rows(&ctx, t.clone(), &[(Expr::Var(c), false)], None, &mut report).unwrap();
+        let desc_vals: Vec<(i64, i64)> = (0..desc.len)
+            .map(|i| (desc.cols[0][i].as_i64(), desc.cols[1][i].as_i64()))
+            .collect();
+        assert_eq!(
+            desc_vals,
+            vec![(5, 42), (0, 10), (3, 10), (2, 0), (1, -5), (4, -100)]
+        );
+
+        let top3 = order_by_rows(
+            &ctx,
+            t.clone(),
+            &[(Expr::Var(c), true)],
+            Some(3),
+            &mut report,
+        )
+        .unwrap();
+        let top3_vals: Vec<(i64, i64)> = (0..top3.len)
+            .map(|i| (top3.cols[0][i].as_i64(), top3.cols[1][i].as_i64()))
+            .collect();
+        assert_eq!(top3_vals, vec![(4, -100), (1, -5), (2, 0)]);
+
+        // Adding an UNDEF forces fallback to general order_cmp where UNDEF sorts first in ASC.
+        t.push_row(&[Id::from_i64(6).unwrap(), Id::UNDEF]);
+        let asc_undef = order_by_rows(&ctx, t, &[(Expr::Var(c), true)], None, &mut report).unwrap();
+        assert!(asc_undef.cols[1][0].is_undef());
+        assert_eq!(asc_undef.cols[1][1].as_i64(), -100);
     }
 }
