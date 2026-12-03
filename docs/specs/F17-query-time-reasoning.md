@@ -441,8 +441,8 @@ covers Datalog over triples.
 | `crates/sparkles-reasoner/src/tables.rs` (new) | The table cache, keys and dependency cones. |
 | `crates/sparkles-core/src/sparql/` | A hook for a reasoning provider, `QueryOptions::reasoning`, the `Derive` operator and its EXPLAIN node, the cost comparison. `QueryOptions` carries an `Arc<dyn ReasoningProvider>` that the reasoner implements, as it carries the per-query extension registry of P03 (`QueryOptions::extensions`), so `sparkles-core` does not depend on `sparkles-reasoner`. |
 | `crates/sparkles/src/reasoning/` | The query-time setting, its storage in `reasoning.json` and the library API. |
-| `crates/sparkles-server/src/reasoning.rs`, `http.rs`, `mcp/tools.rs` | `/$/reason/{ds}/query`, the `reasoning` parameter values, the `Sparkles-Reasoning` header, the MCP tool argument. |
-| `crates/sparkles-server/src/fuseki_config/` | The `ja:InfModel` mapping. |
+| `crates/sparkles-runtime/src/reasoning.rs`, `http.rs`, `mcp/tools.rs` | `/$/reason/{ds}/query`, the `reasoning` parameter values, the `Sparkles-Reasoning` header, the MCP tool argument. |
+| `crates/sparkles-runtime/src/fuseki_config/` | The `ja:InfModel` mapping. |
 | `ui/src/routes/query/+page.svelte` | The reasoning selector and the derivation summary. |
 
 ## 11. Phases

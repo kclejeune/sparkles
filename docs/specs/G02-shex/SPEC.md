@@ -1503,7 +1503,7 @@ gets `409`, because carol does not conform. After carol is fixed, it gets `200`.
     `store.rs` (guard slots, `scan`, `count`, `term`, blank-node labels), `index.rs`
     (`Perm`), `id.rs` (tags), `vocab.rs` (`prefix_range`), `error.rs` (`BudgetKind`),
     `sparql/expr.rs` (`compile_regex`, `lang_matches`);
-  * `crates/sparkles-server/src/{http.rs,shacl.rs,main.rs,auth/routes.rs,ratelimit.rs,obs.rs,outbound.rs}`;
+  * `crates/sparkles-runtime/src/{http.rs,shacl.rs,auth/routes.rs,ratelimit.rs,obs.rs,outbound.rs}` and `crates/sparkles-server/src/main.rs`;
   * `ui/src/lib/api.ts`, `ui/src/routes/datasets/[name]/+page.svelte` (the SHACL panel);
   * `scripts/gen-data.py`, `mise.toml` (`bench:shacl`, `bench:shacl-write`);
   * `docs/API.md` (SHACL validation, write-time validation), `docs/BENCHMARKS.md` (SHACL

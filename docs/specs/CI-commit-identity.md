@@ -738,7 +738,7 @@ while `sparkles serve` holds the lock → succeeds and lists seqs 1, 0.
   `crates/sparkles/src/dataset.rs`, `crates/sparkles-core/src/sparql/update.rs`
   (`UpdateStats`, per-op counting), `crates/sparkles-core/src/builder.rs` (`IndexMeta`,
   `now_rfc3339`), `crates/sparkles-reasoner/src/lib.rs` (reason/clear transactions),
-  `crates/sparkles-server/src/{http.rs,main.rs,state.rs}` (current update/GSP/upload
+  `crates/sparkles-runtime/src/{http.rs,state.rs}` and `crates/sparkles-server/src/main.rs` (current update/GSP/upload
   responses, CORS, CLI), `ui/src/lib/api.ts`, `ui/src/routes/query/+page.svelte`,
   `ui/src/routes/datasets/[name]/+page.svelte`, workspace `Cargo.toml` (existing `uuid`
   v4, `sha2`, `flate2`).

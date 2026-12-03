@@ -91,7 +91,7 @@ The first phase is built. `sparkles mcp --profile NAME` and `--tools a,b`, and
 `serve --mcp-profile` and `--mcp-tools`, narrow the tools a session sees. `sparkles mcp`
 also accepts the `--mcp-` spellings.
 
-* The profiles are defined once, in `crates/sparkles-server/src/mcp/profiles.rs`. They are
+* The profiles are defined once, in `crates/sparkles-mcp/src/mcp/profiles.rs`. They are
   `all`, the default, `explore` for discovery, querying and search, `memory` for the
   agent-memory tools, and `admin` for updates, branches, validation and reviews. A unit
   test fails when a tool of the build belongs to no profile.

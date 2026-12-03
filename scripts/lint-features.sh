@@ -65,6 +65,9 @@ run "sparkles-mapping [mapping-parquet]" -p sparkles-mapping --all-targets --fea
 run "sparkles [no features]" -p sparkles --all-targets
 run "sparkles [ontology]" -p sparkles --all-targets --features ontology
 run "sparkles-fmt [no features]" -p sparkles-fmt --all-targets
+run "sparkles-lsp [no features]" -p sparkles-lsp --all-targets
+run "sparkles-runtime [no features]" -p sparkles-runtime --all-targets
+run "sparkles-mcp [no features]" -p sparkles-mcp --all-targets
 # the Rust client without its blocking facade
 run "sparkles-client [no features]" -p sparkles-client --all-targets
 # the library without a repository backend (its tests need the `fs` one)

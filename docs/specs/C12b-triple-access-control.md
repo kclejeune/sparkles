@@ -445,7 +445,7 @@ class) and `docs` (class `ex:Doc` with `?s ex:owner ?user`). Users `tadmin` (adm
 - **Sparkles repository:** `crates/sparkles-core/src/access.rs`, `store.rs` (`Delta`,
   `Snapshot`, `WriteTxn`), `sparql/` (`mod.rs`, `stats.rs`, `cache.rs`, `update.rs`,
   `rdfs.rs`), `text/search.rs`, `geo/index.rs`, `vector/search.rs`, `store/diff.rs`,
-  `store/changes.rs`, `schema.rs`, and `crates/sparkles-server/src/auth/`; the specs
+  `store/changes.rs`, `schema.rs`, and `crates/sparkles-runtime/src/auth/`; the specs
   C09, C12, C15, C16 and F06.
 - **Apache Jena `jena-permissions`** (Apache-2.0), retired after 5.6.0. Source read at the
   `jena-5.6.0` release: `SecurityEvaluator` (the CRUD actions, graph-level and

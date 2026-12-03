@@ -40,7 +40,7 @@ The design depends on these parts of Sparkles:
   `sparkles::guard`, `sparkles::geo`, `sparkles::text` and `sparkles::vector`;
 * the crates `sparkles-backup`, `sparkles-reasoner`, `sparkles-shacl`, `sparkles-shex`,
   `sparkles-graphql` and `sparkles-fmt`;
-* the server's registry and task system in `crates/sparkles-server/src/state.rs`, and
+* the server's registry and task system in `crates/sparkles-runtime/src/state.rs`, and
   the handlers in `http.rs`, `http/`, `backup/`, `reasoning.rs`, `rdfs.rs`,
   `write_validation.rs`, `clone.rs`, `geo.rs`, `vector.rs` and `compaction.rs`;
 * the route coverage test in `crates/sparkles-server/src/openapi/tests.rs` and the

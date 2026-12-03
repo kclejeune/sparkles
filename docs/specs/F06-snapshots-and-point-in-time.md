@@ -1054,10 +1054,10 @@ Setup: `sparkles serve --data /tmp/s`, a fresh persistent dataset `ds`, and
   * `crates/sparkles-schema/src/lib.rs`: `snapshot_identity`;
   * `crates/sparkles-core/src/error.rs`;
   * `crates/sparkles/src/dataset.rs`: the public API list;
-  * `crates/sparkles-server/src/http.rs`: routes, `ApiError` mapping, `query_endpoint`,
+  * `crates/sparkles-runtime/src/http.rs`: routes, `ApiError` mapping, `query_endpoint`,
     `gsp` GET, `with_commit`, `list_commits` / `get_commit`, `query_options`,
     `with_inferences`, read-only checks;
-  * `crates/sparkles-server/src/reasoning.rs`: `freshness`, `inferences_header`;
+  * `crates/sparkles-runtime/src/reasoning.rs`: `freshness`, `inferences_header`;
   * `crates/sparkles-server/src/main.rs`: CLI subcommands and `serve` flags;
   * `docs/API.md`: the protocol, Commits, Full-text search, Vector similarity, Errors
     and Budgets sections;

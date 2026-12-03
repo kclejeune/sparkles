@@ -43,7 +43,11 @@ between commits without a migration path.
 |---|---|---|
 | `crates/sparkles-core` | Engine: IDs, vocabulary, indexes, bulk builder, MVCC store, WAL, SPARQL and RDF I/O | jena-core, jena-arq, jena-tdb2 |
 | `crates/sparkles` | Application library: `Dataset`, `Catalog`, admin handles and query builder | jena-querybuilder, in-process RDFConnection |
-| `crates/sparkles-server` | HTTP server, MCP server and `sparkles` CLI | jena-fuseki2, jena-cmds |
+| `crates/sparkles-server` | `sparkles` CLI, web UI embedding and full HTTP router assembly | jena-fuseki2, jena-cmds |
+| `crates/sparkles-runtime` | Core HTTP/SPARQL server runtime, auth, replication, backup, settings and observability | jena-fuseki2 |
+| `crates/sparkles-mcp` | MCP server, document ingestion, GraphRAG, natural-language Ask, Explain and memory CLI | — |
+| `crates/sparkles-openapi` | OpenAPI 3.1 document builder, schemas and YAML emitter | — |
+| `crates/sparkles-lsp` | Formatter CLI (`sparkles fmt`), linter CLI (`sparkles lint`) and language server (`sparkles lsp`) | — |
 | `crates/sparkles-alloc` | mimalloc global allocator for the server, bindings and memory examples | — |
 | `crates/sparkles-budget` | Cooperative cancellation, deadlines and query memory/work budgets | — |
 | `crates/sparkles-reasoner` | RDFS, OWL 2 RL and Jena rules via semi-naive forward chaining and demand derivation | jena-core `reasoner` |
@@ -1819,16 +1823,18 @@ discovered target entrypoint changes. The second derivation (`sparkles-deps-foun
 upstream and independent workspace crates that do not depend on `sparkles-core`
 (`sparkles-budget`, `sparkles-alloc`, `sparkles-shaclc`, `sparkles-ontology`,
 `sparkles-owl`, `sparkles-geometry`, `sparkles-text`, `sparkles-graph`, `sparkles-fmt`,
-`sparkles-modelstore`, `sparkles-embed`, `sparkles-office`, `sparkles-memory-import` and
-`sparkles-client`). The third derivation (`sparkles-deps-engine`, `passthru.depsEngine`)
+`sparkles-modelstore`, `sparkles-embed`, `sparkles-office`, `sparkles-memory-import`,
+`sparkles-client`, `sparkles-openapi` and `sparkles-lsp`). The third derivation (`sparkles-deps-engine`, `passthru.depsEngine`)
 overlays and compiles `sparkles-core`, its satellite crates (`sparkles-mapping`,
 `sparkles-schema`, `sparkles-incremental`, `sparkles-backup`, `sparkles-graphql`,
 `sparkles-shacl`, `sparkles-shex`, `sparkles-reasoner`) and the `sparkles` facade while
-keeping `sparkles-server` stubbed. The fourth derivation (`sparkles-cli`) overlays
-`crates/sparkles-server`, compiles only `sparkles-server` and links the binary.
-Source-content edits inside `crates/sparkles-server` that preserve workspace metadata
+keeping `sparkles-runtime`, `sparkles-mcp` and `sparkles-server` stubbed. The fourth
+derivation (`sparkles-cli`) overlays `crates/sparkles-runtime`, `crates/sparkles-mcp`
+and `crates/sparkles-server`, compiles them and links the binary.
+Source-content edits inside the server crates that preserve workspace metadata
 therefore reuse the first three layers, and source-content edits inside `sparkles-core`
-or a satellite reuse the third-party and foundation layers (including `sparkles-owl`).
+or a satellite reuse the third-party and foundation layers (including `sparkles-owl`,
+`sparkles-openapi` and `sparkles-lsp`).
 Adding a workspace crate or changing a local path dependency requires updating the
 matching crate lists in `nix/sources.nix`, where evaluation-time closure assertions fail
 before compilation if any dependency is omitted.

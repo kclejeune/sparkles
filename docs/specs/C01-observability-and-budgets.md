@@ -511,7 +511,7 @@ completes, so the WAL and generation switching stay untouched.
 
 ### 5.1 Server
 
-**New module `crates/sparkles-server/src/obs.rs`** (about 450 lines):
+**New module `crates/sparkles-runtime/src/obs.rs`** (about 450 lines):
 
 - `RequestId`: parsing and generation.
 - `RequestReport { dataset: Option<String>, operation: Op, outcome: Option<Outcome>,
@@ -857,7 +857,7 @@ Expect `outcome="cancelled"` = 1 and `sparkles_requests_active{operation="query"
   - `docs/AUDIT.md`: limits row.
   - `docs/BENCHMARKS.md`: result sizes and memory notes.
   - The project's feature order (internal planning notes).
-  - `crates/sparkles-server/src/{main.rs,http.rs,state.rs,http/router_tests.rs}`.
+  - `crates/sparkles-server/src/{main.rs,http/router_tests.rs}` and `crates/sparkles-runtime/src/{http.rs,state.rs}`.
   - `crates/sparkles-core/src/{error.rs,store.rs,index.rs}`.
   - `crates/sparkles-core/src/sparql/{ctx.rs,exec.rs,mod.rs,cache.rs,table.rs,results.rs,update.rs}`.
   - `ui/src/lib/{api.ts,app.svelte.ts}`, `ui/src/routes/admin/server/+page.svelte`, `ui/mock/`.

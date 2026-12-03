@@ -736,7 +736,7 @@ it, the estimate, and with `analyze` the rows and the time spent in the database
 | `crates/sparkles-core/src/stored_mappings.rs` | `mappings.json`, in the manner of `stored.rs`. |
 | `crates/sparkles-server/src/map_cmd.rs` | `sparkles map`, and the `--mapping` additions in `csv_cmd`. |
 | `crates/sparkles-server/src/http/mappings.rs`, `http/tabular.rs` | Stored mapping routes, runs, uploads with RML parts, Graph Store CSV. |
-| `crates/sparkles-server/src/settings/` | The `connections` kind and `/$/virtual/{ds}`. |
+| `crates/sparkles-runtime/src/settings/` | The `connections` kind and `/$/virtual/{ds}`. |
 | `ui/src/routes/…/mappings` | The Mappings page. |
 
 The SQL drivers and DataFusion sit behind the cargo features of §4.4 and `virtual`, so

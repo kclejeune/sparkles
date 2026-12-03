@@ -263,7 +263,7 @@ conditions, such as "when a team's member count passes 10".
   `worker.rs` (the per-dataset worker on the change feed), `log.rs` and `http.rs`. The
   `commit`-phase hook is called from the write path beside the guard of
   `crates/sparkles/src/write_guard.rs`.
-- `crates/sparkles-server/src/notify/events.rs`: the events `trigger.fired` and
+- `crates/sparkles-runtime/src/notify/events.rs`: the events `trigger.fired` and
   `trigger.failed`.
 - `crates/sparkles-server/src/http/batch.rs` for `/$/batch/{ds}`, and the routes in
   `auth/routes.rs` and the OpenAPI description.

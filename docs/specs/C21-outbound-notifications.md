@@ -513,7 +513,7 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 Phase 1 landed on 2026-10-10, and Phases 2 and 3 landed on 2026-11-09.
 
-The module `crates/sparkles-server/src/notify/` holds the settings type, the delivery
+The module `crates/sparkles-runtime/src/notify/` holds the settings type, the delivery
 queue and worker, the events, the routes and the HMAC signing. It is not behind a cargo
 feature, since the model configuration it sits next to is not either. The settings
 registry has a second server-wide kind, `notifications`, which resolves through the same
@@ -525,7 +525,7 @@ and SIGHUP reads its runtime layer again. The memory kind has the `review` membe
 `sparkles notify status` and `sparkles notify test CHANNEL` work as written, and so do
 the metrics and the audit event of §7.
 
-The tests in `crates/sparkles-server/src/notify/tests.rs` run a local HTTP receiver and
+The tests in `crates/sparkles-runtime/src/notify/tests.rs` run a local HTTP receiver and
 cover A1 to A10. They verify the Standard Webhooks signature of a test send, check an
 ntfy publish with its bearer token, retry two `503` answers with waits of 0.05 and 0.1
 seconds, try a `400` once, and refuse a loopback channel without contacting it. They
@@ -724,7 +724,7 @@ cannot be saved on the watches, and it stays in memory until a later vouching sa
 or the owner has no watches left. The follower keeps a watch whose branch it cannot
 find while a dataset is opening, failed to open, is being deleted or renamed, has its
 store swapped by a restore in place, including one that starts while it reads the
-catalog, or was left closed by a rename or restore whose recovery failed. The tests in `crates/sparkles-server/src/watches/tests.rs`
+catalog, or was left closed by a rename or restore whose recovery failed. The tests in `crates/sparkles-runtime/src/watches/tests.rs`
 send a batch through the test mail server to the owner alone while `*` routes to the same
 channel, and cover a removed watch, a user without an address, a proxy account whose
 address header is missing or malformed, an identity older than the bound, groups taken

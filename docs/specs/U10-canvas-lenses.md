@@ -565,7 +565,7 @@ with drawn-graph and projection scope, stable community colours, the GraphRAG co
 lens, the pause while playing and the compare-mode deltas of §4.3, and the top 1,000 of §5
 above 20,000 drawn nodes. Phase 3 follows below.
 
-**What was built on the server.** `crates/sparkles-server/src/http/algo/view.rs` takes the
+**What was built on the server.** `crates/sparkles-runtime/src/http/algo/view.rs` takes the
 `nodes`, `keep`, `async` and `top` members out of a run request before the rest parses as
 F14's request, so F14's request type and its other callers are unchanged. A view-only run
 computes the whole result at the snapshot that `at` and `branch` select, under the caller's
@@ -703,7 +703,7 @@ over the schema graph's direct edges.
 the nodes, shares a repeated fact by `id` and cuts nodes deeper than `maxDepth` as `ref`.
 `crates/sparkles/src/reasoning/explain.rs` holds the library call
 `Dataset::reasoning().explain`, the JSON request and answer, the Turtle form of a triple
-and the text form of a tree. The server route is `crates/sparkles-server/src/http/explain.rs`,
+and the text form of a tree. The server route is `crates/sparkles-runtime/src/http/explain.rs`,
 with `read` on the dataset, the query rate limit class and the query view. `sparkles infer
 --why`, the MCP tool `explain_inference`, `Dataset.reasoning.explain` in Python and
 `reasoning.explain` in Node call the library. API.md documents the route, and the OpenAPI

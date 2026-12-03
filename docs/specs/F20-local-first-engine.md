@@ -483,7 +483,7 @@ The package is tested in Node.js 22 and 24, Deno and a headless browser.
 | `crates/sparkles-core/Cargo.toml` | Features `parallel`, `remote`, `xz`, `mmap` (default on), `zstd-decode-pure`, and `wasm`, which selects the wasm set. |
 | `crates/sparkles-wasm/` | A new cdylib, out of the root workspace with its own lock as `sparkles-node` is: wasm-bindgen exports, `OpfsStorage` over `web-sys`'s `FileSystemSyncAccessHandle`, the host-storage adapter, the batch encoder, and the sync engine (`sync.rs`), which drives pulls, pushes and merges against the server with `fetch` from the worker's event loop between engine calls. |
 | `js/local/` | `@sparkles-rdf/local`: the worker script, the TypeScript layer, the tab election and the transport for the UI. |
-| `crates/sparkles-server/src/http/` | §10's routes and changes. |
+| `crates/sparkles-runtime/src/http/` | §10's routes and changes. |
 | `ui/src/lib/api.ts`, `ui/src/lib/local/` | The transport interface and local mode. |
 | `scripts/build-local-wasm.sh`, `mise.toml` | A `js:local` task, next to `ui:wasm`, with the wasm-bindgen CLI pinned to the crate's version and `wasm-opt` for size. |
 

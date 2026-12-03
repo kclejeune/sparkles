@@ -497,7 +497,7 @@ no permit.
   [ROADMAP](../../ROADMAP.md) item 946. `find` over several subjects in one call is not
   built.
 * **JVM metrics** ([ROADMAP](../../ROADMAP.md) item 76). [FEATURES](../../FEATURES.md) lists no
-  JVM metrics. The server's metrics are counted in `crates/sparkles-server/src/obs.rs` and
+  JVM metrics. The server's metrics are counted in `crates/sparkles-runtime/src/obs.rs` and
   are not reachable from the library, and the FFI exposes no dataset statistics. The
   library already has the counters: `Dataset::stats` (`crates/sparkles/src/stats.rs`)
   returns quads, delta inserts and deletes, disk bytes and the block, result and SERVICE

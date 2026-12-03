@@ -682,7 +682,7 @@ next to its vector.
 * **Text in Similar and `similar_entities`.** `spk:vectorSearch` already takes a text as
   its query when the index embeds query text, through `embed_query_text` in
   `crates/sparkles-core/src/store/embed.rs`. The MCP tool's arguments
-  (`similar_entities` in `crates/sparkles-server/src/mcp/search.rs`) accept only
+  (`similar_entities` in `crates/sparkles-mcp/src/mcp/search.rs`) accept only
   `entity` or `vector`, and its description still says "Exact nearest-neighbour
   search", which the HNSW indexes of F04 made out of date. The tool gains `text`, a
   third choice of exactly one, written into the search as a plain string literal, so

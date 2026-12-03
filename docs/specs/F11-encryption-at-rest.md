@@ -1468,7 +1468,7 @@ they hold.
   * `crates/sparkles-backup/src/blob.rs`, `layout.rs` and `manifest.rs`: the blob header
     with its reserved encryption byte, and the marker and manifest checks that refuse
     `encryption`;
-  * `crates/sparkles-server/src/http.rs`: spooled request bodies in the system's
+  * `crates/sparkles-runtime/src/http.rs`: spooled request bodies in the system's
     temporary directory;
   * `nix/module.nix`: the secret-handling options of `auth` and `backup`;
   * the directory of a small database built with the release binary (`load`, `update`,

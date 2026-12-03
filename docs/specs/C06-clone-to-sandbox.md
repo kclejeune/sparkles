@@ -305,7 +305,7 @@ if it is missing. That does not change any data.
 3. **In-memory sources** work without changes. `write_snapshot` reads through
    `Snapshot::key` and `scan`, whatever the backing store is.
 
-**`crates/sparkles-server/src/state.rs`**
+**`crates/sparkles-runtime/src/state.rs`**
 
 - Add `reserved: Mutex<BTreeMap<String, String /* task id */>>` and
   `fn reserve(&self, name) -> Result<Reservation>`. `Reservation` is an RAII guard that
@@ -320,7 +320,7 @@ if it is missing. That does not change any data.
 - `AppState::new` removes `databases/.clone-*`.
 - `Task` gains `target: Option<String>`.
 
-**`crates/sparkles-server/src/http.rs`**
+**`crates/sparkles-runtime/src/http.rs`**
 
 - Add the route `.route("/$/datasets/{ds}/clone", post(clone_dataset))`.
 - The handler checks the parameters and calls `st.reserve(name)`, so the 409s come back
@@ -521,9 +521,9 @@ most the final source count. The source ends with all 100 inserts.
     `BuildOptions::first_bnode`, `IndexMeta`.
   - `crates/sparkles-core/src/id.rs`: the triple-term key encoding with blank-node payloads.
   - `crates/sparkles-core/src/index.rs` and `vocab.rs`: generation file names.
-  - `crates/sparkles-server/src/state.rs`: the registry, the `manage` lock,
+  - `crates/sparkles-runtime/src/state.rs`: the registry, the `manage` lock,
     `create`/`attach`/`delete`, `valid_name`, the reasoning file and tasks.
-  - `crates/sparkles-server/src/http.rs`: dataset admin handlers and status codes.
+  - `crates/sparkles-runtime/src/http.rs`: dataset admin handlers and status codes.
   - `crates/sparkles-server/src/main.rs`: the CLI structure, `dump`/`backup`/`infer`.
   - `ui/src/routes/datasets/[name]/+page.svelte` and `ui/src/lib/api.ts`.
   - `README.md` (the decisions table on blank-node labels and triple terms),

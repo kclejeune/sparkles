@@ -778,7 +778,7 @@ Tier 5, [ROADMAP](../ROADMAP.md)). *Not built* above leaves open questions 1 to 
 and notes that full-text scores use the whole index's statistics.
 
 * **Graph-limited token scopes (question 1).** A token's `Scope`
-  (`crates/sparkles-server/src/auth/mod.rs`) maps datasets to a level and lists server
+  (`crates/sparkles-runtime/src/auth/mod.rs`) maps datasets to a level and lists server
   permissions; it cannot name graphs. A dataset entry may become an object,
   `{"level": "read", "graphs": ["urn:tenant:a", …], "endpoints": ["query"]}`, using the
   grant fields of §3. The effective view is the intersection of the owner's grant and
@@ -822,14 +822,14 @@ hidden graph give a restricted reader the same `text:query` scores.
 shares the design of "Validating a view" above (item 50); this entry records the
 evidence and the parts that entry leaves out.
 
-* **What is missing today.** `whole_dataset` in `crates/sparkles-server/src/auth/routes.rs`
+* **What is missing today.** `whole_dataset` in `crates/sparkles-runtime/src/auth/routes.rs`
   lists `/{ds}/shacl` and `/{ds}/shex`, so the middleware refuses them with "covers every
   graph of /{ds}, and your access is limited to some graphs or triples" whenever
   `Principal::view` is not `None`, which includes callers limited only by C12b
   protections. The MCP validation tools refuse the same callers in
-  `crates/sparkles-server/src/mcp/validate.rs` ("validation covers every graph"). A
+  `crates/sparkles-mcp/src/mcp/validate.rs` ("validation covers every graph"). A
   restricted writer also loses the guard's summary: `write_response` in
-  `crates/sparkles-server/src/http.rs` and the dry-run answer in `http/dry_run.rs` drop
+  `crates/sparkles-runtime/src/http.rs` and the dry-run answer in `http/dry_run.rs` drop
   `receipt.validation` when the caller is restricted, so such a writer learns that a
   write was accepted or rejected but not which of its own focus nodes failed.
 * **Validation on the view.** As item 50's entry says, both validators read through a

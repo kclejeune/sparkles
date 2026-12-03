@@ -72,7 +72,7 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 The linked-data front end, documentation, catalog term search and OLS4 REST subset
 complete item 461. The public-hub phases remain deferred under the design constraints.
 
-The implementation lives in `crates/sparkles-server/src/linked_data/` and extends
+The implementation lives in `crates/sparkles-runtime/src/linked_data/` and extends
 `resources.json` to format 2 (keeping format 1 on disk when no version uses the new
 fields) with optional `versionIri` and `snapshot` fields on catalog versions. The server
 exposes `/$/ld`, `/$/ld/doc`, `/$/ld/ns/{prefix}` and `/$/ld/ns/{prefix}/{*local}` with

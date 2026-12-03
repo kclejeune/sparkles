@@ -135,6 +135,8 @@ let
     "sparkles-office"
     "sparkles-memory-import"
     "sparkles-client"
+    "sparkles-openapi"
+    "sparkles-lsp"
   ];
 
   # Layer 2 (engine): `sparkles-core`, its satellite crates (including `sparkles-mapping`,
@@ -154,8 +156,12 @@ let
     "sparkles"
   ];
 
-  # Layer 3 (server): the server and CLI binary crate.
-  serverCrates = [ "sparkles-server" ];
+  # Layer 3 (server): the server runtime, MCP/ingest/GraphRAG/ask stack, and CLI binary crate.
+  serverCrates = [
+    "sparkles-runtime"
+    "sparkles-mcp"
+    "sparkles-server"
+  ];
 
   # Transitive default-feature + dev-dependency closure of
   # `cargo test --locked -p sparkles-core -p sparkles --lib` (`checks.sparkles-tests`).

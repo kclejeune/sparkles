@@ -618,7 +618,7 @@ beside the button. The choice follows the result column that holds the most sele
 entities until the person picks a variable, and follows it again once the selection is
 cleared. In Explore it opens a new query of the entities and their labels.
 
-**Tests.** The router tests in `crates/sparkles-server/src/http/graph/facets_tests.rs`
+**Tests.** The router tests in `crates/sparkles-runtime/src/http/graph/facets_tests.rs`
 compare every bin with a SPARQL count of the same range (A3), check cross-filtering against
 a `GROUP BY` over the brushed people (A4), the count of the applied filter text against
 `matching` (A5), date and bar list facets, handed-back frames, node and query sets with
@@ -663,7 +663,7 @@ marks the Node.js and JVM bindings as planned.
 and keeps it, and `GET` on the same path answers the kept one. The core is
 `crates/sparkles-core/src/vector/projection.rs`, reached through
 `Store::vector_projection` and the library call `ds.indexes().vector().projection`, and the
-server part is `crates/sparkles-server/src/projection.rs`. PCA learns its two axes from at
+server part is `crates/sparkles-runtime/src/projection.rs`. PCA learns its two axes from at
 most 100,000 vectors by randomized subspace iteration, a block of eight directions refined
 over eight rounds and then diagonalised by Jacobi rotations, and projects every vector onto
 them. Under the cosine metric the vectors are normalised first. An entity with several
@@ -767,7 +767,7 @@ new query with `?entity` rather than editing a query, because the map has no que
 
 **Tests.** `crates/sparkles-core/src/vector/projection.rs` checks the PCA axes against the
 exact eigenvectors of a fixed sample and the Jacobi step. The router tests in
-`crates/sparkles-server/src/projection_tests.rs` build three clusters in 16 dimensions and
+`crates/sparkles-runtime/src/projection_tests.rs` build three clusters in 16 dimensions and
 check that PCA separates the classes (A6), the density grid, regions, limits and colours, the
 binary answer against the JSON one, staleness after a commit, the neighbour task's
 determinism, the cap of four projections with `/metrics`, the request checks, a branch's

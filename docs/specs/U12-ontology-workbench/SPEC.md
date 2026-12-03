@@ -416,7 +416,7 @@ is visible, and links to the page.
 
 ![The Watches page with a subtree watch on Professor opened](../../images/watches.png)
 
-Tests in `crates/sparkles-server/src/watches/tests.rs` cover entity matches in the three
+Tests in `crates/sparkles-runtime/src/watches/tests.rs` cover entity matches in the three
 positions, own commits, unread counts and marking read, a class moved into and out of a
 subtree between two runs of the follower, root changes, deletions, a depth limit, a
 summary entry for a large commit, a renamed and a deleted branch, graph grants, triple
@@ -632,7 +632,7 @@ targets, so reasoning runs and reads without targets resolve as before. The onto
 handle's cache key and the entity tags of the summary, the hierarchy, the individuals and
 the term reads carry a stable digest of the targets, and `If-Match` reads the format before
 the digest. The server keeps the map in the main dataset's `ontology-imports.json`, format
-1, in `crates/sparkles-server/src/http/ontology/imports.rs`, and reads the resource catalog
+1, in `crates/sparkles-runtime/src/http/ontology/imports.rs`, and reads the resource catalog
 on every ontology read, which costs one parse of `resources.json` per read while the file
 exists.
 

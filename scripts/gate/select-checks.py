@@ -222,10 +222,11 @@ WORKFLOWS = [
         "crates/sparkles/**", "crates/sparkles-graph/**", "crates/sparkles-alloc/**", "crates/sparkles-budget/**",
         "crates/sparkles-backup/**", "crates/sparkles-client/**", "crates/sparkles-core/**",
         "crates/sparkles-fmt/**", "crates/sparkles-geometry/**", "crates/sparkles-graphql/**",
-        "crates/sparkles-incremental/**", "crates/sparkles-mapping/**",
-        "crates/sparkles-memory-import/**",
+        "crates/sparkles-incremental/**", "crates/sparkles-lsp/**", "crates/sparkles-mapping/**",
+        "crates/sparkles-mcp/**", "crates/sparkles-memory-import/**",
         "crates/sparkles-modelstore/**", "crates/sparkles-node/**", "crates/sparkles-office/**",
-        "crates/sparkles-ontology/**", "crates/sparkles-reasoner/**", "crates/sparkles-schema/**",
+        "crates/sparkles-ontology/**", "crates/sparkles-openapi/**", "crates/sparkles-reasoner/**",
+        "crates/sparkles-runtime/**", "crates/sparkles-schema/**",
         "crates/sparkles-server/**", "crates/sparkles-shacl/**",
         "crates/sparkles-shex/**", "crates/sparkles-text/**",
         "!crates/sparkles*/tests/**", "!crates/sparkles*/benches/**",
@@ -330,6 +331,7 @@ SCREEN_SKIP = [
     "crates/sparkles-owl/*", "crates/sparkles-ontology/*", "crates/sparkles-mapping/*",
     "crates/sparkles-schema/*", "crates/sparkles-shacl/*", "crates/sparkles-shaclc/*", "crates/sparkles-shex/*",
     "crates/sparkles-client/*", "crates/sparkles-office/*", "crates/sparkles-memory-import/*",
+    "crates/sparkles-openapi/*", "crates/sparkles-lsp/*",
     "crates/sparkles-fmt-wasm/*", "crates/sparkles-py/*", "crates/sparkles-node/*", "crates/sparkles-ffi/*",
 ]
 
