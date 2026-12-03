@@ -4665,7 +4665,7 @@ impl Ctx {
     /// The term of an id as a cursor batch resolves it. It asks `cover` for the
     /// [`Ctx::decoded_bytes`] of the term before it builds it, so that a result writer can hold one reservation for its row
     /// and decode each key once.
-    pub(super) fn covered_batch_term(
+    pub(crate) fn covered_batch_term(
         &self,
         id: Id,
         mut cover: impl FnMut(u64) -> Result<()>,

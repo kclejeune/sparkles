@@ -654,6 +654,29 @@ fn passes_post_filters(
     Ok(true)
 }
 
+fn decode_charged_id(
+    id: Id,
+    ctx: &Ctx,
+    cand_charge: &Charge<'_>,
+    retained: &mut u64,
+) -> Result<Option<Value>> {
+    if id == Id::UNDEF {
+        return Ok(None);
+    }
+    let base = *retained;
+    // Admit both the temporary decoded `Term` and its `Value::from_term` copy before
+    // allocating the decoded term from vocabulary/delta/local storage.
+    let term = ctx.covered_batch_term(id, |bytes| {
+        cand_charge.cover(base.saturating_add(bytes.saturating_mul(2)), 0)
+    })?;
+    let val = term.as_ref().map(Value::from_term);
+    drop(term);
+    let kept = val.as_ref().map_or(0, value_heap_bytes);
+    *retained = base.saturating_add(kept);
+    cand_charge.resize(*retained)?;
+    Ok(val)
+}
+
 fn eval_rest_order<'ctx>(
     spec: &SpatialKnnJoinSpec,
     right: &Table,
@@ -667,36 +690,24 @@ fn eval_rest_order<'ctx>(
     let slots_bytes =
         (spec.rest_order.len() as u64).saturating_mul(std::mem::size_of::<Option<Value>>() as u64);
     let cand_charge = ctx.charge(slots_bytes)?;
-    let (t, map) = build_eval_row(right, ri, spec.bind_dist_var, dist_units, ctx);
-    let row = Row {
-        table: &t,
-        i: 0,
-        map: &map,
-        dec: None,
-        exists: None,
-    };
+    let mut retained = slots_bytes;
     let mut vals = Vec::with_capacity(spec.rest_order.len());
     for (expr, _) in &spec.rest_order {
-        let val = match eval(expr, &row, ctx) {
-            Ok(v) => match v.value(ctx) {
-                Ok(val) => Some(val),
-                Err(_) => {
-                    if ctx.has_memory_failure() {
-                        ctx.check()?;
-                    }
-                    None
-                }
-            },
-            Err(_) => {
-                if ctx.has_memory_failure() {
-                    ctx.check()?;
-                }
-                None
+        let val = match expr {
+            Expr::Var(v) if spec.bind_dist_var == Some(*v) => {
+                dist_units.map(|d| Value::Double(d.into()))
             }
+            Expr::Var(v) => match right.col_of(*v) {
+                Some(col) => {
+                    decode_charged_id(right.cols[col][ri], ctx, &cand_charge, &mut retained)?
+                }
+                None => None,
+            },
+            Expr::Const(id) | Expr::Lit(id, _) => {
+                decode_charged_id(*id, ctx, &cand_charge, &mut retained)?
+            }
+            _ => None,
         };
-        if let Some(ref v) = val {
-            cand_charge.add(value_heap_bytes(v))?;
-        }
         vals.push(val);
     }
     Ok((vals, Some(cand_charge)))
@@ -1292,7 +1303,11 @@ fn spatial_knn_join_inner(
                             Cutoff::Open => {}
                             Cutoff::ErrorOnly => break,
                             Cutoff::Finite(worst_u) => {
-                                let cutoff_m = worst_u * spec.metres_per_unit;
+                                let cutoff_m = if spec.metres_per_unit == 1.0 {
+                                    worst_u
+                                } else {
+                                    (worst_u * spec.metres_per_unit).next_up().next_up()
+                                };
                                 if lb_m > cutoff_m {
                                     break;
                                 }
@@ -1314,6 +1329,11 @@ fn spatial_knn_join_inner(
                                 continue;
                             }
                             let d_u = d_m / spec.metres_per_unit;
+                            if let Some((lim_u, incl_u)) = spec.max_units
+                                && !(d_u < lim_u || (incl_u && d_u == lim_u))
+                            {
+                                continue;
+                            }
                             if !top.can_beat_dist(d_u) {
                                 continue;
                             }
@@ -1343,7 +1363,11 @@ fn spatial_knn_join_inner(
                             let cutoff_m = match top.cutoff() {
                                 Cutoff::Open => None,
                                 Cutoff::ErrorOnly => break,
-                                Cutoff::Finite(worst_u) => Some(worst_u * spec.metres_per_unit),
+                                Cutoff::Finite(worst_u) => Some(if spec.metres_per_unit == 1.0 {
+                                    worst_u
+                                } else {
+                                    (worst_u * spec.metres_per_unit).next_up().next_up()
+                                }),
                             };
                             let top_bytes = top.bytes_estimate();
                             for ch in tr.children(pos) {
@@ -1397,6 +1421,11 @@ fn spatial_knn_join_inner(
                                     continue;
                                 }
                                 let d_u = d_m / spec.metres_per_unit;
+                                if let Some((lim_u, incl_u)) = spec.max_units
+                                    && !(d_u < lim_u || (incl_u && d_u == lim_u))
+                                {
+                                    continue;
+                                }
                                 if !top.can_beat_dist(d_u) {
                                     continue;
                                 }
@@ -1715,6 +1744,7 @@ fn spatial_knn_join_cancels_deterministically_at_active_poll_sites() {
                 metres_per_unit: 1.0,
                 bind_dist_var: Some(2),
                 max_metres: None,
+                max_units: None,
                 drop_errors,
                 post_filters: Vec::new(),
                 rest_order: Vec::new(),

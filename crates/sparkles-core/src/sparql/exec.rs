@@ -8483,6 +8483,7 @@ fn key_rows_retained(
         if pieces > 1
             && let Ok(scratch) = reserve_scratch()
         {
+            let repeatable = super::exprcache::repeatable(e);
             let mut values = vec![None; t.len()];
             let part_owner = charge.as_ref();
             let mut parts: Vec<_> = values
@@ -8497,7 +8498,20 @@ fn key_rows_retained(
                             if offset.is_multiple_of(MAP_POLL_ROWS) {
                                 ctx.check()?;
                             }
-                            let value = eval(start + offset)?;
+                            let value = if repeatable {
+                                // Parallel scratch and sibling piece reservations can
+                                // make a transient expression charge fail before the
+                                // serial suffix releases them. Keep the refusal scoped
+                                // so this piece hands off cleanly instead of latching
+                                // the query's memory failure.
+                                let (value, refused) = ctx.optional_eval(|| eval(start + offset));
+                                if refused || matches!(value, Err(Error::BudgetExceeded(_))) {
+                                    return Ok((offset, 0));
+                                }
+                                value?
+                            } else {
+                                eval(start + offset)?
+                            };
                             let key_bytes = key_payload(&value);
                             let needed = payload.saturating_add(key_bytes);
                             if let Some(part) = &part
@@ -8512,9 +8526,7 @@ fn key_rows_retained(
                                     }
                                     // A wider result cannot stay in scratch.
                                     // Retry this row only if evaluation is repeatable.
-                                    Err(Error::BudgetExceeded(_))
-                                        if super::exprcache::repeatable(e) =>
-                                    {
+                                    Err(Error::BudgetExceeded(_)) if repeatable => {
                                         return Ok((offset, 0));
                                     }
                                     Err(error) => return Err(error),

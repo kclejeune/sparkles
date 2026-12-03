@@ -120,8 +120,13 @@ pub struct SpatialKnnJoinSpec {
     pub metres_per_unit: f64,
     /// Variable bound to the distance inside the LATERAL body, if any.
     pub bind_dist_var: Option<VarId>,
-    /// Optional upper bound on distance in metres `(metres, inclusive)`.
+    /// Optional upper bound on distance in metres `(metres, inclusive)`. When derived
+    /// from a non-metre distance filter, this holds a conservative pruning envelope while
+    /// [`Self::max_units`] enforces the exact original-unit comparison.
     pub max_metres: Option<(f64, bool)>,
+    /// Optional exact upper bound in the distance expression's own unit `(units, inclusive)`
+    /// for non-metre distance filters, preserving bit-for-bit IEEE-754 boundary parity.
+    pub max_units: Option<(f64, bool)>,
     /// Whether rows whose distance is an error are dropped (e.g. `FILTER(BOUND(?d))` or
     /// a comparison on `?d`).
     pub drop_errors: bool,
@@ -1363,6 +1368,7 @@ mod on {
         };
         let mut drop_errors = false;
         let mut max_metres: Option<(f64, bool)> = None;
+        let mut max_units: Option<(f64, bool)> = None;
         let mut post_filters = Vec::new();
         for f_ast in peeled_filters {
             let f = p.compile_in_branch(&f_ast, g)?;
@@ -1397,12 +1403,18 @@ mod on {
                     drop_errors = true;
                     if num >= 0.0 {
                         match norm_op {
-                            CmpOp::Lt => {
-                                tighten_max(&mut max_metres, num * factor, false);
-                                continue;
-                            }
-                            CmpOp::Le => {
-                                tighten_max(&mut max_metres, num * factor, true);
+                            CmpOp::Lt | CmpOp::Le => {
+                                let incl = matches!(norm_op, CmpOp::Le);
+                                if factor == 1.0 {
+                                    tighten_max(&mut max_metres, num, incl);
+                                } else {
+                                    // Keep exact comparison in the original unit (`max_units`)
+                                    // while tightening the tree-pruning envelope conservatively
+                                    // so `num * factor` rounding never drops a boundary match.
+                                    let prune_m = (num * factor).next_up().next_up();
+                                    tighten_max(&mut max_metres, prune_m, true);
+                                    tighten_max(&mut max_units, num, incl);
+                                }
                                 continue;
                             }
                             _ => {}
@@ -1448,7 +1460,9 @@ mod on {
             return Ok(None);
         }
 
-        // 11. Compile secondary ORDER BY keys (must depend only on right + bind_dist_var).
+        // 11. Compile secondary ORDER BY keys: restrict to plain right-side variables and
+        // constants so secondary key evaluation decodes directly through pre-admitted
+        // term lookup without allocating uncharged computed intermediates.
         let mut rest_order = Vec::with_capacity(rest_order_ast.len());
         for oe in rest_order_ast {
             let (ast, asc) = match oe {
@@ -1456,7 +1470,7 @@ mod on {
                 OrderExpression::Desc(e) => (e, false),
             };
             let compiled = p.compile_in_branch(ast, g)?;
-            if !super::super::cache::deterministic(&compiled) {
+            if !matches!(compiled, Expr::Var(_) | Expr::Const(_) | Expr::Lit(_, _)) {
                 return Ok(None);
             }
             let ovars = compiled.var_set();
@@ -1530,6 +1544,14 @@ mod on {
             }
             None => h.field(&[0]),
         }
+        match max_units {
+            Some((u, inc)) => {
+                h.field(&[1]);
+                h.field(&u.to_bits().to_le_bytes());
+                h.field(&[u8::from(inc)]);
+            }
+            None => h.field(&[0]),
+        }
         match bind_dist_var {
             Some(v) => {
                 h.field(&[1]);
@@ -1585,6 +1607,7 @@ mod on {
             metres_per_unit,
             bind_dist_var,
             max_metres,
+            max_units,
             drop_errors,
             post_filters,
             rest_order,

@@ -689,6 +689,9 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
             if let Some(proj) = &sp.right_project {
                 let _ = write!(s, "p[{}]", names(proj));
             }
+            if let Some((u, inc)) = sp.max_units {
+                let _ = write!(s, "u{:x}{}", u.to_bits(), u8::from(inc));
+            }
             for f in &sp.post_filters {
                 let _ = write!(s, "f({})", f.cache_key(ctx));
             }

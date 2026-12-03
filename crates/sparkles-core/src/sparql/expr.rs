@@ -1650,7 +1650,7 @@ fn s(v: impl Into<Arc<str>>) -> Val {
 }
 
 /// Result string with the same "string-ness" (language tag and base direction) as the argument.
-fn same_kind(lang: super::value::StringLang<'_>, v: String) -> Val {
+fn same_kind(lang: super::value::StringLang<'_>, v: impl Into<Arc<str>>) -> Val {
     match lang {
         Some((l, Some(d))) => Val::V(Value::LangDir(v.into(), l.into(), d)),
         Some((l, None)) => Val::V(Value::Lang(v.into(), l.into())),
@@ -2001,42 +2001,34 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
         F::Concat => {
             // the result keeps a language tag (and base direction) only if every
             // argument has the same one
-            let mut out = String::new();
-            let scratch = ctx.charge(0).map_err(|error| {
-                ctx.fail_memory(&error);
-                TypeError
-            })?;
             type Tag = Option<(Arc<str>, Option<oxrdf::BaseDirection>)>;
+            let mut vals = Vec::with_capacity(args.len());
+            let mut total = 0usize;
             let mut tag: Option<Tag> = None;
             for i in 0..args.len() {
                 let v = arg(args, i, row, ctx)?;
                 let (st, ld) = v.string_arg_dir()?;
-                let next_len = out.len().saturating_add(st.len());
-                if next_len > out.capacity() {
-                    let next_cap = next_len.max(out.capacity().saturating_mul(2));
-                    scratch.cover(next_cap as u64, 4096).map_err(|error| {
-                        ctx.fail_memory(&error);
-                        TypeError
-                    })?;
-                    out.reserve_exact(next_cap - out.len());
-                }
-                out.push_str(st);
+                total = total.saturating_add(st.len());
                 let t: Tag = ld.map(|(l, d)| (l.into(), d));
                 tag = match tag {
                     None => Some(t),
                     Some(prev) if prev == t => Some(prev),
                     Some(_) => Some(None),
                 };
+                vals.push(v);
             }
-            if !out.is_empty() {
-                // `Arc<str>::from(String)` copies `out.len()` bytes while `out` is live.
-                let arc_bytes = (out.len() as u64).saturating_add(16);
-                scratch
-                    .cover((out.capacity() as u64).saturating_add(arc_bytes), 0)
-                    .map_err(|error| {
-                        ctx.fail_memory(&error);
-                        TypeError
-                    })?;
+            let _scratch = if total > 0 {
+                Some(ctx.charge(total as u64).map_err(|error| {
+                    ctx.fail_memory(&error);
+                    TypeError
+                })?)
+            } else {
+                None
+            };
+            let mut out = String::with_capacity(total);
+            for v in &vals {
+                let (st, _) = v.string_arg_dir()?;
+                out.push_str(st);
             }
             match tag {
                 Some(Some((l, Some(d)))) => Val::V(Value::LangDir(out.into(), l, d)),
@@ -2053,23 +2045,34 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
             } else {
                 None
             };
-            // XPath fn:substring semantics with rounding
+            // XPath fn:substring semantics with rounding; find exact UTF-8 byte range
+            // without allocating an intermediate `Vec<char>` or `String`.
             let start = round_half_up_double(start.into());
-            let chars: Vec<char> = st.chars().collect();
-            let out: String = chars
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    let p = (*i + 1) as f64;
-                    p >= start
-                        && match len {
-                            Some(l) => p < start + round_half_up_double(l),
-                            None => true,
-                        }
-                })
-                .map(|(_, c)| *c)
-                .collect();
-            same_kind(l, out)
+            let end = len.map(|l| start + round_half_up_double(l));
+            let mut byte_range: Option<(usize, usize)> = None;
+            for (i, (byte_idx, ch)) in st.char_indices().enumerate() {
+                let p = (i + 1) as f64;
+                if p >= start && end.is_none_or(|e| p < e) {
+                    let next_end = byte_idx + ch.len_utf8();
+                    match &mut byte_range {
+                        Some((_, range_end)) => *range_end = next_end,
+                        None => byte_range = Some((byte_idx, next_end)),
+                    }
+                }
+            }
+            let slice = match byte_range {
+                Some((s, e)) => &st[s..e],
+                None => "",
+            };
+            let _scratch = if !slice.is_empty() {
+                Some(ctx.charge(slice.len() as u64).map_err(|error| {
+                    ctx.fail_memory(&error);
+                    TypeError
+                })?)
+            } else {
+                None
+            };
+            same_kind(l, slice)
         }
         F::StrLen => {
             let v = a0()?;
@@ -2121,11 +2124,35 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
         F::UCase => {
             let v = a0()?;
             let (st, l) = v.string_arg_dir()?;
+            let out_len: usize = st
+                .chars()
+                .map(|c| c.to_uppercase().map(char::len_utf8).sum::<usize>())
+                .sum();
+            let _scratch = if out_len > 0 {
+                Some(ctx.charge(out_len as u64).map_err(|error| {
+                    ctx.fail_memory(&error);
+                    TypeError
+                })?)
+            } else {
+                None
+            };
             same_kind(l, st.to_uppercase())
         }
         F::LCase => {
             let v = a0()?;
             let (st, l) = v.string_arg_dir()?;
+            let out_len: usize = st
+                .chars()
+                .map(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>())
+                .sum();
+            let _scratch = if out_len > 0 {
+                Some(ctx.charge(out_len as u64).map_err(|error| {
+                    ctx.fail_memory(&error);
+                    TypeError
+                })?)
+            } else {
+                None
+            };
             same_kind(l, st.to_lowercase())
         }
         F::EncodeForUri => {
@@ -2136,7 +2163,30 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
                 .remove(b'_')
                 .remove(b'.')
                 .remove(b'~');
-            s(percent_encoding::utf8_percent_encode(st, SET).to_string())
+            let encoded_len: usize = st
+                .as_bytes()
+                .iter()
+                .map(|&b| {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        1
+                    } else {
+                        3
+                    }
+                })
+                .sum();
+            let _scratch = if encoded_len > 0 {
+                Some(ctx.charge(encoded_len as u64).map_err(|error| {
+                    ctx.fail_memory(&error);
+                    TypeError
+                })?)
+            } else {
+                None
+            };
+            let mut out = String::with_capacity(encoded_len);
+            for chunk in percent_encoding::utf8_percent_encode(st, SET) {
+                out.push_str(chunk);
+            }
+            s(out)
         }
         F::Contains | F::StrStarts | F::StrEnds | F::StrBefore | F::StrAfter => {
             let x = a0()?;
@@ -2151,11 +2201,33 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
                 F::StrStarts => b(xs.starts_with(ys)),
                 F::StrEnds => b(xs.ends_with(ys)),
                 F::StrBefore => match xs.find(ys) {
-                    Some(i) => same_kind(xl, xs[..i].to_string()),
+                    Some(i) => {
+                        let slice = &xs[..i];
+                        let _scratch = if !slice.is_empty() {
+                            Some(ctx.charge(slice.len() as u64).map_err(|error| {
+                                ctx.fail_memory(&error);
+                                TypeError
+                            })?)
+                        } else {
+                            None
+                        };
+                        same_kind(xl, slice)
+                    }
                     None => s(""),
                 },
                 _ => match xs.find(ys) {
-                    Some(i) => same_kind(xl, xs[i + ys.len()..].to_string()),
+                    Some(i) => {
+                        let rest = &xs[i + ys.len()..];
+                        let _scratch = if !rest.is_empty() {
+                            Some(ctx.charge(rest.len() as u64).map_err(|error| {
+                                ctx.fail_memory(&error);
+                                TypeError
+                            })?)
+                        } else {
+                            None
+                        };
+                        same_kind(xl, rest)
+                    }
                     None => s(""),
                 },
             }
