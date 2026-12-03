@@ -24,8 +24,10 @@
 #   `sparkles-ffi`, and `sparkles-node`.
 # - `fmtWasmCrates`: transitive workspace closure of `sparkles-fmt-wasm`.
 #
-# Evaluation-time closure assertions below verify every list against `crates/*/Cargo.toml`
-# so an omitted path dependency fails during `nix eval` before compilation starts.
+# Evaluation-time closure assertions below verify every list against root `Cargo.toml`
+# and `crates/*/Cargo.toml` — checking declared build roots, top-level and target-specific
+# dependency tables, `workspace = true` aliases, and feature-enabled optional dependencies
+# — so an omitted local crate fails during `nix eval` before compilation starts.
 {
   lib,
   craneLib ? null,
@@ -202,81 +204,377 @@ let
     "sparkles-shaclc"
   ];
 
-  # Local workspace crate dependencies declared in `crates/<name>/Cargo.toml`.
-  workspaceDepsOf =
+  # Declared build roots checked independently of the overlay lists above so removing a
+  # root crate from its overlay list fails evaluation immediately.
+  cliRoots = [ "sparkles-server" ];
+  unitTestRoots = [
+    "sparkles-core"
+    "sparkles"
+  ];
+  bindingRoots = [
+    "sparkles-py"
+    "sparkles-ffi"
+    "sparkles-node"
+  ];
+  fmtWasmRoots = [ "sparkles-fmt-wasm" ];
+
+  rootManifest = lib.importTOML ../Cargo.toml;
+  rootWorkspaceDeps = rootManifest.workspace.dependencies or { };
+
+  allCrateNames = lib.filter (
+    name:
+    cratesDirEntries.${name} == "directory" && builtins.pathExists (../crates + "/${name}/Cargo.toml")
+  ) (builtins.attrNames cratesDirEntries);
+
+  crateManifests = lib.genAttrs allCrateNames (
+    name: lib.importTOML (../crates + "/${name}/Cargo.toml")
+  );
+
+  # Map Cargo `[package].name` -> directory name under `crates/` for workspace members.
+  workspaceCrateDirByPkgName = builtins.listToAttrs (
+    map (name: {
+      name = crateManifests.${name}.package.name or name;
+      value = name;
+    }) workspaceCrateNames
+  );
+
+  sortUnique = xs: builtins.sort builtins.lessThan (lib.unique xs);
+
+  # Normalize a relative path string from `baseSegments` (relative to the repository root).
+  normalizeRelPath =
+    baseSegments: relPath:
+    let
+      rawSegments = lib.filter (s: s != "" && s != ".") (lib.splitString "/" relPath);
+      step =
+        acc: seg:
+        if seg == ".." then
+          if acc == [ ] || lib.last acc == ".." then acc ++ [ ".." ] else lib.init acc
+        else
+          acc ++ [ seg ];
+    in
+    builtins.foldl' step baseSegments rawSegments;
+
+  workspaceCrateFromPath =
+    segments:
+    if builtins.length segments == 2 && builtins.head segments == "crates" then
+      let
+        dir = builtins.elemAt segments 1;
+      in
+      if lib.elem dir workspaceCrateNames then dir else null
+    else
+      null;
+
+  # Resolve a single Cargo dependency entry to its local workspace crate directory (or null
+  # for non-workspace dependencies), honoring `workspace = true`, `path`, `package`,
+  # `optional`, `default-features`, and `features` on both the crate and workspace entries.
+  resolveDepEntry =
+    crateName: depKey: spec:
+    if !(builtins.isAttrs spec) then
+      null
+    else
+      let
+        manifest = crateManifests.${crateName};
+        isExcluded = lib.elem crateName excludedWorkspaceCrates;
+        wsDeps = if isExcluded then (manifest.workspace.dependencies or { }) else rootWorkspaceDeps;
+        wsBase =
+          if isExcluded then
+            [
+              "crates"
+              crateName
+            ]
+          else
+            [ ];
+        useWorkspace = spec.workspace or false;
+        rawWsSpec =
+          if !useWorkspace then
+            null
+          else if wsDeps ? ${depKey} then
+            wsDeps.${depKey}
+          else if (spec ? package) && (wsDeps ? ${spec.package}) then
+            wsDeps.${spec.package}
+          else
+            null;
+        wsSpec = if builtins.isAttrs rawWsSpec then rawWsSpec else { };
+
+        targetFromLocalPath =
+          if spec ? path then
+            workspaceCrateFromPath (normalizeRelPath [ "crates" crateName ] spec.path)
+          else
+            null;
+        targetFromWsPath =
+          if wsSpec ? path then workspaceCrateFromPath (normalizeRelPath wsBase wsSpec.path) else null;
+        targetFromPkgName =
+          let
+            candidates = lib.filter (x: x != null) [
+              (spec.package or null)
+              (wsSpec.package or null)
+              depKey
+            ];
+            matched = lib.findFirst (p: workspaceCrateDirByPkgName ? ${p}) null candidates;
+          in
+          if matched != null then workspaceCrateDirByPkgName.${matched} else null;
+
+        target =
+          if spec ? path then
+            targetFromLocalPath
+          else if wsSpec ? path then
+            targetFromWsPath
+          else
+            targetFromPkgName;
+
+        wsDefaultFeatures = wsSpec.default-features or true;
+        defaultFeatures =
+          if !wsDefaultFeatures then (spec.default-features or false) else (spec.default-features or true);
+      in
+      if target == null then
+        null
+      else
+        {
+          key = depKey;
+          inherit target defaultFeatures;
+          optional = spec.optional or false;
+          features = (wsSpec.features or [ ]) ++ (spec.features or [ ]);
+        };
+
+  # Local workspace crate dependencies declared in `crates/<name>/Cargo.toml`, including
+  # `[dependencies]`, `[build-dependencies]`, `[target.<cfg>.dependencies]`,
+  # `[target.<cfg>.build-dependencies]`, and (when `includeDev` is true) top-level and
+  # target-specific `dev-dependencies`.
+  crateDepsOf =
     {
-      includeOptional ? true,
       includeDev ? false,
     }:
-    name:
+    crateName:
     let
-      manifest = lib.importTOML (../crates + "/${name}/Cargo.toml");
-      extract =
-        attrs:
-        lib.pipe attrs [
-          (lib.mapAttrsToList (
-            depName: spec:
+      manifest = crateManifests.${crateName};
+      targetTables = builtins.attrValues (manifest.target or { });
+      extractTable =
+        isDev: attrs:
+        lib.filter (x: x != null) (
+          lib.mapAttrsToList (
+            depKey: spec:
             let
-              isAttr = builtins.isAttrs spec;
-              pkg = if isAttr && spec ? package then spec.package else depName;
-              isOptional = isAttr && (spec.optional or false);
+              resolved = resolveDepEntry crateName depKey spec;
             in
-            if (includeOptional || !isOptional) && lib.elem pkg workspaceCrateNames then pkg else null
-          ))
-          (lib.filter (x: x != null))
-        ];
+            if resolved == null then
+              null
+            else if isDev then
+              resolved // { optional = false; }
+            else
+              resolved
+          ) attrs
+        );
+      normalTables = [
+        (manifest.dependencies or { })
+        (manifest.build-dependencies or { })
+      ]
+      ++ lib.concatMap (t: [
+        (t.dependencies or { })
+        (t.build-dependencies or { })
+      ]) targetTables;
+      devTables = lib.optionals includeDev (
+        [ (manifest.dev-dependencies or { }) ] ++ map (t: t.dev-dependencies or { }) targetTables
+      );
     in
-    lib.unique (
-      extract (manifest.dependencies or { })
-      ++ extract (manifest.build-dependencies or { })
-      ++ lib.optionals includeDev (extract (manifest.dev-dependencies or { }))
-    );
+    lib.concatMap (extractTable false) normalTables ++ lib.concatMap (extractTable true) devTables;
 
-  missingDeps =
+  # Expand intra-crate `[features]` references (`dep:<key>`, `<key>/<feat>`, `<key>?/<feat>`,
+  # and bare `<key>`) to a fixpoint for `crateName`.
+  expandCrateFeatures =
+    crateName: seedFeatures:
+    let
+      featuresTable = crateManifests.${crateName}.features or { };
+      explicitDepRefs = sortUnique (
+        lib.concatMap (items: map (lib.removePrefix "dep:") (lib.filter (lib.hasPrefix "dep:") items)) (
+          builtins.attrValues featuresTable
+        )
+      );
+
+      expandNames =
+        seen:
+        let
+          next = sortUnique (
+            seen
+            ++ lib.concatMap (
+              f:
+              if lib.hasPrefix "dep:" f || lib.hasInfix "?/" f then
+                [ ]
+              else if lib.hasInfix "/" f then
+                let
+                  depKey = builtins.head (lib.splitString "/" f);
+                in
+                lib.optional (featuresTable ? ${depKey}) depKey
+              else
+                featuresTable.${f} or [ ]
+            ) seen
+          );
+        in
+        if next == seen then seen else expandNames next;
+
+      allItems = expandNames (sortUnique seedFeatures);
+
+      enabledOptKeys = sortUnique (
+        lib.concatMap (
+          item:
+          if lib.hasPrefix "dep:" item then
+            [ (lib.removePrefix "dep:" item) ]
+          else if lib.hasInfix "?/" item then
+            [ ]
+          else if lib.hasInfix "/" item then
+            [ (builtins.head (lib.splitString "/" item)) ]
+          else
+            lib.optional (!(lib.elem item explicitDepRefs)) item
+        ) allItems
+      );
+
+      collectDepFeatures =
+        sep: items:
+        builtins.foldl' (
+          acc: item:
+          let
+            parts = lib.splitString sep item;
+            depKey = builtins.head parts;
+            depFeat = lib.concatStringsSep sep (builtins.tail parts);
+          in
+          acc
+          // {
+            ${depKey} = sortUnique ((acc.${depKey} or [ ]) ++ [ depFeat ]);
+          }
+        ) { } items;
+
+      weakItems = lib.filter (lib.hasInfix "?/") allItems;
+      strongItems = lib.filter (
+        item: !(lib.hasPrefix "dep:" item) && !(lib.hasInfix "?/" item) && lib.hasInfix "/" item
+      ) allItems;
+    in
+    {
+      inherit enabledOptKeys;
+      strongDepFeatures = collectDepFeatures "/" strongItems;
+      weakDepFeatures = collectDepFeatures "?/" weakItems;
+    };
+
+  # Transitive local workspace crate closure starting from `roots`, propagating `[features]`
+  # (default features, explicit dependency features, `dep:<key>`, `<key>/<feat>`,
+  # `<key>?/<feat>`, and bare `<key>`) across workspace edges until a fixpoint.
+  workspaceClosure =
+    {
+      roots,
+      devRoots ? [ ],
+      extraFeatures ? { },
+      defaultFeatures ? true,
+      includeAllOptional ? false,
+    }:
+    let
+      defaultFeatOf =
+        crateName: lib.optional ((crateManifests.${crateName}.features or { }) ? default) "default";
+
+      initialState = builtins.listToAttrs (
+        map (root: {
+          name = root;
+          value = sortUnique (
+            lib.optionals defaultFeatures (defaultFeatOf root) ++ (extraFeatures.${root} or [ ])
+          );
+        }) (sortUnique roots)
+      );
+
+      mergeState =
+        acc: crateName: feats:
+        acc
+        // {
+          ${crateName} = sortUnique ((acc.${crateName} or [ ]) ++ feats);
+        };
+
+      stepState =
+        state:
+        builtins.foldl' (
+          acc: crateName:
+          let
+            activeFeats = state.${crateName};
+            expanded = expandCrateFeatures crateName activeFeats;
+            deps = crateDepsOf { includeDev = lib.elem crateName devRoots; } crateName;
+            activeDeps = lib.filter (
+              d: !d.optional || includeAllOptional || lib.elem d.key expanded.enabledOptKeys
+            ) deps;
+          in
+          builtins.foldl' (
+            acc': dep:
+            let
+              targetFeats =
+                lib.optionals dep.defaultFeatures (defaultFeatOf dep.target)
+                ++ dep.features
+                ++ (expanded.strongDepFeatures.${dep.key} or [ ])
+                ++ (expanded.weakDepFeatures.${dep.key} or [ ]);
+            in
+            mergeState acc' dep.target targetFeats
+          ) acc activeDeps
+        ) state (builtins.attrNames state);
+
+      fixState =
+        state:
+        let
+          next = stepState state;
+        in
+        if next == state then state else fixState next;
+
+      finalState = fixState initialState;
+    in
+    sortUnique (lib.filter (c: lib.elem c workspaceCrateNames) (builtins.attrNames finalState));
+
+  missingFromClosure =
     {
       crates,
-      roots ? crates,
-      includeOptional ? true,
-      includeDev ? false,
+      roots,
+      devRoots ? [ ],
+      extraFeatures ? { },
+      defaultFeatures ? true,
+      includeAllOptional ? false,
     }:
-    lib.unique (
-      lib.concatMap (
-        root:
-        lib.filter (dep: !(lib.elem dep crates)) (
-          workspaceDepsOf { inherit includeOptional includeDev; } root
-        )
-      ) roots
-    );
+    lib.filter (dep: !(lib.elem dep crates)) (workspaceClosure {
+      inherit
+        roots
+        devRoots
+        extraFeatures
+        defaultFeatures
+        includeAllOptional
+        ;
+    });
 
-  missingFoundation = missingDeps { crates = foundationCrates; };
-  missingEngine = missingDeps { crates = foundationCrates ++ engineCrates; };
-  missingServer = missingDeps { crates = foundationCrates ++ engineCrates ++ serverCrates; };
-  missingUnitTest = lib.unique (
-    lib.filter (c: !(lib.elem c unitTestCrates)) [
-      "sparkles-core"
-      "sparkles"
-    ]
-    ++ missingDeps {
-      crates = unitTestCrates;
-      roots = [
-        "sparkles-core"
-        "sparkles"
-      ];
-      includeOptional = false;
-      includeDev = true;
-    }
-    ++ missingDeps {
-      crates = unitTestCrates;
-      roots = unitTestCrates;
-      includeOptional = false;
-      includeDev = false;
-    }
-  );
-  missingBindingDeps = missingDeps {
-    crates = bindingDepCrates;
-    roots = excludedWorkspaceCrates ++ bindingDepCrates;
+  engineLayerCrates = foundationCrates ++ engineCrates;
+  cliCrates = foundationCrates ++ engineCrates ++ serverCrates;
+
+  missingCliRoots = lib.filter (c: !(lib.elem c serverCrates)) cliRoots;
+  missingBindingRoots = lib.filter (c: !(lib.elem c excludedWorkspaceCrates)) bindingRoots;
+  missingFoundation = missingFromClosure {
+    crates = foundationCrates;
+    roots = foundationCrates;
+    includeAllOptional = true;
   };
-  missingFmtWasm = missingDeps { crates = fmtWasmCrates; };
+  missingEngine = missingFromClosure {
+    crates = engineLayerCrates;
+    roots = engineLayerCrates;
+    includeAllOptional = true;
+  };
+  missingServer = missingFromClosure {
+    crates = cliCrates;
+    roots = cliRoots ++ cliCrates;
+    includeAllOptional = true;
+  };
+  missingUnitTest = missingFromClosure {
+    crates = unitTestCrates;
+    roots = unitTestRoots;
+    devRoots = unitTestRoots;
+  };
+  missingBindingDeps = missingFromClosure {
+    crates = bindingDepCrates;
+    roots = bindingRoots;
+    extraFeatures = {
+      sparkles-ffi = [ "bindgen" ];
+    };
+  };
+  missingFmtWasm = missingFromClosure {
+    crates = fmtWasmCrates;
+    roots = fmtWasmRoots;
+  };
   overlappingLayers = lib.unique (
     lib.intersectLists foundationCrates engineCrates
     ++ lib.intersectLists foundationCrates serverCrates
@@ -387,6 +685,10 @@ assert lib.assertMsg (overlappingLayers == [ ])
 assert lib.assertMsg (
   !(lib.elem "sparkles-core" foundationCrates)
 ) "nix/sources.nix: sparkles-core belongs in engineCrates, not foundationCrates";
+assert lib.assertMsg (missingCliRoots == [ ])
+  "nix/sources.nix: serverCrates is missing declared CLI build roots: ${lib.concatStringsSep ", " missingCliRoots}";
+assert lib.assertMsg (missingBindingRoots == [ ])
+  "nix/sources.nix: excludedWorkspaceCrates is missing declared binding roots: ${lib.concatStringsSep ", " missingBindingRoots}";
 assert lib.assertMsg (missingFoundation == [ ])
   "nix/sources.nix: foundationCrates is missing workspace dependencies: ${lib.concatStringsSep ", " missingFoundation}";
 assert lib.assertMsg (missingEngine == [ ])
