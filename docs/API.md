@@ -7772,7 +7772,7 @@ SELECT ?s ?score ?label WHERE {
     well as legacy jieba word-frequency dictionaries. Optional UTF-8 sidecar user
     dictionaries (`ja-dict.user.txt` in Kuromoji CSV format and `ko-dict.user.txt` in
     Nori format) are loaded automatically from the dictionary directory and included in
-    the recorded SHA-256 digest.
+    the index configuration's recorded analysis fingerprint (`dictionaries`).
     `東京都に住んでいる` is indexed as `東京`, `都` and `住む`, so `京都` does not find it.
     Japanese words are reduced to their base form and particles, auxiliary verbs and
     Kuromoji's stop words are dropped. Korean compounds and inflected words are split

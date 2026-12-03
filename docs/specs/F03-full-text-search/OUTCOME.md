@@ -482,17 +482,22 @@ remaining pure-algorithmic languages of `jena-text`, without adding any new crat
 - *Kuromoji modes, user dictionaries and UTF-16 unknown runs (`ja-dict`, `ko-dict`).*
   `dict/morph.rs` indexes its lattice directly in UTF-16 code units, so 1,024-code-unit unknown
   runs in both `ja-dict` and `ko-dict` cut inside surrogate pairs where Lucene does (emitting
-  U+FFFD for unpaired halves), and `Dictionary.sha256` folds a tokenizer revision tag for
-  `Ipadic` and `KoDic` so existing v1 stores rebuild automatically on open. `JapaneseMode` adds
+  U+FFFD for unpaired halves). `Dictionary::sha256` and `dict::install` retain the raw compiled
+  `.sdict` SHA-256, while `Dictionary::fingerprint` folds a tokenizer revision tag for `Ipadic`
+  and `KoDic`, the Kuromoji mode and any sidecar user dictionary so active stores opened with
+  unchanged v1 `.sdict` bytes rebuild automatically on open; immutable pre-upgrade named snapshot
+  pins match the raw v1 `.sdict` SHA-256 and open with legacy v1 surrogate-pair boundaries so
+  pinned indexes remain searchable without losing historical postings. `JapaneseMode` adds
   `Normal`, `Search` (default) and `Extended` modes, exposed as `ja-dict-normal`, `ja-dict` and
   `ja-dict-extended` sharing one compiled `ja-dict.sdict` and `Arc<DictData>` in memory;
   `Extended` splits unknown words into unigrams (preserving intact surrogate pairs) and applies
-  `JapaneseAnalyzer`'s default POS filter to `unk[0]` (`CharacterDefinition.NGRAM`), matching
-  Lucene 9.11.1's `JapaneseAnalyzer(Mode.EXTENDED)` including position gaps.
+  `JapaneseAnalyzer`'s default POS filter to Lucene's dedicated `CharacterDefinition.NGRAM` POS
+  (`記号-一般`, independent of `char.def` and `unk.def`), matching Lucene 9.11.1's
+  `JapaneseAnalyzer(Mode.EXTENDED)` including position gaps.
   `dict/user.rs` parses Kuromoji CSV (`surface,segmentation,readings,pos`) and Nori whitespace
   (`surface [seg1 seg2 ...]`) user dictionaries; `dict::load` automatically loads an optional
-  UTF-8 `<base>.user.txt` sidecar beside the compiled dictionary and folds its SHA-256 into the
-  dictionary digest so changes trigger index rebuilds.
+  UTF-8 `<base>.user.txt` sidecar beside the compiled dictionary and folds its SHA-256 into
+  `Dictionary::fingerprint` so changes trigger active index rebuilds.
 - *Nineteen additional Lucene language analyzers.* `lucene_lang.rs`, `lucene_stops.rs`,
   `galician_rslp.rs` and `snowball.rs` add `arabic-lucene`, `armenian-lucene`, `basque-lucene`,
   `bulgarian-lucene`, `catalan-lucene`, `czech-lucene`, `danish-lucene`, `finnish-lucene`,

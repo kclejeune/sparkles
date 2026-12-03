@@ -733,6 +733,32 @@ fn lucene_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
 /// stemmed.
 #[cfg(feature = "text")]
 pub fn normalizer(analyzer: Option<Analyzer>) -> tantivy::tokenizer::TextAnalyzer {
+    let zh_smartcn = if analyzer == Some(Analyzer::ZhDict) {
+        #[cfg(feature = "cjk-dict")]
+        {
+            dict::load("zh-dict")
+                .ok()
+                .is_some_and(|d| d.layout() == dict::Layout::SmartCn)
+        }
+        #[cfg(not(feature = "cjk-dict"))]
+        {
+            false
+        }
+    } else {
+        false
+    };
+    normalizer_for_zh_smartcn(analyzer, zh_smartcn)
+}
+
+/// Like [`normalizer`], but uses the caller's resolved `zh-dict` layout (`zh_smartcn`)
+/// instead of probing the on-disk dictionary directory, so an open index generation keeps
+/// normalizing expanded terms according to its own registered tokenizer even if the file
+/// on disk is replaced.
+#[cfg(feature = "text")]
+pub fn normalizer_for_zh_smartcn(
+    analyzer: Option<Analyzer>,
+    zh_smartcn: bool,
+) -> tantivy::tokenizer::TextAnalyzer {
     use filters::{self as f, MapFilter};
     use lucene_lang as ll;
     use tantivy::tokenizer::{AsciiFoldingFilter, LowerCaser, RawTokenizer, TextAnalyzer};
@@ -758,17 +784,14 @@ pub fn normalizer(analyzer: Option<Analyzer>) -> tantivy::tokenizer::TextAnalyze
         Some(Analyzer::ZhDict) => {
             // Lucene's SmartChineseAnalyzer.normalize applies LowerCaseFilter only (no
             // width folding), whereas legacy jieba Frequency dictionaries fold widths.
-            #[cfg(feature = "cjk-dict")]
-            if dict::load("zh-dict")
-                .ok()
-                .is_some_and(|d| d.layout() == dict::Layout::SmartCn)
-            {
-                return java().build();
+            if zh_smartcn {
+                java().build()
+            } else {
+                raw()
+                    .filter_dynamic(MapFilter(width))
+                    .filter_dynamic(MapFilter(f::lowercase))
+                    .build()
             }
-            raw()
-                .filter_dynamic(MapFilter(width))
-                .filter_dynamic(MapFilter(f::lowercase))
-                .build()
         }
         Some(
             Analyzer::CjkLucene

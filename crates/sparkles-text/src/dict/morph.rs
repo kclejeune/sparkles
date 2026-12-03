@@ -342,16 +342,38 @@ impl<'a> Lattice<'a> {
                 continue;
             }
             let first = self.cs[pos];
+            if self.d.legacy_surrogate_cut && !first.is_char_start {
+                pos += 1;
+                continue;
+            }
             let cat = &self.d.data.categories[first.class as usize];
             if !any_matches || cat.invoke {
-                let mut len = 1;
+                let mut len = if self.d.legacy_surrogate_cut
+                    && pos + 1 < n
+                    && !self.cs[pos + 1].is_char_start
+                {
+                    2
+                } else {
+                    1
+                };
                 if cat.group {
                     while pos + len < n
                         && len < MAX_UNKNOWN
                         && self.cs[pos + len].class == first.class
                         && self.cs[pos + len].punct() == first.punct()
                     {
-                        len += 1;
+                        let step = if self.d.legacy_surrogate_cut
+                            && pos + len + 1 < n
+                            && !self.cs[pos + len + 1].is_char_start
+                        {
+                            2
+                        } else {
+                            1
+                        };
+                        if len + step > MAX_UNKNOWN {
+                            break;
+                        }
+                        len += step;
                     }
                 }
                 for e in self.unknown(first.class) {
@@ -614,10 +636,21 @@ impl<'a> Lattice<'a> {
                 }
             }
             let first = self.cs[pos];
+            if self.d.legacy_surrogate_cut && !first.is_char_start {
+                pos += 1;
+                continue;
+            }
             let cat = &self.d.data.categories[first.class as usize];
             if !any_matches || cat.invoke {
                 let mut class = first.class;
-                let mut len = 1;
+                let mut len = if self.d.legacy_surrogate_cut
+                    && pos + 1 < n
+                    && !self.cs[pos + 1].is_char_start
+                {
+                    2
+                } else {
+                    1
+                };
                 if cat.group {
                     let mut script = first.script();
                     let common = |s: u16| s == SCRIPT_COMMON || s == SCRIPT_INHERITED;
@@ -633,7 +666,18 @@ impl<'a> Lattice<'a> {
                             && (ch.java & DIGIT) == (first.java & DIGIT)
                             && self.d.data.categories[ch.class as usize].group
                         {
-                            len += 1;
+                            let step = if self.d.legacy_surrogate_cut
+                                && pos + len + 1 < n
+                                && !self.cs[pos + len + 1].is_char_start
+                            {
+                                2
+                            } else {
+                                1
+                            };
+                            if len + step > MAX_UNKNOWN {
+                                break;
+                            }
+                            len += step;
                         } else {
                             break;
                         }
@@ -1011,20 +1055,13 @@ pub(super) fn japanese(d: &Dictionary, text: &str) -> Vec<Token> {
                 surface(s, e)
             }
             WordKind::ExtendedUnigram => {
-                // Lucene's JapaneseTokenizer emits EXTENDED unigrams with wordId =
-                // CharacterDefinition.NGRAM (0), so JapanesePartOfSpeechStopFilter checks
-                // the POS of `unkDictionary` entry 0 (`記号-一般` in IPADIC).
-                let ngram_pos = d
-                    .data
-                    .unknown
-                    .first()
-                    .and_then(|&(start, count)| {
-                        (count > 0).then(|| d.data.entries[start as usize].pos)
-                    })
-                    .unwrap_or(NONE);
-                if ngram_pos != NONE
-                    && JA_STOP_TAGS.contains(&d.data.strings[ngram_pos as usize].as_str())
-                {
+                // Lucene 9.11.1's UnknownDictionaryBuilder always inserts the synthetic
+                // `CharacterDefinition.NGRAM` entry at wordId 0 with POS `記号-一般`,
+                // independent of `char.def` order and `unk.def`'s DEFAULT row.
+                // `JapaneseAnalyzer`'s default POS stop filter therefore drops NGRAM
+                // unigrams while advancing positions by 1 per unigram.
+                const JA_NGRAM_POS: &str = "記号-一般";
+                if JA_STOP_TAGS.contains(&JA_NGRAM_POS) {
                     out.drop_one();
                     continue;
                 }

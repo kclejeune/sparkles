@@ -779,16 +779,19 @@ pub struct Dictionary {
     data: Arc<DictData>,
     mode: JapaneseMode,
     user: Option<Arc<UserDictionary>>,
-    /// the SHA-256 of the compiled file (combined with any attached user dictionary), hex
+    /// When true, unknown runs cut before a surrogate pair that would cross `MAX_UNKNOWN`
+    /// (matching pre-upgrade v1 immutable snapshot pins).
+    legacy_surrogate_cut: bool,
+    /// the SHA-256 of the compiled `.sdict` file bytes, hex
     pub sha256: String,
 }
 
-/// Tokenizer revision folded into [`Dictionary::sha256`] for `Ipadic` and `KoDic`
-/// dictionaries after switching their lattices to UTF-16 code units, so stores opened
-/// with unchanged v1 `.sdict` bytes detect the tokenizer change and rebuild.
+/// Tokenizer revision folded into [`Dictionary::fingerprint`] for `Ipadic` and `KoDic`
+/// dictionaries after switching their lattices to UTF-16 code units, so active stores
+/// opened with unchanged v1 `.sdict` bytes detect the tokenizer change and rebuild.
 const MORPH_TOKENIZER_REV: &[u8] = b":rev:morph-utf16-v2";
 
-fn effective_sha256(
+fn effective_fingerprint(
     layout: Layout,
     base_sha: &str,
     mode: JapaneseMode,
@@ -879,6 +882,7 @@ impl Dictionary {
                 data,
                 mode: JapaneseMode::Search,
                 user: None,
+                legacy_surrogate_cut: false,
                 sha256,
             });
         }
@@ -980,7 +984,6 @@ impl Dictionary {
             .position(|c| c.name == "SYMBOL")
             .map(|i| i as u8);
         let raw_sha256 = hex(&sha2::Sha256::digest(bytes));
-        let sha256 = effective_sha256(layout, &raw_sha256, JapaneseMode::Search, None);
         let data = Arc::new(DictData {
             symbol,
             kanji,
@@ -997,18 +1000,57 @@ impl Dictionary {
             astral,
             unknown,
             smartcn: None,
-            sha256: raw_sha256,
+            sha256: raw_sha256.clone(),
         });
         Ok(Dictionary {
             data,
             mode: JapaneseMode::Search,
             user: None,
-            sha256,
+            legacy_surrogate_cut: false,
+            sha256: raw_sha256,
         })
     }
 
     pub fn layout(&self) -> Layout {
         self.data.layout
+    }
+
+    /// Analysis compatibility fingerprint covering the compiled `.sdict` bytes, tokenizer
+    /// revision (for `Ipadic`/`KoDic`), Kuromoji mode, and any attached user dictionary.
+    /// Unlike [`Self::sha256`] (the raw `.sdict` file digest), this changes whenever
+    /// indexed token streams change.
+    pub fn fingerprint(&self) -> String {
+        if self.legacy_surrogate_cut {
+            return self.data.sha256.clone();
+        }
+        effective_fingerprint(
+            self.data.layout,
+            &self.data.sha256,
+            self.mode,
+            self.user.as_deref(),
+        )
+    }
+
+    /// Whether `recorded` matches the pre-upgrade v1 index digest (raw `.sdict` SHA-256
+    /// with no user dictionary and Kuromoji search mode) for this `Ipadic` or `KoDic`
+    /// dictionary. Used to keep immutable pre-upgrade snapshot pins searchable.
+    pub fn matches_legacy_morph_v1(&self, recorded: Option<&str>) -> bool {
+        matches!(self.data.layout, Layout::Ipadic | Layout::KoDic)
+            && self.mode == JapaneseMode::Search
+            && recorded == Some(self.data.sha256.as_str())
+    }
+
+    /// Returns a lightweight handle sharing the same compiled tables configured with
+    /// pre-upgrade v1 surrogate-pair cut boundaries and no user dictionary, matching
+    /// immutable snapshot text pins created before the UTF-16 lattice revision.
+    pub fn with_legacy_morph_v1(&self) -> Dictionary {
+        Dictionary {
+            data: self.data.clone(),
+            mode: JapaneseMode::Search,
+            user: None,
+            legacy_surrogate_cut: true,
+            sha256: self.data.sha256.clone(),
+        }
     }
 
     /// The Kuromoji segmentation mode (`Search` by default; ignored for non-IPADIC
@@ -1020,17 +1062,12 @@ impl Dictionary {
     /// Returns a lightweight handle sharing the same compiled tables with a different
     /// Kuromoji [`JapaneseMode`].
     pub fn with_mode(&self, mode: JapaneseMode) -> Dictionary {
-        let sha256 = effective_sha256(
-            self.data.layout,
-            &self.data.sha256,
-            mode,
-            self.user.as_deref(),
-        );
         Dictionary {
             data: self.data.clone(),
             mode,
             user: self.user.clone(),
-            sha256,
+            legacy_surrogate_cut: false,
+            sha256: self.data.sha256.clone(),
         }
     }
 
@@ -1040,7 +1077,8 @@ impl Dictionary {
     }
 
     /// Returns a lightweight handle sharing the same compiled tables with an attached
-    /// user dictionary (for `Ipadic` or `KoDic`). Updates [`Self::sha256`] to cover both.
+    /// user dictionary (for `Ipadic` or `KoDic`). Updates [`Self::fingerprint`] to cover
+    /// both while keeping [`Self::sha256`] equal to the raw `.sdict` file digest.
     pub fn with_user_dict(&self, user: Option<Arc<UserDictionary>>) -> Result<Dictionary> {
         if let Some(u) = &user
             && u.layout() != self.data.layout
@@ -1051,17 +1089,12 @@ impl Dictionary {
                 self.data.layout
             )));
         }
-        let sha256 = effective_sha256(
-            self.data.layout,
-            &self.data.sha256,
-            self.mode,
-            user.as_deref(),
-        );
         Ok(Dictionary {
             data: self.data.clone(),
             mode: self.mode,
             user,
-            sha256,
+            legacy_surrogate_cut: false,
+            sha256: self.data.sha256.clone(),
         })
     }
 
@@ -1499,11 +1532,12 @@ where
         }
         let (actual_user_stamp, user) = load_sidecar_user_dict(name, data.layout)?;
         let mode = JapaneseMode::of_name(name);
-        let sha256 = effective_sha256(data.layout, &data.sha256, mode, user.as_deref());
+        let sha256 = data.sha256.clone();
         let dict = Arc::new(Dictionary {
             data,
             mode,
             user,
+            legacy_surrogate_cut: false,
             sha256,
         });
         detach_matching(
@@ -1583,9 +1617,15 @@ pub fn load_with_wrapper<T: Send + Sync + 'static>(
     Ok(result)
 }
 
-/// Writes a compiled dictionary as an analyzer's installed one, replacing any, and
-/// returns its SHA-256.
+/// Writes a compiled dictionary as a canonical analyzer's installed one (`ja-dict`,
+/// `ko-dict`, or `zh-dict`), replacing any existing file, and returns the raw `.sdict`
+/// SHA-256.
 pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
+    if Layout::of(name).is_none() {
+        return Err(bad(format!(
+            "{name:?} is not a canonical installable dictionary (use ja-dict, ko-dict, or zh-dict)"
+        )));
+    }
     let d = Dictionary::from_bytes(bytes)?;
     if !d.layout().matches_name(name) {
         return Err(bad(format!("the dictionary's layout does not suit {name}")));
@@ -1941,42 +1981,31 @@ pub(crate) mod tests {
         assert_eq!(texts(&normal, "東京都庁"), ["東京都庁"]);
         assert_eq!(texts(&extended, "東京都庁"), ["東京", "都庁"]);
 
-        // With non-stop DEFAULT POS (名詞-一般), extended mode emits unknown unigrams
-        // (preserving surrogate pairs), while search and normal modes keep them grouped.
+        // Search and normal modes keep unknown runs grouped; extended mode splits unknown
+        // runs into unigrams assigned Lucene's dedicated `CharacterDefinition.NGRAM` POS
+        // (`記号-一般`, independent of `unk.def`'s DEFAULT row), which `JapaneseAnalyzer`'s
+        // default POS stop filter drops while preserving position gaps (1 per unigram /
+        // intact surrogate pair).
         assert_eq!(texts(&search, "コンピューター"), ["コンピュータ"]);
         assert_eq!(texts(&normal, "コンピューター"), ["コンピュータ"]);
-        assert_eq!(
-            texts(&extended, "コンピューター"),
-            ["コ", "ン", "ピ", "ュ", "ー", "タ", "ー"]
-        );
-        // Surrogate pair inside an unknown run stays intact as one unigram in extended mode.
-        assert_eq!(texts(&extended, "𠀀𠀁"), ["𠀀", "𠀁"]);
-
-        // With IPADIC's real DEFAULT POS (`記号-一般`, a default stop tag in Lucene's
-        // JapaneseAnalyzer), extended-mode NGRAM unigrams are dropped with position gaps,
-        // matching Lucene 9.11.1 `JapaneseAnalyzer(Mode.EXTENDED)`.
-        let ipadic_dir = tmp.path().join("ipadic_stop");
-        std::fs::create_dir(&ipadic_dir).unwrap();
-        write_ipadic(&ipadic_dir);
-        let unk = std::fs::read_to_string(ipadic_dir.join("unk.def")).unwrap();
-        std::fs::write(
-            ipadic_dir.join("unk.def"),
-            unk.replacen(
-                "DEFAULT,1,1,9000,名詞,一般",
-                "DEFAULT,1,1,9000,記号,一般",
-                1,
-            ),
-        )
-        .unwrap();
-        let stop_ext = Dictionary::from_bytes(&compile(&ipadic_dir, Layout::Ipadic).unwrap())
-            .unwrap()
-            .with_mode(JapaneseMode::Extended);
-        let toks = tokens(&stop_ext, "東京ZZZ東京");
+        assert!(texts(&extended, "ZZZ").is_empty());
+        assert!(texts(&extended, "コンピューター").is_empty());
+        let toks = tokens(&extended, "東京ZZZ東京");
         assert_eq!(
             toks.iter()
                 .map(|t| (t.position, t.text.as_str()))
                 .collect::<Vec<_>>(),
             [(0, "東京"), (4, "東京")]
+        );
+        // Two astral unknown characters count as 2 unigrams (positions 1 and 2), not 4
+        // UTF-16 code units, matching Lucene 9.11.1 `JapaneseAnalyzer(Mode.EXTENDED)`.
+        let astral_toks = tokens(&extended, "東京𠀀𠀁東京");
+        assert_eq!(
+            astral_toks
+                .iter()
+                .map(|t| (t.position, t.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "東京"), (3, "東京")]
         );
     }
 
@@ -1997,7 +2026,8 @@ pub(crate) mod tests {
         assert_eq!(ja_user.layout(), Layout::Ipadic);
         assert_eq!(ja_user.words(), 2);
         let ja = ja_base.with_user_dict(Some(Arc::new(ja_user))).unwrap();
-        assert_ne!(ja.sha256, ja_base.sha256);
+        assert_eq!(ja.sha256, ja_base.sha256);
+        assert_ne!(ja.fingerprint(), ja_base.fingerprint());
         assert_eq!(texts(&ja, "東京都庁"), ["東京", "都", "庁"]);
         // A user entry with a stop-tag POS is filtered and leaves a position gap.
         let t = tokens(&ja, "東京捨て語京都");
@@ -2026,7 +2056,8 @@ pub(crate) mod tests {
         assert_eq!(ko_user.layout(), Layout::KoDic);
         assert_eq!(ko_user.words(), 2);
         let ko = ko_base.with_user_dict(Some(Arc::new(ko_user))).unwrap();
-        assert_ne!(ko.sha256, ko_base.sha256);
+        assert_eq!(ko.sha256, ko_base.sha256);
+        assert_ne!(ko.fingerprint(), ko_base.fingerprint());
         assert_eq!(texts(&ko, "세종시 스파클즈"), ["세종", "시", "스파클즈"]);
         // Cross-layout user dict is refused.
         assert!(ja_base.with_user_dict(ko.user_dict().cloned()).is_err());
@@ -2062,6 +2093,20 @@ pub(crate) mod tests {
         assert_eq!(ko_toks[0].text.encode_utf16().count(), 1024);
         assert!(ko_toks[0].text.ends_with('\u{FFFD}'));
         assert_eq!(ko_toks[1].text, "\u{FFFD}");
+
+        // Legacy v1 compatibility mode (used for immutable pre-upgrade snapshot pins)
+        // reproduces the earlier cut before the crossing surrogate pair.
+        let ja_legacy = ja.with_legacy_morph_v1();
+        let ja_legacy_toks = tokens(&ja_legacy, &s);
+        assert_eq!(ja_legacy_toks.len(), 2);
+        assert_eq!(ja_legacy_toks[0].text.encode_utf16().count(), 1023);
+        assert_eq!(ja_legacy_toks[1].text, "\u{20000}");
+
+        let ko_legacy = ko.with_legacy_morph_v1();
+        let ko_legacy_toks = tokens(&ko_legacy, &s);
+        assert_eq!(ko_legacy_toks.len(), 2);
+        assert_eq!(ko_legacy_toks[0].text.encode_utf16().count(), 1023);
+        assert_eq!(ko_legacy_toks[1].text, "\u{20000}");
     }
 
     #[test]
@@ -2078,11 +2123,13 @@ pub(crate) mod tests {
         let bytes = compile(&src, Layout::Ipadic).unwrap();
         let base_sha = install("ja-dict", &bytes).unwrap();
 
-        // P2-1: `Layout::of` accepts only canonical installable dictionary names, while
-        // `Layout::matches_name` admits Kuromoji mode aliases.
+        // `Layout::of` and `install` accept only canonical installable dictionary names,
+        // while `Layout::matches_name` and `load` admit Kuromoji mode aliases.
         assert_eq!(Layout::of("ja-dict"), Some(Layout::Ipadic));
         assert_eq!(Layout::of("ja-dict-normal"), None);
         assert_eq!(Layout::of("ja-dict-extended"), None);
+        assert!(install("ja-dict-normal", &bytes).is_err());
+        assert!(install("ja-dict-extended", &bytes).is_err());
         assert!(Layout::Ipadic.matches_name("ja-dict-normal"));
         assert!(Layout::Ipadic.matches_name("ja-dict-extended"));
 
@@ -2094,45 +2141,56 @@ pub(crate) mod tests {
         assert_eq!(d_ext.mode(), JapaneseMode::Extended);
         assert!(Arc::ptr_eq(&d_search.data, &d_normal.data));
         assert!(Arc::ptr_eq(&d_search.data, &d_ext.data));
-        // P2-2: tokenizer revision and mode are folded into `Dictionary.sha256`, so
-        // unchanged v1 `.sdict` bytes differ from the raw file digest and across modes.
+        // `Dictionary.sha256` and `install()` always match the raw `.sdict` file digest,
+        // while `fingerprint()` folds the tokenizer revision, mode, and user dictionary.
         let raw_file_sha = hex(&sha2::Sha256::digest(&bytes));
-        assert_ne!(d_search.sha256, raw_file_sha);
-        assert_eq!(d_search.sha256, base_sha);
-        assert_ne!(d_normal.sha256, base_sha);
-        assert_ne!(d_ext.sha256, base_sha);
-        assert_ne!(d_normal.sha256, d_ext.sha256);
+        assert_eq!(base_sha, raw_file_sha);
+        assert_eq!(d_search.sha256, raw_file_sha);
+        assert_eq!(d_normal.sha256, raw_file_sha);
+        assert_eq!(d_ext.sha256, raw_file_sha);
+        assert_ne!(d_search.fingerprint(), raw_file_sha);
+        assert_ne!(d_normal.fingerprint(), d_search.fingerprint());
+        assert_ne!(d_ext.fingerprint(), d_search.fingerprint());
+        assert_ne!(d_normal.fingerprint(), d_ext.fingerprint());
+        assert!(d_search.matches_legacy_morph_v1(Some(&raw_file_sha)));
+        assert!(!d_normal.matches_legacy_morph_v1(Some(&raw_file_sha)));
         assert_eq!(texts(&d_normal, "東京都庁"), ["東京都庁"]);
         assert_eq!(texts(&d_search, "東京都庁"), ["東京", "都庁"]);
 
-        // Installing a sidecar `ja-dict.user.txt` updates loaded tokens and sha256.
+        // Installing a sidecar `ja-dict.user.txt` updates loaded tokens and `fingerprint()`,
+        // while keeping `sha256` equal to the raw `.sdict` digest.
         std::fs::write(
             user_dict_path_of("ja-dict"),
             "東京都庁,東京 都 庁,トウキョウ ト チョウ,カスタム名詞\n",
         )
         .unwrap();
         let d_with_user = load("ja-dict").unwrap();
-        assert_ne!(d_with_user.sha256, base_sha);
+        assert_eq!(d_with_user.sha256, raw_file_sha);
+        assert_ne!(d_with_user.fingerprint(), d_search.fingerprint());
         assert_eq!(texts(&d_with_user, "東京都庁"), ["東京", "都", "庁"]);
 
-        // P3-2: invalid UTF-8 sidecar bytes (e.g. EUC-JP `A4 A2 0A`) must fail cleanly.
+        // Invalid UTF-8 sidecar bytes (e.g. EUC-JP `A4 A2 0A`) must fail cleanly.
         let ko_src = tmp.path().join("ko");
         std::fs::create_dir(&ko_src).unwrap();
         write_kodic(&ko_src);
         let ko_bytes = compile(&ko_src, Layout::KoDic).unwrap();
         let ko_raw_sha = hex(&sha2::Sha256::digest(&ko_bytes));
         let ko_sha = install("ko-dict", &ko_bytes).unwrap();
-        assert_ne!(ko_sha, ko_raw_sha);
+        assert_eq!(ko_sha, ko_raw_sha);
+        let ko_loaded = load("ko-dict").unwrap();
+        assert_ne!(ko_loaded.fingerprint(), ko_raw_sha);
+        assert!(ko_loaded.matches_legacy_morph_v1(Some(&ko_raw_sha)));
         std::fs::write(user_dict_path_of("ko-dict"), [0xA4, 0xA2, 0x0A]).unwrap();
         assert!(load("ko-dict").is_err());
 
-        // Legacy `Layout::Frequency` retains the raw `.sdict` digest unchanged.
+        // Legacy `Layout::Frequency` keeps `fingerprint() == sha256 == raw_file_sha`.
         let freq_file = tmp.path().join("freq.txt");
         write_frequency(&freq_file);
         let freq_bytes = compile(&freq_file, Layout::Frequency).unwrap();
         let freq_raw_sha = hex(&sha2::Sha256::digest(&freq_bytes));
         let freq_d = Dictionary::from_bytes(&freq_bytes).unwrap();
         assert_eq!(freq_d.sha256, freq_raw_sha);
+        assert_eq!(freq_d.fingerprint(), freq_raw_sha);
     }
 
     #[test]
@@ -2205,6 +2263,83 @@ pub(crate) mod tests {
         let freq_bytes = compile(&freq_file, Layout::Frequency).unwrap();
         install("zh-dict", &freq_bytes).unwrap();
         assert_eq!(norm_zh("ＦＯＯ"), "foo");
+
+        // Replacing `zh-dict` on disk beneath an already-open searcher must not change
+        // expanded wildcard/prefix normalization for that open index generation.
+        use tantivy::collector::Count;
+        use tantivy::schema::{IndexRecordOption, Schema, TextFieldIndexing, TextOptions};
+        use tantivy::{Index, doc, tokenizer::TextAnalyzer};
+
+        let make_searcher = |d: Arc<Dictionary>| {
+            let mut sb = Schema::builder();
+            let opts = TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer("zh-dict")
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            );
+            let field = sb.add_text_field("t", opts);
+            let idx = Index::create_in_ram(sb.build());
+            let tok = TextAnalyzer::builder(DictTokenizer(d))
+                .filter(crate::filters::MapFilter(crate::filters::lowercase))
+                .build();
+            idx.tokenizers().register("zh-dict", tok);
+            let mut w = idx.writer_with_num_threads(1, 15_000_000).unwrap();
+            w.add_document(doc!(field => "foobar")).unwrap();
+            w.commit().unwrap();
+            (idx.reader().unwrap().searcher(), field)
+        };
+
+        let (freq_searcher, freq_field) = make_searcher(load("zh-dict").unwrap());
+        let q1 = crate::lucene::parse(
+            "ＦＯＯ*",
+            &freq_searcher,
+            freq_field,
+            Some(crate::Analyzer::ZhDict),
+        )
+        .unwrap();
+        assert_eq!(freq_searcher.search(&q1.query, &Count).unwrap(), 1);
+
+        // Replace on-disk `zh-dict` with SmartCN while `freq_searcher` stays open.
+        install("zh-dict", &bytes).unwrap();
+        let q2 = crate::lucene::parse(
+            "ＦＯＯ*",
+            &freq_searcher,
+            freq_field,
+            Some(crate::Analyzer::ZhDict),
+        )
+        .unwrap();
+        assert_eq!(freq_searcher.search(&q2.query, &Count).unwrap(), 1);
+        let q2_adj = crate::lucene::parse_adjusted(
+            "ＦＯＯ*",
+            &freq_searcher,
+            freq_field,
+            Some(crate::Analyzer::ZhDict),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(freq_searcher.search(&q2_adj.query, &Count).unwrap(), 1);
+
+        // And conversely: an open SmartCN searcher keeps SmartCN normalization when the
+        // on-disk dictionary is swapped back to Frequency.
+        let (sc_searcher, sc_field) = make_searcher(load("zh-dict").unwrap());
+        install("zh-dict", &freq_bytes).unwrap();
+        let q3 = crate::lucene::parse(
+            "ＦＯＯ*",
+            &sc_searcher,
+            sc_field,
+            Some(crate::Analyzer::ZhDict),
+        )
+        .unwrap();
+        assert_eq!(sc_searcher.search(&q3.query, &Count).unwrap(), 0);
+        let q4 = crate::lucene::parse(
+            "foo*",
+            &sc_searcher,
+            sc_field,
+            Some(crate::Analyzer::ZhDict),
+        )
+        .unwrap();
+        assert_eq!(sc_searcher.search(&q4.query, &Count).unwrap(), 1);
     }
 
     #[test]
