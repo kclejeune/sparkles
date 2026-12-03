@@ -167,17 +167,47 @@ struct CursorState {
     done: bool,
 }
 
+/// Outcome of delivering an encoded cursor batch across JNI.
+pub(crate) enum DeliverResult<R> {
+    /// Batch delivered cleanly; commit the advanced cursor state.
+    Delivered(R),
+    /// Transient delivery failure (such as JVM `OutOfMemoryError` or `out` write exception);
+    /// keep the encoded batch staged for a compatible retry (`max_rows >= staged rows`).
+    Retryable(Option<FfiError>),
+    /// Permanent delivery failure (such as a batch exceeding JNI's `i32::MAX` `byte[]` limit);
+    /// release the cursor and staged buffer immediately and refuse subsequent reads.
+    Terminal(FfiError),
+}
+
+enum CursorInner {
+    Open(CursorState),
+    /// A batch already encoded against the cursor's shared `TermTable` whose delivery
+    /// across JNI failed transiently (for example on JVM `OutOfMemoryError` or
+    /// `SetLongArrayRegion` exception). Preserving it with its encoded `rows` count ensures
+    /// a compatible retry (`max_rows >= rows`) returns the exact missing batch and its
+    /// dictionary definitions, while a smaller `max_rows` is explicitly rejected before
+    /// delivery instead of violating the caller's row limit.
+    Staged {
+        batch: Batch,
+        rows: u32,
+        rest: Option<CursorState>,
+    },
+    /// Permanent delivery failure; cursor state and buffers have been released.
+    Failed(String),
+    Done,
+}
+
 /// The rest of the quads of a `find`, read from one snapshot.
 #[derive(uniffi::Object)]
 pub struct FfiCursor {
     snap: Arc<Snapshot>,
     labels: Labels,
-    state: Mutex<Option<CursorState>>,
+    state: Mutex<CursorInner>,
 }
 
 impl CursorState {
-    /// Up to `max` quads as a batch of four columns, the graph first.
-    fn batch(&mut self, snap: &Snapshot, labels: &Labels, max: u32) -> FfiResult<Vec<u8>> {
+    /// Up to `max` quads as a batch of four columns, the graph first, with its row count.
+    fn batch(&mut self, snap: &Snapshot, labels: &Labels, max: u32) -> FfiResult<(Vec<u8>, u32)> {
         let mut w = RowWriter::new(&mut self.table, 4);
         labels.with(|_, label| -> FfiResult<()> {
             while w.rows() < max {
@@ -210,7 +240,80 @@ impl CursorState {
                 None => self.done = true,
             }
         }
-        Ok(w.finish())
+        let rows = w.rows();
+        Ok((w.finish(), rows))
+    }
+}
+
+impl FfiCursor {
+    /// Deliver the next batch through `deliver`, keeping it staged on transient failures
+    /// (`DeliverResult::Retryable`), rejecting incompatible smaller retry row limits before
+    /// delivery, and releasing cursor state on permanent failures (`DeliverResult::Terminal`).
+    pub(crate) fn next_batch_deliver<R>(
+        &self,
+        max_rows: u32,
+        deliver: impl FnOnce(&Batch) -> DeliverResult<R>,
+    ) -> FfiResult<Option<R>> {
+        let requested = max_rows.clamp(1, MAX_FIND_ROWS);
+        let mut st = self.state.lock();
+        let (batch, rows, rest) = match std::mem::replace(&mut *st, CursorInner::Done) {
+            CursorInner::Staged { batch, rows, rest } => {
+                if requested < rows {
+                    *st = CursorInner::Staged { batch, rows, rest };
+                    return Err(FfiError::new(
+                        ErrorKind::Invalid,
+                        format!(
+                            "retry max_rows ({requested}) is smaller than the staged batch ({rows} rows)"
+                        ),
+                    ));
+                }
+                (batch, rows, rest)
+            }
+            CursorInner::Failed(msg) => {
+                *st = CursorInner::Failed(msg.clone());
+                return Err(FfiError::new(ErrorKind::Other, msg));
+            }
+            CursorInner::Open(mut s) => match s.batch(&self.snap, &self.labels, requested) {
+                Ok((batch, rows)) => {
+                    let done = s.done;
+                    let rest = (!done).then_some(s);
+                    (Batch { batch, done }, rows, rest)
+                }
+                Err(e) => {
+                    *st = CursorInner::Open(s);
+                    return Err(e);
+                }
+            },
+            CursorInner::Done => (
+                Batch {
+                    batch: encode::empty_batch(4),
+                    done: true,
+                },
+                0,
+                None,
+            ),
+        };
+        match deliver(&batch) {
+            DeliverResult::Delivered(val) => {
+                *st = rest.map_or(CursorInner::Done, CursorInner::Open);
+                Ok(Some(val))
+            }
+            DeliverResult::Retryable(err) => {
+                *st = CursorInner::Staged { batch, rows, rest };
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(None),
+                }
+            }
+            DeliverResult::Terminal(err) => {
+                // Drop `batch` and `rest` immediately so oversized buffers and snapshot
+                // holds are not retained after a permanent delivery refusal.
+                let msg = err.to_string();
+                drop((batch, rest));
+                *st = CursorInner::Failed(msg);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -218,25 +321,50 @@ impl CursorState {
 impl FfiCursor {
     /// The next batch of up to `max_rows` quads.
     pub fn next_batch(&self, max_rows: u32) -> FfiResult<Batch> {
+        let requested = max_rows.clamp(1, MAX_FIND_ROWS);
         let mut st = self.state.lock();
-        let Some(s) = st.as_mut() else {
-            return Ok(Batch {
+        match std::mem::replace(&mut *st, CursorInner::Done) {
+            CursorInner::Staged { batch, rows, rest } => {
+                if requested < rows {
+                    *st = CursorInner::Staged { batch, rows, rest };
+                    return Err(FfiError::new(
+                        ErrorKind::Invalid,
+                        format!(
+                            "retry max_rows ({requested}) is smaller than the staged batch ({rows} rows)"
+                        ),
+                    ));
+                }
+                *st = rest.map_or(CursorInner::Done, CursorInner::Open);
+                Ok(batch)
+            }
+            CursorInner::Failed(msg) => {
+                *st = CursorInner::Failed(msg.clone());
+                Err(FfiError::new(ErrorKind::Other, msg))
+            }
+            CursorInner::Open(mut s) => match s.batch(&self.snap, &self.labels, requested) {
+                Ok((batch, _)) => {
+                    let done = s.done;
+                    if !done {
+                        *st = CursorInner::Open(s);
+                    }
+                    Ok(Batch { batch, done })
+                }
+                Err(e) => {
+                    *st = CursorInner::Open(s);
+                    Err(e)
+                }
+            },
+            CursorInner::Done => Ok(Batch {
                 batch: encode::empty_batch(4),
                 done: true,
-            });
-        };
-        let batch = s.batch(&self.snap, &self.labels, max_rows.clamp(1, MAX_FIND_ROWS))?;
-        let done = s.done;
-        if done {
-            *st = None;
+            }),
         }
-        Ok(Batch { batch, done })
     }
 
     /// Free the cursor's state (and its hold on the snapshot's scan) before the object
     /// itself is freed.
     pub fn release(&self) {
-        *self.state.lock() = None;
+        *self.state.lock() = CursorInner::Done;
     }
 }
 
@@ -266,12 +394,12 @@ impl SnapReader<'_> {
             peeked: None,
             done: false,
         };
-        let batch = st.batch(self.snap, self.labels, first_rows.clamp(1, MAX_FIND_ROWS))?;
+        let (batch, _) = st.batch(self.snap, self.labels, first_rows.clamp(1, MAX_FIND_ROWS))?;
         let cursor = (!st.done).then(|| {
             Arc::new(FfiCursor {
                 snap: self.snap.clone(),
                 labels: self.labels.clone(),
-                state: Mutex::new(Some(st)),
+                state: Mutex::new(CursorInner::Open(st)),
             })
         });
         Ok(FindResult { batch, cursor })
@@ -289,7 +417,7 @@ impl SnapReader<'_> {
             peeked: None,
             done: false,
         };
-        st.batch(self.snap, self.labels, u32::MAX)
+        Ok(st.batch(self.snap, self.labels, u32::MAX)?.0)
     }
 
     pub fn count(&self, pattern: &[u8]) -> FfiResult<u64> {

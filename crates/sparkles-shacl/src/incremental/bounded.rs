@@ -24,11 +24,11 @@ impl<'a> Work<'a> {
     pub(crate) fn new(opts: &'a ValidateOptions, limit: u64) -> Self {
         Self {
             opts,
-            deadline: opts
-                .deadline
-                .into_iter()
-                .chain(opts.timeout.map(|t| Instant::now() + t))
-                .min(),
+            deadline: crate::validate::normalize_deadline(
+                opts.deadline,
+                opts.timeout,
+                Instant::now(),
+            ),
             limit,
             used: 0,
         }
@@ -666,5 +666,26 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[test]
+    fn work_checked_deadline_handles_unrepresentable_timeout() {
+        let opts = ValidateOptions {
+            timeout: Some(Duration::MAX),
+            ..Default::default()
+        };
+        let work = Work::new(&opts, 10);
+        assert_eq!(work.deadline, None);
+        assert!(work.check().is_ok());
+
+        let past = Instant::now() - Duration::from_secs(1);
+        let opts = ValidateOptions {
+            deadline: Some(past),
+            timeout: Some(Duration::MAX),
+            ..Default::default()
+        };
+        let work = Work::new(&opts, 10);
+        assert_eq!(work.deadline, Some(past));
+        assert!(matches!(work.check(), Err(Error::Timeout)));
     }
 }

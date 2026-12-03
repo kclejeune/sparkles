@@ -530,6 +530,191 @@ fn an_unresolved_inconsistency_leaves_every_class_open() {
     partial_answers(true);
 }
 
+#[test]
+fn partial_answers_top_and_pending_candidate_propagation_are_sound() {
+    // Controlled single-thread stop-point probe for Tier D partial-answer soundness:
+    // 1. TOP disjunctions with a common consequence entailed via Phase 3 candidate tests
+    //    (probing whether skipping `r != TOP` in `partial::record` can certify a named
+    //    class complete while missing an entailment from `(TOP, A)`).
+    // 2. An existential link `:X -> :Y` where `:Y` has a pending Phase 3 candidate whose
+    //    consequence enables a new subsumer `:Z` on `:X` (probing whether running
+    //    `has_pending_candidate` after `drop(rev_edges)` fails to propagate openness
+    //    backward to `:X`).
+    let cases: &[(&str, &str)] = &[
+        (
+            "top_disjunction_minimal_abc",
+            "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C))
+             SubClassOf(owl:Thing ObjectUnionOf(:A :B))
+             SubClassOf(:A :C)
+             SubClassOf(:B :C)",
+        ),
+        (
+            "top_disjunction_common_consequence_abc",
+            "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C))
+             Declaration(Class(:X)) Declaration(Class(:Y))
+             SubClassOf(owl:Thing ObjectUnionOf(:A :B))
+             SubClassOf(:A :C)
+             SubClassOf(:B :C)
+             SubClassOf(:X :Y)",
+        ),
+        (
+            "top_disjunction_common_consequence_cab",
+            "Declaration(Class(:C)) Declaration(Class(:A)) Declaration(Class(:B))
+             Declaration(Class(:X)) Declaration(Class(:Y))
+             SubClassOf(owl:Thing ObjectUnionOf(:A :B))
+             SubClassOf(:A :C)
+             SubClassOf(:B :C)
+             SubClassOf(:X :Y)",
+        ),
+        (
+            "top_nested_disjunction_with_arm_satisfied_by_x",
+            "Declaration(Class(:G)) Declaration(Class(:A)) Declaration(Class(:B))
+             Declaration(Class(:P)) Declaration(Class(:Q)) Declaration(Class(:X))
+             SubClassOf(owl:Thing ObjectUnionOf(:A :B))
+             SubClassOf(:A ObjectUnionOf(:P :Q))
+             SubClassOf(:P :G)
+             SubClassOf(:Q :G)
+             SubClassOf(:B :G)
+             SubClassOf(:X :A)",
+        ),
+        (
+            "top_disjunction_with_existential_trigger",
+            "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C))
+             Declaration(Class(:X)) Declaration(Class(:Y)) Declaration(Class(:Z))
+             SubClassOf(owl:Thing ObjectUnionOf(:A :B))
+             SubClassOf(:A :C)
+             SubClassOf(:B :C)
+             SubClassOf(:X ObjectSomeValuesFrom(:r :Y))
+             SubClassOf(ObjectSomeValuesFrom(:r :C) :Z)",
+        ),
+        (
+            "top_pending_candidate_via_existential_to_top",
+            "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C))
+             Declaration(Class(:X)) Declaration(Class(:Z))
+             SubClassOf(owl:Thing ObjectUnionOf(:A :B))
+             SubClassOf(:A :C)
+             SubClassOf(:B :C)
+             SubClassOf(:X :A)
+             SubClassOf(:X ObjectSomeValuesFrom(:r owl:Thing))
+             SubClassOf(ObjectSomeValuesFrom(:r :C) :Z)",
+        ),
+        (
+            "top_pending_candidate_via_existential_to_y_with_x_satisfying_arm",
+            "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C))
+             Declaration(Class(:X)) Declaration(Class(:Y)) Declaration(Class(:Z))
+             SubClassOf(owl:Thing ObjectUnionOf(:A :B))
+             SubClassOf(:A :C)
+             SubClassOf(:B :C)
+             SubClassOf(:X :A)
+             SubClassOf(:X ObjectSomeValuesFrom(:r :Y))
+             SubClassOf(ObjectSomeValuesFrom(:r :C) :Z)",
+        ),
+        (
+            "existential_target_pending_candidate_abc",
+            "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C))
+             Declaration(Class(:X)) Declaration(Class(:Y)) Declaration(Class(:Z))
+             SubClassOf(:X ObjectSomeValuesFrom(:r :Y))
+             SubClassOf(:Y ObjectUnionOf(:A :B))
+             SubClassOf(:A :C)
+             SubClassOf(:B :C)
+             SubClassOf(ObjectSomeValuesFrom(:r :C) :Z)",
+        ),
+        (
+            "existential_target_pending_candidate_cab",
+            "Declaration(Class(:C)) Declaration(Class(:A)) Declaration(Class(:B))
+             Declaration(Class(:X)) Declaration(Class(:Y)) Declaration(Class(:Z))
+             SubClassOf(:X ObjectSomeValuesFrom(:r :Y))
+             SubClassOf(:Y ObjectUnionOf(:A :B))
+             SubClassOf(:A :C)
+             SubClassOf(:B :C)
+             SubClassOf(ObjectSomeValuesFrom(:r :C) :Z)",
+        ),
+        (
+            "existential_target_deep_disjunction_pending_candidate",
+            "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C))
+             Declaration(Class(:P)) Declaration(Class(:Q)) Declaration(Class(:X))
+             Declaration(Class(:Y)) Declaration(Class(:Z))
+             SubClassOf(:X ObjectSomeValuesFrom(:r :Y))
+             SubClassOf(:Y ObjectUnionOf(:A :B))
+             SubClassOf(:A ObjectUnionOf(:P :Q))
+             SubClassOf(:P :C)
+             SubClassOf(:Q :C)
+             SubClassOf(:B :C)
+             SubClassOf(ObjectSomeValuesFrom(:r :C) :Z)",
+        ),
+    ];
+
+    let mut tested_any_candidates = false;
+    for &(name, ofn) in cases {
+        let ax = axioms(ofn);
+        let cs = classes(&ax);
+        let full = Classifier::of(&ax).classify(&Limits::default()).unwrap();
+        assert!(full.complete, "{name}: full run incomplete");
+        assert!(full.consistent, "{name}: full run inconsistent");
+        assert_eq!(
+            full.stats.tier,
+            Tier::Disjunctive,
+            "{name}: expected Tier D"
+        );
+        if full.stats.dl_tests > 0 {
+            tested_any_candidates = true;
+        }
+        for expansion in [Expansion::Cautious, Expansion::Eager] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let p = polls.clone();
+            let again = Classifier::of(&ax)
+                .classify(&Limits {
+                    threads: 1,
+                    expansion,
+                    cancelled: Some(Arc::new(move || {
+                        p.fetch_add(1, Ordering::Relaxed);
+                        false
+                    })),
+                    ..Limits::default()
+                })
+                .unwrap();
+            assert_eq!(pairs(&again.taxonomy, &cs), pairs(&full.taxonomy, &cs));
+            let total = polls.load(Ordering::Relaxed);
+            for k in 0..=total {
+                if let Ok(out) = Classifier::of(&ax).classify(&cancelled_at(k, 1, expansion)) {
+                    check_partial(&out, &full, &cs);
+                    // Also check equivalence classes and owl:Thing subsumptions for every
+                    // named class certified complete (not in `out.incomplete`). If a class
+                    // `:C` is equivalent to `owl:Thing` in the full taxonomy, certifying `:C`
+                    // complete while missing `owl:Thing ⊑ :C` violates partial-answer soundness.
+                    let open: BTreeSet<&Class> = out.incomplete.iter().collect();
+                    for x in &cs {
+                        if *x == Class::thing() || *x == Class::nothing() || open.contains(x) {
+                            continue;
+                        }
+                        let got_eq: BTreeSet<String> = out
+                            .taxonomy
+                            .equivalents(x)
+                            .iter()
+                            .map(|c| c.as_str().to_string())
+                            .collect();
+                        let want_eq: BTreeSet<String> = full
+                            .taxonomy
+                            .equivalents(x)
+                            .iter()
+                            .map(|c| c.as_str().to_string())
+                            .collect();
+                        assert_eq!(
+                            got_eq, want_eq,
+                            "{name} ({expansion:?}, k={k}): {x:?} certified complete with wrong equivalents (incomplete={:?})",
+                            out.incomplete
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        tested_any_candidates,
+        "at least one probe ontology must exercise Phase 3 candidate tests"
+    );
+}
+
 /// The cases of [`many`] with the successors picked by arithmetic, as the surfaces' tests
 /// of the `sparkles` crate and the bindings write them.
 fn cases(n: usize) -> String {

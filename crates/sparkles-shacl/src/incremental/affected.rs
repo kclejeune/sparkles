@@ -60,11 +60,7 @@ pub fn check_target_producers(
 
 fn deadline_options(opts: &ValidateOptions, start: std::time::Instant) -> ValidateOptions {
     let mut normalized = opts.clone();
-    normalized.deadline = opts
-        .deadline
-        .into_iter()
-        .chain(opts.timeout.map(|timeout| start + timeout))
-        .min();
+    normalized.deadline = crate::validate::normalize_deadline(opts.deadline, opts.timeout, start);
     normalized.timeout = None;
     normalized
 }
@@ -264,5 +260,56 @@ mod tests {
             ..opts
         };
         assert_eq!(deadline_options(&opts, start).deadline, Some(earlier));
+    }
+
+    #[test]
+    fn incremental_validation_handles_unrepresentable_timeout() {
+        let start = Instant::now();
+        let opts = ValidateOptions {
+            timeout: Some(Duration::MAX),
+            ..Default::default()
+        };
+        let normalized = deadline_options(&opts, start);
+        assert_eq!(normalized.deadline, None);
+        assert_eq!(normalized.timeout, None);
+
+        let store = Store::in_memory(StoreOptions::default());
+        let shapes = Shapes::parse("", sparkles_core::io::RdfFormat::Turtle, None).unwrap();
+        let snap = store.snapshot();
+
+        check_target_producers(&shapes, &opts, 100).unwrap();
+        let report = validate_affected(
+            &snap,
+            &snap,
+            &shapes,
+            &[],
+            &[],
+            &opts,
+            AffectedLimits::default(),
+        )
+        .unwrap();
+        assert!(report.conforms);
+
+        let past = start - Duration::from_secs(1);
+        let expired = ValidateOptions {
+            deadline: Some(past),
+            timeout: Some(Duration::MAX),
+            ..Default::default()
+        };
+        assert_eq!(deadline_options(&expired, start).deadline, Some(past));
+        let err = validate_affected(
+            &snap,
+            &snap,
+            &shapes,
+            &[],
+            &[],
+            &expired,
+            AffectedLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<Error>(), Some(Error::Timeout)),
+            "expected timeout error, got {err:?}"
+        );
     }
 }

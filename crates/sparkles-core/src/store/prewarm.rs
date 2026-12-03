@@ -274,6 +274,10 @@ fn page_file_name(name: &str) -> bool {
             .any(|p| name == format!("{}.dat", p.name()))
 }
 
+/// Generation files that grow or shrink concurrently with live writers and must never be
+/// memory-mapped for `mincore` residency checks.
+const MUTABLE_GENERATION_FILES: [&str; 2] = ["wal.log", "delta.vocab"];
+
 /// The files of `dir` whose pages a list records, by name.
 fn page_files(dir: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
@@ -284,6 +288,7 @@ fn page_files(dir: &Path) -> Result<Vec<String>> {
         }
         if let Some(name) = e.file_name().to_str()
             && page_file_name(name)
+            && !MUTABLE_GENERATION_FILES.contains(&name)
         {
             names.push(name.to_string());
         }
@@ -299,8 +304,7 @@ fn resident_ranges(path: &Path, budget: &mut u64) -> Result<Vec<[u64; 2]>> {
     use std::os::unix::fs::MetadataExt;
     let f = std::fs::File::open(path)?;
     let meta = f.metadata()?;
-    let len = meta.len() as usize;
-    if len == 0 {
+    if meta.len() == 0 {
         return Ok(Vec::new());
     }
     // Linux answers mincore for a file the caller neither owns nor may write as if every
@@ -311,6 +315,10 @@ fn resident_ranges(path: &Path, budget: &mut u64) -> Result<Vec<[u64; 2]>> {
     }
     // SAFETY: the mapping is only passed to mincore, which reads no file data
     let map = unsafe { memmap2::Mmap::map(&f)? };
+    let len = map.len();
+    if len == 0 {
+        return Ok(Vec::new());
+    }
     let ps = page_size();
     let pages = len.div_ceil(ps);
     let mut vec = vec![0u8; pages];
@@ -639,5 +647,30 @@ mod tests {
         assert_eq!(got.unwrap(), Some(want));
         assert_eq!(hinted, want);
         assert!(calls > 2, "the window refills as the reads go");
+    }
+
+    #[test]
+    fn record_prewarm_excludes_mutable_wal_and_delta_vocab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store_with_data(tmp.path());
+        // Write uncompacted data so both wal.log and delta.vocab are populated.
+        load(
+            &store,
+            "<http://e/new> <http://e/p> \"fresh-wal-entry\" .\n".into(),
+        );
+        let gen_dir = store.snapshot().generation.dir.clone().unwrap();
+        assert!(gen_dir.join("wal.log").metadata().unwrap().len() > 0);
+        assert!(gen_dir.join("delta.vocab").metadata().unwrap().len() > 0);
+        let listed = page_files(&gen_dir).unwrap();
+        assert!(
+            !listed.iter().any(|n| n == "wal.log" || n == "delta.vocab"),
+            "mutable files must be excluded: {listed:?}"
+        );
+
+        store.record_prewarm().unwrap().unwrap();
+        let list: List =
+            serde_json::from_slice(&std::fs::read(store.prewarm_path().unwrap()).unwrap()).unwrap();
+        assert!(!list.pages.contains_key("wal.log"));
+        assert!(!list.pages.contains_key("delta.vocab"));
     }
 }

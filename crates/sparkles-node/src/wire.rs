@@ -202,6 +202,15 @@ pub struct TermTable {
     datatypes: Vec<(String, u32)>,
 }
 
+#[derive(Clone, Copy)]
+struct TableMark {
+    text_len: usize,
+    units: u32,
+    ascii: bool,
+    entries_len: usize,
+    datatypes_len: usize,
+}
+
 impl TermTable {
     /// A table sized for a batch of about `rows` rows. It grows as needed, and a small
     /// first batch, such as a lookup's, allocates little.
@@ -222,6 +231,28 @@ impl TermTable {
         }
     }
 
+    fn mark(&self) -> TableMark {
+        TableMark {
+            text_len: self.text.len(),
+            units: self.units,
+            ascii: self.ascii,
+            entries_len: self.entries.len(),
+            datatypes_len: self.datatypes.len(),
+        }
+    }
+
+    fn rollback(&mut self, m: TableMark) {
+        let old_count = (m.entries_len / 4) as u32;
+        self.text.truncate(m.text_len);
+        self.units = m.units;
+        self.ascii = m.ascii;
+        self.entries.truncate(m.entries_len);
+        self.datatypes.truncate(m.datatypes_len);
+        self.index.retain(|_, id| *id < old_count);
+        self.ids.retain(|_, id| *id < old_count);
+        self.keys.retain(|_, (id, _)| *id < old_count);
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len() / 4
     }
@@ -231,16 +262,26 @@ impl TermTable {
         self.text.len()
     }
 
-    fn push_text(&mut self, s: &str) -> (u32, u32) {
+    fn push_text(&mut self, s: &str) -> sparkles::Result<(u32, u32)> {
         let start = self.units;
-        self.text.push_str(s);
-        self.units += if s.is_ascii() {
-            s.len() as u32
+        let is_ascii = s.is_ascii();
+        let units = if is_ascii {
+            s.len()
         } else {
-            self.ascii = false;
-            s.encode_utf16().count() as u32
+            s.encode_utf16().count()
         };
-        (start, self.units)
+        let end = u32::try_from(units)
+            .ok()
+            .and_then(|n| self.units.checked_add(n))
+            .ok_or_else(|| {
+                sparkles::Error::Invalid("wire batch text exceeds u32 UTF-16 offset limit".into())
+            })?;
+        if !is_ascii {
+            self.ascii = false;
+        }
+        self.text.push_str(s);
+        self.units = end;
+        Ok((start, end))
     }
 
     fn push_entry(&mut self, kind: u32, a: u32, b: u32, c: u32) -> u32 {
@@ -250,26 +291,36 @@ impl TermTable {
     }
 
     /// The entry of a cell, added if the batch does not have it yet.
-    pub fn cell(&mut self, cell: Cell) -> u32 {
+    /// Rolls back all partial text/entry writes if a composite term overflows.
+    pub fn cell(&mut self, cell: Cell) -> sparkles::Result<u32> {
         if let Some(id) = self.index.get(&cell) {
-            return *id;
+            return Ok(*id);
         }
-        let id = match &cell {
-            Cell::DefaultGraph => self.push_entry(DEFAULT_GRAPH, 0, 0, 0),
+        let mark = self.mark();
+        let res = match &cell {
+            Cell::DefaultGraph => Ok(self.push_entry(DEFAULT_GRAPH, 0, 0, 0)),
             Cell::Term(t) => self.term(t),
         };
-        self.index.insert(cell, id);
-        id
+        match res {
+            Ok(id) => {
+                self.index.insert(cell, id);
+                Ok(id)
+            }
+            Err(e) => {
+                self.rollback(mark);
+                Err(e)
+            }
+        }
     }
 
-    fn term(&mut self, t: &Term) -> u32 {
-        match t {
+    fn term(&mut self, t: &Term) -> sparkles::Result<u32> {
+        Ok(match t {
             Term::NamedNode(n) => {
-                let (a, b) = self.push_text(n.as_str());
+                let (a, b) = self.push_text(n.as_str())?;
                 self.push_entry(NAMED, a, b, 0)
             }
             Term::BlankNode(n) => {
-                let (a, b) = self.push_text(n.as_str());
+                let (a, b) = self.push_text(n.as_str())?;
                 self.push_entry(BLANK, a, b, 0)
             }
             Term::Literal(l) => match l.language() {
@@ -279,13 +330,13 @@ impl TermTable {
                         Some(BaseDirection::Ltr) => LANG_LTR,
                         Some(BaseDirection::Rtl) => LANG_RTL,
                     };
-                    let (a, b) = self.push_text(l.value());
-                    let (_, c) = self.push_text(language);
+                    let (a, b) = self.push_text(l.value())?;
+                    let (_, c) = self.push_text(language)?;
                     self.push_entry(kind, a, b, c)
                 }
                 None => {
-                    let datatype = self.datatype(l.datatype().as_str());
-                    let (a, b) = self.push_text(l.value());
+                    let datatype = self.datatype(l.datatype().as_str())?;
+                    let (a, b) = self.push_text(l.value())?;
                     self.push_entry(TYPED, a, b, datatype)
                 }
             },
@@ -293,34 +344,47 @@ impl TermTable {
                 let subject = self.cell(Cell::Term(match &t.subject {
                     NamedOrBlankNode::NamedNode(n) => n.clone().into(),
                     NamedOrBlankNode::BlankNode(n) => n.clone().into(),
-                }));
-                let predicate = self.cell(Cell::Term(t.predicate.clone().into()));
-                let object = self.cell(Cell::Term(t.object.clone()));
+                }))?;
+                let predicate = self.cell(Cell::Term(t.predicate.clone().into()))?;
+                let object = self.cell(Cell::Term(t.object.clone()))?;
                 self.push_entry(TRIPLE, subject, predicate, object)
             }
-        }
+        })
     }
 
     /// The entries of a quad of engine ids, each id decoded once per batch; `None` when
-    /// one of them has no term.
-    pub fn quad_ids(&mut self, snap: &Snapshot, q: [Id; 4]) -> Option<[u32; 4]> {
+    /// one of them has no term. Rolls back partial additions if encoding overflows.
+    pub fn quad_ids(&mut self, snap: &Snapshot, q: [Id; 4]) -> sparkles::Result<Option<[u32; 4]>> {
+        let mark = self.mark();
         let mut out = [0; 4];
         for (cell, id) in out.iter_mut().zip(q) {
             *cell = match self.ids.get(&id.0) {
                 Some(e) => *e,
                 None => {
-                    let e = if id == Id::DEFAULT_GRAPH {
+                    let res = if id == Id::DEFAULT_GRAPH {
                         self.cell(Cell::DefaultGraph)
                     } else {
                         // an id is one term, so the id map alone keeps it once
-                        self.term(&snap.term(id)?)
+                        let Some(term) = snap.term(id) else {
+                            self.rollback(mark);
+                            return Ok(None);
+                        };
+                        self.term(&term)
                     };
-                    self.ids.insert(id.0, e);
-                    e
+                    match res {
+                        Ok(e) => {
+                            self.ids.insert(id.0, e);
+                            e
+                        }
+                        Err(err) => {
+                            self.rollback(mark);
+                            return Err(err);
+                        }
+                    }
                 }
             };
         }
-        Some(out)
+        Ok(Some(out))
     }
 
     /// Start the cells of another batch of the query. Its first cell of each key asks the
@@ -348,22 +412,29 @@ impl TermTable {
             }
             return Ok(*entry);
         }
+        let mark = self.mark();
         let entry = match decode()? {
-            Some(t) => self.term(&t),
+            Some(t) => match self.term(&t) {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.rollback(mark);
+                    return Err(e);
+                }
+            },
             None => 0,
         };
         self.keys.insert(key, (entry, round));
         Ok(entry)
     }
 
-    fn datatype(&mut self, iri: &str) -> u32 {
+    fn datatype(&mut self, iri: &str) -> sparkles::Result<u32> {
         if let Some((_, id)) = self.datatypes.iter().find(|(d, _)| d == iri) {
-            return *id;
+            return Ok(*id);
         }
-        let (a, b) = self.push_text(iri);
+        let (a, b) = self.push_text(iri)?;
         let id = self.push_entry(NAMED, a, b, 0);
         self.datatypes.push((iri.to_owned(), id));
-        id
+        Ok(id)
     }
 
     /// The finished batch: `cells` holds `rows` rows of `width` cells.
@@ -384,5 +455,44 @@ impl TermTable {
             },
             data: Words(data),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_text_rejects_u32_utf16_offset_overflow_without_wrapping() {
+        let mut table = TermTable::new(4);
+        table.units = u32::MAX - 2;
+        assert_eq!(table.push_text("ab").unwrap(), (u32::MAX - 2, u32::MAX));
+        assert!(table.ascii);
+
+        let err = table.push_text("c").unwrap_err();
+        assert!(err.to_string().contains("UTF-16 offset"), "{err}");
+        assert_eq!(table.units, u32::MAX);
+        assert_eq!(table.text, "ab");
+
+        // A supplementary scalar value encodes as 2 UTF-16 code units.
+        table.units = u32::MAX - 1;
+        let err = table.push_text("😀").unwrap_err();
+        assert!(err.to_string().contains("UTF-16 offset"), "{err}");
+        assert_eq!(table.units, u32::MAX - 1);
+        assert!(
+            table.ascii,
+            "failed non-ASCII push must not mutate ascii flag"
+        );
+
+        // Composite terms (e.g. language-tagged literals) must roll back earlier fields
+        // when a later field overflows.
+        let mut table = TermTable::new(4);
+        table.units = u32::MAX - 1;
+        let lit = oxrdf::Literal::new_language_tagged_literal("a", "en").unwrap();
+        let err = table.cell(Cell::Term(Term::Literal(lit))).unwrap_err();
+        assert!(err.to_string().contains("UTF-16 offset"), "{err}");
+        assert_eq!(table.units, u32::MAX - 1);
+        assert!(table.text.is_empty());
+        assert_eq!(table.len(), 1);
     }
 }

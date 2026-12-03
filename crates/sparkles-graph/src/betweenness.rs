@@ -71,9 +71,9 @@ pub fn run_view(g: GraphView<'_>, p: &Params, par: &Par, ctl: &Control) -> Resul
         for &s in &sources[lo..hi] {
             work.tick("betweenness-source")?;
             if weighted {
-                w.dijkstra(g, s, &mut work)?;
+                w.dijkstra(g, s, ctl, &mut work)?;
             } else {
-                w.bfs(g, s, &mut work)?;
+                w.bfs(g, s, ctl, &mut work)?;
             }
             w.accumulate(inn, s, &mut acc, &mut work)?;
         }
@@ -103,10 +103,84 @@ pub fn run_view(g: GraphView<'_>, p: &Params, par: &Par, ctl: &Control) -> Resul
     Ok(score.into_output())
 }
 
+/// Switch `sigma` to mantissa-plus-exponent representation once any shortest-path count
+/// exceeds this threshold, keeping both `sigma` and `1 / sigma` well inside normal f64
+/// range on the fast path while preventing `inf / inf = NaN` on deep DAGs.
+const SIGMA_SCALE_LIMIT: f64 = 1e150;
+
+/// Normalize a positive normal f64 into `[1.0, 2.0)` and fold its binary exponent into `e`.
+#[inline]
+fn normalize_scaled(m: f64, e: i64) -> (f64, i64) {
+    debug_assert!(m.is_normal() && m > 0.0);
+    let bits = m.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let mant = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+    (mant, e + exp)
+}
+
+/// Add two non-negative `(mantissa, exp2)` path counts without floating-point overflow.
+#[inline]
+fn add_scaled(a: (f64, i64), b: (f64, i64)) -> (f64, i64) {
+    if a.0 == 0.0 {
+        return if b.0 == 0.0 {
+            (0.0, 0)
+        } else {
+            normalize_scaled(b.0, b.1)
+        };
+    }
+    if b.0 == 0.0 {
+        return normalize_scaled(a.0, a.1);
+    }
+    let (mut m1, mut e1) = normalize_scaled(a.0, a.1);
+    let (mut m2, mut e2) = normalize_scaled(b.0, b.1);
+    if e1 < e2 {
+        std::mem::swap(&mut m1, &mut m2);
+        std::mem::swap(&mut e1, &mut e2);
+    }
+    let diff = e1 - e2;
+    if diff >= 55 {
+        return (m1, e1);
+    }
+    let scale = f64::from_bits(((1023 - diff) as u64) << 52);
+    normalize_scaled(m1 + m2 * scale, e1)
+}
+
+/// Multiply a finite `val` by `2^shift` with a single IEEE-754 rounding even when the
+/// result lands in the subnormal range.
+#[inline]
+fn scale_pow2(mut val: f64, mut shift: i64) -> f64 {
+    if val == 0.0 || !val.is_finite() || shift == 0 {
+        return val;
+    }
+    if val.is_subnormal() {
+        val *= f64::from_bits(((1023 + 54) as u64) << 52);
+        shift -= 54;
+    }
+    let neg = val.is_sign_negative();
+    let (m, e) = normalize_scaled(val.abs(), shift);
+    let out = if e > 1023 {
+        f64::INFINITY
+    } else if e >= -1022 {
+        m * f64::from_bits(((1023 + e) as u64) << 52)
+    } else if e >= -1074 {
+        // Exact subnormal power of two `2^e`: enters subnormal range with a single rounding.
+        m * f64::from_bits(1u64 << (e + 1074))
+    } else if e == -1075 {
+        // `m * 0.5` is exact (normal in `[0.5, 1.0)`); multiplying by `2^-1074` rounds once.
+        (m * 0.5) * f64::from_bits(1u64)
+    } else {
+        0.0
+    };
+    if neg { -out } else { out }
+}
+
 /// The arrays of one single-source search.
 struct Search {
     dist: Buffer<f64>,
     sigma: Buffer<f64>,
+    /// Binary exponents for `sigma`, allocated lazily only when counts exceed
+    /// `SIGMA_SCALE_LIMIT`. Effective path count is `sigma[v] * 2^sigma_exp[v]`.
+    sigma_exp: Option<Buffer<i64>>,
     delta: Buffer<f64>,
     /// nodes in the order they were settled; each settles once
     order: Buffer<u32>,
@@ -119,6 +193,7 @@ impl Search {
         Ok(Search {
             dist: Buffer::splat("betweenness-distance", n, f64::INFINITY, ctl)?,
             sigma: Buffer::zeroed("betweenness-paths", n, ctl)?,
+            sigma_exp: None,
             delta: Buffer::zeroed("betweenness-dependency", n, ctl)?,
             order: Buffer::new("betweenness-order", n, ctl)?,
             done: Buffer::splat("betweenness-settled", n, false, ctl)?,
@@ -128,21 +203,57 @@ impl Search {
 
     fn reset(&mut self, work: &mut Work<'_>) -> Result<()> {
         work.tick_n(self.order.len() + 1, "betweenness-reset")?;
-        for &v in self.order.iter() {
-            self.dist[v as usize] = f64::INFINITY;
-            self.sigma[v as usize] = 0.0;
-            self.delta[v as usize] = 0.0;
-            self.done[v as usize] = false;
+        if let Some(exp) = &mut self.sigma_exp {
+            for &v in self.order.iter() {
+                let vi = v as usize;
+                self.dist[vi] = f64::INFINITY;
+                self.sigma[vi] = 0.0;
+                exp[vi] = 0;
+                self.delta[vi] = 0.0;
+                self.done[vi] = false;
+            }
+        } else {
+            for &v in self.order.iter() {
+                let vi = v as usize;
+                self.dist[vi] = f64::INFINITY;
+                self.sigma[vi] = 0.0;
+                self.delta[vi] = 0.0;
+                self.done[vi] = false;
+            }
         }
         self.order.clear();
         self.heap.clear();
         Ok(())
     }
 
-    fn bfs(&mut self, g: GraphView<'_>, s: u32, work: &mut Work<'_>) -> Result<()> {
+    #[inline]
+    fn add_sigma(&mut self, v: usize, u: usize, ctl: &Control) -> Result<()> {
+        if self.sigma_exp.is_none() {
+            let sum = self.sigma[v] + self.sigma[u];
+            if sum <= SIGMA_SCALE_LIMIT {
+                self.sigma[v] = sum;
+                return Ok(());
+            }
+            self.sigma_exp = Some(Buffer::<i64>::zeroed(
+                "betweenness-paths-exp",
+                self.sigma.len(),
+                ctl,
+            )?);
+        }
+        let exp = self.sigma_exp.as_mut().unwrap();
+        let (m, e) = add_scaled((self.sigma[v], exp[v]), (self.sigma[u], exp[u]));
+        self.sigma[v] = m;
+        exp[v] = e;
+        Ok(())
+    }
+
+    fn bfs(&mut self, g: GraphView<'_>, s: u32, ctl: &Control, work: &mut Work<'_>) -> Result<()> {
         self.reset(work)?;
         self.dist[s as usize] = 0.0;
         self.sigma[s as usize] = 1.0;
+        if let Some(exp) = &mut self.sigma_exp {
+            exp[s as usize] = 0;
+        }
         self.order.push(s)?;
         let mut head = 0;
         while head < self.order.len() {
@@ -157,17 +268,26 @@ impl Search {
                     self.order.push_within(v);
                 }
                 if self.dist[v as usize] == du + 1.0 {
-                    self.sigma[v as usize] += self.sigma[u as usize];
+                    self.add_sigma(v as usize, u as usize, ctl)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn dijkstra(&mut self, g: GraphView<'_>, s: u32, work: &mut Work<'_>) -> Result<()> {
+    fn dijkstra(
+        &mut self,
+        g: GraphView<'_>,
+        s: u32,
+        ctl: &Control,
+        work: &mut Work<'_>,
+    ) -> Result<()> {
         self.reset(work)?;
         self.dist[s as usize] = 0.0;
         self.sigma[s as usize] = 1.0;
+        if let Some(exp) = &mut self.sigma_exp {
+            exp[s as usize] = 0;
+        }
         self.heap.push(Reverse((OrdF64(0.0), s)))?;
         // nodes settle in order of distance and are collected in `order` as they do
         while let Some(Reverse((OrdF64(d), u))) = self.heap.pop() {
@@ -198,9 +318,12 @@ impl Search {
                 if nd < dv {
                     self.dist[v as usize] = nd;
                     self.sigma[v as usize] = self.sigma[u as usize];
+                    if let Some(exp) = &mut self.sigma_exp {
+                        exp[v as usize] = exp[u as usize];
+                    }
                     self.heap.push(Reverse((OrdF64(nd), v)))?;
                 } else if nd == dv {
-                    self.sigma[v as usize] += self.sigma[u as usize];
+                    self.add_sigma(v as usize, u as usize, ctl)?;
                 }
             }
         }
@@ -222,15 +345,31 @@ impl Search {
             let (row, ws) = (inn.row(w), inn.wrow(w));
             work.tick_n(row.len() + 1, "betweenness-accumulate")?;
             let dw = self.dist[w as usize];
-            let coeff = (1.0 + self.delta[w as usize]) / self.sigma[w as usize];
-            for (k, &u) in row.iter().enumerate() {
-                let du = self.dist[u as usize];
-                if du.is_infinite() {
-                    continue;
+            if let Some(exp) = &self.sigma_exp {
+                let (mw, ew) = normalize_scaled(self.sigma[w as usize], exp[w as usize]);
+                let weight = 1.0 + self.delta[w as usize];
+                for (k, &u) in row.iter().enumerate() {
+                    let du = self.dist[u as usize];
+                    if du.is_infinite() {
+                        continue;
+                    }
+                    let len = ws.map_or(1.0, |ws| ws[k] as f64);
+                    if du + len == dw {
+                        let (mu, eu) = normalize_scaled(self.sigma[u as usize], exp[u as usize]);
+                        self.delta[u as usize] += scale_pow2((mu / mw) * weight, eu - ew);
+                    }
                 }
-                let len = ws.map_or(1.0, |ws| ws[k] as f64);
-                if du + len == dw {
-                    self.delta[u as usize] += self.sigma[u as usize] * coeff;
+            } else {
+                let coeff = (1.0 + self.delta[w as usize]) / self.sigma[w as usize];
+                for (k, &u) in row.iter().enumerate() {
+                    let du = self.dist[u as usize];
+                    if du.is_infinite() {
+                        continue;
+                    }
+                    let len = ws.map_or(1.0, |ws| ws[k] as f64);
+                    if du + len == dw {
+                        self.delta[u as usize] += self.sigma[u as usize] * coeff;
+                    }
                 }
             }
             if w != s {
@@ -524,5 +663,105 @@ mod tests {
         };
         let s = run(&g, &p, &Par::single(), &Control::unlimited()).unwrap();
         assert_eq!(s, vec![0.0, 3.0, 4.0, 3.0, 0.0]);
+    }
+
+    #[test]
+    fn unweighted_diamond_chain_overflowing_f64_stays_finite_and_exact() {
+        // Source 0 followed by 1,026 layers of 2 vertices, fully connected between
+        // adjacent layers: layer 1,025 has 2^1024 shortest paths from 0, overflowing f64.
+        let layers = 1026u32;
+        let n = 1 + 2 * layers;
+        let mut edges = Vec::with_capacity(2 + 4 * (layers as usize - 1));
+        edges.push((0, 1));
+        edges.push((0, 2));
+        for j in 0..layers - 1 {
+            let a0 = 1 + 2 * j;
+            let b0 = 1 + 2 * (j + 1);
+            edges.push((a0, b0));
+            edges.push((a0, b0 + 1));
+            edges.push((a0 + 1, b0));
+            edges.push((a0 + 1, b0 + 1));
+        }
+        let g = digraph(n, &edges);
+        let s = run(
+            &g,
+            &Params::default(),
+            &Par::with_threads(2),
+            &Control::unlimited(),
+        )
+        .unwrap();
+        assert!(s.iter().all(|v| v.is_finite()), "found non-finite score");
+        assert_eq!(s[0], 0.0);
+        for j in 1..=layers as usize {
+            // (2j - 1) sources before layer j, 2(layers - j) targets after, split equally
+            // across the 2 vertices in layer j.
+            let want = ((2 * j - 1) * (layers as usize - j)) as f64;
+            for offset in 0..2 {
+                let v = 1 + 2 * (j - 1) + offset;
+                assert!(
+                    (s[v] - want).abs() <= 1e-6 * want.max(1.0),
+                    "layer {j} node {v}: got {} want {want}",
+                    s[v]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_power_of_two_and_weighted_overflow_chains_match_exact() {
+        // 700 layers of 3 vertices: 3^699 > 2^1108 > f64::MAX, exercising non-power-of-two
+        // mantissa addition and ratio scaling in both BFS and Dijkstra.
+        let layers = 700u32;
+        let n = 1 + 3 * layers;
+        let mut edges = Vec::with_capacity(3 + 9 * (layers as usize - 1));
+        let mut wedges = Vec::with_capacity(3 + 9 * (layers as usize - 1));
+        for k in 0..3 {
+            edges.push((0, 1 + k));
+            wedges.push((0, 1 + k, 1.0f32));
+        }
+        for j in 0..layers - 1 {
+            let a0 = 1 + 3 * j;
+            let b0 = 1 + 3 * (j + 1);
+            let w = if j % 2 == 0 { 0.5f32 } else { 1.0f32 };
+            for p in 0..3 {
+                for q in 0..3 {
+                    edges.push((a0 + p, b0 + q));
+                    wedges.push((a0 + p, b0 + q, w));
+                }
+            }
+        }
+        let ug = digraph(n, &edges);
+        let wg = weighted(n, &wedges);
+        for (label, g) in [("unweighted", &ug), ("weighted", &wg)] {
+            let s = run(g, &Params::default(), &Par::single(), &Control::unlimited()).unwrap();
+            assert!(
+                s.iter().all(|v| v.is_finite()),
+                "{label}: found non-finite score"
+            );
+            assert_eq!(s[0], 0.0);
+            for j in 1..=layers as usize {
+                let want = ((3 * j - 2) * (layers as usize - j)) as f64;
+                for offset in 0..3 {
+                    let v = 1 + 3 * (j - 1) + offset;
+                    assert!(
+                        (s[v] - want).abs() <= 1e-6 * want.max(1.0),
+                        "{label} layer {j} node {v}: got {} want {want}",
+                        s[v]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scale_pow2_single_rounds_subnormal_boundary() {
+        // `val = 1 / (2 - 2^-51)` is strictly above 0.5, so `val * 2^-1074` is strictly
+        // above `0.5 * 2^-1074` and rounds to the smallest positive subnormal (`bits == 1`).
+        let val = 1.0 / (2.0 - 2.0_f64.powi(-51));
+        assert_eq!(scale_pow2(val, -1074).to_bits(), 1);
+        // Exact midpoint `0.5 * 2^-1074` rounds to even (`0`).
+        assert_eq!(scale_pow2(0.5, -1074).to_bits(), 0);
+        // Normal result with negative shift.
+        assert_eq!(scale_pow2(1.5, -1022), 1.5 * f64::MIN_POSITIVE);
     }
 }
