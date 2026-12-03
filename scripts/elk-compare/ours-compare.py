@@ -147,6 +147,19 @@ def sparkles_consistency(report):
     return "unknown"
 
 
+def report_confirms_empty_realization(report):
+    """Return True iff `report` explicitly confirms `consistent is True` (without an
+    inconsistent/unknown consistency status) and `individuals == 0` as an integer."""
+    if not isinstance(report, dict):
+        return False
+    if report.get("consistent") is not True:
+        return False
+    if "consistency" in report and report.get("consistency") != "consistent":
+        return False
+    inds = report.get("individuals")
+    return type(inds) is int and inds == 0
+
+
 def judge_consistency(out, report, ref):
     dl = _load_dl_oracle()
     try:
@@ -318,11 +331,9 @@ def main(argv=None):
         if not real_path or not os.path.isfile(real_path):
             out["outcome"] = "failed"
             out["why"] = "missing realization output file"
-        elif os.path.getsize(real_path) == 0 and (
-            sparkles_consistency(report) == "inconsistent" or report.get("individuals", 0) != 0
-        ):
+        elif os.path.getsize(real_path) == 0 and not report_confirms_empty_realization(report):
             out["outcome"] = "failed"
-            out["why"] = "empty realization output contradicts report"
+            out["why"] = "empty realization output requires explicit consistent=true and individuals=0 in report"
         else:
             judge_realization(out, report, ref, real_path, strict=a.strict)
     else:

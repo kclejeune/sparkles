@@ -28,16 +28,39 @@ import sys
 THING = "http://www.w3.org/2002/07/owl#Thing"
 NOTHING = "http://www.w3.org/2002/07/owl#Nothing"
 OWL_NS = "http://www.w3.org/2002/07/owl#"
-TOKEN = re.compile(r"<([^>]*)>|([A-Za-z][\w.-]*)?:([\w.-]*)")
+BUILTIN_PREFIXES = {
+    "owl": OWL_NS,
+    "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+    "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+    "xsd": "http://www.w3.org/2001/XMLSchema#",
+}
+TERM_RE = re.compile(r"^(?:<([^<>\s]+)>|([A-Za-z][\w.-]*)?:([\w.-]*))$")
+PREFIX_RE = re.compile(r"^Prefix\(\s*([\w.-]*):=<([^<>\s]+)>\s*\)$")
+ONTOLOGY_OPEN_RE = re.compile(r"^Ontology\(\s*(?:<[^<>\s]+>(?:\s+<[^<>\s]+>)?\s*)?$")
+DECL_RE = re.compile(
+    r"^Declaration\((Class|NamedIndividual|ObjectProperty|DataProperty|AnnotationProperty|Datatype)\(([^()]+)\)\)$"
+)
+SUBCLASS_RE = re.compile(r"^SubClassOf\(([^()]+)\)$")
+EQUIV_RE = re.compile(r"^EquivalentClasses\(([^()]+)\)$")
+CLASS_ASSERT_RE = re.compile(r"^ClassAssertion\(([^()]+)\)$")
 
 
 def expand_terms(body, prefixes):
+    tokens = body.split()
+    if not tokens:
+        raise ValueError(f"empty IRI term list in {body!r}")
     out = []
-    for m in TOKEN.finditer(body):
+    for tok in tokens:
+        m = TERM_RE.fullmatch(tok)
+        if not m:
+            raise ValueError(f"malformed IRI term {tok!r} in {body!r}")
         if m.group(1) is not None:
             out.append(m.group(1))
         else:
-            out.append(prefixes.get(m.group(2) or "", "") + m.group(3))
+            pfx = m.group(2) or ""
+            if pfx not in prefixes:
+                raise ValueError(f"undeclared prefix {pfx!r} in {tok!r}")
+            out.append(prefixes[pfx] + m.group(3))
     return out
 
 
@@ -64,9 +87,10 @@ def read_consistency(path):
             return "consistent" if obj["consistent"] else "inconsistent"
         raise ValueError(f"JSON object in {path} has no consistency verdict")
     # Functional-style or el_classify taxonomy/realization file
-    prefixes = {"owl": OWL_NS}
+    prefixes = dict(BUILTIN_PREFIXES)
     recognized = 0
     inconsistent = False
+    open_ontology = False
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -75,38 +99,59 @@ def read_consistency(path):
             inconsistent = True
             recognized += 1
             continue
-        if line in ("Ontology(", ")"):
+        if ONTOLOGY_OPEN_RE.fullmatch(line):
+            if open_ontology:
+                raise ValueError(f"nested Ontology( in {path}: {line!r}")
+            open_ontology = True
             recognized += 1
             continue
-        m = re.match(r"Prefix\(([\w.-]*):=<([^>]*)>\)$", line)
+        if line == ")":
+            if not open_ontology:
+                raise ValueError(f"unexpected ')' outside Ontology( in {path}")
+            open_ontology = False
+            recognized += 1
+            continue
+        m = PREFIX_RE.fullmatch(line)
         if m:
             prefixes[m.group(1)] = m.group(2)
             recognized += 1
             continue
-        if line.startswith("SubClassOf(") and line.endswith(")"):
-            ts = expand_terms(line[len("SubClassOf(") : -1], prefixes)
+        m = SUBCLASS_RE.fullmatch(line)
+        if m:
+            ts = expand_terms(m.group(1), prefixes)
             if len(ts) != 2:
                 raise ValueError(f"malformed SubClassOf in {path}: {line!r}")
             if ts[0] == THING and ts[1] == NOTHING:
                 inconsistent = True
             recognized += 1
-        elif line.startswith("EquivalentClasses(") and line.endswith(")"):
-            ts = set(expand_terms(line[len("EquivalentClasses(") : -1], prefixes))
-            if not ts:
+            continue
+        m = EQUIV_RE.fullmatch(line)
+        if m:
+            ts = expand_terms(m.group(1), prefixes)
+            if len(ts) < 2:
                 raise ValueError(f"malformed EquivalentClasses in {path}: {line!r}")
-            if THING in ts and NOTHING in ts:
+            tset = set(ts)
+            if THING in tset and NOTHING in tset:
                 inconsistent = True
             recognized += 1
-        elif line.startswith("Declaration(") and line.endswith(")"):
+            continue
+        m = DECL_RE.fullmatch(line)
+        if m:
+            ts = expand_terms(m.group(2), prefixes)
+            if len(ts) != 1:
+                raise ValueError(f"malformed Declaration in {path}: {line!r}")
             recognized += 1
-        elif line.startswith("ClassAssertion(") and line.endswith(")"):
-            ts = expand_terms(line[len("ClassAssertion(") : -1], prefixes)
+            continue
+        m = CLASS_ASSERT_RE.fullmatch(line)
+        if m:
+            ts = expand_terms(m.group(1), prefixes)
             if len(ts) != 2:
                 raise ValueError(f"malformed ClassAssertion in {path}: {line!r}")
             if ts[0] == NOTHING:
                 inconsistent = True
             recognized += 1
-        elif line.startswith("EQ "):
+            continue
+        if line.startswith("EQ "):
             ts = set(line.split()[1:])
             if not ts:
                 raise ValueError(f"malformed EQ line in {path}: {line!r}")
@@ -134,6 +179,8 @@ def read_consistency(path):
             recognized += 1
         else:
             raise ValueError(f"unrecognized consistency content in {path}: {line!r}")
+    if open_ontology:
+        raise ValueError(f"unclosed Ontology( in {path}")
     if recognized == 0:
         raise ValueError(f"unrecognized consistency content in {path}")
     return "inconsistent" if inconsistent else "consistent"
@@ -182,41 +229,55 @@ def _read_ours_realization(lines, path="<realization>"):
 
 
 def _read_ref_realization(lines, path="<realization>"):
-    prefixes = {"owl": OWL_NS}
+    prefixes = dict(BUILTIN_PREFIXES)
     consistent = True
+    open_ontology = False
     inds = set()
     types = {}
     for line in lines:
-        if line in ("Ontology(", ")"):
+        if ONTOLOGY_OPEN_RE.fullmatch(line):
+            if open_ontology:
+                raise ValueError(f"nested Ontology( in {path}: {line!r}")
+            open_ontology = True
             continue
-        m = re.match(r"Prefix\(([\w.-]*):=<([^>]*)>\)$", line)
+        if line == ")":
+            if not open_ontology:
+                raise ValueError(f"unexpected ')' outside Ontology( in {path}")
+            open_ontology = False
+            continue
+        m = PREFIX_RE.fullmatch(line)
         if m:
             prefixes[m.group(1)] = m.group(2)
             continue
-        if line.startswith("SubClassOf(") and line.endswith(")"):
-            ts = expand_terms(line[len("SubClassOf(") : -1], prefixes)
+        m = SUBCLASS_RE.fullmatch(line)
+        if m:
+            ts = expand_terms(m.group(1), prefixes)
             if len(ts) != 2:
                 raise ValueError(f"malformed SubClassOf in {path}: {line!r}")
             if ts[0] == THING and ts[1] == NOTHING:
                 consistent = False
-        elif line.startswith("EquivalentClasses(") and line.endswith(")"):
-            ts = set(expand_terms(line[len("EquivalentClasses(") : -1], prefixes))
-            if not ts:
+            continue
+        m = EQUIV_RE.fullmatch(line)
+        if m:
+            ts = expand_terms(m.group(1), prefixes)
+            if len(ts) < 2:
                 raise ValueError(f"malformed EquivalentClasses in {path}: {line!r}")
-            if THING in ts and NOTHING in ts:
+            tset = set(ts)
+            if THING in tset and NOTHING in tset:
                 consistent = False
-        elif line.startswith("Declaration(NamedIndividual(") and line.endswith("))"):
-            ts = expand_terms(line[len("Declaration(NamedIndividual(") : -2], prefixes)
+            continue
+        m = DECL_RE.fullmatch(line)
+        if m and m.group(1) in ("NamedIndividual", "Class"):
+            ts = expand_terms(m.group(2), prefixes)
             if len(ts) != 1:
-                raise ValueError(f"malformed Declaration(NamedIndividual) in {path}: {line!r}")
-            inds.add(ts[0])
-            types.setdefault(ts[0], set())
-        elif line.startswith("Declaration(Class(") and line.endswith("))"):
-            ts = expand_terms(line[len("Declaration(Class(") : -2], prefixes)
-            if len(ts) != 1:
-                raise ValueError(f"malformed Declaration(Class) in {path}: {line!r}")
-        elif line.startswith("ClassAssertion(") and line.endswith(")"):
-            ts = expand_terms(line[len("ClassAssertion(") : -1], prefixes)
+                raise ValueError(f"malformed Declaration({m.group(1)}) in {path}: {line!r}")
+            if m.group(1) == "NamedIndividual":
+                inds.add(ts[0])
+                types.setdefault(ts[0], set())
+            continue
+        m = CLASS_ASSERT_RE.fullmatch(line)
+        if m:
+            ts = expand_terms(m.group(1), prefixes)
             if len(ts) != 2:
                 raise ValueError(f"malformed ClassAssertion in {path}: {line!r}")
             cls, ind = ts[0], ts[1]
@@ -225,8 +286,10 @@ def _read_ref_realization(lines, path="<realization>"):
                 consistent = False
             else:
                 types.setdefault(ind, set()).add(cls)
-        else:
-            raise ValueError(f"unrecognized realization line in {path}: {line!r}")
+            continue
+        raise ValueError(f"unrecognized realization line in {path}: {line!r}")
+    if open_ontology:
+        raise ValueError(f"unclosed Ontology( in {path}")
     if not consistent:
         return False, inds, {i: set() for i in inds}
     for i in inds:

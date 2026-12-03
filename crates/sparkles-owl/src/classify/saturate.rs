@@ -157,6 +157,38 @@ pub fn table_bytes(capacity: usize, size: usize) -> usize {
     capacity * (size + 1) * 8 / 7
 }
 
+/// Overflow-safe [`table_bytes`] returning `usize::MAX` on overflow.
+pub(crate) fn table_bytes_saturating(capacity: usize, size: usize) -> usize {
+    let bytes = (capacity as u128)
+        .saturating_mul((size as u128).saturating_add(1))
+        .saturating_mul(8)
+        / 7;
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+/// Usable entry capacity of a `hashbrown` / `FxHashSet` table with `buckets`
+/// power-of-two slots (load factor 7/8 for `buckets >= 16`, `buckets - 1` for 4 and 8).
+pub(crate) fn hash_usable_cap(buckets: usize) -> usize {
+    if buckets == 0 {
+        0
+    } else {
+        buckets - (buckets >> 3).max(1)
+    }
+}
+
+/// Smallest power-of-two bucket count that `hashbrown` allocates to hold at least
+/// `min_cap` entries (`0` when `min_cap == 0`, `None` on overflow).
+pub(crate) fn hash_buckets_for(min_cap: usize) -> Option<usize> {
+    if min_cap == 0 {
+        return Some(0);
+    }
+    let mut buckets = 4usize;
+    while hash_usable_cap(buckets) < min_cap {
+        buckets = buckets.checked_mul(2)?;
+    }
+    Some(buckets)
+}
+
 /// The members a [`Small`] set searches in its list before it keeps a hash set.
 const SMALL: usize = 16;
 
@@ -364,41 +396,90 @@ impl Subs {
     }
 
     /// Upper bound on `(net_growth_bytes, transient_overlap_bytes)` from inserting
-    /// `new_items` elements not already present in `self`.
+    /// `new_items` elements not already present in `self`, following the exact
+    /// list-growth, `List -> Set` promotion, and `hashbrown` 7/8-load-factor bucket
+    /// rehash progression of [`Subs::insert`].
     pub fn projected_growth_bytes(&self, new_items: usize) -> (usize, usize) {
         if new_items == 0 {
             return (0, 0);
         }
         let before = self.bytes();
-        let final_len = self.len().saturating_add(new_items);
+        let Some(final_len) = self.len().checked_add(new_items) else {
+            return (usize::MAX, 0);
+        };
+        let mut cur_bytes = before;
+        let mut peak = before;
         match self {
-            Subs::List(list) if final_len <= SUBS_LIST => {
-                let cap = list.capacity();
-                if final_len <= cap {
-                    return (0, 0);
+            Subs::List(list) => {
+                let mut cap = list.capacity();
+                let list_target = final_len.min(SUBS_LIST);
+                while cap < list_target {
+                    let next_cap = if cap == 0 {
+                        8
+                    } else {
+                        match cap.checked_mul(2) {
+                            Some(n) => n,
+                            None => return (usize::MAX, 0),
+                        }
+                    };
+                    let Some(next_bytes) = next_cap.checked_mul(std::mem::size_of::<Ex>()) else {
+                        return (usize::MAX, 0);
+                    };
+                    peak = peak.max(cur_bytes.saturating_add(next_bytes));
+                    cur_bytes = next_bytes;
+                    cap = next_cap;
                 }
-                let next_cap = if final_len <= 8 {
-                    8
-                } else {
-                    final_len.next_power_of_two()
-                };
-                let after = next_cap.saturating_mul(std::mem::size_of::<Ex>());
-                (after.saturating_sub(before), before)
-            }
-            Subs::List(_) => {
-                let target_cap = final_len.max(2 * SUBS_LIST).next_power_of_two();
-                let after = table_bytes(target_cap, std::mem::size_of::<Ex>());
-                (after.saturating_sub(before), before)
+                if final_len > SUBS_LIST {
+                    let Some(mut buckets) = hash_buckets_for(2 * SUBS_LIST) else {
+                        return (usize::MAX, 0);
+                    };
+                    let mut set_cap = hash_usable_cap(buckets);
+                    let next_bytes = table_bytes_saturating(set_cap, std::mem::size_of::<Ex>());
+                    peak = peak.max(cur_bytes.saturating_add(next_bytes));
+                    cur_bytes = next_bytes;
+                    while final_len > set_cap {
+                        let Some(next_buckets) = buckets.checked_mul(2) else {
+                            return (usize::MAX, 0);
+                        };
+                        buckets = next_buckets;
+                        set_cap = hash_usable_cap(buckets);
+                        let next_bytes = table_bytes_saturating(set_cap, std::mem::size_of::<Ex>());
+                        peak = peak.max(cur_bytes.saturating_add(next_bytes));
+                        cur_bytes = next_bytes;
+                    }
+                }
+                (
+                    cur_bytes.saturating_sub(before),
+                    peak.saturating_sub(cur_bytes),
+                )
             }
             Subs::Set(set) => {
-                if final_len <= set.capacity() {
+                let cur_cap = set.capacity();
+                if final_len <= cur_cap {
                     return (0, 0);
                 }
-                let target_cap = final_len
-                    .next_power_of_two()
-                    .max(set.capacity().saturating_mul(2));
-                let after = table_bytes(target_cap, std::mem::size_of::<Ex>());
-                (after.saturating_sub(before), before)
+                let Some(mut buckets) = hash_buckets_for(cur_cap) else {
+                    return (usize::MAX, 0);
+                };
+                let mut set_cap = hash_usable_cap(buckets).max(cur_cap);
+                while final_len > set_cap {
+                    let Some(next_buckets) = (if buckets == 0 {
+                        Some(4)
+                    } else {
+                        buckets.checked_mul(2)
+                    }) else {
+                        return (usize::MAX, 0);
+                    };
+                    buckets = next_buckets;
+                    set_cap = hash_usable_cap(buckets);
+                    let next_bytes = table_bytes_saturating(set_cap, std::mem::size_of::<Ex>());
+                    peak = peak.max(cur_bytes.saturating_add(next_bytes));
+                    cur_bytes = next_bytes;
+                }
+                (
+                    cur_bytes.saturating_sub(before),
+                    peak.saturating_sub(cur_bytes),
+                )
             }
         }
     }

@@ -2,7 +2,7 @@
 //! reference reasoner and the measurements of `docs/benchmarks/el-classification`.
 //!
 //! ```text
-//! el_classify [--task classification|consistency|realization] [--el-only] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--repeat N] [--heap] [--owned] INPUT
+//! el_classify [--task classification|consistency|realization] [--el-only] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--repeat N] [--heap] [--owned] INPUT
 //! ```
 //!
 //! INPUT is functional-style syntax (`.ofn`, or any file that starts with `Prefix(` or
@@ -165,6 +165,17 @@ fn realization_lines(
     (lines, ind_count, assertions)
 }
 
+fn consistency_verdict(out: &sparkles_owl::classify::Classification, rules: usize) -> &'static str {
+    if rules > 0 {
+        return "unknown";
+    }
+    match out.consistency {
+        sparkles_owl::classify::Consistency::Consistent => "consistent",
+        sparkles_owl::classify::Consistency::Inconsistent => "inconsistent",
+        sparkles_owl::classify::Consistency::Unknown => "unknown",
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut task = Task::Classification;
@@ -172,6 +183,7 @@ fn main() {
     let mut ofn_out = None;
     let mut tax_out = None;
     let mut real_out = None;
+    let mut generic_out = None;
     let mut repeat = 1usize;
     let mut heap = false;
     let mut el_only = false;
@@ -198,6 +210,7 @@ fn main() {
             "--ofn-out" => ofn_out = args.next(),
             "--taxonomy" => tax_out = args.next(),
             "--realization" => real_out = args.next(),
+            "--output" => generic_out = args.next(),
             "--repeat" => repeat = args.next().and_then(|v| v.parse().ok()).unwrap_or(1),
             "--heap" => heap = true,
             "--owned" => owned = true,
@@ -234,10 +247,26 @@ fn main() {
     }
     let Some(input) = input else {
         eprintln!(
-            "usage: el_classify [--task classification|consistency|realization] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--] INPUT"
+            "usage: el_classify [--task classification|consistency|realization] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--] INPUT"
         );
         std::process::exit(2);
     };
+    let mut cons_out = None;
+    if let Some(path) = generic_out {
+        match task {
+            Task::Classification => {
+                if tax_out.is_none() {
+                    tax_out = Some(path);
+                }
+            }
+            Task::Consistency => cons_out = Some(path),
+            Task::Realization => {
+                if real_out.is_none() {
+                    real_out = Some(path);
+                }
+            }
+        }
+    }
     let t = Instant::now();
     // the SWRL rules the reader passes over, which the run leaves out
     let mut rules = 0usize;
@@ -371,7 +400,9 @@ fn main() {
             eprintln!("excluded {:?}: {:?}", e.gap, e.axiom);
         }
     }
+    let mut write_ms: Option<f64> = None;
     if let Some(path) = &tax_out {
+        let wt = Instant::now();
         let t = &out.taxonomy;
         let mut lines: Vec<String> = Vec::new();
         for n in t.nodes() {
@@ -394,9 +425,11 @@ fn main() {
         for l in lines {
             writeln!(f, "{l}").expect("write taxonomy");
         }
+        write_ms = Some(write_ms.unwrap_or(0.0) + wt.elapsed().as_secs_f64() * 1000.0);
     }
     let mut real_meta: Option<(usize, usize)> = None;
     if want_realization {
+        let wt = Instant::now();
         let real = real_ans.as_ref().expect("realization");
         let (lines, ind_count, assertions) = realization_lines(real, &out, &sig_inds);
         real_meta = Some((ind_count, assertions));
@@ -405,7 +438,14 @@ fn main() {
             for l in lines {
                 writeln!(f, "{l}").expect("write realization");
             }
+            write_ms = Some(write_ms.unwrap_or(0.0) + wt.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+    if let Some(path) = &cons_out {
+        let wt = Instant::now();
+        let mut f = std::fs::File::create(path).expect("consistency file");
+        writeln!(f, "{}", consistency_verdict(&out, rules)).expect("write consistency");
+        write_ms = Some(write_ms.unwrap_or(0.0) + wt.elapsed().as_secs_f64() * 1000.0);
     }
     let measured = measures(
         &out,
@@ -418,13 +458,16 @@ fn main() {
         heap.then(|| PEAK.load(Ordering::Relaxed)),
     );
     let mut out_json = report(answer(&out, &excluded, rules), measured);
-    if task != Task::Classification || real_out.is_some() {
-        let median = |xs: &[f64]| {
-            let mut v = xs.to_vec();
-            v.sort_by(|a, b| a.total_cmp(b));
-            v.get(v.len() / 2).copied().unwrap_or(0.0)
-        };
-        if let Some(obj) = out_json.as_object_mut() {
+    if let Some(obj) = out_json.as_object_mut() {
+        if let Some(w_ms) = write_ms {
+            obj.insert("writeMs".into(), serde_json::json!(w_ms));
+        }
+        if task != Task::Classification || real_out.is_some() {
+            let median = |xs: &[f64]| {
+                let mut v = xs.to_vec();
+                v.sort_by(|a, b| a.total_cmp(b));
+                v.get(v.len() / 2).copied().unwrap_or(0.0)
+            };
             obj.insert("task".into(), serde_json::json!(task.as_str()));
             if let Some((ind_count, assertions)) = real_meta {
                 obj.insert("realizeMs".into(), serde_json::json!(realize_times));
@@ -552,12 +595,7 @@ fn answer(
         "complete": out.complete && rules == 0,
         "completeForTaken": out.complete_for_taken,
         "incomplete": incomplete,
-        "consistency": match out.consistency {
-            _ if rules > 0 => "unknown",
-            sparkles_owl::classify::Consistency::Consistent => "consistent",
-            sparkles_owl::classify::Consistency::Inconsistent => "inconsistent",
-            sparkles_owl::classify::Consistency::Unknown => "unknown",
-        },
+        "consistency": consistency_verdict(out, rules),
         "outside": outside + rules,
         "rules": rules,
         "tier": s.tier.as_str(),
@@ -714,5 +752,8 @@ mod tests {
                 "IND http://example.org/h#i1".to_owned(),
             ]
         );
+        assert_eq!(consistency_verdict(&out, 0), "consistent");
+        assert_eq!(consistency_verdict(&out, 1), "unknown");
+        assert_eq!(consistency_verdict(&out_i, 0), "inconsistent");
     }
 }

@@ -102,10 +102,15 @@ class CliParsingTests(unittest.TestCase):
         sc_cls = BENCH.sparkles_command("/bin/el_classify", "classification", 1, 2, "in.owl", out_file="t.tax")
         self.assertEqual(sc_cls, ["/bin/el_classify", "--threads", "1", "--repeat", "2",
                                   "--taxonomy", "t.tax", "in.owl"])
+        sc_cons = BENCH.sparkles_command("/bin/el_classify", "consistency", 1, 1, "in.owl", out_file="c.cons")
+        self.assertEqual(sc_cons, ["/bin/el_classify", "--threads", "1", "--repeat", "1",
+                                   "--task", "consistency", "--output", "c.cons", "in.owl"])
         kc = BENCH.konclude_command("/bin/Konclude", "consistency", 1, "in.owl", out_file="c.cons")
         self.assertIn("--task", kc)
         self.assertIn("consistency", kc)
         self.assertIn("--output", kc)
+        kr = BENCH.konclude_raw_command("/bin/Konclude", "realization", 4, "in.owl", "raw.owx")
+        self.assertEqual(kr, ["/bin/Konclude", "realization", "-w", "4", "-v", "-i", "in.owl", "-o", "raw.owx"])
         hc = BENCH.hermit_command("/bin/hermit-classify", "realization", "in.owl", out_file="h.ofn")
         self.assertEqual(hc, ["/bin/hermit-classify", "--task", "realization", "--threads", "1",
                               "--repeat", "1", "--realization", "h.ofn", "in.owl"])
@@ -650,7 +655,10 @@ class OracleComparisonTests(unittest.TestCase):
                     "--konclude", str(ref_path), "--report", str(rep), "--realization", str(ours),
                 ])["outcome"]
 
-            base = {"complete": True, "outside": 0, "rules": 0, "partial": {}, "tier": "disjunctive", "consistency": "consistent"}
+            base = {
+                "complete": True, "outside": 0, "rules": 0, "partial": {},
+                "tier": "disjunctive", "consistency": "consistent", "consistent": True,
+            }
             self.assertEqual(judge(ref_c, f"IND {EX}i1\nTYPE {EX}i1 {EX}A\nTYPE {EX}i1 {EX}B\n", base), "equal")
             self.assertEqual(judge(ref_c, f"IND {EX}i1\nTYPE {EX}i1 {EX}A\n", base), "differs")
             self.assertEqual(judge(ref_c, f"IND {EX}i1\nTYPE {EX}i1 {EX}A\n", {**base, "complete": False, "outside": 1}), "sound")
@@ -663,7 +671,10 @@ class OracleComparisonTests(unittest.TestCase):
     def test_realization_judge_signature_enforcement_and_unrecognized_oracle_content(self):
         with tempfile.TemporaryDirectory() as d:
             rep = Path(d) / "rep.json"
-            base = {"complete": True, "outside": 0, "rules": 0, "partial": {}, "tier": "disjunctive", "consistency": "consistent"}
+            base = {
+                "complete": True, "outside": 0, "rules": 0, "partial": {},
+                "tier": "disjunctive", "consistency": "consistent", "consistent": True,
+            }
             rep.write_text(json.dumps(base))
 
             # 1) Dropped named individual: ref has C(i), D(j); ours has only C(i)
@@ -782,6 +793,10 @@ class BenchmarkAggregationAndFormattingTests(unittest.TestCase):
                 "o1.owl\tdev\thorn\ts\tdl\t10\t3\t1\t1\t0\tHorn\t100\t\n"
                 "o2.owl\tdev\tdl-oiq\ts\tdl\t12\t4\t2\t2\t1\tSROIQ\t120\t\n"
             )
+            (out / "run-meta.json").write_text(json.dumps({
+                "runId": "r_agg", "task": "realization", "rounds": 2, "repeat": 1,
+                "wallAligned": True, "hermit": "/bin/hermit", "hermitDir": None,
+            }))
             # Round 1 realization outputs + HermiT refs
             (out / "hermit" / "o1.ofn").write_text(f"Declaration(NamedIndividual(<{EX}i1>))\nClassAssertion(<{EX}A> <{EX}i1>)\n")
             (out / "hermit" / "o2.ofn").write_text(f"SubClassOf(<{THING}> <{NOTHING}>)\nDeclaration(NamedIndividual(<{EX}i2>))\n")
@@ -790,7 +805,10 @@ class BenchmarkAggregationAndFormattingTests(unittest.TestCase):
             (out / "r1" / "sparkles" / "o1.t1.real").write_text(f"IND {EX}i1\nTYPE {EX}i1 {EX}A\n")
             (out / "r1" / "sparkles" / "o2.t1.real").write_text(f"INCONSISTENT\nIND {EX}i2\n")
 
-            log_lines = []
+            log_lines = [
+                "r1 hermit o1 t1 status=0 wallMs=10.0 runId=r_agg",
+                "r1 hermit o2 t1 status=0 wallMs=10.0 runId=r_agg",
+            ]
             for rnd, (s1, k1, s2, k2) in [(1, (4.0, 20.0, 10.0, 5.0)), (2, (6.0, 24.0, 12.0, 6.0))]:
                 for name, sms, kms, cons in [("o1", s1, k1, "consistent"), ("o2", s2, k2, "inconsistent")]:
                     (out / f"r{rnd}" / "sparkles" / f"{name}.t1.json").write_text(json.dumps({
@@ -808,13 +826,14 @@ class BenchmarkAggregationAndFormattingTests(unittest.TestCase):
                         "realizeMs": [kms], "wallMs": [kms + 5.0],
                     }))
                     (out / f"r{rnd}" / "konclude" / f"{name}.t1.err").write_text("")
-                    log_lines.append(f"r{rnd} sparkles {name} t1 status=0 wallMs={sms + 1.0}")
-                    log_lines.append(f"r{rnd} konclude {name} t1 status=0 wallMs={kms + 5.0}")
+                    log_lines.append(f"r{rnd} sparkles {name} t1 status=0 wallMs={sms + 1.0} runId=r_agg")
+                    log_lines.append(f"r{rnd} konclude {name} t1 status=0 wallMs={kms + 5.0} runId=r_agg")
             (out / "log.txt").write_text("\n".join(log_lines) + "\n")
 
             judged = BENCH.judge_run(str(out), "realization", strict=True)
             self.assertEqual(len(judged), 2)
             for j in judged:
+                self.assertEqual(j["runId"], "r_agg")
                 self.assertEqual(j["reference"], "hermit")
                 self.assertEqual(j["sparkles"]["outcome"], "equal")
                 self.assertEqual(j["konclude"]["outcome"], "equal")
@@ -824,6 +843,11 @@ class BenchmarkAggregationAndFormattingTests(unittest.TestCase):
             self.assertEqual(by_name["o1"]["stratum"], "horn")
             self.assertAlmostEqual(by_name["o1"]["sparklesMedianMs"], 5.0)
             self.assertAlmostEqual(by_name["o1"]["koncludeMedianMs"], 22.0)
+            self.assertAlmostEqual(by_name["o1"]["sparklesWallMedianMs"], 6.0)
+            self.assertAlmostEqual(by_name["o1"]["koncludeWallMedianMs"], 27.0)
+            self.assertNotIn("ratio", by_name["o1"])
+            self.assertNotIn("processRatio", by_name["o1"])
+            self.assertAlmostEqual(by_name["o1"]["wallRatio"], 6.0 / 27.0)
             self.assertTrue(by_name["o1"]["fasterEveryRound"])
             self.assertFalse(by_name["o1"]["slowerEveryRound"])
             self.assertEqual(by_name["o2"]["stratum"], "dl-oiq")
@@ -906,7 +930,8 @@ print(json.dumps({{"task": "realization", "consistent": True, "individuals": 1, 
             tools_in_order = [ln.split()[1] for ln in log_lines if ln.startswith("r")]
             self.assertEqual(tools_in_order, ["hermit", "sparkles", "konclude", "konclude", "sparkles"])
             self.assertEqual(log_lines[-1], "TIME-DONE")
-            # Round 2 temporary files should be cleaned up on BOTH arms
+            # Round 1 & 2 temporary raw files and round 2 Sparkles temp files should be cleaned up
+            self.assertFalse((out_dir / "r1" / "konclude" / "o1.t1.konclude.owx").exists())
             self.assertFalse((out_dir / "r2" / "konclude" / "o1.t1.konclude.owx").exists())
             self.assertFalse((out_dir / "r2" / "sparkles" / "o1.t1.real").exists())
 
@@ -917,13 +942,16 @@ print(json.dumps({{"task": "realization", "consistent": True, "individuals": 1, 
             rows = BENCH.analyze_run(str(out_dir), "realization")
             self.assertEqual(len(rows), 1)
             self.assertTrue(rows[0]["accepted"])
+            self.assertTrue(rows[0]["outerWallComparable"])
             self.assertAlmostEqual(rows[0]["sparklesMedianMs"], 2.5)
             self.assertAlmostEqual(rows[0]["koncludeMedianMs"], 8.0)
             self.assertAlmostEqual(rows[0]["sparklesProcessMedianMs"], 3.5)
             self.assertAlmostEqual(rows[0]["koncludeProcessMedianMs"], 9.0)
+            self.assertNotIn("ratio", rows[0])
+            self.assertNotIn("processRatio", rows[0])
             self.assertIsNotNone(rows[0]["sparklesWallMedianMs"])
             self.assertIsNotNone(rows[0]["koncludeWallMedianMs"])
-            self.assertTrue(rows[0]["fasterEveryRound"])
+            self.assertIsNotNone(rows[0]["wallRatio"])
 
     def test_zero_byte_realization_admitted_and_missing_or_contradictory_rejected(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1057,7 +1085,7 @@ print(json.dumps({{"task": "realization", "consistent": True, "individuals": 1, 
                 (out / f"r{rnd}" / "sparkles").mkdir(parents=True)
                 (out / f"r{rnd}" / "konclude").mkdir(parents=True)
             (out / "run-meta.json").write_text(json.dumps({
-                "runId": "rtest", "task": "realization", "repeat": 1,
+                "runId": "rtest", "task": "realization", "rounds": 2, "repeat": 1, "wallAligned": True,
                 "strata": {"ok_eq.owl": "horn", "bad_diff.owl": "horn", "bad_part.owl": "horn", "bad_fail.owl": "horn"},
             }))
 
@@ -1083,22 +1111,22 @@ print(json.dumps({{"task": "realization", "consistent": True, "individuals": 1, 
                 ]
 
             log_lines = []
-            # Accepted: ratio=0.50, processRatio=0.50 (12/24), wallRatio=0.50 (15/30)
+            # Accepted: wallRatio=0.50 (15/30)
             log_lines += write_pair("ok_eq", 10.0, 20.0, 2.0, 24.0, 15.0, 30.0)
-            # Fast wrong/partial/failed rows (ratio=0.01) that MUST NOT affect parity geomeans
+            # Fast wrong/partial/failed rows (wallRatio=0.02) that MUST NOT affect parity geomeans
             log_lines += write_pair("bad_diff", 1.0, 100.0, 1.0, 101.0, 2.0, 105.0)
             log_lines += write_pair("bad_part", 1.0, 100.0, 1.0, 101.0, 2.0, 105.0, complete=False, outside=2)
             log_lines += write_pair("bad_fail", 1.0, 100.0, 1.0, 101.0, 2.0, 105.0, r2_s_status=124)
             (out / "log.txt").write_text("\n".join(log_lines) + "\n")
 
             judge_rows = [
-                {"task": "realization", "name": "ok_eq", "threads": 1, "reference": "hermit",
+                {"runId": "rtest", "task": "realization", "name": "ok_eq", "threads": 1, "reference": "hermit",
                  "sparkles": {"outcome": "equal"}, "konclude": {"outcome": "equal"}},
-                {"task": "realization", "name": "bad_diff", "threads": 1, "reference": "hermit",
+                {"runId": "rtest", "task": "realization", "name": "bad_diff", "threads": 1, "reference": "hermit",
                  "sparkles": {"outcome": "differs"}, "konclude": {"outcome": "equal"}},
-                {"task": "realization", "name": "bad_part", "threads": 1, "reference": "hermit",
+                {"runId": "rtest", "task": "realization", "name": "bad_part", "threads": 1, "reference": "hermit",
                  "sparkles": {"outcome": "sound"}, "konclude": {"outcome": "equal"}},
-                {"task": "realization", "name": "bad_fail", "threads": 1, "reference": "hermit",
+                {"runId": "rtest", "task": "realization", "name": "bad_fail", "threads": 1, "reference": "hermit",
                  "sparkles": {"outcome": "equal"}, "konclude": {"outcome": "equal"}},
             ]
             (out / "judge.jsonl").write_text("\n".join(json.dumps(r) for r in judge_rows) + "\n")
@@ -1115,12 +1143,418 @@ print(json.dumps({{"task": "realization", "consistent": True, "individuals": 1, 
 
             md = BENCH.format_markdown(rows, "realization")
             # Summary row: 4 files, 1 accepted, 2 equal (ok_eq + r1-equal bad_fail), 1 sound, 0 unsound, 1 differs, 3 rejected;
-            # all geomeans must equal 0.50 (strictly from ok_eq, ignoring 0.01 rejected rows!)
-            self.assertIn("| `horn` | 1 | 4 | 1 | 2 | 1 | 0 | 1 | 3 | 0.50 | 0.50 | 0.50 | 0.50 | 0 | 1 |", md)
+            # Wall geomean and median must equal 0.50 (strictly from ok_eq, ignoring rejected rows!)
+            self.assertIn("| `horn` | 1 | 4 | 1 | 2 | 1 | 0 | 1 | 3 | 0.50 | 0.50 | 0 | 1 |", md)
             self.assertIn("#### Excluded and diagnostic rows", md)
             self.assertIn("`sparkles-differs`", md)
             self.assertIn("`incomplete`", md)
             self.assertIn("`failed-round`", md)
+
+    def test_konclude_permissive_realization_omitting_individual_is_equal_common_and_excluded(self):
+        """P1-2: Sparkles + HermiT report urn:i + urn:extra; Konclude reports only urn:i.
+        Under default (non-strict) judging, Konclude must be labeled equal-common and excluded
+        from exact task-parity summaries."""
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "run"
+            (out / "hermit").mkdir(parents=True)
+            (out / "r1" / "sparkles").mkdir(parents=True)
+            (out / "r1" / "konclude").mkdir(parents=True)
+            (out / "run-meta.json").write_text(json.dumps({
+                "runId": "p1_2", "task": "realization", "rounds": 1, "repeat": 1,
+                "wallAligned": True, "hermit": "/bin/hermit", "hermitDir": None,
+                "strata": {"o1.owl": "horn"},
+            }))
+            (out / "hermit" / "o1.ofn").write_text(
+                "Declaration(NamedIndividual(<urn:i>))\n"
+                "Declaration(NamedIndividual(<urn:extra>))\n"
+                "ClassAssertion(<urn:C> <urn:i>)\n"
+                "ClassAssertion(<urn:D> <urn:extra>)\n"
+            )
+            (out / "r1" / "sparkles" / "o1.t1.real").write_text(
+                "IND urn:i\nIND urn:extra\nTYPE urn:i urn:C\nTYPE urn:extra urn:D\n"
+            )
+            (out / "r1" / "konclude" / "o1.t1.ofn").write_text(
+                "Declaration(NamedIndividual(<urn:i>))\n"
+                "ClassAssertion(<urn:C> <urn:i>)\n"
+            )
+            (out / "r1" / "sparkles" / "o1.t1.json").write_text(json.dumps({
+                "task": "realization", "complete": True, "outside": 0, "rules": 0,
+                "partial": {}, "tier": "horn", "consistency": "consistent", "consistent": True,
+                "readMs": 1.0, "classifyMs": [2.0], "classifyMedianMs": 2.0,
+                "realizeMs": [0.5], "realizeMedianMs": 0.5,
+                "totalReasonMs": [2.5], "totalReasonMedianMs": 2.5,
+                "individuals": 2, "classAssertions": 4,
+            }))
+            (out / "r1" / "sparkles" / "o1.t1.err").write_text("")
+            (out / "r1" / "konclude" / "o1.t1.json").write_text(json.dumps({
+                "task": "realization", "consistent": True, "individuals": 1, "classAssertions": 2,
+                "parseMs": [1.0], "totalMs": [5.0], "realizeMs": [4.0], "wallMs": [6.0],
+            }))
+            (out / "r1" / "konclude" / "o1.t1.err").write_text("")
+            (out / "log.txt").write_text(
+                "r1 hermit o1 t1 status=0 wallMs=10.0 runId=p1_2\n"
+                "r1 sparkles o1 t1 status=0 wallMs=4.0 runId=p1_2\n"
+                "r1 konclude o1 t1 status=0 wallMs=8.0 runId=p1_2\n"
+            )
+
+            # Default (non-strict) judging
+            judged_perm = BENCH.judge_run(str(out), "realization", strict=False)
+            self.assertEqual(len(judged_perm), 1)
+            self.assertEqual(judged_perm[0]["sparkles"]["outcome"], "equal")
+            self.assertEqual(judged_perm[0]["konclude"]["outcome"], "equal-common")
+            self.assertEqual(judged_perm[0]["konclude"]["signatureAgreement"], "common")
+            self.assertFalse(judged_perm[0]["konclude"]["exactSignature"])
+
+            rows_perm = BENCH.analyze_run(str(out), "realization")
+            self.assertEqual(len(rows_perm), 1)
+            self.assertFalse(rows_perm[0]["accepted"])
+            self.assertEqual(rows_perm[0]["rejectReason"], "konclude-equal-common")
+            md_perm = BENCH.format_markdown(rows_perm, "realization")
+            self.assertIn("| `horn` | 1 | 1 | 0 | 1 | 0 | 0 | 0 | 1 | – | – | 0 | 0 |", md_perm)
+            self.assertIn("`konclude-equal-common`", md_perm)
+
+            # Strict judging must mark Konclude as differs
+            judged_strict = BENCH.judge_run(str(out), "realization", strict=True)
+            self.assertEqual(judged_strict[0]["konclude"]["outcome"], "differs")
+            rows_strict = BENCH.analyze_run(str(out), "realization")
+            self.assertFalse(rows_strict[0]["accepted"])
+            self.assertEqual(rows_strict[0]["rejectReason"], "konclude-differs")
+
+    def test_dl_oracle_rejects_malformed_functional_syntax_and_unknown_prefixes(self):
+        """P2-1: Malformed functional-syntax lines and undeclared prefixes must raise ValueError."""
+        with tempfile.TemporaryDirectory() as d:
+            bad_decl = Path(d) / "bad_decl.ofn"
+            bad_decl.write_text("Declaration(arbitrary error text)\n")
+            with self.assertRaises(ValueError):
+                DL_ORACLE.read_consistency(str(bad_decl))
+            with self.assertRaises(ValueError):
+                DL_ORACLE.read_realization(str(bad_decl))
+
+            bad_ca = Path(d) / "bad_ca.ofn"
+            bad_ca.write_text("ClassAssertion(oops:C garbage <urn:i>)\n")
+            with self.assertRaises(ValueError):
+                DL_ORACLE.read_realization(str(bad_ca))
+            with self.assertRaises(ValueError):
+                DL_ORACLE.read_consistency(str(bad_ca))
+
+            # Unknown prefix without stray token must also be rejected
+            unknown_pfx = Path(d) / "unknown_pfx.ofn"
+            unknown_pfx.write_text("ClassAssertion(oops:C <urn:i>)\n")
+            with self.assertRaises(ValueError):
+                DL_ORACLE.read_realization(str(unknown_pfx))
+            with self.assertRaises(ValueError):
+                DL_ORACLE.read_consistency(str(unknown_pfx))
+
+            # Stray token with declared prefix must also be rejected
+            stray_tok = Path(d) / "stray_tok.ofn"
+            stray_tok.write_text("Prefix(ex:=<urn:ex:>)\nClassAssertion(ex:C garbage <urn:i>)\n")
+            with self.assertRaises(ValueError):
+                DL_ORACLE.read_realization(str(stray_tok))
+            with self.assertRaises(ValueError):
+                DL_ORACLE.read_consistency(str(stray_tok))
+
+            # Valid declared + built-in prefixes continue to parse
+            good = Path(d) / "good.ofn"
+            good.write_text(
+                "Prefix(ex:=<urn:ex:>)\n"
+                "Ontology(\n"
+                "Declaration(NamedIndividual(ex:i))\n"
+                "ClassAssertion(owl:Thing ex:i)\n"
+                "ClassAssertion(ex:C ex:i)\n"
+                ")\n"
+            )
+            self.assertEqual(DL_ORACLE.read_consistency(str(good)), "consistent")
+            c, inds, types = DL_ORACLE.read_realization(str(good))
+            self.assertTrue(c)
+            self.assertEqual(inds, {"urn:ex:i"})
+            self.assertEqual(types["urn:ex:i"], {THING, "urn:ex:C"})
+
+    def test_zero_byte_realization_requires_explicit_zero_individuals_and_true_consistent(self):
+        """P2-2: Missing `individuals` or `consistent` in producer report must reject 0-byte realization."""
+        with tempfile.TemporaryDirectory() as d:
+            empty = Path(d) / "empty.real"
+            empty.write_text("")
+            # Direct helper checks
+            self.assertTrue(BENCH._valid_realization_file(str(empty), {"consistent": True, "individuals": 0}))
+            self.assertFalse(BENCH._valid_realization_file(str(empty), {"consistent": True}))
+            self.assertFalse(BENCH._valid_realization_file(str(empty), {"consistent": True, "individuals": None}))
+            self.assertFalse(BENCH._valid_realization_file(str(empty), {"consistent": True, "individuals": False}))
+            self.assertFalse(BENCH._valid_realization_file(str(empty), {"individuals": 0}))
+            self.assertFalse(BENCH._valid_realization_file(str(empty), {"consistency": "consistent", "individuals": 0}))
+            self.assertFalse(BENCH._valid_realization_file(
+                str(empty), {"consistent": True, "consistency": "unknown", "individuals": 0}
+            ))
+
+            # Full judge_run fixture: two 0-byte files, Konclude report missing `individuals`,
+            # Sparkles report missing both `consistent` and `individuals` -> must NOT produce equal!
+            out = Path(d) / "run"
+            (out / "r1" / "sparkles").mkdir(parents=True)
+            (out / "r1" / "konclude").mkdir(parents=True)
+            (out / "r1" / "sparkles" / "z.t1.real").write_text("")
+            (out / "r1" / "konclude" / "z.t1.ofn").write_text("")
+            (out / "r1" / "sparkles" / "z.t1.json").write_text(json.dumps({
+                "task": "realization", "complete": True, "outside": 0, "rules": 0, "partial": {},
+            }))
+            (out / "r1" / "sparkles" / "z.t1.err").write_text("")
+            (out / "r1" / "konclude" / "z.t1.json").write_text(json.dumps({
+                "task": "realization", "consistent": True,
+            }))
+            (out / "r1" / "konclude" / "z.t1.err").write_text("")
+            (out / "log.txt").write_text(
+                "r1 sparkles z t1 status=0 wallMs=5.0\n"
+                "r1 konclude z t1 status=0 wallMs=9.0\n"
+            )
+            judged = BENCH.judge_run(str(out), "realization", strict=True)
+            self.assertEqual(len(judged), 1)
+            self.assertEqual(judged[0]["reference"], "none")
+            self.assertEqual(judged[0]["sparkles"]["outcome"], "no-reference")
+            self.assertEqual(judged[0]["konclude"]["outcome"], "failed")
+
+            # Also verify ours-compare directly rejects missing `individuals` or missing `consistent`
+            # even when given a valid 0-byte reference
+            valid_ref = Path(d) / "valid_ref.ofn"
+            valid_ref.write_text("")
+            for bad_rep in [
+                {"complete": True, "outside": 0, "consistent": True},
+                {"complete": True, "outside": 0, "consistent": True, "individuals": None},
+                {"complete": True, "outside": 0, "individuals": 0},
+                {"complete": True, "outside": 0, "consistent": True, "consistency": "unknown", "individuals": 0},
+            ]:
+                rp = Path(d) / "s_rep.json"
+                rp.write_text(json.dumps(bad_rep))
+                res = json.loads(subprocess.check_output([
+                    sys.executable, str(ELK_DIR / "ours-compare.py"),
+                    "--task", "realization", "--strict", "--status", "0", "--name", "z",
+                    "--konclude", str(valid_ref), "--report", str(rp), "--realization", str(empty),
+                ], text=True))
+                self.assertEqual(res["outcome"], "failed", f"expected failed for {bad_rep}, got {res}")
+
+    def test_stale_live_hermit_txt_and_stale_konclude_raw_file_rejected(self):
+        """P2-3: Live HermiT classification must bind strictly to `.ofn` (never stale `.txt`),
+        and Konclude must clear and require a fresh raw output file on every run."""
+        with tempfile.TemporaryDirectory() as d:
+            # Part 1: Live HermiT classification with both stale `.txt` and fresh `.ofn`
+            h_dir = Path(d) / "hermit"
+            h_dir.mkdir()
+            (h_dir / "o1.txt").write_text("Declaration(Class(<urn:Stale>))\n")
+            (h_dir / "o1.ofn").write_text("Declaration(Class(<urn:Fresh>))\n")
+            chosen = BENCH.find_hermit_ref(str(h_dir), "o1", "classification", live_status=0, is_live=True)
+            self.assertEqual(chosen, str(h_dir / "o1.ofn"))
+            # If live `.ofn` is absent, stale `.txt` must NOT be selected
+            (h_dir / "o1.ofn").unlink()
+            chosen_missing = BENCH.find_hermit_ref(str(h_dir), "o1", "classification", live_status=0, is_live=True)
+            self.assertIsNone(chosen_missing)
+
+            # Part 2: Fake Konclude that exits 0 with valid log markers WITHOUT writing `-o`
+            fake_noop = Path(d) / "fake_konclude_noop.py"
+            fake_noop.write_text(f"""#!{sys.executable}
+print("Ontology parsed in 1 ms.")
+print("Total processing time: 4 ms.")
+""")
+            os.chmod(fake_noop, os.stat(fake_noop).st_mode | stat.S_IXUSR)
+            inp = Path(d) / "in.ofn"
+            inp.write_text("Prefix(:=<urn:ex:>)\nOntology(\nDeclaration(NamedIndividual(:i))\n)\n")
+
+            # Stale implicit `.konclude.owx` beside `--realization` in konclude.py
+            real_out = Path(d) / "out.ofn"
+            stale_raw = Path(str(real_out) + ".konclude.owx")
+            stale_raw.write_text(
+                '<?xml version="1.0"?>'
+                '<Ontology xmlns="http://www.w3.org/2002/07/owl#">'
+                '<Declaration><NamedIndividual IRI="urn:stale"/></Declaration>'
+                '<ClassAssertion><Class IRI="urn:Stale"/><NamedIndividual IRI="urn:stale"/></ClassAssertion>'
+                "</Ontology>"
+            )
+            p = subprocess.run(
+                [sys.executable, str(ELK_DIR / "konclude.py"), "run", "--konclude", str(fake_noop),
+                 "--task", "realization", "--threads", "1", "--realization", str(real_out), str(inp)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p.returncode, 0, "konclude.py must fail when Konclude writes no raw file")
+            self.assertFalse(stale_raw.exists(), "stale raw file must be cleared")
+            self.assertFalse(real_out.exists(), "canonical output must not be published from stale raw")
+
+            # Also verify ore-dl-bench.py run clears stale `.konclude.owx` and records status=1
+            files_dir = Path(d) / "files"
+            files_dir.mkdir()
+            (files_dir / "o1.owl").write_text(inp.read_text())
+            out_dir = Path(d) / "bench_out"
+            (out_dir / "r1" / "konclude").mkdir(parents=True)
+            stale_bench_raw = out_dir / "r1" / "konclude" / "o1.t1.konclude.owx"
+            stale_bench_raw.write_text(
+                '<?xml version="1.0"?><Ontology xmlns="http://www.w3.org/2002/07/owl#"/>'
+            )
+            fake_s = Path(d) / "fake_s.py"
+            fake_s.write_text(f"""#!{sys.executable}
+import json, sys
+real = sys.argv[sys.argv.index("--realization") + 1]
+open(real, "w").write("IND urn:ex:i\\n")
+print(json.dumps({{"task": "realization", "complete": True, "outside": 0, "rules": 0,
+                   "partial": {{}}, "consistency": "consistent", "consistent": True,
+                   "readMs": 1.0, "classifyMs": [1.0], "classifyMedianMs": 1.0,
+                   "realizeMs": [0.1], "realizeMedianMs": 0.1,
+                   "totalReasonMs": [1.1], "totalReasonMedianMs": 1.1,
+                   "individuals": 1, "classAssertions": 1}}))
+""")
+            os.chmod(fake_s, os.stat(fake_s).st_mode | stat.S_IXUSR)
+            BENCH.main([
+                "run", "--task", "realization",
+                "--sparkles", str(fake_s), "--konclude", str(fake_noop),
+                "--files-dir", str(files_dir), "--out", str(out_dir),
+                "--threads", "1", "--rounds", "1", "--repeat", "1",
+                "--timeout", "0", "--no-scope", "o1.owl",
+            ])
+            meta = json.loads((out_dir / "run-meta.json").read_text())
+            statuses, _, _ = BENCH.parse_log_entries(str(out_dir / "log.txt"), run_id=meta["runId"])
+            self.assertEqual(statuses[("r1", "konclude", "o1", 1)], 1)
+            self.assertFalse(stale_bench_raw.exists())
+            self.assertFalse((out_dir / "r1" / "konclude" / "o1.t1.ofn").exists())
+
+    def test_aligned_timing_boundaries_across_rounds_and_arms(self):
+        """P2-4: Verify Sparkles and Konclude execute identical native work+output across all
+        rounds, canonical conversion runs outside timed Konclude runs, and ratios are computed
+        strictly on aligned outer wallMs (never on mismatched inner metrics or repeat>1)."""
+        with tempfile.TemporaryDirectory() as d:
+            files_dir = Path(d) / "files"
+            files_dir.mkdir()
+            (files_dir / "o1.owl").write_text("Prefix(:=<urn:ex:>)\nOntology(\nDeclaration(Class(:A))\n)\n")
+            s_log = Path(d) / "s_calls.jsonl"
+            k_log = Path(d) / "k_calls.jsonl"
+
+            fake_s = Path(d) / "fake_s.py"
+            fake_s.write_text(f"""#!{sys.executable}
+import json, sys
+with open({str(s_log)!r}, "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+out = sys.argv[sys.argv.index("--output") + 1]
+open(out, "w").write("consistent\\n")
+print(json.dumps({{
+    "task": "consistency", "complete": True, "outside": 0, "rules": 0, "partial": {{}},
+    "tier": "el", "consistency": "consistent", "consistent": True,
+    "readMs": 1.0, "classifyMs": [2.0], "classifyMedianMs": 2.0, "writeMs": 0.2,
+}}))
+""")
+            fake_k = Path(d) / "fake_k.py"
+            fake_k.write_text(f"""#!{sys.executable}
+import json, sys
+with open({str(k_log)!r}, "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+out = sys.argv[sys.argv.index("-o") + 1]
+open(out, "w").write("true\\n")
+print("Ontology parsed in 1 ms.")
+print("Ontology 'o1' is consistent.")
+print("Total processing time: 5 ms.")
+""")
+            for p in (fake_s, fake_k):
+                os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR)
+
+            out_dir = Path(d) / "out_cons"
+            BENCH.main([
+                "run", "--task", "consistency",
+                "--sparkles", str(fake_s), "--konclude", str(fake_k),
+                "--files-dir", str(files_dir), "--out", str(out_dir),
+                "--threads", "1", "--rounds", "2", "--repeat", "1",
+                "--timeout", "0", "--no-scope", "o1.owl",
+            ])
+            s_calls = [json.loads(ln) for ln in s_log.read_text().splitlines()]
+            k_calls = [json.loads(ln) for ln in k_log.read_text().splitlines()]
+            self.assertEqual(len(s_calls), 2)
+            self.assertEqual(len(k_calls), 2)
+            # Sparkles writes --output in BOTH rounds; round 1 kept, round 2 cleaned up
+            self.assertIn("--output", s_calls[0])
+            self.assertIn("--output", s_calls[1])
+            self.assertTrue((out_dir / "r1" / "sparkles" / "o1.t1.cons").is_file())
+            self.assertFalse((out_dir / "r2" / "sparkles" / "o1.t1.cons").exists())
+            # Konclude runs native binary directly with -o in BOTH rounds; raw cleaned up, r1 .cons kept
+            self.assertEqual(k_calls[0][0], "consistency")
+            self.assertEqual(k_calls[1][0], "consistency")
+            self.assertIn("-o", k_calls[0])
+            self.assertIn("-o", k_calls[1])
+            self.assertTrue((out_dir / "r1" / "konclude" / "o1.t1.cons").is_file())
+            self.assertFalse((out_dir / "r1" / "konclude" / "o1.t1.konclude.txt").exists())
+            self.assertFalse((out_dir / "r2" / "konclude" / "o1.t1.konclude.txt").exists())
+
+            BENCH.judge_run(str(out_dir), "consistency", strict=True)
+            rows = BENCH.analyze_run(str(out_dir), "consistency")
+            self.assertTrue(rows[0]["accepted"])
+            self.assertTrue(rows[0]["outerWallComparable"])
+            self.assertIsNotNone(rows[0]["wallRatio"])
+            self.assertNotIn("ratio", rows[0])
+            self.assertNotIn("processRatio", rows[0])
+
+            # If repeat > 1 or wallAligned is False, wallRatio must NOT be computed and row rejected
+            meta_path = out_dir / "run-meta.json"
+            meta = json.loads(meta_path.read_text())
+            meta["repeat"] = 3
+            meta_path.write_text(json.dumps(meta))
+            rows_r3 = BENCH.analyze_run(str(out_dir), "consistency")
+            self.assertFalse(rows_r3[0]["outerWallComparable"])
+            self.assertNotIn("wallRatio", rows_r3[0])
+            self.assertFalse(rows_r3[0]["accepted"])
+            self.assertEqual(rows_r3[0]["rejectReason"], "unaligned-timing")
+
+    def test_analyzer_rejects_stale_judge_run_id_and_incomplete_later_round(self):
+        """P2-5: Stale judge.jsonl `runId` and incomplete round 2+ Sparkles report must be rejected."""
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "run"
+            for rnd in (1, 2):
+                (out / f"r{rnd}" / "sparkles").mkdir(parents=True)
+                (out / f"r{rnd}" / "konclude").mkdir(parents=True)
+            (out / "run-meta.json").write_text(json.dumps({
+                "runId": "run_new", "task": "realization", "rounds": 2, "repeat": 1,
+                "wallAligned": True, "strata": {"stale.owl": "horn", "inc_r2.owl": "horn"},
+            }))
+
+            def write_reports(name, r2_complete=True):
+                for rnd in (1, 2):
+                    (out / f"r{rnd}" / "sparkles" / f"{name}.t1.json").write_text(json.dumps({
+                        "task": "realization", "complete": True if rnd == 1 else r2_complete,
+                        "outside": 0, "rules": 0, "partial": {}, "tier": "horn",
+                        "consistency": "consistent", "consistent": True,
+                        "readMs": 1.0, "classifyMs": [2.0], "classifyMedianMs": 2.0,
+                        "realizeMs": [0.5], "realizeMedianMs": 0.5,
+                        "totalReasonMs": [2.5], "totalReasonMedianMs": 2.5,
+                    }))
+                    (out / f"r{rnd}" / "konclude" / f"{name}.t1.json").write_text(json.dumps({
+                        "task": "realization", "consistent": True,
+                        "parseMs": [1.0], "totalMs": [9.0], "realizeMs": [8.0], "wallMs": [12.0],
+                    }))
+
+            write_reports("stale", r2_complete=True)
+            write_reports("inc_r2", r2_complete=False)
+            (out / "log.txt").write_text(
+                "r1 sparkles stale t1 status=0 wallMs=4.0 runId=run_new\n"
+                "r1 konclude stale t1 status=0 wallMs=12.0 runId=run_new\n"
+                "r2 sparkles stale t1 status=0 wallMs=4.0 runId=run_new\n"
+                "r2 konclude stale t1 status=0 wallMs=12.0 runId=run_new\n"
+                "r1 sparkles inc_r2 t1 status=0 wallMs=4.0 runId=run_new\n"
+                "r1 konclude inc_r2 t1 status=0 wallMs=12.0 runId=run_new\n"
+                "r2 sparkles inc_r2 t1 status=0 wallMs=4.0 runId=run_new\n"
+                "r2 konclude inc_r2 t1 status=0 wallMs=12.0 runId=run_new\n"
+            )
+            # stale has an old-runId equal verdict; inc_r2 has a current-runId equal verdict
+            (out / "judge.jsonl").write_text("\n".join([
+                json.dumps({
+                    "runId": "run_old", "task": "realization", "name": "stale", "threads": 1,
+                    "reference": "hermit",
+                    "sparkles": {"outcome": "equal"}, "konclude": {"outcome": "equal"},
+                }),
+                json.dumps({
+                    "runId": "run_new", "task": "realization", "name": "inc_r2", "threads": 1,
+                    "reference": "hermit",
+                    "sparkles": {"outcome": "equal"}, "konclude": {"outcome": "equal"},
+                }),
+            ]) + "\n")
+
+            rows = {r["name"]: r for r in BENCH.analyze_run(str(out), "realization")}
+            self.assertFalse(rows["stale"]["accepted"])
+            self.assertEqual(rows["stale"]["rejectReason"], "stale-judge")
+            self.assertIsNone(rows["stale"]["sparklesOutcome"])
+
+            self.assertFalse(rows["inc_r2"]["accepted"])
+            self.assertFalse(rows["inc_r2"]["sparklesComplete"])
+            self.assertFalse(rows["inc_r2"]["complete"])
+            self.assertEqual(rows["inc_r2"]["rejectReason"], "incomplete")
 
 
 if __name__ == "__main__":

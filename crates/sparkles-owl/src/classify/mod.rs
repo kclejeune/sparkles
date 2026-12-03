@@ -18599,11 +18599,17 @@ impl Saturation {
                 .checked_add(additional)
                 .ok_or_else(|| mem_err(usize::MAX))?;
             let new_cap = need.max(v_cap.saturating_mul(2)).max(8);
-            let delta = new_cap
-                .saturating_sub(v_cap)
+            let old_bytes = v_cap
                 .checked_mul(elem_size)
                 .ok_or_else(|| mem_err(usize::MAX))?;
-            add_scratch(totals, scratch, delta)?;
+            let new_bytes = new_cap
+                .checked_mul(elem_size)
+                .ok_or_else(|| mem_err(usize::MAX))?;
+            let delta = new_bytes.saturating_sub(old_bytes);
+            // Admit `*scratch + new_bytes` so a relocating growth covers old and new buffers
+            // simultaneously before adding the retained net `delta` to `*scratch`.
+            admit_extra(totals, *scratch, new_bytes)?;
+            *scratch = scratch.saturating_add(delta);
             Ok(Some(new_cap - v_len))
         };
         let mut ticks = 0usize;
@@ -18739,18 +18745,34 @@ impl Saturation {
                                 scratch: &mut usize|
          -> Result<(), Error> {
             if !by_rep.contains_key(&rep) && by_rep.len() >= by_rep.capacity() {
-                let next_cap = by_rep.capacity().saturating_mul(2).max(8);
-                let next_bytes =
-                    saturate::table_bytes(next_cap, std::mem::size_of::<(usize, Vec<Ex>)>());
-                let delta = next_bytes.saturating_sub(*map_bytes);
-                add_scratch(totals, scratch, delta)?;
+                let cur_cap = by_rep.capacity();
+                let next_buckets = if cur_cap == 0 {
+                    saturate::hash_buckets_for(8).ok_or_else(|| mem_err(usize::MAX))?
+                } else {
+                    saturate::hash_buckets_for(cur_cap)
+                        .and_then(|b| b.checked_mul(2))
+                        .ok_or_else(|| mem_err(usize::MAX))?
+                };
+                let next_cap = saturate::hash_usable_cap(next_buckets);
+                let elem_size = std::mem::size_of::<(usize, Vec<Ex>)>();
+                let next_bytes = saturate::table_bytes_saturating(next_cap, elem_size);
+                if next_bytes == usize::MAX {
+                    return Err(mem_err(usize::MAX));
+                }
+                // Admit `*scratch + next_bytes` so old and replacement hash tables are both
+                // covered during the relocating rehash.
+                admit_extra(totals, *scratch, next_bytes)?;
                 by_rep
                     .try_reserve(next_cap.saturating_sub(by_rep.len()))
                     .map_err(|_| mem_err(held.saturating_add(*scratch)))?;
-                *map_bytes = saturate::table_bytes(
-                    by_rep.capacity(),
-                    std::mem::size_of::<(usize, Vec<Ex>)>(),
-                );
+                let actual_bytes = saturate::table_bytes_saturating(by_rep.capacity(), elem_size);
+                if actual_bytes > next_bytes {
+                    admit_extra(totals, *scratch, actual_bytes)?;
+                }
+                *scratch = scratch
+                    .saturating_sub(*map_bytes)
+                    .saturating_add(actual_bytes);
+                *map_bytes = actual_bytes;
             }
             Ok(())
         };
@@ -18792,10 +18814,8 @@ impl Saturation {
                 if eq_size[r] <= 1 {
                     continue;
                 }
-                if let Some(nom_ex) = self.interner.get(&Node::Nominal(u as u32))
-                    && let Some((false, subs)) = self.named_subsumers(nom_ex)
-                {
-                    for s in subs {
+                if let Some(nom_ex) = self.interner.get(&Node::Nominal(u as u32)) {
+                    self.visit_satisfiable_named_subsumers(nom_ex, |s| {
                         tick(1)?;
                         if matches!(ix.head(s).node, Node::Class(_)) {
                             ensure_rep_entry(
@@ -18820,7 +18840,8 @@ impl Saturation {
                             }
                             entry.push(s);
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
             }
         }
@@ -18836,27 +18857,26 @@ impl Saturation {
                 #[cfg(test)]
                 publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClosureTick);
                 tick(1)?;
-                if let Some((false, supers)) = self.named_subsumers(b) {
-                    for s in supers {
-                        #[cfg(test)]
-                        publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClosureTick);
-                        tick(1)?;
-                        if matches!(ix.head(s).node, Node::Class(_)) {
-                            if let Some(grow) = reserve_vec(
-                                cs.len(),
-                                cs.capacity(),
-                                std::mem::size_of::<Ex>(),
-                                1,
-                                totals,
-                                &mut scratch_bytes,
-                            )? {
-                                cs.try_reserve_exact(grow)
-                                    .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
-                            }
-                            cs.push(s);
+                self.visit_satisfiable_named_subsumers(b, |s| {
+                    #[cfg(test)]
+                    publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClosureTick);
+                    tick(1)?;
+                    if matches!(ix.head(s).node, Node::Class(_)) {
+                        if let Some(grow) = reserve_vec(
+                            cs.len(),
+                            cs.capacity(),
+                            std::mem::size_of::<Ex>(),
+                            1,
+                            totals,
+                            &mut scratch_bytes,
+                        )? {
+                            cs.try_reserve_exact(grow)
+                                .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
                         }
+                        cs.push(s);
                     }
-                }
+                    Ok(())
+                })?;
             }
             cs.sort_unstable();
             cs.dedup();
@@ -18908,8 +18928,12 @@ impl Saturation {
         poll(limits)?;
 
         // Commit phase: every allocation and row growth above has already been admitted.
+        // Keep polling `limits` across the final population pass so cancellation or timeout
+        // aborts promptly; the caller sets `self.dirty = true` on any error and discards
+        // partially updated rows on the next run.
         let mut actual_net_growth = 0usize;
         for u in 0..n_inds {
+            tick(1)?;
             let r = if has_eq { find(&mut parent, u) } else { u };
             let Some(cs) = by_rep.get(&r) else {
                 continue;
@@ -18928,7 +18952,14 @@ impl Saturation {
                 continue;
             }
             let before = st.subs.bytes();
+            let mut aborted = None;
             for &b in cs {
+                #[cfg(test)]
+                publish_root_test_hooks::emit(publish_root_test_hooks::Event::CommitTick);
+                if let Err(err) = tick(1) {
+                    aborted = Some(err);
+                    break;
+                }
                 st.subs.insert(b);
             }
             let after = st.subs.bytes();
@@ -18940,6 +18971,9 @@ impl Saturation {
                     held.saturating_add(scratch_bytes)
                         .saturating_add(actual_net_growth),
                 );
+            }
+            if let Some(err) = aborted {
+                return Err(err);
             }
         }
         #[cfg(test)]
@@ -23151,6 +23185,7 @@ mod publish_root_test_hooks {
     pub(super) enum Event {
         ClauseTick,
         ClosureTick,
+        CommitTick,
         PeriodicPoll,
         Admit { used: usize, paid: usize },
         Completed,
@@ -39005,6 +39040,7 @@ Ontology(
         for (label, target_event) in [
             ("clause_scan", publish_root_test_hooks::Event::ClauseTick),
             ("closure_scan", publish_root_test_hooks::Event::ClosureTick),
+            ("commit_pass", publish_root_test_hooks::Event::CommitTick),
         ] {
             let seen = std::sync::Arc::new(AtomicUsize::new(0));
             let polls = std::sync::Arc::new(AtomicUsize::new(0));
@@ -39073,6 +39109,67 @@ Ontology(
                 fresh_real,
                 "{label}: retry realization must match fresh run"
             );
+        }
+    }
+
+    #[test]
+    fn subs_projected_growth_bounds_promotion_and_multi_rehash() {
+        let check_growth = |initial_len: usize, add_len: usize| {
+            let mut subs = saturate::Subs::default();
+            for i in 0..initial_len {
+                assert!(subs.insert(i as index::Ex));
+            }
+            let before = subs.bytes();
+            let (net, transient) = subs.projected_growth_bytes(add_len);
+            let admitted_final = before.saturating_add(net);
+            let admitted_peak = admitted_final.saturating_add(transient);
+
+            let mut prev = before;
+            let mut actual_peak = before;
+            for i in initial_len..(initial_len + add_len) {
+                assert!(subs.insert(i as index::Ex));
+                let cur = subs.bytes();
+                if cur > prev {
+                    // Relocating growth holds old and new allocations simultaneously.
+                    actual_peak = actual_peak.max(prev.saturating_add(cur));
+                }
+                prev = cur;
+            }
+            let actual_after = subs.bytes();
+            assert!(
+                admitted_final >= actual_after,
+                "initial={initial_len} add={add_len}: admitted_final {admitted_final} < actual_after {actual_after} (before={before}, net={net})"
+            );
+            assert!(
+                admitted_peak >= actual_peak,
+                "initial={initial_len} add={add_len}: admitted_peak {admitted_peak} < actual_peak {actual_peak} (before={before}, net={net}, transient={transient})"
+            );
+            (
+                before,
+                admitted_final,
+                admitted_peak,
+                actual_after,
+                actual_peak,
+            )
+        };
+
+        // Exact promotion + rehash case (12 -> 29): promotes List(16) -> Set(28) -> Set(56).
+        let (_, af12, ap12, act_a12, act_p12) = check_growth(12, 17);
+        assert_eq!(act_a12, 320);
+        assert_eq!(act_p12, 480);
+        assert!(af12 >= 320 && ap12 >= 480);
+
+        // Exact multi-rehash case (28 -> 57): Set(28) -> Set(56) -> Set(112).
+        let (_, af28, ap28, act_a28, act_p28) = check_growth(28, 29);
+        assert_eq!(act_a28, 640);
+        assert_eq!(act_p28, 960);
+        assert!(af28 >= 640 && ap28 >= 960);
+
+        // Sweep across list, promotion, and multi-rehash boundaries.
+        for initial in [0, 1, 7, 8, 11, 12, 13, 14, 27, 28, 29, 55, 56, 57] {
+            for add in [1, 2, 5, 8, 12, 17, 29, 45, 85] {
+                check_growth(initial, add);
+            }
         }
     }
 }

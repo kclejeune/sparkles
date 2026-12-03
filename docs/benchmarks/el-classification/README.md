@@ -191,8 +191,9 @@ classification split, and projects each task onto that assignment so task member
 differences do not shift the development, held-out and final boundaries.
 
 `el_classify` accepts `--task consistency` and `--task realization`. Under `--task consistency`
-it writes the consistency verdict in its JSON line on standard output and takes no `--output FILE`
-option; under `--task realization` it writes the canonical realization output to `--realization FILE`.
+it writes the consistency verdict in its JSON line on standard output and optionally to
+`--output FILE`; under `--task realization` it writes the canonical realization output to
+`--realization FILE` (or `--output FILE`).
 `scripts/elk-compare/konclude.py`, `scripts/elk-compare/ElkClassify.java` and
 `scripts/elk-compare/elk.sh` accept `--task consistency` with `--output FILE` for consistency
 verdicts and `--task realization` with `--realization FILE` (or `--output FILE`) for realization
@@ -202,8 +203,10 @@ outputs.
 between two reasoners, and `scripts/elk-compare/ours-compare.py --task` judges Sparkles
 consistency and realization runs against HermiT or Konclude under the `equal`, `equal-common`,
 `differs`, `sound` and `unsound` outcomes, enforcing exact named-individual signature agreement
-when `--strict` is set. `scripts/elk-compare/ore-dl-bench.py` runs interleaved Sparkles and
-Konclude timing rounds, optionally runs HermiT once beforehand (or reads a recorded `--hermit-dir`)
-as a reference oracle outside the interleaved timing loop, judges round-one outputs and summarizes
-accepted, complete, judged-equal pairs alongside coverage and rejected diagnostics in JSONL and
+when `--strict` is set. `scripts/elk-compare/ore-dl-bench.py` runs interleaved native Sparkles
+and Konclude timing rounds with aligned per-round output writing (running Konclude canonical
+conversion outside the timed window), optionally runs HermiT once beforehand (or reads a
+recorded `--hermit-dir`) as a reference oracle outside the interleaved timing loop, binds
+round-one verdicts to `runId`, and summarizes aligned outer wall ratios for accepted, complete,
+judged-equal pairs alongside per-engine inner diagnostics and rejected rows in JSONL and
 Markdown.

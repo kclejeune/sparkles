@@ -16,18 +16,19 @@ for classification (item 603), consistency and realization (item 792).
 Methodology matches docs/benchmarks/el-classification/runs/2026-11-28-horn-konclude-atlas-a599af6a:
 - Interleaved rounds alternating arm order (`sparkles konclude` on odd rounds,
   `konclude sparkles` on even rounds), one process per tool, ontology and thread count.
-- Round 1 keeps each tool's canonical output (taxonomy, consistency verdict or
-  realization assertions) for answer-equivalence checking against HermiT (or Konclude
-  where HermiT produced no reference). Timed rounds 2+ apply the same output-writing
-  policy on both arms and remove temporary output files after each round.
-- Sparkles' reasoning round time is `classifyMedianMs` (classification/consistency) or
-  `totalReasonMedianMs` (realization, covering classify + realization extraction).
-  Konclude's reasoning round time is `classifyMs[0]` / `consistencyMs[0]` / `realizeMs[0]`
-  (total processing time minus parse time from Konclude's log). Inner parse+reason times
-  (`readMs + classifyMs[0] (+ realizeMs[0])` vs Konclude `totalMs[0]`) and outer process
-  wall times (`wallMs` from `log.txt` for both arms) are tracked separately.
+- Both arms run their native executable directly under the same scope wrapper and write
+  their native task output in every round (`--taxonomy`/`--realization`/`--output` for
+  Sparkles; `-o` raw output for Konclude). Canonical conversion of Konclude's round-one
+  raw output runs after the timed command finishes, and temporary outputs are removed
+  after each round.
+- Paired cross-engine speedup ratios (`wallRatio`) compare aligned outer process wall
+  times (`wallMs` from `log.txt`) when `--repeat 1` and `wallAligned` is true. Per-engine
+  internal metrics (`sparklesMedianMs`, `koncludeMedianMs`, `sparklesProcessMedianMs`,
+  `koncludeProcessMedianMs`) have different output-writing boundaries across engines and
+  are reported strictly as diagnostics without cross-engine ratios.
 - Published parity and speedup summaries include only accepted, complete, judged-equal
-  pairs whose rounds all exited cleanly; coverage and rejected rows are reported separately.
+  pairs whose rounds all exited cleanly with valid, complete reports and a current
+  `runId`-matched judge verdict; coverage and rejected rows are reported separately.
 """
 
 import argparse
@@ -37,12 +38,14 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import statistics
 import subprocess
 import sys
 import time
 import uuid
+import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -131,8 +134,15 @@ def sparkles_command(binary, task, threads, repeat, input_path, out_file=None, e
             cmd += ["--taxonomy", out_file]
         elif task == "realization":
             cmd += ["--realization", out_file]
+        else:
+            cmd += ["--output", out_file]
     cmd.append(input_path)
     return cmd
+
+
+def konclude_raw_command(binary, task, threads, input_path, raw_file):
+    """Direct native Konclude invocation with no Python wrapper or canonical conversion."""
+    return [binary, task, "-w", str(threads), "-v", "-i", input_path, "-o", raw_file]
 
 
 def konclude_command(binary, task, threads, input_path, out_file=None, raw_file=None):
@@ -196,12 +206,138 @@ def wrap_scoped(cmd, timeout_s, mem_max, use_scope):
     return wrapped + cmd
 
 
-def run_one_process(cmd, out_json_path, err_path, env=None):
+def run_one_process(cmd, out_json_path, err_path, env=None, combine_output_to_err=False):
     t0 = time.monotonic()
-    with open(out_json_path, "wb") as out_f, open(err_path, "wb") as err_f:
-        proc = subprocess.run(cmd, stdout=out_f, stderr=err_f, env=env)
+    if combine_output_to_err:
+        with open(err_path, "wb") as err_f:
+            proc = subprocess.run(cmd, stdout=err_f, stderr=subprocess.STDOUT, env=env)
+    else:
+        with open(out_json_path, "wb") as out_f, open(err_path, "wb") as err_f:
+            proc = subprocess.run(cmd, stdout=out_f, stderr=err_f, env=env)
     wall_ms = round((time.monotonic() - t0) * 1000.0, 1)
     return proc.returncode, wall_ms
+
+
+def _finalize_konclude_round(
+    konclude_mod, task, input_path, threads, raw_file, out_file, json_path, err_path,
+    rc, wall_ms, convert_canonical,
+):
+    """Validate Konclude's log and fresh raw output after the timed command stops,
+    run canonical conversion on round 1 only, write the JSON report, and clean up raw."""
+    def _fail(msg):
+        try:
+            with open(err_path, "a", encoding="utf-8") as ef:
+                ef.write(f"\n{msg}\n")
+        except OSError:
+            pass
+        _remove_if_exists(raw_file)
+        if convert_canonical:
+            _remove_if_exists(out_file)
+        _remove_if_exists(json_path)
+        return 1
+
+    if rc != 0:
+        _remove_if_exists(raw_file)
+        if convert_canonical:
+            _remove_if_exists(out_file)
+        return rc
+    try:
+        with open(err_path, encoding="utf-8", errors="replace") as ef:
+            log_text = ef.read()
+    except OSError as exc:
+        return _fail(f"could not read Konclude log: {exc}")
+    try:
+        konclude_mod.check_konclude_log(log_text)
+    except ValueError as exc:
+        return _fail(f"Konclude failed to load ontology: {exc}")
+    if not raw_file or not os.path.isfile(raw_file) or os.path.getsize(raw_file) == 0:
+        return _fail(f"Konclude did not write a fresh raw output file: {raw_file}")
+
+    parse_ms = konclude_mod.log_ms(log_text, r"[Oo]ntology parsed in (\d+(?:\.\d+)?) ms")
+    total_ms = konclude_mod.log_ms(log_text, r"Total processing time: (\d+(?:\.\d+)?) ms")
+    reason_ms = (total_ms - parse_ms) if (total_ms is not None and parse_ms is not None) else None
+
+    if task == "classification":
+        try:
+            consistent, classes, unsat = (
+                konclude_mod.convert(raw_file, out_file, input_path)
+                if convert_canonical and out_file
+                else (None, None, None)
+            )
+        except (OSError, ValueError, ET.ParseError) as exc:
+            return _fail(f"Konclude classification output invalid: {exc}")
+        rep = {
+            "input": input_path,
+            "reasoner": "Konclude",
+            "threads": threads,
+            "classes": classes,
+            "consistent": consistent,
+            "unsatisfiable": unsat,
+            "wallMs": [wall_ms],
+            "parseMs": [parse_ms],
+            "totalMs": [total_ms],
+            "classifyMs": [reason_ms],
+            "medianWallMs": wall_ms,
+            "medianParseMs": parse_ms,
+            "medianClassifyMs": reason_ms,
+            "raw": raw_file,
+        }
+    elif task == "consistency":
+        try:
+            consistent = konclude_mod.parse_consistency(raw_file, log_text)
+        except (OSError, ValueError) as exc:
+            return _fail(f"Konclude consistency output invalid: {exc}")
+        if convert_canonical and out_file:
+            with open(out_file, "w", encoding="utf-8") as cf:
+                cf.write("consistent\n" if consistent else "inconsistent\n")
+        rep = {
+            "task": "consistency",
+            "input": input_path,
+            "reasoner": "Konclude",
+            "threads": threads,
+            "consistent": consistent,
+            "wallMs": [wall_ms],
+            "parseMs": [parse_ms],
+            "totalMs": [total_ms],
+            "consistencyMs": [reason_ms],
+            "medianWallMs": wall_ms,
+            "medianParseMs": parse_ms,
+            "medianConsistencyMs": reason_ms,
+            "raw": raw_file,
+        }
+    else:
+        log_inc = bool(re.search(r"\bis inconsistent\.", log_text))
+        try:
+            if convert_canonical and out_file:
+                consistent, ind_count, assertion_count = konclude_mod.convert_realization(
+                    raw_file, out_file, input_path, log_inconsistent=log_inc
+                )
+            else:
+                consistent, ind_count, assertion_count = (not log_inc, None, None)
+        except (OSError, ValueError, ET.ParseError) as exc:
+            return _fail(f"Konclude realization output invalid: {exc}")
+        rep = {
+            "task": "realization",
+            "input": input_path,
+            "reasoner": "Konclude",
+            "threads": threads,
+            "consistent": consistent,
+            "individuals": ind_count,
+            "classAssertions": assertion_count,
+            "wallMs": [wall_ms],
+            "parseMs": [parse_ms],
+            "totalMs": [total_ms],
+            "realizeMs": [reason_ms],
+            "medianWallMs": wall_ms,
+            "medianParseMs": parse_ms,
+            "medianRealizeMs": reason_ms,
+            "raw": raw_file,
+        }
+    with open(json_path, "w", encoding="utf-8") as jf:
+        json.dump(rep, jf)
+        jf.write("\n")
+    _remove_if_exists(raw_file)
+    return 0
 
 
 def load_last_json(path):
@@ -254,6 +390,8 @@ def cmd_run(args):
         "host": platform.node(),
         "rounds": args.rounds,
         "repeat": args.repeat,
+        "wallAligned": True,
+        "outputPolicy": "native-every-round",
         "threads": args.threads,
         "timeoutSeconds": args.timeout,
         "memMax": args.mem_max,
@@ -269,6 +407,7 @@ def cmd_run(args):
         json.dump(meta, f, indent=2, sort_keys=True)
         f.write("\n")
 
+    konclude_mod = _load_script("konclude_bench", os.path.join(HERE, "konclude.py"))
     use_scope = not args.no_scope
     with open(log_path, "a", encoding="utf-8") as log_f:
         # Optional live HermiT reference pass (once per ontology, single-threaded)
@@ -309,13 +448,10 @@ def cmd_run(args):
                         json_path = os.path.join(tool_dir, f"{base}.t{t}.json")
                         err_path = os.path.join(tool_dir, f"{base}.t{t}.err")
                         out_file = os.path.join(tool_dir, f"{base}.t{t}{ext}")
-                        raw_file = None
-                        temp_sparkles_out = None
                         if tool == "sparkles":
-                            # Apply the same output-writing policy in every round so round 2+
-                            # measurements match round 1; clean up round 2+ temp files after.
-                            if rnd > 1:
-                                temp_sparkles_out = out_file if args.task != "consistency" else None
+                            # Write native task output inside el_classify in every round for
+                            # all three tasks; remove round 2+ temp files after timing stops.
+                            temp_sparkles_out = out_file if rnd > 1 else None
                             for stale in (out_file, json_path, err_path):
                                 _remove_if_exists(stale)
                             cmd = sparkles_command(
@@ -324,36 +460,39 @@ def cmd_run(args):
                                 t,
                                 args.repeat,
                                 inp,
-                                out_file=out_file if args.task != "consistency" else None,
+                                out_file=out_file,
                                 el_only=args.el_only,
                             )
+                            wrapped = wrap_scoped(cmd, args.timeout, args.mem_max, use_scope)
+                            rc, wall_ms = run_one_process(wrapped, json_path, err_path)
+                            _remove_if_exists(temp_sparkles_out)
                         else:
-                            k_out_arg = out_file if rnd == 1 else None
-                            if rnd > 1:
-                                raw_suffix = ".konclude.txt" if args.task == "consistency" else ".konclude.owx"
-                                raw_file = os.path.join(tool_dir, f"{base}.t{t}{raw_suffix}")
-                            for stale in (out_file, raw_file, json_path, err_path):
+                            # Run native Konclude directly in every round with -o raw_file so
+                            # outer wallMs includes parse+reason+native-write with zero Python
+                            # wrapper or canonical-conversion overhead; convert round 1 after.
+                            raw_suffix = ".konclude.txt" if args.task == "consistency" else ".konclude.owx"
+                            raw_file = os.path.join(tool_dir, f"{base}.t{t}{raw_suffix}")
+                            implicit_raw = f"{out_file}{raw_suffix}"
+                            for stale in (out_file, raw_file, implicit_raw, json_path, err_path):
                                 _remove_if_exists(stale)
-                            cmd = konclude_command(
-                                args.konclude,
-                                args.task,
-                                t,
-                                inp,
-                                out_file=k_out_arg,
-                                raw_file=raw_file,
+                            cmd = konclude_raw_command(args.konclude, args.task, t, inp, raw_file)
+                            wrapped = wrap_scoped(cmd, args.timeout, args.mem_max, use_scope)
+                            rc, wall_ms = run_one_process(
+                                wrapped, json_path, err_path, combine_output_to_err=True
                             )
-                        wrapped = wrap_scoped(cmd, args.timeout, args.mem_max, use_scope)
-                        rc, wall_ms = run_one_process(wrapped, json_path, err_path)
-                        if tool == "sparkles" and args.task == "consistency" and rnd == 1 and rc == 0:
-                            rep = load_last_json(json_path)
-                            if rep and out_file:
-                                verdict = rep.get("consistency") or (
-                                    "consistent" if rep.get("consistent") else "inconsistent"
-                                )
-                                with open(out_file, "w", encoding="utf-8") as cf:
-                                    cf.write(f"{verdict}\n")
-                        _remove_if_exists(raw_file)
-                        _remove_if_exists(temp_sparkles_out)
+                            rc = _finalize_konclude_round(
+                                konclude_mod,
+                                args.task,
+                                inp,
+                                t,
+                                raw_file,
+                                out_file,
+                                json_path,
+                                err_path,
+                                rc,
+                                wall_ms,
+                                convert_canonical=(rnd == 1),
+                            )
                         log_f.write(f"r{rnd} {tool} {base} t{t} status={rc} wallMs={wall_ms} runId={run_id}\n")
                         log_f.flush()
         log_f.write("TIME-DONE\n")
@@ -411,17 +550,29 @@ def parse_log_statuses(log_path, run_id=None):
     return parse_log_entries(log_path, run_id=run_id)[0]
 
 
+def _report_confirms_empty_realization(report):
+    """Return True iff `report` explicitly confirms `consistent is True` (without an
+    inconsistent/unknown consistency status) and integer `individuals == 0`."""
+    if not isinstance(report, dict):
+        return False
+    if report.get("consistent") is not True:
+        return False
+    if "consistency" in report and report.get("consistency") != "consistent":
+        return False
+    inds = report.get("individuals")
+    return type(inds) is int and inds == 0
+
+
 def _valid_realization_file(path, report=None, require_report_for_empty=True):
     """Admit a non-empty realization file, or a 0-byte realization file backed by a clean
-    report confirming a consistent ontology with 0 named individuals."""
+    report explicitly confirming `consistent is True` and integer `individuals == 0`."""
     if not path or not os.path.isfile(path):
         return False
     if os.path.getsize(path) > 0:
         return True
     if report is None:
         return not require_report_for_empty
-    consistent = report.get("consistent") is True or report.get("consistency") == "consistent"
-    return consistent and report.get("individuals", 0) == 0
+    return _report_confirms_empty_realization(report)
 
 
 def find_hermit_ref(hermit_dir, name, task, live_status=None, is_live=False, require_live_status=False):
@@ -432,9 +583,13 @@ def find_hermit_ref(hermit_dir, name, task, live_status=None, is_live=False, req
             return None
         if require_live_status and live_status != 0:
             return None
-    exts = (".txt", ".ofn", ".owl") if task == "classification" else (
-        (".cons", ".json", ".txt", ".ofn") if task == "consistency" else (".ofn", ".real", ".txt")
-    )
+        # Bind live HermiT strictly to the exact artifact extension written for this task so
+        # a stale alternate file (e.g. `.txt` alongside live `.ofn`) can never be selected.
+        exts = (task_output_ext("hermit", task),)
+    else:
+        exts = (".txt", ".ofn", ".owl") if task == "classification" else (
+            (".cons", ".json", ".txt", ".ofn") if task == "consistency" else (".ofn", ".real", ".txt")
+        )
     h_rep = load_last_json(os.path.join(hermit_dir, f"{name}.json"))
     for ext in exts:
         p = os.path.join(hermit_dir, f"{name}{ext}")
@@ -576,20 +731,37 @@ def judge_run(out_dir, task, hermit_dir=None, strict=False, out_path=None):
         else:
             try:
                 kj = dl_oracle.compare_realization(h_ref, k_ref, strict=strict)
-                kj["outcome"] = "equal" if kj["agree"] else "differs"
+                if kj["agree"]:
+                    if kj.get("exactSignature"):
+                        kj["signatureAgreement"] = "exact"
+                        kj["outcome"] = "equal"
+                    else:
+                        kj["signatureAgreement"] = "common"
+                        kj["outcome"] = "equal-common"
+                else:
+                    if kj.get("exactSignature"):
+                        kj["signatureAgreement"] = "exact"
+                    elif kj.get("individuals", 0) == 0 and (
+                        kj.get("onlyReference", 0) or kj.get("onlyOurs", 0)
+                    ):
+                        kj["signatureAgreement"] = "disjoint"
+                    else:
+                        kj["signatureAgreement"] = "mismatch"
+                    kj["outcome"] = "differs"
             except (OSError, ValueError) as exc:
                 kj = {"outcome": "failed", "why": str(exc)}
 
-        rows.append(
-            {
-                "task": task,
-                "name": name,
-                "threads": threads,
-                "reference": "hermit" if h_ref else ("konclude" if k_ref else "none"),
-                "sparkles": sj,
-                "konclude": kj,
-            }
-        )
+        j_row = {
+            "task": task,
+            "name": name,
+            "threads": threads,
+            "reference": "hermit" if h_ref else ("konclude" if k_ref else "none"),
+            "sparkles": sj,
+            "konclude": kj,
+        }
+        if run_id is not None:
+            j_row["runId"] = run_id
+        rows.append(j_row)
     target = out_path or os.path.join(out_dir, "judge.jsonl")
     with open(target, "w", encoding="utf-8") as f:
         for r in rows:
@@ -598,12 +770,12 @@ def judge_run(out_dir, task, hermit_dir=None, strict=False, out_path=None):
 
 
 def sparkles_round_times(report, task):
-    """Return `(reason_ms, inner_process_ms)` from one Sparkles `el_classify` JSON report.
+    """Return `(reason_ms, inner_process_ms)` diagnostic timings from one Sparkles `el_classify` JSON report.
 
-    `inner_process_ms` is `readMs + first_iteration_reason_ms` (excluding process startup),
-    matching Konclude's internal `totalMs` boundary.
+    These internal timings stop before rendering/writing output (unlike Konclude's internal
+    `totalMs`) and are reported strictly as per-engine diagnostics without cross-engine ratios.
     """
-    if not report:
+    if not isinstance(report, dict):
         return None, None
     read_ms = report.get("readMs")
     if task == "realization":
@@ -621,13 +793,13 @@ def sparkles_round_times(report, task):
 
 
 def konclude_round_times(report, task):
-    """Return `(reason_ms, inner_process_ms)` from one `konclude.py run` JSON report.
+    """Return `(reason_ms, inner_process_ms)` diagnostic timings from one Konclude JSON report.
 
-    `inner_process_ms` uses Konclude's internal `totalMs[0]` (or `parseMs[0] + reason_ms`),
-    excluding child process spawn overhead so it aligns with Sparkles' `inner_process_ms`.
-    Outer process wall times are read separately from `log.txt` for both arms.
+    Konclude's internal `totalMs` (and `totalMs - parseMs`) includes writing its raw output,
+    so these metrics are reported strictly as per-engine diagnostics without cross-engine ratios.
+    Aligned cross-engine ratios use outer process `wallMs` from `log.txt`.
     """
-    if not report:
+    if not isinstance(report, dict):
         return None, None
     key = {"classification": "classifyMs", "consistency": "consistencyMs", "realization": "realizeMs"}[task]
     xs = report.get(key)
@@ -643,28 +815,52 @@ def konclude_round_times(report, task):
 
 
 def _is_sparkles_complete(report):
-    if not report:
+    if not isinstance(report, dict):
+        return False
+    if report.get("complete") is not True:
         return False
     return not bool(
         report.get("outside", 0)
         or report.get("rules", 0)
         or report.get("partial")
         or report.get("dlRootedDeclined")
-        or report.get("complete") is False
     )
 
 
 def analyze_run(out_dir, task, judge_path=None, strata_path=None, rows_path=None):
+    meta = _load_run_meta(out_dir)
+    if meta and meta.get("task") and meta["task"] != task:
+        raise ValueError(f"run-meta.json task {meta['task']!r} does not match requested task {task!r}")
+    run_id = meta.get("runId") if meta else None
+    repeat = meta.get("repeat", 1) if meta else 1
+    wall_aligned = bool(meta and meta.get("wallAligned") is True)
+    outer_wall_comparable = (repeat == 1) and wall_aligned
+
     judge_file = judge_path or os.path.join(out_dir, "judge.jsonl")
     judge = {}
+    stale_judge = set()
     if os.path.exists(judge_file):
         with open(judge_file, encoding="utf-8") as f:
             for line in f:
                 if line.strip():
                     j = json.loads(line)
-                    judge[(j["name"], j["threads"])] = j
+                    key = (j["name"], j["threads"])
+                    j_task = j.get("task")
+                    j_run_id = j.get("runId")
+                    if j_task is not None and j_task != task:
+                        stale_judge.add(key)
+                        continue
+                    if run_id is not None:
+                        if j_run_id != run_id:
+                            stale_judge.add(key)
+                            continue
+                    elif j_run_id is not None:
+                        stale_judge.add(key)
+                        continue
+                    judge[key] = j
+                    stale_judge.discard(key)
+
     strata = {}
-    meta = _load_run_meta(out_dir)
     if meta:
         for k, v in meta.get("strata", {}).items():
             strata[stem(k)] = v
@@ -673,16 +869,19 @@ def analyze_run(out_dir, task, judge_path=None, strata_path=None, rows_path=None
         for k, v in loaded.items():
             strata[stem(k)] = v
 
-    run_id = meta.get("runId") if meta else None
-    repeat = meta.get("repeat", 1) if meta else 1
     log_path = os.path.join(out_dir, "log.txt")
     has_log = os.path.exists(log_path)
     statuses, wall_map, _ = parse_log_entries(log_path, run_id=run_id)
 
-    rounds = sorted(
+    discovered_rounds = sorted(
         (d for d in os.listdir(out_dir) if d.startswith("r") and d[1:].isdigit()),
         key=lambda d: int(d[1:]),
     )
+    if meta and isinstance(meta.get("rounds"), int) and meta["rounds"] > 0:
+        rounds = [f"r{i}" for i in range(1, meta["rounds"] + 1)]
+    else:
+        rounds = discovered_rounds
+
     r1_s = os.path.join(out_dir, "r1", "sparkles")
     r1_k = os.path.join(out_dir, "r1", "konclude")
     pairs = sorted(
@@ -698,6 +897,7 @@ def analyze_run(out_dir, task, judge_path=None, strata_path=None, rows_path=None
     for name, threads in pairs:
         s_ms, k_ms, sp_ms, kp_ms, sw_ms, kw_ms = [], [], [], [], [], []
         s_statuses, k_statuses = [], []
+        s_reports, k_reports = [], []
         sr = None
         for r in rounds:
             default_st = -1 if (has_log or run_id is not None) else 0
@@ -707,6 +907,8 @@ def analyze_run(out_dir, task, judge_path=None, strata_path=None, rows_path=None
             k_statuses.append(st_k)
             a = load_last_json(os.path.join(out_dir, r, "sparkles", f"{name}.t{threads}.json")) if st_s == 0 else None
             b = load_last_json(os.path.join(out_dir, r, "konclude", f"{name}.t{threads}.json")) if st_k == 0 else None
+            s_reports.append(a)
+            k_reports.append(b)
             sm, sp = sparkles_round_times(a, task)
             km, kp = konclude_round_times(b, task)
             s_ms.append(sm)
@@ -721,10 +923,15 @@ def analyze_run(out_dir, task, judge_path=None, strata_path=None, rows_path=None
                 sw_ms.append(sw)
             if kw is not None:
                 kw_ms.append(kw)
-            if a and sr is None:
+            if isinstance(a, dict) and sr is None:
                 sr = a
         all_rounds_ok = bool(rounds) and all(st == 0 for st in s_statuses) and all(st == 0 for st in k_statuses)
-        sparkles_complete = _is_sparkles_complete(sr)
+        all_reports_valid = (
+            bool(rounds)
+            and all(isinstance(a, dict) for a in s_reports)
+            and all(isinstance(b, dict) for b in k_reports)
+        )
+        sparkles_complete = bool(rounds) and all(_is_sparkles_complete(a) for a in s_reports)
         row = {
             "task": task,
             "name": name,
@@ -737,31 +944,32 @@ def analyze_run(out_dir, task, judge_path=None, strata_path=None, rows_path=None
             "koncludeProcessMs": kp_ms,
             "sparklesWallMs": sw_ms,
             "koncludeWallMs": kw_ms,
-            "outerWallComparable": repeat == 1,
+            "outerWallComparable": outer_wall_comparable,
             "allRoundsOk": all_rounds_ok,
+            "allReportsValid": all_reports_valid,
             "sparklesComplete": sparkles_complete,
         }
-        if all_rounds_ok and s_ms and k_ms and all(x is not None for x in s_ms + k_ms):
-            ms = statistics.median(s_ms)
-            mk = statistics.median(k_ms)
-            row["sparklesMedianMs"] = ms
-            row["koncludeMedianMs"] = mk
-            row["ratio"] = (ms / mk) if mk > 0 else None
-            row["slowerEveryRound"] = all(a > b for a, b in zip(s_ms, k_ms))
-            row["fasterEveryRound"] = all(a < b for a, b in zip(s_ms, k_ms))
-        if all_rounds_ok and len(sp_ms) == len(rounds) and len(kp_ms) == len(rounds) and rounds:
+        if all_rounds_ok and all_reports_valid and s_ms and all(x is not None for x in s_ms):
+            row["sparklesMedianMs"] = statistics.median(s_ms)
+        if all_rounds_ok and all_reports_valid and k_ms and all(x is not None for x in k_ms):
+            row["koncludeMedianMs"] = statistics.median(k_ms)
+        if all_rounds_ok and all_reports_valid and len(sp_ms) == len(rounds) and rounds:
             row["sparklesProcessMedianMs"] = statistics.median(sp_ms)
+        if all_rounds_ok and all_reports_valid and len(kp_ms) == len(rounds) and rounds:
             row["koncludeProcessMedianMs"] = statistics.median(kp_ms)
-            row["processRatio"] = (
-                row["sparklesProcessMedianMs"] / row["koncludeProcessMedianMs"]
-                if row["koncludeProcessMedianMs"] > 0
-                else None
-            )
-        if all_rounds_ok and len(sw_ms) == len(rounds) and len(kw_ms) == len(rounds) and rounds:
+        if (
+            all_rounds_ok
+            and all_reports_valid
+            and len(sw_ms) == len(rounds)
+            and len(kw_ms) == len(rounds)
+            and rounds
+        ):
             row["sparklesWallMedianMs"] = statistics.median(sw_ms)
             row["koncludeWallMedianMs"] = statistics.median(kw_ms)
-            if repeat == 1 and row["koncludeWallMedianMs"] > 0:
+            if outer_wall_comparable and row["koncludeWallMedianMs"] > 0:
                 row["wallRatio"] = row["sparklesWallMedianMs"] / row["koncludeWallMedianMs"]
+                row["slowerEveryRound"] = all(a > b for a, b in zip(sw_ms, kw_ms))
+                row["fasterEveryRound"] = all(a < b for a, b in zip(sw_ms, kw_ms))
         if sr:
             for key in (
                 "classes", "individuals", "classAssertions", "axioms", "complete",
@@ -770,6 +978,7 @@ def analyze_run(out_dir, task, judge_path=None, strata_path=None, rows_path=None
             ):
                 if key in sr:
                     row[key] = sr[key]
+            row["complete"] = sparkles_complete
         j = judge.get((name, threads), {})
         s_out_lbl = j.get("sparkles", {}).get("outcome")
         k_out_lbl = j.get("konclude", {}).get("outcome")
@@ -781,17 +990,21 @@ def analyze_run(out_dir, task, judge_path=None, strata_path=None, rows_path=None
         reject_reason = None
         if not all_rounds_ok:
             reject_reason = "failed-round"
+        elif not all_reports_valid:
+            reject_reason = "invalid-report"
         elif not sparkles_complete:
             reject_reason = "incomplete"
         elif not j:
-            reject_reason = "unjudged"
+            reject_reason = "stale-judge" if (name, threads) in stale_judge else "unjudged"
         elif ref_lbl not in ("hermit", "konclude"):
             reject_reason = "no-reference"
         elif s_out_lbl != "equal":
             reject_reason = f"sparkles-{s_out_lbl or 'unknown'}"
         elif ref_lbl == "hermit" and k_out_lbl != "equal":
             reject_reason = f"konclude-{k_out_lbl or 'unknown'}"
-        elif row.get("ratio") is None:
+        elif not outer_wall_comparable:
+            reject_reason = "unaligned-timing"
+        elif row.get("wallRatio") is None:
             reject_reason = "missing-timing"
         row["accepted"] = reject_reason is None
         row["rejectReason"] = reject_reason
@@ -832,9 +1045,9 @@ def format_markdown(rows, task):
     lines.append("")
     lines.append(
         "| Stratum | Threads | Files | Accepted | Equal | Sound | Unsound | Differs | Rejected | "
-        "Reason geomean | Reason median | Process geomean | Wall geomean | Slower every round | Faster every round |"
+        "Wall geomean | Wall median | Slower every round | Faster every round |"
     )
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for t in threads_list:
         for st in strata_list + ["all"]:
             sub = [
@@ -845,10 +1058,12 @@ def format_markdown(rows, task):
                 continue
             accepted = [r for r in sub if r.get("accepted")]
             rejected = len(sub) - len(accepted)
-            g = geomean([r.get("ratio") for r in accepted])
-            med = statistics.median(r["ratio"] for r in accepted) if accepted else None
-            gp = geomean([r.get("processRatio") for r in accepted])
             gw = geomean([r.get("wallRatio") for r in accepted])
+            med_w = (
+                statistics.median(r["wallRatio"] for r in accepted if r.get("wallRatio") is not None)
+                if any(r.get("wallRatio") is not None for r in accepted)
+                else None
+            )
             eq = sum(1 for r in sub if r.get("sparklesOutcome") == "equal")
             snd = sum(1 for r in sub if r.get("sparklesOutcome") == "sound")
             uns = sum(1 for r in sub if r.get("sparklesOutcome") == "unsound")
@@ -858,25 +1073,25 @@ def format_markdown(rows, task):
             label = "**all**" if st == "all" else f"`{st}`"
             lines.append(
                 f"| {label} | {t} | {len(sub)} | {len(accepted)} | {eq} | {snd} | {uns} | {dif} | {rejected} | "
-                f"{fmt_num(g)} | {fmt_num(med)} | {fmt_num(gp)} | {fmt_num(gw)} | {slow} | {fast} |"
+                f"{fmt_num(gw)} | {fmt_num(med_w)} | {slow} | {fast} |"
             )
 
     lines.append("")
     lines.append(
-        "| Ontology | Stratum | Threads | Accepted | Sparkles ms | Konclude ms | Ratio | "
-        "Slower every round | Sparkles process ms | Konclude process ms | "
-        "Sparkles wall ms | Konclude wall ms | Sparkles | Konclude |"
+        "| Ontology | Stratum | Threads | Accepted | Sparkles wall ms | Konclude wall ms | Wall ratio | "
+        "Slower every round | Sparkles inner ms (diag) | Konclude inner ms (diag) | "
+        "Sparkles process ms (diag) | Konclude process ms (diag) | Sparkles | Konclude |"
     )
     lines.append("|---|---|---:|---|---:|---:|---:|---|---:|---:|---:|---:|---|---|")
     for r in sorted(rows, key=lambda x: (x["name"], x["threads"])):
-        slower = "–" if r.get("ratio") is None else ("yes" if r.get("slowerEveryRound") else "no")
+        slower = "–" if r.get("wallRatio") is None else ("yes" if r.get("slowerEveryRound") else "no")
         acc = "yes" if r.get("accepted") else f"no ({r.get('rejectReason') or 'excluded'})"
         lines.append(
             f"| `{r['name']}` | `{r.get('stratum', 'unknown')}` | {r['threads']} | {acc} | "
-            f"{fmt_num(r.get('sparklesMedianMs'))} | {fmt_num(r.get('koncludeMedianMs'))} | "
-            f"{fmt_num(r.get('ratio'))} | {slower} | "
-            f"{fmt_num(r.get('sparklesProcessMedianMs'))} | {fmt_num(r.get('koncludeProcessMedianMs'))} | "
             f"{fmt_num(r.get('sparklesWallMedianMs'))} | {fmt_num(r.get('koncludeWallMedianMs'))} | "
+            f"{fmt_num(r.get('wallRatio'))} | {slower} | "
+            f"{fmt_num(r.get('sparklesMedianMs'))} | {fmt_num(r.get('koncludeMedianMs'))} | "
+            f"{fmt_num(r.get('sparklesProcessMedianMs'))} | {fmt_num(r.get('koncludeProcessMedianMs'))} | "
             f"{r.get('sparklesOutcome') or '–'} | {r.get('koncludeOutcome') or '–'} |"
         )
 
@@ -915,7 +1130,7 @@ def build_parser():
     r.add_argument("--hermit-heap", default="4g")
     r.add_argument("--threads", type=parse_threads, default=[1, 4])
     r.add_argument("--rounds", type=int, default=3)
-    r.add_argument("--repeat", type=int, default=3)
+    r.add_argument("--repeat", type=int, default=1)
     r.add_argument("--timeout", type=int, default=900)
     r.add_argument("--mem-max", default="13G")
     r.add_argument("--no-scope", action="store_true")

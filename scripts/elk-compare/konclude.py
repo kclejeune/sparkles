@@ -632,6 +632,14 @@ def log_ms(text, pattern):
     return float(m[-1]) if m else None
 
 
+def _remove_if_exists(path):
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def run(args):
     task = args.task
     if task == "classification":
@@ -643,9 +651,11 @@ def run(args):
     else:
         out_path = args.output
         raw = args.raw or ((out_path or "konclude") + ".konclude.txt")
+    _remove_if_exists(out_path)
     wall, parse, total, rss = [], [], [], []
     last_log = ""
     for _ in range(args.repeat):
+        _remove_if_exists(raw)
         cmd = [args.konclude, task, "-w", str(args.threads), "-v", "-i", args.input, "-o", raw]
         t0 = time.monotonic()
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -655,17 +665,18 @@ def run(args):
         p.returncode = os.waitstatus_to_exitcode(status)
         sys.stderr.write(log)
         if p.returncode != 0:
+            _remove_if_exists(raw)
             print(f"Konclude exited with status {p.returncode}", file=sys.stderr)
             sys.exit(p.returncode if p.returncode > 0 else 1)
         try:
             check_konclude_log(log)
         except ValueError as exc:
-            if raw and os.path.exists(raw):
-                try:
-                    os.remove(raw)
-                except OSError:
-                    pass
+            _remove_if_exists(raw)
             print(f"Konclude failed to load ontology: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if not raw or not os.path.isfile(raw) or os.path.getsize(raw) == 0:
+            _remove_if_exists(raw)
+            print(f"Konclude did not write a fresh raw output file: {raw}", file=sys.stderr)
             sys.exit(1)
         last_log = log
         rss.append(usage.ru_maxrss)
