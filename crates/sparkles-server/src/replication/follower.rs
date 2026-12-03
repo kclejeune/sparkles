@@ -43,24 +43,24 @@ use tokio::sync::Notify;
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SETTINGS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
-const MAX_STREAM_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_STREAM_BODY_BYTES: usize = 64 * 1024 * 1024;
 
-/// RAII guard removing a `.seed-*` staging directory on drop unless explicitly disarmed (P2-6).
-struct StagingGuard {
+/// RAII guard removing a `.seed-*` staging directory on drop unless explicitly disarmed (P2-1, P2-6).
+pub struct StagingGuard {
     path: PathBuf,
     armed: bool,
 }
 
 impl StagingGuard {
-    fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
-    fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
-    fn disarm(mut self) -> PathBuf {
+    pub fn disarm(mut self) -> PathBuf {
         self.armed = false;
         self.path.clone()
     }
@@ -75,7 +75,7 @@ impl Drop for StagingGuard {
 }
 
 /// Build a reqwest client configured for a follower's TLS, static mTLS, redirect, and
-/// optional outbound SSRF policy rules (P2-3).
+/// optional outbound SSRF policy rules (P1-6, P2-3).
 pub fn build_client(
     spec: &ReplicaSpec,
     outbound: Option<&OutboundPolicy>,
@@ -94,7 +94,9 @@ pub fn build_client(
         policy
             .check_url(&spec.primary)
             .map_err(|e| anyhow!("primary URL rejected by outbound policy: {e}"))?;
-        builder = builder.dns_resolver(policy.dns_resolver());
+        // Disable environment proxy discovery so HTTP_PROXY / HTTPS_PROXY cannot bypass
+        // destination DNS policy checks (matching `OutboundPolicy`'s own HTTP clients; P1-6).
+        builder = builder.no_proxy().dns_resolver(policy.dns_resolver());
     }
 
     if let Some(ca_path) = &spec.ca_file {
@@ -127,30 +129,61 @@ pub fn build_client(
     builder.build().context("building replication HTTP client")
 }
 
+/// Error returned by [`read_bounded_bytes_typed`] distinguishing body-limit overflow
+/// (used by P1-7 oversized-commit capture fallback) from transport/other errors.
+enum ReadBoundedError {
+    TooLarge(String),
+    Other(anyhow::Error),
+}
+
+impl From<ReadBoundedError> for anyhow::Error {
+    fn from(e: ReadBoundedError) -> Self {
+        match e {
+            ReadBoundedError::TooLarge(msg) => anyhow!("{msg}"),
+            ReadBoundedError::Other(err) => err,
+        }
+    }
+}
+
 /// Read an HTTP response body with a strict upper bound so a hostile or buggy peer cannot
-/// cause unbounded memory allocation (P1-10).
-async fn read_bounded_bytes(
+/// cause unbounded memory allocation (P1-7, P1-10).
+async fn read_bounded_bytes_typed(
     mut resp: reqwest::Response,
     max_bytes: usize,
     label: &str,
-) -> Result<Vec<u8>> {
+) -> std::result::Result<Vec<u8>, ReadBoundedError> {
     if let Some(cl) = resp.content_length()
         && cl > max_bytes as u64
     {
-        bail!("{label} exceeds maximum size of {max_bytes} bytes (Content-Length {cl})");
+        return Err(ReadBoundedError::TooLarge(format!(
+            "{label} exceeds maximum size of {max_bytes} bytes (Content-Length {cl})"
+        )));
     }
     let mut out = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
-        .with_context(|| format!("reading {label}"))?
+        .with_context(|| format!("reading {label}"))
+        .map_err(ReadBoundedError::Other)?
     {
         if out.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("{label} exceeded maximum size of {max_bytes} bytes");
+            return Err(ReadBoundedError::TooLarge(format!(
+                "{label} exceeded maximum size of {max_bytes} bytes"
+            )));
         }
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+async fn read_bounded_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    read_bounded_bytes_typed(resp, max_bytes, label)
+        .await
+        .map_err(Into::into)
 }
 
 async fn read_bounded_error(resp: reqwest::Response) -> String {
@@ -217,7 +250,7 @@ pub async fn download_capture_to_dir(
     client: &reqwest::Client,
     spec: &ReplicaSpec,
     local_ds: &str,
-) -> Result<(PathBuf, CaptureManifest)> {
+) -> Result<(StagingGuard, CaptureManifest)> {
     let pds = spec.primary_dataset(local_ds);
     let create_url =
         build_replication_url(&spec.primary, &["$", "replication", pds, "captures"], &[])?;
@@ -239,7 +272,7 @@ pub async fn download_capture_to_dir(
 
     let can_delete_lease = validate_capture_id(&manifest.id).is_ok();
 
-    let download_res: Result<PathBuf> = async {
+    let download_res: Result<StagingGuard> = async {
         // Validate manifest BEFORE touching disk (P1-10).
         manifest
             .validate()
@@ -438,11 +471,13 @@ pub async fn download_capture_to_dir(
         .await
         .context("capture verification task failed")??;
 
-        Ok(staging.disarm())
+        // Keep `StagingGuard` ARMED across the best-effort lease DELETE await so task
+        // cancellation during DELETE cleans up the completed staging directory (P2-1).
+        Ok(staging)
     }
     .await;
 
-    // Best-effort release of primary capture lease.
+    // Best-effort release of primary capture lease while `download_res` holds the armed guard.
     if can_delete_lease
         && let Ok(del_url) = build_replication_url(
             &spec.primary,
@@ -508,10 +543,11 @@ async fn bootstrap_dataset(
     client: &reqwest::Client,
     spec: &ReplicaSpec,
     local_ds: &str,
+    fh: &Arc<FollowerHandle>,
 ) -> Result<(Arc<Dataset>, u64)> {
     #[cfg(feature = "backup")]
     if let BootstrapSource::Backup { repository, backup } = &spec.bootstrap {
-        match bootstrap_from_f05_backup(st, client, spec, local_ds, repository, backup).await {
+        match bootstrap_from_f05_backup(st, client, spec, local_ds, repository, backup, fh).await {
             Ok(res) => return Ok(res),
             Err(e) => {
                 tracing::warn!(
@@ -526,17 +562,24 @@ async fn bootstrap_dataset(
         }
     }
 
-    let (staging_path, manifest) = download_capture_to_dir(st, client, spec, local_ds).await?;
-    let staging = StagingGuard::new(staging_path);
+    let (staging, manifest) = download_capture_to_dir(st, client, spec, local_ds).await?;
+    let work_permit = fh.work_lock.clone().lock_owned().await;
+    let fh_b = Arc::clone(fh);
     let st_clone = Arc::clone(st);
     let ds_name = local_ds.to_string();
-    let staging_clone = staging.path().to_path_buf();
-    let ds = tokio::task::spawn_blocking(move || {
-        publish_staged_new(&st_clone, &ds_name, &staging_clone)
+    let ds = tokio::task::spawn_blocking(move || -> Result<Arc<Dataset>> {
+        let _permit = work_permit;
+        if *fh_b.stopped.lock() {
+            bail!("follower stopped before bootstrap publication");
+        }
+        #[cfg(test)]
+        fh_b.run_blocking_hook("bootstrap-publish");
+        let published = publish_staged_new(&st_clone, &ds_name, staging.path())?;
+        let _ = staging.disarm();
+        Ok(published)
     })
     .await
     .context("bootstrap publish task failed")??;
-    let _ = staging.disarm();
     Ok((ds, manifest.commit.seq))
 }
 
@@ -548,6 +591,7 @@ async fn bootstrap_from_f05_backup(
     local_ds: &str,
     repository: &str,
     backup_sel: &str,
+    fh: &Arc<FollowerHandle>,
 ) -> Result<(Arc<Dataset>, u64)> {
     let pds = spec.primary_dataset(local_ds);
     let status_url = build_replication_url(&spec.primary, &["$", "replication", pds], &[])?;
@@ -645,15 +689,23 @@ async fn bootstrap_from_f05_backup(
     };
 
     let staging = StagingGuard::new(make_staging_dir(st, local_ds)?);
+    let work_permit = fh.work_lock.clone().lock_owned().await;
+    let fh_b = Arc::clone(fh);
     let st_clone = Arc::clone(st);
     let local_name = local_ds.to_string();
     let pds_owned = pds.to_string();
     let primary_url = spec.primary.clone();
-    let staging_clone = staging.path().to_path_buf();
     let lineage_clone = primary_lineage.clone();
     let needs_lineage_adopt = matches!(lineage_match, LineageCheck::AncestorCovered(_));
 
     let ds = tokio::task::spawn_blocking(move || -> Result<Arc<Dataset>> {
+        let _permit = work_permit;
+        if *fh_b.stopped.lock() {
+            bail!("follower stopped before F05 backup bootstrap");
+        }
+        #[cfg(test)]
+        fh_b.run_blocking_hook("backup-bootstrap-publish");
+        let staging_path = staging.path().to_path_buf();
         let req = sparkles_backup::RestoreRequest {
             target: Some(local_name.clone()),
             identity: sparkles_backup::Identity::Keep,
@@ -667,7 +719,7 @@ async fn bootstrap_from_f05_backup(
                 &backup_name,
                 &local_name,
                 &req,
-                &staging_clone,
+                &staging_path,
                 st_clone.store_opts.clone(),
                 &ctl,
             )
@@ -682,7 +734,7 @@ async fn bootstrap_from_f05_backup(
         // Open the staged store to verify restored identity/head, adopt promoted lineage
         // when the backup came from an ancestor, and anchor its canonical recordHash.
         let cut_hash = {
-            let staged_store = Store::open(&staging_clone, StoreOptions::default())
+            let staged_store = Store::open(&staging_path, StoreOptions::default())
                 .map_err(|e| anyhow!("opening restored F05 backup for verification: {e}"))?;
             if staged_store.dataset_id() != expected_id {
                 bail!(
@@ -725,27 +777,36 @@ async fn bootstrap_from_f05_backup(
         if let Some(h) = cut_hash {
             rep_file.note_record_hash(expected_seq, h);
         }
-        write_replication_file(&staging_clone, &rep_file)
+        write_replication_file(&staging_path, &rep_file)
             .map_err(|e| anyhow!("writing replication.json after backup restore: {e}"))?;
-        sync_dir(&staging_clone)?;
+        sync_dir(&staging_path)?;
 
-        publish_staged_new(&st_clone, &local_name, &staging_clone)
+        let published = publish_staged_new(&st_clone, &local_name, &staging_path)?;
+        let _ = staging.disarm();
+        Ok(published)
     })
     .await
     .context("backup bootstrap task failed")??;
 
-    let _ = staging.disarm();
     Ok((ds, primary_head))
 }
 
 /// Apply followed settings received from `GET /$/replication/{ds}/settings` atomically,
-/// validating the allowlist and SHA-256 tag and reloading live dataset state before
-/// recording `settingsTag` (spec F10 §2.9, §4.6, R14a; P1-9).
-fn apply_followed_settings(
+/// validating the allowlist, SHA-256 tag, and typed settings files BEFORE touching live
+/// prefixes or live files, clearing the persisted `settingsTag` before mutation so an
+/// interrupted install is always self-healing, and recording `settingsTag` only after live
+/// reload succeeds (spec F10 §2.9, §4.6, R14a; P1-5, P1-9).
+pub(crate) fn apply_followed_settings(
     dataset: &Arc<Dataset>,
     payload: &FollowedSettingsPayload,
     expected_tag: Option<&str>,
 ) -> Result<()> {
+    if !dataset.store.role().is_replica() {
+        bail!(
+            "refusing to apply followed settings: dataset role is '{}', expected 'replica'",
+            dataset.store.role().as_str()
+        );
+    }
     if let Some(exp) = expected_tag
         && payload.tag != exp
     {
@@ -778,6 +839,31 @@ fn apply_followed_settings(
             payload.tag
         );
     }
+
+    // Stage and validate EVERY typed settings file in a temporary directory BEFORE touching
+    // live prefixes or live files so malformed settings never leave partial state (P1-5).
+    {
+        let stage_dir = tempfile::tempdir().context("creating settings validation staging dir")?;
+        for (rel, bytes) in &decoded_files {
+            let target = stage_dir.path().join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&target, bytes)
+                .with_context(|| format!("staging settings file '{rel}' for validation"))?;
+        }
+        dataset
+            .dataset
+            .validate_followed_settings_dir(stage_dir.path())
+            .map_err(|e| anyhow!("validating followed settings bundle: {e}"))?;
+    }
+
+    // Clear persisted `settingsTag` BEFORE mutating live prefixes or files so any mid-install
+    // error or crash never leaves a valid old tag masking partially replaced files (P1-5).
+    dataset
+        .store
+        .set_replication_settings_tag(None)
+        .map_err(|e| anyhow!("clearing settings tag before install: {e}"))?;
 
     dataset
         .store
@@ -852,7 +938,8 @@ fn apply_followed_settings(
         }
     }
 
-    // Reload live in-memory dataset settings (stored queries, RDFS, reasoning, validation).
+    // Reload live in-memory dataset settings (stored queries, RDFS, reasoning, validation);
+    // any reload or validator install error aborts BEFORE recording `settingsTag` (P1-5).
     dataset
         .dataset
         .reload_followed_settings()
@@ -873,7 +960,7 @@ async fn sync_settings_if_changed(
     local_ds: &str,
     dataset: &Arc<Dataset>,
     remote_tag: &str,
-    work_lock: &Arc<tokio::sync::Mutex<()>>,
+    fh: &Arc<FollowerHandle>,
 ) -> Result<()> {
     if dataset.store.replication_file().settings_tag.as_deref() == Some(remote_tag) {
         return Ok(());
@@ -894,10 +981,17 @@ async fn sync_settings_if_changed(
         read_bounded_bytes(resp, MAX_SETTINGS_BYTES, "followed settings payload").await?;
     let payload: FollowedSettingsPayload =
         serde_json::from_slice(&payload_bytes).context("decoding followed settings payload")?;
-    let _work = work_lock.lock().await;
+    let work_permit = fh.work_lock.clone().lock_owned().await;
+    let fh_b = Arc::clone(fh);
     let ds_clone = Arc::clone(dataset);
     let expected = remote_tag.to_string();
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let _permit = work_permit;
+        if *fh_b.stopped.lock() {
+            bail!("follower stopped before applying followed settings");
+        }
+        #[cfg(test)]
+        fh_b.run_blocking_hook("apply-settings");
         apply_followed_settings(&ds_clone, &payload, Some(&expected))
     })
     .await
@@ -911,6 +1005,7 @@ async fn fetch_and_apply_settings(
     spec: &ReplicaSpec,
     local_ds: &str,
     dataset: &Arc<Dataset>,
+    fh: Option<&Arc<FollowerHandle>>,
 ) -> Result<()> {
     let pds = spec.primary_dataset(local_ds);
     let url = build_replication_url(&spec.primary, &["$", "replication", pds, "settings"], &[])?;
@@ -928,10 +1023,25 @@ async fn fetch_and_apply_settings(
         read_bounded_bytes(resp, MAX_SETTINGS_BYTES, "followed settings payload").await?;
     let payload: FollowedSettingsPayload =
         serde_json::from_slice(&payload_bytes).context("decoding followed settings payload")?;
+    let work_permit = match fh {
+        Some(h) => Some(h.work_lock.clone().lock_owned().await),
+        None => None,
+    };
+    let fh_b = fh.cloned();
     let ds_clone = Arc::clone(dataset);
-    tokio::task::spawn_blocking(move || apply_followed_settings(&ds_clone, &payload, None))
-        .await
-        .context("apply settings task failed")??;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let _permit = work_permit;
+        if let Some(h) = &fh_b {
+            if *h.stopped.lock() {
+                bail!("follower stopped before applying followed settings");
+            }
+            #[cfg(test)]
+            h.run_blocking_hook("apply-settings");
+        }
+        apply_followed_settings(&ds_clone, &payload, None)
+    })
+    .await
+    .context("apply settings task failed")??;
     Ok(())
 }
 
@@ -942,34 +1052,40 @@ async fn catch_up_via_capture(
     spec: &ReplicaSpec,
     local_ds: &str,
     dataset: &Arc<Dataset>,
-    work_lock: &Arc<tokio::sync::Mutex<()>>,
+    fh: &Arc<FollowerHandle>,
 ) -> Result<u64> {
-    let (staging_path, manifest) = download_capture_to_dir(st, client, spec, local_ds).await?;
-    let staging = StagingGuard::new(staging_path);
+    let (staging, manifest) = download_capture_to_dir(st, client, spec, local_ds).await?;
     let cut_hash = manifest
         .cut_record_hash
         .as_deref()
         .and_then(|h| hex_decode_32(h).ok());
     let cut_pos = Some(manifest.cut_stream_pos);
-    let _work = work_lock.lock().await;
+    let work_permit = fh.work_lock.clone().lock_owned().await;
+    let fh_b = Arc::clone(fh);
     let ds_handle = Arc::clone(dataset);
-    let staging_clone = staging.path().to_path_buf();
-    let head = tokio::task::spawn_blocking(move || {
-        ds_handle
+    let head = tokio::task::spawn_blocking(move || -> Result<sparkles::commit::CommitInfo> {
+        let _permit = work_permit;
+        if *fh_b.stopped.lock() {
+            bail!("follower stopped before generation adoption");
+        }
+        #[cfg(test)]
+        fh_b.run_blocking_hook("adopt-generation");
+        let adopted = ds_handle
             .store
-            .adopt_generation_with_cut(&staging_clone, cut_pos, cut_hash)
+            .adopt_generation_with_cut(staging.path(), cut_pos, cut_hash)
+            .map_err(|e| anyhow!("adopt_generation failed: {e}"))?;
+        drop(staging);
+        Ok(adopted)
     })
     .await
-    .context("adopt_generation task failed")?
-    .map_err(|e| anyhow!("adopt_generation failed: {e}"))?;
-    drop(staging);
+    .context("adopt_generation task failed")??;
     Ok(head.seq)
 }
 
 /// Perform an operator-requested reseed: download and verify a fresh capture BEFORE stopping
 /// the existing follower, swap the dataset in place with `keep = true` (leaving
 /// `.replaced-<ds>-<time>`), clear `Diverged`, and always keep a live follower running
-/// even if the swap fails (spec F10 §2.7; P2-6).
+/// even if the swap fails (spec F10 §2.7; P1-1, P2-1, P2-6).
 pub async fn reseed_dataset(
     st: &Arc<AppState>,
     local_ds: &str,
@@ -981,39 +1097,36 @@ pub async fn reseed_dataset(
     let client = build_client(&spec, Some(&st.outbound))?;
 
     // Download and verify the capture BEFORE stopping the active follower (P2-6).
-    let (staging_path, manifest) = download_capture_to_dir(st, &client, &spec, local_ds).await?;
-    let staging = StagingGuard::new(staging_path);
+    let (staging, manifest) = download_capture_to_dir(st, &client, &spec, local_ds).await?;
 
     // Stop and drain the active follower so it releases `Arc<Dataset>` before swapping.
     stop_follower_and_drain(st, local_ds).await;
 
     let st_clone = Arc::clone(st);
     let ds_name = local_ds.to_string();
-    let staging_clone = staging.path().to_path_buf();
+    // Move `staging` INTO `spawn_blocking` so it lives for the entire swap duration (P1-1).
     let swap_res = tokio::task::spawn_blocking(move || {
-        if matches!(st_clone.lookup(&ds_name), Lookup::Missing) {
-            publish_staged_new(&st_clone, &ds_name, &staging_clone)
+        let res = if matches!(st_clone.lookup(&ds_name), Lookup::Missing) {
+            publish_staged_new(&st_clone, &ds_name, staging.path())
         } else {
             replace_staged_in_place(
                 &st_clone,
                 &ds_name,
-                &staging_clone,
+                staging.path(),
                 "replication-reseed",
                 true,
             )
-        }
+        };
+        drop(staging);
+        res
     })
     .await
     .context("reseed replace task failed")
     .and_then(|r| r);
 
     let ds = match swap_res {
-        Ok(ds) => {
-            drop(staging);
-            ds
-        }
+        Ok(ds) => ds,
         Err(e) => {
-            drop(staging);
             // Restore follower so a failed reseed never leaves the replica permanently dead.
             let restored = spawn_or_replace(Arc::clone(st), local_ds.to_string(), spec);
             if prev_paused {
@@ -1025,7 +1138,7 @@ pub async fn reseed_dataset(
     };
 
     // Sync followed settings immediately after reseed.
-    if let Err(e) = fetch_and_apply_settings(&client, &spec, local_ds, &ds).await {
+    if let Err(e) = fetch_and_apply_settings(&client, &spec, local_ds, &ds, None).await {
         tracing::warn!(
             target: "sparkles::replication",
             dataset = %local_ds,
@@ -1040,7 +1153,7 @@ pub async fn reseed_dataset(
     let head_seq = ds.store.head_commit().seq;
     // Respawn the follower cleanly against the newly swapped dataset.
     let new_fh = spawn_or_replace(Arc::clone(st), local_ds.to_string(), spec);
-    new_fh.note_contact(head_seq, Some(manifest.commit.seq));
+    new_fh.note_contact(head_seq, manifest.commit.seq);
     new_fh.set_state(FollowerState::Following);
     Ok(head_seq)
 }
@@ -1152,15 +1265,26 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         url: spec.primary.clone(),
                         dataset: spec.primary_dataset(&ds).to_string(),
                     };
-                    if primary != desired
-                        && let Err(e) = d.store.set_primary_ref(desired)
-                    {
-                        tracing::error!(
-                            target: "sparkles::replication",
-                            dataset = %ds,
-                            error = %e,
-                            "failed to persist updated primary ref"
-                        );
+                    if primary != desired {
+                        let work_permit = fh.work_lock.clone().lock_owned().await;
+                        let fh_b = Arc::clone(&fh);
+                        let d_c = Arc::clone(&d);
+                        let res = tokio::task::spawn_blocking(move || {
+                            let _permit = work_permit;
+                            if *fh_b.stopped.lock() || !d_c.store.role().is_replica() {
+                                return Ok(());
+                            }
+                            d_c.store.set_primary_ref(desired)
+                        })
+                        .await;
+                        if let Ok(Err(e)) = res {
+                            tracing::error!(
+                                target: "sparkles::replication",
+                                dataset = %ds,
+                                error = %e,
+                                "failed to persist updated primary ref"
+                            );
+                        }
                     }
                     d
                 }
@@ -1176,12 +1300,14 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             },
             Lookup::Missing => {
                 fh.set_state(FollowerState::Bootstrapping);
-                match bootstrap_dataset(&st, &client, &spec, &ds).await {
+                match bootstrap_dataset(&st, &client, &spec, &ds, &fh).await {
                     Ok((d, primary_head)) => {
                         backoff = Duration::from_secs(1);
                         *fh.last_error.lock() = None;
                         let h = d.store.head_commit().seq;
-                        if let Err(e) = fetch_and_apply_settings(&client, &spec, &ds, &d).await {
+                        if let Err(e) =
+                            fetch_and_apply_settings(&client, &spec, &ds, &d, Some(&fh)).await
+                        {
                             tracing::warn!(
                                 target: "sparkles::replication",
                                 dataset = %ds,
@@ -1189,7 +1315,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 "initial settings sync after bootstrap failed; will retry on poll"
                             );
                         }
-                        fh.note_contact(h, Some(primary_head));
+                        fh.note_contact(h, primary_head.max(h));
                         if primary_head > h {
                             fh.set_state(FollowerState::CatchingUp);
                         } else {
@@ -1326,16 +1452,31 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         }
 
         // 410 Gone (history-gone): catch up online via capture + adopt_generation.
+        // Do NOT refresh `last_contact_boottime_ms` until capture adoption succeeds (P2-2).
         if status == reqwest::StatusCode::GONE {
-            fh.note_contact(local_head, None);
+            let gone_head = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "gone response")
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| v.get("head").and_then(|h| h.as_u64()))
+                .filter(|&h| h >= local_head);
+            if let Some(h) = gone_head {
+                fh.note_progress(local_head, Some(h));
+            }
             fh.set_state(FollowerState::CatchingUp);
-            match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh.work_lock).await {
+            match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                 Ok(new_seq) => {
                     backoff = Duration::from_secs(1);
                     *fh.last_error.lock() = None;
-                    let _ = fetch_and_apply_settings(&client, &spec, &ds, &dataset).await;
-                    fh.note_contact(new_seq, Some(new_seq));
-                    fh.set_state(FollowerState::Following);
+                    let _ =
+                        fetch_and_apply_settings(&client, &spec, &ds, &dataset, Some(&fh)).await;
+                    let observed = gone_head.map_or(new_seq, |h| h.max(new_seq));
+                    fh.note_contact(new_seq, observed);
+                    if observed > new_seq {
+                        fh.set_state(FollowerState::CatchingUp);
+                    } else {
+                        fh.set_state(FollowerState::Following);
+                    }
                 }
                 Err(e) => {
                     *fh.last_error.lock() = Some(format!("410 catch-up failed: {e:#}"));
@@ -1347,8 +1488,8 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         }
 
         // 409 Conflict: check for `lineage-mismatch` (automatic lineage following vs Diverged).
+        // Do NOT refresh `last_contact_boottime_ms` on unvalidated conflict responses (P2-2).
         if status == reqwest::StatusCode::CONFLICT {
-            fh.note_contact(local_head, None);
             let body: serde_json::Value =
                 read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "conflict response")
                     .await
@@ -1367,11 +1508,18 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
                 if let Some(nid) = new_id {
-                    let _work = fh.work_lock.lock().await;
+                    let work_permit = fh.work_lock.clone().lock_owned().await;
+                    let fh_b = Arc::clone(&fh);
                     let ds_c = Arc::clone(&dataset);
                     let st_save = Arc::clone(&st);
                     let ds_name = ds.clone();
                     let adopt_res = tokio::task::spawn_blocking(move || {
+                        let _permit = work_permit;
+                        if *fh_b.stopped.lock() {
+                            return Ok(());
+                        }
+                        #[cfg(test)]
+                        fh_b.run_blocking_hook("adopt-lineage");
                         ds_c.store.adopt_lineage(nid, &lineage)?;
                         if let Err(e) = st_save.catalog.save() {
                             tracing::warn!(
@@ -1384,7 +1532,6 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         Ok(())
                     })
                     .await;
-                    drop(_work);
                     match adopt_res {
                         Ok(Ok(())) => {
                             tracing::info!(
@@ -1427,6 +1574,12 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     m.errors_diverged.fetch_add(1, Ordering::Relaxed);
                 });
                 continue;
+            } else {
+                *fh.last_error.lock() =
+                    Some(format!("unrecognized 409 conflict from primary: {body}"));
+                st.replication.metrics.with_dataset(&ds, |m| {
+                    m.errors_other.fetch_add(1, Ordering::Relaxed);
+                });
             }
             sleep_or_wake(&fh.wake, backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -1444,7 +1597,33 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             continue;
         }
 
-        // Require valid Sparkles-Head and Sparkles-Replication-Next headers on 200 OK (P1-7, P2-2).
+        // Require coherent Sparkles-Dataset-Id, Sparkles-Head, and Sparkles-Replication-Next
+        // headers on 200 OK before trusting any head or contact evidence (P1-7, P2-2).
+        let Some(remote_ds_id) = resp_headers
+            .get(SPARKLES_DATASET_ID)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+        else {
+            *fh.last_error.lock() =
+                Some("primary 200 response missing valid Sparkles-Dataset-Id header".into());
+            st.replication.metrics.with_dataset(&ds, |m| {
+                m.errors_other.fetch_add(1, Ordering::Relaxed);
+            });
+            sleep_or_wake(&fh.wake, backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+            continue;
+        };
+        if remote_ds_id != local_id {
+            *fh.last_error.lock() = Some(format!(
+                "primary 200 response dataset id {remote_ds_id} does not match local {local_id}"
+            ));
+            st.replication.metrics.with_dataset(&ds, |m| {
+                m.errors_other.fetch_add(1, Ordering::Relaxed);
+            });
+            sleep_or_wake(&fh.wake, backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+            continue;
+        }
         let Some(remote_head) = resp_headers
             .get(crate::http::history::SPARKLES_HEAD)
             .and_then(|v| v.to_str().ok())
@@ -1473,6 +1652,17 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             backoff = (backoff * 2).min(Duration::from_secs(30));
             continue;
         };
+        if remote_head < local_head || remote_next < local_head || remote_next > remote_head {
+            *fh.last_error.lock() = Some(format!(
+                "incoherent primary 200 headers: local_head={local_head}, Sparkles-Replication-Next={remote_next}, Sparkles-Head={remote_head}"
+            ));
+            st.replication.metrics.with_dataset(&ds, |m| {
+                m.errors_other.fetch_add(1, Ordering::Relaxed);
+            });
+            sleep_or_wake(&fh.wake, backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+            continue;
+        }
         let remote_settings_tag = resp_headers
             .get(SPARKLES_SETTINGS_TAG)
             .and_then(|v| v.to_str().ok())
@@ -1482,15 +1672,68 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.contains("application/rdf-patch+binary"));
 
-        let body_bytes = match read_bounded_bytes(
+        let stream_limit = fh.max_stream_body_bytes.load(Ordering::Relaxed).max(1) as usize;
+        let body_bytes = match read_bounded_bytes_typed(
             resp,
-            MAX_STREAM_BODY_BYTES,
+            stream_limit,
             "replication commit stream",
         )
         .await
         {
             Ok(b) => b,
-            Err(e) => {
+            Err(ReadBoundedError::TooLarge(msg)) if remote_next > local_head => {
+                // Single commit patch exceeded the bounded in-memory stream ceiling: fall back
+                // explicitly to verified piece-streamed capture adoption so progress never
+                // stalls indefinitely (P1-7).
+                tracing::info!(
+                    target: "sparkles::replication",
+                    dataset = %ds,
+                    local_head,
+                    remote_next,
+                    remote_head,
+                    reason = %msg,
+                    "commit stream exceeded body ceiling; falling back to verified capture adoption"
+                );
+                fh.note_progress(local_head, Some(remote_head));
+                fh.set_state(FollowerState::CatchingUp);
+                match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
+                    Ok(new_seq) => {
+                        backoff = Duration::from_secs(1);
+                        *fh.last_error.lock() = None;
+                        if let Some(tag) = &remote_settings_tag {
+                            let _ =
+                                sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh)
+                                    .await;
+                        }
+                        let observed_head = remote_head.max(new_seq);
+                        fh.note_contact(new_seq, observed_head);
+                        if observed_head > new_seq {
+                            fh.set_state(FollowerState::CatchingUp);
+                        } else {
+                            fh.set_state(FollowerState::Following);
+                        }
+                    }
+                    Err(e) => {
+                        *fh.last_error.lock() =
+                            Some(format!("oversized-commit capture fallback failed: {e:#}"));
+                        sleep_or_wake(&fh.wake, backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                    }
+                }
+                continue;
+            }
+            Err(ReadBoundedError::TooLarge(msg)) => {
+                *fh.last_error.lock() = Some(format!(
+                    "oversized primary response with no forward progress (next={remote_next}, local={local_head}): {msg}"
+                ));
+                st.replication.metrics.with_dataset(&ds, |m| {
+                    m.errors_other.fetch_add(1, Ordering::Relaxed);
+                });
+                sleep_or_wake(&fh.wake, backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+            Err(ReadBoundedError::Other(e)) => {
                 *fh.last_error.lock() = Some(format!("reading primary stream body failed: {e:#}"));
                 st.replication.metrics.with_dataset(&ds, |m| {
                     m.errors_network.fetch_add(1, Ordering::Relaxed);
@@ -1520,8 +1763,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             }
             if let Some(tag) = &remote_settings_tag
                 && let Err(e) =
-                    sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh.work_lock)
-                        .await
+                    sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh).await
             {
                 tracing::warn!(
                     target: "sparkles::replication",
@@ -1533,7 +1775,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             backoff = Duration::from_secs(1);
             *fh.last_error.lock() = None;
             let cur = dataset.store.head_commit().seq;
-            fh.note_contact(cur, Some(remote_head));
+            fh.note_contact(cur, remote_head);
             if remote_head > cur {
                 fh.set_state(FollowerState::CatchingUp);
             } else {
@@ -1568,10 +1810,12 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             }
         };
 
-        // Verify the stream was not truncated relative to Sparkles-Replication-Next (P1-7).
-        if envelopes.last().map(|e| e.stream_pos) != Some(remote_next) {
+        // Verify the stream made forward progress and was not truncated relative to
+        // Sparkles-Replication-Next (P1-7, P2-2).
+        if remote_next <= local_head || envelopes.last().map(|e| e.stream_pos) != Some(remote_next)
+        {
             *fh.last_error.lock() = Some(format!(
-                "truncated replication stream: last envelope pos {:?} != Sparkles-Replication-Next {remote_next}",
+                "truncated replication stream: last envelope pos {:?} != Sparkles-Replication-Next {remote_next} (local head {local_head})",
                 envelopes.last().map(|e| e.stream_pos)
             ));
             st.replication.metrics.with_dataset(&ds, |m| {
@@ -1596,13 +1840,19 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     if data_batch.len() >= apply_batch_cap {
                         let chunk = std::mem::take(&mut data_batch);
                         let count = chunk.len() as u64;
-                        let _work = fh.work_lock.lock().await;
+                        let work_permit = fh.work_lock.clone().lock_owned().await;
+                        let fh_b = Arc::clone(&fh);
                         let ds_c = Arc::clone(&dataset);
                         let res = tokio::task::spawn_blocking(move || {
+                            let _permit = work_permit;
+                            if *fh_b.stopped.lock() {
+                                return Ok(ds_c.store.head_commit().seq);
+                            }
+                            #[cfg(test)]
+                            fh_b.run_blocking_hook("apply-batch");
                             ds_c.store.apply_replicated_envelopes(&chunk)
                         })
                         .await;
-                        drop(_work);
                         match res {
                             Ok(Ok(_)) => {
                                 st.replication.metrics.with_dataset(&ds, |m| {
@@ -1651,13 +1901,19 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     if !data_batch.is_empty() {
                         let chunk = std::mem::take(&mut data_batch);
                         let count = chunk.len() as u64;
-                        let _work = fh.work_lock.lock().await;
+                        let work_permit = fh.work_lock.clone().lock_owned().await;
+                        let fh_b = Arc::clone(&fh);
                         let ds_c = Arc::clone(&dataset);
                         let res = tokio::task::spawn_blocking(move || {
+                            let _permit = work_permit;
+                            if *fh_b.stopped.lock() {
+                                return Ok(ds_c.store.head_commit().seq);
+                            }
+                            #[cfg(test)]
+                            fh_b.run_blocking_hook("apply-batch");
                             ds_c.store.apply_replicated_envelopes(&chunk)
                         })
                         .await;
-                        drop(_work);
                         match res {
                             Ok(Ok(_)) => {
                                 st.replication.metrics.with_dataset(&ds, |m| {
@@ -1702,14 +1958,18 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     }
 
                     // Validate BulkCopy envelope against live engine state BEFORE capture (P1-7).
-                    let _work = fh.work_lock.lock().await;
+                    let work_permit = fh.work_lock.clone().lock_owned().await;
+                    let fh_b = Arc::clone(&fh);
                     let ds_c = Arc::clone(&dataset);
                     let bulk_env = env;
                     let val_res = tokio::task::spawn_blocking(move || {
+                        let _permit = work_permit;
+                        if *fh_b.stopped.lock() {
+                            return Ok(());
+                        }
                         ds_c.store.validate_bulk_copy_envelope(&bulk_env)
                     })
                     .await;
-                    drop(_work);
                     match val_res {
                         Ok(Ok(())) => {
                             need_bulk_copy = true;
@@ -1748,24 +2008,24 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     let tag = settings_tag.clone();
                     data_batch.push(env);
                     let chunk = std::mem::take(&mut data_batch);
-                    let _work = fh.work_lock.lock().await;
+                    let work_permit = fh.work_lock.clone().lock_owned().await;
+                    let fh_b = Arc::clone(&fh);
                     let ds_c = Arc::clone(&dataset);
                     let res = tokio::task::spawn_blocking(move || {
+                        let _permit = work_permit;
+                        if *fh_b.stopped.lock() {
+                            return Ok(ds_c.store.head_commit().seq);
+                        }
+                        #[cfg(test)]
+                        fh_b.run_blocking_hook("apply-batch");
                         ds_c.store.apply_replicated_envelopes(&chunk)
                     })
                     .await;
-                    drop(_work);
                     match res {
                         Ok(Ok(_)) => {
-                            if let Err(e) = sync_settings_if_changed(
-                                &client,
-                                &spec,
-                                &ds,
-                                &dataset,
-                                &tag,
-                                &fh.work_lock,
-                            )
-                            .await
+                            if let Err(e) =
+                                sync_settings_if_changed(&client, &spec, &ds, &dataset, &tag, &fh)
+                                    .await
                             {
                                 *fh.last_error.lock() =
                                     Some(format!("settings sync failed: {e:#}"));
@@ -1804,13 +2064,19 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
 
         if !diverged && !stalled && !apply_failed && !data_batch.is_empty() {
             let count = data_batch.len() as u64;
-            let _work = fh.work_lock.lock().await;
+            let work_permit = fh.work_lock.clone().lock_owned().await;
+            let fh_b = Arc::clone(&fh);
             let ds_c = Arc::clone(&dataset);
             let res = tokio::task::spawn_blocking(move || {
+                let _permit = work_permit;
+                if *fh_b.stopped.lock() {
+                    return Ok(ds_c.store.head_commit().seq);
+                }
+                #[cfg(test)]
+                fh_b.run_blocking_hook("apply-batch");
                 ds_c.store.apply_replicated_envelopes(&data_batch)
             })
             .await;
-            drop(_work);
             match res {
                 Ok(Ok(_)) => {
                     st.replication.metrics.with_dataset(&ds, |m| {
@@ -1854,35 +2120,36 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             continue;
         }
         if stalled {
+            fh.note_progress(dataset.store.head_commit().seq, Some(remote_head));
             sleep_or_wake(&fh.wake, Duration::from_secs(30)).await;
             continue;
         }
         if apply_failed {
-            // Do NOT advance contact or claim Following when apply failed (P2-2).
+            // Record the newly observed validated remote head so lag reflects pending
+            // commits, while NOT refreshing `last_contact_boottime_ms` (P2-2).
+            let cur_head = dataset.store.head_commit().seq;
+            fh.note_progress(cur_head, Some(remote_head));
+            if remote_head > cur_head {
+                fh.set_state(FollowerState::CatchingUp);
+            }
             sleep_or_wake(&fh.wake, backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(30));
             continue;
         }
 
         if need_bulk_copy {
+            fh.note_progress(dataset.store.head_commit().seq, Some(remote_head));
             fh.set_state(FollowerState::CatchingUp);
-            match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh.work_lock).await {
+            match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                 Ok(new_seq) => {
                     backoff = Duration::from_secs(1);
                     *fh.last_error.lock() = None;
                     if let Some(tag) = &remote_settings_tag {
-                        let _ = sync_settings_if_changed(
-                            &client,
-                            &spec,
-                            &ds,
-                            &dataset,
-                            tag,
-                            &fh.work_lock,
-                        )
-                        .await;
+                        let _ =
+                            sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh).await;
                     }
                     let observed_head = remote_head.max(new_seq);
-                    fh.note_contact(new_seq, Some(observed_head));
+                    fh.note_contact(new_seq, observed_head);
                     if observed_head > new_seq {
                         fh.set_state(FollowerState::CatchingUp);
                     } else {
@@ -1900,8 +2167,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
 
         // Sync followed settings AFTER commit batch verification and application (P1-9).
         if let Some(tag) = &remote_settings_tag
-            && let Err(e) =
-                sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh.work_lock).await
+            && let Err(e) = sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh).await
         {
             tracing::warn!(
                 target: "sparkles::replication",
@@ -1914,7 +2180,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         backoff = Duration::from_secs(1);
         *fh.last_error.lock() = None;
         let now_head = dataset.store.head_commit().seq;
-        fh.note_contact(now_head, Some(remote_head));
+        fh.note_contact(now_head, remote_head);
         if remote_head > now_head {
             fh.set_state(FollowerState::CatchingUp);
         } else {

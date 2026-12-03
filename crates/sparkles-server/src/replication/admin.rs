@@ -49,7 +49,7 @@ pub async fn promote(
     Query(q): Query<PromoteParams>,
     body: Option<Json<PromoteBody>>,
 ) -> Result<Response, ApiError> {
-    let _role_guard = st.replication.role_lock(&ds).lock_owned().await;
+    let role_guard = st.replication.role_lock(&ds).lock_owned().await;
     let dataset = open_dataset(&st, &ds)?;
     if !dataset.store.role().is_replica() {
         return Err(ApiError::new(
@@ -80,29 +80,38 @@ pub async fn promote(
         }
     }
 
-    // Stop and drain the follower task before mutating role & dataset identity (P1-8).
-    follower::stop_follower_and_drain(&st, &ds).await;
-
+    // Run drain + blocking promotion inside a detached task owning `role_guard` so
+    // cancelling the HTTP request cannot drop transition ownership early (P1-1).
+    let st_task = Arc::clone(&st);
+    let ds_task = ds.clone();
     let ds_handle = Arc::clone(&dataset);
-    let st_save = Arc::clone(&st);
-    let ds_name = ds.clone();
-    let (new_id, entry, lineage) = tokio::task::spawn_blocking(move || {
-        let (nid, entry) = ds_handle.store.promote()?;
-        let lineage = ds_handle.store.lineage();
-        if let Err(e) = st_save.catalog.save() {
-            tracing::warn!(
-                target: "sparkles::replication",
-                dataset = %ds_name,
-                error = %e,
-                "failed to persist updated catalog identity after promote"
-            );
-        }
-        Ok::<_, sparkles::error::Error>((nid, entry, lineage))
+    let (new_id, entry, lineage) = tokio::spawn(async move {
+        let _role_guard = role_guard;
+        follower::stop_follower_and_drain(&st_task, &ds_task).await;
+
+        let st_save = Arc::clone(&st_task);
+        let ds_name = ds_task.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let (nid, entry) = ds_handle.store.promote()?;
+            let lineage = ds_handle.store.lineage();
+            if let Err(e) = st_save.catalog.save() {
+                tracing::warn!(
+                    target: "sparkles::replication",
+                    dataset = %ds_name,
+                    error = %e,
+                    "failed to persist updated catalog identity after promote"
+                );
+            }
+            Ok::<_, sparkles::error::Error>((nid, entry, lineage))
+        })
+        .await
+        .map_err(|e| ApiError::internal(&format!("promote task failed: {e}")))??;
+
+        st_task.replication.clear_startup_fence(&ds_task);
+        Ok::<_, ApiError>(res)
     })
     .await
-    .map_err(|e| ApiError::internal(&format!("promote task failed: {e}")))??;
-
-    st.replication.clear_startup_fence(&ds);
+    .map_err(|e| ApiError::internal(&format!("promote transition task failed: {e}")))??;
 
     Ok((
         StatusCode::OK,
@@ -126,20 +135,27 @@ pub async fn demote(
     State(st): State<Arc<AppState>>,
     Path(ds): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _role_guard = st.replication.role_lock(&ds).lock_owned().await;
+    let role_guard = st.replication.role_lock(&ds).lock_owned().await;
     let dataset = open_dataset(&st, &ds)?;
-    follower::stop_follower_and_drain(&st, &ds).await;
 
+    let st_task = Arc::clone(&st);
+    let ds_task = ds.clone();
     let ds_handle = Arc::clone(&dataset);
-    tokio::task::spawn_blocking(move || {
-        ds_handle
-            .store
-            .set_role_with_transition(Role::Demoted, Some("demote"))
+    tokio::spawn(async move {
+        let _role_guard = role_guard;
+        follower::stop_follower_and_drain(&st_task, &ds_task).await;
+        tokio::task::spawn_blocking(move || {
+            ds_handle
+                .store
+                .set_role_with_transition(Role::Demoted, Some("demote"))
+        })
+        .await
+        .map_err(|e| ApiError::internal(&format!("demote task failed: {e}")))??;
+        st_task.replication.clear_startup_fence(&ds_task);
+        Ok::<_, ApiError>(())
     })
     .await
-    .map_err(|e| ApiError::internal(&format!("demote task failed: {e}")))??;
-
-    st.replication.clear_startup_fence(&ds);
+    .map_err(|e| ApiError::internal(&format!("demote transition task failed: {e}")))??;
 
     Ok((
         StatusCode::OK,
@@ -179,7 +195,7 @@ pub async fn follow(
     Path(ds): Path<String>,
     Json(body): Json<FollowBody>,
 ) -> Result<Response, ApiError> {
-    let _role_guard = st.replication.role_lock(&ds).lock_owned().await;
+    let role_guard = st.replication.role_lock(&ds).lock_owned().await;
     validate_primary_url(&body.primary, body.allow_http)
         .map_err(|e| ApiError::bad_request(&format!("{e:#}")))?;
 
@@ -232,7 +248,7 @@ pub async fn follow(
     }
 
     let pds = spec.primary_dataset(&ds).to_string();
-    if let Lookup::Open(dataset) = st.lookup(&ds) {
+    let open_ds = if let Lookup::Open(dataset) = st.lookup(&ds) {
         if dataset.store.role().is_primary() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -242,25 +258,39 @@ pub async fn follow(
                 }),
             ));
         }
-        follower::stop_follower_and_drain(&st, &ds).await;
-        let ds_handle = Arc::clone(&dataset);
-        let pref = PrimaryRef {
-            url: spec.primary.clone(),
-            dataset: pds.clone(),
-        };
-        tokio::task::spawn_blocking(move || {
-            ds_handle
-                .store
-                .set_role_with_transition(Role::Replica { primary: pref }, Some("follow"))
-        })
-        .await
-        .map_err(|e| ApiError::internal(&format!("set_primary_ref task failed: {e}")))??;
-        st.replication.clear_startup_fence(&ds);
+        Some(dataset)
     } else {
-        follower::stop_follower_and_drain(&st, &ds).await;
-    }
+        None
+    };
 
-    follower::spawn_or_replace(Arc::clone(&st), ds.clone(), spec.clone());
+    // Execute drain + role persistence + follower spawn inside a detached task owning
+    // `role_guard` so cancelling the HTTP request cannot release transition ownership early (P1-1).
+    let st_task = Arc::clone(&st);
+    let ds_task = ds.clone();
+    let spec_task = spec.clone();
+    let pds_task = pds.clone();
+    tokio::spawn(async move {
+        let _role_guard = role_guard;
+        follower::stop_follower_and_drain(&st_task, &ds_task).await;
+        if let Some(ds_handle) = open_ds {
+            let pref = PrimaryRef {
+                url: spec_task.primary.clone(),
+                dataset: pds_task,
+            };
+            tokio::task::spawn_blocking(move || {
+                ds_handle
+                    .store
+                    .set_role_with_transition(Role::Replica { primary: pref }, Some("follow"))
+            })
+            .await
+            .map_err(|e| ApiError::internal(&format!("set_primary_ref task failed: {e}")))??;
+            st_task.replication.clear_startup_fence(&ds_task);
+        }
+        follower::spawn_or_replace(Arc::clone(&st_task), ds_task, spec_task);
+        Ok::<_, ApiError>(())
+    })
+    .await
+    .map_err(|e| ApiError::internal(&format!("follow transition task failed: {e}")))??;
 
     Ok((
         StatusCode::OK,
@@ -333,15 +363,21 @@ pub async fn reseed(
     State(st): State<Arc<AppState>>,
     Path(ds): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _role_guard = st.replication.role_lock(&ds).lock_owned().await;
+    let role_guard = st.replication.role_lock(&ds).lock_owned().await;
     let Some(fh) = st.replication.follower(&ds) else {
         return Err(ApiError::not_found(&format!(
             "no configured replication follower for /{ds}"
         )));
     };
-    let head = follower::reseed_dataset(&st, &ds, &fh)
-        .await
-        .map_err(|e| ApiError::internal(&format!("reseed failed: {e:#}")))?;
+    let st_task = Arc::clone(&st);
+    let ds_task = ds.clone();
+    let head = tokio::spawn(async move {
+        let _role_guard = role_guard;
+        follower::reseed_dataset(&st_task, &ds_task, &fh).await
+    })
+    .await
+    .map_err(|e| ApiError::internal(&format!("reseed transition task failed: {e}")))?
+    .map_err(|e| ApiError::internal(&format!("reseed failed: {e:#}")))?;
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -525,9 +561,10 @@ fn is_dataset_read_route(
             if params.get("update").is_some() || ct == "application/sparql-update" {
                 return false;
             }
-            params.get("query").is_some()
-                || ct == "application/sparql-query"
-                || ct == "application/x-www-form-urlencoded"
+            // Defer `POST /{ds}` with `application/x-www-form-urlencoded` (when URL query
+            // lacks `query=`) until `http::dataset_root` decodes the form body, because the
+            // form may carry `update=` instead of `query=` (P2-3).
+            params.get("query").is_some() || ct == "application/sparql-query"
         }
         "/{ds}/sparql"
         | "/{ds}/query"
@@ -577,13 +614,13 @@ fn is_dataset_read_route(
 
 /// Extract requested `minCommit` (or replica `at=commit:N`) and bounded wait duration.
 fn parse_min_commit(
-    req: &Request,
+    params: &Params,
+    headers: &HeaderMap,
     is_replica: bool,
     default_wait: Duration,
 ) -> Result<Option<(u64, Duration)>, ApiError> {
-    let params = Params::from_query(req.uri());
     let min_commit_raw = params.get("minCommit").map(str::to_string).or_else(|| {
-        req.headers()
+        headers
             .get(SPARKLES_MIN_COMMIT)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
@@ -610,7 +647,7 @@ fn parse_min_commit(
     };
 
     let wait_raw = params.get("minCommitWait").map(str::to_string).or_else(|| {
-        req.headers()
+        headers
             .get(SPARKLES_MIN_COMMIT_WAIT)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
@@ -631,6 +668,195 @@ fn json_error_resp(status: StatusCode, body: serde_json::Value) -> Response {
     let mut r = (status, Json(body.clone())).into_response();
     r.extensions_mut().insert(ErrorJson(body));
     r
+}
+
+/// Return a `403` fencing response if `ds_name` refuses writes (Replica, Demoted, or
+/// startup-fenced). Shared by `replication_middleware` and `http::dataset_root` for
+/// form-encoded `update=` bodies (P2-3).
+pub(crate) fn check_write_fenced(st: &AppState, ds_name: &str) -> Option<Response> {
+    let Lookup::Open(dataset) = st.lookup(ds_name) else {
+        return None;
+    };
+    if st.replication.is_startup_fenced(ds_name) {
+        return Some(json_error_resp(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": format!("dataset /{ds_name} is fenced after a failed startup replica conversion"),
+                "code": "replica-conversion-failed",
+            }),
+        ));
+    }
+    let store = &dataset.store;
+    match store.role() {
+        Role::Primary => None,
+        Role::Replica { .. } => {
+            let mut body = json!({
+                "error": format!("dataset /{ds_name} is a read-only replica"),
+                "code": "read-replica",
+            });
+            if let Some(primary) = st.replication.advertised_primary(ds_name, store) {
+                body["primary"] = json!(primary);
+            }
+            Some(json_error_resp(StatusCode::FORBIDDEN, body))
+        }
+        Role::Demoted => Some(json_error_resp(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": format!("dataset /{ds_name} has been demoted and refuses writes"),
+                "code": "demoted",
+            }),
+        )),
+    }
+}
+
+/// Enforce `minCommit` / `Sparkles-Min-Commit` and replica `at=commit:N` waits plus
+/// `Sparkles-Dataset-Id` lineage checks on a classified read request. Shared by
+/// `replication_middleware` and `http::dataset_root` for form-encoded `query=` bodies (P2-3).
+pub(crate) async fn enforce_min_commit_wait(
+    st: &AppState,
+    ds_name: &str,
+    params: &Params,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let Lookup::Open(dataset) = st.lookup(ds_name) else {
+        return None;
+    };
+    let store = &dataset.store;
+    let role = store.role();
+    let cfg = st.replication.config.load_full();
+    let parsed = match parse_min_commit(params, headers, role.is_replica(), cfg.min_commit_wait) {
+        Ok(p) => p,
+        Err(e) => return Some(e.into_response()),
+    };
+    let (target_commit, wait_dur) = parsed?;
+
+    let req_dataset_id = headers
+        .get(SPARKLES_DATASET_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(uuid::Uuid::parse_str);
+
+    // Validate caller's `Sparkles-Dataset-Id` against current id & lineage before waiting.
+    if let Some(ref id_res) = req_dataset_id {
+        let caller_id = match id_res {
+            Ok(u) => *u,
+            Err(_) => {
+                return Some(
+                    ApiError::bad_request("invalid Sparkles-Dataset-Id header").into_response(),
+                );
+            }
+        };
+        let cur_id = store.dataset_id();
+        let lineage = store.lineage();
+        match check_lineage(cur_id, &lineage, caller_id, target_commit) {
+            LineageCheck::Current | LineageCheck::AncestorCovered(_) => {}
+            LineageCheck::AncestorLost(entry) => {
+                return Some(json_error_resp(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!(
+                            "commit {target_commit} on dataset {caller_id} is past failover fork commit {}",
+                            entry.end
+                        ),
+                        "code": "commit-not-in-lineage",
+                        "requested": target_commit,
+                        "forkSeq": entry.end,
+                        "datasetId": cur_id.to_string(),
+                    }),
+                ));
+            }
+            LineageCheck::Mismatch => {
+                return Some(json_error_resp(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!(
+                            "Sparkles-Dataset-Id {caller_id} does not match dataset {cur_id} or its lineage"
+                        ),
+                        "code": "dataset-id-mismatch",
+                        "expected": cur_id.to_string(),
+                        "requested": caller_id.to_string(),
+                    }),
+                ));
+            }
+        }
+    }
+
+    if store.head_commit().seq < target_commit {
+        let t0 = Instant::now();
+        st.replication.metrics.with_dataset(ds_name, |m| {
+            m.min_commit_waits.fetch_add(1, Ordering::Relaxed);
+        });
+        let after = wait_for_commit(store, target_commit, wait_dur).await;
+        let waited_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        st.replication.metrics.with_dataset(ds_name, |m| {
+            m.min_commit_wait_ms_sum
+                .fetch_add(waited_ms, Ordering::Relaxed);
+        });
+
+        // Re-check lineage after wait in case a failover happened while waiting.
+        if let Some(Ok(caller_id)) = req_dataset_id {
+            let cur_id = store.dataset_id();
+            let lineage = store.lineage();
+            match check_lineage(cur_id, &lineage, caller_id, target_commit) {
+                LineageCheck::Current | LineageCheck::AncestorCovered(_) => {}
+                LineageCheck::AncestorLost(entry) => {
+                    return Some(json_error_resp(
+                        StatusCode::CONFLICT,
+                        json!({
+                            "error": format!(
+                                "commit {target_commit} on dataset {caller_id} is past failover fork commit {}",
+                                entry.end
+                            ),
+                            "code": "commit-not-in-lineage",
+                            "requested": target_commit,
+                            "forkSeq": entry.end,
+                            "datasetId": cur_id.to_string(),
+                        }),
+                    ));
+                }
+                LineageCheck::Mismatch => {
+                    return Some(json_error_resp(
+                        StatusCode::CONFLICT,
+                        json!({
+                            "error": format!(
+                                "Sparkles-Dataset-Id {caller_id} does not match dataset {cur_id} or its lineage"
+                            ),
+                            "code": "dataset-id-mismatch",
+                            "expected": cur_id.to_string(),
+                            "requested": caller_id.to_string(),
+                        }),
+                    ));
+                }
+            }
+        }
+
+        if after < target_commit {
+            st.replication.metrics.with_dataset(ds_name, |m| {
+                m.min_commit_timeouts.fetch_add(1, Ordering::Relaxed);
+            });
+            let mut r = json_error_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "error": format!(
+                        "commit {target_commit} did not become visible on /{ds_name} within {}s (current head: {after})",
+                        wait_dur.as_secs()
+                    ),
+                    "code": "commit-not-visible",
+                    "requested": target_commit,
+                    "current": after,
+                }),
+            );
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            if let Ok(v) = HeaderValue::from_str(&after.to_string()) {
+                r.headers_mut()
+                    .insert(crate::http::history::SPARKLES_HEAD, v);
+            }
+            return Some(r);
+        }
+    }
+    None
 }
 
 /// Replication middleware: early write/followed-settings fencing, `minCommit` / `at=commit:N`
@@ -667,176 +893,17 @@ pub async fn replication_middleware(
 
     // 1. Write & followed-settings fencing on Replica / Demoted / startup-fenced datasets.
     let mutation = is_fenced_mutation(route_str, req.method(), req.uri(), req.headers());
-    if mutation && st.replication.is_startup_fenced(&ds_name) {
-        return json_error_resp(
-            StatusCode::FORBIDDEN,
-            json!({
-                "error": format!("dataset /{ds_name} is fenced after a failed startup replica conversion"),
-                "code": "replica-conversion-failed",
-            }),
-        );
-    }
-    if !role.is_primary() && mutation {
-        return match role {
-            Role::Replica { .. } => {
-                let mut body = json!({
-                    "error": format!("dataset /{ds_name} is a read-only replica"),
-                    "code": "read-replica",
-                });
-                if let Some(primary) = st.replication.advertised_primary(&ds_name, store) {
-                    body["primary"] = json!(primary);
-                }
-                json_error_resp(StatusCode::FORBIDDEN, body)
-            }
-            Role::Demoted => json_error_resp(
-                StatusCode::FORBIDDEN,
-                json!({
-                    "error": format!("dataset /{ds_name} has been demoted and refuses writes"),
-                    "code": "demoted",
-                }),
-            ),
-            Role::Primary => unreachable!(),
-        };
+    if mutation && let Some(resp) = check_write_fenced(&st, &ds_name) {
+        return resp;
     }
 
     // 2. Read-your-writes `minCommit` / `Sparkles-Min-Commit` & replica `at=commit:N` wait
-    //    (restricted to dataset read routes; P2-4).
-    let parsed = if is_dataset_read_route(route_str, req.method(), req.uri(), req.headers()) {
-        let cfg = st.replication.config.load_full();
-        match parse_min_commit(&req, role.is_replica(), cfg.min_commit_wait) {
-            Ok(p) => p,
-            Err(e) => return e.into_response(),
-        }
-    } else {
-        None
-    };
-
-    let req_dataset_id = req
-        .headers()
-        .get(SPARKLES_DATASET_ID)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(uuid::Uuid::parse_str);
-
-    if let Some((target_commit, wait_dur)) = parsed {
-        // Validate caller's `Sparkles-Dataset-Id` against current id & lineage before waiting.
-        if let Some(ref id_res) = req_dataset_id {
-            let caller_id = match id_res {
-                Ok(u) => *u,
-                Err(_) => {
-                    return ApiError::bad_request("invalid Sparkles-Dataset-Id header")
-                        .into_response();
-                }
-            };
-            let cur_id = store.dataset_id();
-            let lineage = store.lineage();
-            match check_lineage(cur_id, &lineage, caller_id, target_commit) {
-                LineageCheck::Current | LineageCheck::AncestorCovered(_) => {}
-                LineageCheck::AncestorLost(entry) => {
-                    return json_error_resp(
-                        StatusCode::CONFLICT,
-                        json!({
-                            "error": format!(
-                                "commit {target_commit} on dataset {caller_id} is past failover fork commit {}",
-                                entry.end
-                            ),
-                            "code": "commit-not-in-lineage",
-                            "requested": target_commit,
-                            "forkSeq": entry.end,
-                            "datasetId": cur_id.to_string(),
-                        }),
-                    );
-                }
-                LineageCheck::Mismatch => {
-                    return json_error_resp(
-                        StatusCode::CONFLICT,
-                        json!({
-                            "error": format!(
-                                "Sparkles-Dataset-Id {caller_id} does not match dataset {cur_id} or its lineage"
-                            ),
-                            "code": "dataset-id-mismatch",
-                            "expected": cur_id.to_string(),
-                            "requested": caller_id.to_string(),
-                        }),
-                    );
-                }
-            }
-        }
-
-        if store.head_commit().seq < target_commit {
-            let t0 = Instant::now();
-            st.replication.metrics.with_dataset(&ds_name, |m| {
-                m.min_commit_waits.fetch_add(1, Ordering::Relaxed);
-            });
-            let after = wait_for_commit(store, target_commit, wait_dur).await;
-            let waited_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            st.replication.metrics.with_dataset(&ds_name, |m| {
-                m.min_commit_wait_ms_sum
-                    .fetch_add(waited_ms, Ordering::Relaxed);
-            });
-
-            // Re-check lineage after wait in case a failover happened while waiting.
-            if let Some(Ok(caller_id)) = req_dataset_id {
-                let cur_id = store.dataset_id();
-                let lineage = store.lineage();
-                match check_lineage(cur_id, &lineage, caller_id, target_commit) {
-                    LineageCheck::Current | LineageCheck::AncestorCovered(_) => {}
-                    LineageCheck::AncestorLost(entry) => {
-                        return json_error_resp(
-                            StatusCode::CONFLICT,
-                            json!({
-                                "error": format!(
-                                    "commit {target_commit} on dataset {caller_id} is past failover fork commit {}",
-                                    entry.end
-                                ),
-                                "code": "commit-not-in-lineage",
-                                "requested": target_commit,
-                                "forkSeq": entry.end,
-                                "datasetId": cur_id.to_string(),
-                            }),
-                        );
-                    }
-                    LineageCheck::Mismatch => {
-                        return json_error_resp(
-                            StatusCode::CONFLICT,
-                            json!({
-                                "error": format!(
-                                    "Sparkles-Dataset-Id {caller_id} does not match dataset {cur_id} or its lineage"
-                                ),
-                                "code": "dataset-id-mismatch",
-                                "expected": cur_id.to_string(),
-                                "requested": caller_id.to_string(),
-                            }),
-                        );
-                    }
-                }
-            }
-
-            if after < target_commit {
-                st.replication.metrics.with_dataset(&ds_name, |m| {
-                    m.min_commit_timeouts.fetch_add(1, Ordering::Relaxed);
-                });
-                let mut r = json_error_resp(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!({
-                        "error": format!(
-                            "commit {target_commit} did not become visible on /{ds_name} within {}s (current head: {after})",
-                            wait_dur.as_secs()
-                        ),
-                        "code": "commit-not-visible",
-                        "requested": target_commit,
-                        "current": after,
-                    }),
-                );
-                r.headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-                if let Ok(v) = HeaderValue::from_str(&after.to_string()) {
-                    r.headers_mut()
-                        .insert(crate::http::history::SPARKLES_HEAD, v);
-                }
-                return r;
-            }
+    //    (restricted to classified dataset read routes; form POSTs on `/{ds}` are classified
+    //    inside `http::dataset_root` after decoding `query=` vs `update=`; P2-3, P2-4).
+    if is_dataset_read_route(route_str, req.method(), req.uri(), req.headers()) {
+        let params = Params::from_query(req.uri());
+        if let Some(resp) = enforce_min_commit_wait(&st, &ds_name, &params, req.headers()).await {
+            return resp;
         }
     }
 

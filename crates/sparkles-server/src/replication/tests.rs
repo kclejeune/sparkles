@@ -36,6 +36,7 @@ impl TestServer {
                 jh.abort();
                 let _ = jh.await;
             }
+            let _ = fh.work_lock.lock().await;
         }
         // Wait briefly for the aborted axum server task to release its Arc<AppState>.
         for _ in 0..40 {
@@ -1366,7 +1367,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
     fh.spec.write().max_contact_age_seconds = Some(1);
     *fh.paused.lock() = false;
     fh.set_state(FollowerState::Following);
-    fh.note_contact(1, Some(1));
+    fh.note_contact(1, 1);
     fh.wake.notify_one();
     assert_eq!(
         client
@@ -1841,7 +1842,7 @@ async fn p1_1_and_p1_2_mtls_without_auth_policy_inline_sighup_revocation_and_ano
     // 3. P1-2: Remove the final inline peer from replication.toml and run real `reload_on_sighup`:
     //    the SAME keep-alive mTLS client must immediately receive 401!
     std::fs::write(&rep_toml_path, "peers = []\n").unwrap();
-    st.replication.reload_on_sighup(&st);
+    st.replication.reload_on_sighup(&st).await;
     assert_eq!(
         mtls_client
             .get(format!("{base}/$/replication/ds"))
@@ -1986,7 +1987,7 @@ async fn p1_8_persisted_promoted_and_demoted_roles_honored_on_restart_and_sighup
         r2.st.replication.start_background(r2.st.clone());
         assert!(r2.st.replication.follower("ds").is_none());
         // SIGHUP reload must ALSO keep it Primary!
-        r2.st.replication.reload_on_sighup(&r2.st);
+        r2.st.replication.reload_on_sighup(&r2.st).await;
         assert!(r2.st.replication.follower("ds").is_none());
         let w = sparql_update(
             &client,
@@ -2178,7 +2179,7 @@ fn p2_2_readiness_requires_verified_contact_and_monotonic_boottime_lag() {
     assert!(reason.is_some());
 
     // After verified contact with primary_head > applied, lag_ms tracks monotonically.
-    fh.note_contact(1, Some(5));
+    fh.note_contact(1, 5);
     let snap1 = fh.snapshot(1, None);
     assert_eq!(snap1.lag_commits, Some(4));
     assert!(snap1.lag_ms.is_some());
@@ -2192,7 +2193,7 @@ fn p2_2_readiness_requires_verified_contact_and_monotonic_boottime_lag() {
     );
 
     // Once caught up, lag_ms drops back to 0 and readiness becomes true.
-    fh.note_contact(5, Some(5));
+    fh.note_contact(5, 5);
     fh.set_state(FollowerState::Following);
     let snap3 = fh.snapshot(5, None);
     assert_eq!(snap3.lag_commits, Some(0));
@@ -2725,4 +2726,1321 @@ fn p3_1_offline_status_is_read_only_and_duration_flags_parse() {
     assert!(parse_duration_or_secs("").is_err());
     assert!(parse_duration_or_secs("abc").is_err());
     assert!(parse_duration_or_secs("5w").is_err());
+}
+
+/// P1-1: `stop_follower_and_drain` waits for a parked blocking mutation to finish even after
+/// the async follower task is aborted, and `reload_on_sighup` serializes with `role_lock`.
+#[tokio::test]
+async fn p1_1_follower_drain_waits_for_parked_blocking_mutation_and_sighup_serializes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/s1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // Install a blocking barrier hook on `apply-batch` so the blocking job parks mid-mutation.
+    let fh = replica.st.replication.follower("ds").unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(parking_lot::Mutex::new(Some(entered_tx)));
+    let release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let hook_finished = Arc::new(AtomicBool::new(false));
+    {
+        let entered_tx = Arc::clone(&entered_tx);
+        let release = Arc::clone(&release);
+        let hook_finished = Arc::clone(&hook_finished);
+        *fh.blocking_hook.lock() = Some(Arc::new(move |phase| {
+            if phase == "apply-batch" {
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cvar) = &*release;
+                let mut go = lock.lock();
+                while !*go {
+                    cvar.wait(&mut go);
+                }
+                hook_finished.store(true, Ordering::SeqCst);
+            }
+        }));
+    }
+
+    // Trigger commit 2 so the follower enters the blocking `apply-batch` closure and parks.
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/s2> <http://example.org/p> \"2\" }",
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("follower should enter apply-batch")
+        .unwrap();
+
+    // Start `stop_follower_and_drain`: MUST NOT return while blocking closure is parked!
+    let drain_done = Arc::new(AtomicBool::new(false));
+    let drain_done_task = Arc::clone(&drain_done);
+    let st_drain = Arc::clone(&replica.st);
+    let drain_handle = tokio::spawn(async move {
+        super::follower::stop_follower_and_drain(&st_drain, "ds").await;
+        drain_done_task.store(true, Ordering::SeqCst);
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !drain_done.load(Ordering::SeqCst),
+        "stop_follower_and_drain must not return while a blocking mutation is still running"
+    );
+
+    // Release the parked blocking job -> drain completes strictly AFTER the job finishes.
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock() = true;
+        cvar.notify_all();
+    }
+    tokio::time::timeout(Duration::from_secs(10), drain_handle)
+        .await
+        .expect("drain should complete after blocking job unparks")
+        .unwrap();
+    assert!(hook_finished.load(Ordering::SeqCst));
+    assert!(drain_done.load(Ordering::SeqCst));
+
+    // SIGHUP serialization: holding `role_lock` must block `reload_on_sighup` from spawning a
+    // new follower while a role transition is in progress.
+    let conf_path = r_dir.path().join("replication.toml");
+    std::fs::write(
+        &conf_path,
+        format!(
+            "[[replica]]\ndataset = \"ds\"\nprimary = \"{}\"\nallow_http = true\nwait_seconds = 1\n",
+            primary.url
+        ),
+    )
+    .unwrap();
+    let mut cfg2 = (*replica.st.replication.config.load_full()).clone();
+    cfg2.config_file = Some(conf_path);
+    replica.st.replication.config.store(Arc::new(cfg2));
+
+    let role_guard = replica.st.replication.role_lock("ds").lock_owned().await;
+    let sighup_done = Arc::new(AtomicBool::new(false));
+    let sighup_done_task = Arc::clone(&sighup_done);
+    let st_hup = Arc::clone(&replica.st);
+    let hup_handle = tokio::spawn(async move {
+        st_hup.replication.reload_on_sighup(&st_hup).await;
+        sighup_done_task.store(true, Ordering::SeqCst);
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !sighup_done.load(Ordering::SeqCst),
+        "reload_on_sighup must serialize behind role_lock"
+    );
+    drop(role_guard);
+    tokio::time::timeout(Duration::from_secs(5), hup_handle)
+        .await
+        .expect("reload_on_sighup should finish once role_lock releases")
+        .unwrap();
+}
+
+/// P1-5: Malformed followed settings with a self-consistent tag are rejected BEFORE touching
+/// live prefixes or files, failed validator install never persists the new tag, and an
+/// interrupted install with cleared tag repairs even if upstream re-advertises the old tag.
+#[tokio::test]
+async fn p1_5_settings_preflight_validation_and_validator_failure_protect_tag() {
+    use base64::Engine as _;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let dir = TempDir::new().unwrap();
+    let st = Arc::new(
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+    );
+    st.create("ds", DbType::Persistent).unwrap();
+    let ds = st.get("ds").unwrap();
+    ds.store
+        .set_role(Role::Replica {
+            primary: sparkles::replication::PrimaryRef {
+                url: "http://127.0.0.1:3030".into(),
+                dataset: "ds".into(),
+            },
+        })
+        .unwrap();
+
+    // 1. Install a valid settings bundle with prefix `ex` and valid `queries.json`.
+    let mut good_prefixes = BTreeMap::new();
+    good_prefixes.insert("ex".into(), "http://example.org/".into());
+    let good_queries = br#"{"format":2,"queries":{}}"#.to_vec();
+    let mut good_raw = BTreeMap::new();
+    good_raw.insert("queries.json".to_string(), good_queries.clone());
+    let good_tag =
+        super::primary::compute_followed_settings_tag(&good_prefixes, &BTreeSet::new(), &good_raw);
+    let good_payload = super::primary::FollowedSettingsPayload {
+        tag: good_tag.clone(),
+        prefixes: good_prefixes.clone(),
+        removed_prefixes: BTreeSet::new(),
+        files: BTreeMap::from([(
+            "queries.json".into(),
+            base64::engine::general_purpose::STANDARD.encode(&good_queries),
+        )]),
+    };
+    super::follower::apply_followed_settings(&ds, &good_payload, Some(&good_tag)).unwrap();
+    assert_eq!(
+        ds.store.replication_file().settings_tag.as_deref(),
+        Some(good_tag.as_str())
+    );
+    assert_eq!(
+        ds.store.prefixes().get("ex").map(String::as_str),
+        Some("http://example.org/")
+    );
+
+    // 2. Malformed `queries.json` with a self-consistent SHA-256 tag and a DIFFERENT prefix:
+    //    MUST fail preflight BEFORE mutating prefixes or overwriting live `queries.json`!
+    let mut bad_prefixes = good_prefixes.clone();
+    bad_prefixes.insert("bad".into(), "http://bad.example/".into());
+    let bad_queries = b"{ not valid json !!!".to_vec();
+    let mut bad_raw = BTreeMap::new();
+    bad_raw.insert("queries.json".to_string(), bad_queries.clone());
+    let bad_tag =
+        super::primary::compute_followed_settings_tag(&bad_prefixes, &BTreeSet::new(), &bad_raw);
+    let bad_payload = super::primary::FollowedSettingsPayload {
+        tag: bad_tag.clone(),
+        prefixes: bad_prefixes,
+        removed_prefixes: BTreeSet::new(),
+        files: BTreeMap::from([(
+            "queries.json".into(),
+            base64::engine::general_purpose::STANDARD.encode(&bad_queries),
+        )]),
+    };
+    assert!(
+        super::follower::apply_followed_settings(&ds, &bad_payload, Some(&bad_tag)).is_err(),
+        "malformed queries.json must fail typed preflight"
+    );
+    // Live prefixes, live file, and old tag must be completely untouched!
+    assert!(
+        !ds.store.prefixes().contains_key("bad"),
+        "prefixes must not be mutated when settings preflight fails"
+    );
+    assert_eq!(
+        std::fs::read(ds.store.root().unwrap().join("queries.json")).unwrap(),
+        good_queries
+    );
+    assert_eq!(
+        ds.store.replication_file().settings_tag.as_deref(),
+        Some(good_tag.as_str())
+    );
+
+    // 3. Broken `validation.json` (unsupported language) MUST fail and MUST NOT persist new tag.
+    let bad_val = br#"{"format":2,"language":"nonexistent","mode":"reject"}"#.to_vec();
+    let mut bad_val_raw = BTreeMap::new();
+    bad_val_raw.insert("validation.json".to_string(), bad_val.clone());
+    let bad_val_tag = super::primary::compute_followed_settings_tag(
+        &good_prefixes,
+        &BTreeSet::new(),
+        &bad_val_raw,
+    );
+    let bad_val_payload = super::primary::FollowedSettingsPayload {
+        tag: bad_val_tag.clone(),
+        prefixes: good_prefixes.clone(),
+        removed_prefixes: BTreeSet::new(),
+        files: BTreeMap::from([(
+            "validation.json".into(),
+            base64::engine::general_purpose::STANDARD.encode(&bad_val),
+        )]),
+    };
+    assert!(
+        super::follower::apply_followed_settings(&ds, &bad_val_payload, Some(&bad_val_tag))
+            .is_err(),
+        "invalid validation.json must fail and never persist its tag"
+    );
+    assert_eq!(
+        ds.store.replication_file().settings_tag.as_deref(),
+        Some(good_tag.as_str())
+    );
+    assert!(!ds.store.root().unwrap().join("validation.json").exists());
+
+    // 4. Clearing `settings_tag` (simulating interrupted install) allows repairing even when
+    //    re-applying `good_tag`.
+    ds.store.set_replication_settings_tag(None).unwrap();
+    assert_eq!(ds.store.replication_file().settings_tag, None);
+    super::follower::apply_followed_settings(&ds, &good_payload, Some(&good_tag)).unwrap();
+    assert_eq!(
+        ds.store.replication_file().settings_tag.as_deref(),
+        Some(good_tag.as_str())
+    );
+}
+
+/// P1-6: Policy-enforced follower HTTP clients disable environment proxy discovery so
+/// `HTTP_PROXY` cannot bypass destination `OutboundPolicy` DNS checks.
+#[tokio::test]
+async fn p1_6_outbound_policy_client_disables_env_proxy_discovery() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Start a local listener pretending to be an HTTP proxy and count any connections.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_task = Arc::clone(&proxy_hits);
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = proxy_listener.accept().await {
+            proxy_hits_task.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Save/restore env vars around this check.
+    let prev_upper = std::env::var_os("HTTP_PROXY");
+    let prev_lower = std::env::var_os("http_proxy");
+    let proxy_url = format!("http://{proxy_addr}");
+    // SAFETY: test runs in its own nextest process and restores env vars before exit.
+    unsafe {
+        std::env::set_var("HTTP_PROXY", &proxy_url);
+        std::env::set_var("http_proxy", &proxy_url);
+    }
+
+    let mut spec = ReplicaSpec::from_primary_url("ds".into(), "http://localhost:9".into());
+    spec.allow_http = true;
+    spec.enforce_outbound = true;
+    let policy = sparkles::outbound::OutboundPolicy::default();
+    let client = super::follower::build_client(&spec, Some(&policy)).unwrap();
+    let res = client
+        .get("http://localhost:9/$/replication/ds")
+        .send()
+        .await;
+
+    unsafe {
+        match prev_upper {
+            Some(v) => std::env::set_var("HTTP_PROXY", v),
+            None => std::env::remove_var("HTTP_PROXY"),
+        }
+        match prev_lower {
+            Some(v) => std::env::set_var("http_proxy", v),
+            None => std::env::remove_var("http_proxy"),
+        }
+    }
+    proxy_task.abort();
+
+    assert!(
+        res.is_err(),
+        "localhost must be rejected by OutboundPolicy DNS resolver even with HTTP_PROXY set"
+    );
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "policy-enforced replication client must not route through HTTP_PROXY"
+    );
+}
+
+/// P1-7: A single commit patch exceeding the follower's stream body ceiling falls back to
+/// verified capture adoption instead of stalling in an infinite retry loop, then resumes
+/// normal streaming for subsequent commits.
+#[tokio::test]
+async fn p1_7_oversized_single_commit_falls_back_to_verified_capture_and_progresses() {
+    use std::sync::atomic::Ordering;
+
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/init> <http://example.org/p> \"0\" }",
+    )
+    .await;
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // Lower the follower's stream body ceiling to 512 bytes so a single multi-triple commit
+    // exceeds the hard ceiling while remaining well within normal capture transfer.
+    let fh = replica.st.replication.follower("ds").unwrap();
+    fh.max_stream_body_bytes.store(512, Ordering::Relaxed);
+
+    // Commit 2: single update whose RDF Patch body easily exceeds 512 bytes.
+    let mut triples = String::from("INSERT DATA {\n");
+    for i in 0..25 {
+        triples.push_str(&format!(
+            "  <http://example.org/oversized/{i}> <http://example.org/payload> \"payload-padding-{i:04}-0123456789abcdef\" .\n"
+        ));
+    }
+    triples.push('}');
+    let u2 = sparql_update(&client, &primary.url, "ds", &triples).await;
+    assert!(u2.status().is_success());
+
+    // Follower MUST make progress via verified capture fallback rather than stalling.
+    let st2 = wait_for_replica_seq(&client, &replica.url, "ds", 2).await;
+    assert_eq!(st2["applied"], 2);
+    assert_eq!(
+        replica.st.get("ds").unwrap().store.head_commit().quads,
+        primary.st.get("ds").unwrap().store.head_commit().quads
+    );
+
+    // Restore normal body ceiling and verify commit 3 streams normally on top of the capture cut.
+    fh.max_stream_body_bytes.store(
+        super::follower::DEFAULT_MAX_STREAM_BODY_BYTES as u64,
+        Ordering::Relaxed,
+    );
+    let u3 = sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/after> <http://example.org/p> \"ok\" }",
+    )
+    .await;
+    assert!(u3.status().is_success());
+    let st3 = wait_for_replica_seq(&client, &replica.url, "ds", 3).await;
+    assert_eq!(st3["applied"], 3);
+    assert_eq!(
+        replica.st.get("ds").unwrap().store.head_commit().quads,
+        primary.st.get("ds").unwrap().store.head_commit().quads
+    );
+}
+
+/// P2-1: `Building` capture reservations are never swept by TTL, `commit` is conditional
+/// under the lock, and `download_capture_to_dir` returns an armed `StagingGuard` that
+/// cleans up its directory on drop.
+#[tokio::test]
+async fn p2_1_capture_reservation_lifetime_and_receiver_staging_guard() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    // 1. Building slot is NOT swept by `prune_and_count_captures` and enforces `max_captures = 1`.
+    let res1 = primary
+        .st
+        .replication
+        .try_reserve_capture("ds", "cap-1", 1)
+        .expect("first reservation must succeed");
+    assert_eq!(primary.st.replication.prune_and_count_captures("ds"), 1);
+    assert_eq!(
+        primary
+            .st
+            .replication
+            .try_reserve_capture("ds", "cap-2", 1)
+            .err(),
+        Some(1)
+    );
+
+    // Dropping reservation without commit releases the Building slot immediately.
+    drop(res1);
+    assert_eq!(primary.st.replication.prune_and_count_captures("ds"), 0);
+
+    // 2. Conditional `commit`: if slot disappeared before commit, `commit` returns false.
+    let res2 = primary
+        .st
+        .replication
+        .try_reserve_capture("ds", "cap-2", 1)
+        .unwrap();
+    assert!(primary.st.replication.remove_capture("ds", "cap-2"));
+    let ds = primary.st.get("ds").unwrap();
+    let cap = ds.store.replication_capture("cap-2").unwrap();
+    let dummy_manifest = sparkles::replication::CaptureManifest {
+        format: 1,
+        capture_kind: "single".into(),
+        requires: Vec::new(),
+        minimum_reader: 1,
+        id: "cap-2".into(),
+        expires: "2099-01-01T00:00:00.000Z".into(),
+        dataset: sparkles::replication::CaptureDatasetInfo {
+            name: "ds".into(),
+            id: cap.dataset_id,
+            kind: "persistent".into(),
+        },
+        commit: sparkles::replication::CaptureCommitInfo {
+            seq: cap.commit.seq,
+            timestamp: "2026-01-01T00:00:00.000Z".into(),
+            kind: "update".into(),
+            inserted: 1,
+            deleted: 0,
+            quads: 1,
+            bulk: false,
+            exact: true,
+            unvalidated: false,
+        },
+        generation: cap.generation.clone(),
+        index_format: 1,
+        index_features: Vec::new(),
+        piece_bytes: 1024,
+        cut_stream_pos: 1,
+        cut_record_hash: None,
+        files: Vec::new(),
+    };
+    let active = Arc::new(super::ActiveCapture {
+        id: "cap-2".into(),
+        dataset: "ds".into(),
+        manifest: dummy_manifest,
+        capture: Arc::new(cap),
+        created_at: std::time::Instant::now(),
+        last_activity: parking_lot::Mutex::new(std::time::Instant::now()),
+        ttl: Duration::from_secs(60),
+    });
+    assert!(
+        !res2.commit(active),
+        "commit must refuse to publish when its Building slot is no longer present"
+    );
+    assert_eq!(primary.st.replication.prune_and_count_captures("ds"), 0);
+
+    // 3. `download_capture_to_dir` returns an armed `StagingGuard`: dropping it deletes the dir.
+    let replica_st = AppState::new(
+        r_dir.path(),
+        StoreOptions::default(),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let spec = replica_spec("ds", &primary.url);
+    let (guard, _manifest) =
+        super::follower::download_capture_to_dir(&replica_st, &client, &spec, "ds")
+            .await
+            .unwrap();
+    let staged_path = guard.path().to_path_buf();
+    assert!(staged_path.is_dir());
+    drop(guard);
+    assert!(
+        !staged_path.exists(),
+        "dropping armed StagingGuard must remove the staged directory"
+    );
+}
+
+/// P2-2: Unvalidated 409 / failed 410 / incoherent empty 200 (`Sparkles-Head < local_head`)
+/// do NOT refresh `last_contact_boottime_ms`, and failed applies still update observed lag.
+#[tokio::test]
+async fn p2_2_readiness_ignores_unvalidated_conflict_gone_and_incoherent_head() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/s1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/s2> <http://example.org/p> \"2\" }",
+    )
+    .await;
+
+    let mut cfg = ReplicationConfig::default();
+    let mut spec = replica_spec("ds", &primary.url);
+    spec.max_contact_age_seconds = Some(5);
+    cfg.replicas.push(spec);
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 2).await;
+
+    let local_id = replica.st.get("ds").unwrap().store.dataset_id().to_string();
+
+    // Stand up a hostile mock peer that cycles through:
+    //  0: 409 with bogus body
+    //  1: 410 Gone with head=5 (while POST /captures returns 500)
+    //  2: 200 OK empty body with Sparkles-Head=1 (< local_head=2!)
+    let mode = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mode_r = Arc::clone(&mode);
+    let hits_r = Arc::clone(&hits);
+    let ds_id_hdr = local_id.clone();
+    let mock_app = Router::new().route(
+        "/$/replication/ds/commits",
+        get(move || {
+            let m = mode_r.load(Ordering::SeqCst);
+            hits_r.fetch_add(1, Ordering::SeqCst);
+            let id = ds_id_hdr.clone();
+            async move {
+                match m {
+                    0 => {
+                        (StatusCode::CONFLICT, axum::Json(json!({"code": "bogus"}))).into_response()
+                    }
+                    1 => (StatusCode::GONE, axum::Json(json!({"head": 5}))).into_response(),
+                    _ => {
+                        let mut resp = (StatusCode::OK, Vec::<u8>::new()).into_response();
+                        let h = resp.headers_mut();
+                        h.insert(SPARKLES_DATASET_ID, id.parse().unwrap());
+                        h.insert(crate::http::history::SPARKLES_HEAD, "1".parse().unwrap());
+                        h.insert(super::SPARKLES_REPLICATION_NEXT, "2".parse().unwrap());
+                        resp
+                    }
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let fh = replica.st.replication.follower("ds").unwrap();
+    // Make last contact 10s old (already past max_contact_age_seconds = 5).
+    let old_ts = boottime_ms().saturating_sub(10_000);
+    *fh.last_contact_boottime_ms.lock() = Some(old_ts);
+    fh.spec.write().primary = mock_url;
+    fh.wake.notify_one();
+
+    // Exercise all 3 hostile modes; NONE may refresh `last_contact_boottime_ms`.
+    for target_mode in [0usize, 1, 2] {
+        mode.store(target_mode, Ordering::SeqCst);
+        let before_hits = hits.load(Ordering::SeqCst);
+        fh.wake.notify_one();
+        for _ in 0..40 {
+            if hits.load(Ordering::SeqCst) > before_hits {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            hits.load(Ordering::SeqCst) > before_hits,
+            "mock mode {target_mode} must have been polled"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            *fh.last_contact_boottime_ms.lock(),
+            Some(old_ts),
+            "mode {target_mode} must not refresh last_contact_boottime_ms"
+        );
+        assert_eq!(
+            client
+                .get(format!("{}/$/ready/ds", replica.url))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503,
+            "readiness must stay 503 under mode {target_mode}"
+        );
+    }
+
+    // In mode 1 (410 with head=5), `note_progress` updated primary_head to 5 without refreshing contact.
+    assert_eq!(*fh.primary_head.lock(), Some(5));
+
+    mock_task.abort();
+}
+
+/// P2-3: `POST /{ds}` with `application/x-www-form-urlencoded` classifies `update=` vs `query=`
+/// AFTER decoding the form body: primary form updates never wait on `minCommit`, form queries
+/// enforce `minCommit`, and replica form updates are fenced with `403 read-replica`.
+#[tokio::test]
+async fn p2_3_form_encoded_post_classifies_update_vs_query_after_decoding() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/base> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // 1. Primary form-encoded SPARQL UPDATE with a future `minCommit=99999&minCommitWait=2`
+    //    MUST NOT wait or return 503; it executes immediately as a write!
+    let t0 = std::time::Instant::now();
+    let upd_resp = client
+        .post(format!("{}/ds?minCommit=99999&minCommitWait=2", primary.url))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("update=INSERT+DATA+%7B+%3Chttp%3A%2F%2Fexample.org%2Fform%3E+%3Chttp%3A%2F%2Fexample.org%2Fp%3E+%22written%22+%7D")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        upd_resp.status().is_success(),
+        "primary form update with future minCommit must succeed immediately, got {}",
+        upd_resp.status()
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "form update must not block in minCommit wait"
+    );
+    assert_eq!(primary.st.get("ds").unwrap().store.head_commit().seq, 2);
+
+    // 2. Primary form-encoded SPARQL QUERY with future `minCommit=99999&minCommitWait=1`
+    //    MUST wait and return 503 commit-not-visible with Retry-After and Sparkles-Head!
+    let q_resp = client
+        .post(format!(
+            "{}/ds?minCommit=99999&minCommitWait=1",
+            primary.url
+        ))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("query=SELECT+*+WHERE+%7B+%3Fs+%3Fp+%3Fo+%7D")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q_resp.status(), 503);
+    assert!(q_resp.headers().get("retry-after").is_some());
+    assert_eq!(
+        q_resp
+            .headers()
+            .get(crate::http::history::SPARKLES_HEAD)
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
+    let q_body = resp_json(q_resp).await;
+    assert_eq!(q_body["code"], "commit-not-visible");
+
+    // 3. Replica form-encoded SPARQL UPDATE MUST be fenced with `403 read-replica`.
+    let rep_upd = client
+        .post(format!("{}/ds", replica.url))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("update=INSERT+DATA+%7B+%3Chttp%3A%2F%2Fexample.org%2Fno%3E+%3Chttp%3A%2F%2Fexample.org%2Fp%3E+%22x%22+%7D")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rep_upd.status(), 403);
+    let rep_body = resp_json(rep_upd).await;
+    assert_eq!(rep_body["code"], "read-replica");
+}
+
+/// P2-6 / R1: 1,000-commit compacted fixture with full bootstrap equivalence (dump,
+/// `GET /$/commits/ds?limit=50` modulo `generation`, and `Sparkles-Dataset-Id`).
+#[tokio::test]
+async fn r1_thousand_commit_compacted_bootstrap_equivalence() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    {
+        let ds = primary.st.get("ds").unwrap();
+        for i in 1..=1_000u64 {
+            let mut tx = ds.store.write();
+            let s = oxrdf::Term::NamedNode(
+                oxrdf::NamedNode::new(format!("http://example.org/r1/{i}")).unwrap(),
+            );
+            let p = oxrdf::Term::NamedNode(oxrdf::NamedNode::new("http://example.org/p").unwrap());
+            let o = oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(format!("v{i}")));
+            let ids = [
+                tx.intern(&s).unwrap(),
+                tx.intern(&p).unwrap(),
+                tx.intern(&o).unwrap(),
+                sparkles::id::Id::DEFAULT_GRAPH,
+            ];
+            tx.insert(ids).unwrap();
+            tx.commit().unwrap();
+        }
+        ds.store.compact().unwrap();
+    }
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1_000).await;
+
+    // Ready endpoint returns 200.
+    let ready = client
+        .get(format!("{}/$/ready/ds", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), 200);
+
+    // Sparkles-Dataset-Id matches.
+    assert_eq!(
+        replica.st.get("ds").unwrap().store.dataset_id(),
+        primary.st.get("ds").unwrap().store.dataset_id()
+    );
+
+    // Full quad dumps match identically.
+    let dump_set = |store: &sparkles::store::Store| -> std::collections::BTreeSet<String> {
+        let mut buf = Vec::new();
+        store.dump_nquads(&mut buf).unwrap();
+        String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let p_dump = dump_set(&primary.st.get("ds").unwrap().store);
+    let r_dump = dump_set(&replica.st.get("ds").unwrap().store);
+    assert_eq!(p_dump.len(), 1_000);
+    assert_eq!(r_dump, p_dump);
+
+    // `GET /$/commits/ds?limit=50` matches on both except `generation`.
+    let mut p_commits = resp_json(
+        client
+            .get(format!("{}/$/commits/ds?limit=50", primary.url))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let mut r_commits = resp_json(
+        client
+            .get(format!("{}/$/commits/ds?limit=50", replica.url))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    for doc in [&mut p_commits, &mut r_commits] {
+        if let Some(arr) = doc.get_mut("commits").and_then(|v| v.as_array_mut()) {
+            for item in arr {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.remove("generation");
+                }
+            }
+        }
+    }
+    assert_eq!(r_commits["commits"], p_commits["commits"]);
+    assert_eq!(r_commits["commits"].as_array().unwrap().len(), 50);
+}
+
+/// P2-6 / R5: Repeated mid-apply abrupt drops/restarts under continuous writes with F06
+/// digests enabled preserve exact catalog entries, per-commit digests, and quad dumps.
+#[tokio::test]
+async fn r5_repeated_mid_apply_kills_preserve_catalog_and_digests() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+    let opts = StoreOptions {
+        commit_digests: true,
+        ..StoreOptions::default()
+    };
+
+    let primary =
+        TestServer::start(p_dir.path(), opts.clone(), ReplicationManager::disabled()).await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    let p_ds = primary.st.get("ds").unwrap();
+    {
+        let mut tx = p_ds.store.write();
+        let s = oxrdf::Term::NamedNode(oxrdf::NamedNode::new("http://example.org/r5/0").unwrap());
+        let p = oxrdf::Term::NamedNode(oxrdf::NamedNode::new("http://example.org/p").unwrap());
+        let o = oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("0"));
+        let ids = [
+            tx.intern(&s).unwrap(),
+            tx.intern(&p).unwrap(),
+            tx.intern(&o).unwrap(),
+            sparkles::id::Id::DEFAULT_GRAPH,
+        ];
+        tx.insert(ids).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let mut cfg = ReplicationConfig::default();
+    let mut spec = replica_spec("ds", &primary.url);
+    spec.apply_batch = 2;
+    cfg.replicas.push(spec);
+
+    // Spawn continuous writer producing commits 2..=60.
+    let writer_ds = Arc::clone(&p_ds);
+    let writer = tokio::spawn(async move {
+        for i in 2..=60u64 {
+            let ds_c = Arc::clone(&writer_ds);
+            tokio::task::spawn_blocking(move || {
+                let opts = sparkles::guard::WriteOptions {
+                    message: Some(Arc::from(format!("r5-{i}"))),
+                    ..Default::default()
+                };
+                let mut tx = ds_c
+                    .store
+                    .write_with(sparkles::commit::CommitKind::Update, opts);
+                let s = oxrdf::Term::NamedNode(
+                    oxrdf::NamedNode::new(format!("http://example.org/r5/{i}")).unwrap(),
+                );
+                let p =
+                    oxrdf::Term::NamedNode(oxrdf::NamedNode::new("http://example.org/p").unwrap());
+                let o = oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(format!("{i}")));
+                let ids = [
+                    tx.intern(&s).unwrap(),
+                    tx.intern(&p).unwrap(),
+                    tx.intern(&o).unwrap(),
+                    sparkles::id::Id::DEFAULT_GRAPH,
+                ];
+                tx.insert(ids).unwrap();
+                tx.commit().unwrap();
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+    });
+
+    // Run 2 abrupt mid-apply kills (dropping `TestServer` mid-stream without orderly drain).
+    for _kill in 0..2 {
+        let rep = TestServer::start(
+            r_dir.path(),
+            opts.clone(),
+            ReplicationManager::new(cfg.clone(), PeerRoster::empty()),
+        )
+        .await;
+        let weak_st = Arc::downgrade(&rep.st);
+        rep.st.replication.start_background(rep.st.clone());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Abrupt drop (simulating mid-apply crash without orderly pause).
+        drop(rep);
+        // Wait for aborted in-process tasks to release their OS directory lock before reopen.
+        for _ in 0..100 {
+            if weak_st.strong_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    writer.await.unwrap();
+
+    // Final restart: catches up to commit 60 with exact catalog & F06 digests.
+    let rep_final = TestServer::start(
+        r_dir.path(),
+        opts.clone(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    rep_final
+        .st
+        .replication
+        .start_background(rep_final.st.clone());
+    wait_for_replica_seq(&client, &rep_final.url, "ds", 60).await;
+
+    let r_ds = rep_final.st.get("ds").unwrap();
+    assert_eq!(r_ds.store.head_commit().seq, 60);
+    for seq in 1..=60u64 {
+        let pc = p_ds.store.commit(seq).unwrap();
+        let rc = r_ds.store.commit(seq).unwrap();
+        assert_eq!(rc.seq, pc.seq);
+        assert_eq!(rc.inserted, pc.inserted);
+        assert_eq!(rc.deleted, pc.deleted);
+        assert_eq!(rc.quads, pc.quads);
+        assert_eq!(
+            r_ds.store.annotation(seq),
+            p_ds.store.annotation(seq),
+            "annotation & digest mismatch at commit {seq}"
+        );
+    }
+    let dump_set = |store: &sparkles::store::Store| -> std::collections::BTreeSet<String> {
+        let mut buf = Vec::new();
+        store.dump_nquads(&mut buf).unwrap();
+        String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(dump_set(&r_ds.store), dump_set(&p_ds.store));
+}
+
+/// P2-6 / R6: Independent compaction policies on primary and replica produce identical
+/// `at=commit:N` historical snapshots for every commit held by both.
+#[tokio::test]
+async fn r6_independent_compaction_policies_match_historical_snapshots() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let p_opts = StoreOptions {
+        history_max_generations: 6,
+        ..StoreOptions::default()
+    };
+    let r_opts = StoreOptions {
+        history_max_generations: 4,
+        ..StoreOptions::default()
+    };
+
+    let primary = TestServer::start(p_dir.path(), p_opts, ReplicationManager::disabled()).await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    primary
+        .st
+        .get("ds")
+        .unwrap()
+        .store
+        .set_retention(sparkles::history::Retention {
+            keep_commits: Some(100),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        r_opts,
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+
+    // Seed commits 1..=3 and compact primary.
+    for i in 1..=3 {
+        sparql_update(
+            &client,
+            &primary.url,
+            "ds",
+            &format!("INSERT DATA {{ <http://example.org/h/{i}> <http://example.org/p> \"{i}\" }}"),
+        )
+        .await;
+    }
+    primary.st.get("ds").unwrap().store.compact().unwrap();
+
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 3).await;
+    replica
+        .st
+        .get("ds")
+        .unwrap()
+        .store
+        .set_retention(sparkles::history::Retention {
+            keep_commits: Some(6),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Commits 4..=5, then compact REPLICA only.
+    for i in 4..=5 {
+        sparql_update(
+            &client,
+            &primary.url,
+            "ds",
+            &format!("INSERT DATA {{ <http://example.org/h/{i}> <http://example.org/p> \"{i}\" }}"),
+        )
+        .await;
+    }
+    wait_for_replica_seq(&client, &replica.url, "ds", 5).await;
+    replica.st.get("ds").unwrap().store.compact().unwrap();
+
+    // Commits 6..=7, compact PRIMARY only.
+    for i in 6..=7 {
+        sparql_update(
+            &client,
+            &primary.url,
+            "ds",
+            &format!("INSERT DATA {{ <http://example.org/h/{i}> <http://example.org/p> \"{i}\" }}"),
+        )
+        .await;
+    }
+    primary.st.get("ds").unwrap().store.compact().unwrap();
+
+    // Commits 8..=9, compact REPLICA only.
+    for i in 8..=9 {
+        sparql_update(
+            &client,
+            &primary.url,
+            "ds",
+            &format!("INSERT DATA {{ <http://example.org/h/{i}> <http://example.org/p> \"{i}\" }}"),
+        )
+        .await;
+    }
+    wait_for_replica_seq(&client, &replica.url, "ds", 9).await;
+    replica.st.get("ds").unwrap().store.compact().unwrap();
+
+    // Compare `at=commit:N` snapshot reads across every commit held by both primary & replica.
+    let mut compared = 0usize;
+    for n in 1..=9u64 {
+        let p_resp = client
+            .get(format!(
+                "{}/ds/query?at=commit:{n}&query=SELECT+(COUNT(*)+AS+%3Fc)+WHERE+%7B+%3Fs+%3Fp+%3Fo+%7D",
+                primary.url
+            ))
+            .header("accept", "application/sparql-results+json")
+            .send()
+            .await
+            .unwrap();
+        let r_resp = client
+            .get(format!(
+                "{}/ds/query?at=commit:{n}&query=SELECT+(COUNT(*)+AS+%3Fc)+WHERE+%7B+%3Fs+%3Fp+%3Fo+%7D",
+                replica.url
+            ))
+            .header("accept", "application/sparql-results+json")
+            .send()
+            .await
+            .unwrap();
+        if p_resp.status().is_success() && r_resp.status().is_success() {
+            let pj = resp_json(p_resp).await;
+            let rj = resp_json(r_resp).await;
+            assert_eq!(
+                rj["results"]["bindings"], pj["results"]["bindings"],
+                "at=commit:{n} snapshot mismatch between independently compacted primary and replica"
+            );
+            assert_eq!(rj["results"]["bindings"][0]["c"]["value"], n.to_string());
+            compared += 1;
+        }
+    }
+    assert!(
+        compared >= 5,
+        "expected at least 5 overlapping historical commits, compared {compared}"
+    );
+}
+
+/// P2-6 / R16: Sustained writes while paused push lag past `max_lag_commits` -> `/$/ready/ds`
+/// returns `503`, then resuming catches up and restores `200` with zero lag.
+#[tokio::test]
+async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/s1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    let mut cfg = ReplicationConfig::default();
+    let mut spec = replica_spec("ds", &primary.url);
+    spec.max_lag_commits = Some(3);
+    cfg.replicas.push(spec);
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // Caught up -> ready 200.
+    assert_eq!(
+        client
+            .get(format!("{}/$/ready/ds", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Pause follower and write 6 sustained commits on primary (lag = 6 > max_lag_commits = 3).
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for i in 2..=7 {
+        sparql_update(
+            &client,
+            &primary.url,
+            "ds",
+            &format!("INSERT DATA {{ <http://example.org/s{i}> <http://example.org/p> \"{i}\" }}"),
+        )
+        .await;
+    }
+
+    // While paused and lagging -> ready 503.
+    assert_eq!(
+        client
+            .get(format!("{}/$/ready/ds", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+
+    // Also verify lag-exceeded 503 directly when CatchingUp with observed lag 6 > 3.
+    let fh = replica.st.replication.follower("ds").unwrap();
+    fh.note_contact(1, 7);
+    fh.set_state(FollowerState::CatchingUp);
+    let (ready, reason) = fh.is_ready(1);
+    assert!(!ready);
+    assert!(reason.unwrap_or_default().contains("exceeds limit 3"));
+
+    // Resume follower -> catches up to commit 7 and recovers ready 200 with lagCommits == 0.
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds/resume", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let st = wait_for_replica_seq(&client, &replica.url, "ds", 7).await;
+    assert_eq!(st["lagCommits"], 0);
+    assert_eq!(
+        client
+            .get(format!("{}/$/ready/ds", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
+
+/// P2-6: Reseed failure DURING cutover (after capture download succeeds and active follower
+/// drains) cleans up staging, restores the live follower, and replicates subsequent commits.
+#[tokio::test]
+async fn reseed_cutover_failure_restores_follower_and_cleans_staging() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // Hold a conflicting restore reservation on `ds` so capture download succeeds, follower
+    // drains, and `replace_staged_in_place` fails DURING cutover!
+    let blocker = replica
+        .st
+        .reserve_restore("ds", "test-cutover-blocker")
+        .unwrap();
+    let resp = client
+        .post(format!("{}/$/replication/ds/reseed", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 500);
+    drop(blocker);
+
+    // No `.seed-*` staging directories may remain under `databases/`.
+    let leftovers: Vec<_> = std::fs::read_dir(r_dir.path().join("databases"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".seed-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed cutover reseed must clean up .seed-* staging dir: {leftovers:?}"
+    );
+
+    // Follower must have been restored automatically and replicate commit 2 without restart.
+    assert!(replica.st.replication.follower("ds").is_some());
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/c2> <http://example.org/p> \"after-cutover-fail\" }",
+    )
+    .await;
+    let st = wait_for_replica_seq(&client, &replica.url, "ds", 2).await;
+    assert_eq!(st["applied"], 2);
 }

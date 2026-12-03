@@ -43,8 +43,12 @@ pub const FOLLOWED_SETTINGS_FILES: &[&str] = &[
     "queries.json",
     "reasoning.json",
     "rdfs.json",
+    "rdfs-schema.nt",
     "query-reasoning.json",
     "validation.json",
+    "validation-shapes.ttl",
+    "validation-schema.shex",
+    "validation-schema.json",
     "text.json",
     "geo.json",
     "vector.json",
@@ -684,12 +688,10 @@ pub async fn create_capture(
     let dataset = open_dataset(&st, &ds)?;
     let cfg = st.replication.config.load_full();
     let id = uuid::Uuid::new_v4().to_string();
-    let reservation = match st.replication.try_reserve_capture(
-        &ds,
-        &id,
-        cfg.max_captures,
-        cfg.capture_ttl,
-    ) {
+    let reservation = match st
+        .replication
+        .try_reserve_capture(&ds, &id, cfg.max_captures)
+    {
         Ok(r) => r,
         Err(active) => {
             let mut resp = (
@@ -711,100 +713,112 @@ pub async fn create_capture(
     let id_clone = id.clone();
     let ttl = cfg.capture_ttl;
 
-    let active_cap = tokio::task::spawn_blocking(move || -> Result<Arc<ActiveCapture>, Error> {
-        let cap = ds_handle.store.replication_capture(&id_clone)?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let expires_ms = now_ms.saturating_add(ttl.as_millis().min(i64::MAX as u128) as i64);
-        let cut_hash = if cap.commit.seq == 0 {
-            None
-        } else {
-            let h = match resolve_canonical_hash(&ds_handle.store, cap.commit.seq) {
-                Ok(h) => h,
-                Err(Error::HistoryGone(_)) => {
-                    let next_bnode = ds_handle
-                        .store
-                        .commit_next_bnode(cap.commit.seq)
-                        .unwrap_or_else(|_| ds_handle.store.next_bnode_counter());
-                    let ann = ds_handle.store.annotation(cap.commit.seq);
-                    let origin_id = ds_handle.store.origin_dataset_id(cap.commit.seq);
-                    let anchor = compute_cut_anchor_hash(
-                        origin_id,
-                        &cap.commit,
-                        next_bnode,
-                        ann.as_ref().and_then(|a| a.message.as_deref()),
-                        ann.as_ref().and_then(|a| a.digest),
-                    );
-                    ds_handle
-                        .store
-                        .note_canonical_record_hash(cap.commit.seq, anchor, true)?;
-                    anchor
-                }
-                Err(e) => return Err(e),
+    // Move `reservation` INTO the blocking builder job so HTTP cancellation cannot drop the
+    // slot while capture resources are still being built, and if cancelled the returned
+    // `(ActiveCapture, CaptureReservation)` drops both cleanly without publishing `Ready` (P2-1).
+    let (active_cap, reservation) = tokio::task::spawn_blocking(
+        move || -> Result<(Arc<ActiveCapture>, super::CaptureReservation), Error> {
+            let cap = ds_handle.store.replication_capture(&id_clone)?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let expires_ms = now_ms.saturating_add(ttl.as_millis().min(i64::MAX as u128) as i64);
+            let cut_hash = if cap.commit.seq == 0 {
+                None
+            } else {
+                let h = match resolve_canonical_hash(&ds_handle.store, cap.commit.seq) {
+                    Ok(h) => h,
+                    Err(Error::HistoryGone(_)) => {
+                        let next_bnode = ds_handle
+                            .store
+                            .commit_next_bnode(cap.commit.seq)
+                            .unwrap_or_else(|_| ds_handle.store.next_bnode_counter());
+                        let ann = ds_handle.store.annotation(cap.commit.seq);
+                        let origin_id = ds_handle.store.origin_dataset_id(cap.commit.seq);
+                        let anchor = compute_cut_anchor_hash(
+                            origin_id,
+                            &cap.commit,
+                            next_bnode,
+                            ann.as_ref().and_then(|a| a.message.as_deref()),
+                            ann.as_ref().and_then(|a| a.digest),
+                        );
+                        ds_handle
+                            .store
+                            .note_canonical_record_hash(cap.commit.seq, anchor, true)?;
+                        anchor
+                    }
+                    Err(e) => return Err(e),
+                };
+                Some(hex_encode(&h))
             };
-            Some(hex_encode(&h))
-        };
 
-        let files: Vec<CaptureFileEntry> = cap
-            .files
-            .iter()
-            .map(|f| CaptureFileEntry {
-                path: f.path.clone(),
-                kind: format!("{:?}", f.kind).to_ascii_lowercase(),
-                size: f.len,
-            })
-            .collect();
+            let files: Vec<CaptureFileEntry> = cap
+                .files
+                .iter()
+                .map(|f| CaptureFileEntry {
+                    path: f.path.clone(),
+                    kind: format!("{:?}", f.kind).to_ascii_lowercase(),
+                    size: f.len,
+                })
+                .collect();
 
-        let manifest = CaptureManifest {
-            format: CAPTURE_MANIFEST_FORMAT,
-            capture_kind: "single".into(),
-            requires: Vec::new(),
-            minimum_reader: sparkles::formats::INDEX.writes,
-            id: id_clone.clone(),
-            expires: rfc3339_ms(expires_ms),
-            dataset: CaptureDatasetInfo {
-                name: ds_name.clone(),
-                id: cap.dataset_id,
-                kind: if cap.in_memory {
-                    "memory".into()
-                } else {
-                    "persistent".into()
+            let manifest = CaptureManifest {
+                format: CAPTURE_MANIFEST_FORMAT,
+                capture_kind: "single".into(),
+                requires: Vec::new(),
+                minimum_reader: sparkles::formats::INDEX.writes,
+                id: id_clone.clone(),
+                expires: rfc3339_ms(expires_ms),
+                dataset: CaptureDatasetInfo {
+                    name: ds_name.clone(),
+                    id: cap.dataset_id,
+                    kind: if cap.in_memory {
+                        "memory".into()
+                    } else {
+                        "persistent".into()
+                    },
                 },
-            },
-            commit: CaptureCommitInfo {
-                seq: cap.commit.seq,
-                timestamp: rfc3339_ms(cap.commit.timestamp_ms),
-                kind: cap.commit.kind.name().into(),
-                inserted: cap.commit.inserted,
-                deleted: cap.commit.deleted,
-                quads: cap.commit.quads,
-                bulk: cap.commit.bulk,
-                exact: cap.commit.exact,
-                unvalidated: cap.commit.unvalidated,
-            },
-            generation: cap.generation.clone(),
-            index_format: sparkles::formats::INDEX.writes,
-            index_features: Vec::new(),
-            piece_bytes: DEFAULT_PIECE_BYTES,
-            cut_stream_pos: cap.commit.seq,
-            cut_record_hash: cut_hash,
-            files,
-        };
+                commit: CaptureCommitInfo {
+                    seq: cap.commit.seq,
+                    timestamp: rfc3339_ms(cap.commit.timestamp_ms),
+                    kind: cap.commit.kind.name().into(),
+                    inserted: cap.commit.inserted,
+                    deleted: cap.commit.deleted,
+                    quads: cap.commit.quads,
+                    bulk: cap.commit.bulk,
+                    exact: cap.commit.exact,
+                    unvalidated: cap.commit.unvalidated,
+                },
+                generation: cap.generation.clone(),
+                index_format: sparkles::formats::INDEX.writes,
+                index_features: Vec::new(),
+                piece_bytes: DEFAULT_PIECE_BYTES,
+                cut_stream_pos: cap.commit.seq,
+                cut_record_hash: cut_hash,
+                files,
+            };
 
-        Ok(Arc::new(ActiveCapture {
-            id: id_clone,
-            dataset: ds_name,
-            manifest,
-            capture: Arc::new(cap),
-            created_at: Instant::now(),
-            last_activity: parking_lot::Mutex::new(Instant::now()),
-            ttl,
-        }))
-    })
+            Ok((
+                Arc::new(ActiveCapture {
+                    id: id_clone,
+                    dataset: ds_name,
+                    manifest,
+                    capture: Arc::new(cap),
+                    created_at: Instant::now(),
+                    last_activity: parking_lot::Mutex::new(Instant::now()),
+                    ttl,
+                }),
+                reservation,
+            ))
+        },
+    )
     .await
     .map_err(|e| ApiError::internal(&format!("capture creation task failed: {e}")))??;
 
     let manifest = active_cap.manifest.clone();
-    reservation.commit(active_cap);
+    if !reservation.commit(active_cap) {
+        return Err(ApiError::internal(
+            "capture reservation disappeared before publication",
+        ));
+    }
 
     Ok((StatusCode::CREATED, Json(manifest)).into_response())
 }

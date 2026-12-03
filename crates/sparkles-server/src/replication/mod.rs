@@ -126,6 +126,9 @@ pub struct FollowerSnapshot {
     pub last_error: Option<String>,
 }
 
+#[cfg(test)]
+pub(crate) type BlockingHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Shared state & control handle for one dataset's follower task.
 pub struct FollowerHandle {
     pub dataset: String,
@@ -138,12 +141,19 @@ pub struct FollowerHandle {
     pub last_contact_boottime_ms: Mutex<Option<u64>>,
     pub last_error: Mutex<Option<String>>,
     pub paused: Mutex<bool>,
-    pub stopped: Mutex<bool>,
+    pub stopped: Arc<Mutex<bool>>,
     pub wake: Arc<Notify>,
     pub task_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Held while the follower executes blocking apply / settings / lineage / adoption work
-    /// so administrative role transitions wait for in-flight work to finish (P1-8).
+    /// Held inside every blocking apply / settings / lineage / adoption / bootstrap job
+    /// via `lock_owned()` so administrative role transitions wait for in-flight blocking
+    /// work to finish even if the async follower task is aborted (P1-1, P1-8).
     pub work_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Maximum commit-stream HTTP response body size before falling back to verified
+    /// capture adoption (defaults to 64 MiB; P1-7).
+    pub max_stream_body_bytes: AtomicU64,
+    /// Optional test hook invoked inside blocking follower mutations (for barrier tests).
+    #[cfg(test)]
+    pub blocking_hook: Mutex<Option<BlockingHook>>,
 }
 
 impl FollowerHandle {
@@ -158,29 +168,39 @@ impl FollowerHandle {
             last_contact_boottime_ms: Mutex::new(None),
             last_error: Mutex::new(None),
             paused: Mutex::new(paused),
-            stopped: Mutex::new(false),
+            stopped: Arc::new(Mutex::new(false)),
             wake: Arc::new(Notify::new()),
             task_handle: Mutex::new(None),
             work_lock: Arc::new(tokio::sync::Mutex::new(())),
+            max_stream_body_bytes: AtomicU64::new(follower::DEFAULT_MAX_STREAM_BODY_BYTES as u64),
+            #[cfg(test)]
+            blocking_hook: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_blocking_hook(&self, phase: &str) {
+        let hook = self.blocking_hook.lock().clone();
+        if let Some(h) = hook {
+            h(phase);
+        }
     }
 
     pub fn set_state(&self, st: FollowerState) {
         *self.state.write() = st;
     }
 
-    /// Record verified primary contact and update `CLOCK_BOOTTIME`-based lag tracking.
-    pub fn note_contact(&self, applied: u64, primary_head: Option<u64>) {
+    /// Record verified primary contact with a validated `primary_head` and update
+    /// `CLOCK_BOOTTIME`-based lag tracking coherently (P2-2).
+    pub fn note_contact(&self, applied: u64, primary_head: u64) {
         let now = boottime_ms();
         *self.last_contact_boottime_ms.lock() = Some(now);
-        if let Some(h) = primary_head {
-            *self.primary_head.lock() = Some(h);
-            let mut lag_since = self.lag_since_boottime_ms.lock();
-            if h > applied {
-                lag_since.get_or_insert(now);
-            } else {
-                *lag_since = None;
-            }
+        *self.primary_head.lock() = Some(primary_head);
+        let mut lag_since = self.lag_since_boottime_ms.lock();
+        if primary_head > applied {
+            lag_since.get_or_insert(now);
+        } else {
+            *lag_since = None;
         }
     }
 
@@ -315,11 +335,7 @@ impl ActiveCapture {
 /// Slot in the capture registry: reserved atomically while building so concurrent
 /// `POST /captures` requests cannot exceed `--replication-max-captures` (P1-10).
 pub enum CaptureSlot {
-    Building {
-        dataset: String,
-        created_at: Instant,
-        ttl: Duration,
-    },
+    Building { dataset: String },
     Ready(Arc<ActiveCapture>),
 }
 
@@ -333,9 +349,9 @@ impl CaptureSlot {
 
     fn is_expired(&self) -> bool {
         match self {
-            CaptureSlot::Building {
-                created_at, ttl, ..
-            } => created_at.elapsed() > *ttl,
+            // Building slots are RAII-owned by the builder job via `CaptureReservation`
+            // and must never be swept while the builder still holds capture resources (P2-1).
+            CaptureSlot::Building { .. } => false,
             CaptureSlot::Ready(c) => c.is_expired(),
         }
     }
@@ -349,12 +365,17 @@ pub struct CaptureReservation {
 }
 
 impl CaptureReservation {
-    pub fn commit(mut self, cap: Arc<ActiveCapture>) {
-        self.mgr
-            .captures
-            .lock()
-            .insert(self.id.clone(), CaptureSlot::Ready(cap));
-        self.committed = true;
+    /// Promote this `Building` slot to `Ready` conditionally under the registry lock (P2-1).
+    /// Returns `true` if published, `false` if the slot was no longer in `Building`.
+    pub fn commit(mut self, cap: Arc<ActiveCapture>) -> bool {
+        let mut map = self.mgr.captures.lock();
+        if matches!(map.get(&self.id), Some(CaptureSlot::Building { .. })) {
+            map.insert(self.id.clone(), CaptureSlot::Ready(cap));
+            self.committed = true;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -552,7 +573,6 @@ impl ReplicationManager {
         ds: &str,
         id: &str,
         max_captures: usize,
-        ttl: Duration,
     ) -> std::result::Result<CaptureReservation, usize> {
         let mut map = self.captures.lock();
         map.retain(|_, slot| !slot.is_expired());
@@ -564,8 +584,6 @@ impl ReplicationManager {
             id.to_string(),
             CaptureSlot::Building {
                 dataset: ds.to_string(),
-                created_at: Instant::now(),
-                ttl,
             },
         );
         Ok(CaptureReservation {
@@ -797,8 +815,9 @@ impl ReplicationManager {
         });
     }
 
-    /// Reload replication config & peer roster on SIGHUP (spec F10 §7, P1-2, P1-8).
-    pub fn reload_on_sighup(&self, st: &Arc<AppState>) {
+    /// Reload replication config & peer roster on SIGHUP, serializing per-dataset follower
+    /// updates with administrative role transitions via `role_lock` (spec F10 §7; P1-1, P1-2, P1-8).
+    pub async fn reload_on_sighup(&self, st: &Arc<AppState>) {
         if let Err(e) = self.peers.reload() {
             tracing::error!(target: "sparkles::replication", "peer roster reload failed: {e:#}");
         }
@@ -818,8 +837,9 @@ impl ReplicationManager {
                         );
                     }
                     // Update existing follower specs dynamically and honor persisted roles
-                    // before spawning any new follower (P1-8).
+                    // under `role_lock` before spawning any new follower (P1-1, P1-8).
                     for spec in &new_replicas {
+                        let _role_guard = self.role_lock(&spec.dataset).lock_owned().await;
                         if let Some(fh) = self.follower(&spec.dataset) {
                             *fh.spec.write() = spec.clone();
                             fh.wake.notify_one();

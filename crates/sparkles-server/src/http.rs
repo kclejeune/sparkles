@@ -1848,6 +1848,16 @@ async fn dataset_root(
                 "request body exceeds --max-query-body-mb",
             ));
         }
+        // Form POSTs on `/{ds}` without URL `query=` defer `minCommit` / `at=commit:N`
+        // waits until form decoding distinguishes queries from updates (P2-3).
+        if form
+            && !query
+            && let Some(resp) =
+                crate::replication::admin::enforce_min_commit_wait(&st, &name, &params, &headers)
+                    .await
+        {
+            return Ok(resp);
+        }
         return query_endpoint(st, Path(name), p, method, uri, headers, QueryBody(body)).await;
     }
     if params.has("update") || ct == "application/sparql-update" {
@@ -1867,6 +1877,9 @@ async fn dataset_root(
             crate::auth::Endpoint::Update,
         ) {
             return Ok(denied);
+        }
+        if let Some(fenced) = crate::replication::admin::check_write_fenced(&st, &name) {
+            return Ok(fenced);
         }
         return update_endpoint(st, Path(name), p, uri, headers, UpdateBody(body)).await;
     }

@@ -3959,7 +3959,7 @@ fn run_command(
                     {
                         tokio::spawn(async move {
                             while hup.recv().await.is_some() {
-                                st_rep.replication.reload_on_sighup(&st_rep);
+                                st_rep.replication.reload_on_sighup(&st_rep).await;
                             }
                         });
                     }
