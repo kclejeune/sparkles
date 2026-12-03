@@ -25,22 +25,22 @@ pub mod admission;
 mod client;
 mod config;
 pub mod http;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(any(test, feature = "failpoints"))]
 pub mod mock;
 #[cfg(any(feature = "auth", test))]
 pub mod presets;
 mod structured;
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
 pub use client::body_bytes;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(any(test, feature = "failpoints"))]
 pub use client::test_hooks::OnAbandonedWorkerHook;
 pub use client::{CallError, ChatRequest, Message, Part};
 pub use config::{
     CacheTtl, DEFAULT_CONTEXT_TOKENS, Kind, Level, ModelsConfig, PROVIDER_MEMBERS, Pair,
     ProviderConfig, Role, Routing, TLS_MEMBERS, check_secret_name, invalid_field,
 };
-#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
 pub use structured::validate;
 pub use structured::{OutputSchema, fenced};
 
@@ -335,7 +335,7 @@ impl StepError {
 pub(super) struct Slots {
     max: usize,
     used: Mutex<usize>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "failpoints"))]
     waiters: std::sync::atomic::AtomicUsize,
     cv: Condvar,
 }
@@ -358,9 +358,9 @@ impl Slots {
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<SlotGuard, bool> {
         let mut used = self.used.lock();
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(any(test, feature = "failpoints"))]
         struct WaiterGuard<'a>(&'a std::sync::atomic::AtomicUsize, bool);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(any(test, feature = "failpoints"))]
         impl Drop for WaiterGuard<'_> {
             fn drop(&mut self) {
                 if self.1 {
@@ -368,10 +368,10 @@ impl Slots {
                 }
             }
         }
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(any(test, feature = "failpoints"))]
         let mut waiter = WaiterGuard(&self.waiters, false);
         while *used >= self.max {
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(any(test, feature = "failpoints"))]
             if !waiter.1 {
                 waiter.0.fetch_add(1, Ordering::SeqCst);
                 waiter.1 = true;
@@ -465,7 +465,7 @@ impl Models {
                         slots: Arc::new(Slots {
                             max: p.concurrency.unwrap_or(config::DEFAULT_CONCURRENCY),
                             used: Mutex::new(0),
-                            #[cfg(any(test, feature = "test-hooks"))]
+                            #[cfg(any(test, feature = "failpoints"))]
                             waiters: std::sync::atomic::AtomicUsize::new(0),
                             cv: Condvar::new(),
                         }),
@@ -811,7 +811,7 @@ impl Models {
     }
 
     /// Number of callers currently parked waiting for a concurrency slot on `provider`.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn slot_waiters(&self, provider: &str) -> usize {
         self.runtime
             .get(provider)

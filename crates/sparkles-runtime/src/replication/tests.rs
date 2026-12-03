@@ -1,7 +1,9 @@
 //! End-to-end server integration tests for F10 Phase 2a replication (R1–R16, mTLS, CLI).
 
 use super::cli::{offline_promote, offline_status};
-use super::config::{BulkMode, PeerRoster, ReplicaSpec, ReplicationConfig, StaticPeer};
+#[cfg(feature = "tls")]
+use super::config::StaticPeer;
+use super::config::{BulkMode, PeerRoster, ReplicaSpec, ReplicationConfig};
 use super::{FollowerState, ReplicationManager, SPARKLES_REPLICATION};
 use crate::http::SPARKLES_DATASET_ID;
 use crate::obs::Phase;

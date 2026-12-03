@@ -28,7 +28,7 @@ use sparkles::algo::catalog::{ProjectionDef, Stored};
 use sparkles::sparql::algorun::AlgoRequest;
 use std::sync::Arc;
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub mod probe;
 pub mod view;
 
@@ -43,7 +43,7 @@ pub(super) struct PreparedAlgoRun {
     request: Arc<AlgoRequest>,
     /// the view-only members `nodes`, `keep`, `async` and `top` (spec U10 §3.2)
     view: Option<view::ViewOpts>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     probe: probe::Probe,
 }
 
@@ -74,7 +74,7 @@ pub async fn admit_run(State(st): St, req: Request, next: Next) -> Response {
     // Authorize before the body is read: a caller that can neither read the dataset
     // through the query endpoint nor write it through the update endpoint can run
     // nothing here, and does not get the body buffered and parsed.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     probe::event(&parts.extensions, "pre-grant");
     if let Some(denied) =
         crate::auth::dataset_denial(&st, p, &parts.headers, &name, Level::Read, Endpoint::Query)
@@ -95,7 +95,7 @@ pub async fn admit_run(State(st): St, req: Request, next: Next) -> Response {
             Ok(body) => body,
             Err(error) => return error.into_response(),
         };
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     probe::event(&parts.extensions, "parse");
     let parsed = serde_json::from_slice::<J>(&body)
         .map_err(|e| bad(format!("invalid JSON: {e}")))
@@ -122,7 +122,7 @@ pub async fn admit_run(State(st): St, req: Request, next: Next) -> Response {
     } else {
         (Level::Read, Endpoint::Query, crate::ratelimit::Class::Query)
     };
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     probe::event(&parts.extensions, "grant");
     if let Some(denied) =
         crate::auth::dataset_denial(&st, p, &parts.headers, &name, level, endpoint)
@@ -154,7 +154,7 @@ pub async fn admit_run(State(st): St, req: Request, next: Next) -> Response {
         dataset: name.clone(),
         request,
         view,
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         probe: parts
             .extensions
             .get::<probe::Probe>()
@@ -221,7 +221,7 @@ pub(super) async fn run(
         ));
     };
     let req = prepared.request;
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     prepared.probe.events.lock().push("lookup");
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
@@ -232,13 +232,13 @@ pub(super) async fn run(
         let summary = params
             .get("summary")
             .is_some_and(|v| matches!(v, "" | "true" | "1"));
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         prepared.probe.events.lock().push("projection");
         let query = ds.dataset.algorithms().query_text(&req, summary)?;
         let run = super::run_query(st, ds, p, uri, headers, params, query, Default::default());
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         return probe::CURRENT.scope(prepared.probe, run).await;
-        #[cfg(not(any(test, feature = "test-hooks")))]
+        #[cfg(not(test))]
         return run.await;
     }
     if st.read_only {
@@ -263,7 +263,7 @@ pub(super) async fn run(
         )
     });
     let author = super::author(&p);
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     prepared.probe.events.lock().push("task-id");
     let id = st.next_task_id();
     let key = ds.name.clone();

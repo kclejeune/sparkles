@@ -31,11 +31,12 @@ pub mod maintain;
 #[cfg(feature = "office")]
 pub mod office;
 #[cfg(feature = "pdf")]
-mod pdf;
+#[doc(hidden)]
+pub mod pdf;
 pub mod pipeline;
 
-#[cfg(any(test, feature = "test-hooks"))]
-#[cfg_attr(not(all(test, feature = "pdf")), allow(dead_code))]
+#[cfg(test)]
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
 mod fixtures;
 #[cfg(test)]
 mod tests;
@@ -510,20 +511,16 @@ pub struct Runtime {
     pub review: crate::mcp::memory::pending::Registry,
 }
 
-/// Access the [`Runtime`] stored in `st.ingest_slot`, lazily initializing a default one.
-pub fn runtime(st: &crate::state::AppState) -> &Runtime {
-    crate::register_hooks();
-    st.ingest_slot
-        .get_or_init(|| Arc::new(Runtime::default()))
-        .downcast_ref::<Runtime>()
-        .expect("AppState::ingest_slot holds sparkles_mcp::ingest::Runtime")
+/// Access the [`Runtime`] stored on `st`, lazily initializing a default one.
+pub fn runtime(st: &crate::state::AppState) -> Arc<Runtime> {
+    crate::install_hooks(st);
+    st.get_or_init_extension(|| Arc::new(Runtime::default()))
 }
 
-/// Install a configured [`Runtime`] on `st.ingest_slot` during server or CLI startup.
+/// Install a configured [`Runtime`] on `st` during server or CLI startup.
 pub fn set_runtime(st: &mut crate::state::AppState, rt: Runtime) {
-    let slot = std::sync::OnceLock::new();
-    let _ = slot.set(Arc::new(rt) as Arc<dyn std::any::Any + Send + Sync>);
-    st.ingest_slot = slot;
+    crate::install_hooks(st);
+    st.set_extension_mut(Arc::new(rt));
 }
 
 /// The PDF workers of `args`, with child processes when the binary provides them and

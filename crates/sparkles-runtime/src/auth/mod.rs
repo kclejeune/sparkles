@@ -51,7 +51,7 @@ pub use api::{
 };
 pub use contract::AuthorityFailure;
 pub use proxy::Peer;
-#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
 pub use routes::ROUTES;
 #[cfg(all(feature = "auth", feature = "mcp"))]
 pub use routes::insufficient_scope;
@@ -62,19 +62,19 @@ pub use routes::protected_resource;
 pub use routes::{AuthReport, Denied, dataset_denial, forbidden, middleware};
 pub use routes::{Need, need};
 
-#[cfg(all(any(test, feature = "test-hooks"), feature = "auth"))]
+#[cfg(feature = "auth")]
+#[doc(hidden)]
 pub use handlers::MAX_AUTH_BODY;
 #[cfg(feature = "auth")]
 pub use handlers::SESSION_COOKIE;
 #[cfg(feature = "auth")]
 pub use policy::Auth;
-#[cfg(all(not(any(test, feature = "test-hooks")), feature = "auth"))]
-pub use policy::hash_password;
-#[cfg(all(any(test, feature = "test-hooks"), feature = "auth"))]
-pub use policy::{AUTH_ATTEMPTS, TestHook};
-#[cfg(all(any(test, feature = "test-hooks"), feature = "auth"))]
-pub use policy::{hash_password, hash_password_with, new_token, token_hash};
-#[cfg(all(any(test, feature = "test-hooks"), feature = "auth"))]
+#[cfg(all(test, feature = "auth"))]
+pub use policy::{AUTH_ATTEMPTS, TestHook, hash_password_with};
+#[cfg(feature = "auth")]
+pub use policy::{hash_password, new_token, token_hash};
+#[cfg(feature = "auth")]
+#[doc(hidden)]
 pub use session::MAX_SESSIONS_PER_OWNER;
 #[cfg(feature = "auth")]
 pub use store::write_private;

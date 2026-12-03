@@ -230,7 +230,7 @@ impl Runtime {
     }
 
     /// Overwrite an in-memory dataset's build state directly (tests).
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn set_state(&self, dataset_id: uuid::Uuid, s: super::state::BuildState) {
         self.states.lock().insert(dataset_id, s);
     }

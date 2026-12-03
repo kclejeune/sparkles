@@ -77,7 +77,7 @@ argon2 = { version = "0.6", optional = true }
 toml = { workspace = true, optional = true }
 zeroize = { version = "1", optional = true }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"], optional = true }
-reqwest = { workspace = true, optional = true }
+reqwest.workspace = true
 rpassword = { version = "7", optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -97,8 +97,8 @@ default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-c
 # Marker feature forwarded when `sparkles-mcp` is compiled in (keeps `auth` OAuth discovery
 # and `assistant` feature gates identical under `--no-default-features`).
 mcp = ["dep:sparkles-memory-import"]
-# Internal test hooks used only by dev-dependencies of sparkles-mcp and sparkles-server.
-test-hooks = []
+# Non-auth concurrency failpoints and mock model server used by downstream crate tests.
+failpoints = []
 mapping-sqlite = ["sparkles/mapping-sqlite"]
 mapping-parquet = ["sparkles/mapping-parquet"]
 reasoning = ["dep:sparkles-reasoner", "sparkles/reasoning"]
@@ -117,7 +117,6 @@ auth = [
     "dep:zeroize",
     "dep:rpassword",
     "dep:jsonwebtoken",
-    "dep:reqwest",
     "dep:sparkles-client",
     "sparkles-lsp?/auth",
 ]

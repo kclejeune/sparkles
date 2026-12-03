@@ -93,8 +93,7 @@ libc.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 sparkles = { workspace = true, features = ["failpoints"] }
-sparkles-runtime = { workspace = true, features = ["test-hooks"] }
-sparkles-mcp = { workspace = true, features = ["test-hooks"] }
+sparkles-runtime = { workspace = true, features = ["failpoints"] }
 argon2 = "0.6"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 tower = { version = "0.5", features = ["util"] }

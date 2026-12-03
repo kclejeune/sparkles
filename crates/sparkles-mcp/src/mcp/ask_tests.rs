@@ -2830,7 +2830,8 @@ async fn ask_over_http_mcp_endpoint() {
             shutdown: tokio_util::sync::CancellationToken::new(),
             require_auth: false,
         })),
-    );
+    )
+    .unwrap();
     let st = Arc::new(st);
     let ds = st.attach("org", DbType::Mem, None).unwrap();
     ds.store

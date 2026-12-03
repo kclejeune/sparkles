@@ -34,7 +34,7 @@ impl DeferredReport {
         self.complete();
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn snapshot_outcome(&self) -> Option<(Option<Outcome>, Option<sparkles::BudgetKind>)> {
         self.0.lock().report.as_ref().map(|r| (r.outcome, r.budget))
     }

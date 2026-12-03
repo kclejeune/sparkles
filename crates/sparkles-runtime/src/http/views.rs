@@ -181,7 +181,7 @@ pub(super) async fn list(
         .dataset
         .views()
         .list_readable(reader.as_ref().and_then(|r| r.as_ref()));
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     hooks::after_capture(&ds.dataset.store().dataset_id().to_string());
     let views: Vec<J> = captured
         .iter()
@@ -216,7 +216,7 @@ pub(super) async fn get_view(
                 format!("no view '{name}' in /{}", ds.name),
             ))
         })?;
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     hooks::after_capture(&ds.dataset.store().dataset_id().to_string());
     let mut j = info_json(&ds.name, &v);
     redact(&mut j, readable_for(&reader, readable));
@@ -410,7 +410,7 @@ pub(super) async fn rebuild(
         .into_response())
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub mod hooks {
     //! Test hooks of the metadata routes, by dataset so that tests running together
     //! in one process do not see each other's.

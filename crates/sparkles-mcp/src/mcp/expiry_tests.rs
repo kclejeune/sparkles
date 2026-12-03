@@ -238,7 +238,7 @@ async fn the_server_sweeper_needs_mcp_update_permission() {
     ] {
         let mut st = AppState::standalone(Default::default(), Duration::from_secs(30));
         st.read_only = read_only;
-        super::http::set_conf(&st, Some(conf(allow, ttl)));
+        super::http::set_conf(&st, Some(conf(allow, ttl))).unwrap();
         // a dataset with its own duration, so a started sweeper has work to do
         let st = Arc::new(st);
         dataset_with_scratch(&st, "d", Some("1h"));

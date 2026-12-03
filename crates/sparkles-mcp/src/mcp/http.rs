@@ -131,17 +131,16 @@ pub struct HttpConf {
     pub require_auth: bool,
 }
 
-/// Read the active MCP HTTP configuration stored in `st.mcp_slot`.
+/// Read the active MCP HTTP configuration bound on `st`.
 pub fn conf(st: &AppState) -> Option<Arc<HttpConf>> {
-    st.mcp_slot
-        .read()
-        .as_ref()
-        .and_then(|v| v.clone().downcast::<HttpConf>().ok())
+    st.mcp_conf::<HttpConf>()
 }
 
-/// Store or clear the active MCP HTTP configuration in `st.mcp_slot`.
-pub fn set_conf(st: &AppState, conf: Option<Arc<HttpConf>>) {
-    *st.mcp_slot.write() = conf.map(|c| c as Arc<dyn std::any::Any + Send + Sync>);
+/// Bind the MCP HTTP configuration on `st` once before router assembly.
+/// Returns an error if `st` already has an MCP configuration bound or sealed by a router.
+pub fn set_conf(st: &AppState, conf: Option<Arc<HttpConf>>) -> Result<()> {
+    crate::install_hooks(st);
+    st.bind_mcp_conf(conf)
 }
 
 impl ServeArgs {
@@ -288,7 +287,7 @@ fn route_inner(
     session_config: SessionConfig,
     task_ttl: Option<Duration>,
 ) -> Option<MethodRouter<Arc<AppState>>> {
-    let conf = conf(state)?;
+    let conf = state.seal_mcp_conf::<HttpConf>()?;
     #[cfg(test)]
     let server = match task_ttl {
         Some(ttl) => McpServer::new_with_task_ttl(state.clone(), conf.cfg.clone(), ttl),
@@ -596,6 +595,7 @@ impl Endpoint {
     /// without its scope bound, which a scope check needs. Tool names are made unique
     /// within the stored tools one principal sees, so the two lookups can differ only
     /// in that case.
+    #[cfg(feature = "auth")]
     fn stored_dataset(&self, p: &Principal, name: &str) -> Option<String> {
         self.stored_target(p, name).map(|(ds, _)| ds)
     }

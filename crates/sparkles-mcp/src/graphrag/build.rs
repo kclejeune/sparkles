@@ -1410,7 +1410,7 @@ impl Run<'_> {
         if b.branch != sparkles::branch::MAIN {
             return Ok(None);
         }
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         fire_build_hook(BuildHookPoint::PrivateAdmit, &self.ds.name);
         let _active_check = {
             let _restore = self.st.restore_admission.lock();
@@ -1421,7 +1421,7 @@ impl Run<'_> {
                 .graphrag
                 .register_private_check(&self.ds.name, self.cancel.clone())
         };
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         fire_build_hook(BuildHookPoint::PrivatePrepare, &self.ds.name);
         let prep = self.prepare(&principal, &previous)?;
         let (_, why) = self.plan_why(&prep, &previous);
@@ -1705,7 +1705,7 @@ fn write_commit(
 /// task and the listing of the new one are one step.
 static ADMISSION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildHookPoint {
     SpawnPublish,
@@ -1714,32 +1714,32 @@ pub enum BuildHookPoint {
     SaveState,
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 type BuildHook = Box<dyn FnMut(BuildHookPoint, &str)>;
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 thread_local! {
     static BUILD_HOOK: std::cell::RefCell<Option<BuildHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub struct BuildHookGuard;
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 impl Drop for BuildHookGuard {
     fn drop(&mut self) {
         BUILD_HOOK.with(|h| *h.borrow_mut() = None);
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn set_build_hook(f: impl FnMut(BuildHookPoint, &str) + 'static) -> BuildHookGuard {
     BUILD_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
     BuildHookGuard
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 fn fire_build_hook(point: BuildHookPoint, name: &str) {
     let f = BUILD_HOOK.with(|h| h.borrow_mut().take());
     if let Some(mut f) = f {
@@ -1786,7 +1786,7 @@ pub fn spawn(
     if let Some(id) = st.active_task(TASK_KIND, &ds.name) {
         return Err(id);
     }
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     if is_auto {
         fire_build_hook(BuildHookPoint::SpawnPublish, &ds.name);
     }
@@ -2470,7 +2470,7 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
             }
         })
         .collect();
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     fire_build_hook(BuildHookPoint::SaveState, &r.ds.name);
     r.save_state(BuildState {
         last_build: Some(BuildRecord {

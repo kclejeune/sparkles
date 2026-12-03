@@ -2,12 +2,13 @@
 //! outside the driver and preserve each source occurrence, including copied evidence.
 
 use super::*;
-use crate::auth::{Auth, hash_password_with};
+use crate::auth::Auth;
 use crate::http::router_tests::auth::b;
+use crate::http::router_tests::auth::hash_password_with;
 use std::collections::{BTreeMap, BTreeSet};
 
-const CORPUS: &str = include_str!("../../../../../../testsuite/memory/acceptance/corpus.json");
-const EXPECTED: &str = include_str!("../../../../../../testsuite/memory/acceptance/expected.json");
+const CORPUS: &str = include_str!("../../../../../testsuite/memory/acceptance/corpus.json");
+const EXPECTED: &str = include_str!("../../../../../testsuite/memory/acceptance/expected.json");
 const VOCABULARY: &str = r#"
 @prefix ex: <http://example.org/> .
 @prefix schema: <http://schema.org/> .
@@ -54,7 +55,7 @@ graphs = ["https://example.org/memory/corpus/public/*"]
     let mut state =
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
     state.auth = Some(Arc::new(Auth::open(&config, dir.path()).unwrap().0));
-    crate::mcp::http::set_conf(&state, Some(conf(&state, &["--mcp-allow-update"])));
+    crate::mcp::http::set_conf(&state, Some(conf(&state, &["--mcp-allow-update"]))).unwrap();
     let state = Arc::new(state);
     let dataset = state.attach("mem", DbType::Mem, None).unwrap();
     dataset

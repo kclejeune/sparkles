@@ -1,6 +1,6 @@
 //! Item 653 through the real Streamable HTTP router, SDK adapter and caller context.
 use super::*;
-use crate::auth::hash_password_with;
+use crate::http::router_tests::auth::hash_password_with;
 use crate::http::router_tests::auth::{AuthServer, Fixture, b, build, call};
 use sparkles::evidence::{ClaimKind, ConflictMode, MatchingPolicy, Policy, Settings};
 use sparkles::task::Control;

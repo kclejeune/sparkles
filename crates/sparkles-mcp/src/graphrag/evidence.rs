@@ -288,17 +288,17 @@ impl Evidence {
         self.view.commit().seq
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn preparation_limit(&self) -> u64 {
         self.view.preparation_limit()
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn selection_limit(&self) -> u64 {
         self.view.selection_limit()
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn available_execution_bytes(&self) -> u64 {
         self.view.available_execution_bytes()
     }

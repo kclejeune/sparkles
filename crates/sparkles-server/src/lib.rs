@@ -59,7 +59,7 @@ use sparkles_mcp::{ask, graphrag, ingest, mcp};
 use sparkles_runtime::backup;
 #[cfg(feature = "graphql")]
 use sparkles_runtime::graphql;
-#[cfg(not(feature = "mcp"))]
+#[cfg(all(test, not(feature = "mcp"), feature = "auth"))]
 use sparkles_runtime::graphrag;
 #[cfg(feature = "auth")]
 use sparkles_runtime::remote;
@@ -68,15 +68,16 @@ pub use sparkles_runtime::replication;
 use sparkles_runtime::shacl;
 #[cfg(feature = "tls")]
 use sparkles_runtime::tls;
+#[cfg(feature = "shex")]
+use sparkles_runtime::validation_common;
 use sparkles_runtime::{
     THREAD_STACK, alloc, assistant, audit, auth, clone, compaction, compress, config_watch, cpus,
     exposure, fuseki_config, geo, git_sync, governance, jobs, model_store, models, notify, obs,
     otel, outbound, parse_duration_ms, prewarm, ratelimit, rdfs, reasoning, resources,
-    server_memory, settings, shutdown, startup, state, validation_common, vector, warm, watches,
-    write_validation,
+    server_memory, settings, shutdown, startup, state, vector, warm, watches, write_validation,
 };
-#[cfg(test)]
-use sparkles_runtime::{assist, evidence, projection};
+#[cfg(all(test, feature = "auth"))]
+use sparkles_runtime::{evidence, projection};
 
 mod http {
     pub use sparkles_runtime::http::*;
@@ -84,7 +85,7 @@ mod http {
     /// Full HTTP router with web UI and (when enabled) MCP/Ask/Explain/Ingest/GraphRAG routes.
     pub fn router(state: std::sync::Arc<crate::state::AppState>) -> axum::Router {
         #[cfg(feature = "mcp")]
-        sparkles_mcp::register_hooks();
+        sparkles_mcp::install_hooks(&state);
         let extra = crate::ui::routes();
         #[cfg(feature = "mcp")]
         let extra = extra.merge(sparkles_mcp::routes(&state));
@@ -2782,8 +2783,6 @@ fn print_log(
 /// single-threaded process startup, before any other thread exists that could read or
 /// write the process environment.
 pub unsafe fn main() -> Result<ExitCode> {
-    #[cfg(feature = "mcp")]
-    sparkles_mcp::register_hooks();
     // a PDF or Office conversion child of a server (spec C18 §7.1.1), before anything
     // else of the binary starts
     #[cfg(any(feature = "pdf", feature = "office"))]
@@ -3552,7 +3551,7 @@ fn run_command(
             // after the limits: MCP calls stay within them
             #[cfg(feature = "mcp")]
             {
-                mcp::http::set_conf(&st, mcp.conf(&st)?.map(Arc::new));
+                mcp::http::set_conf(&st, mcp.conf(&st)?.map(Arc::new))?;
             }
             if let Some(max) = st.limits.max_timeout
                 && (st.default_timeout > max || st.limits.update_timeout.is_some_and(|u| u > max))

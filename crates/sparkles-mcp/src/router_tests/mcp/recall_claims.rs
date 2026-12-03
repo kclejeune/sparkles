@@ -2,7 +2,7 @@
 //! Streamable HTTP router and `POST /{ds}/recall` (spec C25, "Recall and Ask with
 //! claims").
 use super::*;
-use crate::auth::hash_password_with;
+use crate::http::router_tests::auth::hash_password_with;
 use crate::http::router_tests::auth::{AuthServer, Fixture, b, build, call};
 use oxrdf::{Literal, NamedNode, Triple};
 use sparkles::evidence::{
@@ -577,7 +577,6 @@ async fn claim_bounds_never_leave_dangling_citations() {
 /// Claims read for an Ask summary are sent and published only under the authority they
 /// were read with. A policy reload while the summary is written withholds the answer,
 /// and a reload before a provider retry or a redirect stops it from being sent.
-#[cfg(feature = "mcp")]
 #[tokio::test(flavor = "multi_thread")]
 async fn ask_withholds_claims_when_authority_changes() {
     use crate::models::mock::{self, MockModel};

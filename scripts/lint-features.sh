@@ -53,6 +53,7 @@ run() {
 }
 
 extra=("$@")
+run "sparkles-server [no features, bin]" -p sparkles-server --bin sparkles
 for f in "${server[@]}"; do
   run "sparkles-server [${f:-no features}]" -p sparkles-server --all-targets --features "$f"
 done
@@ -67,7 +68,12 @@ run "sparkles [ontology]" -p sparkles --all-targets --features ontology
 run "sparkles-fmt [no features]" -p sparkles-fmt --all-targets
 run "sparkles-lsp [no features]" -p sparkles-lsp --all-targets
 run "sparkles-runtime [no features]" -p sparkles-runtime --all-targets
+run "sparkles-runtime [auth]" -p sparkles-runtime --all-targets --features auth
+run "sparkles-runtime [backup]" -p sparkles-runtime --all-targets --features backup
+run "sparkles-runtime [mcp]" -p sparkles-runtime --all-targets --features mcp
 run "sparkles-mcp [no features]" -p sparkles-mcp --all-targets
+run "sparkles-mcp [auth]" -p sparkles-mcp --all-targets --features auth
+run "sparkles-mcp [backup]" -p sparkles-mcp --all-targets --features backup
 # the Rust client without its blocking facade
 run "sparkles-client [no features]" -p sparkles-client --all-targets
 # the library without a repository backend (its tests need the `fs` one)

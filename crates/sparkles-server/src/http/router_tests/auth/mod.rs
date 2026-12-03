@@ -1,7 +1,7 @@
 //! Authentication and dataset-level authorization through the router.
 
 use super::*;
-use crate::auth::{Auth, Peer, hash_password_with, token_hash};
+use crate::auth::{Auth, Peer, token_hash};
 use axum::extract::ConnectInfo;
 use axum::http::HeaderMap;
 use base64::Engine;
@@ -9,10 +9,8 @@ use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-mod algo_view;
 mod audit;
 mod branches;
-mod cli_grants;
 #[cfg(feature = "reasoning")]
 mod derived_table_cache;
 mod evidence;
@@ -20,19 +18,124 @@ mod evidence;
 mod explain;
 #[cfg(feature = "shacl")]
 mod forms;
-mod generation;
 #[cfg(feature = "graphql")]
 mod graphql;
 mod graphrag;
-#[cfg(feature = "mcp")]
-mod graphrag_evidence;
 pub(super) mod graphs;
-mod idp;
 mod io_profile;
-mod limits;
 #[cfg(feature = "mcp")]
 mod mcp_oauth;
-mod oidc;
+#[cfg(feature = "mcp")]
+mod oidc {
+    use super::*;
+    use axum::extract::State as AxState;
+    use axum::response::IntoResponse;
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+    use std::sync::OnceLock;
+
+    pub(super) const PUBLIC: &str = "https://sparql.example.org";
+
+    pub(super) struct Mock {
+        pub issuer: String,
+        pub key: EncodingKey,
+        pub jwks: parking_lot::Mutex<J>,
+    }
+
+    impl Mock {
+        pub fn sign_with(&self, key: &EncodingKey, kid: &str, claims: &J) -> String {
+            let mut header = Header::new(Algorithm::RS256);
+            header.kid = Some(kid.into());
+            jsonwebtoken::encode(&header, claims, key).unwrap()
+        }
+
+        pub fn sign(&self, claims: &J) -> String {
+            self.sign_with(&self.key, "k1", claims)
+        }
+    }
+
+    fn jwk_of(key: &EncodingKey, kid: &str) -> J {
+        let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(key, Algorithm::RS256).unwrap();
+        jwk.common.key_id = Some(kid.into());
+        serde_json::to_value(jwk).unwrap()
+    }
+
+    fn pkcs1_of(pkcs8: &[u8]) -> Vec<u8> {
+        fn tlv(b: &[u8]) -> (u8, &[u8], &[u8]) {
+            let (len, hdr) = if b[1] < 0x80 {
+                (b[1] as usize, 2)
+            } else {
+                let n = (b[1] & 0x7f) as usize;
+                let len = b[2..2 + n]
+                    .iter()
+                    .fold(0usize, |l, x| (l << 8) | *x as usize);
+                (len, 2 + n)
+            };
+            (b[0], &b[hdr..hdr + len], &b[hdr + len..])
+        }
+        let (_, seq, _) = tlv(pkcs8);
+        let (_, _, rest) = tlv(seq);
+        let (_, _, rest) = tlv(rest);
+        let (tag, key, _) = tlv(rest);
+        assert_eq!(tag, 0x04);
+        key.to_vec()
+    }
+
+    fn new_rsa_key() -> Vec<u8> {
+        use aws_lc_rs::encoding::AsDer;
+        let k = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
+        pkcs1_of(k.as_der().unwrap().as_ref())
+    }
+
+    fn test_key() -> &'static Vec<u8> {
+        static KEY: OnceLock<Vec<u8>> = OnceLock::new();
+        KEY.get_or_init(new_rsa_key)
+    }
+
+    pub(super) fn other_key() -> &'static Vec<u8> {
+        static KEY: OnceLock<Vec<u8>> = OnceLock::new();
+        KEY.get_or_init(new_rsa_key)
+    }
+
+    async fn discovery(AxState(m): AxState<Arc<Mock>>) -> impl IntoResponse {
+        let i = &m.issuer;
+        axum::Json(serde_json::json!({
+            "issuer": i,
+            "authorization_endpoint": format!("{i}/authorize"),
+            "token_endpoint": format!("{i}/token"),
+            "jwks_uri": format!("{i}/jwks"),
+            "userinfo_endpoint": format!("{i}/userinfo"),
+            "end_session_endpoint": format!("{i}/logout"),
+            "code_challenge_methods_supported": ["S256"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+            "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+        }))
+    }
+
+    async fn jwks_endpoint(AxState(m): AxState<Arc<Mock>>) -> axum::response::Response {
+        axum::Json(m.jwks.lock().clone()).into_response()
+    }
+
+    pub(super) async fn start_mock() -> Arc<Mock> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let key = EncodingKey::from_rsa_der(test_key());
+        let jwks = serde_json::json!({ "keys": [jwk_of(&key, "k1")] });
+        let m = Arc::new(Mock {
+            issuer,
+            key,
+            jwks: parking_lot::Mutex::new(jwks),
+        });
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(discovery),
+            )
+            .route("/jwks", axum::routing::get(jwks_endpoint))
+            .with_state(m.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        m
+    }
+}
 #[cfg(feature = "ontology")]
 mod ontology;
 mod overview;
@@ -42,12 +145,21 @@ mod refused;
 mod rename;
 mod server_settings;
 mod sessions;
-mod startup;
 mod stored_queries;
 mod tasks;
 mod tokens;
 pub(super) mod triples;
-mod views;
+
+/// Fast argon2id hash for in-process test fixtures (avoids exposing weak-cost hashing
+/// from `sparkles-runtime` outside `#[cfg(test)]`).
+pub(super) fn hash_password_with(password: &str, m: u32, t: u32, p: u32) -> anyhow::Result<String> {
+    use argon2::password_hash::PasswordHasher;
+    let params = argon2::Params::new(m, t, p, None).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    Ok(a.hash_password(password.as_bytes())
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .to_string())
+}
 
 pub(super) fn tok(c: char) -> String {
     format!("spk_{}", c.to_string().repeat(43))
@@ -260,7 +372,8 @@ fn open_state(
             Some(Arc::new(
                 Flags::parse_from(args).mcp.conf(&st).unwrap().unwrap(),
             )),
-        );
+        )
+        .unwrap();
     }
     let st = Arc::new(st);
     for name in ["wiki", "team-a", "secret", "public"] {
@@ -1515,16 +1628,31 @@ fn logs_carry_principals_never_secrets() {
                 secrets.push(csrf.clone());
                 let m = tokens::mint_as(&s.app, &[("cookie", &cookie), ("x-sparkles-csrf", &csrf)], r#"{"name":"x"}"#).await;
                 secrets.push(m.json()["token"].as_str().unwrap().to_string());
-                let d = cli_grants::form(&s.app, "/$/auth/device", "label=l").await.json();
+                let form = |path: &str, body: &str| {
+                    let app = s.app.clone();
+                    let path = path.to_string();
+                    let body = body.to_string();
+                    async move {
+                        call(
+                            &app,
+                            "POST",
+                            &path,
+                            &[("content-type", "application/x-www-form-urlencoded")],
+                            &body,
+                        )
+                        .await
+                    }
+                };
+                let d = form("/$/auth/device", "label=l").await.json();
                 let dc = d["device_code"].as_str().unwrap().to_string();
-                cli_grants::form(&s.app, "/$/auth/token", &format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={dc}")).await;
+                form("/$/auth/token", &format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={dc}")).await;
                 secrets.push(dc);
                 let verifier = crate::auth::crypto::random_token(32);
                 let challenge = crate::auth::crypto::pkce_challenge(&verifier);
                 let a = call(&s.app, "POST", "/$/auth/cli/authorize", &[("cookie", &cookie), ("x-sparkles-csrf", &csrf), ("content-type", "application/json")], &format!(r#"{{"port":50000,"state":"st","codeChallenge":"{challenge}"}}"#)).await.json();
                 let redirect = a["redirect"].as_str().unwrap().to_string();
                 let code = redirect.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
-                let t = cli_grants::form(&s.app, "/$/auth/token", &format!("grant_type=authorization_code&code={code}&code_verifier={verifier}")).await.json();
+                let t = form("/$/auth/token", &format!("grant_type=authorization_code&code={code}&code_verifier={verifier}")).await.json();
                 secrets.push(t["access_token"].as_str().unwrap().to_string());
                 secrets.push(code);
                 secrets.push(verifier);
@@ -1800,54 +1928,6 @@ async fn openapi_is_public() {
     // invalid credentials are still refused
     let bad = get_as(&s.app, "/$/openapi.json", Some(&basic("bob", "x"))).await;
     assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
-}
-
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn login_cost_is_bounded() {
-    let s = auth_server();
-    let auth = s.state.auth.clone().unwrap();
-    let verifications = || auth.metrics.password_verifications.load(Ordering::Relaxed);
-    let before = verifications();
-    let mut handles = Vec::new();
-    for _ in 0..50 {
-        let app = s.app.clone();
-        handles.push(tokio::spawn(async move {
-            get_as(&app, &format!("/wiki{ASK}"), Some(&b("bob")))
-                .await
-                .status
-        }));
-    }
-    for h in handles {
-        assert_eq!(h.await.unwrap(), StatusCode::OK);
-    }
-    assert_eq!(verifications() - before, 1);
-
-    // a failure costs every request a verification of its own; one client has at most
-    // its share of the verification queue, so the guesses go in waves of that size (more
-    // at once would be refused as busy, which `one_network_cannot_fill_the_verification_queue`
-    // covers)
-    let before = verifications();
-    let wave = auth.verifications_per_client();
-    for _ in 0..50usize.div_ceil(wave) {
-        let mut handles = Vec::new();
-        for _ in 0..wave {
-            let app = s.app.clone();
-            handles.push(tokio::spawn(async move {
-                get_as(&app, &format!("/wiki{ASK}"), Some(&basic("nobody", "x")))
-                    .await
-                    .status
-            }));
-        }
-        for h in handles {
-            assert_eq!(h.await.unwrap(), StatusCode::UNAUTHORIZED);
-        }
-    }
-    assert_eq!(
-        verifications() - before,
-        (50usize.div_ceil(wave) * wave) as u64
-    );
 }
 
 // ---------------------------------------------------------------------------

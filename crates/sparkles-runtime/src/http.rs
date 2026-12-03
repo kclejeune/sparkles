@@ -118,6 +118,8 @@ pub mod views;
 pub use views::start as start_views;
 pub mod schema;
 pub use schema::constraints::ShapesRequest;
+#[cfg(test)]
+mod router_tests;
 pub mod sd;
 pub mod self_service;
 mod shex;
@@ -916,7 +918,7 @@ async fn restoring_guard(
         }
         return next.run(req).await;
     }
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     algo::probe::event(req.extensions(), "restore");
     let checked = st
         .catalog
@@ -1241,13 +1243,13 @@ pub async fn blocking<T: Send + 'static>(
 ) -> ApiResult<T> {
     let span = tracing::Span::current();
     let held = crate::ratelimit::hold();
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     let probe = algo::probe::current();
     tokio::task::spawn_blocking(move || {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _completion = probe.blocking.clone().map(algo::probe::Completion);
         let _held = held;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         if let Some(gate) = probe.blocking {
             gate.wait();
         }
@@ -1630,7 +1632,7 @@ fn query_options(st: &AppState, ds: &Dataset, params: &Params) -> QueryOptions {
     caller::request_options(st, ds, params)
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn query_options_for_test(st: &AppState, ds: &Dataset) -> (QueryOptions, CancelOnDrop) {
     let params = Params(Vec::new());
     let mut options = query_options(st, ds, &params);
@@ -2024,7 +2026,7 @@ pub async fn run_query(
     // a client that disconnects drops this future: the flag stops the query at its
     // next check
     let (cancel, _cancel_on_drop) = cancel_on_drop();
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     {
         *algo::probe::current().cancel.lock() = Some(cancel.clone());
     }
@@ -2154,12 +2156,12 @@ pub async fn run_query(
     let auto = auto
         && !trial
         && (first_run || !in_place || quick == Some(inline::QuickExecution::PreserveAuto));
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     let force_pool = {
         let probe = algo::probe::current();
         probe.completion.is_some() || probe.after_write.is_some()
     };
-    #[cfg(not(any(test, feature = "test-hooks")))]
+    #[cfg(not(test))]
     let force_pool = false;
     let (r, seq, resolved, t0, _began, cancel_guard, prefixes) = if auto || trial {
         let native_graph = params_wants_sparkles(&headers);

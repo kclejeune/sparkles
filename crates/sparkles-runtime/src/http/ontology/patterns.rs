@@ -944,7 +944,7 @@ fn build_bounded_receipt_map(
         if !v.guards.is_empty() {
             if json_serialized_len_bounded(v.as_ref(), val_rem.saturating_sub(key_overhead))
                 .is_some()
-                && let Ok(report) = serde_json::to_value(v)
+                && let Ok(report) = serde_json::to_value(v.as_ref())
             {
                 rm.insert("validation".into(), report);
             }

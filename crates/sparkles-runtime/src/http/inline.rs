@@ -53,7 +53,7 @@
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
@@ -86,28 +86,28 @@ pub fn available() -> bool {
 }
 
 /// Requests run in place so far (for tests).
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub static RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Runs in place so far for each query key (for tests), so that a test counts the runs of
 /// its own text while other tests run in parallel.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub static RAN_BY_KEY: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<u64, u64>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Count one run in place of the query with this key (a test build only).
 pub fn note_in_place(key: u64) {
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     {
         *RAN_BY_KEY.lock().entry(key).or_default() += 1;
     }
-    #[cfg(not(any(test, feature = "test-hooks")))]
+    #[cfg(not(test))]
     let _ = key;
 }
 
 /// How many times the query with this key has run in place.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn ran_by_key(key: u64) -> u64 {
     RAN_BY_KEY.lock().get(&key).copied().unwrap_or(0)
 }
@@ -115,7 +115,7 @@ pub fn ran_by_key(key: u64) -> u64 {
 /// Run `f` on this thread, after handing this worker's other tasks to another thread.
 /// A panic becomes a `500` response, as it does for work on the blocking pool.
 pub fn run<T>(f: impl FnOnce() -> T) -> super::ApiResult<T> {
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     RAN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         tokio::task::block_in_place(|| {
@@ -159,7 +159,7 @@ pub const FIRST_RUN_QUIET: std::time::Duration = std::time::Duration::from_milli
 /// Router tests run many servers in one process and send requests back to back, so they
 /// skip this condition, and `alloc`'s tests cover it.
 pub fn idle_for_first_run() -> bool {
-    cfg!(any(test, feature = "test-hooks")) || crate::alloc::idle_besides_this(FIRST_RUN_QUIET)
+    cfg!(test) || crate::alloc::idle_besides_this(FIRST_RUN_QUIET)
 }
 
 /// Whether the first run of `query`, a text the server has not seen, may run in place
@@ -218,10 +218,10 @@ pub struct QuickQueries {
     /// the last token that [`Self::claim_trial`] gave out
     trials: std::sync::atomic::AtomicU64,
     /// test hook: queries whose runs count as quick however long they took
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     timeless: Mutex<HashSet<u64>>,
     /// Test-only history reads, separated by key for parallel router tests.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     reads: Mutex<HashMap<u64, u64>>,
 }
 
@@ -234,7 +234,7 @@ impl QuickQueries {
     }
 
     /// The execution hint of a quick text (for tests; requests read [`Self::history`]).
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn execution(&self, key: u64) -> Option<QuickExecution> {
         match self.history(key) {
             History::Quick(execution) => Some(execution),
@@ -246,7 +246,7 @@ impl QuickQueries {
     /// concurrent request can change it, but cannot turn this hint into a different
     /// policy.
     pub fn history(&self, key: u64) -> History {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         {
             *self.reads.lock().entry(key).or_default() += 1;
         }
@@ -256,12 +256,12 @@ impl QuickQueries {
             .map_or(History::Unseen, |seen| seen.history)
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn reads_by_key(&self, key: u64) -> u64 {
         self.reads.lock().get(&key).copied().unwrap_or(0)
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn is_quick(&self, key: u64) -> bool {
         self.execution(key).is_some()
     }
@@ -270,7 +270,7 @@ impl QuickQueries {
     /// counts as quick, however long it took. On a loaded machine a run that is quick
     /// on its own can take longer than [`QUICK_QUERY_MS`]. A failed or streamed run
     /// still makes the query not quick.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn ignore_time(&self, key: u64) {
         self.timeless.lock().insert(key);
     }
@@ -330,7 +330,7 @@ impl QuickQueries {
     }
 
     fn record_run(&self, key: u64, ms: f64, run: Run) {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let ms = if run != Run::EagerFailed && ms.is_finite() && self.timeless.lock().contains(&key)
         {
             0.0

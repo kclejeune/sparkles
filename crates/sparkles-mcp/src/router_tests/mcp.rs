@@ -57,7 +57,7 @@ fn open(flags: &[&str], read_only: bool) -> Server {
     let mut st =
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
     st.read_only = read_only;
-    crate::mcp::http::set_conf(&st, Some(conf(&st, flags)));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, flags))).unwrap();
     let state = Arc::new(st);
     load(&state, "t", FIXTURE);
     let app = router(state.clone());
@@ -988,7 +988,7 @@ async fn server_budgets_cap_mcp_calls() {
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
     // `--query-memory-mb 1` caps the MCP budget of 2 GiB
     st.limits.query_memory_bytes = Some(1 << 20);
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &[])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &[]))).unwrap();
     let state = Arc::new(st);
     let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
     for i in 0..3000 {
@@ -1023,7 +1023,7 @@ async fn a24_disconnect_cancels_the_call() {
     let mut st =
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
     st.limits.query_memory_bytes = None;
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-max-concurrent", "1"])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-max-concurrent", "1"]))).unwrap();
     let state = Arc::new(st);
     let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
     for i in 0..5000 {
@@ -1062,7 +1062,7 @@ async fn a24_disconnect_cancels_the_call() {
 async fn dataset_flag_limits_what_mcp_sees() {
     let dir = tempfile::tempdir().unwrap();
     let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-dataset", "pub*"])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-dataset", "pub*"]))).unwrap();
     let state = Arc::new(st);
     load(&state, "public", FIXTURE);
     load(&state, "private", FIXTURE);
@@ -1116,7 +1116,7 @@ mod auth {
                     .with_keyer(Arc::new(crate::auth::PrincipalKeyer)),
             )
         });
-        crate::mcp::http::set_conf(&st, Some(conf(&st, flags)));
+        crate::mcp::http::set_conf(&st, Some(conf(&st, flags))).unwrap();
         let state = Arc::new(st);
         for name in ["wiki", "team-a", "secret", "public"] {
             load(&state, name, FIXTURE);
@@ -2189,7 +2189,7 @@ async fn mcp_calls_wait_for_the_memory_pool() {
     )
     .unwrap();
     st.admission.wait = Duration::from_millis(200);
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &[])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &[]))).unwrap();
     let state = Arc::new(st);
     load(&state, "t", FIXTURE);
     let app = router(state.clone());
@@ -2229,7 +2229,7 @@ async fn a_review_read_counts_under_its_own_grant() {
     )
     .unwrap();
     st.admission.wait = Duration::from_millis(200);
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &[])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &[]))).unwrap();
     let state = Arc::new(st);
     load(&state, "t", FIXTURE);
     let ds = state.get("t").unwrap();

@@ -222,7 +222,7 @@ fn digest_of(id: &str) -> Option<[u8; 32]> {
 }
 
 impl SessionStore {
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn open(path: PathBuf, now: i64) -> Result<SessionStore> {
         Self::open_with_registry(path, now, Arc::new(AuthorityRegistry::default()))
     }
@@ -266,7 +266,7 @@ impl SessionStore {
     }
 
     /// Other caps than [`MAX_SESSIONS`] and [`MAX_SESSIONS_PER_OWNER`] (tests).
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn with_caps(mut self, total: usize, per_owner: usize) -> SessionStore {
         self.caps = (total, per_owner);
         self
@@ -289,7 +289,7 @@ impl SessionStore {
     }
 
     /// Start a session; returns the raw session id (the cookie value before signing).
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn create(
         &self,
         method: Method,

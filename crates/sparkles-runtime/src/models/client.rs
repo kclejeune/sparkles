@@ -748,7 +748,7 @@ fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
 /// rounded budget charge for the step (`prior.plus(usage).budget() - prior.budget()`).
 pub type AbandonedUsageFn = Arc<dyn Fn(Usage, u64) + Send + Sync>;
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(any(test, feature = "failpoints"))]
 #[allow(dead_code)]
 pub(super) mod test_hooks {
     use parking_lot::Mutex;
@@ -934,7 +934,7 @@ fn post_json_cancellable(
             outbound, url, &hrefs, bytes, deadline, None,
         ) {
             Ok(posted) => {
-                #[cfg(any(test, feature = "test-hooks"))]
+                #[cfg(any(test, feature = "failpoints"))]
                 test_hooks::run_before_consume(url);
                 PostOutcome::Posted(posted, ticket, slot)
             }
@@ -1043,7 +1043,7 @@ fn post_json_cancellable(
             drop(g);
             // Caller already abandoned (cancelled or timed out): settle admission and
             // record any provider-reported usage BEFORE releasing the provider slot.
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(any(test, feature = "failpoints"))]
             if on_abandoned.is_some() {
                 test_hooks::run_on_abandoned_worker(&url_str);
             }
@@ -1081,7 +1081,7 @@ fn post_json_cancellable(
     }
     let mut g = handoff.0.lock();
     loop {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(any(test, feature = "failpoints"))]
         if matches!(*g, Handoff::Finished(..)) {
             drop(g);
             test_hooks::run_before_consume(url);
@@ -1114,7 +1114,7 @@ fn post_json_cancellable(
         if flag.load(Ordering::Relaxed) {
             *g = Handoff::Abandoned;
             drop(g);
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(any(test, feature = "failpoints"))]
             test_hooks::run_after_abandon(url);
             return PostOutcome::Cancelled(None);
         }
@@ -1122,7 +1122,7 @@ fn post_json_cancellable(
         if now >= deadline {
             *g = Handoff::Abandoned;
             drop(g);
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(any(test, feature = "failpoints"))]
             test_hooks::run_after_abandon(url);
             return PostOutcome::TimedOut(None);
         }

@@ -150,9 +150,9 @@ pub struct SwitchWriter {
     /// aborting the transfer just after. The chunk's rows count, and the error is
     /// returned from the next write, flush or send.
     after_send: Option<io::Error>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     producer_gate: Option<Arc<super::algo::probe::Gate>>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     queued_producer_gate: Option<Arc<super::algo::probe::Gate>>,
 }
 
@@ -171,7 +171,7 @@ pub(super) struct StreamControl {
     wait_ns: Arc<AtomicU64>,
     /// The longest the producer may wait for room in one stretch.
     stall: Option<Duration>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     clock_advance_ns: Option<Arc<AtomicU64>>,
 }
 
@@ -187,7 +187,7 @@ impl StreamControl {
             deadline,
             wait_ns: pause,
             stall,
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             clock_advance_ns: None,
         }
     }
@@ -206,14 +206,14 @@ impl StreamControl {
             // the deadline counts the query's own time, not the time it waited for the
             // reader, and a deadline too far out to represent never passes
             let paused = Duration::from_nanos(self.wait_ns.load(Ordering::Relaxed));
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             let now = self
                 .clock_advance_ns
                 .as_ref()
                 .map(|ns| Duration::from_nanos(ns.load(Ordering::Relaxed)))
                 .and_then(|offset| Instant::now().checked_add(offset))
                 .unwrap_or_else(Instant::now);
-            #[cfg(not(any(test, feature = "test-hooks")))]
+            #[cfg(not(test))]
             let now = Instant::now();
             if now >= d && d.checked_add(paused).is_some_and(|end| now >= end) {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "query timed out"));
@@ -273,7 +273,7 @@ impl SwitchWriter {
             signal.send(Outcome::Stream(rx)).map_err(|_| gone())?;
         }
         self.tx = Some(tx);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         if let Some(gate) = self.producer_gate.take() {
             gate.wait();
         }
@@ -281,7 +281,7 @@ impl SwitchWriter {
         let pending = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK));
         if pending.len() <= max_first {
             self.send_bytes(Bytes::from(pending))?;
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             if let Some(gate) = self.queued_producer_gate.take() {
                 gate.wait();
             }
@@ -291,7 +291,7 @@ impl SwitchWriter {
         // subsequent chunks retain the oversized `pending` backing allocation.
         let mut offset = max_first;
         self.send_bytes(Bytes::copy_from_slice(&pending[..max_first]))?;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         if let Some(gate) = self.queued_producer_gate.take() {
             gate.wait();
         }
@@ -337,9 +337,9 @@ impl SwitchWriter {
             copied: 0,
             sent: 0,
             after_send: None,
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             producer_gate: None,
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             queued_producer_gate: None,
         }
     }
@@ -366,13 +366,13 @@ impl SwitchWriter {
         signal: oneshot::Sender<Outcome>,
         timeouts: Timeouts,
         held: crate::ratelimit::Held,
-        #[cfg(any(test, feature = "test-hooks"))] probe: &super::algo::probe::Probe,
+        #[cfg(test)] probe: &super::algo::probe::Probe,
     ) {
         self.handoff = false;
         self.signal = Some(signal);
         self.timeouts = Some(timeouts);
         self.held = Some(held);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         {
             if probe.producer.is_some() || probe.queued_producer.is_some() {
                 self.threshold = 1;
@@ -413,9 +413,9 @@ impl SwitchWriter {
             copied: 0,
             sent: 0,
             after_send: None,
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             producer_gate: None,
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             queued_producer_gate: None,
         }
     }
@@ -734,9 +734,9 @@ where
     let body_terminal = terminal.clone();
     let span = tracing::Span::current();
     let held = crate::ratelimit::hold();
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     let probe = super::algo::probe::current();
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     let threshold = if probe.producer.is_some() || probe.queued_producer.is_some() {
         1
     } else {
@@ -745,23 +745,23 @@ where
     let t0 = Instant::now();
     tokio::task::spawn_blocking(move || {
         crate::cpus::place_request();
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _completion = probe.producer.clone().map(super::algo::probe::Completion);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _queued_completion = probe
             .queued_producer
             .clone()
             .map(super::algo::probe::Completion);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _completion_only = probe.completion.clone().map(super::algo::probe::Completion);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _after_write_completion = probe
             .after_write
             .clone()
             .map(super::algo::probe::Completion);
         // A local binding drops the permit before the test completion observer,
         // including unwinding. Ordinary builds keep the original capture/drop path.
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         #[allow(clippy::redundant_locals)]
         let held = held;
         // released before the body is handed over: this may be the request span's last
@@ -784,9 +784,9 @@ where
             copied: 0,
             sent: 0,
             after_send: None,
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             producer_gate: probe.producer,
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             queued_producer_gate: probe.queued_producer,
         };
         // disconnects are noticed through the channel, not a cancellation flag
@@ -802,7 +802,7 @@ where
         } else {
             write(&mut w)
         };
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         if let Some(gate) = &probe.after_write {
             gate.wait();
         }
@@ -1052,30 +1052,30 @@ where
     let producer_slot = open_slot.clone();
     let span = tracing::Span::current();
     let held = crate::ratelimit::hold();
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     let probe = super::algo::probe::current();
     let base_threshold = if early {
         FIRST_BYTES_AFTER
     } else {
         STREAM_AFTER
     };
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     let threshold = if probe.producer.is_some() || probe.queued_producer.is_some() {
         1
     } else {
         base_threshold
     };
-    #[cfg(not(any(test, feature = "test-hooks")))]
+    #[cfg(not(test))]
     let threshold = base_threshold;
     let t0 = Instant::now();
     tokio::task::spawn_blocking(move || {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _blocking_completion = probe.blocking.clone().map(super::algo::probe::Completion);
         // Permit drops before the blocking test completion observer, including unwinding.
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         #[allow(clippy::redundant_locals)]
         let held = held;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         if let Some(gate) = probe.blocking {
             gate.wait();
         }
@@ -1121,16 +1121,16 @@ where
         };
         // Producer completion observers are installed only once this task actually becomes
         // the cursor producer; an eager return hands serialization to `serialize_timed`.
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _completion = probe.producer.clone().map(super::algo::probe::Completion);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _queued_completion = probe
             .queued_producer
             .clone()
             .map(super::algo::probe::Completion);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _completion_only = probe.completion.clone().map(super::algo::probe::Completion);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _after_write_completion = probe
             .after_write
             .clone()
@@ -1151,9 +1151,9 @@ where
             copied: 0,
             sent: 0,
             after_send: None,
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             producer_gate: probe.producer,
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             queued_producer_gate: probe.queued_producer,
         };
         let mut w = LimitedWriter::new(sw, limit, None::<Arc<AtomicBool>>);
@@ -1165,7 +1165,7 @@ where
                         "query producer stopped unexpectedly",
                     )))
                 });
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         if let Some(gate) = &probe.after_write {
             gate.wait();
         }
@@ -1241,20 +1241,20 @@ where
     let body_terminal = terminal.clone();
     let span = tracing::Span::current();
     let held = crate::ratelimit::hold();
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     let probe = super::algo::probe::current();
     tokio::task::spawn_blocking(move || {
         crate::cpus::place_request();
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _completion = probe.producer.clone().map(super::algo::probe::Completion);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _queued_completion = probe
             .queued_producer
             .clone()
             .map(super::algo::probe::Completion);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _completion_only = probe.completion.clone().map(super::algo::probe::Completion);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let _after_write_completion = probe
             .after_write
             .clone()
@@ -1264,7 +1264,7 @@ where
             signal,
             timeouts,
             held,
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             &probe,
         );
         let mut writer_slot = Some(writer);
@@ -1285,7 +1285,7 @@ where
                 "query producer stopped unexpectedly",
             )))
         });
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         if let Some(gate) = &probe.after_write {
             gate.wait();
         }
@@ -1388,9 +1388,9 @@ where
         copied: 0,
         sent: 0,
         after_send: None,
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         producer_gate: None,
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         queued_producer_gate: None,
     };
     let mut w = LimitedWriter::new(sw, limit, None::<Arc<AtomicBool>>);

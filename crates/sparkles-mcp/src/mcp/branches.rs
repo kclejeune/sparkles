@@ -804,7 +804,7 @@ impl Tools<'_> {
                         ));
                     }
                 }
-                #[cfg(any(test, feature = "test-hooks"))]
+                #[cfg(test)]
                 {
                     let hook = BEFORE_MERGE_PUBLISH
                         .lock()
@@ -1310,26 +1310,26 @@ pub static AFTER_RECHECK: parking_lot::Mutex<Option<BeforeExpiry>> = parking_lot
 
 /// A test's step right before a restricted or main-targeting merge publishes its commit,
 /// scoped to a specific `(dataset_id, source_id)` so parallel tests never interfere.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub type BeforeMergePublish = Arc<dyn Fn(&Dataset, uuid::Uuid) + Send + Sync>;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 static BEFORE_MERGE_PUBLISH: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<(uuid::Uuid, uuid::Uuid), BeforeMergePublish>>,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub struct BeforeMergePublishGuard {
     key: (uuid::Uuid, uuid::Uuid),
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 impl Drop for BeforeMergePublishGuard {
     fn drop(&mut self) {
         BEFORE_MERGE_PUBLISH.lock().remove(&self.key);
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn install_before_merge_publish(
     dataset_id: uuid::Uuid,
     source_id: uuid::Uuid,
@@ -1608,7 +1608,7 @@ pub type BranchState = (
 );
 
 /// Unbounded convenience wrapper for in-process tests.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn own_branches_state(
     st: &AppState,
     ds: &Dataset,
@@ -2015,7 +2015,7 @@ pub fn metrics(out: &mut String) {
 }
 
 /// The expiry counter (tests).
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn expired_total() -> u64 {
     EXPIRED.load(Ordering::Relaxed)
 }

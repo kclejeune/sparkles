@@ -715,7 +715,7 @@ pub fn stats() -> (usize, u64) {
     CACHE.stats()
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn counts() -> (u64, u64, u64) {
     (
         HITS.load(Ordering::Relaxed),
@@ -863,7 +863,7 @@ pub fn started(st: &AppState, id: &str, ds: &str, p: &Principal) -> bool {
 
 /// The tasks of the runs in progress on the dataset branch `branch`, for tests (task ids
 /// repeat across the servers of a test run).
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn running_ids(branch: uuid::Uuid) -> Vec<String> {
     RUNNING
         .lock()
@@ -875,12 +875,12 @@ pub fn running_ids(branch: uuid::Uuid) -> Vec<String> {
 
 /// Datasets whose background runs wait before they compute, so that tests can join and
 /// cancel them while they run.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub static PAUSED: Mutex<Vec<String>> = parking_lot::const_mutex(Vec::new());
 
 /// Datasets whose background runs wait after they computed and before they keep the
 /// result, so that tests can cancel them there.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub static PAUSED_KEEP: Mutex<Vec<String>> = parking_lot::const_mutex(Vec::new());
 
 /// Removes a run from [`RUNNING`] when its task ends, however it ends.
@@ -1142,7 +1142,7 @@ async fn background(
         let cleanup = Running(key.clone(), id.clone());
         add_caller(&st, &id, &qname, &p);
         let state = st.clone();
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         let d = ds.clone();
         let task = st.start_task_opts(id, TASK, &qname, None, true, move |h| {
             let _running = cleanup;
@@ -1153,7 +1153,7 @@ async fn background(
                 let grant = pool.admit_blocking(want, wait, || control.cancel.is_cancelled())?;
                 opts.grant = Some(Arc::new(grant));
             }
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             while PAUSED.lock().contains(&d.name) && !h.cancel_flag().load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -1165,7 +1165,7 @@ async fn background(
             let mut held = Held::new(&opts);
             let kept = Arc::new(compute(snap, &q, &opts, &mut held, definition)?);
             h.progress(0.95, "keeping the result");
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             while PAUSED_KEEP.lock().contains(&d.name) {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }

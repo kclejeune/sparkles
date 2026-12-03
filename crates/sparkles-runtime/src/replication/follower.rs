@@ -1,9 +1,10 @@
 //! Follower runtime: bootstrap, streaming catch-up, settings sync, lineage following,
 //! online generation adoption, and reseed (spec F10 §2.4, §4.1–§4.4, §4.7, §13.3).
 
+#[cfg(feature = "backup")]
+use super::config::BootstrapSource;
 use super::config::{
-    BootstrapSource, BulkMode, ReplicaSpec, build_replication_url, read_token_file,
-    validate_primary_url,
+    BulkMode, ReplicaSpec, build_replication_url, read_token_file, validate_primary_url,
 };
 #[cfg(feature = "backup")]
 use super::primary::resolve_canonical_hash;

@@ -11,10 +11,85 @@ use super::restore::{
 };
 use super::{Catalog, RegistryCommitError, Reservation, ReservationKind, sync_dir};
 use crate::Dataset;
-use sparkles_backup::{BackupError, Code};
+use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Code {
+    Internal,
+    DatasetBusy,
+    NotManaged,
+}
+
+impl Code {
+    #[cfg(not(feature = "backup"))]
+    fn as_str(self) -> &'static str {
+        match self {
+            Code::Internal => "internal",
+            Code::DatasetBusy => "dataset-busy",
+            Code::NotManaged => "not-managed",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct SwapError {
+    code: Code,
+    message: String,
+}
+
+impl SwapError {
+    fn new(code: Code, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self::new(Code::Internal, message)
+    }
+
+    #[cfg(test)]
+    fn code(&self) -> Code {
+        self.code
+    }
+
+    #[cfg(test)]
+    fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(super) fn into_error(self) -> crate::Error {
+        #[cfg(feature = "backup")]
+        {
+            let bcode = match self.code {
+                Code::Internal => sparkles_backup::Code::Internal,
+                Code::DatasetBusy => sparkles_backup::Code::DatasetBusy,
+                Code::NotManaged => sparkles_backup::Code::NotManaged,
+            };
+            crate::backup::error(sparkles_backup::BackupError::new(bcode, self.message))
+        }
+        #[cfg(not(feature = "backup"))]
+        {
+            crate::Error::Component(Box::new(crate::error::ComponentError::new(
+                "backup",
+                self.code.as_str(),
+                self.message,
+            )))
+        }
+    }
+}
+
+impl fmt::Display for SwapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+type BackupError = SwapError;
 
 /// How long an in-place restore waits for requests to release the dataset.
 pub const DRAIN: Duration = Duration::from_secs(30);

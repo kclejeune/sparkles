@@ -199,7 +199,7 @@ fn sample_query_config(ds: &crate::state::Dataset) -> Option<QueryConfigSample> 
             });
             (record.is_some(), fp)
         };
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         {
             let hook = AFTER_REASONING_SAMPLE
                 .lock()
@@ -279,27 +279,27 @@ enum ResourcePoll {
     TransientError,
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub type WatchHeadCaptureHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 static AFTER_WATCH_HEAD_CAPTURE: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<(uuid::Uuid, String), WatchHeadCaptureHook>>,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub struct WatchHeadCaptureGuard {
     key: (uuid::Uuid, String),
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 impl Drop for WatchHeadCaptureGuard {
     fn drop(&mut self) {
         AFTER_WATCH_HEAD_CAPTURE.lock().remove(&self.key);
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn install_after_watch_head_capture(
     dataset_id: uuid::Uuid,
     uri: impl Into<String>,
@@ -312,24 +312,24 @@ pub fn install_after_watch_head_capture(
     WatchHeadCaptureGuard { key }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 static FAIL_NEXT_WATCH_QUERY: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashSet<(uuid::Uuid, String)>>,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub struct FailNextWatchQueryGuard {
     key: (uuid::Uuid, String),
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 impl Drop for FailNextWatchQueryGuard {
     fn drop(&mut self) {
         FAIL_NEXT_WATCH_QUERY.lock().remove(&self.key);
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn install_fail_next_watch_query(
     dataset_id: uuid::Uuid,
     query: impl Into<String>,
@@ -339,27 +339,27 @@ pub fn install_fail_next_watch_query(
     FailNextWatchQueryGuard { key }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub type AfterReasoningSampleHook = Arc<dyn Fn() + Send + Sync>;
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 static AFTER_REASONING_SAMPLE: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<uuid::Uuid, AfterReasoningSampleHook>>,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub struct AfterReasoningSampleGuard {
     dataset_id: uuid::Uuid,
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 impl Drop for AfterReasoningSampleGuard {
     fn drop(&mut self) {
         AFTER_REASONING_SAMPLE.lock().remove(&self.dataset_id);
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn install_after_reasoning_sample(
     dataset_id: uuid::Uuid,
     hook: impl Fn() + Send + Sync + 'static,
@@ -370,30 +370,30 @@ pub fn install_after_reasoning_sample(
     AfterReasoningSampleGuard { dataset_id }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 type WatchQueryConfigHookPair = (
     Option<Arc<dyn Fn() + Send + Sync>>,
     Option<Arc<dyn Fn() + Send + Sync>>,
 );
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 static WATCH_QUERY_CONFIG_HOOKS: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<(uuid::Uuid, String), WatchQueryConfigHookPair>>,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub struct WatchQueryConfigHooksGuard {
     key: (uuid::Uuid, String),
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 impl Drop for WatchQueryConfigHooksGuard {
     fn drop(&mut self) {
         WATCH_QUERY_CONFIG_HOOKS.lock().remove(&self.key);
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn install_watch_query_config_hooks(
     dataset_id: uuid::Uuid,
     query: impl Into<String>,
@@ -771,7 +771,7 @@ impl McpServer {
         deadline: Instant,
         cancel: &Arc<AtomicBool>,
     ) -> Option<u64> {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         if FAIL_NEXT_WATCH_QUERY
             .lock()
             .remove(&(ds.store.owner_dataset_id(), tool.query.clone()))
@@ -821,7 +821,7 @@ impl McpServer {
             &bindings.lists,
         )
         .ok()?;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         {
             let hook = WATCH_QUERY_CONFIG_HOOKS
                 .lock()
@@ -862,7 +862,7 @@ impl McpServer {
         let mut res =
             sparkles::sparql::execute_source(view.read_source(), &ds.store, &parsed, &opts, 0.0)
                 .ok()?;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         {
             let hook = WATCH_QUERY_CONFIG_HOOKS
                 .lock()
@@ -1065,7 +1065,7 @@ impl McpServer {
                 let Some(head) = head_commit_bounded(&ds.store, deadline, cancel) else {
                     return ResourcePoll::TransientError;
                 };
-                #[cfg(any(test, feature = "test-hooks"))]
+                #[cfg(test)]
                 {
                     let hook = AFTER_WATCH_HEAD_CAPTURE
                         .lock()
@@ -1152,7 +1152,7 @@ impl McpServer {
                 let Some(head) = head_commit_bounded(&ds.store, deadline, cancel) else {
                     return ResourcePoll::TransientError;
                 };
-                #[cfg(any(test, feature = "test-hooks"))]
+                #[cfg(test)]
                 {
                     let hook = AFTER_WATCH_HEAD_CAPTURE
                         .lock()
@@ -1307,7 +1307,7 @@ impl McpServer {
 
     /// Blocking watcher constructor (used by in-process tests). Sanitizes and deduplicates
     /// URIs and runs with the configured default timeout.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn watcher(&self, p: Principal, w: &Watch) -> Watcher {
         let cancel = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + self.cfg().default_timeout();

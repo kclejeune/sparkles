@@ -123,7 +123,7 @@ async fn wait_for_commit(
     until: Instant,
     principal: &Principal,
 ) {
-    #[cfg(all(any(test, feature = "test-hooks"), feature = "auth"))]
+    #[cfg(all(test, feature = "auth"))]
     if let Some(a) = &st.auth {
         a.run_hook(|h| &mut h.waiting);
     }

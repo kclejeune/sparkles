@@ -291,8 +291,9 @@ so backtraces have file and line numbers but a debugger cannot show variables. S
 `CARGO_PROFILE_DEV_DEBUG=true` for full debug information.
 
 Workspace crates use optimization level 1 in development and inherited test profiles,
-with `sparkles-server` kept at optimization level 0 because its ordinary library and
-`cfg(test)` unit-test harness still compile separately. Line tables, debug assertions and
+with `sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-mcp` and
+`sparkles-server` kept at optimization level 0 so debug compiles of the server stack stay
+fast. Line tables, debug assertions and
 overflow checks remain enabled. Basic optimization speeds up compute-heavy OWL, SPARQL
 and reasoner tests and shrinks the nextest archive while keeping complete test profiles,
 seeds, samples and proof checks within the ten-minute case limit. [Item 190](ROADMAP.md)
@@ -305,17 +306,18 @@ non-workspace dependencies remain at optimization level 2 without debug info), r
 CARGO_PROFILE_DEV_DEBUG=true mbx test -p sparkles-reasoner --config 'profile.dev.opt-level=0'
 ```
 
-The server crate keeps its implementation in the `sparkles_server` library at `src/lib.rs`,
-and `src/main.rs` is a thin `sparkles` executable with `test = false` that links that
-ordinary library. A debug test build still performs two heavy compiles of the server
-implementation, one for the `cfg(test)` library unit-test harness and one for the ordinary
-library linked by the `sparkles` binary. Each rustc process peaks at about 10 GB of memory,
-mostly while collecting monomorphized items, so running both at once needs about 20 GB.
-`mise run test` and the CI `Build tests` archive job therefore schedule the two server
-compiles in separate steps, running `mbx test --workspace --no-run --lib` to build the
-library unit-test harnesses first and running nextest afterwards. That keeps peak memory
-near 10 GB and avoids overlapping the two server compiles (the optional Linux arm64 and
-macOS CI jobs invoke nextest directly).
+The server stack is split across `sparkles-runtime` (the core HTTP/SPARQL runtime,
+authentication, replication, backup and observability), `sparkles-mcp` (MCP, ingestion,
+GraphRAG, Ask and Explain), `sparkles-openapi`, `sparkles-lsp`, and `sparkles-server`
+(the CLI, embedded web UI and the thin `sparkles` executable at `src/main.rs` with
+`test = false`). `mise run test` and the CI `Build tests` archive job run
+`mbx test --workspace --no-run --lib` before invoking nextest so ordinary upstream
+libraries and library `cfg(test)` unit-test harnesses build ahead of integration tests and
+binary targets. Because downstream library unit tests link the ordinary `sparkles-runtime`
+and `sparkles-mcp` libraries, the first command compiles both ordinary and `cfg(test)`
+targets for those extracted crates; the archive job's memory sampler (`scripts/ci-memory.sh`)
+records runner RSS to determine whether the split graph requires further staging or a
+different job limit (the optional Linux arm64 and macOS CI jobs invoke nextest directly).
 
 No single test should dominate a run, since nextest ends only when its slowest test does.
 A test that loops over independent configurations, such as the crash images of each

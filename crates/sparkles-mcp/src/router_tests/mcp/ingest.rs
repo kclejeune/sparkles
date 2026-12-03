@@ -120,7 +120,7 @@ fn code(r: &J) -> String {
 async fn ingest_settings_and_read_tools() {
     let dir = tempfile::tempdir().unwrap();
     let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
     let state = Arc::new(st);
     attach_org(&state);
     let s = Server {
@@ -274,7 +274,7 @@ async fn ingest_settings_and_read_tools() {
 async fn ingest_and_consolidation_prompts() {
     let dir = tempfile::tempdir().unwrap();
     let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
     let state = Arc::new(st);
     attach_org(&state);
     let app = router(state);
@@ -320,7 +320,7 @@ async fn ingest_and_consolidation_prompts() {
 async fn a33_elicitation_for_possible_duplicates() {
     let dir = tempfile::tempdir().unwrap();
     let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
     let state = Arc::new(st);
     attach_org(&state);
     let s = Server {
@@ -401,8 +401,9 @@ async fn a33_elicitation_for_possible_duplicates() {
 #[cfg(feature = "auth")]
 mod auth {
     use super::*;
-    use crate::auth::{Auth, hash_password_with};
+    use crate::auth::Auth;
     use crate::http::router_tests::auth::b;
+    use crate::http::router_tests::auth::hash_password_with;
 
     /// `owner` administers `mem`; `agent-7` has the agent grants of §8.6 for its own
     /// graphs and the notes graphs, on `main` and its proposal branches.
@@ -448,7 +449,7 @@ datasets = {{ mem = "read" }}
         let mut st =
             AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
         st.auth = Some(Arc::new(Auth::open(&config, dir.path()).unwrap().0));
-        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
         let state = Arc::new(st);
         attach_org(&state);
         state.set_phase(crate::obs::Phase::Ready);

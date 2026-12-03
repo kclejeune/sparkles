@@ -239,7 +239,8 @@ pub fn refresh(
     ds: &Arc<Dataset>,
     grant: Option<Arc<sparkles::sparql::pool::PoolGrant>>,
 ) -> Option<Arc<Counts>> {
-    let reg = &crate::ingest::runtime(st).review;
+    let rt = crate::ingest::runtime(st);
+    let reg = &rt.review;
     let gate = reg.gate(&ds.name);
     #[cfg(test)]
     let _held = match gate.try_lock() {
@@ -308,7 +309,8 @@ pub fn current(
 
 /// Refresh every dataset, and forget the datasets that are gone (the maintenance tick).
 pub fn refresh_all(st: &Arc<AppState>) {
-    let reg = &crate::ingest::runtime(st).review;
+    let rt = crate::ingest::runtime(st);
+    let reg = &rt.review;
     let datasets = st.datasets();
     let obsolete: Vec<_> = reg
         .all()
@@ -327,7 +329,8 @@ pub fn refresh_all(st: &Arc<AppState>) {
 }
 
 fn forget_absent(st: &Arc<AppState>, name: &str) {
-    let reg = &crate::ingest::runtime(st).review;
+    let rt = crate::ingest::runtime(st);
+    let reg = &rt.review;
     let gate = reg.gate(name);
     let _held = gate.lock();
     if st.get(name).is_none() {
@@ -340,7 +343,8 @@ fn forget_absent(st: &Arc<AppState>, name: &str) {
 pub fn touch(st: &Arc<AppState>, name: &str) {
     let name = crate::auth::split_branch(name).0.to_string();
     {
-        let mut busy = crate::ingest::runtime(st).review.busy.lock();
+        let rt = crate::ingest::runtime(st);
+        let mut busy = rt.review.busy.lock();
         if let Some(again) = busy.get_mut(&name) {
             *again = true;
             return;
@@ -358,7 +362,8 @@ pub fn touch(st: &Arc<AppState>, name: &str) {
                 } else {
                     forget_absent(&st2, &worker_name);
                 }
-                let mut busy = crate::ingest::runtime(&st2).review.busy.lock();
+                let rt = crate::ingest::runtime(&st2);
+                let mut busy = rt.review.busy.lock();
                 match busy.get_mut(&worker_name) {
                     Some(again) if *again => *again = false,
                     _ => {

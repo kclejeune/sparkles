@@ -24,12 +24,18 @@ pub use sparkles_runtime::{
 /// Re-exports `sparkles_runtime::http` while overriding `router` so intra-crate tests and
 /// `memory_cmd --loc` get the core server router with all MCP/Ask/Explain/Ingest/GraphRAG
 /// routes merged and hooks registered.
+#[cfg(test)]
+pub(crate) mod router_tests;
+
 pub mod http {
     pub use sparkles_runtime::http::*;
 
     pub fn router(state: std::sync::Arc<crate::state::AppState>) -> axum::Router {
         crate::router(state)
     }
+
+    #[cfg(all(test, feature = "auth"))]
+    pub(crate) use crate::router_tests;
 }
 
 use axum::Router;
@@ -39,7 +45,7 @@ use std::sync::Arc;
 /// All HTTP routes provided by `sparkles-mcp` (Ask, Explain, MCP REST/review/streamable-HTTP,
 /// Ingest, Memory maintenance, and GraphRAG).
 pub fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
-    register_hooks();
+    install_hooks(state);
     let app = Router::new()
         .merge(ask::http::routes())
         .merge(explain::http::routes())
@@ -62,26 +68,27 @@ fn render_metrics(st: &AppState, out: &mut String) {
     graphrag::http::metrics(st, out);
 }
 
-/// Function-pointer hooks connecting `sparkles-runtime` observability, branch handlers, and
-/// notifications to `sparkles-mcp`.
+/// Function-pointer hooks connecting `sparkles-runtime` observability, branch handlers,
+/// notifications, and OAuth discovery to `sparkles-mcp`.
 pub fn hooks() -> McpHooks {
     McpHooks {
         render_metrics: Some(render_metrics),
         memory_review_json: Some(mcp::memory::pending::series_json),
         on_branch_change: Some(mcp::memory::pending::touch),
         scratch_expiring: Some(mcp::branches::scratch_expiring_event),
+        mcp_mounted: Some(|st| mcp::http::conf(st).is_some()),
     }
 }
 
-/// Register the `sparkles-mcp` hooks globally on `sparkles-runtime` so every newly created
-/// [`AppState`] receives them automatically.
-pub fn register_hooks() {
-    sparkles_runtime::state::register_mcp_hooks(hooks());
+/// Install the `sparkles-mcp` hooks on a specific [`AppState`] instance.
+pub fn install_hooks(state: &AppState) {
+    state.install_mcp_hooks(hooks());
 }
 
-/// Build the core runtime router with all `sparkles-mcp` routes merged (and hooks registered).
+/// Build the core runtime router with all `sparkles-mcp` routes merged (and hooks installed
+/// on `state`).
 pub fn router(state: Arc<AppState>) -> Router {
-    register_hooks();
+    install_hooks(&state);
     let extra = routes(&state);
     sparkles_runtime::http::router_with_extra(state, extra)
 }
@@ -101,7 +108,6 @@ mod integration_hook_tests {
     /// the same file stay as they are.
     #[tokio::test(flavor = "multi_thread")]
     async fn ingest_settings_share_their_file_with_profiles() {
-        crate::register_hooks();
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("settings.json");
         std::fs::write(
@@ -209,7 +215,6 @@ mod integration_hook_tests {
             #[command(flatten)]
             mcp: crate::mcp::http::ServeArgs,
         }
-        crate::register_hooks();
         let dir = tempfile::tempdir().unwrap();
         let mut st = AppState::new(
             &dir.path().join("data"),
@@ -221,7 +226,7 @@ mod integration_hook_tests {
         crate::settings::server::start(&mut st, None, &Default::default()).unwrap();
         let args = ["serve", "--mcp", "--mcp-allow-update"];
         let conf = Arc::new(Flags::parse_from(args).mcp.conf(&st).unwrap().unwrap());
-        crate::mcp::http::set_conf(&st, Some(conf));
+        crate::mcp::http::set_conf(&st, Some(conf)).unwrap();
         let st = Arc::new(st);
         st.set_phase(crate::obs::Phase::Ready);
         let app = crate::router(st.clone());
@@ -318,5 +323,72 @@ mod integration_hook_tests {
             .unwrap();
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"], "server is read-only", "{v}");
+    }
+
+    #[test]
+    fn mcp_hooks_and_slots_are_instance_bound_typed_and_immutable_after_bind() {
+        let core_only = Arc::new(AppState::standalone(
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+        ));
+        let mcp_state = Arc::new(AppState::standalone(
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+        ));
+
+        // Partial/empty hook install on mcp_state must not prevent full installation later,
+        // and installing hooks on mcp_state must not bleed into core_only.
+        mcp_state.install_mcp_hooks(crate::state::McpHooks::default());
+        assert!(mcp_state.mcp_hooks().render_metrics.is_none());
+        let _app = crate::router(mcp_state.clone());
+        assert!(mcp_state.mcp_hooks().render_metrics.is_some());
+        assert!(mcp_state.mcp_hooks().on_branch_change.is_some());
+        assert!(mcp_state.mcp_hooks().mcp_mounted.is_some());
+        assert!(core_only.mcp_hooks().render_metrics.is_none());
+        assert!(core_only.mcp_hooks().on_branch_change.is_none());
+        assert!(core_only.mcp_hooks().mcp_mounted.is_none());
+
+        // Building the router sealed mcp_state's MCP config slot against later set_conf.
+        let dummy_conf = Arc::new(crate::mcp::http::HttpConf {
+            cfg: crate::mcp::McpConfig::default(),
+            max_sessions: 0,
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            require_auth: false,
+        });
+        assert!(
+            crate::mcp::http::set_conf(&mcp_state, Some(dummy_conf.clone())).is_err(),
+            "set_conf must refuse replacement once a router has sealed the slot"
+        );
+
+        // Once set_conf binds a configuration on a fresh state, a second set_conf is refused.
+        let bound_state = Arc::new(AppState::standalone(
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+        ));
+        crate::mcp::http::set_conf(&bound_state, Some(dummy_conf.clone())).unwrap();
+        assert!(crate::mcp::http::set_conf(&bound_state, Some(dummy_conf)).is_err());
+
+        // An unrelated extension type stored on AppState cannot collide with or panic ingest::runtime.
+        core_only
+            .set_extension_once(Arc::new(42u32))
+            .expect("first u32 extension installs");
+        let rt = crate::ingest::runtime(&core_only);
+        assert!(rt.list("ds").is_empty());
+
+        // Binding an unrelated concrete type into mcp_slot is never treated as a mounted
+        // HttpConf by mcp::http::conf or by the mcp_mounted hook.
+        let wrong_mcp = Arc::new(AppState::standalone(
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+        ));
+        wrong_mcp.bind_mcp_conf(Some(Arc::new(99u64))).unwrap();
+        crate::install_hooks(&wrong_mcp);
+        assert!(crate::mcp::http::conf(&wrong_mcp).is_none());
+        assert!(
+            !wrong_mcp
+                .mcp_hooks()
+                .mcp_mounted
+                .is_some_and(|f| f(&wrong_mcp))
+        );
     }
 }

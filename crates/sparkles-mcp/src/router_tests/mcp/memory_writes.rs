@@ -70,7 +70,7 @@ fn attach_mem(st: &AppState) {
 fn mem_server(flags: &[&str]) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    crate::mcp::http::set_conf(&st, Some(conf(&st, flags)));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, flags))).unwrap();
     let state = Arc::new(st);
     attach_mem(&state);
     let app = router(state.clone());
@@ -628,7 +628,7 @@ async fn a16_tool_listing() {
     let mut st =
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
     st.read_only = true;
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
     let app = router(Arc::new(st));
     let names = tool_names(&app, &[]).await;
     for t in WRITES {
@@ -1214,8 +1214,9 @@ async fn tools_read_and_write_branches() {
 #[cfg(feature = "auth")]
 mod auth {
     use super::*;
-    use crate::auth::{Auth, hash_password_with};
+    use crate::auth::Auth;
     use crate::http::router_tests::auth::b;
+    use crate::http::router_tests::auth::hash_password_with;
 
     /// `owner` administers `mem`; `agent-7` reads it and writes the notes graphs (C17
     /// §14); `tmpl` has the agent grants of C18 §8.6, with `proposals-tmpl-*` for its
@@ -1290,7 +1291,7 @@ endpoints = ["query", "update", "gsp-rw", "info", "branches"]
         let mut st =
             AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
         st.auth = Some(Arc::new(Auth::open(&config, dir.path()).unwrap().0));
-        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
         let state = Arc::new(st);
         attach_mem(&state);
         state.set_phase(crate::obs::Phase::Ready);

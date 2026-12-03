@@ -5,7 +5,8 @@
 //! ontology migration rollback).
 
 use super::*;
-use crate::auth::{Access, Identity, Kind as AuthKind, Principal, Scheme, hash_password_with};
+use crate::auth::{Access, Identity, Kind as AuthKind, Principal, Scheme};
+use crate::http::router_tests::auth::hash_password_with;
 use crate::http::router_tests::auth::{AuthServer, Fixture, b, build, call};
 use crate::mcp::notify::{Change, Watch};
 use crate::mcp::{McpConfig, McpServer};
@@ -13,60 +14,59 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 const MANIFEST_JSON: &str =
-    include_str!("../../../../../../testsuite/memory/agent-memory/manifest.json");
+    include_str!("../../../../../testsuite/memory/agent-memory/manifest.json");
 const REPLAY_JSON: &str =
-    include_str!("../../../../../../testsuite/memory/agent-memory/data/replay-fixture.json");
+    include_str!("../../../../../testsuite/memory/agent-memory/data/replay-fixture.json");
 const V1_ONTOLOGY: &str =
-    include_str!("../../../../../../testsuite/memory/agent-memory/ontology/v1/ops-memory.ttl");
+    include_str!("../../../../../testsuite/memory/agent-memory/ontology/v1/ops-memory.ttl");
 const V1_SHAPES: &str =
-    include_str!("../../../../../../testsuite/memory/agent-memory/ontology/v1/shapes.ttl");
+    include_str!("../../../../../testsuite/memory/agent-memory/ontology/v1/shapes.ttl");
 const V2_ONTOLOGY: &str =
-    include_str!("../../../../../../testsuite/memory/agent-memory/ontology/v2/ops-memory.ttl");
+    include_str!("../../../../../testsuite/memory/agent-memory/ontology/v2/ops-memory.ttl");
 const V2_SHAPES: &str =
-    include_str!("../../../../../../testsuite/memory/agent-memory/ontology/v2/shapes.ttl");
+    include_str!("../../../../../testsuite/memory/agent-memory/ontology/v2/shapes.ttl");
 const ENTITIES_TTL: &str =
-    include_str!("../../../../../../testsuite/memory/agent-memory/data/entities.ttl");
+    include_str!("../../../../../testsuite/memory/agent-memory/data/entities.ttl");
 const CLAIMS_TRIG: &str =
-    include_str!("../../../../../../testsuite/memory/agent-memory/data/claims-dataset.trig");
+    include_str!("../../../../../testsuite/memory/agent-memory/data/claims-dataset.trig");
 const FAILING_CANDIDATE: &str =
-    include_str!("../../../../../../testsuite/memory/agent-memory/migration/failing-candidate.ttl");
+    include_str!("../../../../../testsuite/memory/agent-memory/migration/failing-candidate.ttl");
 const REMEDIATION_PATCH: &str =
-    include_str!("../../../../../../testsuite/memory/agent-memory/migration/remediation-patch.ttl");
-const HANDOVER_TEXT: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/data/sources/handover-2026-01.txt"
-);
+    include_str!("../../../../../testsuite/memory/agent-memory/migration/remediation-patch.ttl");
+const HANDOVER_TEXT: &str =
+    include_str!("../../../../../testsuite/memory/agent-memory/data/sources/handover-2026-01.txt");
 const RUNBOOK_JSON: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/data/sources/runbook-audit-2026-03.json"
+    "../../../../../testsuite/memory/agent-memory/data/sources/runbook-audit-2026-03.json"
 );
 const Q01: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/queries/Q01-memory-accepted-retrieval.rq"
+    "../../../../../testsuite/memory/agent-memory/queries/Q01-memory-accepted-retrieval.rq"
 );
 const Q02: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/queries/Q02-temporal-point-in-time.rq"
+    "../../../../../testsuite/memory/agent-memory/queries/Q02-temporal-point-in-time.rq"
 );
 const Q03: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/queries/Q03-temporal-interval-overlap.rq"
+    "../../../../../testsuite/memory/agent-memory/queries/Q03-temporal-interval-overlap.rq"
 );
 const Q04: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/queries/Q04-citation-and-lineage-accuracy.rq"
+    "../../../../../testsuite/memory/agent-memory/queries/Q04-citation-and-lineage-accuracy.rq"
 );
 const Q05: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/queries/Q05-conflict-and-lifecycle-audit.rq"
+    "../../../../../testsuite/memory/agent-memory/queries/Q05-conflict-and-lifecycle-audit.rq"
 );
 const Q06: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/queries/Q06-auth-hidden-vs-missing.rq"
+    "../../../../../testsuite/memory/agent-memory/queries/Q06-auth-hidden-vs-missing.rq"
 );
 const EXP_Q01: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/expected/Q01-memory-accepted-retrieval.json"
+    "../../../../../testsuite/memory/agent-memory/expected/Q01-memory-accepted-retrieval.json"
 );
 const EXP_Q04: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/expected/Q04-citation-and-lineage-accuracy.json"
+    "../../../../../testsuite/memory/agent-memory/expected/Q04-citation-and-lineage-accuracy.json"
 );
 const EXP_Q05: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/expected/Q05-conflict-and-lifecycle-audit.json"
+    "../../../../../testsuite/memory/agent-memory/expected/Q05-conflict-and-lifecycle-audit.json"
 );
 const EXP_Q06: &str = include_str!(
-    "../../../../../../testsuite/memory/agent-memory/expected/Q06-auth-hidden-vs-missing.json"
+    "../../../../../testsuite/memory/agent-memory/expected/Q06-auth-hidden-vs-missing.json"
 );
 
 const DS: &str = "ops-memory-demo";
@@ -4110,7 +4110,7 @@ async fn demo21_r3_p2_4_pinned_fingerprint_survives_interleaved_writer_and_histo
         ..Default::default()
     };
     let st = AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap();
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
     let state = Arc::new(st);
     let ds = state.attach("pin", DbType::Persistent, None).unwrap();
     sparkles::sparql::update::update(
@@ -4561,7 +4561,7 @@ fn demo21_r3_p3_2_recipient_schema_matches_runtime_validator() {
         regex::Regex::new(&out).expect("translated schema pattern must compile")
     }
 
-    let spec = crate::openapi::build("test");
+    let spec = sparkles_runtime::openapi::build("test");
     let openapi_pats = [
         &spec["components"]["schemas"]["BranchPatch"]["properties"]["sharedWith"],
         &spec["components"]["schemas"]["Branch"]["properties"]["scratch"]["properties"]["sharedWith"],
@@ -4664,7 +4664,7 @@ fn demo21_r3_p3_2_recipient_schema_matches_runtime_validator() {
 async fn demo21_r4_p2_1_stored_ask_watch_uses_materialized_inference_overlay() {
     let dir = tempfile::tempdir().unwrap();
     let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
     let state = Arc::new(st);
     let ds = state.attach("infwatch", DbType::Persistent, None).unwrap();
     let app = crate::http::router(state.clone());
@@ -4938,7 +4938,7 @@ fn demo21_r4_p3_1_long_role_queue_names_keep_12_hex_digits() {
 async fn demo21_r5_p2_3_stored_query_watch_detects_reasoning_change_at_same_head() {
     let dir = tempfile::tempdir().unwrap();
     let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
     let state = Arc::new(st);
     let ds = state.attach("r5cfg", DbType::Persistent, None).unwrap();
     let app = crate::http::router(state.clone());
@@ -5496,7 +5496,7 @@ async fn demo21_r6_p1_1_stored_query_poll_does_not_deadlock_concurrent_reasoning
 
     let dir = tempfile::tempdir().unwrap();
     let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
     let state = Arc::new(st);
     let ds = state.attach("r6deadlock", DbType::Memory, None).unwrap();
     let app = crate::http::router(state.clone());
@@ -5623,7 +5623,7 @@ async fn demo21_r6_p2_1_stored_query_watch_rejects_aba_config_race() {
         let dir = tempfile::tempdir().unwrap();
         let st =
             AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
         let state = Arc::new(st);
         let ds = state.attach("r6aba_agg", DbType::Memory, None).unwrap();
         let app = crate::http::router(state.clone());
@@ -5724,7 +5724,7 @@ async fn demo21_r6_p2_1_stored_query_watch_rejects_aba_config_race() {
         let dir = tempfile::tempdir().unwrap();
         let st =
             AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
         let state = Arc::new(st);
         let ds = state.attach("r6aba_dem", DbType::Memory, None).unwrap();
         let app = crate::http::router(state.clone());
@@ -5845,7 +5845,7 @@ async fn demo21_r7_p2_1_stored_query_watch_detects_double_rdfs_replacement_at_sa
 
     let dir = tempfile::tempdir().unwrap();
     let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"]))).unwrap();
     let state = Arc::new(st);
     let ds = state.attach("r7rdfs", DbType::Memory, None).unwrap();
     let app = crate::http::router(state.clone());

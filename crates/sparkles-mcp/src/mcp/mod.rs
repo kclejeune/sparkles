@@ -497,7 +497,7 @@ impl McpServer {
         tasks: tasks::Tasks,
         deadline: Option<Instant>,
     ) -> McpServer {
-        crate::register_hooks();
+        crate::install_hooks(&state);
         let read_only = state.read_only;
         let tools = schemas::tools(&cfg)
             .into_iter()

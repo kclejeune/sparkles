@@ -218,7 +218,7 @@ impl Stream {
                 && !e.positioned()
                 && matches!(e, LiveEvent::Diff { .. } | LiveEvent::Value { .. })
             {
-                #[cfg(all(any(test, feature = "test-hooks"), feature = "auth"))]
+                #[cfg(all(test, feature = "auth"))]
                 if let Some(a) = &self.st.auth {
                     a.run_hook(|h| &mut h.coalescing);
                 }

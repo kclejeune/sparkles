@@ -536,7 +536,7 @@ async fn select_branch(
         }
     }
     req.extensions_mut().insert(SelectedBranch(branch.clone()));
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     let response_gate = req
         .extensions()
         .get::<super::algo::probe::Probe>()
@@ -548,7 +548,7 @@ async fn select_branch(
             (response, source)
         })
         .await;
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     if let Some(gate) = response_gate {
         tokio::task::spawn_blocking(move || {
             let _completion = super::algo::probe::Completion(gate.clone());
@@ -1001,7 +1001,7 @@ pub async fn gate_runs(
         .transpose()?;
     let (cancel, _guard) = cancel_on_drop();
     let deadline = Some(std::time::Instant::now() + st.default_timeout);
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     let probe = super::algo::probe::current();
     let body = blocking(move || {
         let b = ds.store.branch(&branch)?;
@@ -1034,7 +1034,7 @@ pub async fn gate_runs(
         envelope.insert("next".into(), page.next.map_or(J::Null, J::from));
         let body = serde_json::to_vec(&J::Object(envelope))
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         if let Some(hook) = &probe.runs_page_ready {
             hook(&body, deadline, &cancel);
         }

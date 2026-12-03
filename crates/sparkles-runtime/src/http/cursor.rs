@@ -414,7 +414,7 @@ fn finish_serialized_response(
 /// Explicit `execution=streaming`: opens and writes the cursor in one blocking-pool task
 /// so client disconnect cancels it while avoiding the two middle thread hops (item 534).
 pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     route_stats::note_pool_streaming();
     let Request {
         timeouts,
@@ -660,7 +660,7 @@ pub(super) async fn run_auto_pool(
                 }
                 Ok(Ran::Cursor(cursor)) => {
                     let cursor = *cursor;
-                    #[cfg(any(test, feature = "test-hooks"))]
+                    #[cfg(test)]
                     route_stats::note_pool_auto(quick_key);
                     let derived = cursor.reasoning();
                     let algorithmic = cursor.uses_algorithms();
@@ -835,7 +835,7 @@ pub(super) async fn run_in_place(ds: Arc<Dataset>, req: AutoRequest<'_>) -> ApiR
     run_in_place_mode(ds, req, ExecutionMode::Auto).await
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub async fn run_in_place_with_mode(
     ds: Arc<Dataset>,
     req: AutoRequest<'_>,
@@ -873,7 +873,7 @@ async fn run_in_place_mode(
     let send = params.get("send").and_then(|s| s.parse::<usize>().ok());
     let failed_plan_flag = format == SolutionsFormat::Sparkles;
     let dataset_id = ds.store.dataset_id().to_string();
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     let threshold = {
         let probe = super::algo::probe::current();
         if probe.producer.is_some() || probe.queued_producer.is_some() {
@@ -882,7 +882,7 @@ async fn run_in_place_mode(
             stream::STREAM_AFTER
         }
     };
-    #[cfg(not(any(test, feature = "test-hooks")))]
+    #[cfg(not(test))]
     let threshold = stream::STREAM_AFTER;
 
     let run_ds = ds.clone();
@@ -1160,7 +1160,7 @@ async fn run_in_place_mode(
             stats,
             serialize_ms,
         } => {
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             route_stats::note_in_place_whole(quick_key);
             if meta.algorithmic || body.len() > stream::STREAM_AFTER {
                 QUICK.record(quick_key, f64::INFINITY);
@@ -1263,7 +1263,7 @@ async fn run_in_place_mode(
             meta,
             began,
         } => {
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             route_stats::note_in_place_handoff(quick_key);
             let completed: Arc<parking_lot::Mutex<Option<CursorStats>>> = Default::default();
             let stats_slot = completed.clone();
@@ -1518,7 +1518,7 @@ impl Stream for CancelBody {
 /// Test-only counters of which cursor route handled a request (keyed by quick-query key
 /// or global total), so router tests can assert in-place whole, in-place hand-off, and
 /// pool-routed execution deterministically under parallel test runs.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub mod route_stats {
     use parking_lot::Mutex;
     use std::collections::HashMap;

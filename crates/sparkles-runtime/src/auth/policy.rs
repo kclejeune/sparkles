@@ -690,11 +690,11 @@ pub struct VerifiedLogin {
 }
 
 /// A test interleaving run inside authentication.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub type TestHook = Box<dyn FnMut(&Auth) + Send>;
 
 /// Points inside authentication where tests interleave other work.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 #[derive(Default)]
 pub struct TestHooks {
     /// after a stored token or session record was copied, before it is used
@@ -746,11 +746,11 @@ pub struct Auth {
     /// seconds added to the clock (tests)
     clock_offset: AtomicI64,
     /// The fixed wall-clock sample for tests that advance time explicitly.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     frozen_clock: std::sync::OnceLock<i64>,
     untrusted_warned: Mutex<Option<Instant>>,
     /// interleavings that tests run inside authentication
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub hooks: Mutex<TestHooks>,
 }
 
@@ -808,10 +808,10 @@ impl Auth {
             cli: super::grants::CliGrants::open(dir.join("device-grants.json"), now)?,
             metrics: AuthMetrics::default(),
             clock_offset: AtomicI64::new(0),
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             frozen_clock: std::sync::OnceLock::new(),
             untrusted_warned: Mutex::new(None),
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(test)]
             hooks: Mutex::new(TestHooks::default()),
         })
     }
@@ -838,7 +838,7 @@ impl Auth {
 
     /// Unix seconds (with the test clock offset).
     pub fn now(&self) -> i64 {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         if let Some(&now) = self.frozen_clock.get() {
             return now + self.clock_offset.load(Ordering::Relaxed);
         }
@@ -855,7 +855,7 @@ impl Auth {
     }
 
     /// Take every verification permit (tests: verifications queue until it is dropped).
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn hold_verifications(&self) -> tokio::sync::SemaphorePermit<'_> {
         let a = &self.argon;
         a.permits.try_acquire_many(a.size as u32).unwrap()
@@ -863,13 +863,13 @@ impl Auth {
 
     /// Hold an authority update open (tests: every authentication observes a change
     /// in progress until it is dropped).
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn hold_authority_update(&self) -> sparkles::access::authority::AuthorityUpdate<'_> {
         self.authority.begin_update()
     }
 
     /// Run a test hook, outside the hooks' own lock.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn run_hook(&self, pick: fn(&mut TestHooks) -> &mut Option<TestHook>) {
         let taken = pick(&mut self.hooks.lock()).take();
         if let Some(mut hook) = taken {
@@ -883,25 +883,25 @@ impl Auth {
     }
 
     /// Password verifications that may wait for a permit.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn verification_queue(&self) -> (usize, usize) {
         (self.argon.size, self.argon.size * QUEUE_PER_PERMIT)
     }
 
     /// Password verifications one client network may have running and waiting.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn verifications_per_client(&self) -> usize {
         self.argon.per_client
     }
 
     /// Freeze the wall-clock sample so only explicit advances move the clock (tests).
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn freeze_clock(&self) {
         self.frozen_clock.get_or_init(store::unix_now);
     }
 
     /// Move the clock forward (tests).
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub fn advance(&self, secs: i64) {
         self.clock_offset.fetch_add(secs, Ordering::Relaxed);
     }
@@ -1263,7 +1263,7 @@ impl Auth {
             .tokens
             .by_digest(&digest)
             .ok_or(err(Failure::Invalid))?;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         self.run_hook(|h| &mut h.after_lookup);
         if rec.expires_at() <= now {
             return Err(err(Failure::Expired));
@@ -1514,7 +1514,7 @@ impl Auth {
         let digest = crypto::sha256(raw.as_bytes());
         let now = self.now();
         let s = self.sessions.get(&digest, now, policy.session_idle)?;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         self.run_hook(|h| &mut h.after_lookup);
         let mut info = PrincipalInfo {
             owner: Some(s.principal.clone()),
@@ -1651,7 +1651,7 @@ impl Auth {
 
     /// Check a password for a UI login (no cache; one verification, charged to the
     /// address as a failure before it starts).
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub async fn check_password(
         &self,
         user: &str,
@@ -1780,7 +1780,7 @@ impl Auth {
         let ok = tokio::task::spawn_blocking(move || verify_password(password.as_bytes(), &phc))
             .await
             .unwrap_or(false);
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         self.run_hook(|h| &mut h.after_verify);
         Ok(if ok { principal } else { None })
     }

@@ -169,7 +169,8 @@ fn needing(
 }
 
 /// The conversion in this process, as the child or the worker thread runs it.
-pub(super) fn inspect(
+#[doc(hidden)]
+pub fn inspect(
     bytes: &[u8],
     allow_partial: bool,
     rt: &Arc<PdfRuntime>,

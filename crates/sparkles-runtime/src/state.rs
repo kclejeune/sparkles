@@ -118,7 +118,7 @@ impl GspDirectNaming {
     }
 
     /// Direct naming on every dataset that no entry names, with read and write.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn everywhere() -> GspDirectNaming {
         GspDirectNaming {
             all: Some(DirectMode::ReadWrite),
@@ -424,14 +424,11 @@ impl Drop for Creating<'_> {
 
 /// Counts a store swap in progress on [`AppState`] until dropped, and reconciles
 /// the replaced store's `$other` metrics ledger when used by an in-place restore.
-#[cfg_attr(not(feature = "backup"), allow(dead_code))]
 pub struct Swapping<'a> {
     st: &'a AppState,
-    #[cfg(feature = "backup")]
     pending: Option<(u64, u64)>,
 }
 
-#[cfg(feature = "backup")]
 impl Swapping<'_> {
     pub fn observe_close(&mut self, name: &str, id: u64, store: &sparkles::store::Store) {
         if self.pending.is_some_and(|(old, _)| old == id) {
@@ -446,7 +443,6 @@ impl Swapping<'_> {
 
 impl Drop for Swapping<'_> {
     fn drop(&mut self) {
-        #[cfg(feature = "backup")]
         if let Some((old_id, token)) = self.pending.take() {
             self.st.metrics.cancel_leaving(old_id, token);
         }
@@ -628,11 +624,11 @@ pub struct AppState {
     /// `POST /$/format` (`serve --format-*`)
     #[cfg(feature = "fmt")]
     pub format: FormatConf,
-    /// the MCP endpoint `/$/mcp` (`serve --mcp`); opaque `sparkles_mcp::mcp::http::HttpConf`
+    /// the MCP endpoint `/$/mcp` (`serve --mcp`); private type-checked slot bound once per instance
     #[cfg(feature = "mcp")]
-    pub mcp_slot: parking_lot::RwLock<Option<Arc<dyn std::any::Any + Send + Sync>>>,
-    /// function-pointer hooks registered by `sparkles-mcp` when the `mcp` feature is active
-    pub mcp_hooks: McpHooks,
+    mcp_slot: parking_lot::RwLock<McpSlot>,
+    /// instance-owned function-pointer hooks installed by `sparkles-mcp` on this [`AppState`]
+    mcp_hooks: parking_lot::RwLock<McpHooks>,
     /// the C18 files of in-memory datasets (`assist`)
     pub volatile: crate::assist::Volatile,
     /// the model providers and role lists (`serve --model-config`, spec C18 §3.4),
@@ -657,54 +653,158 @@ pub struct AppState {
     /// active Ontology Workbench co-editing presence rooms and live SSE streams (spec U12, item 629)
     #[cfg(feature = "ontology")]
     pub coedit: Arc<crate::http::ontology::coedit::CoeditHub>,
-    /// ingestion tasks and the PDF workers (`sparkles_mcp::ingest::Runtime`, spec C18 Phase 4)
+    /// private type-safe per-`TypeId` extension map (e.g. `sparkles_mcp::ingest::Runtime`)
     #[cfg(feature = "mcp")]
-    pub ingest_slot: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
+    extensions: parking_lot::RwLock<
+        std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
+    >,
     /// serializes in-place restore reservations with automatic GraphRAG task admission
     /// and private-check preparation entry
-    #[cfg(any(feature = "backup", feature = "mcp"))]
     pub restore_admission: Mutex<()>,
+}
+
+/// Private per-instance MCP endpoint configuration slot. Once bound (by [`AppState::bind_mcp_conf`]
+/// or sealed when a router mounts `/$/mcp` via [`AppState::seal_mcp_conf`]), replacements are
+/// refused so an endpoint's captured shutdown token stays consistent for the router's lifetime.
+#[cfg(feature = "mcp")]
+#[derive(Default)]
+struct McpSlot {
+    conf: Option<(std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>)>,
+    bound: bool,
 }
 
 /// Callback type for notifying about expiring scratch branches.
 pub type ScratchExpiringHook =
     fn(&Arc<AppState>, &str, chrono::DateTime<chrono::Utc>) -> Option<crate::notify::Raised>;
 
-/// Plain function-pointer hooks registered once by `sparkles-mcp` so core runtime
-/// observability, branch handlers, and notifications can invoke MCP/GraphRAG/Ingest
-/// callbacks without creating a cyclic dependency.
+/// Plain function-pointer hooks installed per [`AppState`] instance by `sparkles-mcp` so
+/// core runtime observability, branch handlers, notifications, and OAuth discovery can
+/// invoke MCP/GraphRAG/Ingest callbacks without creating a cyclic dependency or global state.
 #[derive(Clone, Copy, Default)]
 pub struct McpHooks {
     pub render_metrics: Option<fn(&AppState, &mut String)>,
     pub memory_review_json: Option<fn(&AppState) -> serde_json::Value>,
     pub on_branch_change: Option<fn(&Arc<AppState>, &str)>,
     pub scratch_expiring: Option<ScratchExpiringHook>,
-}
-
-static DEFAULT_MCP_HOOKS: std::sync::OnceLock<McpHooks> = std::sync::OnceLock::new();
-
-/// Register the process-wide default [`McpHooks`] installed on every newly created [`AppState`].
-pub fn register_mcp_hooks(hooks: McpHooks) {
-    let _ = DEFAULT_MCP_HOOKS.set(hooks);
-}
-
-/// The registered process-wide [`McpHooks`], or empty hooks when `sparkles-mcp` is not active.
-pub fn default_mcp_hooks() -> McpHooks {
-    DEFAULT_MCP_HOOKS.get().copied().unwrap_or_default()
+    pub mcp_mounted: Option<fn(&AppState) -> bool>,
 }
 
 impl AppState {
-    /// Active [`McpHooks`] for this server: explicit per-instance hooks fall back to the
-    /// process-wide defaults registered by `sparkles-mcp`, so hooks registered after
-    /// `AppState::new` take effect immediately.
-    pub fn mcp_hooks(&self) -> McpHooks {
-        let d = default_mcp_hooks();
-        McpHooks {
-            render_metrics: self.mcp_hooks.render_metrics.or(d.render_metrics),
-            memory_review_json: self.mcp_hooks.memory_review_json.or(d.memory_review_json),
-            on_branch_change: self.mcp_hooks.on_branch_change.or(d.on_branch_change),
-            scratch_expiring: self.mcp_hooks.scratch_expiring.or(d.scratch_expiring),
+    /// Install [`McpHooks`] on this [`AppState`] instance only. Non-`None` handlers in
+    /// `hooks` populate or update this instance's hook table without affecting any other
+    /// [`AppState`] in the process, and an earlier partial or empty installation never
+    /// prevents a later call from supplying the remaining handlers.
+    pub fn install_mcp_hooks(&self, hooks: McpHooks) {
+        let mut slot = self.mcp_hooks.write();
+        if hooks.render_metrics.is_some() {
+            slot.render_metrics = hooks.render_metrics;
         }
+        if hooks.memory_review_json.is_some() {
+            slot.memory_review_json = hooks.memory_review_json;
+        }
+        if hooks.on_branch_change.is_some() {
+            slot.on_branch_change = hooks.on_branch_change;
+        }
+        if hooks.scratch_expiring.is_some() {
+            slot.scratch_expiring = hooks.scratch_expiring;
+        }
+        if hooks.mcp_mounted.is_some() {
+            slot.mcp_mounted = hooks.mcp_mounted;
+        }
+    }
+
+    /// Active [`McpHooks`] installed on this [`AppState`] instance.
+    pub fn mcp_hooks(&self) -> McpHooks {
+        *self.mcp_hooks.read()
+    }
+
+    /// Bind the MCP HTTP endpoint configuration once for this [`AppState`].
+    /// Refuses replacement once bound or once a router has sealed the slot.
+    #[cfg(feature = "mcp")]
+    pub fn bind_mcp_conf<T: Send + Sync + 'static>(&self, conf: Option<Arc<T>>) -> Result<()> {
+        let mut slot = self.mcp_slot.write();
+        if slot.bound {
+            anyhow::bail!("MCP endpoint configuration is already bound on this AppState");
+        }
+        slot.conf = conf.map(|c| {
+            (
+                std::any::TypeId::of::<T>(),
+                c as Arc<dyn std::any::Any + Send + Sync>,
+            )
+        });
+        slot.bound = true;
+        Ok(())
+    }
+
+    /// Seal the MCP endpoint slot when mounting `/$/mcp` on a router and return the bound
+    /// configuration if its concrete type matches `T`.
+    #[cfg(feature = "mcp")]
+    pub fn seal_mcp_conf<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let mut slot = self.mcp_slot.write();
+        slot.bound = true;
+        slot.conf
+            .as_ref()
+            .filter(|(tid, _)| *tid == std::any::TypeId::of::<T>())
+            .and_then(|(_, v)| v.clone().downcast::<T>().ok())
+    }
+
+    /// Read the bound MCP endpoint configuration if its concrete type matches `T`.
+    #[cfg(feature = "mcp")]
+    pub fn mcp_conf<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let slot = self.mcp_slot.read();
+        slot.conf
+            .as_ref()
+            .filter(|(tid, _)| *tid == std::any::TypeId::of::<T>())
+            .and_then(|(_, v)| v.clone().downcast::<T>().ok())
+    }
+
+    /// Return the per-instance extension of concrete type `T`, lazily initializing it
+    /// with `init` on first access. Keyed by `TypeId::of::<T>()`, so unrelated types
+    /// stored on the same [`AppState`] cannot collide or panic on downcast.
+    #[cfg(feature = "mcp")]
+    pub fn get_or_init_extension<T: Send + Sync + 'static>(
+        &self,
+        init: impl FnOnce() -> Arc<T>,
+    ) -> Arc<T> {
+        let tid = std::any::TypeId::of::<T>();
+        if let Some(existing) = self.extensions.read().get(&tid).cloned()
+            && let Ok(typed) = existing.downcast::<T>()
+        {
+            return typed;
+        }
+        let mut map = self.extensions.write();
+        if let Some(existing) = map.get(&tid).cloned()
+            && let Ok(typed) = existing.downcast::<T>()
+        {
+            return typed;
+        }
+        let val = init();
+        map.insert(tid, val.clone() as Arc<dyn std::any::Any + Send + Sync>);
+        val
+    }
+
+    /// Install a per-instance extension of concrete type `T` during unshared startup.
+    #[cfg(feature = "mcp")]
+    pub fn set_extension_mut<T: Send + Sync + 'static>(&mut self, value: Arc<T>) {
+        self.extensions.get_mut().insert(
+            std::any::TypeId::of::<T>(),
+            value as Arc<dyn std::any::Any + Send + Sync>,
+        );
+    }
+
+    /// Install a per-instance extension of concrete type `T` if not already present.
+    #[cfg(feature = "mcp")]
+    pub fn set_extension_once<T: Send + Sync + 'static>(
+        &self,
+        value: Arc<T>,
+    ) -> std::result::Result<(), Arc<T>> {
+        let tid = std::any::TypeId::of::<T>();
+        let mut map = self.extensions.write();
+        if map.contains_key(&tid) {
+            return Err(value);
+        }
+        map.insert(tid, value as Arc<dyn std::any::Any + Send + Sync>);
+        Ok(())
     }
 }
 
@@ -1024,8 +1124,8 @@ impl AppState {
             #[cfg(feature = "fmt")]
             format: FormatConf::default(),
             #[cfg(feature = "mcp")]
-            mcp_slot: parking_lot::RwLock::new(None),
-            mcp_hooks: default_mcp_hooks(),
+            mcp_slot: parking_lot::RwLock::new(McpSlot::default()),
+            mcp_hooks: parking_lot::RwLock::new(McpHooks::default()),
             volatile: Default::default(),
             models: Default::default(),
             local_models: None,
@@ -1037,10 +1137,9 @@ impl AppState {
             #[cfg(feature = "ontology")]
             coedit: Arc::new(crate::http::ontology::coedit::CoeditHub::default()),
             #[cfg(feature = "mcp")]
-            ingest_slot: std::sync::OnceLock::new(),
+            extensions: parking_lot::RwLock::new(std::collections::HashMap::new()),
             #[cfg(all(test, feature = "ontology"))]
             pattern_test_limits: Mutex::new(None),
-            #[cfg(any(feature = "backup", feature = "mcp"))]
             restore_admission: Mutex::new(()),
         }
     }
@@ -1110,8 +1209,8 @@ impl AppState {
             #[cfg(feature = "fmt")]
             format: FormatConf::default(),
             #[cfg(feature = "mcp")]
-            mcp_slot: parking_lot::RwLock::new(None),
-            mcp_hooks: default_mcp_hooks(),
+            mcp_slot: parking_lot::RwLock::new(McpSlot::default()),
+            mcp_hooks: parking_lot::RwLock::new(McpHooks::default()),
             volatile: Default::default(),
             models: Default::default(),
             local_models: None,
@@ -1123,8 +1222,7 @@ impl AppState {
             #[cfg(feature = "ontology")]
             coedit: Arc::new(crate::http::ontology::coedit::CoeditHub::default()),
             #[cfg(feature = "mcp")]
-            ingest_slot: std::sync::OnceLock::new(),
-            #[cfg(any(feature = "backup", feature = "mcp"))]
+            extensions: parking_lot::RwLock::new(std::collections::HashMap::new()),
             restore_admission: Mutex::new(()),
             rate_limit: None,
             auth: None,
@@ -1332,7 +1430,7 @@ impl AppState {
         if let Some(ds) = self.get(name) {
             return Lookup::Open(ds);
         }
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(test)]
         crate::startup::lookup_hook(name);
         if let Some(u) = self.unavailable(name) {
             return Lookup::Unavailable(u);
@@ -1526,9 +1624,7 @@ impl AppState {
         self.wrap_and_cache(&mut routing, name, kind, dataset, false)
     }
 
-    /// Startup attaches its datasets with [`attach_expected`](Self::attach_expected),
-    /// so outside the tests only `sparkles ingest` (with `mcp`) attaches this way.
-    #[cfg(any(test, feature = "mcp"))]
+    /// Attach an existing or in-memory dataset directly to this [`AppState`].
     pub fn attach(&self, name: &str, kind: DbType, loc: Option<&Path>) -> Result<Arc<Dataset>> {
         let source = match kind {
             DbType::Memory => sparkles::catalog::Attach::Memory,
@@ -1591,20 +1687,17 @@ impl AppState {
 
     /// Count a swap of a dataset's store, such as an in-place restore, until the guard
     /// drops, so that [`Self::any_leaving`] and [`Self::lifecycle`] tell of it.
-    #[cfg_attr(not(all(test, feature = "backup")), allow(dead_code))]
     pub fn swapping(&self) -> Swapping<'_> {
         self.swapping.fetch_add(1, Ordering::SeqCst);
         self.lifecycle.fetch_add(1, Ordering::SeqCst);
         Swapping {
             st: self,
-            #[cfg(feature = "backup")]
             pending: None,
         }
     }
 
     /// Detach routing for an in-place store swap and hold the predecessor store's `$other`
     /// counters as pending until the catalog closes the opening or the swap refuses it.
-    #[cfg(feature = "backup")]
     pub fn begin_swap(&self, name: &str) -> Swapping<'_> {
         let mut swapping = self.swapping();
         let cached = self.routing.lock().remove(name);
@@ -1816,7 +1909,7 @@ impl AppState {
                     self.replication.clear_startup_fence(name);
                     leaving.disarm_metrics();
                     drop(leaving);
-                    #[cfg(all(any(test, feature = "test-hooks"), feature = "mcp"))]
+                    #[cfg(all(any(test, feature = "failpoints"), feature = "mcp"))]
                     test_hooks::fire_delete_after_leave_hook(name);
                     self.volatile.forget(identity);
                     #[cfg(feature = "mcp")]
@@ -1985,7 +2078,7 @@ impl AppState {
         drop(leaving);
         #[cfg(feature = "mcp")]
         if let Some(dataset_id) = dataset_id {
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(any(test, feature = "failpoints"))]
             test_hooks::fire_rename_after_catalog_hook(from, to);
             self.graphrag.rename(from, dataset_id);
         }
@@ -2003,17 +2096,13 @@ impl AppState {
 
     /// Reserve `name` for an in-place restore, serialized against automatic GraphRAG
     /// task admission and private-check preparation entry.
-    #[cfg(any(
-        feature = "backup",
-        all(any(test, feature = "test-hooks"), feature = "mcp")
-    ))]
     pub fn reserve_restore(
         &self,
         name: &str,
         task: &str,
     ) -> std::result::Result<Reservation, sparkles::Error> {
         let _guard = self.restore_admission.lock();
-        #[cfg(all(any(test, feature = "test-hooks"), feature = "mcp"))]
+        #[cfg(all(any(test, feature = "failpoints"), feature = "mcp"))]
         test_hooks::fire_reserve_restore_hook(name);
         let r = self
             .catalog
@@ -2395,7 +2484,7 @@ impl TaskQueue {
     }
 
     /// Tasks running now and waiting.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn counts(&self) -> (usize, usize) {
         let q = self.inner.lock();
         (q.running, q.queued.len())
@@ -2471,7 +2560,7 @@ impl TaskHandle {
     }
 
     /// Whether a cancel request came in.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
@@ -2529,8 +2618,8 @@ fn wait_until(end: Instant, mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// Internal test-only thread-local hooks exposed to `sparkles-mcp` dev-dependencies.
-#[cfg(all(any(test, feature = "test-hooks"), feature = "mcp"))]
+/// Internal failpoint thread-local hooks exposed to `sparkles-mcp` dev-dependencies.
+#[cfg(all(any(test, feature = "failpoints"), feature = "mcp"))]
 #[doc(hidden)]
 pub mod test_hooks {
     type DeleteAfterLeaveHook = Box<dyn FnMut(&str)>;

@@ -999,7 +999,7 @@ impl Settings {
     /// The settings of `serve --settings FILE`, checked against `models`; a file that
     /// does not read or check fails the start.
     /// (`serve` reads it with [`server::start`], which also reads the models.)
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn load(path: &Path, models: Option<&Models>) -> anyhow::Result<Settings> {
         let d = read_file(path, Providers::Checked(models))?;
         let s = Settings {
@@ -1035,7 +1035,7 @@ impl Settings {
         self.declared.store(d);
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn replace_declared_for_test(&self, d: Arc<Declared>) {
         self.replace_declared(d);
     }

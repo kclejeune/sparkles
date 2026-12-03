@@ -169,11 +169,11 @@ overflow-checks = true
 opt-level = 2
 debug = false
 
-# A debug test build compiles `sparkles_server` twice (once for the ordinary library linked
-# by the thin `sparkles` binary and once for its `cfg(test)` unit-test harness). Compiling
-# both at opt-level = 1 adds ~12 minutes on 4 cores and pushes CI's Build tests step past
-# its 38-minute limit. Keep sparkles-server at opt-level = 0 while all other workspace
-# crates (including sparkles-core, sparkles-owl and sparkles-reasoner) build at opt-level = 1.
+# Keep the split server crates (`sparkles-server`, `sparkles-runtime`, `sparkles-mcp`,
+# `sparkles-openapi`, `sparkles-lsp`) at opt-level = 0 so debug test builds of their
+# ordinary libraries and `cfg(test)` harnesses stay fast within CI's Build tests budget,
+# while engine crates (including sparkles-core, sparkles-owl and sparkles-reasoner) build
+# at opt-level = 1.
 [profile.dev.package.sparkles-server]
 opt-level = 0
 

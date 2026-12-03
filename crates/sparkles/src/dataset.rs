@@ -840,7 +840,6 @@ impl Dataset {
         collect(&self.inner, until, &mut out).then_some(out)
     }
 
-    #[cfg(feature = "backup")]
     pub(crate) fn in_use_without_self(&self) -> bool {
         Arc::strong_count(&self.inner) > 2 || self.branches_in_use()
     }

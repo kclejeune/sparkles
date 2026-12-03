@@ -1023,7 +1023,7 @@ pub fn ask_access(
 /// The access record of an ask over `snap`, the state its answer read (`None` when
 /// that state cannot be opened, which keeps no footprint), read through `view`
 /// (`None`: unrestricted) by `principal` on the `query` endpoint.
-#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
 pub fn answer_access(
     snap: Option<&Arc<sparkles::store::Snapshot>>,
     view: Option<&Arc<sparkles::access::GraphAccess>>,

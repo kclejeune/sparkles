@@ -72,7 +72,8 @@ fn pooled_state_with_admission_wait(
             shutdown: CancellationToken::new(),
             require_auth: false,
         })),
-    );
+    )
+    .unwrap();
     let state = Arc::new(st);
     let ds = state.attach("t", DbType::Mem, None).unwrap();
     ds.store

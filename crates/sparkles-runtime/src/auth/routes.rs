@@ -30,7 +30,7 @@ pub enum Need {
 /// Every route template of the router with the methods it serves. A router test checks
 /// that each registered template is listed; [`need`] answers `server-admin` for any
 /// template it does not know (fail closed).
-#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
 pub const ROUTES: &[(&str, &[&str])] = &[
     ("/", &["GET"]),
     ("/ui", &["GET"]),
@@ -1475,7 +1475,7 @@ pub fn protected_resource(
     policy: &super::policy::Policy,
 ) -> Option<(String, String)> {
     #[cfg(feature = "mcp")]
-    let mounted = st.mcp_slot.read().is_some();
+    let mounted = st.mcp_hooks().mcp_mounted.is_some_and(|f| f(st));
     #[cfg(not(feature = "mcp"))]
     let mounted = {
         let _ = st;

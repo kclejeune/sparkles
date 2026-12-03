@@ -16,13 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
-mod algo;
 #[cfg(feature = "auth")]
 mod auth;
 #[cfg(feature = "backup")]
 mod backup;
-mod branch_ops;
-mod branches;
 mod clone;
 mod cost;
 mod embeddings;
@@ -34,12 +31,8 @@ mod geo;
 #[cfg(feature = "geo")]
 mod geo_convert;
 mod group_commit;
-mod handoff;
-mod inline;
 mod loads;
 mod mappings;
-#[cfg(feature = "mcp")]
-mod mcp;
 mod nesting_tests;
 mod open;
 mod query_defaults;
@@ -47,7 +40,6 @@ mod query_defaults;
 mod reasoning;
 mod rename;
 mod sd;
-mod startup;
 mod tabular;
 mod tasks;
 mod views;

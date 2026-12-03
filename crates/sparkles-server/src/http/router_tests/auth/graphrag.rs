@@ -1607,32 +1607,11 @@ async fn circuit_refresh_detaches_on_principal_revocation_and_protection_reload(
     );
 }
 
+#[cfg(feature = "mcp")]
 pub(super) mod build_helpers {
     use crate::models::mock::{self, Received};
     use crate::models::{Models, ModelsConfig};
     use serde_json::{Value, json};
-
-    pub const ORG: &str = "urn:g:org";
-
-    pub fn data(n: usize) -> String {
-        let mut t = format!("<{ORG}> {{\n");
-        for c in ["x", "y"] {
-            for i in 0..n {
-                t.push_str(&format!(
-                    "<http://ex/{c}{i}> <http://www.w3.org/2000/01/rdf-schema#label> \"{c} person {i}\" .\n"
-                ));
-                for j in 0..n {
-                    if i < j {
-                        t.push_str(&format!(
-                            "<http://ex/{c}{i}> <http://ex/knows> <http://ex/{c}{j}> .\n"
-                        ));
-                    }
-                }
-            }
-        }
-        t.push_str("<http://ex/x0> <http://ex/knows> <http://ex/y0> .\n}\n");
-        t
-    }
 
     pub fn answer(r: &Received) -> String {
         let prompt = mock::prompt_of(r);

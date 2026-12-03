@@ -67,7 +67,8 @@ libc.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 sparkles = { workspace = true, features = ["failpoints"] }
-sparkles-runtime = { workspace = true, features = ["test-hooks"] }
+sparkles-runtime = { workspace = true, features = ["failpoints"] }
+argon2 = "0.6"
 tower = { version = "0.5", features = ["util"] }
 reqwest = { workspace = true, features = ["http2"] }
 sparkles-office = { workspace = true, features = ["fixtures"] }
@@ -75,8 +76,6 @@ tracing-subscriber.workspace = true
 
 [features]
 default = ["reasoning", "ontology", "shacl", "shex", "text", "geo", "otel", "auth", "backup", "fmt", "graphql", "memory", "pdf", "pdf-ocr", "office"]
-# Internal test hooks used only by dev-dependencies of sparkles-server.
-test-hooks = ["sparkles-runtime/test-hooks"]
 reasoning = ["dep:sparkles-reasoner", "sparkles-runtime/reasoning", "sparkles/reasoning"]
 ontology = ["reasoning", "sparkles-runtime/ontology", "sparkles/ontology"]
 shacl = ["dep:sparkles-shacl", "sparkles-runtime/shacl", "sparkles/shacl"]
