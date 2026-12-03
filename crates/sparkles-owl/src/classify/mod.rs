@@ -157,7 +157,7 @@ use dl_root::marker_test_mode;
 #[path = "../../tests/internal/mod.rs"]
 mod differential_tests;
 pub use index::Gap;
-pub use query::Description;
+pub use query::{Description, Realization};
 pub use taxonomy::{BOTTOM_NODE, Node as TaxonomyNode, TOP_NODE, Taxonomy};
 
 use crate::model::*;
@@ -2922,6 +2922,49 @@ impl SplitAnswer {
             instances,
         })
     }
+
+    pub(super) fn realization(&self) -> Realization {
+        if !self.consistent {
+            return Realization {
+                consistent: false,
+                types: self
+                    .individuals
+                    .iter()
+                    .cloned()
+                    .map(|i| (i, Vec::new()))
+                    .collect(),
+            };
+        }
+        let mut top_classes: Vec<Class> = self.taxonomy.top().classes.clone();
+        top_classes.push(Class::thing());
+        top_classes.sort();
+        top_classes.dedup();
+        let mut by_ind: Vec<Vec<Class>> = vec![top_classes; self.individuals.len()];
+        for (node_idx, insts) in self.node_insts.iter().enumerate() {
+            if node_idx == taxonomy::TOP_NODE || node_idx == taxonomy::BOTTOM_NODE {
+                continue;
+            }
+            let classes = &self.taxonomy.node(node_idx).classes;
+            for &j in insts {
+                by_ind[j as usize].extend(classes.iter().cloned());
+            }
+        }
+        let types = self
+            .individuals
+            .iter()
+            .cloned()
+            .zip(by_ind)
+            .map(|(ind, mut cs)| {
+                cs.sort();
+                cs.dedup();
+                (ind, cs)
+            })
+            .collect();
+        Realization {
+            consistent: true,
+            types,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5205,6 +5248,15 @@ impl Classifier {
             return None;
         }
         self.sat.describe(c)
+    }
+
+    /// The realized named-class assertions of the last run ([`Saturation::realization`]),
+    /// or `None` also when axioms were added or removed since.
+    pub fn realization(&self) -> Option<Realization> {
+        if self.axioms.values().any(|h| h.ran != h.count) {
+            return None;
+        }
+        self.sat.realization()
     }
 
     fn with_held<T>(
@@ -17781,6 +17833,9 @@ impl Saturation {
                     }
                 }
             } else {
+                if let Some(root_ex) = rooted {
+                    self.publish_root_ground_facts(&ix, root_ex, d, &mut totals);
+                }
                 totals.memory += d.bytes();
                 totals.peak = totals.peak.max(totals.memory);
             }
@@ -18434,6 +18489,161 @@ impl Saturation {
             && !ax.individuals.iter().any(|&i| bottom(i))
             && !nominals.iter().any(|&i| bottom(i))
             && !root.is_some_and(bottom)
+    }
+
+    /// Copy proved ground unit class assertions `→ B(u)` and ground equalities `→ u ≈ v`
+    /// from the root context of a completed rooted Tier D run into each nominal context's
+    /// subsumers, closed upward by each named class's saturated subsumers.
+    fn publish_root_ground_facts(
+        &self,
+        ix: &Index,
+        root_ex: Ex,
+        dl_run: &dl_rules::DlRun,
+        totals: &mut saturate::Totals,
+    ) {
+        use dl_clause::{RTerm, XL, XLit};
+        let Some(dx) = ix.dl.as_deref() else {
+            return;
+        };
+        let n_inds = self.interner.individuals.len();
+        if n_inds == 0 {
+            return;
+        }
+        let mut parent: Vec<usize> = (0..n_inds).collect();
+        let find = |parent: &mut [usize], mut x: usize| -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        };
+        let mut facts: Vec<(usize, Ex)> = Vec::new();
+        let mut has_eq = false;
+        // Scan the root context and every genuine named nominal context. Every named
+        // individual denotes an element in every model (`∃x. N_k(x)` holds unconditionally),
+        // so any empty-body ground unit clause `→ B(u)` or `→ u ≈ v` derived in the root or
+        // in a named nominal context is soundly entailed by the ontology.
+        let mut sources: Vec<Ex> = Vec::with_capacity(n_inds + 1);
+        sources.push(root_ex);
+        for k in 0..n_inds {
+            if !index::is_anonymous(&self.interner.individuals[k])
+                && let Some(nom_ex) = self.interner.get(&Node::Nominal(k as u32))
+            {
+                sources.push(nom_ex);
+            }
+        }
+        let inv = |r| dx.inv(ix, r);
+        for src_ex in sources {
+            let Some(src_ctx) = self.ctx.get(src_ex as usize).and_then(|c| c.get()) else {
+                continue;
+            };
+            let st = src_ctx.st.lock();
+            if st.bottom {
+                return;
+            }
+            let Some(d_st) = st.extra.as_ref().and_then(|x| x.dl.as_deref()) else {
+                continue;
+            };
+            for s in &d_st.store.clauses {
+                if s.dead || !s.c.body().is_empty() || s.c.head().len() != 1 {
+                    continue;
+                }
+                let l = s.c.head()[0];
+                if l.kind() != XL {
+                    continue;
+                }
+                match dl_run.lits.view(l, inv) {
+                    XLit::Atom(b, RTerm::C(u))
+                        if (u as usize) < n_inds && matches!(ix.head(b).node, Node::Class(_)) =>
+                    {
+                        facts.push((u as usize, b));
+                    }
+                    XLit::Eq(RTerm::C(u), RTerm::C(v))
+                        if (u as usize) < n_inds && (v as usize) < n_inds =>
+                    {
+                        let ru = find(&mut parent, u as usize);
+                        let rv = find(&mut parent, v as usize);
+                        if ru != rv {
+                            parent[ru.max(rv)] = ru.min(rv);
+                            has_eq = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if facts.is_empty() && !has_eq {
+            return;
+        }
+        let mut eq_size: Vec<usize> = vec![0; n_inds];
+        for u in 0..n_inds {
+            let r = find(&mut parent, u);
+            eq_size[r] += 1;
+        }
+        let mut by_rep: FxHashMap<usize, Vec<Ex>> = FxHashMap::default();
+        for (u, b) in facts {
+            by_rep.entry(find(&mut parent, u)).or_default().push(b);
+        }
+        if has_eq {
+            for u in 0..n_inds {
+                let r = find(&mut parent, u);
+                if eq_size[r] <= 1 {
+                    continue;
+                }
+                if let Some(nom_ex) = self.interner.get(&Node::Nominal(u as u32))
+                    && let Some((false, subs)) = self.named_subsumers(nom_ex)
+                {
+                    let entry = by_rep.entry(r).or_default();
+                    for s in subs {
+                        if matches!(ix.head(s).node, Node::Class(_)) {
+                            entry.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        for cs in by_rep.values_mut() {
+            let seed: Vec<Ex> = cs.clone();
+            for b in seed {
+                if let Some((false, supers)) = self.named_subsumers(b) {
+                    for s in supers {
+                        if matches!(ix.head(s).node, Node::Class(_)) {
+                            cs.push(s);
+                        }
+                    }
+                }
+            }
+            cs.sort_unstable();
+            cs.dedup();
+        }
+        for u in 0..n_inds {
+            let r = find(&mut parent, u);
+            let Some(cs) = by_rep.get(&r) else {
+                continue;
+            };
+            if cs.is_empty() {
+                continue;
+            }
+            let Some(nom_ex) = self.interner.get(&Node::Nominal(u as u32)) else {
+                continue;
+            };
+            let Some(ctx) = self.ctx.get(nom_ex as usize).and_then(|c| c.get()) else {
+                continue;
+            };
+            let mut st = ctx.st.lock();
+            if st.bottom {
+                continue;
+            }
+            let before = st.subs.bytes();
+            for &b in cs {
+                st.subs.insert(b);
+            }
+            let after = st.subs.bytes();
+            if after > before {
+                totals.memory = totals.memory.saturating_add(after - before);
+                totals.peak = totals.peak.max(totals.memory);
+            }
+        }
     }
 
     #[cfg(not(test))]

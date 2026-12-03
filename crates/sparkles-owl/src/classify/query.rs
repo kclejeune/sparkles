@@ -35,6 +35,20 @@ pub struct Description {
     pub instances: Vec<NamedIndividual>,
 }
 
+/// The realized named-class assertions of a saturated run.
+///
+/// Each entry in `types` pairs a genuine original named individual (excluding anonymous
+/// witnesses and internal reduction names) with its sorted, deduplicated visible named
+/// classes (including `owl:Thing` and its equivalents, excluding `owl:Nothing` and
+/// unsatisfiable classes) when `consistent` is true. When `consistent` is false, `types`
+/// lists each met named individual with an empty class list because every individual is
+/// an instance of `owl:Nothing` and every class.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Realization {
+    pub consistent: bool,
+    pub types: Vec<(NamedIndividual, Vec<Class>)>,
+}
+
 impl Saturation {
     /// Budget for a class description, including names, temporary hierarchy
     /// indexes and the two cached root closures.
@@ -91,6 +105,120 @@ impl Saturation {
         Some(d)
     }
 
+    /// Realized named-class types for every met original named individual of the last
+    /// saturated run, in one pass over the saturated nominal contexts.
+    ///
+    /// Returns `None` when no run has saturated its axioms (for example before the first
+    /// run or after an incomplete stop that freed saturation state).
+    pub fn realization(&self) -> Option<Realization> {
+        if self.dirty {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(split) = &self.split_answer {
+            return Some(split.realization());
+        }
+        let _ = self.index.as_ref()?;
+        let keep_name = |s: &str| !self.reduced || !s.starts_with(super::dl_reduce::PREFIX);
+        let mut pairs: Vec<(Ex, NamedIndividual)> = self
+            .met_individual_pairs()
+            .into_iter()
+            .filter(|(_, ind)| !super::index::is_anonymous(ind) && keep_name(ind.as_str()))
+            .collect();
+        pairs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        pairs.dedup_by(|a, b| a.1 == b.1);
+        if !self.consistent {
+            return Some(Realization {
+                consistent: false,
+                types: pairs.into_iter().map(|(_, i)| (i, Vec::new())).collect(),
+            });
+        }
+        let closure = self.query_closure();
+        let bottom = &closure.bottom;
+        let top = &closure.top;
+        let unsatisfiable = |e: Ex| e == BOTTOM || bottom.contains(&e) || self.is_bottom(e);
+        let class_of = |e: Ex| -> Option<Class> {
+            match self.interner.nodes[e as usize] {
+                Node::Class(id) if self.interner.met.get(id as usize).copied().unwrap_or(false) => {
+                    let c = &self.interner.classes[id as usize];
+                    keep_name(c.as_str()).then(|| c.clone())
+                }
+                Node::Top => Some(Class::thing()),
+                _ => None,
+            }
+        };
+        let mut top_classes: Vec<Class> = top
+            .iter()
+            .copied()
+            .filter(|&e| !unsatisfiable(e))
+            .filter_map(class_of)
+            .collect();
+        top_classes.push(Class::thing());
+        top_classes.sort();
+        top_classes.dedup();
+        let mut by_ex: FxHashMap<Ex, Vec<Class>> = FxHashMap::default();
+        let mut types = Vec::with_capacity(pairs.len());
+        for (ex, ind) in pairs {
+            let classes = by_ex.entry(ex).or_insert_with(|| {
+                let mut cs = top_classes.clone();
+                if let Some((false, subs)) = self.named_subsumers(ex) {
+                    for s in subs {
+                        if !unsatisfiable(s)
+                            && let Some(c) = class_of(s)
+                        {
+                            cs.push(c);
+                        }
+                    }
+                }
+                cs.sort();
+                cs.dedup();
+                cs
+            });
+            types.push((ind, classes.clone()));
+        }
+        Some(Realization {
+            consistent: true,
+            types,
+        })
+    }
+
+    fn met_individual_pairs(&self) -> Vec<(Ex, NamedIndividual)> {
+        let mut out: Vec<(Ex, NamedIndividual)> = self
+            .interner
+            .met_individuals
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| **m)
+            .filter_map(|(i, _)| {
+                self.interner
+                    .get(&Node::Nominal(i as u32))
+                    .map(|e| (e, self.interner.individuals[i].clone()))
+            })
+            .filter(|(e, _)| self.named_subsumers(*e).is_some())
+            .collect();
+        if let Some(canon) = &self.interner.canon {
+            let hub = canon.generated_hub();
+            for (alias, rep) in canon.iter() {
+                if hub.is_some_and(|h| h == alias) {
+                    continue;
+                }
+                if let Some(id) = self.interner.individuals.get(rep)
+                    && self
+                        .interner
+                        .met_individuals
+                        .get(id as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    && let Some(e) = self.interner.get(&Node::Nominal(id))
+                    && self.named_subsumers(e).is_some()
+                {
+                    out.push((e, alias.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// [`Saturation::describe`] with every name of the run's axioms.
     fn describe_all(&self, c: &Class) -> Option<Description> {
         if self.dirty {
@@ -124,42 +252,7 @@ impl Saturation {
             .met_classes()
             .filter_map(|e| class_of(e).map(|k| (e, k)))
             .collect();
-        let individuals = || -> Vec<(Ex, NamedIndividual)> {
-            let mut out: Vec<(Ex, NamedIndividual)> = self
-                .interner
-                .met_individuals
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| **m)
-                .filter_map(|(i, _)| {
-                    self.interner
-                        .get(&Node::Nominal(i as u32))
-                        .map(|e| (e, self.interner.individuals[i].clone()))
-                })
-                .filter(|(e, _)| self.named_subsumers(*e).is_some())
-                .collect();
-            if let Some(canon) = &self.interner.canon {
-                let hub = canon.generated_hub();
-                for (alias, rep) in canon.iter() {
-                    if hub.is_some_and(|h| h == alias) {
-                        continue;
-                    }
-                    if let Some(id) = self.interner.individuals.get(rep)
-                        && self
-                            .interner
-                            .met_individuals
-                            .get(id as usize)
-                            .copied()
-                            .unwrap_or(false)
-                        && let Some(e) = self.interner.get(&Node::Nominal(id))
-                        && self.named_subsumers(e).is_some()
-                    {
-                        out.push((e, alias.clone()));
-                    }
-                }
-            }
-            out
-        };
+        let individuals = || self.met_individual_pairs();
         if !self.consistent {
             let mut eq: Vec<Class> = named.iter().map(|(_, k)| k.clone()).collect();
             eq.push(Class::thing());
@@ -500,5 +593,79 @@ mod tests {
         clf.classify(&limits).unwrap();
         let d2 = clf.describe(&Class::thing()).unwrap();
         assert_eq!(d2.equivalents, vec![c("A"), c("B"), c("C"), c("D")]);
+    }
+
+    #[test]
+    fn realization_matches_describe_across_el_horn_and_rooted_dl() {
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/{s}"));
+        let r = ObjectProperty::new("http://ex.org/r");
+        // Rooted DL ontology with disjunction, SameIndividual, universal restriction and top-equivalent class
+        let axioms = vec![
+            Axiom::sub_class_of(Class::thing(), c("TopEq")),
+            Axiom::sub_class_of(c("A"), c("C")),
+            Axiom::sub_class_of(c("B"), c("C")),
+            Axiom::new(AxiomKind::ClassAssertion(
+                ClassExpression::ObjectUnionOf([c("A").into(), c("B").into()].into()),
+                Individual::Named(ind("i1")),
+            )),
+            Axiom::new(AxiomKind::SameIndividual(
+                [Individual::Named(ind("i1")), Individual::Named(ind("i2"))].into(),
+            )),
+            Axiom::new(AxiomKind::ObjectPropertyAssertion(
+                r.clone().into(),
+                Individual::Named(ind("i1")),
+                Individual::Named(ind("i3")),
+            )),
+            Axiom::sub_class_of(c("C"), ClassExpression::all(r, c("D"))),
+            Axiom::sub_class_of(c("Unsat"), Class::nothing()),
+        ];
+        let mut clf = Classifier::of(&axioms);
+        let out = clf.classify(&Limits::default()).unwrap();
+        assert!(out.complete && out.consistent);
+        let real = clf.realization().expect("realization");
+        assert!(real.consistent);
+        let by_ind: std::collections::BTreeMap<_, _> = real.types.into_iter().collect();
+        for name in ["i1", "i2"] {
+            let ts = &by_ind[&ind(name)];
+            assert!(ts.contains(&Class::thing()), "{name}: {ts:?}");
+            assert!(ts.contains(&c("TopEq")), "{name}: {ts:?}");
+            assert!(ts.contains(&c("C")), "{name}: {ts:?}");
+            assert!(!ts.contains(&c("Unsat")), "{name}: {ts:?}");
+        }
+        let ts3 = &by_ind[&ind("i3")];
+        assert!(ts3.contains(&Class::thing()), "i3: {ts3:?}");
+        assert!(ts3.contains(&c("TopEq")), "i3: {ts3:?}");
+        assert!(ts3.contains(&c("D")), "i3: {ts3:?}");
+        // Cross-check against describe() for every named class in the taxonomy
+        for cls in out.taxonomy.classes() {
+            if *cls == Class::nothing() {
+                continue;
+            }
+            let desc = clf.describe(cls).unwrap();
+            let from_real: Vec<NamedIndividual> = by_ind
+                .iter()
+                .filter(|(_, cs)| cs.contains(cls))
+                .map(|(i, _)| i.clone())
+                .collect();
+            assert_eq!(from_real, desc.instances, "mismatch for class {cls:?}");
+        }
+    }
+
+    #[test]
+    fn realization_reports_inconsistent_ontology() {
+        let ind = NamedIndividual::new("http://ex.org/a");
+        let axioms = vec![
+            Axiom::sub_class_of(c("A"), Class::nothing()),
+            Axiom::new(AxiomKind::ClassAssertion(
+                c("A").into(),
+                Individual::Named(ind.clone()),
+            )),
+        ];
+        let mut clf = Classifier::of(&axioms);
+        let out = clf.classify(&Limits::default()).unwrap();
+        assert!(!out.consistent);
+        let real = clf.realization().expect("realization");
+        assert!(!real.consistent);
+        assert_eq!(real.types, vec![(ind, Vec::new())]);
     }
 }

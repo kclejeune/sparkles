@@ -2,7 +2,7 @@
 //! reference reasoner and the measurements of `docs/benchmarks/el-classification`.
 //!
 //! ```text
-//! el_classify [--el-only] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--ofn-out FILE] [--taxonomy FILE] [--repeat N] [--heap] [--owned] INPUT
+//! el_classify [--task classification|consistency|realization] [--el-only] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--repeat N] [--heap] [--owned] INPUT
 //! ```
 //!
 //! INPUT is functional-style syntax (`.ofn`, or any file that starts with `Prefix(` or
@@ -24,8 +24,10 @@
 
 use oxrdf::Triple;
 use oxrdfio::{RdfFormat, RdfParser};
-use sparkles_owl::classify::{Classifier, Expansion, Gap, Limits, Saturation, logical};
-use sparkles_owl::{Axiom, ofn, ofn_read, read};
+use sparkles_owl::classify::{
+    Classifier, Expansion, Gap, Limits, Realization, Saturation, logical,
+};
+use sparkles_owl::{Axiom, Class, NamedIndividual, ofn, ofn_read, read};
 use std::alloc::{GlobalAlloc, Layout};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -76,11 +78,100 @@ fn peak_rss_kib() -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Task {
+    Classification,
+    Consistency,
+    Realization,
+}
+
+impl Task {
+    fn as_str(self) -> &'static str {
+        match self {
+            Task::Classification => "classification",
+            Task::Consistency => "consistency",
+            Task::Realization => "realization",
+        }
+    }
+}
+
+fn signature_individuals(axioms: &[Axiom]) -> Vec<NamedIndividual> {
+    let mut inds = std::collections::BTreeSet::new();
+    for ax in axioms {
+        sparkles_owl::model::Signature::visit_classes_and_individuals(
+            &ax.kind,
+            &mut |_| {},
+            &mut |i| {
+                inds.insert(i.clone());
+            },
+        );
+    }
+    inds.into_iter().collect()
+}
+
+fn realization_lines(
+    real: &Realization,
+    out: &sparkles_owl::classify::Classification,
+    sig_inds: &[NamedIndividual],
+) -> (Vec<String>, usize, usize) {
+    let mut all_inds: std::collections::BTreeSet<&str> =
+        sig_inds.iter().map(|i| i.as_str()).collect();
+    for (i, _) in &real.types {
+        all_inds.insert(i.as_str());
+    }
+    let ind_count = all_inds.len();
+    if !real.consistent || !out.consistent {
+        let mut lines = Vec::with_capacity(ind_count + 1);
+        lines.push("INCONSISTENT".to_owned());
+        for i in all_inds {
+            lines.push(format!("IND {i}"));
+        }
+        return (lines, ind_count, 0);
+    }
+    let mut top_classes: Vec<&str> = out
+        .taxonomy
+        .top()
+        .classes
+        .iter()
+        .map(Class::as_str)
+        .collect();
+    top_classes.push(sparkles_owl::vocab::OWL_THING);
+    top_classes.sort_unstable();
+    top_classes.dedup();
+    let by_ind: std::collections::BTreeMap<&str, &[Class]> = real
+        .types
+        .iter()
+        .map(|(i, cs)| (i.as_str(), cs.as_slice()))
+        .collect();
+    let mut lines = Vec::new();
+    let mut assertions = 0usize;
+    for ind in all_inds {
+        lines.push(format!("IND {ind}"));
+        if let Some(cs) = by_ind.get(ind) {
+            for c in *cs {
+                if c.as_str() != sparkles_owl::vocab::OWL_NOTHING {
+                    lines.push(format!("TYPE {ind} {}", c.as_str()));
+                    assertions += 1;
+                }
+            }
+        } else {
+            for c in &top_classes {
+                lines.push(format!("TYPE {ind} {c}"));
+                assertions += 1;
+            }
+        }
+    }
+    lines.sort();
+    (lines, ind_count, assertions)
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
+    let mut task = Task::Classification;
     let mut threads = 0usize;
     let mut ofn_out = None;
     let mut tax_out = None;
+    let mut real_out = None;
     let mut repeat = 1usize;
     let mut heap = false;
     let mut el_only = false;
@@ -95,9 +186,18 @@ fn main() {
     let mut input = None;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--task" => {
+                task = match args.next().as_deref() {
+                    Some("classification") => Task::Classification,
+                    Some("consistency") => Task::Consistency,
+                    Some("realization") => Task::Realization,
+                    _ => panic!("--task takes classification, consistency or realization"),
+                };
+            }
             "--threads" => threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--ofn-out" => ofn_out = args.next(),
             "--taxonomy" => tax_out = args.next(),
+            "--realization" => real_out = args.next(),
             "--repeat" => repeat = args.next().and_then(|v| v.parse().ok()).unwrap_or(1),
             "--heap" => heap = true,
             "--owned" => owned = true,
@@ -134,7 +234,7 @@ fn main() {
     }
     let Some(input) = input else {
         eprintln!(
-            "usage: el_classify [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] [--] INPUT"
+            "usage: el_classify [--task classification|consistency|realization] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--] INPUT"
         );
         std::process::exit(2);
     };
@@ -193,15 +293,25 @@ fn main() {
         dl_attempt_width,
         ..Limits::default()
     };
+    let want_realization = task == Task::Realization || real_out.is_some();
+    let sig_inds = if want_realization {
+        signature_individuals(&axioms)
+    } else {
+        Vec::new()
+    };
     let mut times = Vec::new();
     let mut add_times = Vec::new();
+    let mut realize_times = Vec::new();
+    let mut total_reason_times = Vec::new();
     let mut out = None;
+    let mut real_ans: Option<Realization> = None;
     let mut k: Option<Classifier> = None;
     let mut sat: Option<Saturation> = None;
     for _ in 0..repeat {
         // the previous run's classifier and answer go first, so that the peak resident
         // memory is that of one run
         drop(out.take());
+        drop(real_ans.take());
         drop(k.take());
         drop(sat.take());
         if heap {
@@ -228,7 +338,24 @@ fn main() {
             sat = Some(s);
             o
         };
-        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        let classify_ms = t.elapsed().as_secs_f64() * 1000.0;
+        times.push(classify_ms);
+        if want_realization {
+            let rt = Instant::now();
+            let r = match (&k, &sat) {
+                (Some(c), _) => c.realization(),
+                (_, Some(s)) => s.realization(),
+                _ => None,
+            }
+            .unwrap_or(Realization {
+                consistent: o.consistent,
+                types: Vec::new(),
+            });
+            let r_ms = rt.elapsed().as_secs_f64() * 1000.0;
+            realize_times.push(r_ms);
+            total_reason_times.push(classify_ms + r_ms);
+            real_ans = Some(r);
+        }
         COUNT.store(false, Ordering::Relaxed);
         out = Some(o);
     }
@@ -268,6 +395,18 @@ fn main() {
             writeln!(f, "{l}").expect("write taxonomy");
         }
     }
+    let mut real_meta: Option<(usize, usize)> = None;
+    if want_realization {
+        let real = real_ans.as_ref().expect("realization");
+        let (lines, ind_count, assertions) = realization_lines(real, &out, &sig_inds);
+        real_meta = Some((ind_count, assertions));
+        if let Some(path) = &real_out {
+            let mut f = std::fs::File::create(path).expect("realization file");
+            for l in lines {
+                writeln!(f, "{l}").expect("write realization");
+            }
+        }
+    }
     let measured = measures(
         &out,
         &input,
@@ -278,7 +417,35 @@ fn main() {
         rss_read,
         heap.then(|| PEAK.load(Ordering::Relaxed)),
     );
-    println!("{}", report(answer(&out, &excluded, rules), measured));
+    let mut out_json = report(answer(&out, &excluded, rules), measured);
+    if task != Task::Classification || real_out.is_some() {
+        let median = |xs: &[f64]| {
+            let mut v = xs.to_vec();
+            v.sort_by(|a, b| a.total_cmp(b));
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        if let Some(obj) = out_json.as_object_mut() {
+            obj.insert("task".into(), serde_json::json!(task.as_str()));
+            if let Some((ind_count, assertions)) = real_meta {
+                obj.insert("realizeMs".into(), serde_json::json!(realize_times));
+                obj.insert(
+                    "realizeMedianMs".into(),
+                    serde_json::json!(median(&realize_times)),
+                );
+                obj.insert(
+                    "totalReasonMs".into(),
+                    serde_json::json!(total_reason_times),
+                );
+                obj.insert(
+                    "totalReasonMedianMs".into(),
+                    serde_json::json!(median(&total_reason_times)),
+                );
+                obj.insert("individuals".into(), serde_json::json!(ind_count));
+                obj.insert("classAssertions".into(), serde_json::json!(assertions));
+            }
+        }
+    }
+    println!("{out_json}");
 }
 
 /// The report's line: the fields of [`answer`] and those of [`measures`].
@@ -489,5 +656,63 @@ mod tests {
         ];
         want.sort_unstable();
         assert_eq!(have, want);
+    }
+
+    #[test]
+    fn realization_lines_include_declared_individuals_and_inconsistency() {
+        let doc = ofn_read::parse_with(
+            "Prefix(:=<http://example.org/h#>)
+             Ontology(
+               Declaration(Class(:A))
+               Declaration(Class(:B))
+               Declaration(NamedIndividual(:i1))
+               Declaration(NamedIndividual(:orphan))
+               SubClassOf(:A :B)
+               ClassAssertion(:A :i1)
+             )",
+            ofn_read::Options { skip_rules: true },
+        )
+        .expect("parse");
+        let mut k = Classifier::of(&doc.axioms);
+        let out = k.classify(&Limits::default()).expect("classify");
+        let real = k.realization().expect("realization");
+        let sig_inds = signature_individuals(&doc.axioms);
+        let (lines, ind_count, assertions) = realization_lines(&real, &out, &sig_inds);
+        assert_eq!(ind_count, 2);
+        assert_eq!(assertions, 4);
+        assert!(lines.contains(&"IND http://example.org/h#i1".to_owned()));
+        assert!(lines.contains(&"IND http://example.org/h#orphan".to_owned()));
+        assert!(lines.contains(&"TYPE http://example.org/h#i1 http://example.org/h#A".to_owned()));
+        assert!(lines.contains(&"TYPE http://example.org/h#i1 http://example.org/h#B".to_owned()));
+        assert!(lines.contains(&format!(
+            "TYPE http://example.org/h#orphan {}",
+            sparkles_owl::vocab::OWL_THING
+        )));
+
+        let inc = ofn_read::parse_with(
+            "Prefix(:=<http://example.org/h#>)
+             Ontology(
+               Declaration(Class(:A))
+               Declaration(NamedIndividual(:i1))
+               SubClassOf(:A owl:Nothing)
+               ClassAssertion(:A :i1)
+             )",
+            ofn_read::Options { skip_rules: true },
+        )
+        .expect("parse");
+        let mut ki = Classifier::of(&inc.axioms);
+        let out_i = ki.classify(&Limits::default()).expect("classify");
+        let real_i = ki.realization().expect("realization");
+        let sig_i = signature_individuals(&inc.axioms);
+        let (lines_i, ind_count_i, assertions_i) = realization_lines(&real_i, &out_i, &sig_i);
+        assert_eq!(ind_count_i, 1);
+        assert_eq!(assertions_i, 0);
+        assert_eq!(
+            lines_i,
+            vec![
+                "INCONSISTENT".to_owned(),
+                "IND http://example.org/h#i1".to_owned(),
+            ]
+        );
     }
 }
