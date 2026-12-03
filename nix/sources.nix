@@ -264,9 +264,352 @@ let
     else
       null;
 
+  # Effective Rust edition of a crate, resolving `edition.workspace = true` against its
+  # workspace manifest and defaulting to 2015 (Cargo's default).
+  crateEditionOf =
+    crateName:
+    let
+      manifest = crateManifests.${crateName};
+      isExcluded = lib.elem crateName excludedWorkspaceCrates;
+      wsManifest = if isExcluded then manifest else rootManifest;
+      rawEdition = manifest.package.edition or "2015";
+      resolvedEdition =
+        if builtins.isAttrs rawEdition && (rawEdition.workspace or false) then
+          wsManifest.workspace.package.edition or "2015"
+        else
+          rawEdition;
+    in
+    if builtins.isInt resolvedEdition then
+      resolvedEdition
+    else if builtins.isString resolvedEdition && builtins.match "[0-9]+" resolvedEdition != null then
+      lib.toIntBase10 resolvedEdition
+    else
+      2015;
+
+  # Tokenize and parse a Cargo `[target.<spec>.*]` key (`cfg(...)` expression or bare
+  # target triple). Unknown or malformed predicates yield `{ kind = "unknown"; }`, which
+  # evaluates conservatively to `true` at the top level.
+  tokenizeCfg =
+    str:
+    let
+      len = builtins.stringLength str;
+      charAt = i: builtins.substring i 1 str;
+      isSpace = c: c == " " || c == "\t" || c == "\n" || c == "\r";
+      isIdentStart = c: builtins.match "[A-Za-z_]" c != null;
+      isIdentCont = c: builtins.match "[A-Za-z0-9_]" c != null;
+      scanIdent = i: if i < len && isIdentCont (charAt i) then scanIdent (i + 1) else i;
+      scanStr =
+        i: buf:
+        if i >= len then
+          null
+        else
+          let
+            ch = charAt i;
+          in
+          if ch == "\"" then
+            {
+              next = i + 1;
+              value = buf;
+            }
+          else if ch == "\\" && i + 1 < len then
+            scanStr (i + 2) (buf + charAt (i + 1))
+          else
+            scanStr (i + 1) (buf + ch);
+      go =
+        i: acc:
+        if i >= len then
+          acc
+        else
+          let
+            c = charAt i;
+          in
+          if isSpace c then
+            go (i + 1) acc
+          else if c == "(" || c == ")" || c == "," || c == "=" then
+            go (i + 1) (
+              acc
+              ++ [
+                {
+                  type = "punct";
+                  value = c;
+                }
+              ]
+            )
+          else if c == "\"" then
+            let
+              res = scanStr (i + 1) "";
+            in
+            if res == null then
+              null
+            else
+              go res.next (
+                acc
+                ++ [
+                  {
+                    type = "string";
+                    value = res.value;
+                  }
+                ]
+              )
+          else if isIdentStart c then
+            let
+              end = scanIdent (i + 1);
+            in
+            go end (
+              acc
+              ++ [
+                {
+                  type = "ident";
+                  value = builtins.substring i (end - i) str;
+                }
+              ]
+            )
+          else
+            null;
+    in
+    go 0 [ ];
+
+  parseCfgPred =
+    tokens:
+    if tokens == [ ] then
+      { ok = false; }
+    else
+      let
+        tok = builtins.head tokens;
+        rest = builtins.tail tokens;
+      in
+      if tok.type != "ident" then
+        { ok = false; }
+      else if
+        rest != [ ] && (builtins.head rest).type == "punct" && (builtins.head rest).value == "="
+      then
+        let
+          rest1 = builtins.tail rest;
+        in
+        if rest1 != [ ] && (builtins.head rest1).type == "string" then
+          {
+            ok = true;
+            node = {
+              kind = "kv";
+              key = tok.value;
+              val = (builtins.head rest1).value;
+            };
+            rest = builtins.tail rest1;
+          }
+        else
+          { ok = false; }
+      else if
+        rest != [ ] && (builtins.head rest).type == "punct" && (builtins.head rest).value == "("
+      then
+        let
+          parseArgs =
+            toks: args:
+            if toks == [ ] then
+              { ok = false; }
+            else if (builtins.head toks).type == "punct" && (builtins.head toks).value == ")" then
+              {
+                ok = true;
+                inherit args;
+                rest = builtins.tail toks;
+              }
+            else
+              let
+                p = parseCfgPred toks;
+              in
+              if !p.ok || p.rest == [ ] then
+                { ok = false; }
+              else if (builtins.head p.rest).type == "punct" && (builtins.head p.rest).value == "," then
+                parseArgs (builtins.tail p.rest) (args ++ [ p.node ])
+              else if (builtins.head p.rest).type == "punct" && (builtins.head p.rest).value == ")" then
+                {
+                  ok = true;
+                  args = args ++ [ p.node ];
+                  rest = builtins.tail p.rest;
+                }
+              else
+                { ok = false; };
+          parsedArgs = parseArgs (builtins.tail rest) [ ];
+        in
+        if !parsedArgs.ok then
+          { ok = false; }
+        else
+          {
+            ok = true;
+            node = {
+              kind = "call";
+              name = tok.value;
+              args = parsedArgs.args;
+            };
+            rest = parsedArgs.rest;
+          }
+      else
+        {
+          ok = true;
+          node = {
+            kind = "ident";
+            name = tok.value;
+          };
+          inherit rest;
+        };
+
+  parseTargetSpec =
+    rawSpec:
+    let
+      trimmed = lib.strings.trim rawSpec;
+      isCfg =
+        lib.hasPrefix "cfg" trimmed
+        && lib.hasPrefix "(" (lib.strings.trim (lib.removePrefix "cfg" trimmed));
+    in
+    if !isCfg then
+      {
+        kind = "triple";
+        triple = trimmed;
+      }
+    else
+      let
+        toks = tokenizeCfg trimmed;
+      in
+      if
+        toks == null
+        || builtins.length toks < 4
+        ||
+          (builtins.elemAt toks 0) != {
+            type = "ident";
+            value = "cfg";
+          }
+        ||
+          (builtins.elemAt toks 1) != {
+            type = "punct";
+            value = "(";
+          }
+      then
+        { kind = "unknown"; }
+      else
+        let
+          inner = parseCfgPred (lib.drop 2 toks);
+        in
+        if
+          inner.ok
+          && builtins.length inner.rest == 1
+          &&
+            (builtins.head inner.rest) == {
+              type = "punct";
+              value = ")";
+            }
+        then
+          inner.node
+        else
+          { kind = "unknown"; };
+
+  # Three-valued Kleene evaluator (`true`, `false`, or `null` for unknown) for a parsed
+  # Cargo target predicate under `mode`: `"wasm32"` (`wasm32-unknown-unknown`) or `"host"`
+  # (a non-wasm build host). Unknown predicates stay `null` through `not`/`all`/`any` and
+  # evaluate conservatively to `true` in `matchesTargetCfg`.
+  evalCfgNode =
+    mode: node:
+    if node.kind == "unknown" then
+      null
+    else if node.kind == "triple" then
+      if mode == "wasm32" then
+        node.triple == "wasm32-unknown-unknown"
+      else if mode == "host" then
+        if lib.hasPrefix "wasm32-" node.triple || lib.hasPrefix "wasm64-" node.triple then false else null
+      else
+        null
+    else if node.kind == "ident" then
+      if node.name == "true" then
+        true
+      else if node.name == "false" then
+        false
+      else if mode == "wasm32" then
+        if node.name == "unix" || node.name == "windows" then false else null
+      else
+        null
+    else if node.kind == "kv" then
+      if mode == "wasm32" then
+        if node.key == "target_arch" then
+          node.val == "wasm32"
+        else if node.key == "target_family" then
+          node.val == "wasm"
+        else if node.key == "target_os" then
+          node.val == "unknown"
+        else if node.key == "target_env" then
+          node.val == ""
+        else if node.key == "target_vendor" then
+          node.val == "unknown"
+        else if node.key == "target_pointer_width" then
+          node.val == "32"
+        else if node.key == "target_endian" then
+          node.val == "little"
+        else if node.key == "target_abi" then
+          node.val == ""
+        else
+          null
+      else if mode == "host" then
+        if node.key == "target_arch" then
+          if node.val == "wasm32" || node.val == "wasm64" then false else null
+        else if node.key == "target_family" then
+          if node.val == "wasm" then false else null
+        else if node.key == "target_os" then
+          if
+            lib.elem node.val [
+              "unknown"
+              "wasi"
+              "emscripten"
+            ]
+          then
+            false
+          else
+            null
+        else
+          null
+      else
+        null
+    else if node.kind == "call" then
+      if node.name == "not" then
+        if builtins.length node.args != 1 then
+          null
+        else
+          let
+            v = evalCfgNode mode (builtins.head node.args);
+          in
+          if v == null then null else !v
+      else if node.name == "all" then
+        let
+          vals = map (evalCfgNode mode) node.args;
+        in
+        if lib.any (v: v == false) vals then
+          false
+        else if lib.any (v: v == null) vals then
+          null
+        else
+          true
+      else if node.name == "any" then
+        let
+          vals = map (evalCfgNode mode) node.args;
+        in
+        if lib.any (v: v == true) vals then
+          true
+        else if lib.any (v: v == null) vals then
+          null
+        else
+          false
+      else
+        null
+    else
+      null;
+
+  matchesTargetCfg =
+    mode: cfgSpec:
+    if mode == "any" || cfgSpec == null then
+      true
+    else
+      (evalCfgNode mode (parseTargetSpec cfgSpec)) != false;
+
   # Resolve a single Cargo dependency entry to its local workspace crate directory (or null
   # for non-workspace dependencies), honoring `workspace = true`, `path`, `package`,
-  # `optional`, `default-features`, and `features` on both the crate and workspace entries.
+  # `optional`, edition-dependent `default-features` inheritance, and `features` on both
+  # the crate and workspace entries.
   resolveDepEntry =
     crateName: depKey: spec:
     if !(builtins.isAttrs spec) then
@@ -322,9 +665,18 @@ let
           else
             targetFromPkgName;
 
+        # For `workspace = true`, Cargo keeps workspace defaults active on editions < 2024
+        # even when the member sets `default-features = false`; Edition 2024+ honors the
+        # member override.
+        edition = crateEditionOf crateName;
         wsDefaultFeatures = wsSpec.default-features or true;
         defaultFeatures =
-          if !wsDefaultFeatures then (spec.default-features or false) else (spec.default-features or true);
+          if !useWorkspace then
+            spec.default-features or true
+          else if edition >= 2024 then
+            if spec ? default-features then spec.default-features else wsDefaultFeatures
+          else
+            wsDefaultFeatures || (spec.default-features or false);
       in
       if target == null then
         null
@@ -336,20 +688,109 @@ let
           features = (wsSpec.features or [ ]) ++ (spec.features or [ ]);
         };
 
-  # Local workspace crate dependencies declared in `crates/<name>/Cargo.toml`, including
-  # `[dependencies]`, `[build-dependencies]`, `[target.<cfg>.dependencies]`,
-  # `[target.<cfg>.build-dependencies]`, and (when `includeDev` is true) top-level and
-  # target-specific `dev-dependencies`.
-  crateDepsOf =
+  # Target-filtered dependency tables declared in `crates/<name>/Cargo.toml`:
+  # `[dependencies]` and `[target.<cfg>.dependencies]` match `mode`;
+  # `[build-dependencies]` and `[target.<cfg>.build-dependencies]` match `buildMode` (host);
+  # and (when `includeDev` is true) top-level and target-specific `dev-dependencies` match `mode`.
+  matchingDepTablesOf =
     {
+      mode ? "any",
+      buildMode ? "any",
       includeDev ? false,
     }:
     crateName:
     let
       manifest = crateManifests.${crateName};
-      targetTables = builtins.attrValues (manifest.target or { });
+      targetEntries = lib.mapAttrsToList (cfgSpec: tbl: {
+        inherit cfgSpec tbl;
+      }) (manifest.target or { });
+      normalTables = [
+        (manifest.dependencies or { })
+      ]
+      ++ map (e: e.tbl.dependencies or { }) (
+        lib.filter (e: matchesTargetCfg mode e.cfgSpec) targetEntries
+      );
+      buildTables = [
+        (manifest.build-dependencies or { })
+      ]
+      ++ map (e: e.tbl.build-dependencies or { }) (
+        lib.filter (e: matchesTargetCfg buildMode e.cfgSpec) targetEntries
+      );
+      devTables = lib.optionals includeDev (
+        [ (manifest.dev-dependencies or { }) ]
+        ++ map (e: e.tbl.dev-dependencies or { }) (
+          lib.filter (e: matchesTargetCfg mode e.cfgSpec) targetEntries
+        )
+      );
+    in
+    {
+      inherit normalTables buildTables devTables;
+    };
+
+  # All optional dependency keys (workspace and external) active under `(mode, buildMode)`.
+  optionalDepKeysOf =
+    {
+      mode ? "any",
+      buildMode ? "any",
+    }:
+    crateName:
+    let
+      tables = matchingDepTablesOf { inherit mode buildMode; } crateName;
+      optKeysInTable =
+        table:
+        lib.filter (k: builtins.isAttrs table.${k} && (table.${k}.optional or false)) (
+          builtins.attrNames table
+        );
+    in
+    sortUnique (lib.concatMap optKeysInTable (tables.normalTables ++ tables.buildTables));
+
+  explicitDepRefsOf =
+    crateName:
+    let
+      featuresTable = crateManifests.${crateName}.features or { };
+    in
+    sortUnique (
+      lib.concatMap (items: map (lib.removePrefix "dep:") (lib.filter (lib.hasPrefix "dep:") items)) (
+        builtins.attrValues featuresTable
+      )
+    );
+
+  # Seed `"default"` whenever `"default"` is in the crate's effective feature set: either an
+  # explicit `[features].default` entry or an implicit feature generated for an optional
+  # dependency keyed `"default"` not suppressed by `dep:default`.
+  defaultFeatOf =
+    {
+      mode ? "any",
+      buildMode ? "any",
+    }:
+    crateName:
+    let
+      featuresTable = crateManifests.${crateName}.features or { };
+      optKeys = optionalDepKeysOf { inherit mode buildMode; } crateName;
+      explicitDepRefs = explicitDepRefsOf crateName;
+      hasDefault =
+        (featuresTable ? default) || (lib.elem "default" optKeys && !(lib.elem "default" explicitDepRefs));
+    in
+    lib.optional hasDefault "default";
+
+  # Local workspace crate dependencies declared in `crates/<name>/Cargo.toml` for the
+  # active target and host modes.
+  crateDepsOf =
+    {
+      mode ? "any",
+      buildMode ? "any",
+      includeDev ? false,
+    }:
+    crateName:
+    let
+      tables = matchingDepTablesOf { inherit mode buildMode includeDev; } crateName;
+      isProcMacro = target: crateManifests.${target}.lib.proc-macro or false;
       extractTable =
-        isDev: attrs:
+        {
+          isDev ? false,
+          isBuild ? false,
+        }:
+        attrs:
         lib.filter (x: x != null) (
           lib.mapAttrsToList (
             depKey: spec:
@@ -358,37 +799,32 @@ let
             in
             if resolved == null then
               null
-            else if isDev then
-              resolved // { optional = false; }
             else
               resolved
+              // {
+                optional = if isDev then false else resolved.optional;
+                targetMode = if isBuild || isProcMacro resolved.target then buildMode else mode;
+              }
           ) attrs
         );
-      normalTables = [
-        (manifest.dependencies or { })
-        (manifest.build-dependencies or { })
-      ]
-      ++ lib.concatMap (t: [
-        (t.dependencies or { })
-        (t.build-dependencies or { })
-      ]) targetTables;
-      devTables = lib.optionals includeDev (
-        [ (manifest.dev-dependencies or { }) ] ++ map (t: t.dev-dependencies or { }) targetTables
-      );
     in
-    lib.concatMap (extractTable false) normalTables ++ lib.concatMap (extractTable true) devTables;
+    lib.concatMap (extractTable { }) tables.normalTables
+    ++ lib.concatMap (extractTable { isBuild = true; }) tables.buildTables
+    ++ lib.concatMap (extractTable { isDev = true; }) tables.devTables;
 
   # Expand intra-crate `[features]` references (`dep:<key>`, `<key>/<feat>`, `<key>?/<feat>`,
-  # and bare `<key>`) to a fixpoint for `crateName`.
+  # and bare `<key>`) to a fixpoint for `crateName`. Strong forwarding `<key>/<feat>` only
+  # activates a same-named feature when `<key>` is an optional dependency.
   expandCrateFeatures =
+    {
+      mode ? "any",
+      buildMode ? "any",
+    }:
     crateName: seedFeatures:
     let
       featuresTable = crateManifests.${crateName}.features or { };
-      explicitDepRefs = sortUnique (
-        lib.concatMap (items: map (lib.removePrefix "dep:") (lib.filter (lib.hasPrefix "dep:") items)) (
-          builtins.attrValues featuresTable
-        )
-      );
+      explicitDepRefs = explicitDepRefsOf crateName;
+      optionalDepKeys = optionalDepKeysOf { inherit mode buildMode; } crateName;
 
       expandNames =
         seen:
@@ -403,7 +839,7 @@ let
                 let
                   depKey = builtins.head (lib.splitString "/" f);
                 in
-                lib.optional (featuresTable ? ${depKey}) depKey
+                lib.optional (lib.elem depKey optionalDepKeys && featuresTable ? ${depKey}) depKey
               else
                 featuresTable.${f} or [ ]
             ) seen
@@ -454,8 +890,11 @@ let
     };
 
   # Transitive local workspace crate closure starting from `roots`, propagating `[features]`
-  # (default features, explicit dependency features, `dep:<key>`, `<key>/<feat>`,
-  # `<key>?/<feat>`, and bare `<key>`) across workspace edges until a fixpoint.
+  # (explicit and implicit default features, explicit dependency features, `dep:<key>`,
+  # `<key>/<feat>`, `<key>?/<feat>`, and bare `<key>`) across workspace edges until a
+  # fixpoint. When `targetProfile` is set (e.g. `"wasm32"`), target dependencies evaluate
+  # predicates against `targetProfile` while build dependencies and proc-macros evaluate
+  # against `"host"`.
   workspaceClosure =
     {
       roots,
@@ -463,35 +902,65 @@ let
       extraFeatures ? { },
       defaultFeatures ? true,
       includeAllOptional ? false,
+      targetProfile ? null,
     }:
     let
-      defaultFeatOf =
-        crateName: lib.optional ((crateManifests.${crateName}.features or { }) ? default) "default";
+      rootMode = if targetProfile == null then "any" else targetProfile;
+      buildMode = if targetProfile == null then "any" else "host";
+      isProcMacro = crateName: crateManifests.${crateName}.lib.proc-macro or false;
+      stateKey = mode: crateName: "${mode}:${crateName}";
 
       initialState = builtins.listToAttrs (
-        map (root: {
-          name = root;
-          value = sortUnique (
-            lib.optionals defaultFeatures (defaultFeatOf root) ++ (extraFeatures.${root} or [ ])
-          );
-        }) (sortUnique roots)
+        map (
+          root:
+          let
+            mode = if isProcMacro root then buildMode else rootMode;
+          in
+          {
+            name = stateKey mode root;
+            value = {
+              crate = root;
+              inherit mode;
+              features = sortUnique (
+                lib.optionals defaultFeatures (defaultFeatOf { inherit mode buildMode; } root)
+                ++ (extraFeatures.${root} or [ ])
+              );
+            };
+          }
+        ) (sortUnique roots)
       );
 
       mergeState =
-        acc: crateName: feats:
+        acc: mode: crateName: feats:
+        let
+          key = stateKey mode crateName;
+          existing =
+            acc.${key} or {
+              crate = crateName;
+              inherit mode;
+              features = [ ];
+            };
+        in
         acc
         // {
-          ${crateName} = sortUnique ((acc.${crateName} or [ ]) ++ feats);
+          ${key} = existing // {
+            features = sortUnique (existing.features ++ feats);
+          };
         };
 
       stepState =
         state:
         builtins.foldl' (
-          acc: crateName:
+          acc: key:
           let
-            activeFeats = state.${crateName};
-            expanded = expandCrateFeatures crateName activeFeats;
-            deps = crateDepsOf { includeDev = lib.elem crateName devRoots; } crateName;
+            entry = state.${key};
+            crateName = entry.crate;
+            mode = entry.mode;
+            expanded = expandCrateFeatures { inherit mode buildMode; } crateName entry.features;
+            deps = crateDepsOf {
+              inherit mode buildMode;
+              includeDev = mode == rootMode && lib.elem crateName devRoots;
+            } crateName;
             activeDeps = lib.filter (
               d: !d.optional || includeAllOptional || lib.elem d.key expanded.enabledOptKeys
             ) deps;
@@ -500,12 +969,17 @@ let
             acc': dep:
             let
               targetFeats =
-                lib.optionals dep.defaultFeatures (defaultFeatOf dep.target)
+                lib.optionals dep.defaultFeatures (
+                  defaultFeatOf {
+                    mode = dep.targetMode;
+                    inherit buildMode;
+                  } dep.target
+                )
                 ++ dep.features
                 ++ (expanded.strongDepFeatures.${dep.key} or [ ])
                 ++ (expanded.weakDepFeatures.${dep.key} or [ ]);
             in
-            mergeState acc' dep.target targetFeats
+            mergeState acc' dep.targetMode dep.target targetFeats
           ) acc activeDeps
         ) state (builtins.attrNames state);
 
@@ -518,7 +992,11 @@ let
 
       finalState = fixState initialState;
     in
-    sortUnique (lib.filter (c: lib.elem c workspaceCrateNames) (builtins.attrNames finalState));
+    sortUnique (
+      lib.filter (c: lib.elem c workspaceCrateNames) (
+        map (entry: entry.crate) (builtins.attrValues finalState)
+      )
+    );
 
   missingFromClosure =
     {
@@ -528,6 +1006,7 @@ let
       extraFeatures ? { },
       defaultFeatures ? true,
       includeAllOptional ? false,
+      targetProfile ? null,
     }:
     lib.filter (dep: !(lib.elem dep crates)) (workspaceClosure {
       inherit
@@ -536,6 +1015,7 @@ let
         extraFeatures
         defaultFeatures
         includeAllOptional
+        targetProfile
         ;
     });
 
@@ -574,6 +1054,7 @@ let
   missingFmtWasm = missingFromClosure {
     crates = fmtWasmCrates;
     roots = fmtWasmRoots;
+    targetProfile = "wasm32";
   };
   overlappingLayers = lib.unique (
     lib.intersectLists foundationCrates engineCrates
