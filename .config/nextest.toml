@@ -96,40 +96,98 @@ test-group = "host-timing"
 filter = "package(sparkles-core) & test(=store::compaction_tests::a_build_can_be_held_to_a_write_rate)"
 retries = 2
 
-# The slowest tests start first, so a shard does not end with one of them running alone
-# after the short tests have finished. The list comes from CI's JUnit timings and only
-# changes the order, so a renamed test merely loses its head start.
+# The slowest tests start first in two priority tiers so a shard does not end with a
+# multi-minute test running alone after the shorter tests have finished. Tier 1 (priority 75)
+# covers tests >= 110 s in CI (and heavy sparkles-reasoner tests that already compile at
+# opt-level = 1) so alphabetical binary ordering cannot delay them behind 40-100 s tests.
+# Tier 2 (priority 50) covers tests around 35-110 s. Both lists come from CI's JUnit
+# timings and only change execution order, so a renamed test merely loses its head start.
 [[profile.default.overrides]]
 filter = """test(/^(\
-crash_images_during_background_full_text_checkpoints_(ordinary|grouped)|\
-sparql::join_tests::galloping_index_joins_match_scans_per_cluster_across_blocks_part_[1-6]_of_6|\
+sparql::cursor::merge::tests::pair_conditions_(fit_within_a_batch_of_every_budget_that_the_staged_test_fits|stay_within_the_bound_on_the_full_batch_fixtures_part_[1-5]_of_5)|\
+sparql::join_tests::flat_hash_joins_give_the_rows_of_a_nested_loop_join_part_[1-4]_of_4|\
+spill_group::distinct_over_order_by_keeps_the_order_or_fails|\
+sparql::opt_tests::(range_filters_read_only_matching_id_ranges|numeric_comparisons_on_an_unordered_column_match_the_generic_filter)|\
+scan_block_budget::full_block_scan_answers_at_every_larger_budget|\
 a_heavy_key_joins_as_a_block_nested_loop|\
-every_inferred_triple_has_a_sound_demand_tree_owl_rl_seed_[123]|\
-spilled_hash_joins_match_eager_at_every_batch_size_(ordered|grouped|inner|unordered)|\
-spilled_optional_and_minus_handle_unbound_keys_optional|\
+distinct_(spilled|two_columns|numbered_duplicates)_fits_every_budget_it_fitted_before|\
+deep_exists_enforces_tight_memory_budget_and_cancellation|\
 sparql::cursor::joinspill::tests::spilled_distinct_of_colliding_rows_is_not_amplified|\
-comment_sweeps|\
+spilled_optional_and_minus_handle_unbound_keys_optional|\
+query::closure_tests::random_sessions_derive_what_the_joins_derive_part_[1-3]_of_3|\
+why_not_a3|\
+compact_dense_type_(demand_preserves_sound_replay|full_materialization_control)|\
+random_ontologies_derive_the_same_facts|\
+classify::retained_norm_tests::copying_wide_sets_polls_inside_them|\
+classify::anchor_subsumption_tests::the_anchors_answer_as_the_scan_on_the_(counting|shoi_and_sroiq)_fixtures|\
+classify::differential_tests::dl_self::sriq_010_falls_back_to_the_witness_classes_past_the_bound|\
+classify::horn_exist_tests::the_fixture_suites_answer_the_same_without_the_entries|\
+classify::differential_tests::dl_steps::a_run_in_steps_derives_the_same_on_every_number_of_threads|\
+classify::rooted_lemma_tests::targeted_ontologies_agree_with_hermit_in_every_arm|\
+classify::horn_range_tests::part_7::the_dl603_fixtures_answer_the_same_with_and_without_the_rule|\
+classify::differential_tests::dl_fixtures::(the_classes_outside_incomplete_have_hermits_answer|part_15::the_classifier_is_sound_everywhere_and_complete_on_what_it_takes_whole)|\
+classify::differential_tests::dl_tier_d::(a_stop_among_redundant_choices_leaves_the_context_open|a_partial_answer_is_part_of_the_full_one_and_complete_where_it_says)|\
+dl_attempt::the_attempts_of_the_fixtures_finish_within_the_default_bound|\
+classify::differential_tests::dl_nom_sweep::the_fixtures_the_nom_rule_opens_run_rooted_and_agree_with_hermit|\
+classify::differential_tests::dl_automata::levels_0_and_2_answer_alike_across_the_fixture_corpus|\
+part_8::every_run_answers_as_hermit_does_for_the_whole_case|\
+cli_ontology::classify_leaves_the_consistency_unknown_when_stopped_early\
+)$/)"""
+priority = 75
+
+[[profile.default.overrides]]
+filter = """test(/^(\
+sparql::opt_tests::(the_numeric_column_answers_as_decoding_does|transitive_paths_expand_large_frontiers_by_sweeps)|\
+sparql::results::encode::tests::(json|csv|tsv|xml)_(equals_sparesults|counts_the_rows_a_failed_writer_took)|\
+sparql::strfilter_tests::(counts_from_runs_match_the_generic_filter|id_ranges_match_reading_every_key)|\
+a_query_that_references_a_registration_gives_the_same_batches_with_the_switch_on_and_off|\
+distinct_(numbered|segmented)_fits_every_budget_it_fitted_before|\
+prov_tests::annotations_match_a_brute_force_recomputation_part_[1-4]_of_4|\
+(nested_exists_streams_and_matches_eager|deep_exists_streams_and_matches_eager_and_per_key|streamed_exists_stays_within_its_memory_budget|order_keys_with_exists_stream_from_the_key_set|bind_exists_streams_from_the_key_set)|\
 sparql::cursor::joinspill::tests::spilled_join_modes_match_eager_execution|\
+crash_images_during_background_full_text_checkpoints_(ordinary|grouped)|\
 crash_images_of_a_dataset_with_full_text_search_(grouped|ordinary)|\
 crash_images_keep_every_acknowledged_commit|\
-random_joins_and_nearest_neighbours_agree|\
-demand_answers_like_materialization_owl_rl_seeds_[135]_and_[246]|\
-sparql_query_cursors_[123]_rows?|\
-sparql_query_with_an_unused_registry_(eager|cursor)|\
-sparql::opt_tests::the_numeric_column_answers_as_decoding_does|\
+sparql::exprcache_tests::(the_table_and_batch_algorithms_agree_with_rows_on_both_sides_of_the_threshold|random_queries_agree_with_and_without_the_cache)|\
 morsel_filters_and_ordered_top_k_agree_with_eager_on_mixed_terms|\
-memory_stays_bounded|\
-incr::prov_tests::annotations_match_a_brute_force_recomputation_part_[1-4]_of_4|\
 ordered_top_k_dedups_union_graph_rows_across_morsels|\
-sparql::join_tests::flat_hash_joins_give_the_rows_of_per_key_lists_in_the_same_order|\
-sparql::join_tests::flat_hash_joins_give_the_rows_of_a_nested_loop_join_part_[1-4]_of_4|\
-streaming_load::every_syntax_and_codec_agree_in_all_parse_modes|\
-exists_evaluated_per_key_stays_eager_and_matches|\
-f16_keeping_after_commit_stays_within_limit|\
-sparql::opt_tests::range_filters_read_only_matching_id_ranges|\
-schema_heavy_demand_answers_like_materialization_part_[1-3]_of_3|\
-incremental::tests::owl_rl_matches_full|\
+sparql::join_tests::galloping_index_joins_match_scans_per_cluster_across_blocks_part_[1-6]_of_6|\
+store::group_model::concurrent_random_writes_on_an_indexed_dataset_match_a_sequential_model|\
+random_joins_and_nearest_neighbours_agree|\
 keyed_join::ask_over_a_large_keyed_join_reads_both_sides_alternately|\
-http::pool_tests::dropping_a_default_streamed_body_releases_its_query_grant\
+f16_keeping_after_commit_stays_within_limit|\
+every_inferred_triple_has_a_sound_demand_tree_owl_rl_seed_[123]|\
+demand_answers_like_materialization_owl_rl_seeds_[135]_and_[246]|\
+equality_table_respects_graph_visibility_and_commits|\
+explain::every_inferred_triple_is_explained_after_incremental_deletions|\
+random_ontologies_close_as_the_rules_do|\
+incremental::the_consequences_of_a_deletion_stop_across_evaluations|\
+incremental::tests::owl_rl_matches_full|\
+classify::differential_tests::dl_fixtures::(the_cases_past_the_bound_fall_back_on_every_schedule|the_counting_cases_with_many_successor_equalities_finish_in_tier_d|the_rooted_run_is_exact_on_the_shoi_fixtures_within_its_bound|part_0[367]::the_classifier_is_sound_everywhere_and_complete_on_what_it_takes_whole)|\
+classify::differential_tests::partial_el_horn::(phase3_worlds_partial_stop_keeps_completed_worlds|randomized_differential_el_and_horn_partial_stops|el_plain_partial_answers_consistent_and_inconsistent)|\
+classify::rooted_lemma_tests::(weighted_rooted_products_finish_the_two_ground_body_cut_reductions|(un)?cut::census_flags_follow_bodies_and_no_body_holds_a_successor_term_of_a_constant::(cautious|cautious_with_counting|eager))|\
+classify::rooted_count_dispatch_tests::q200000[01]::rooted_counting_dispatch_matches_the_scan_on_completed_and_bounded_runs_(cautious|eager)|\
+classify::differential_tests::horn::a_cancellation_polled_once_stops_a_horn_run_wherever_it_comes|\
+classify::differential_tests::dl_number_order::the_fixtures_with_minimums_keep_their_answers_with_the_order|\
+classify::tierd_memory_tests::shared_facts_end_to_end_peak_memory_covers_counting_allocator_heap|\
+classify::differential_tests::dl_nominals::(a_rooted_run_that_merges_equal_individuals_finishes_shoi_022|split_lifecycle_strict_error_invalidation_incremental_reuse_and_inclusive_bound)|\
+classify::differential_tests::dl_tier_d::an_unresolved_inconsistency_leaves_every_class_open|\
+classify::differential_tests::dl_marker_diag_contain::a_tautological_return_product_is_owed_nothing|\
+classify::retained_norm_tests::(part_[1-6]::copying_one_wide_set_polls_inside_it|seed_[1-3]::randomized_parallel_class_edits_match_a_built_index_(two|four)_threads|a_real_cap_refuses_inside_the_index_patch|a_wide_edit_under_a_cap_near_its_need_patches|a_partial_memory_stop_inside_saturation_retries_fresh)|\
+classify::horn_range_tests::part_[34]::the_dl603_fixtures_answer_the_same_with_and_without_the_rule|\
+classify::tierd_data_tests::(a_cancellation_during_a_counting_attempt_stops_the_run|a_stop_in_the_preparation_or_the_publication_ends_its_loops_at_once|a_memory_cap_stops_or_admits_a_counting_attempt_within_it|the_pairs_of_a_data_property_disjointness_are_admitted_before_they_are_reserved)|\
+classify::tests::el_phase2_retained_metadata_shed_lets_required_marking_round_finish|\
+classify::differential_tests::dl_incremental::(eager_)?seeded_edits(_of_tier_d)?_keep_contexts_often_enough_to_test_them|\
+classify::anchor_subsumption_tests::the_anchors_answer_as_the_scan_on_the_(rooted|mixed_data_and_hand)_fixtures|\
+classify::dt_wiring_tests::a_cancellation_polled_once_stops_a_checker_run_wherever_it_comes|\
+part_[1-79]::every_run_answers_as_hermit_does_for_the_whole_case|\
+ask::claims_tests::policy_scoped_text_search_(ignores_excluded_hits_across_pushdown_threshold_and_max_hits|enumerates_many_small_reports_and_deduplicates_links)|\
+cli_ontology::classify_answers_in_part_under_a_deadline|\
+mcp::tests::a_basic_graph_pattern_at_the_plan_limit|\
+http::pool_tests::dropping_a_default_streamed_body_releases_its_query_grant|\
+http::obs_tests::a_late_failure_of_a_default_stream_aborts_the_transfer|\
+evidence::reauth::tests::reauthenticate_long_graph_iri_distinct_receipts_exhausts_at_quad_planning|\
+comment_sweeps|\
+memory_stays_bounded\
 )$/)"""
 priority = 50

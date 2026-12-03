@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$HOME/lanes/wd-x14-534-sub300us-atlas/diag-12t"
+SRC="$HOME/lanes/wd-x14-534-atlas"
+exec >"$ROOT/diag.log" 2>&1
+finish() {
+    code=$?
+    printf "%s\n" "$code" > "$ROOT/diag.exit.tmp"
+    mv "$ROOT/diag.exit.tmp" "$ROOT/diag.exit"
+}
+trap finish EXIT
+
+exec 9>"$HOME/lanes/.bench.lock"
+flock 9
+exec 8>"$HOME/lanes/.heavy.lock"
+flock 8
+export PATH="/run/current-system/sw/bin:/etc/profiles/per-user/kclejeune/bin:$HOME/.nix-profile/bin:/run/wrappers/bin:$PATH"
+echo "Holding locks at $(date -u +%FT%TZ)"
+
+QS=(lang-filter regex-iri two-hop-count contains star-join order-by-full optional-chain expr-agg-arg group-avg export-500k)
+PORT=31535
+
+run_cfg() {
+    local name=$1 client=$2 warmup=$3 reps=$4 spin_mode=$5 spin_cpus=$6
+    local d="$ROOT/$name"
+    rm -rf "$d"
+    mkdir -p "$d/queries"
+    for q in "${QS[@]}"; do cp "$SRC/queries/$q.rq" "$d/queries/"; done
+    cp "$SRC/scripts/nsc-bench-remote.sh" "$d/"
+    ln -s "$SRC/data.nt.zst" "$d/data.nt.zst"
+    ln -s "$SRC/sparkles-tip" "$d/bin-A"
+    ln -s "$SRC/sparkles-tip" "$d/bin-B"
+    cat > "$d/run.env" <<ENV
+DYNAMIC_A=0
+DYNAMIC_B=0
+SHARE_STORE=1
+ROUNDS=3
+REPS=$reps
+WARMUP=$warmup
+RAYON_THREADS=12
+SERVER_CPU=0-11
+CLIENT_CPU=12
+SPIN=0
+PORT=$PORT
+VARIANTS="A B"
+ORDERS="A B B A"
+EXECUTION=streaming,streaming
+REQUEST_CLIENT=$client
+ENV
+    local spids=()
+    if [ "$spin_mode" != "none" ]; then
+        local body="while :; do :; done"
+        [ "$spin_mode" = "syscall" ] && body="while :; do : > /dev/null; done"
+        for c in $spin_cpus; do
+            taskset -c "$c" chrt -i 0 sh -c "$body" >/dev/null 2>&1 &
+            spids+=($!)
+        done
+    fi
+    echo "=== $name start $(date -u +%FT%TZ) client=$client warmup=$warmup reps=$reps spin=$spin_mode ($spin_cpus) ==="
+    local rc=0
+    env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG="C.UTF-8" \
+        bash "$d/nsc-bench-remote.sh" >"$d/remote.log" 2>&1 || rc=$?
+    if [ ${#spids[@]} -gt 0 ]; then
+        kill "${spids[@]}" 2>/dev/null || true
+        wait "${spids[@]}" 2>/dev/null || true
+    fi
+    rm -rf "$d/stores" "$d/srv" "$d/data.nt" "$d/A" "$d/B" "$d/resp.json" "$d/ans.tsv"
+    if [ "$rc" -ne 0 ]; then
+        echo "FAILED $name rc=$rc"
+        return 1
+    fi
+    python3 "$SRC/scripts/nsc-bench-summary.py" "$d" > "$d/summary.md"
+    echo "--- $name summary ---"
+    grep -E "^Validity:|^\| \*\*geometric mean\*\*|^\| (lang-filter|regex-iri|two-hop-count|contains|star-join|order-by-full)" "$d/summary.md" || true
+}
+
+run_cfg c1-curl-nospin           curl        3  10 none    ""
+run_cfg c2-curl-6pcore-syscall   curl       10  10 syscall "0 2 4 6 8 10 12"
+run_cfg c3-curl-12cpu-syscall    curl       10  10 syscall "0 1 2 3 4 5 6 7 8 9 10 11 12"
+run_cfg c4-persist-nospin        persistent 10  20 none    ""
+run_cfg c5-persist-6pcore-sys    persistent 10  20 syscall "0 2 4 6 8 10 12"
+run_cfg c6-persist-6pcore-user   persistent 10  20 user    "0 2 4 6 8 10 12"
+
+echo "DIAG_12T_DONE at $(date -u +%FT%TZ)"

@@ -31,7 +31,8 @@ mod fnlib;
 pub mod geojoin;
 pub mod geopf;
 pub mod georewrite;
-pub(crate) mod group;
+#[doc(hidden)]
+pub mod group;
 pub mod history_svc;
 pub mod hybrid;
 pub mod indexjoin;
@@ -55,7 +56,8 @@ pub mod reasoning;
 mod registeredagg;
 pub mod results;
 mod sample;
-pub(crate) mod sortkey;
+#[doc(hidden)]
+pub mod sortkey;
 pub(crate) mod stable;
 pub mod stats;
 pub mod svccache;
@@ -533,8 +535,9 @@ impl QueryResult {
     }
     // Explicit application copies used only by semantic comparison fixtures.
     // Ownership regressions use the actual public owner APIs, never this helper.
-    #[cfg(test)]
-    pub(crate) fn test_application_rows(&self) -> Vec<Vec<Option<Term>>> {
+    #[cfg(any(test, feature = "failpoints"))]
+    #[doc(hidden)]
+    pub fn test_application_rows(&self) -> Vec<Vec<Option<Term>>> {
         self.rows()
             .expect("application test answer decoding")
             .iter()
@@ -1417,10 +1420,8 @@ fn restrict_source_ctx(
 
 /// Limit a query context's dataset to a graph view that does not read every graph (see
 /// [`DatasetSpec::restrict`]).
-pub(crate) fn restrict_ctx(
-    ctx: &mut Ctx,
-    graphs: Option<&Arc<crate::access::GraphAccess>>,
-) -> Result<()> {
+#[doc(hidden)]
+pub fn restrict_ctx(ctx: &mut Ctx, graphs: Option<&Arc<crate::access::GraphAccess>>) -> Result<()> {
     let Some(a) = graphs.filter(|a| !a.reads_everything()) else {
         return Ok(());
     };
@@ -1836,7 +1837,8 @@ pub fn execute_query(
 
 /// [`execute_query`] charging an upstream [`sparkles_budget::ParentHandle`] (used by
 /// incremental view `recompute` evaluation).
-pub(crate) fn execute_query_with_parent(
+#[doc(hidden)]
+pub fn execute_query_with_parent(
     snap: Arc<Snapshot>,
     parsed: &Query,
     opts: &QueryOptions,

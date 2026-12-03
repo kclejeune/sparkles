@@ -10,7 +10,7 @@
 #               base with REV; ignored with --premerge and --cmd
 #   --premerge  run scripts/premerge.sh instead of ci.sh
 #   --cmd       run COMMAND with bash -c in the checkout instead of ci.sh, such as
-#               'mbx check' or 'mbx nextest run -p sparkles-core --test csvw_conformance'
+#               'mbx check' or 'mbx nextest run -p sparkles-mapping --test csvw_conformance'
 #   --worktree  check the working tree as it is, with its uncommitted and untracked files,
 #               instead of REV
 #   --no-wait   start the job and return; --status and --fetch follow it

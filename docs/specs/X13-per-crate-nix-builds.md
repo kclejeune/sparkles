@@ -67,5 +67,26 @@ record is asserted here. The Outcome describes its current investigation scope.
 
 ## Outcome
 
-The CI consolidation work landed separately. The per-crate comparison remains future
-work, and no controlled result establishes that Crane or crate2nix is faster here.
+The CI consolidation work landed separately. The flake now uses a four-layer Crane build
+(`sparkles-deps`, `sparkles-deps-foundation`, `sparkles-deps-engine` and `sparkles-cli`)
+with shared `lib.fileset` filtering (`nix/sources.nix`), a decoupled `sparkles-tests-deps`
+layer for `checks.sparkles-tests`, and two-layer Crane builds for `sparkles-ffi` and
+`sparkles-node-native` alongside strict `binding-deps` filesets for all three language
+bindings.
+
+On `wally` (`x86_64-linux`, `-j 1 --cores 8`, revision `83a16238c`), an end-to-end build
+confirmed zero lower-layer recompilation across the four CLI layers. `sparkles-deps` built
+third-party dependencies in 237 s with a 929 MiB `target.tar.zst` archive.
+`sparkles-deps-foundation` compiled the 10 foundation crates and vendored `spargebra` in
+78 s with a 68 MiB Linux incremental delta. `sparkles-deps-engine` compiled `sparkles-core`,
+the five satellite crates and `sparkles` in 323 s with a 243 MiB delta. `sparkles-cli`
+compiled only `sparkles-server` and linked the binary in 584 s. On Darwin the pinned crane
+hook writes full archives instead of incremental deltas. For source-content edits that
+preserve workspace manifests and target layout, editing `crates/sparkles-server` keeps the
+first three layers, the unit tests and all language bindings unchanged, editing
+`crates/sparkles-core` keeps `sparkles-deps`, `sparkles-deps-foundation` and the bindings'
+third-party layers unchanged, and editing documentation, UI, JavaScript or tests leaves
+unrelated Rust derivations unchanged.
+
+Full per-crate crate2nix evaluation remains deferred unless future measurements show that
+the bounded incremental Crane deltas or `sparkles-deps-engine` rebuild times exceed budget.

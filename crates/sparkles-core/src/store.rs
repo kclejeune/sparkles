@@ -8062,7 +8062,9 @@ impl Store {
         };
         let check = (crate::guard::Changes::Unknown, o);
         // the quads parsed, as a transactional replace counts them
-        self.rebuild_locked(&mut w, &snap, sources, &[], &graphs, bulk, check)
+        let (parsed, receipt, _) =
+            self.rebuild_locked(&mut w, &snap, sources, &[], &graphs, bulk, check)?;
+        Ok((parsed, receipt))
     }
 
     /// Compact: merge base ⊕ delta into a new generation. The data does not change, so
@@ -8078,7 +8080,8 @@ impl Store {
     /// transaction), less the graphs in `drop_graphs`. A compaction keeps the head and
     /// builds and catches up on its own (see [`compact_with`](Self::compact_with)); both
     /// publish through [`switch_generation`](Self::switch_generation).
-    /// Returns the number of quads its sources parsed, duplicates included, and the receipt.
+    /// Returns the number of quads its sources parsed, duplicates included, the receipt
+    /// and the exact published snapshot.
     #[allow(clippy::too_many_arguments)]
     fn rebuild_locked(
         &self,
@@ -8089,7 +8092,7 @@ impl Store {
         drop_graphs: &[Id],
         bulk: BulkCommit<'_>,
         check: (crate::guard::Changes<'_>, &crate::guard::WriteOptions),
-    ) -> Result<(u64, Receipt)> {
+    ) -> Result<(u64, Receipt, Arc<Snapshot>)> {
         self.rebuild_locked_classified(w, snap, extra, extra_quads, drop_graphs, bulk, check)
             .map_err(SparqlLoadError::into_inner)
     }
@@ -8104,7 +8107,7 @@ impl Store {
         drop_graphs: &[Id],
         bulk: BulkCommit<'_>,
         check: (crate::guard::Changes<'_>, &crate::guard::WriteOptions),
-    ) -> std::result::Result<(u64, Receipt), SparqlLoadError> {
+    ) -> std::result::Result<(u64, Receipt, Arc<Snapshot>), SparqlLoadError> {
         let (changes, o) = check;
         // The graphs it drops are checked here, and its sources are checked quad by quad
         // while the build reads them. When `skip_if_unchanged` is set, branch protection
@@ -8270,6 +8273,7 @@ impl Store {
                     validation: None,
                     annotation: self.annotation(w.head.seq).unwrap_or_default(),
                 },
+                prior,
             ));
         }
         if bulk.skip_if_unchanged
@@ -8603,9 +8607,10 @@ impl Store {
         self.rebuild_geo_locked(&mut new_snap, snap);
         // The bulk commit has no change list, so the tail announces no delta, and it
         // schedules its own index work below.
+        let published_snap = Arc::new(new_snap);
         self.publish_committed(Publication::Commit(Committed {
             info: head,
-            snapshot: Arc::new(new_snap),
+            snapshot: published_snap.clone(),
             configuration,
             log_end: None,
             changes: None,
@@ -8668,7 +8673,7 @@ impl Store {
             validation,
             annotation,
         };
-        Ok((parsed, receipt))
+        Ok((parsed, receipt, published_snap))
     }
 
     /// Build the generation of a bulk commit next to the current one: the quads of
@@ -9963,6 +9968,13 @@ impl WriteTxn<'_> {
         !self.log.is_empty() || !self.bulk.is_empty()
     }
 
+    /// Read-only view of quads buffered via [`insert_bulk`](Self::insert_bulk) that will
+    /// be merged into a freshly built generation on commit and are not yet visible through
+    /// [`view`](Self::view).
+    pub fn staged_bulk_quads(&self) -> &[[Id; 4]] {
+        &self.bulk
+    }
+
     /// Insert many quads. Batches above the store's `bulk_threshold` are not
     /// applied to the delta; on commit they are merged into a freshly built generation
     /// (QLever-style rebuild), which is much faster than per-quad delta inserts. Staged
@@ -10015,6 +10027,15 @@ impl WriteTxn<'_> {
         self.commit_with_hook(None)
     }
 
+    /// Durably commit and publish a new snapshot, returning both the [`Receipt`] and the
+    /// exact published [`Snapshot`] captured before releasing the writer lock.
+    ///
+    /// When the transaction has no net effect (`receipt.committed == false`), the returned
+    /// snapshot is the unchanged base snapshot at which the transaction executed.
+    pub fn commit_with_snapshot(self) -> Result<(Receipt, Arc<Snapshot>)> {
+        self.commit_with_required_prefixes_and_snapshot(None, BTreeSet::new())
+    }
+
     pub(crate) fn commit_with_hook(
         self,
         hook: Option<crate::guard::CommitHook<'_>>,
@@ -10027,6 +10048,15 @@ impl WriteTxn<'_> {
         hook: Option<crate::guard::CommitHook<'_>>,
         required_prefixes: BTreeSet<String>,
     ) -> Result<Receipt> {
+        self.commit_with_required_prefixes_and_snapshot(hook, required_prefixes)
+            .map(|(r, _)| r)
+    }
+
+    fn commit_with_required_prefixes_and_snapshot(
+        self,
+        hook: Option<crate::guard::CommitHook<'_>>,
+        required_prefixes: BTreeSet<String>,
+    ) -> Result<(Receipt, Arc<Snapshot>)> {
         let span = tracing::info_span!(
             target: "sparkles::commit",
             "commit",
@@ -10042,7 +10072,7 @@ impl WriteTxn<'_> {
         };
         let r = self.commit_inner(&mut observation.sample, hook, required_prefixes);
         drop(observation);
-        if let Ok(r) = &r
+        if let Ok((r, _)) = &r
             && r.committed
         {
             // as i64: exporters render u64 fields as strings
@@ -10058,7 +10088,7 @@ impl WriteTxn<'_> {
         sync: &mut Option<(SyncPath, std::time::Duration)>,
         hook: Option<crate::guard::CommitHook<'_>>,
         required_prefixes: BTreeSet<String>,
-    ) -> Result<Receipt> {
+    ) -> Result<(Receipt, Arc<Snapshot>)> {
         self._callback_owner.check()?;
         if self.guard.poisoned
             || (!self.idle_group && self.store.group.as_ref().is_some_and(|g| g.failed()))
@@ -10145,13 +10175,16 @@ impl WriteTxn<'_> {
                     let _publish_gate = self.store.check_publish_gated(&self.opts)?;
                 }
                 let head = self.guard.head;
-                return Ok(Receipt {
-                    dataset_id: self.store.owner_dataset_id(),
-                    committed: false,
-                    commit: head,
-                    validation: None,
-                    annotation: self.store.annotation(head.seq).unwrap_or_default(),
-                });
+                return Ok((
+                    Receipt {
+                        dataset_id: self.store.owner_dataset_id(),
+                        committed: false,
+                        commit: head,
+                        validation: None,
+                        annotation: self.store.annotation(head.seq).unwrap_or_default(),
+                    },
+                    self.base.clone(),
+                ));
             }
             let head = self.guard.head.seq;
             let validation = self.store.run_guard(
@@ -10268,10 +10301,10 @@ impl WriteTxn<'_> {
             },
             &self.opts,
         );
-        let (_, receipt) =
+        let (_, receipt, published_snap) =
             self.store
                 .rebuild_locked(&mut self.guard, &view, &[], &bulk, &[], commit, check)?;
-        Ok(receipt)
+        Ok((receipt, published_snap))
     }
 
     /// Whether this commit joins a group. A commit of a store with group commit on that
@@ -10325,7 +10358,7 @@ impl WriteTxn<'_> {
         &mut self,
         validation: Option<Arc<crate::guard::ValidationSummary>>,
         hook: Option<crate::guard::CommitHook<'_>>,
-    ) -> Result<Receipt> {
+    ) -> Result<(Receipt, Arc<Snapshot>)> {
         let gen_ = &self.base.generation;
         let message = match &self.opts.message {
             Some(m) => crate::annotations::validate_message(m)?,
@@ -10385,7 +10418,7 @@ impl WriteTxn<'_> {
         let snap = Arc::new(snap);
         self.store.publish_committed(Publication::Commit(Committed {
             info: c,
-            snapshot: snap,
+            snapshot: snap.clone(),
             configuration: self.configuration,
             log_end: None,
             changes: Some(&self.log),
@@ -10398,13 +10431,16 @@ impl WriteTxn<'_> {
         if tracked {
             self.guard.poisoned = false;
         }
-        Ok(Receipt {
-            dataset_id: self.store.owner_dataset_id(),
-            committed: true,
-            commit: c,
-            validation,
-            annotation,
-        })
+        Ok((
+            Receipt {
+                dataset_id: self.store.owner_dataset_id(),
+                committed: true,
+                commit: c,
+                validation,
+                annotation,
+            },
+            snap,
+        ))
     }
 
     /// The bytes the commit appends to the WAL.

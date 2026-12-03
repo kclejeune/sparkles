@@ -64,7 +64,7 @@ pub struct FactWitnesses {
     pub commit: u64,
     /// the minimal kept witnesses, smallest first, and whether others may exist
     /// (`truncated`). `count` is the number of kept witnesses.
-    pub annotation: sparkles_core::incr::Annotation,
+    pub annotation: sparkles_incremental::Annotation,
 }
 
 impl Default for Cache {
@@ -183,7 +183,7 @@ impl Cache {
     /// RDF triples, are left out.
     pub fn witness_dependents(
         &self,
-        key: &sparkles_core::incr::FactKey,
+        key: &sparkles_incremental::FactKey,
     ) -> Option<(u64, Vec<oxrdf::Triple>)> {
         let slot = self.kept.lock();
         let k = slot.kept.as_ref()?;
@@ -226,29 +226,53 @@ impl Cache {
             .map(|k| (k.closure.graph.live(), k.commit))
     }
 
+    /// Epoch of the kept closure, when one is held in memory.
+    pub fn epoch(&self) -> Option<crate::contract::DerivationEpoch> {
+        self.kept
+            .lock()
+            .kept
+            .as_ref()
+            .map(|k| crate::contract::DerivationEpoch::from_snapshot(&k.snap, k.branch_id))
+    }
+
     /// Take the kept closure out for a run that wants the closure of `want`. A closure of
-    /// another dataset, commit or generation, or for other rules or input graphs, is of no
-    /// use to the run: it is dropped, and the run does not fail for its memory. One the run
-    /// can use is taken only when its heap fits `budget`, and is charged there; one that
-    /// does not fit stays for a later run, and the result is the error.
-    fn take_for(&self, budget: &Arc<Budget>, want: &Want<'_>) -> Taken {
+    /// another dataset, branch, commit or generation, or for other rules or input graphs,
+    /// is of no use to the run: unless `preserve_on_mismatch` is set (strict
+    /// `IncrementalOnly` refusals), it is dropped, and the run does not fail for its
+    /// memory. One the run can use is taken only when its heap fits `budget`, and is
+    /// charged there; one that does not fit stays for a later run, and the result is the
+    /// error.
+    fn take_for(&self, budget: &Arc<Budget>, want: &Want<'_>, preserve_on_mismatch: bool) -> Taken {
         let (taken, taken_gen, mismatch) = {
             let mut slot = self.kept.lock();
             let Some(kept) = slot.kept.as_ref() else {
                 return Taken::None;
             };
             if kept.dataset_id != want.dataset_id
+                || kept.branch_id != want.branch_id
                 || kept.commit != want.since
                 || !Arc::ptr_eq(&kept.snap.generation, want.generation)
             {
-                slot.generation = slot.generation.wrapping_add(1);
-                (slot.kept.take(), 0, Some(Taken::None))
+                if preserve_on_mismatch {
+                    (None, 0, Some(Taken::None))
+                } else {
+                    slot.generation = slot.generation.wrapping_add(1);
+                    (slot.kept.take(), 0, Some(Taken::None))
+                }
             } else if kept.digest != want.digest {
-                slot.generation = slot.generation.wrapping_add(1);
-                (slot.kept.take(), 0, Some(Taken::RulesChanged))
+                if preserve_on_mismatch {
+                    (None, 0, Some(Taken::RulesChanged))
+                } else {
+                    slot.generation = slot.generation.wrapping_add(1);
+                    (slot.kept.take(), 0, Some(Taken::RulesChanged))
+                }
             } else if kept.inputs != want.inputs {
-                slot.generation = slot.generation.wrapping_add(1);
-                (slot.kept.take(), 0, Some(Taken::InputsChanged))
+                if preserve_on_mismatch {
+                    (None, 0, Some(Taken::InputsChanged))
+                } else {
+                    slot.generation = slot.generation.wrapping_add(1);
+                    (slot.kept.take(), 0, Some(Taken::InputsChanged))
+                }
             } else {
                 let generation = slot.generation;
                 (slot.kept.take(), generation, None)
@@ -272,30 +296,72 @@ impl Cache {
         if let Some(hook) = self.on_take_detached.lock().take() {
             hook();
         }
-        let restore = |this: &Self, kept: Kept, expected_gen: u64| {
-            let displaced = {
-                let mut slot = this.kept.lock();
-                if slot.generation == expected_gen && slot.kept.is_none() {
-                    slot.kept = Some(kept);
-                    None
-                } else {
-                    Some(kept)
-                }
-            };
-            drop(displaced);
-        };
+        let old_retained = kept.closure.graph.budget().clone();
+        let before_used = old_retained.used();
+        if preserve_on_mismatch {
+            old_retained.pause_trim(true);
+        }
         if let Err(e) = kept.transfer_budget(budget) {
+            if preserve_on_mismatch {
+                old_retained.pause_trim(false);
+            }
             if let Some(w) = excluded_witnesses {
                 kept.witnesses = Some(w);
             }
-            restore(self, kept, taken_gen);
+            self.restore_at_generation_inner(kept, taken_gen, false);
             return Taken::Refused(
                 e.with_context(" (taking the closure kept in memory)".into())
                     .into(),
             );
         }
-        drop(excluded_witnesses);
-        Taken::Kept(Box::new(kept))
+        if preserve_on_mismatch {
+            let released = before_used.saturating_sub(old_retained.used());
+            let retained_credit = Held::try_new_exact(&old_retained, released)
+                .expect("prior retained credit remained reserved while trim was paused");
+            old_retained.pause_trim(false);
+            Taken::Kept(Box::new(TakenKept {
+                kept,
+                slot_generation: taken_gen,
+                retained_credit: Some(retained_credit),
+                excluded_witnesses,
+            }))
+        } else {
+            drop(excluded_witnesses);
+            Taken::Kept(Box::new(TakenKept {
+                kept,
+                slot_generation: taken_gen,
+                retained_credit: None,
+                excluded_witnesses: None,
+            }))
+        }
+    }
+
+    fn slot_matches_empty(&self, expected_gen: u64) -> bool {
+        let slot = self.kept.lock();
+        slot.generation == expected_gen && slot.kept.is_none()
+    }
+
+    fn restore_at_generation(&self, k: Kept, expected_gen: u64) -> bool {
+        self.restore_at_generation_inner(k, expected_gen, true)
+    }
+
+    fn restore_at_generation_inner(&self, k: Kept, expected_gen: u64, check_limit: bool) -> bool {
+        if check_limit && k.closure.graph.live() > self.max_triples.load(Ordering::Relaxed) {
+            drop(k);
+            return false;
+        }
+        let displaced = {
+            let mut slot = self.kept.lock();
+            if slot.generation == expected_gen && slot.kept.is_none() {
+                slot.kept = Some(k);
+                None
+            } else {
+                Some(k)
+            }
+        };
+        let restored = displaced.is_none();
+        drop(displaced);
+        restored
     }
 
     fn put(&self, k: Kept) {
@@ -315,6 +381,7 @@ impl Cache {
 /// The state a run needs the kept closure to be the materialization of.
 struct Want<'a> {
     dataset_id: uuid::Uuid,
+    branch_id: uuid::Uuid,
     since: u64,
     generation: &'a Arc<Generation>,
     digest: u64,
@@ -324,9 +391,19 @@ struct Want<'a> {
     witnesses: Option<usize>,
 }
 
+/// A kept entry detached by [`Cache::take_for`], carrying its slot generation token and,
+/// when rollback preservation is active, its already-reserved retained credit and any
+/// prior witnesses excluded from the active run.
+struct TakenKept {
+    kept: Kept,
+    slot_generation: u64,
+    retained_credit: Option<Held>,
+    excluded_witnesses: Option<Witnesses>,
+}
+
 /// What [`Cache::take_for`] found.
 enum Taken {
-    /// no closure is kept, or one of another dataset, commit or generation
+    /// no closure is kept, or one of another dataset, branch, commit or generation
     None,
     /// the kept closure is for other rules
     RulesChanged,
@@ -334,11 +411,12 @@ enum Taken {
     InputsChanged,
     /// the kept closure does not fit the budget, and stays
     Refused(anyhow::Error),
-    Kept(Box<Kept>),
+    Kept(Box<TakenKept>),
 }
 
 pub(crate) struct Kept {
     dataset_id: uuid::Uuid,
+    branch_id: uuid::Uuid,
     /// the commit the closure is the materialization of
     commit: u64,
     digest: u64,
@@ -352,6 +430,10 @@ pub(crate) struct Kept {
     generalized: FxHashSet<Triple>,
     /// the generalized facts as saved with the dataset for `commit`
     saved: Option<SavedMeta>,
+    /// `true` when this entry was reconstructed from RDF triples after an abort and
+    /// therefore lacks internal relation facts; the next incremental pass must rebuild
+    /// relation facts from the program's relation part before deletion.
+    needs_relation_rebuild: bool,
     /// retained charge for `generalized`, declared after it so payload drops first
     generalized_held: Held,
 }
@@ -360,6 +442,21 @@ impl Kept {
     /// Atomically validate, reserve once on `budget`, and commit credit for the closure,
     /// its witnesses, and its generalized facts without dropping a probe reservation.
     fn transfer_budget(&mut self, budget: &Arc<Budget>) -> Result<(), BudgetFailure> {
+        let mut prepared = Held::new(budget);
+        self.transfer_budget_using(budget, &mut prepared)?;
+        debug_assert_eq!(prepared.bytes(), 0);
+        drop(prepared);
+        Ok(())
+    }
+
+    /// Like [`transfer_budget`](Self::transfer_budget), consuming already-reserved credit
+    /// from `prepared` on `budget` before requesting any additional bytes from `budget`.
+    fn transfer_budget_using(
+        &mut self,
+        budget: &Arc<Budget>,
+        prepared: &mut Held,
+    ) -> Result<(), BudgetFailure> {
+        debug_assert!(Arc::ptr_eq(prepared.budget(), budget));
         let closure_plan = self.closure.plan_budget_transfer(budget)?;
         let witness_plan = match &self.witnesses {
             Some(w) => w.plan_budget_transfer(budget)?,
@@ -386,19 +483,173 @@ impl Kept {
             .checked_add(witness_plan.unwrap_or(0))
             .and_then(|n| n.checked_add(gen_plan.unwrap_or(0)))
             .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
-        let mut prepared = Held::try_new_exact(budget, total)?;
+        if total > prepared.bytes() {
+            let extra = Held::try_new_exact(budget, total - prepared.bytes())?;
+            prepared.absorb(extra);
+        }
         self.closure
-            .apply_budget_transfer(closure_plan, budget, &mut prepared);
+            .apply_budget_transfer(closure_plan, budget, prepared);
         if let Some(w) = self.witnesses.as_mut() {
-            w.apply_budget_transfer(witness_plan, &mut prepared);
+            w.apply_budget_transfer(witness_plan, prepared);
         }
         if let Some(gen_bytes) = gen_plan {
             let old_gen = std::mem::replace(&mut self.generalized_held, prepared.split(gen_bytes));
             drop(old_gen);
         }
-        debug_assert_eq!(prepared.bytes(), 0);
-        drop(prepared);
         Ok(())
+    }
+}
+
+/// Receipt allowing [`Cache`] restoration on a pre-commit abort or strict refusal after
+/// a kept closure was taken out for in-place update.
+pub(crate) struct PriorCacheReceipt {
+    dataset_id: uuid::Uuid,
+    branch_id: uuid::Uuid,
+    commit: u64,
+    digest: u64,
+    inputs: Vec<GraphRef>,
+    snap: Arc<Snapshot>,
+    generalized_keys: Vec<[Vec<u8>; 3]>,
+    witnesses: Option<Witnesses>,
+    saved: Option<SavedMeta>,
+    /// Slot generation observed when the prior entry was detached from `Cache`.
+    slot_generation: u64,
+    /// Already-reserved retained credit held on the prior entry's retained budget so
+    /// rollback succeeds even when a shared retained parent is contended.
+    retained_credit: Option<Held>,
+}
+
+/// Restore a prior in-memory cache entry at `receipt.snap` after an aborted update or
+/// pre-commit verification failure so a subsequent strict retry stays usable, preserving
+/// witnesses, marking internal relation facts for rebuild, leaving `closure.defaults`
+/// as `None` so `default_geometry_changes` reconstructs both synthetic GeoSPARQL defaults
+/// and their explicit flags on the next incremental run, reusing the reserved retained
+/// credit, and respecting `receipt.slot_generation`.
+pub(crate) fn restore_prior(cache: Option<&Cache>, mut receipt: PriorCacheReceipt) {
+    let Some(cache) = cache else {
+        return;
+    };
+    if !cache.slot_matches_empty(receipt.slot_generation) {
+        return;
+    }
+    let unlimited = Budget::unlimited();
+    let Ok(terms) = Terms::new_in(receipt.snap.clone(), &unlimited) else {
+        return;
+    };
+    let mut generalized = FxHashSet::default();
+    for k in &receipt.generalized_keys {
+        let Ok(s) = terms.try_id_for_key(&k[0]) else {
+            return;
+        };
+        let Ok(p) = terms.try_id_for_key(&k[1]) else {
+            return;
+        };
+        let Ok(o) = terms.try_id_for_key(&k[2]) else {
+            return;
+        };
+        generalized.insert([s, p, o]);
+    }
+    let ids = input_ids(&receipt.snap, None, &receipt.inputs);
+    let Ok(mut closure) = reconstruct(
+        &receipt.snap,
+        terms,
+        &Changes::default(),
+        &generalized,
+        &ids,
+        &unlimited,
+    ) else {
+        return;
+    };
+    if closure.settle().is_err() {
+        return;
+    }
+    let _ = closure.graph.ensure_index(true, true);
+    let _ = closure.graph.ensure_index(false, true);
+    let (kept_budget, mut prepared) = match receipt.retained_credit.take() {
+        Some(credit) => (credit.budget().clone(), credit),
+        None => {
+            let b = Budget::retained(None, cache.retained_parent());
+            let h = Held::new(&b);
+            (b, h)
+        }
+    };
+    let Ok(closure_plan) = closure.plan_budget_transfer(&kept_budget) else {
+        return;
+    };
+    let witness_plan = match &receipt.witnesses {
+        Some(w) => match w.plan_budget_transfer(&kept_budget) {
+            Ok(plan) => plan,
+            Err(_) => return,
+        },
+        None => None,
+    };
+    let gen_bytes = set_bytes(&generalized);
+    let Some(total) = closure_plan
+        .total
+        .checked_add(witness_plan.unwrap_or(0))
+        .and_then(|n| n.checked_add(gen_bytes))
+    else {
+        return;
+    };
+    if total > prepared.bytes() {
+        let Ok(extra) = Held::try_new_exact(&kept_budget, total - prepared.bytes()) else {
+            return;
+        };
+        prepared.absorb(extra);
+    }
+    closure.apply_budget_transfer(closure_plan, &kept_budget, &mut prepared);
+    if let Some(w) = receipt.witnesses.as_mut() {
+        w.apply_budget_transfer(witness_plan, &mut prepared);
+    }
+    let generalized_held = prepared.split(gen_bytes);
+    drop(prepared);
+    let _ = cache.restore_at_generation(
+        Kept {
+            dataset_id: receipt.dataset_id,
+            branch_id: receipt.branch_id,
+            commit: receipt.commit,
+            digest: receipt.digest,
+            inputs: receipt.inputs,
+            snap: receipt.snap,
+            closure,
+            witnesses: receipt.witnesses,
+            generalized,
+            saved: receipt.saved,
+            needs_relation_rebuild: true,
+            generalized_held,
+        },
+        receipt.slot_generation,
+    );
+}
+
+/// Park an unmutated [`TakenKept`] back into `cache` after migrating its budget charges
+/// off the aborted run's work budget onto the reserved retained budget, respecting the
+/// detached slot generation token.
+fn return_unmutated(cache: Option<&Cache>, mut taken: TakenKept) {
+    let Some(cache) = cache else {
+        return;
+    };
+    if !cache.slot_matches_empty(taken.slot_generation) {
+        return;
+    }
+    if let Some(w) = taken.excluded_witnesses.take() {
+        taken.kept.witnesses = Some(w);
+    }
+    let (kept_budget, mut prepared) = match taken.retained_credit.take() {
+        Some(credit) => (credit.budget().clone(), credit),
+        None => {
+            let b = Budget::retained(None, cache.retained_parent());
+            let h = Held::new(&b);
+            (b, h)
+        }
+    };
+    if taken
+        .kept
+        .transfer_budget_using(&kept_budget, &mut prepared)
+        .is_ok()
+    {
+        drop(prepared);
+        let _ = cache.restore_at_generation(taken.kept, taken.slot_generation);
     }
 }
 
@@ -428,6 +679,10 @@ pub(crate) struct Previous {
     pub saved: Option<SavedMeta>,
     /// the charge of the changes and the generalized facts
     pub held: Held,
+    /// rollback receipt when the closure was taken from an in-memory [`Cache`]
+    pub prior_receipt: Option<PriorCacheReceipt>,
+    /// `true` when internal relation facts must be rebuilt before deletion
+    pub needs_relation_rebuild: bool,
 }
 
 /// Find the closure of the materialization at commit `since`, and the changes from
@@ -563,6 +818,7 @@ pub(crate) fn kept_changes(
             .as_ref()
             .filter(|k| {
                 k.dataset_id == store.dataset_id()
+                    && k.branch_id == store.branch_id()
                     && k.commit == since
                     && Arc::ptr_eq(&k.snap.generation, &snap.generation)
             })
@@ -618,46 +874,151 @@ pub(crate) fn previous(
     raw: Result<RawChanges, String>,
     budget: &Arc<Budget>,
     witnesses: Option<usize>,
+    preserve_cache_on_mismatch: bool,
 ) -> anyhow::Result<Previous> {
     let dataset_id = store.dataset_id();
-    let rules_changed = || Fallback("the rules changed since the previous run".into());
-    let inputs_changed = || Fallback("the input graphs changed since the previous run".into());
+    let branch_id = store.branch_id();
+    let rules_changed = || Fallback(crate::contract::FallbackReason::ProgramChanged);
+    let inputs_changed = || Fallback(crate::contract::FallbackReason::InputsChanged);
     let ids = input_ids(snap, None, inputs);
     let want = Want {
         dataset_id,
+        branch_id,
         since,
         generation: &snap.generation,
         digest,
         inputs,
         witnesses,
     };
-    let kept = match cache.map_or(Taken::None, |c| c.take_for(budget, &want)) {
+    let kept = match cache.map_or(Taken::None, |c| {
+        c.take_for(budget, &want, preserve_cache_on_mismatch)
+    }) {
         Taken::None => None,
         Taken::RulesChanged => return Err(rules_changed().into()),
         Taken::InputsChanged => return Err(inputs_changed().into()),
         Taken::Refused(e) => return Err(e),
         Taken::Kept(k) => Some(*k),
     };
-    if let Some(k) = kept {
+    if let Some(taken) = kept {
+        let raw = match raw {
+            Ok(r) => r,
+            Err(reason) => {
+                if preserve_cache_on_mismatch {
+                    return_unmutated(cache, taken);
+                }
+                return Err(
+                    Fallback(crate::contract::FallbackReason::DeltaUnavailable { reason }).into(),
+                );
+            }
+        };
+        let cloned_witnesses = if preserve_cache_on_mismatch && taken.excluded_witnesses.is_none() {
+            match taken.kept.witnesses.as_ref() {
+                Some(w) => match w.try_clone_with_budget(budget) {
+                    Ok(copy) => Some(copy),
+                    Err(e) => {
+                        return_unmutated(cache, taken);
+                        return Err(e.into());
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        let TakenKept {
+            kept: k,
+            slot_generation,
+            retained_credit,
+            excluded_witnesses,
+        } = taken;
         let Kept {
+            dataset_id: kept_ds,
+            branch_id: kept_branch,
+            commit: kept_commit,
+            digest: kept_digest,
+            inputs: kept_inputs,
+            snap: kept_snap,
             mut closure,
             mut witnesses,
             mut generalized,
             saved,
+            needs_relation_rebuild,
             generalized_held,
-            ..
         } = k;
-        let raw = raw.map_err(Fallback)?;
         let mut held = generalized_held;
-        let moved = closure.terms.rebase(snap.clone())?;
-        closure.remap(&moved)?;
+        let prior_receipt = preserve_cache_on_mismatch.then(|| {
+            let generalized_keys: Vec<[Vec<u8>; 3]> = generalized
+                .iter()
+                .filter_map(|t| {
+                    Some([
+                        closure.terms.key_of(t[0])?,
+                        closure.terms.key_of(t[1])?,
+                        closure.terms.key_of(t[2])?,
+                    ])
+                })
+                .collect();
+            PriorCacheReceipt {
+                dataset_id: kept_ds,
+                branch_id: kept_branch,
+                commit: kept_commit,
+                digest: kept_digest,
+                inputs: kept_inputs,
+                snap: kept_snap,
+                generalized_keys,
+                witnesses: excluded_witnesses.or(cloned_witnesses),
+                saved: saved.clone(),
+                slot_generation,
+                retained_credit,
+            }
+        });
+        let moved = match closure.terms.rebase(snap.clone()) {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(r) = prior_receipt {
+                    restore_prior(cache, r);
+                }
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = closure.remap(&moved) {
+            if let Some(r) = prior_receipt {
+                restore_prior(cache, r);
+            }
+            return Err(e.into());
+        }
         if let Some(w) = witnesses.as_mut() {
             w.remap(&moved);
         }
-        let old_lookups = closure.set_inputs(snap.clone(), run_ids)?;
-        remap_set(&mut generalized, &moved, None)?;
-        held.set(set_bytes(&generalized))?;
-        let changes = raw.resolve(&closure.terms, snap, &ids, &mut held)?;
+        let old_lookups = match closure.set_inputs(snap.clone(), run_ids) {
+            Ok(l) => l,
+            Err(e) => {
+                if let Some(r) = prior_receipt {
+                    restore_prior(cache, r);
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = remap_set(&mut generalized, &moved, None) {
+            if let Some(r) = prior_receipt {
+                restore_prior(cache, r);
+            }
+            return Err(e.into());
+        }
+        if let Err(e) = held.set(set_bytes(&generalized)) {
+            if let Some(r) = prior_receipt {
+                restore_prior(cache, r);
+            }
+            return Err(e.into());
+        }
+        let changes = match raw.resolve(&closure.terms, snap, &ids, &mut held) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(r) = prior_receipt {
+                    restore_prior(cache, r);
+                }
+                return Err(e);
+            }
+        };
         // the remembered lookups follow the changes: with one input graph they take them
         // in, and with several the answers they touch are dropped
         if let Some(mut l) = old_lookups {
@@ -679,8 +1040,12 @@ pub(crate) fn previous(
             }
             closure.put_lookups(l);
         }
-        closure.settle()?;
-        budget.check()?;
+        if let Err(e) = closure.settle().and_then(|()| budget.check()) {
+            if let Some(r) = prior_receipt {
+                restore_prior(cache, r);
+            }
+            return Err(e.into());
+        }
         return Ok(Previous {
             closure,
             witnesses,
@@ -689,10 +1054,16 @@ pub(crate) fn previous(
             source: "memory",
             saved,
             held,
+            prior_receipt,
+            needs_relation_rebuild,
         });
     }
     let Some(root) = store.root() else {
-        return Err(Fallback("no closure of the previous run is kept in memory".into()).into());
+        return Err(Fallback(crate::contract::FallbackReason::NoPriorState {
+            since,
+            detail: "no closure of the previous run is kept in memory".into(),
+        })
+        .into());
     };
     let (meta, keys) = match read_saved(root, dataset_id, since, digest)? {
         Saved::Found(meta, _) if meta.input_graphs() != inputs => {
@@ -701,10 +1072,15 @@ pub(crate) fn previous(
         Saved::Found(meta, keys) => (meta, keys),
         Saved::OtherRules => return Err(rules_changed().into()),
         Saved::Missing => {
-            return Err(Fallback(format!("no closure state is saved for commit {since}")).into());
+            return Err(Fallback(crate::contract::FallbackReason::NoPriorState {
+                since,
+                detail: format!("no closure state is saved for commit {since}"),
+            })
+            .into());
         }
     };
-    let raw = raw.map_err(Fallback)?;
+    let raw = raw
+        .map_err(|reason| Fallback(crate::contract::FallbackReason::DeltaUnavailable { reason }))?;
     let terms = Terms::new_in(snap.clone(), budget)?;
     let mut held = Held::new(budget);
     let changes = raw.resolve(&terms, snap, &ids, &mut held)?;
@@ -727,6 +1103,8 @@ pub(crate) fn previous(
         source: "store",
         saved: Some(meta),
         held,
+        prior_receipt: None,
+        needs_relation_rebuild: true,
     })
 }
 
@@ -835,13 +1213,56 @@ enum RawChangeData {
         /// whether there is more than one input graph: a triple then joins or leaves the
         /// union only when no other input graph holds it
         union: bool,
+        source: crate::contract::DeltaSource,
     },
-    Ids(Changes),
+    Ids {
+        changes: Changes,
+        source: crate::contract::DeltaSource,
+        /// generation UID whose ID space `changes` belongs to (`None` only when empty)
+        generation_uid: Option<u64>,
+    },
 }
 
 impl RawChanges {
     pub(crate) fn budget(&self) -> Arc<Budget> {
         self.held.budget().clone()
+    }
+
+    /// How these changes were obtained.
+    pub(crate) fn source(&self) -> crate::contract::DeltaSource {
+        match &self.data {
+            RawChangeData::Quads { source, .. } | RawChangeData::Ids { source, .. } => {
+                source.clone()
+            }
+        }
+    }
+
+    /// Triples added to the input graphs (pre-union upper bound for quad diffs).
+    pub(crate) fn base_added(&self) -> usize {
+        match &self.data {
+            RawChangeData::Ids { changes, .. } => changes.base_added.len(),
+            RawChangeData::Quads { base, .. } => {
+                base.iter().filter(|(op, _)| *op == DiffOp::Add).count()
+            }
+        }
+    }
+
+    /// Triples removed from the input graphs.
+    pub(crate) fn base_removed(&self) -> usize {
+        match &self.data {
+            RawChangeData::Ids { changes, .. } => changes.base_removed.len(),
+            RawChangeData::Quads { base, .. } => {
+                base.iter().filter(|(op, _)| *op == DiffOp::Remove).count()
+            }
+        }
+    }
+
+    /// Triples moved between input graphs without changing the union.
+    pub(crate) fn base_moved(&self) -> usize {
+        match &self.data {
+            RawChangeData::Ids { changes, .. } => changes.base_moved.len(),
+            RawChangeData::Quads { .. } => 0,
+        }
     }
 
     /// The changes as ids of `terms`, whose snapshot is `snap`; `inputs` are the ids of
@@ -858,11 +1279,26 @@ impl RawChanges {
             held: mut staged,
         } = self;
         let changes = match data {
-            RawChangeData::Ids(c) => c,
+            RawChangeData::Ids {
+                changes,
+                generation_uid,
+                ..
+            } => {
+                if let Some(gen_uid) = generation_uid
+                    && gen_uid != snap.generation.uid
+                {
+                    return Err(Fallback(crate::contract::FallbackReason::DeltaUnavailable {
+                        reason: "storage generation changed while reading commit ID delta".into(),
+                    })
+                    .into());
+                }
+                changes
+            }
             RawChangeData::Quads {
                 base,
                 inferred,
                 union,
+                ..
             } => {
                 let id = |t: Term| terms.id_for(&t);
                 let triple = |q: oxrdf::Quad| -> Result<Triple, BudgetFailure> {
@@ -1056,7 +1492,11 @@ fn logged_ids(
     }
     drop(found);
     stage.release(found_bytes);
-    Ok(Some(RawChangeData::Ids(c)))
+    Ok(Some(RawChangeData::Ids {
+        changes: c,
+        source: crate::contract::DeltaSource::CommitLogIds,
+        generation_uid: Some(snap.generation.uid),
+    }))
 }
 
 /// The changes between two commits from the store's commit diff.
@@ -1068,7 +1508,11 @@ fn logged_changes(
     stage: &Staging,
 ) -> anyhow::Result<RawChangeData> {
     if since == head {
-        return Ok(RawChangeData::Ids(Changes::default()));
+        return Ok(RawChangeData::Ids {
+            changes: Changes::default(),
+            source: crate::contract::DeltaSource::CommitDiffQuads,
+            generation_uid: None,
+        });
     }
     let diff = |g: GraphName| -> anyhow::Result<Vec<(DiffOp, oxrdf::Quad)>> {
         let o = DiffOptions {
@@ -1099,6 +1543,7 @@ fn logged_changes(
             INFERRED_GRAPH,
         )))?,
         union: inputs.len() > 1,
+        source: crate::contract::DeltaSource::CommitDiffQuads,
     })
 }
 
@@ -1178,7 +1623,11 @@ fn delta_changes(
             }
         }
     }
-    Ok(RawChangeData::Ids(c))
+    Ok(RawChangeData::Ids {
+        changes: c,
+        source: crate::contract::DeltaSource::SnapshotDeltas,
+        generation_uid: Some(new.generation.uid),
+    })
 }
 
 /// Keep the closure after the run's commit: in the cache, while the commit kept the
@@ -1190,6 +1639,7 @@ pub(crate) fn keep(
     cache: Option<&Cache>,
     receipt: &sparkles_core::commit::Receipt,
     before: &Arc<Snapshot>,
+    committed_snap: &Arc<Snapshot>,
     digest: u64,
     inputs: &[GraphRef],
     mut closure: Closure,
@@ -1205,7 +1655,7 @@ pub(crate) fn keep(
         return Ok(false);
     }
     let snap = if receipt.committed {
-        store.snapshot()
+        committed_snap.clone()
     } else {
         before.clone()
     };
@@ -1304,6 +1754,7 @@ pub(crate) fn keep(
     drop(prepared);
     cache.put(Kept {
         dataset_id: store.dataset_id(),
+        branch_id: store.branch_id(),
         commit: receipt.commit.seq,
         digest,
         inputs: inputs.to_vec(),
@@ -1312,6 +1763,7 @@ pub(crate) fn keep(
         witnesses,
         generalized,
         saved,
+        needs_relation_rebuild: false,
         generalized_held,
     });
     Ok(true)
@@ -1783,9 +2235,10 @@ mod tests {
 
         let wide = Budget::new(None);
         let stage = Staging::new(&wide, None);
-        let RawChangeData::Ids(changes) = logged_ids(&store, since, &snapshot, &inputs, &stage)
-            .unwrap()
-            .unwrap()
+        let RawChangeData::Ids { changes, .. } =
+            logged_ids(&store, since, &snapshot, &inputs, &stage)
+                .unwrap()
+                .unwrap()
         else {
             panic!("expected ID changes");
         };
@@ -1888,5 +2341,193 @@ mod tests {
         // a log shorter than its description, and one cut inside a record
         assert!(!scan(&good, 2, &log, n + 5).0);
         assert!(!scan(&good, 2, &log[..log.len() - 2], n - 2).0);
+    }
+
+    #[test]
+    fn r4_p2_rollback_respects_slot_generation_and_preserves_contended_retained_credit() {
+        use sparkles_core::sparql::pool::QueryPool;
+        use sparkles_core::store::StoreOptions;
+
+        let load = |store: &Store, ttl: &str| {
+            let mut txn = store.write();
+            let mut labels = std::collections::HashMap::new();
+            let full = format!(
+                "@prefix ex: <http://ex.org/> .\n\
+                 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n{ttl}"
+            );
+            for quad in oxttl::TurtleParser::new().for_reader(full.as_bytes()) {
+                let t = quad.unwrap();
+                let q = oxrdf::Quad::new(t.subject, t.predicate, t.object, GraphName::DefaultGraph);
+                let enc = txn.encode_quad(&q, &mut labels).unwrap();
+                txn.insert(enc).unwrap();
+            }
+            txn.commit().unwrap();
+        };
+
+        let store = Store::in_memory(StoreOptions::default());
+        load(&store, "ex:B rdfs:subClassOf ex:A . ex:x a ex:B .");
+
+        let retained_cap: u64 = 512 << 10;
+        let pool = QueryPool::with_retained_capacity(8 << 20, retained_cap).unwrap();
+        let retained_parent = pool.retained_parent();
+        let cache = Cache::default().with_retained_parent(Some(retained_parent.clone()));
+        let profile = crate::Profile::RdfsSimple;
+        let extras = crate::Extras::default();
+        let digest = crate::rules_digest(&profile, &extras);
+        let inputs = vec![GraphRef::Default];
+        let opts = crate::ReasonOptions::default();
+
+        // Seed cache at commit c1.
+        let r1 = crate::materialize_incremental(
+            &store,
+            &profile,
+            &extras,
+            crate::Incremental {
+                since: None,
+                cache: Some(&cache),
+            },
+            &opts,
+        )
+        .unwrap();
+        let c1 = r1.receipt.unwrap().commit.seq;
+        assert_eq!(cache.kept().map(|(_, c)| c), Some(c1));
+        assert!(pool.domain_stats().retained_reserved > 0);
+
+        // 1. `return_unmutated` with a contended shared retained parent (0 free bytes) succeeds
+        //    when the slot generation still matches.
+        let snap1 = store.snapshot();
+        let run_ids = input_ids(&snap1, None, &inputs);
+        let work_budget = Budget::new(None);
+        let err_res = previous(
+            &store,
+            &snap1,
+            c1,
+            digest,
+            &inputs,
+            &run_ids,
+            Some(&cache),
+            Err("simulated delta unavailable".into()),
+            &work_budget,
+            None,
+            true,
+        );
+        assert!(err_res.is_err());
+        assert_eq!(
+            cache.kept().map(|(_, c)| c),
+            Some(c1),
+            "return_unmutated must restore unmutated entry on matching generation"
+        );
+
+        // Test `return_unmutated` directly while all remaining retained headroom is claimed,
+        // and verify it refuses to restore after an intervening `cache.clear()`.
+        let want = Want {
+            dataset_id: store.dataset_id(),
+            branch_id: store.branch_id(),
+            since: c1,
+            generation: &snap1.generation,
+            digest,
+            inputs: &inputs,
+            witnesses: None,
+        };
+        let Taken::Kept(taken) = cache.take_for(&work_budget, &want, true) else {
+            panic!("expected cached closure");
+        };
+        let free_now = retained_cap.saturating_sub(pool.domain_stats().retained_reserved);
+        let hog = retained_parent.reserve(free_now).unwrap();
+        assert_eq!(pool.domain_stats().retained_reserved, retained_cap);
+        return_unmutated(Some(&cache), *taken);
+        assert_eq!(
+            cache.kept().map(|(_, c)| c),
+            Some(c1),
+            "return_unmutated must keep entry even with 0 free retained bytes"
+        );
+        drop(hog);
+
+        let Taken::Kept(taken_stale) = cache.take_for(&work_budget, &want, true) else {
+            panic!("expected cached closure");
+        };
+        cache.clear();
+        return_unmutated(Some(&cache), *taken_stale);
+        assert!(
+            cache.kept().is_none(),
+            "return_unmutated must not resurrect an entry after cache.clear() advanced slot generation"
+        );
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
+
+        // 2. Re-seed at c1, take out via `previous` to get `PriorCacheReceipt`, advance cache
+        //    to a newer commit c2 (advancing slot generation), then call `restore_prior`:
+        //    it MUST NOT overwrite the newer c2 entry.
+        let r1b = crate::materialize_incremental(
+            &store,
+            &profile,
+            &extras,
+            crate::Incremental {
+                since: None,
+                cache: Some(&cache),
+            },
+            &opts,
+        )
+        .unwrap();
+        let c1b = r1b.receipt.unwrap().commit.seq;
+        load(&store, "ex:y a ex:B .");
+        let snap2 = store.snapshot();
+        let raw = changes(
+            &store,
+            c1b,
+            &snap2,
+            Some(&cache),
+            &inputs,
+            &work_budget,
+            None,
+        )
+        .unwrap();
+        let run_ids2 = input_ids(&snap2, None, &inputs);
+        let mut prev = previous(
+            &store,
+            &snap2,
+            c1b,
+            digest,
+            &inputs,
+            &run_ids2,
+            Some(&cache),
+            raw,
+            &work_budget,
+            None,
+            true,
+        )
+        .unwrap();
+        let receipt_c1 = prev.prior_receipt.take().expect("prior receipt");
+        drop(prev);
+
+        // Install a newer entry at c2 into `cache` (slot generation advances).
+        let r2 = crate::materialize_incremental(
+            &store,
+            &profile,
+            &extras,
+            crate::Incremental {
+                since: None,
+                cache: Some(&cache),
+            },
+            &opts,
+        )
+        .unwrap();
+        let c2 = r2.receipt.unwrap().commit.seq;
+        assert!(c2 > c1b);
+        let gen_c2 = cache.generation();
+        assert_eq!(cache.kept().map(|(_, c)| c), Some(c2));
+
+        // Stale rollback from c1 must NOT overwrite c2 or change its generation.
+        restore_prior(Some(&cache), receipt_c1);
+        assert_eq!(
+            cache.kept().map(|(_, c)| c),
+            Some(c2),
+            "restore_prior must not overwrite a newer cache generation"
+        );
+        assert_eq!(cache.generation(), gen_c2);
+
+        // Clearing the cache releases all retained credit cleanly back to 0.
+        cache.clear();
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
+        assert_eq!(pool.granted(), 0);
     }
 }

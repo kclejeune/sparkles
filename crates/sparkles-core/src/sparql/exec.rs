@@ -8856,7 +8856,8 @@ pub(super) fn stat_aggregate(func: &AggregateFunction) -> Option<super::aggext::
 
 /// How a caller admits transient big-number scratch (directly on `ctx` or by reclaiming
 /// speculative headroom from [`super::group::op::GroupMemory`] under budget pressure).
-pub(crate) trait ScratchAdmit {
+#[doc(hidden)]
+pub trait ScratchAdmit {
     fn charge_scratch<'a>(&mut self, ctx: &'a Ctx, bytes: u64) -> Result<super::ctx::Charge<'a>> {
         ctx.charge(bytes)
     }

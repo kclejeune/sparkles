@@ -86,15 +86,16 @@ pub struct ViewRows {
 }
 
 /// A single charge shared by every version that uses the same allocation.
+#[doc(hidden)]
 #[derive(Debug)]
-pub(crate) struct PublishedBytes {
+pub struct PublishedBytes {
     total: Arc<AtomicU64>,
     bytes: u64,
     memory: Option<sparkles_budget::MemoryLease>,
 }
 
 impl PublishedBytes {
-    pub(crate) fn new(
+    pub fn new(
         total: &Arc<AtomicU64>,
         bytes: u64,
         memory: Option<sparkles_budget::MemoryLease>,
@@ -107,7 +108,7 @@ impl PublishedBytes {
         }
     }
 
-    pub(crate) fn bytes(&self) -> u64 {
+    pub fn bytes(&self) -> u64 {
         self.bytes
     }
 }
@@ -129,7 +130,8 @@ pub struct ViewTable {
     pub weights: Vec<i64>,
     /// Sum of positive weights across all rows.
     pub total_rows: u64,
-    pub(crate) published: Option<PublishedBytes>,
+    #[doc(hidden)]
+    pub published: Option<PublishedBytes>,
 }
 
 impl ViewTable {
@@ -164,8 +166,10 @@ pub struct ViewVersion {
     pub terms: Arc<ViewTerms>,
     pub table: Arc<ViewTable>,
     pub evaluated_under: Option<super::AggregateErrors>,
-    pub(crate) published: Option<Arc<PublishedBytes>>,
-    pub(crate) published_columns: Option<Arc<PublishedBytes>>,
+    #[doc(hidden)]
+    pub published: Option<Arc<PublishedBytes>>,
+    #[doc(hidden)]
+    pub published_columns: Option<Arc<PublishedBytes>>,
 }
 
 impl std::fmt::Debug for ViewVersion {
@@ -180,7 +184,8 @@ impl std::fmt::Debug for ViewVersion {
 }
 
 impl ViewVersion {
-    pub(crate) fn published_bytes(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn published_bytes(&self) -> u64 {
         self.published.as_deref().map_or(0, PublishedBytes::bytes)
             + self
                 .published_columns
@@ -276,7 +281,8 @@ impl RewoundView {
 /// identify nodes in that query's allocation and are never dereferenced.
 #[derive(Clone, Debug, Default)]
 pub struct ViewPatterns {
-    pub(crate) native: rustc_hash::FxHashSet<usize>,
+    #[doc(hidden)]
+    pub native: rustc_hash::FxHashSet<usize>,
 }
 
 impl ViewPatterns {
@@ -667,7 +673,8 @@ pub struct ViewRebuild {
 }
 
 impl ViewRebuild {
-    pub(crate) fn snapshot_bytes(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn snapshot_bytes(&self) -> u64 {
         if self.union_default_graph == self.snap.union_default_graph {
             0
         } else {

@@ -21,8 +21,8 @@ use crate::index::Perm;
 use crate::sparql::ctx::Ctx;
 use crate::sparql::plan::GraphFilter;
 use crate::store::{Chunk, Snapshot};
-use georust::Simplify;
 use serde_json::{Value, json};
+use sparkles_geometry::georust::Simplify;
 use std::sync::Arc;
 
 /// Default and largest number of features of one answer.
@@ -275,8 +275,13 @@ fn drawn(mut g: Geom, tolerance: f64) -> Option<Value> {
     serde_json::from_str(&super::write::to_geojson(&g)).ok()
 }
 
-fn simplified(g: &georust::Geometry<f64>, eps: f64) -> georust::Geometry<f64> {
-    use georust::{Geometry as G, LineString, MultiLineString, MultiPolygon, Polygon};
+fn simplified(
+    g: &sparkles_geometry::georust::Geometry<f64>,
+    eps: f64,
+) -> sparkles_geometry::georust::Geometry<f64> {
+    use sparkles_geometry::georust::{
+        Geometry as G, LineString, MultiLineString, MultiPolygon, Polygon,
+    };
     let line = |l: &LineString<f64>| l.simplify(eps);
     // a ring keeps at least four positions (else it stays as it was)
     let ring = |r: &LineString<f64>| {
@@ -293,9 +298,11 @@ fn simplified(g: &georust::Geometry<f64>, eps: f64) -> georust::Geometry<f64> {
         }
         G::Polygon(p) => G::Polygon(polygon(p)),
         G::MultiPolygon(m) => G::MultiPolygon(MultiPolygon(m.0.iter().map(polygon).collect())),
-        G::GeometryCollection(c) => G::GeometryCollection(georust::GeometryCollection(
-            c.0.iter().map(|g| simplified(g, eps)).collect(),
-        )),
+        G::GeometryCollection(c) => {
+            G::GeometryCollection(sparkles_geometry::georust::GeometryCollection(
+                c.0.iter().map(|g| simplified(g, eps)).collect(),
+            ))
+        }
         other => other.clone(),
     }
 }

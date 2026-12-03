@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export TMPDIR=/tmp
+export PATH="/run/current-system/sw/bin:/etc/profiles/per-user/kclejeune/bin:$HOME/.nix-profile/bin:/run/wrappers/bin:$PATH"
+LANE="$HOME/lanes/wd-x14-534-sub300us-atlas"
+REPO="$LANE/repo"
+PORT=31534
+QS="count-all distinct-obj employee-docs minus path-plus predicate-counts predicate-subjects star-lookup subquery-agg types-grouped values-star"
+
+rm -f "$LANE/gate.exit"
+exec >"$LANE/gate.log" 2>&1
+finish() {
+    code=$?
+    printf "%s\n" "$code" > "$LANE/gate.exit.tmp"
+    mv "$LANE/gate.exit.tmp" "$LANE/gate.exit"
+}
+trap finish EXIT
+
+cd "$LANE"
+exec 9>"$HOME/lanes/.bench.lock"
+flock 9
+exec 8>"$HOME/lanes/.heavy.lock"
+flock 8
+echo "Holding bench and heavy locks at $(date -u +%FT%TZ)"
+
+(cd "$LANE/bin" && sha256sum -c binaries.sha256)
+(cd "$HOME/lanes/wd-x14-534-atlas" && sha256sum -c data.sha256)
+(cd "$REPO" && sha256sum scripts/x08-gates/latency.sh scripts/x08-gates/combine.py scripts/x08-gates/answers.py scripts/x08-gates/prepare.sh scripts/nsc-bench-remote.sh scripts/bench-gate.py scripts/bench-answers.py scripts/mbx-policy-key.py scripts/bench.sh) > "$LANE/harness.sha256"
+
+BASE_BIN="$LANE/bin/sparkles-base"
+TIP_BIN="$LANE/bin/sparkles-tip"
+BASE_CFG=$(cat "$LANE/bin/base-build-config.json")
+TIP_CFG=$(cat "$LANE/bin/tip-build-config.json")
+
+overall=0
+run_mode() {
+    local mode=$1 exec_mode=$2
+    local w="$LANE/work-$mode"
+    if [ -f "$w/latency.exit" ]; then
+        echo "=== $mode already completed (exit $(cat "$w/latency.exit")) ==="
+        return 0
+    fi
+    rm -rf "$w"
+    mkdir -p "$w"
+    ln -s "$HOME/lanes/wd-x14-534-atlas/data.nt.zst" "$w/data.nt.zst"
+    bash "$REPO/scripts/x08-gates/prepare.sh" "$w"
+    python3 "$LANE/preflight.py" "$mode" "$PORT"
+    echo "=== Starting mode $mode (execution=${exec_mode:-default}) at $(date -u +%FT%TZ) ==="
+    local extra=()
+    if [ -n "$exec_mode" ]; then
+        extra=(--base-execution "$exec_mode" --tip-execution "$exec_mode")
+    fi
+    local rc=0
+    bash "$REPO/scripts/x08-gates/latency.sh" \
+        --base "$BASE_BIN" --tip "$TIP_BIN" \
+        --base-build-config "$BASE_CFG" --tip-build-config "$TIP_CFG" \
+        "${extra[@]}" \
+        --queries "$QS" --rounds 12 --reps 200 --port "$PORT" \
+        "$w" > "$w/latency.log" 2>&1 || rc=$?
+    printf "%s\n" "$rc" > "$w/latency.exit"
+    echo "=== Finished mode $mode at $(date -u +%FT%TZ) rc=$rc ==="
+    cat "$w/latency.log"
+    if [ "$rc" -ne 0 ]; then overall=1; fi
+}
+
+run_mode streaming streaming
+run_mode default   ""
+run_mode eager     eager
+
+echo "ALL_MODES_DONE overall=$overall at $(date -u +%FT%TZ)"
+exit "$overall"

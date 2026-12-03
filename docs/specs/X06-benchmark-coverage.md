@@ -2213,7 +2213,7 @@ equality-stage fixtures. The
 [baseline](../benchmarks/reasoning/RESULTS.md#query-time-reasoning-latency) keeps every
 sample and answer fingerprint.
 
-Item 471 makes `crates/sparkles-core/tests/incr_bench.rs` the task `mise run bench:incr`,
+Item 471 makes `crates/sparkles-incremental/tests/incr_bench.rs` the task `mise run bench:incr`,
 which runs every incremental-view benchmark in five processes and records each value's
 median and range. Outside the timed intervals it checks every view's rows against its
 query evaluated again, and the commit path against the writes it made. On forge a pass

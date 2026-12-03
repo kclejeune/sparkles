@@ -19,6 +19,13 @@ sparkles-shacl = { path = "crates/sparkles-shacl" }
 sparkles-shaclc = { path = "crates/sparkles-shaclc" }
 sparkles-shex = { path = "crates/sparkles-shex" }
 sparkles-owl = { path = "crates/sparkles-owl" }
+sparkles-ontology = { path = "crates/sparkles-ontology" }
+sparkles-mapping = { path = "crates/sparkles-mapping" }
+sparkles-schema = { path = "crates/sparkles-schema" }
+sparkles-geometry = { path = "crates/sparkles-geometry" }
+sparkles-text = { path = "crates/sparkles-text" }
+sparkles-graph = { path = "crates/sparkles-graph" }
+sparkles-incremental = { path = "crates/sparkles-incremental" }
 sparkles-backup = { path = "crates/sparkles-backup" }
 sparkles-fmt = { path = "crates/sparkles-fmt" }
 sparkles-client = { path = "crates/sparkles-client", default-features = false }
@@ -145,21 +152,26 @@ codegen-units = 1
 # Full debug info made each test binary about 1.3 GB, so linking and writing the 130-odd
 # test binaries dominated `cargo test`. Line tables keep file and line numbers in
 # backtraces and panics. For a debugger session that needs variables, build with
-# CARGO_PROFILE_DEV_DEBUG=true.
+# CARGO_PROFILE_DEV_DEBUG=true. Basic optimization (opt-level = 1) speeds up compute-heavy
+# OWL, SPARQL and reasoner test suites by ~4-5x and shrinks the nextest archive by ~35%
+# while keeping debug assertions and overflow checks enabled.
 [profile.dev]
+opt-level = 1
 debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
 
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
 
-# OWL demand tests evaluate large generated programs even on small fixtures.
-# Use basic optimization in dev/test builds while keeping assertions and
-# checked arithmetic for the same semantic and budget tests.
-[profile.dev.package.sparkles-reasoner]
-opt-level = 1
-debug-assertions = true
-overflow-checks = true
+# A debug test build compiles `sparkles_server` twice (once for the ordinary library linked
+# by the thin `sparkles` binary and once for its `cfg(test)` unit-test harness). Compiling
+# both at opt-level = 1 adds ~12 minutes on 4 cores and pushes CI's Build tests step past
+# its 38-minute limit. Keep sparkles-server at opt-level = 0 while all other workspace
+# crates (including sparkles-core, sparkles-owl and sparkles-reasoner) build at opt-level = 1.
+[profile.dev.package.sparkles-server]
+opt-level = 0
 
 # The formatter's browser build (scripts/build-fmt-wasm.sh, nix/fmt-wasm.nix) is built for
 # size: opt-level "z", one codegen unit, fat LTO, no debug info, symbols stripped.

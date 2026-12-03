@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes crates/sparkles-core/src/text/dict/java_tables.rs, the Java character properties that
+"""Writes crates/sparkles-text/src/dict/java_tables.rs, the Java character properties that
 Lucene's Kuromoji and Nori tokenizers read, for the dictionary analyzers.
 
 The tokenizers look at UTF-16 code units with Java's Character.getType,
@@ -19,7 +19,7 @@ import tempfile
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OUT = os.path.join(ROOT, "crates/sparkles-core/src/text/dict/java_tables.rs")
+OUT = os.path.join(ROOT, "crates/sparkles-text/src/dict/java_tables.rs")
 FILES = {
     "DerivedGeneralCategory.txt": (
         "https://www.unicode.org/Public/15.0.0/ucd/extracted/DerivedGeneralCategory.txt",

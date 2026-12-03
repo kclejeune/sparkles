@@ -1,0 +1,9 @@
+[package]
+name = "sparkles-ontology"
+description = "The OWL 2 structural axiom model, vocabulary, validation, functional-style reader, and RDF forward writer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxrdf.workspace = true

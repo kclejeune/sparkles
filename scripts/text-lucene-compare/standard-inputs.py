@@ -16,7 +16,7 @@ import random
 import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-TABLES = os.path.join(ROOT, "crates/sparkles-core/src/text/standard_tables.rs")
+TABLES = os.path.join(ROOT, "crates/sparkles-text/src/standard_tables.rs")
 OUT = os.path.join(ROOT, "crates/sparkles-core/tests/data/lucene-analyzers/standard-tokenizer.in")
 
 CONTEXTS = ["a{c}b", "{c}", "1{c}2", "{c}{c}", "א{c}ב", "カ{c}カ", "{c}\U0001F600"]

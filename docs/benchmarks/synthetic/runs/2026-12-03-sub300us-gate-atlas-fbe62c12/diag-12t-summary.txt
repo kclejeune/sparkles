@@ -1,0 +1,16 @@
+# Multi-thread same-binary spread diagnostic on atlas
+
+Same-binary (`sparkles-tip` `fbe62c12` `2f2e6ad6` vs itself, `SHARE_STORE=1`) streaming checks on quiet `atlas`
+(Intel Core i5-13500: 6 P-cores with SMT on CPUs 0-11, 8 E-cores on CPUs 12-19, Linux 7.3.3,
+`scaling_governor=powersave`, `energy_performance_preference=balance_performance`, `no_turbo=0`).
+Client pinned to CPU 12. Validity limit: same-binary spread <= 3.0%, server-process speed 0.950 to 1.050.
+
+| config | threads | server CPUs | client | rounds x reps (warmup) | spinners | queries >= 0.3 ms | spread | process speed | valid |
+|---|--:|---|---|---|--:|--:|--:|---|---|
+| `c1-curl-nospin` | 12 | `0-11` | curl | 3 x 10 (3) | none | 10 | 9.7% | 0.982 to 1.027 | false |
+| `p1-12t-persist-nospin` | 12 | `0-11` | persistent | 3 x 20 (10) | none | 9 | 16.6% | 0.889 to 1.037 | false |
+| `p2-12t-persist-6pcore-sys` | 12 | `0-11` | persistent | 3 x 20 (10) | syscall (7 CPUs) | 9 | 25.2% | 0.911 to 1.104 | false |
+| `p3-12t-persist-12cpu-sys` | 12 | `0-11` | persistent | 3 x 20 (10) | syscall (13 CPUs) | 9 | 20.7% | 0.978 to 1.019 | false |
+| `p4-12t-persist-6pcore-usr` | 12 | `0-11` | persistent | 3 x 20 (10) | user (7 CPUs) | 9 | 10.3% | 0.946 to 1.072 | false |
+| `p5-6t-persist-6pcore-sys` | 6 | `0,2,4,6,8,10` | persistent | 3 x 20 (10) | syscall (7 CPUs) | 9 | 15.3% | 0.971 to 1.023 | false |
+| `p6-12t-curl-6pcore-sys` | 12 | `0-11` | curl | 2 x 10 (10) | syscall (7 CPUs) | 9 | 15.5% | 0.910 to 1.091 | false |

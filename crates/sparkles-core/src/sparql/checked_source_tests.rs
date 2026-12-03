@@ -4770,15 +4770,21 @@ fn checked_exists_rebinding_retains_projected_view_patterns_credit() {
     let spargebra::Query::Select { pattern, .. } = &parsed else {
         unreachable!();
     };
-    let compiled = crate::incr::compile::compile(&parsed, None).unwrap();
+    let mut native = rustc_hash::FxHashSet::default();
     let mut exists_gp = None;
     super::walk::visit_algebra_ordinary::<()>(super::walk::Algebra::Pattern(pattern), |item| {
+        if let super::walk::Algebra::Pattern(p) = item
+            && matches!(p, spargebra::algebra::GraphPattern::Reduced { .. })
+        {
+            native.insert(std::ptr::from_ref(p) as usize);
+        }
         if let super::walk::Algebra::Expr(spargebra::algebra::Expression::Exists(p)) = item {
             exists_gp = Some(p.as_ref());
         }
         Ok(())
     })
     .unwrap();
+    let rebuild_patterns = super::viewsvc::ViewPatterns { native };
     let exists_gp = exists_gp.expect("EXISTS pattern");
 
     let preparation = Preparation::new(Control::none(), 2 << 20).unwrap();
@@ -4789,8 +4795,7 @@ fn checked_exists_rebinding_retains_projected_view_patterns_credit() {
     let after_pattern = preparation.inner_used();
     assert!(after_pattern > baseline);
 
-    let (projected, vp_charge) = compiled
-        .rebuild_patterns
+    let (projected, vp_charge) = rebuild_patterns
         .project_checked(exists_gp, &checked_pattern.syntax, &preparation)
         .unwrap()
         .expect("projected REDUCED occurrence");
@@ -5129,10 +5134,15 @@ fn ordinary_exists_syntax_admission_refuses_at_boundary() {
     let Query::Select { pattern, .. } = &parsed else {
         unreachable!();
     };
-    let compiled = crate::incr::compile::compile(&parsed, None).unwrap();
+    let mut native = rustc_hash::FxHashSet::default();
     let mut exists_expr = None;
     let mut exists_gp = None;
     super::walk::visit_algebra_ordinary::<()>(super::walk::Algebra::Pattern(pattern), |item| {
+        if let super::walk::Algebra::Pattern(p) = item
+            && matches!(p, spargebra::algebra::GraphPattern::Reduced { .. })
+        {
+            native.insert(std::ptr::from_ref(p) as usize);
+        }
         if let super::walk::Algebra::Expr(e @ spargebra::algebra::Expression::Exists(p)) = item {
             exists_expr = Some(e.clone());
             exists_gp = Some(p.as_ref());
@@ -5140,6 +5150,7 @@ fn ordinary_exists_syntax_admission_refuses_at_boundary() {
         Ok(())
     })
     .unwrap();
+    let rebuild_patterns = super::viewsvc::ViewPatterns { native };
     let exists_expr = exists_expr.expect("EXISTS expr");
     let exists_gp = exists_gp.expect("EXISTS pattern");
     let pattern_bytes = super::checked_layout::pattern_bytes(exists_gp);
@@ -5155,7 +5166,7 @@ fn ordinary_exists_syntax_admission_refuses_at_boundary() {
     let err = expr::ExistsSpec::new_ordinary_charged(
         &direct_ctx,
         exists_gp,
-        Some(&compiled.rebuild_patterns),
+        Some(&rebuild_patterns),
         ActiveGraph::Default,
         vec![0],
         Vec::new(),
@@ -5202,7 +5213,7 @@ fn ordinary_exists_syntax_admission_refuses_at_boundary() {
     let spec = expr::ExistsSpec::new_ordinary_charged(
         &ok_ctx,
         exists_gp,
-        Some(&compiled.rebuild_patterns),
+        Some(&rebuild_patterns),
         ActiveGraph::Default,
         vec![0],
         Vec::new(),

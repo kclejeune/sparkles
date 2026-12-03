@@ -1,0 +1,26 @@
+base: /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/bin/sparkles-base 6bcb5af76e7710f6bbee68a80370b0150dfd88f8be78f74da6dea56dfd24b834 execution streaming
+tip: /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/bin/sparkles-tip 62611e12e4cce79e8937e25ad825861073c10398601be7137cceae4127a38d65 execution streaming
+base compilers: GCC: (GNU) 15.3.0; Linker: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145); clang version 23.1.0git; rustc version 1.99.1 (58cf8f9c3 2026-10-13)
+tip compilers: GCC: (GNU) 15.3.0; Linker: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145); clang version 23.1.0git; rustc version 1.99.1 (58cf8f9c3 2026-10-13)
+base build config: {"Cargo.toml":{"release":{"codegen-units":4,"debug":1,"lto":"thin","package":{"sparkles-core":{"codegen-units":1},"sparkles-owl":{"codegen-units":1}}}},"cargo":"build --release --locked -p sparkles-server --bin sparkles","env":{},"mbx_policy":"779a99e845a5ac3f1c4d64a3c95bcc74b33f47418e829bf008542ec2dbbcd151","profile":"release"}
+tip build config: {"Cargo.toml":{"release":{"codegen-units":4,"debug":1,"lto":"thin","package":{"sparkles-core":{"codegen-units":1},"sparkles-owl":{"codegen-units":1}}}},"cargo":"build --release --locked -p sparkles-server --bin sparkles","env":{},"mbx_policy":"779a99e845a5ac3f1c4d64a3c95bcc74b33f47418e829bf008542ec2dbbcd151","profile":"release"}
+host: atlas, 12 rounds, 200 timed requests, queries /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/work-streaming/queries/count-all.rq /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/work-streaming/queries/distinct-obj.rq /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/work-streaming/queries/employee-docs.rq /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/work-streaming/queries/minus.rq /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/work-streaming/queries/path-plus.rq /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/work-streaming/queries/predicate-counts.rq /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/work-streaming/queries/predicate-subjects.rq /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/work-streaming/queries/star-lookup.rq /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/work-streaming/queries/subquery-agg.rq /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/work-streaming/queries/types-grouped.rq /home/kclejeune/lanes/wd-x14-534-sub300us-atlas/work-streaming/queries/values-star.rq
+tip-second:  15:13:53  up 11 days  4:05,  0 users,  load average: 0.05, 0.06, 0.17
+tip-first:  15:39:34  up 11 days  4:31,  0 users,  load average: 3.27, 3.44, 2.92
+same:  16:05:23  up 11 days  4:57,  0 users,  load average: 3.35, 3.34, 3.28
+the answers agree
+| query | base ms | tip/base | 95% interval | added µs | tip-second ratio | tip-first ratio | same-build ratio | gate |
+|---|--:|--:|---|--:|--:|--:|--:|---|
+| count-all | 0.0063 | 0.9520 | 0.9324-0.9711 | -0.30 | 1.0022 | 1.1059 | 1.0467 | pass |
+| distinct-obj | 0.0056 | 0.9275 | 0.9169-0.9379 | -0.41 | 0.9786 | 1.1376 | 1.0256 | pass |
+| employee-docs | 0.0430 | 0.9493 | 0.9404-0.9585 | -2.18 | 0.9442 | 1.0477 | 1.0069 | pass |
+| minus | 0.2586 | 0.9978 | 0.9960-0.9984 | -0.57 | 0.9979 | 1.0024 | 1.0038 | pass |
+| path-plus | 0.0116 | 0.9045 | 0.9001-0.9257 | -1.11 | 0.9144 | 1.1176 | 1.0985 | pass |
+| predicate-counts | 0.0063 | 0.9692 | 0.9539-0.9814 | -0.20 | 1.0171 | 1.0829 | 1.0609 | pass |
+| predicate-subjects | 0.0085 | 0.9856 | 0.9763-0.9970 | -0.12 | 1.0131 | 1.0429 | 1.0117 | pass |
+| star-lookup | 0.0674 | 0.9518 | 0.9474-0.9621 | -3.25 | 0.9515 | 1.0503 | 1.0048 | pass |
+| subquery-agg | 0.1634 | 0.9960 | 0.9921-1.0044 | -0.66 | 1.0006 | 1.0087 | 1.0060 | pass |
+| types-grouped | 0.0130 | 0.9615 | 0.9556-0.9730 | -0.50 | 0.9868 | 1.0675 | 1.0369 | pass |
+| values-star | 0.0206 | 0.9348 | 0.9290-0.9432 | -1.34 | 0.9335 | 1.0681 | 1.0185 | pass |
+
+the latency gate passes

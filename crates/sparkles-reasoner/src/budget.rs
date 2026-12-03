@@ -27,7 +27,7 @@ use parking_lot::Mutex;
 use sparkles_budget::{DomainId, MemoryLease, ParentHandle, ParentRefused, Scope};
 use sparkles_core::sparql::pool::{QueryPool, ReleaseWakes};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A run went over its memory limit.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -145,19 +145,29 @@ impl std::fmt::Display for BudgetFailure {
 }
 impl From<BudgetFailure> for anyhow::Error {
     fn from(error: BudgetFailure) -> Self {
-        let core = error.core_error();
-        match error {
-            BudgetFailure::Local(local) => anyhow::Error::new(local),
-            BudgetFailure::Parent { refusal, context } => {
-                let mut error = anyhow::Error::new(refusal);
-                if let Some(core) = core {
-                    error = error.context(core);
+        let build = move || {
+            let core = error.core_error();
+            match error {
+                BudgetFailure::Local(local) => anyhow::Error::new(local),
+                BudgetFailure::Parent { refusal, context } => {
+                    let mut error = anyhow::Error::new(refusal);
+                    if let Some(core) = core {
+                        error = error.context(core);
+                    }
+                    if !context.is_empty() {
+                        error = error.context(ParentFailureContext(context));
+                    }
+                    error
                 }
-                if !context.is_empty() {
-                    error = error.context(ParentFailureContext(context));
-                }
-                error
             }
+        };
+        #[cfg(test)]
+        {
+            crate::alloc_probe::without_counting(build)
+        }
+        #[cfg(not(test))]
+        {
+            build()
         }
     }
 }
@@ -169,6 +179,9 @@ pub(crate) struct Budget {
     step: usize,
     used: AtomicUsize,
     peak: AtomicUsize,
+    /// Suppress parent-lease trimming across an in-place transfer whose retained credit is
+    /// immediately parked for rollback.
+    trim_paused: AtomicBool,
     parent: Option<Backing>,
 }
 
@@ -245,6 +258,7 @@ impl Budget {
             step: limit.map_or(MAX_STEP, |l| (l >> STEP_SHIFT).min(MAX_STEP)),
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            trim_paused: AtomicBool::new(false),
             parent: parent.map(|parent| Backing {
                 domain: parent.domain(),
                 // ParentHandle has no public backend implementation; zero never invokes
@@ -386,6 +400,12 @@ impl Budget {
         self.peak.fetch_max(next, Ordering::Relaxed);
         Ok(())
     }
+    /// Pause or resume automatic parent-lease trimming during a release. Used while
+    /// parking already-reserved retained cache credit across a transfer.
+    pub(crate) fn pause_trim(&self, paused: bool) {
+        self.trim_paused.store(paused, Ordering::SeqCst);
+    }
+
     pub fn release(&self, n: usize) {
         if n == 0 {
             return;
@@ -393,6 +413,7 @@ impl Budget {
         let prior = self.used.fetch_sub(n, Ordering::SeqCst);
         assert!(prior >= n, "release only owned reasoning bytes");
         if let Some(parent) = &self.parent
+            && !self.trim_paused.load(Ordering::SeqCst)
             && parent.reserved.load(Ordering::SeqCst)
                 > (prior - n).saturating_add(PARENT_SLACK + PARENT_STEP)
         {

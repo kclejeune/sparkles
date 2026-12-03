@@ -82,8 +82,8 @@ pub(crate) fn graph_iri_checked(ctx: &Ctx, g: Id) -> Result<Option<String>> {
 /// The CRS84 geometry of an envelope: a point or a line when it is degenerate (as
 /// `geof:envelope`), else a rectangle.
 pub(crate) fn envelope_geom(b: [f64; 4]) -> Geom {
-    use georust::{Coord, LineString, Point, Rect};
-    let g: georust::Geometry<f64> = if b[0] == b[2] && b[1] == b[3] {
+    use sparkles_geometry::georust::{Coord, LineString, Point, Rect};
+    let g: sparkles_geometry::georust::Geometry<f64> = if b[0] == b[2] && b[1] == b[3] {
         Point::new(b[0], b[1]).into()
     } else if b[0] == b[2] || b[1] == b[3] {
         LineString::from(vec![(b[0], b[1]), (b[2], b[3])]).into()
@@ -102,7 +102,7 @@ pub(crate) fn summary(g: &Geom) -> String {
         return format!("{name} EMPTY");
     }
     match &g.g {
-        georust::Geometry::Point(p) => {
+        sparkles_geometry::georust::Geometry::Point(p) => {
             let mut s = format!("{name}(");
             super::write::number(&mut s, p.x());
             s.push(' ');

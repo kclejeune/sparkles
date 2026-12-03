@@ -49,7 +49,6 @@ mod jena_load;
 mod keyed_join;
 mod keyed_optional;
 mod log_targets;
-mod mapping_conformance;
 mod memory_admission;
 mod outbound;
 mod parser_dependency;

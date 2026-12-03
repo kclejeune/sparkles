@@ -90,6 +90,12 @@ impl std::fmt::Debug for Cancel {
 #[derive(Clone, Default, Debug)]
 pub struct Cancellation(Arc<[Arc<AtomicBool>]>);
 
+impl sparkles_graph::CancelCheck for Cancellation {
+    fn is_cancelled(&self) -> bool {
+        self.check().is_err()
+    }
+}
+
 impl Cancellation {
     pub(crate) fn same_source(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)

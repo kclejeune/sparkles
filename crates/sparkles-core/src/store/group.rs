@@ -922,7 +922,7 @@ impl WriteTxn<'_> {
         grouped: bool,
         sync: &mut Option<(SyncPath, Duration)>,
         hook: Option<crate::guard::CommitHook<'_>>,
-    ) -> Result<Receipt> {
+    ) -> Result<(Receipt, Arc<Snapshot>)> {
         let store = self.store;
         let group = store
             .group
@@ -1101,6 +1101,7 @@ impl WriteTxn<'_> {
         let wal_start = w.wal_len;
         w.wal_len += data_len;
         let snapshot = Arc::new(snapshot);
+        let published_snapshot = snapshot.clone();
         // A compaction that is building carries this commit into its new generation. It
         // takes commits only after the writer lock's drain has made the queue durable, so
         // a commit that a failed fence drops never reaches the new generation: the drain
@@ -1216,13 +1217,16 @@ impl WriteTxn<'_> {
             group.wait(store, &ticket)?;
             store.commit_stats.waited(queued.elapsed());
         }
-        Ok(Receipt {
-            dataset_id: store.owner_dataset_id(),
-            committed: true,
-            commit: c,
-            validation,
-            annotation,
-        })
+        Ok((
+            Receipt {
+                dataset_id: store.owner_dataset_id(),
+                committed: true,
+                commit: c,
+                validation,
+                annotation,
+            },
+            published_snapshot,
+        ))
     }
 }
 
@@ -5166,7 +5170,9 @@ mod tests {
                 .unwrap();
             txn.insert(ids).unwrap();
             let mut sync = None;
-            let err = txn.publish_grouped(None, group_commit, &mut sync, None);
+            let err = txn
+                .publish_grouped(None, group_commit, &mut sync, None)
+                .map(|(r, _)| r);
             drop(txn);
             assert!(
                 matches!(err, Err(Error::Corrupt(_))),

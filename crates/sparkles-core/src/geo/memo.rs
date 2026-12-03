@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MEMO_BYTES: usize = 64 << 20;
 /// Largest geometry functions accept when the dataset has no spatial index (whose
 /// configuration sets it otherwise).
-pub const DEFAULT_MAX_VERTICES: u32 = 1_000_000;
+pub use sparkles_geometry::DEFAULT_MAX_VERTICES;
 /// Largest sum of input vertices of one operation, unless the store sets another.
 pub const DEFAULT_OP_VERTICES: u64 = 2_000_000;
 
@@ -499,7 +499,7 @@ mod tests {
     fn point(n: u32) -> GeomRef {
         Arc::new(Geom::from_geometry(
             CrsRef::Known(crate::geo::crs::CRS84),
-            georust::Point::new(f64::from(n), 0.0).into(),
+            sparkles_geometry::georust::Point::new(f64::from(n), 0.0).into(),
         ))
     }
 
@@ -676,12 +676,12 @@ mod tests {
         let b = geom_arg(&args, 1, &row, &ctx).unwrap();
         // one parse for the id
         assert!(Arc::ptr_eq(&a, &b));
-        assert_eq!(a.g, georust::Point::new(1.0, 2.0).into());
+        assert_eq!(a.g, sparkles_geometry::georust::Point::new(1.0, 2.0).into());
         assert!(geom_arg(&args, 2, &row, &ctx).is_err());
         assert!(geom_arg(&args, 3, &row, &ctx).is_err());
         assert_eq!(
             geom_arg(&args, 4, &row, &ctx).unwrap().g,
-            georust::Point::new(1.0, 2.0).into()
+            sparkles_geometry::georust::Point::new(1.0, 2.0).into()
         );
         // unbound, and no such argument
         assert!(geom_arg(&args, 5, &row, &ctx).is_err());
@@ -728,7 +728,7 @@ mod tests {
         let a = arg(&ctx, "POINT(1 2)");
         let b = arg(&ctx, "POINT(3 4)");
         assert_eq!(ctx.geo.len(), 0);
-        assert_eq!(b.g, georust::Point::new(3.0, 4.0).into());
+        assert_eq!(b.g, sparkles_geometry::georust::Point::new(3.0, 4.0).into());
         let view = ctx.snap.geo.clone().unwrap();
         let base = view.base.as_ref().unwrap();
         let id = ctx.snap.lookup_term(&literal("POINT(1 2)")).unwrap();

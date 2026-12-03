@@ -1,5 +1,5 @@
 //! Forward rules as a program of the fixed-point operator of F13 §4.3
-//! ([`sparkles_core::incr::fixpoint`]), the reasoner's plug-in to the one fixed-point
+//! ([`sparkles_incremental::fixpoint`]), the reasoner's plug-in to the one fixed-point
 //! interface that property paths share.
 //!
 //! [`RuleProgram`] takes forward rules of triple patterns in Jena's syntax, as
@@ -20,16 +20,18 @@
 
 use crate::parser::{Clause, Direction, Node, Rule};
 use oxrdf::Term;
+use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::Id;
-use sparkles_core::incr::fixpoint::{self, FactStore, NewStore, Program, Sink};
-use sparkles_core::incr::pass::Which;
-use sparkles_core::incr::persist::{Reader, Writer};
-use sparkles_core::incr::prov::{Ann, Atom, FactKey, Provenance};
-use sparkles_core::incr::terms::Terms;
 use sparkles_core::store::Snapshot;
 use sparkles_core::task::Control;
+use sparkles_incremental::fixpoint::{self, FactStore, NewStore, Program, Sink};
+use sparkles_incremental::pass::Which;
+use sparkles_incremental::persist::{Reader, Writer};
+use sparkles_incremental::prov::{Ann, Atom, FactKey, Provenance};
+use sparkles_incremental::terms::Terms;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The most variables a rule of the program binds.
 pub const MAX_VARS: usize = 4;
@@ -103,8 +105,345 @@ impl RuleCx<'_> {
     }
 }
 
+/// Memory reservation tracker attached to an [`IndexedStore`] during a maintained pass.
+///
+/// Charges all store growth and operator scratch reservations against a shared
+/// [`crate::budget::Budget`] so simultaneous allocations (prior sets, staged clones,
+/// operator scratch, and output sets) obey one hard byte ceiling, while isolating
+/// `max_deletion_held_bytes` strictly to the deletion phase.
+#[derive(Debug)]
+pub(crate) struct StoreBudgetTracker {
+    budget: Arc<crate::budget::Budget>,
+    store_held: Mutex<Option<crate::budget::Held>>,
+    live_reserved: AtomicU64,
+    deletion_live_reserved: AtomicU64,
+    peak_deletion_reserved: AtomicU64,
+    in_deletion_phase: AtomicBool,
+    max_deletion_held_bytes: Option<u64>,
+    tripped_held: AtomicBool,
+    tripped_held_bytes: AtomicU64,
+}
+
+impl Drop for StoreBudgetTracker {
+    fn drop(&mut self) {
+        let rem = self.live_reserved.swap(0, Ordering::Relaxed);
+        if rem > 0 {
+            self.budget.release(rem as usize);
+        }
+    }
+}
+
+fn budget_failure_to_core(e: crate::budget::BudgetFailure, requested: u64) -> sparkles_core::Error {
+    if let Some(core) = e.core_error() {
+        return core;
+    }
+    let limit = match e {
+        crate::budget::BudgetFailure::Local(m) => m.limit as u64,
+        crate::budget::BudgetFailure::Parent { .. } => 0,
+    };
+    sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
+        kind: sparkles_core::BudgetKind::Memory,
+        limit,
+        requested,
+    })
+}
+
+impl StoreBudgetTracker {
+    pub(crate) fn new(
+        budget: Arc<crate::budget::Budget>,
+        initial_store_held: crate::budget::Held,
+        max_deletion_held_bytes: Option<u64>,
+        in_deletion_phase: bool,
+    ) -> Arc<StoreBudgetTracker> {
+        Arc::new(StoreBudgetTracker {
+            budget,
+            store_held: Mutex::new(Some(initial_store_held)),
+            live_reserved: AtomicU64::new(0),
+            deletion_live_reserved: AtomicU64::new(0),
+            peak_deletion_reserved: AtomicU64::new(0),
+            in_deletion_phase: AtomicBool::new(in_deletion_phase),
+            max_deletion_held_bytes,
+            tripped_held: AtomicBool::new(false),
+            tripped_held_bytes: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn set_deletion_phase(&self, active: bool) {
+        self.in_deletion_phase.store(active, Ordering::Relaxed);
+    }
+
+    /// Extract the store's [`crate::budget::Held`] charge when detaching the tracker so
+    /// the surviving [`IndexedStore`] remains charged in the shared budget for its full
+    /// lifetime.
+    pub(crate) fn take_store_held(&self) -> Option<crate::budget::Held> {
+        self.store_held.lock().take()
+    }
+
+    fn admit_store_bytes(&self, bytes: u64) -> sparkles_core::Result<()> {
+        let mut guard = self.store_held.lock();
+        let Some(held) = guard.as_mut() else {
+            return Ok(());
+        };
+        let want = bytes as usize;
+        if want > held.bytes() {
+            let delta = want - held.bytes();
+            held.try_grow(delta).map_err(|e| {
+                budget_failure_to_core(e, self.budget.used().saturating_add(delta) as u64)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn update_store_bytes(&self, bytes: u64) -> sparkles_core::Result<()> {
+        let mut guard = self.store_held.lock();
+        let Some(held) = guard.as_mut() else {
+            return Ok(());
+        };
+        let want = bytes as usize;
+        if want > held.bytes() {
+            let delta = want - held.bytes();
+            held.try_grow(delta).map_err(|e| {
+                budget_failure_to_core(e, self.budget.used().saturating_add(delta) as u64)
+            })?;
+        } else if want < held.bytes() {
+            held.shrink(held.bytes() - want);
+        }
+        Ok(())
+    }
+
+    fn reserve(&self, bytes: u64) -> sparkles_core::Result<()> {
+        let deleting = self.in_deletion_phase.load(Ordering::Relaxed);
+        if deleting {
+            let del_live = self
+                .deletion_live_reserved
+                .fetch_add(bytes, Ordering::Relaxed)
+                .saturating_add(bytes);
+            self.peak_deletion_reserved
+                .fetch_max(del_live, Ordering::Relaxed);
+            if let Some(limit) = self.max_deletion_held_bytes
+                && del_live > limit
+            {
+                self.deletion_live_reserved
+                    .fetch_sub(bytes, Ordering::Relaxed);
+                self.tripped_held.store(true, Ordering::Relaxed);
+                self.tripped_held_bytes
+                    .fetch_max(del_live, Ordering::Relaxed);
+                return Err(sparkles_core::Error::BudgetExceeded(
+                    sparkles_core::Budget {
+                        kind: sparkles_core::BudgetKind::Memory,
+                        limit,
+                        requested: del_live,
+                    },
+                ));
+            }
+        }
+        if let Err(e) = self.budget.try_charge(bytes as usize) {
+            if deleting {
+                let _ = self.deletion_live_reserved.try_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |cur| Some(cur.saturating_sub(bytes)),
+                );
+            }
+            return Err(budget_failure_to_core(
+                e,
+                self.budget.used().saturating_add(bytes as usize) as u64,
+            ));
+        }
+        self.live_reserved.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn release(&self, bytes: u64) {
+        let mut released = 0u64;
+        let _ = self
+            .live_reserved
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                let take = cur.min(bytes);
+                released = take;
+                Some(cur - take)
+            });
+        if released > 0 {
+            self.budget.release(released as usize);
+        }
+        let _ =
+            self.deletion_live_reserved
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(bytes))
+                });
+    }
+
+    pub(crate) fn peak_deletion_reserved(&self) -> u64 {
+        self.peak_deletion_reserved.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn peak_total(&self) -> u64 {
+        self.budget.peak() as u64
+    }
+
+    pub(crate) fn tripped_held(&self) -> Option<(usize, usize)> {
+        if self.tripped_held.load(Ordering::Relaxed) {
+            Some((
+                self.tripped_held_bytes.load(Ordering::Relaxed) as usize,
+                self.max_deletion_held_bytes.unwrap_or(0) as usize,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Typed limit tripped inside [`RuleRunGuard`].
+#[derive(Clone, Debug)]
+pub(crate) enum TrippedRuleLimit {
+    Inferred(crate::InferredLimitExceeded),
+    Iterations { limit: usize },
+}
+
+/// Per-pass work-limit and telemetry guard attached to [`RuleProgram`].
+#[derive(Debug)]
+pub(crate) struct RuleRunGuard {
+    pub max_inferred: usize,
+    pub max_iterations: usize,
+    pub max_deletion_visits: Option<u64>,
+    pub live_initialized: bool,
+    pub live_derived: FxHashSet<Triple>,
+    pub wave_of: FxHashMap<Triple, usize>,
+    pub guard_held: crate::budget::Held,
+    pub tracker: Option<Arc<StoreBudgetTracker>>,
+    pub iterations: usize,
+    pub deletion_visits: u64,
+    pub checked_facts: u64,
+    pub tripped_fallback: Option<crate::contract::FallbackReason>,
+    pub tripped_limit: Option<TrippedRuleLimit>,
+}
+
+impl RuleRunGuard {
+    pub(crate) fn new(
+        budget: &Arc<crate::budget::Budget>,
+        tracker: Option<Arc<StoreBudgetTracker>>,
+        max_inferred: usize,
+        max_iterations: usize,
+        max_deletion_visits: Option<u64>,
+    ) -> Arc<Mutex<RuleRunGuard>> {
+        Arc::new(Mutex::new(RuleRunGuard {
+            max_inferred,
+            max_iterations,
+            max_deletion_visits,
+            live_initialized: false,
+            live_derived: FxHashSet::default(),
+            wave_of: FxHashMap::default(),
+            guard_held: crate::budget::Held::new(budget),
+            tracker,
+            iterations: 0,
+            deletion_visits: 0,
+            checked_facts: 0,
+            tripped_fallback: None,
+            tripped_limit: None,
+        }))
+    }
+
+    fn end_deletion_phase(&self) {
+        if let Some(t) = &self.tracker {
+            t.set_deletion_phase(false);
+        }
+    }
+
+    fn record_deletion_visit(&mut self, n: u64) -> sparkles_core::Result<()> {
+        self.deletion_visits = self.deletion_visits.saturating_add(n);
+        if let Some(limit) = self.max_deletion_visits
+            && self.deletion_visits > limit
+        {
+            let reason = crate::contract::FallbackReason::VisitBoundExceeded {
+                visited: self.deletion_visits,
+                limit,
+                estimated: false,
+            };
+            self.tripped_fallback = Some(reason.clone());
+            return Err(sparkles_core::Error::invalid(reason.to_string()));
+        }
+        Ok(())
+    }
+
+    fn charge_guard(&mut self, bytes: usize) -> sparkles_core::Result<()> {
+        self.guard_held
+            .try_grow(bytes)
+            .map_err(|e| budget_failure_to_core(e, bytes as u64))
+    }
+
+    fn record_derivation(
+        &mut self,
+        cx: &RuleCx,
+        store: &IndexedStore,
+        held: &dyn Fn(&Triple) -> bool,
+        premise: &Triple,
+        derived: &Triple,
+    ) -> sparkles_core::Result<()> {
+        if !self.live_initialized {
+            let mut err: Option<sparkles_core::Error> = None;
+            store.for_each(&mut |f, r| {
+                if err.is_some() || r.is_explicit() || !held(f) {
+                    return;
+                }
+                if !f.iter().any(|id| id.tag() == sparkles_core::id::Tag::Local) {
+                    match RuleProgram::explicit(cx, Which::New, f) {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(e) => {
+                            err = Some(e);
+                            return;
+                        }
+                    }
+                }
+                if !self.live_derived.contains(f) {
+                    if let Err(e) = self.charge_guard(size_of::<Triple>() + 8) {
+                        err = Some(e);
+                        return;
+                    }
+                    self.live_derived.insert(*f);
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            self.live_initialized = true;
+        }
+        let wave = self.wave_of.get(premise).copied().unwrap_or(0) + 1;
+        if !self.wave_of.contains_key(derived) {
+            self.charge_guard(size_of::<Triple>() + size_of::<usize>() + 8)?;
+            self.wave_of.insert(*derived, wave);
+        }
+        if wave > self.iterations {
+            self.iterations = wave;
+        }
+        if self.iterations > self.max_iterations {
+            self.tripped_limit = Some(TrippedRuleLimit::Iterations {
+                limit: self.max_iterations,
+            });
+            return Err(sparkles_core::Error::invalid(format!(
+                "iteration limit ({}) exceeded during rule evaluation",
+                self.max_iterations
+            )));
+        }
+        if !self.live_derived.contains(derived) {
+            self.charge_guard(size_of::<Triple>() + 8)?;
+            self.live_derived.insert(*derived);
+        }
+        if self.live_derived.len() > self.max_inferred {
+            let err = crate::InferredLimitExceeded {
+                limit: self.max_inferred,
+                context: " (record fixed-point evaluation)".into(),
+            };
+            let msg = err.to_string();
+            self.tripped_limit = Some(TrippedRuleLimit::Inferred(err));
+            return Err(sparkles_core::Error::invalid(msg));
+        }
+        Ok(())
+    }
+}
+
 /// Forward rules over the default graph's triples, as a fixed-point program.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct RuleProgram {
     rules: Vec<CRule>,
     /// the rules' patterns resolved at the current pass
@@ -116,19 +455,51 @@ pub struct RuleProgram {
     consts: Vec<Id>,
     /// the facts one batched call takes, at least one
     batch: usize,
+    /// optional per-pass work limits and telemetry guard (not copied across clones)
+    run_guard: Option<Arc<Mutex<RuleRunGuard>>>,
+}
+
+impl Clone for RuleProgram {
+    fn clone(&self) -> Self {
+        RuleProgram {
+            rules: self.rules.clone(),
+            resolved: self.resolved.clone(),
+            terms: self.terms.clone(),
+            consts: self.consts.clone(),
+            batch: self.batch,
+            run_guard: None,
+        }
+    }
 }
 
 /// The facts of a [`RuleProgram`] with their records, indexed by predicate, by predicate
 /// and subject and by predicate and object.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct IndexedStore {
     facts: FxHashMap<Triple, Record>,
     by_p: FxHashMap<Id, FxHashSet<(Id, Id)>>,
     ps: FxHashMap<(Id, Id), FxHashSet<Id>>,
     po: FxHashMap<(Id, Id), FxHashSet<Id>>,
+    /// optional per-pass memory tracker (not copied across clones)
+    tracker: Option<Arc<StoreBudgetTracker>>,
+}
+
+impl Clone for IndexedStore {
+    fn clone(&self) -> Self {
+        IndexedStore {
+            facts: self.facts.clone(),
+            by_p: self.by_p.clone(),
+            ps: self.ps.clone(),
+            po: self.po.clone(),
+            tracker: None,
+        }
+    }
 }
 
 impl IndexedStore {
+    pub(crate) fn set_tracker(&mut self, tracker: Option<Arc<StoreBudgetTracker>>) {
+        self.tracker = tracker;
+    }
     fn index(&mut self, t: &Triple, add: bool) {
         let [s, p, o] = *t;
         if add {
@@ -234,14 +605,33 @@ impl FactStore<Triple, Record> for IndexedStore {
         if self.facts.contains_key(&f) {
             return Ok(false);
         }
+        if let Some(t) = &self.tracker
+            && self.facts.len() >= self.facts.capacity()
+        {
+            let projected_cap = (self.facts.capacity().max(4)).saturating_mul(2);
+            t.admit_store_bytes(projected_cap as u64 * (24 + 40 + 8 + 3 * 24))?;
+        }
         self.facts.insert(f, r);
         self.index(&f, true);
+        if let Some(t) = &self.tracker {
+            t.update_store_bytes(self.bytes())?;
+        }
         Ok(true)
     }
 
     fn set_record(&mut self, f: Triple, r: Record) -> sparkles_core::Result<()> {
+        if !self.facts.contains_key(&f)
+            && let Some(t) = &self.tracker
+            && self.facts.len() >= self.facts.capacity()
+        {
+            let projected_cap = (self.facts.capacity().max(4)).saturating_mul(2);
+            t.admit_store_bytes(projected_cap as u64 * (24 + 40 + 8 + 3 * 24))?;
+        }
         if self.facts.insert(f, r).is_none() {
             self.index(&f, true);
+        }
+        if let Some(t) = &self.tracker {
+            t.update_store_bytes(self.bytes())?;
         }
         Ok(())
     }
@@ -251,6 +641,9 @@ impl FactStore<Triple, Record> for IndexedStore {
             return Ok(false);
         }
         self.index(f, false);
+        if let Some(t) = &self.tracker {
+            let _ = t.update_store_bytes(self.bytes());
+        }
         Ok(true)
     }
 
@@ -259,7 +652,23 @@ impl FactStore<Triple, Record> for IndexedStore {
         self.by_p.clear();
         self.ps.clear();
         self.po.clear();
+        if let Some(t) = &self.tracker {
+            let _ = t.update_store_bytes(self.bytes());
+        }
         Ok(())
+    }
+
+    fn reserve(&self, bytes: u64) -> sparkles_core::Result<()> {
+        if let Some(t) = &self.tracker {
+            t.reserve(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn release(&self, bytes: u64) {
+        if let Some(t) = &self.tracker {
+            t.release(bytes);
+        }
     }
 }
 
@@ -274,7 +683,7 @@ pub struct Unsupported {
 impl RuleProgram {
     /// The program of `rules`, which must be forward rules of triple patterns.
     pub fn new(rules: &[Rule]) -> Result<RuleProgram, Unsupported> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(rules.len());
         for rule in rules {
             let bad = |reason: &str| Unsupported {
                 rule: rule.label(),
@@ -283,43 +692,58 @@ impl RuleProgram {
             if rule.direction != Direction::Forward {
                 return Err(bad("a backward rule"));
             }
-            let mut vars: Vec<String> = Vec::new();
-            let mut compile = |clauses: &[Clause],
-                               bind: bool|
-             -> Result<Vec<[Pos; 3]>, Unsupported> {
-                let mut pats = Vec::new();
-                for c in clauses {
-                    let Clause::Triple(t) = c else {
-                        return Err(bad("a builtin or a nested rule"));
-                    };
-                    let mut pat = Vec::with_capacity(3);
-                    for n in [&t.subject, &t.predicate, &t.object] {
-                        pat.push(match n {
-                            Node::Var(v) => match vars.iter().position(|x| x == v) {
-                                Some(i) => Pos::Var(i),
-                                None if bind => {
-                                    vars.push(v.clone());
-                                    Pos::Var(vars.len() - 1)
+            let mut vars: [&str; MAX_VARS] = [""; MAX_VARS];
+            let mut nvars = 0usize;
+            let mut body = Vec::with_capacity(rule.body.len());
+            for c in &rule.body {
+                let Clause::Triple(t) = c else {
+                    return Err(bad("a builtin or a nested rule"));
+                };
+                let mut arr = [None, None, None];
+                for (slot, n) in arr.iter_mut().zip([&t.subject, &t.predicate, &t.object]) {
+                    *slot = Some(match n {
+                        Node::Var(v) => match vars[..nvars].iter().position(|x| *x == v) {
+                            Some(i) => Pos::Var(i),
+                            None => {
+                                if nvars == MAX_VARS {
+                                    return Err(bad(&format!("more than {MAX_VARS} variables")));
                                 }
-                                None => return Err(bad("a head variable the body does not bind")),
-                            },
-                            Node::Const(t) => Pos::Const(t.clone()),
-                            Node::Any => return Err(bad("a wildcard")),
-                            Node::Functor(..) => return Err(bad("a functor")),
-                        });
-                    }
-                    let [s, p, o] = <[Pos; 3]>::try_from(pat).expect("three positions");
-                    pats.push([s, p, o]);
+                                vars[nvars] = v.as_str();
+                                let idx = nvars;
+                                nvars += 1;
+                                Pos::Var(idx)
+                            }
+                        },
+                        Node::Const(t) => Pos::Const(t.clone()),
+                        Node::Any => return Err(bad("a wildcard")),
+                        Node::Functor(..) => return Err(bad("a functor")),
+                    });
                 }
-                Ok(pats)
-            };
-            let body = compile(&rule.body, true)?;
-            let head = compile(&rule.head, false)?;
+                let [s, p, o] = arr.map(|x| x.expect("three positions"));
+                body.push([s, p, o]);
+            }
+            let mut head = Vec::with_capacity(rule.head.len());
+            for c in &rule.head {
+                let Clause::Triple(t) = c else {
+                    return Err(bad("a builtin or a nested rule"));
+                };
+                let mut arr = [None, None, None];
+                for (slot, n) in arr.iter_mut().zip([&t.subject, &t.predicate, &t.object]) {
+                    *slot = Some(match n {
+                        Node::Var(v) => match vars[..nvars].iter().position(|x| *x == v) {
+                            Some(i) => Pos::Var(i),
+                            None => return Err(bad("a head variable the body does not bind")),
+                        },
+                        Node::Const(t) => Pos::Const(t.clone()),
+                        Node::Any => return Err(bad("a wildcard")),
+                        Node::Functor(..) => return Err(bad("a functor")),
+                    });
+                }
+                let [s, p, o] = arr.map(|x| x.expect("three positions"));
+                head.push([s, p, o]);
+            }
             if body.is_empty() || head.is_empty() {
                 return Err(bad("an empty body or head"));
-            }
-            if vars.len() > MAX_VARS {
-                return Err(bad(&format!("more than {MAX_VARS} variables")));
             }
             out.push(CRule { body, head });
         }
@@ -327,6 +751,54 @@ impl RuleProgram {
             rules: out,
             ..Default::default()
         })
+    }
+
+    /// Exact heap bytes required to compile `rules` into a fresh [`RuleProgram`] before
+    /// resolution, used to admit compilation memory before allocating.
+    pub(crate) fn compile_bytes(rules: &[Rule]) -> anyhow::Result<usize> {
+        let mut bytes = size_of::<RuleProgram>()
+            .checked_add(
+                rules
+                    .len()
+                    .checked_mul(size_of::<CRule>())
+                    .ok_or_else(|| anyhow::anyhow!("rule-program size overflow"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("rule-program size overflow"))?;
+        for rule in rules {
+            for clause in rule.body.iter().chain(&rule.head) {
+                if let Clause::Triple(t) = clause {
+                    bytes = bytes
+                        .checked_add(size_of::<[Pos; 3]>())
+                        .ok_or_else(|| anyhow::anyhow!("rule-program size overflow"))?;
+                    for node in [&t.subject, &t.predicate, &t.object] {
+                        if let Node::Const(term) = node {
+                            bytes = bytes
+                                .checked_add(crate::contract::term_approx_bytes(term))
+                                .ok_or_else(|| anyhow::anyhow!("rule-program size overflow"))?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Compile `rules` after admitting its full compilation heap against `budget`,
+    /// returning the compiled program alongside its live [`crate::budget::Held`] guard.
+    pub(crate) fn new_budgeted(
+        rules: &[Rule],
+        budget: &Arc<crate::budget::Budget>,
+    ) -> anyhow::Result<(RuleProgram, crate::budget::Held)> {
+        let compile_bytes = Self::compile_bytes(rules)?;
+        let mut held = crate::budget::Held::try_new(budget, compile_bytes)?;
+        let program = Self::new(rules)?;
+        let actual = program.heap_bytes();
+        if actual > held.bytes() {
+            held.try_grow(actual - held.bytes())?;
+        } else if actual < held.bytes() {
+            held.shrink(held.bytes() - actual);
+        }
+        Ok((program, held))
     }
 
     /// Resolve the rules' constants at the pass's new snapshot. Call it before each
@@ -337,6 +809,148 @@ impl RuleProgram {
     /// fixed point again instead of advancing it.
     pub fn begin(&mut self, cx: &RuleCx) -> bool {
         self.resolve(&cx.new)
+    }
+
+    /// Budgeted [`begin`](Self::begin) that admits the new resolved-pattern table,
+    /// constant-ID vector, temporary key-encoding buffers, and local-vocabulary growth
+    /// against `program_held`'s budget WHILE the previous resolved tables still hold
+    /// their charges, reconciling `program_held` to the settled heap after swap.
+    pub(crate) fn begin_budgeted(
+        &mut self,
+        cx: &RuleCx,
+        program_held: &mut crate::budget::Held,
+    ) -> anyhow::Result<bool> {
+        self.resolve_budgeted(&cx.new, program_held)
+    }
+
+    fn resolution_buffer_bytes(&self) -> anyhow::Result<(usize, usize)> {
+        let mut const_count = 0usize;
+        let mut bytes = self
+            .rules
+            .len()
+            .checked_mul(size_of::<Resolved>())
+            .ok_or_else(|| anyhow::anyhow!("rule-program resolved table size overflow"))?;
+        for c in &self.rules {
+            let pat_count = c
+                .body
+                .len()
+                .checked_add(c.head.len())
+                .ok_or_else(|| anyhow::anyhow!("rule-program pattern count overflow"))?;
+            bytes = bytes
+                .checked_add(
+                    pat_count
+                        .checked_mul(size_of::<[R; 3]>())
+                        .ok_or_else(|| anyhow::anyhow!("rule-program pattern buffer overflow"))?,
+                )
+                .ok_or_else(|| anyhow::anyhow!("rule-program resolution buffer overflow"))?;
+            for pat in c.body.iter().chain(&c.head) {
+                for pos in pat {
+                    if matches!(pos, Pos::Const(_)) {
+                        const_count = const_count.checked_add(1).ok_or_else(|| {
+                            anyhow::anyhow!("rule-program constant count overflow")
+                        })?;
+                    }
+                }
+            }
+        }
+        bytes = bytes
+            .checked_add(
+                const_count
+                    .checked_mul(size_of::<Id>())
+                    .ok_or_else(|| anyhow::anyhow!("rule-program constant vector overflow"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("rule-program resolution buffer overflow"))?;
+        Ok((const_count, bytes))
+    }
+
+    fn resolve_budgeted(
+        &mut self,
+        snap: &Snapshot,
+        program_held: &mut crate::budget::Held,
+    ) -> anyhow::Result<bool> {
+        let (const_count, buffer_bytes) = self.resolution_buffer_bytes()?;
+        let mut resolve_scratch =
+            crate::budget::Held::try_new(program_held.budget(), buffer_bytes)?;
+        let mut consts = Vec::with_capacity(const_count);
+        let mut resolved = Vec::with_capacity(self.rules.len());
+        let intern_side = |terms: &mut Terms,
+                           pats: &[[Pos; 3]],
+                           consts: &mut Vec<Id>,
+                           resolve_scratch: &mut crate::budget::Held,
+                           program_held: &mut crate::budget::Held|
+         -> anyhow::Result<Vec<[R; 3]>> {
+            let mut side = Vec::with_capacity(pats.len());
+            for pat in pats {
+                let mut out = [R::Never; 3];
+                for (i, p) in pat.iter().enumerate() {
+                    out[i] = match p {
+                        Pos::Var(v) => R::Var(*v),
+                        Pos::Const(t) => {
+                            let id = terms.intern_budgeted(
+                                snap,
+                                t,
+                                |admit, n| {
+                                    if admit {
+                                        resolve_scratch.try_grow(n).map_err(anyhow::Error::from)
+                                    } else {
+                                        resolve_scratch.shrink(n);
+                                        Ok(())
+                                    }
+                                },
+                                |admit, n| {
+                                    if admit {
+                                        program_held.try_grow(n).map_err(anyhow::Error::from)
+                                    } else {
+                                        program_held.shrink(n);
+                                        Ok(())
+                                    }
+                                },
+                                || anyhow::anyhow!("rule-program local term size overflow"),
+                            )?;
+                            consts.push(id);
+                            R::Id(id)
+                        }
+                    };
+                }
+                side.push(out);
+            }
+            Ok(side)
+        };
+        for c in &self.rules {
+            let b = intern_side(
+                &mut self.terms,
+                &c.body,
+                &mut consts,
+                &mut resolve_scratch,
+                program_held,
+            )?;
+            let h = intern_side(
+                &mut self.terms,
+                &c.head,
+                &mut consts,
+                &mut resolve_scratch,
+                program_held,
+            )?;
+            resolved.push((b, h));
+        }
+        self.resolved = resolved;
+        let moved = !self.consts.is_empty() && self.consts != consts;
+        self.consts = consts;
+        let target = self.heap_bytes();
+        if target > program_held.bytes() {
+            let need = target - program_held.bytes();
+            let from_scratch = need.min(resolve_scratch.bytes());
+            if from_scratch > 0 {
+                program_held.absorb(resolve_scratch.split(from_scratch));
+            }
+            if need > from_scratch {
+                program_held.try_grow(need - from_scratch)?;
+            }
+        } else if target < program_held.bytes() {
+            program_held.shrink(program_held.bytes() - target);
+        }
+        drop(resolve_scratch);
+        Ok(moved)
     }
 
     /// Resolve the rules' constants at `snap`, and whether one of them moved since the
@@ -405,6 +1019,21 @@ impl RuleProgram {
     /// The term of an id of the program's facts at `snap`.
     pub fn term(&self, snap: &Snapshot, id: Id) -> Option<Term> {
         self.terms.term(snap, id)
+    }
+
+    /// Borrow the encoded vocabulary key of a `Tag::Local` id owned by this program.
+    pub(crate) fn local_key_bytes(&self, index: usize) -> Option<&[u8]> {
+        self.terms.key_bytes(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terms_table_bytes(&self) -> u64 {
+        self.terms.table_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terms_key_count(&self) -> usize {
+        self.terms.key_count()
     }
 
     /// Bind `t` into `b` by pattern `pat`, or `false` when it does not match.
@@ -483,6 +1112,49 @@ impl RuleProgram {
         self.batch = n;
     }
 
+    /// Attach a per-pass work-limit and telemetry guard.
+    pub(crate) fn set_run_guard(&mut self, guard: Option<Arc<Mutex<RuleRunGuard>>>) {
+        self.run_guard = guard;
+    }
+
+    /// Approximate heap bytes owned by this compiled program (rules, resolved patterns,
+    /// constant terms, local term table, and resolved constant IDs) that a deep clone
+    /// allocates alongside the fact store.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes = size_of::<RuleProgram>()
+            .saturating_add(self.rules.capacity().saturating_mul(size_of::<CRule>()))
+            .saturating_add(
+                self.resolved
+                    .capacity()
+                    .saturating_mul(size_of::<Resolved>()),
+            )
+            .saturating_add(self.consts.capacity().saturating_mul(size_of::<Id>()))
+            .saturating_add(usize::try_from(self.terms.bytes()).unwrap_or(usize::MAX));
+        for rule in &self.rules {
+            bytes = bytes.saturating_add(
+                rule.body
+                    .capacity()
+                    .saturating_add(rule.head.capacity())
+                    .saturating_mul(size_of::<[Pos; 3]>()),
+            );
+            for pat in rule.body.iter().chain(&rule.head) {
+                for pos in pat {
+                    if let Pos::Const(term) = pos {
+                        bytes = bytes.saturating_add(crate::contract::term_approx_bytes(term));
+                    }
+                }
+            }
+        }
+        for (body, head) in &self.resolved {
+            bytes = bytes.saturating_add(
+                body.capacity()
+                    .saturating_add(head.capacity())
+                    .saturating_mul(size_of::<[R; 3]>()),
+            );
+        }
+        bytes
+    }
+
     /// The instances of the rules that use `f` as a premise, with their other premises
     /// held, into `out`.
     fn instances_of(
@@ -518,6 +1190,56 @@ impl RuleProgram {
         Ok(())
     }
 
+    /// [`instances_of`](Self::instances_of) enforcing [`RuleRunGuard`] when attached.
+    fn instances_of_guarded(
+        &self,
+        cx: &RuleCx,
+        store: &IndexedStore,
+        w: Which,
+        f: &Triple,
+        held: &dyn Fn(&Triple) -> bool,
+        out: &mut Sink<'_, (Triple, Record), sparkles_core::Error>,
+    ) -> sparkles_core::Result<()> {
+        if self.run_guard.is_none() {
+            return self.instances_of(store, f, held, out);
+        }
+        for (ri, (body, head)) in self.resolved.iter().enumerate() {
+            for i in 0..body.len() {
+                let mut b = [Id::UNDEF; MAX_VARS];
+                if !Self::bind(&body[i], f, &mut b) {
+                    continue;
+                }
+                let mut rest: Vec<usize> = (0..body.len()).filter(|&j| j != i).collect();
+                Self::solve(store, body, &mut rest, b, held, &mut |vars| {
+                    if let Some(guard) = &self.run_guard
+                        && matches!(w, Which::Old)
+                    {
+                        guard.lock().record_deletion_visit(1)?;
+                    }
+                    let rec = Record {
+                        rule: ri as u32,
+                        vars: *vars,
+                    };
+                    for h in head {
+                        if let Some(t) = Self::instance(h, vars) {
+                            if let Some(guard) = &self.run_guard
+                                && matches!(w, Which::New)
+                                && !held(&t)
+                                && (t.iter().any(|id| id.tag() == sparkles_core::id::Tag::Local)
+                                    || !Self::explicit(cx, Which::New, &t)?)
+                            {
+                                guard.lock().record_derivation(cx, store, held, f, &t)?;
+                            }
+                            out.push((t, rec))?;
+                        }
+                    }
+                    Ok(false)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// One instance of the rules that derives `f` from held facts, or the explicit
     /// record when the new snapshot holds `f`.
     fn one_step(
@@ -527,6 +1249,9 @@ impl RuleProgram {
         f: &Triple,
         held: &dyn Fn(&Triple) -> bool,
     ) -> sparkles_core::Result<Option<Record>> {
+        if let Some(guard) = &self.run_guard {
+            guard.lock().checked_facts += 1;
+        }
         if Self::explicit(cx, Which::New, f)? {
             return Ok(Some(Record::EXPLICIT));
         }
@@ -535,6 +1260,9 @@ impl RuleProgram {
                 let mut b = [Id::UNDEF; MAX_VARS];
                 if !Self::bind(h, f, &mut b) {
                     continue;
+                }
+                if let Some(guard) = &self.run_guard {
+                    guard.lock().record_deletion_visit(1)?;
                 }
                 let mut rest: Vec<usize> = (0..body.len()).collect();
                 let mut first = None;
@@ -602,14 +1330,14 @@ impl Program for RuleProgram {
 
     fn consequences(
         &mut self,
-        _cx: &mut RuleCx,
+        cx: &mut RuleCx,
         store: &IndexedStore,
-        _w: Which,
+        w: Which,
         f: &Triple,
         held: &dyn Fn(&Triple) -> bool,
         out: &mut Sink<'_, (Triple, Record), sparkles_core::Error>,
     ) -> sparkles_core::Result<()> {
-        self.instances_of(store, f, held, out)
+        self.instances_of_guarded(cx, store, w, f, held, out)
     }
 
     fn prove(
@@ -644,6 +1372,9 @@ impl Program for RuleProgram {
         _held: &dyn Fn(&Triple) -> bool,
         out: &mut Sink<'_, (Triple, Record), sparkles_core::Error>,
     ) -> sparkles_core::Result<()> {
+        if let Some(guard) = &self.run_guard {
+            guard.lock().end_deletion_phase();
+        }
         for t in cx.added {
             out.push((*t, Record::EXPLICIT))?;
         }

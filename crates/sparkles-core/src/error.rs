@@ -367,6 +367,34 @@ impl Error {
     }
 }
 
+impl From<sparkles_text::DictError> for Error {
+    fn from(e: sparkles_text::DictError) -> Self {
+        match e {
+            sparkles_text::DictError::Invalid(m) => Error::Invalid(m),
+            sparkles_text::DictError::Io(e) => Error::Io(e),
+        }
+    }
+}
+
+impl From<sparkles_graph::Error> for Error {
+    fn from(e: sparkles_graph::Error) -> Self {
+        match e {
+            sparkles_graph::Error::Invalid(m) => Error::Invalid(m),
+            sparkles_graph::Error::Cancelled => Error::Cancelled,
+            sparkles_graph::Error::Timeout => Error::Timeout,
+            sparkles_graph::Error::BudgetExceeded(b) => Error::BudgetExceeded(Budget {
+                kind: if b.server_memory {
+                    BudgetKind::ServerMemory
+                } else {
+                    BudgetKind::Memory
+                },
+                limit: b.limit,
+                requested: b.requested,
+            }),
+        }
+    }
+}
+
 /// The message of [`Error::Locked`], which names the holder when the lock file records it.
 fn locked_message(path: &std::path::Path, pid: Option<u32>) -> String {
     let path = path.display();

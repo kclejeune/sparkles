@@ -801,7 +801,7 @@ databases larger than memory were not measured.
 
 ### Incremental views
 
-`crates/sparkles-core/tests/incr_bench.rs` measures Phase 1 of
+`crates/sparkles-incremental/tests/incr_bench.rs` measures Phase 1 of
 [F13](../../specs/F13-incremental-views-and-provenance.md) on synthetic data in which each
 person belongs to a team, has an age and knows two other people, and half the teams have a
 label. The runs used a release build on atlas, an Intel Core i5-13500 with 20 threads,
@@ -976,7 +976,7 @@ Item 529 covers both.
 
 #### Property path views
 
-`path_pass_against_recompute` in `crates/sparkles-core/tests/incr_bench.rs` measures the
+`path_pass_against_recompute` in `crates/sparkles-incremental/tests/incr_bench.rs` measures the
 property paths of [F13 §4.3](../../specs/F13-incremental-views-and-provenance.md#fixed-point-operator).
 It adds a tree of units with a fan-out of 4 over a tenth of the people, with each person
 in one unit, to the data of the other tests. `reach-one` is `:p0 :knows+ ?q`, which
@@ -1025,7 +1025,7 @@ runs of the overdeletion experiment that
 ### Aggregates and correlated EXISTS in views
 
 The ignored test `aggregate_pass_against_recompute` of
-`crates/sparkles-core/tests/incr_bench.rs` measures the operators of
+`crates/sparkles-incremental/tests/incr_bench.rs` measures the operators of
 [F13 §4.2](../../specs/F13-incremental-views-and-provenance.md#aggregates-and-correlated-exists)
 on the people data of the other view tests, with the same 200 commits of one or two quads
 each and the same columns. Every team has at most one label, so the `GROUP_CONCAT` and
@@ -1070,7 +1070,7 @@ and item 907 pins them on the batch screen and forge.
 
 ### Ordered windows in views
 
-The ignored test `window_against_recompute` of `crates/sparkles-core/tests/incr_bench.rs`
+The ignored test `window_against_recompute` of `crates/sparkles-incremental/tests/incr_bench.rs`
 measures the ordered windows of
 [F13 §4.4](../../specs/F13-incremental-views-and-provenance.md#ordered-windows) on the
 people data of the other view tests. Its 400 commits are small. Half of them remove the
