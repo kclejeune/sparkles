@@ -3668,6 +3668,9 @@ impl Store {
             write_atomic(&current_file, name.as_bytes())?;
         }
         let name = validate_current_generation(root)?;
+        if ctx.is_none() {
+            replication::recover_pending_adoption_files(root, &mut rep_file, &name)?;
+        }
         let gen_no = commit::generation_number(&name);
         let cache = match &ctx {
             Some(c) => c.cache.clone(),
@@ -3903,7 +3906,7 @@ impl Store {
         if ctx.is_none() {
             replication::apply_pending_batch_metadata(&rep_file, &mut replayed);
         }
-        let catalog = Catalog::open(&catalog_path, dataset_id, base, &replayed)?;
+        let mut catalog = Catalog::open(&catalog_path, dataset_id, base, &replayed)?;
         // the catalog's record of the head: a commit that a compaction carried into this
         // generation's log keeps the generation it was made in
         let head = replayed
@@ -3968,7 +3971,20 @@ impl Store {
         };
         let control_state = control_opened.map(|o| Arc::new(o.state));
         *gen_.wal_index.lock() = Some(wal_index);
-        let mut history = open_history(root, dataset_id, gen_no, head.seq, true, &catalog)?;
+        let min_history_gen = if ctx.is_none() {
+            rep_file.effective_min_history_generation(&name)
+        } else {
+            0
+        };
+        let mut history = open_history(
+            root,
+            dataset_id,
+            gen_no,
+            min_history_gen,
+            head.seq,
+            true,
+            &catalog,
+        )?;
         // the dataset's source holds, which its branches share, before anything is
         // collected
         if ctx.is_none() {
@@ -3994,6 +4010,7 @@ impl Store {
                 &name,
                 head.seq,
                 dataset_id,
+                &mut catalog,
                 &mut annotations,
             )?;
         }
@@ -11053,6 +11070,7 @@ fn open_history(
     root: &Path,
     dataset_id: uuid::Uuid,
     current: u32,
+    min_history_gen: u32,
     head: u64,
     modern: bool,
     catalog: &Catalog,
@@ -11069,6 +11087,23 @@ fn open_history(
         let dir = root.join(&name);
         // one that could be neither removed nor set aside above stays where it is
         if no > current {
+            continue;
+        }
+        // Exclude and retire any generation superseded by a same-head replacement (P1-2).
+        if no < min_history_gen && no != current {
+            match history::retire_generation(root, &dir) {
+                Ok(Some(doomed)) => {
+                    let _ = std::fs::remove_dir_all(doomed);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        target: "sparkles::store",
+                        "could not retire superseded generation {}: {e}",
+                        dir.display()
+                    );
+                }
+            }
             continue;
         }
         let end = if no == current {

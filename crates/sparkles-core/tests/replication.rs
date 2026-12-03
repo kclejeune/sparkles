@@ -1272,6 +1272,9 @@ fn adopt_generation_preserves_flags_repairs_same_head_and_recovers_pending_cut()
         head_seq: 2,
         cut_stream_pos: 2,
         cut_record_hash: Some(hex_encode(&cut2)),
+        same_head: false,
+        rollback_commits: None,
+        rollback_annotations: None,
     });
     write_replication_file(&r_dir, &rep).unwrap();
 
@@ -1524,4 +1527,187 @@ fn same_head_adopt_generation_replaces_divergent_local_quads() {
     let reopened = Store::open(&r_dir, StoreOptions::default()).unwrap();
     assert_eq!(reopened.head_commit().seq, 2);
     assert_eq!(dump_quads(&reopened), dump_quads(&primary));
+}
+
+#[test]
+fn same_head_replacement_excludes_superseded_history_and_pins_across_restart() {
+    let dir = TempDir::new().unwrap();
+    let p_dir = dir.path().join("primary");
+    let r_dir = dir.path().join("replica");
+    let stage_dir = dir.path().join("stage");
+    let backup_old_gen = dir.path().join("backup-gen-0001");
+    let opts = StoreOptions {
+        history_max_generations: 6,
+        ..StoreOptions::default()
+    };
+
+    let primary = Store::open(&p_dir, opts.clone()).unwrap();
+    materialize_capture(&primary, &r_dir);
+    let replica = Store::open(&r_dir, opts.clone()).unwrap();
+
+    // Primary writes commits 1 and 2, compacts at commit 2 (so capture has base = 2),
+    // then writes commit 3 on top of the compacted generation.
+    insert_quad(&primary, &quad("s1", "p", "primary-1"), Some("p1"));
+    let env1 = build_envelope_from_primary(&primary, 1, [0u8; 32]);
+    insert_quad(&primary, &quad("s2", "p", "primary-2"), Some("p2"));
+    let env2 = build_envelope_from_primary(&primary, 2, env1.record_hash);
+    primary.compact().unwrap();
+    insert_quad(&primary, &quad("s3", "p", "primary-3"), Some("p3"));
+    let env3 = build_envelope_from_primary(&primary, 3, env2.record_hash);
+
+    // Replica retains full history (`keep_commits = 100`) and pins divergent commit 1.
+    replica
+        .set_retention(sparkles_core::history::Retention {
+            keep_commits: Some(100),
+            ..Default::default()
+        })
+        .unwrap();
+    insert_quad(&replica, &quad("s1", "p", "divergent-1"), Some("r1"));
+    replica
+        .create_snapshot_opts(
+            "pin-c1",
+            &sparkles_core::history::At::Commit(1),
+            &sparkles_core::history::SnapshotOptions::default(),
+        )
+        .unwrap();
+    insert_quad(&replica, &quad("s2", "p", "divergent-2"), Some("r2"));
+    insert_quad(&replica, &quad("s3", "p", "divergent-3"), Some("r3"));
+    replica
+        .set_role(Role::Replica {
+            primary: PrimaryRef {
+                url: "http://127.0.0.1:3030".into(),
+                dataset: "ds".into(),
+            },
+        })
+        .unwrap();
+    // Seed stale divergent record hashes on the replica for commits 1..=3.
+    replica
+        .note_canonical_record_hash(1, [0xA1u8; 32], true)
+        .unwrap();
+    replica
+        .note_canonical_record_hash(2, [0xA2u8; 32], true)
+        .unwrap();
+    replica
+        .note_canonical_record_hash(3, [0xA3u8; 32], true)
+        .unwrap();
+
+    // Save a copy of displaced gen-0001 so we can also simulate crash-before-GC on restart.
+    fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let to = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_recursive(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+    copy_dir_recursive(&r_dir.join("gen-0001"), &backup_old_gen);
+
+    // Same-head adoption of primary's compacted capture (head 3, base 2).
+    materialize_capture(&primary, &stage_dir);
+    let adopted = replica
+        .adopt_generation_with_cut(&stage_dir, Some(3), Some(env3.record_hash))
+        .unwrap();
+    assert_eq!(adopted.seq, 3);
+    assert_eq!(dump_quads(&replica), dump_quads(&primary));
+
+    // Superseded gen-0001 must be retired on disk and excluded from history & record hashes.
+    assert!(
+        !r_dir.join("gen-0001").exists(),
+        "same-head replacement must retire superseded gen-0001 on disk"
+    );
+    let rep_after = replica.replication_file();
+    assert_eq!(rep_after.min_history_generation, Some(2));
+    assert!(
+        !rep_after.record_hashes.contains_key(&1) && !rep_after.record_hashes.contains_key(&2),
+        "stale superseded record hashes must be pruned"
+    );
+    assert_eq!(rep_after.last_hash_bytes().unwrap(), Some(env3.record_hash));
+    let hist_opts = Default::default();
+    assert!(
+        matches!(
+            replica.snapshot_at(&sparkles_core::history::At::Commit(1), &hist_opts),
+            Err(Error::HistoryGone(_))
+        ),
+        "retained divergent commit 1 below captured base must be HistoryGone live"
+    );
+    assert!(
+        matches!(
+            replica.snapshot_at(
+                &sparkles_core::history::At::Snapshot("pin-c1".into()),
+                &hist_opts
+            ),
+            Err(Error::HistoryGone(_))
+        ),
+        "pinned divergent snapshot below captured base must be HistoryGone live"
+    );
+    assert!(matches!(
+        replica.commit_next_bnode(1),
+        Err(Error::HistoryGone(_))
+    ));
+    drop(replica);
+
+    // Simulate a restart where the displaced gen-0001 directory was still present on disk
+    // (e.g., crash after durable replication.json update and before directory retirement).
+    copy_dir_recursive(&backup_old_gen, &r_dir.join("gen-0001"));
+    assert!(r_dir.join("gen-0001").is_dir());
+
+    let reopened = Store::open(&r_dir, opts).unwrap();
+    assert_eq!(reopened.head_commit().seq, 3);
+    assert_eq!(dump_quads(&reopened), dump_quads(&primary));
+    assert!(
+        !r_dir.join("gen-0001").exists(),
+        "open_history must retire superseded gen-0001 on restart"
+    );
+    assert!(
+        matches!(
+            reopened.snapshot_at(&sparkles_core::history::At::Commit(1), &hist_opts),
+            Err(Error::HistoryGone(_))
+        ),
+        "retained divergent commit 1 must NOT reappear after restart"
+    );
+    assert!(
+        matches!(
+            reopened.snapshot_at(
+                &sparkles_core::history::At::Snapshot("pin-c1".into()),
+                &hist_opts
+            ),
+            Err(Error::HistoryGone(_))
+        ),
+        "pinned divergent snapshot must NOT reappear after restart"
+    );
+    assert!(matches!(
+        reopened.commit_next_bnode(1),
+        Err(Error::HistoryGone(_))
+    ));
+
+    // Commits >= captured base (2 and 3) remain readable and match the primary.
+    let dump_snap = |snap: &sparkles_core::store::Snapshot| -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        snap.for_each_quad(|q| {
+            let t = snap.quad_to_terms(q).unwrap();
+            out.insert(format!("{} {} {}", t.subject, t.predicate, t.object));
+            Ok(())
+        })
+        .unwrap();
+        out
+    };
+    let (r_snap2, _) = reopened
+        .snapshot_at(&sparkles_core::history::At::Commit(2), &hist_opts)
+        .unwrap();
+    let (p_snap2, _) = primary
+        .snapshot_at(&sparkles_core::history::At::Commit(2), &hist_opts)
+        .unwrap();
+    assert_eq!(dump_snap(&r_snap2), dump_snap(&p_snap2));
+    let (r_snap3, _) = reopened
+        .snapshot_at(&sparkles_core::history::At::Commit(3), &hist_opts)
+        .unwrap();
+    let (p_snap3, _) = primary
+        .snapshot_at(&sparkles_core::history::At::Commit(3), &hist_opts)
+        .unwrap();
+    assert_eq!(dump_snap(&r_snap3), dump_snap(&p_snap3));
 }

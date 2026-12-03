@@ -43,6 +43,25 @@ pub const SEED_DIR_PREFIX: &str = ".seed-";
 /// Prefix of saved replaced directories created during lineage reseed.
 pub const REPLACED_DIR_PREFIX: &str = ".replaced-";
 
+/// Durable pre-switch rollback backup of `commits.bin` during same-head generation adoption.
+pub const ADOPT_ROLLBACK_COMMITS_FILE: &str = ".adopt-rollback-commits.bin";
+
+/// Durable pre-switch rollback backup of `annotations.bin` during same-head generation adoption.
+pub const ADOPT_ROLLBACK_ANNOTATIONS_FILE: &str = ".adopt-rollback-annotations.bin";
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_safe_root_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
 /// Reference to the upstream primary dataset a replica follows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -247,7 +266,7 @@ pub struct PendingBatch {
 }
 
 /// Durable generation-adoption intent written before switching `CURRENT`, so a crash
-/// immediately after switching `CURRENT` reconciles the replication cut atomically on open.
+/// on either side of the `CURRENT` switch reconciles metadata and cut cursor atomically.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingGenerationAdoption {
@@ -256,6 +275,16 @@ pub struct PendingGenerationAdoption {
     pub cut_stream_pos: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_record_hash: Option<String>,
+    /// True when adopting a replacement generation at the same head sequence.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub same_head: bool,
+    /// Filename of the pre-switch backup of `commits.bin` inside the dataset root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_commits: Option<String>,
+    /// Filename of the pre-switch backup of `annotations.bin` inside the dataset root
+    /// (`None` when `annotations.bin` did not exist prior to a same-head adoption).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_annotations: Option<String>,
 }
 
 /// Follower record persisted on a primary in `replication.json` (spec F10 §2.3.3).
@@ -311,6 +340,10 @@ pub struct ReplicationFile {
     /// Canonical SHA-256 tag of the last applied followed settings bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_tag: Option<String>,
+    /// Lowest local generation number eligible for historical reads and cascade hash
+    /// resolution after a same-head replacement supersedes earlier generations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_history_generation: Option<u32>,
 }
 
 impl Default for ReplicationFile {
@@ -335,6 +368,7 @@ impl ReplicationFile {
             pending_adoption: None,
             last_transition: None,
             settings_tag: None,
+            min_history_generation: None,
         }
     }
 
@@ -386,6 +420,27 @@ impl ReplicationFile {
             .as_deref()
             .map(hex_decode_32)
             .transpose()
+    }
+
+    /// Remove retained record hashes at or below `max_pos` when a same-head replacement
+    /// supersedes earlier divergent history, so cascade resolution never reads stale anchors.
+    pub fn prune_record_hashes_through(&mut self, max_pos: u64) {
+        self.record_hashes.retain(|&pos, _| pos > max_pos);
+        if self.applied_stream_pos <= max_pos {
+            self.last_record_hash = None;
+        }
+    }
+
+    /// Effective minimum local generation number eligible for historical reads on `current_gen`.
+    pub fn effective_min_history_generation(&self, current_gen: &str) -> u32 {
+        let mut min_gen = self.min_history_generation.unwrap_or(0);
+        if let Some(pa) = &self.pending_adoption
+            && pa.same_head
+            && pa.target_generation == current_gen
+        {
+            min_gen = min_gen.max(commit::generation_number(&pa.target_generation));
+        }
+        min_gen
     }
 
     /// Look up the retained `record_hash` for a previously applied `stream_pos`.
@@ -441,10 +496,22 @@ pub fn parse_replication_file(bytes: &[u8]) -> Result<ReplicationFile> {
             }
         }
     }
-    if let Some(pa) = &parsed.pending_adoption
-        && let Some(h) = &pa.cut_record_hash
-    {
-        let _ = hex_decode_32(h)?;
+    if let Some(pa) = &parsed.pending_adoption {
+        if let Some(h) = &pa.cut_record_hash {
+            let _ = hex_decode_32(h)?;
+        }
+        for (field, name) in [
+            ("rollbackCommits", pa.rollback_commits.as_deref()),
+            ("rollbackAnnotations", pa.rollback_annotations.as_deref()),
+        ] {
+            if let Some(n) = name
+                && !is_safe_root_filename(n)
+            {
+                return Err(Error::Corrupt(format!(
+                    "{REPLICATION_FILE}: invalid {field} filename '{n}'"
+                )));
+            }
+        }
     }
     Ok(parsed)
 }

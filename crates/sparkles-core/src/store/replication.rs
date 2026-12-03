@@ -11,10 +11,11 @@ use crate::commit::{CommitInfo, ForkedFrom};
 use crate::error::{Error, Result};
 use crate::history::{ConfigurationBinding, LeaseKind, ReplicaHold};
 use crate::replication::{
-    EnvelopeVariant, FollowerRecord, LineageCheck, LineageEntry, PendingBatch, PendingBatchEntry,
-    PendingCommitMeta, PendingGenerationAdoption, PendingLineageAdoption, PendingPromotion,
-    PrimaryRef, REPLICATION_RECORD_FORMAT, ReplicatedCommit, ReplicationEnvelope, ReplicationFile,
-    Role, SEED_DIR_PREFIX, check_lineage, hex_decode_32, hex_encode, read_replication_file,
+    ADOPT_ROLLBACK_ANNOTATIONS_FILE, ADOPT_ROLLBACK_COMMITS_FILE, EnvelopeVariant, FollowerRecord,
+    LineageCheck, LineageEntry, PendingBatch, PendingBatchEntry, PendingCommitMeta,
+    PendingGenerationAdoption, PendingLineageAdoption, PendingPromotion, PrimaryRef,
+    REPLICATION_RECORD_FORMAT, ReplicatedCommit, ReplicationEnvelope, ReplicationFile, Role,
+    SEED_DIR_PREFIX, check_lineage, hex_decode_32, hex_encode, read_replication_file,
     write_replication_file,
 };
 use crate::sparql::cdt;
@@ -136,20 +137,130 @@ pub(super) fn apply_pending_batch_metadata(rep: &ReplicationFile, replayed: &mut
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ADOPT_CRASH_POINT: std::cell::RefCell<Option<&'static str>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_adopt_crash_point(point: Option<&'static str>) {
+    ADOPT_CRASH_POINT.with(|p| *p.borrow_mut() = point);
+}
+
+#[cfg(test)]
+fn take_adopt_crash_point(expected: &'static str) -> bool {
+    ADOPT_CRASH_POINT.with(|p| {
+        if *p.borrow() == Some(expected) {
+            *p.borrow_mut() = None;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn cleanup_adopt_rollback_files(root: &Path, commits_file: Option<&str>, anns_file: Option<&str>) {
+    let mut removed = false;
+    for name in [
+        Some(ADOPT_ROLLBACK_COMMITS_FILE),
+        Some(ADOPT_ROLLBACK_ANNOTATIONS_FILE),
+        commits_file,
+        anns_file,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let p = root.join(name);
+        if std::fs::remove_file(&p).is_ok() {
+            removed = true;
+        }
+    }
+    if removed {
+        let _ = sync_dir(root);
+    }
+}
+
+/// Reconcile pre-`Catalog::open` / pre-`Annotations::open` state for an interrupted
+/// generation adoption, deciding commit vs rollback strictly from whether `CURRENT`
+/// switched to `pa.target_generation` (P1-1).
+///
+/// Must run after `validate_current_generation` and BEFORE `Catalog::open`, `open_history`,
+/// and `Annotations::open`. Recovery is idempotent across repeated crashes: rollback backup
+/// files stay intact until `pending_adoption` is durably cleared from `replication.json`.
+pub(super) fn recover_pending_adoption_files(
+    root: &Path,
+    rep: &mut ReplicationFile,
+    current_gen_name: &str,
+) -> Result<()> {
+    let Some(pa) = rep.pending_adoption.as_ref() else {
+        cleanup_adopt_rollback_files(root, None, None);
+        return Ok(());
+    };
+    if current_gen_name == pa.target_generation {
+        // `CURRENT` switched to the adopted generation: live `commits.bin` and
+        // `annotations.bin` already hold the adopted metadata. `reconcile_open_replication`
+        // will finalize `cut_record_hash`, `min_history_generation`, clear `pending_adoption`,
+        // and clean up rollback files once `Catalog` and `Annotations` have opened.
+        return Ok(());
+    }
+
+    // `CURRENT` did NOT switch to `pa.target_generation`: roll back any same-head metadata
+    // replacements from their durable backups before opening `Catalog` or `Annotations`.
+    let pa = rep.pending_adoption.take().expect("checked above");
+    if pa.same_head {
+        if let Some(rc) = pa.rollback_commits.as_deref() {
+            let backup = root.join(rc);
+            if backup.is_file() {
+                let bytes = std::fs::read(&backup)?;
+                write_atomic(&root.join("commits.bin"), &bytes)?;
+            }
+        }
+        if let Some(ra) = pa.rollback_annotations.as_deref() {
+            let backup = root.join(ra);
+            if backup.is_file() {
+                let bytes = std::fs::read(&backup)?;
+                write_atomic(&root.join("annotations.bin"), &bytes)?;
+            }
+        } else {
+            let ann_path = root.join("annotations.bin");
+            match std::fs::remove_file(&ann_path) {
+                Ok(()) => sync_dir(root)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    write_replication_file(root, rep)?;
+    sync_dir(root)?;
+    cleanup_adopt_rollback_files(
+        root,
+        pa.rollback_commits.as_deref(),
+        pa.rollback_annotations.as_deref(),
+    );
+    Ok(())
+}
+
 /// Reconcile any in-flight replicated batch or generation adoption recorded in
 /// `replication.json` against the actual replayed WAL head and active generation so WAL,
-/// annotations, and the replication cursor always recover to the exact same applied prefix.
+/// catalog, annotations, and the replication cursor always recover to the exact same
+/// applied prefix.
 pub(super) fn reconcile_open_replication(
     root: &Path,
     rep: &mut ReplicationFile,
     current_gen_name: &str,
     head_seq: u64,
     dataset_id: uuid::Uuid,
+    catalog: &mut Catalog,
     annotations: &mut Annotations,
 ) -> Result<()> {
     let mut dirty = false;
+    let mut cleanup_rollback: Option<(Option<String>, Option<String>)> = None;
 
     if let Some(pb) = rep.pending_batch.take() {
+        // Ensure `commits.bin` is durable on disk BEFORE clearing `pending_batch`, even when
+        // `Catalog::open` found all records already present in the OS page cache (P1-3).
+        catalog.sync_all()?;
         for entry in pb.entries {
             if entry.seq > head_seq {
                 continue;
@@ -174,21 +285,33 @@ pub(super) fn reconcile_open_replication(
     }
 
     if let Some(pa) = rep.pending_adoption.take() {
-        if current_gen_name == pa.target_generation || head_seq >= pa.head_seq {
+        // Decide adoption acceptance strictly from the active generation (never `head_seq >= pa.head_seq`,
+        // which is already true on the old generation for every same-head adoption; P1-1).
+        if current_gen_name == pa.target_generation {
+            if pa.same_head {
+                let gen_no = commit::generation_number(&pa.target_generation);
+                rep.min_history_generation =
+                    Some(rep.min_history_generation.unwrap_or(0).max(gen_no));
+                rep.prune_record_hashes_through(pa.cut_stream_pos);
+            }
             if let Some(h) = pa.cut_record_hash {
                 let hash = hex_decode_32(&h)?;
                 rep.note_record_hash(pa.cut_stream_pos, hash);
-            } else if pa.cut_stream_pos > rep.applied_stream_pos {
+            } else if pa.same_head || pa.cut_stream_pos > rep.applied_stream_pos {
                 rep.applied_stream_pos = pa.cut_stream_pos;
                 rep.last_record_hash = None;
             }
         }
+        cleanup_rollback = Some((pa.rollback_commits, pa.rollback_annotations));
         dirty = true;
     }
 
     if dirty {
         write_replication_file(root, rep)?;
         sync_dir(root)?;
+    }
+    if let Some((rc, ra)) = cleanup_rollback {
+        cleanup_adopt_rollback_files(root, rc.as_deref(), ra.as_deref());
     }
     Ok(())
 }
@@ -1845,8 +1968,60 @@ impl Store {
             }
         };
 
+        // For same-head adoption, persist durable pre-switch rollback backups of `commits.bin`
+        // and `annotations.bin` BEFORE writing `pending_adoption` or touching live metadata,
+        // so any crash before `CURRENT` switches recovers the old catalog and annotations
+        // cleanly on reopen (P1-1).
+        let (rollback_commits_file, rollback_annotations_file) = if is_same_head {
+            let commits_path = root.join("commits.bin");
+            let rb_commits = match std::fs::read(&commits_path) {
+                Ok(bytes) => {
+                    if let Err(e) = write_atomic(&root.join(ADOPT_ROLLBACK_COMMITS_FILE), &bytes) {
+                        let _ = std::fs::remove_dir_all(&local_gen_dir);
+                        return Err(e);
+                    }
+                    Some(ADOPT_ROLLBACK_COMMITS_FILE.to_string())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&local_gen_dir);
+                    return Err(e.into());
+                }
+            };
+            let anns_path = root.join("annotations.bin");
+            let rb_anns = match std::fs::read(&anns_path) {
+                Ok(bytes) => {
+                    if let Err(e) =
+                        write_atomic(&root.join(ADOPT_ROLLBACK_ANNOTATIONS_FILE), &bytes)
+                    {
+                        cleanup_adopt_rollback_files(root, rb_commits.as_deref(), None);
+                        let _ = std::fs::remove_dir_all(&local_gen_dir);
+                        return Err(e);
+                    }
+                    Some(ADOPT_ROLLBACK_ANNOTATIONS_FILE.to_string())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = std::fs::remove_file(root.join(ADOPT_ROLLBACK_ANNOTATIONS_FILE));
+                    None
+                }
+                Err(e) => {
+                    cleanup_adopt_rollback_files(root, rb_commits.as_deref(), None);
+                    let _ = std::fs::remove_dir_all(&local_gen_dir);
+                    return Err(e.into());
+                }
+            };
+            if let Err(e) = sync_dir(root) {
+                cleanup_adopt_rollback_files(root, rb_commits.as_deref(), rb_anns.as_deref());
+                let _ = std::fs::remove_dir_all(&local_gen_dir);
+                return Err(e);
+            }
+            (rb_commits, rb_anns)
+        } else {
+            (None, None)
+        };
+
         // Persist `pending_adoption` intent BEFORE touching live catalog/annotations or
-        // switching `CURRENT` (P1-2, P1-5).
+        // switching `CURRENT` (P1-1, P1-2).
         let cut_pos = cut_stream_pos.unwrap_or(adopted_head.seq);
         {
             let mut rep = self.replication.lock();
@@ -1855,12 +2030,25 @@ impl Store {
                 head_seq: adopted_head.seq,
                 cut_stream_pos: cut_pos,
                 cut_record_hash: cut_record_hash.as_ref().map(|h| hex_encode(h)),
+                same_head: is_same_head,
+                rollback_commits: rollback_commits_file.clone(),
+                rollback_annotations: rollback_annotations_file.clone(),
             });
             if let Err(e) = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root)) {
                 rep.file.pending_adoption = None;
+                cleanup_adopt_rollback_files(
+                    root,
+                    rollback_commits_file.as_deref(),
+                    rollback_annotations_file.as_deref(),
+                );
                 let _ = std::fs::remove_dir_all(&local_gen_dir);
                 return Err(e);
             }
+        }
+        #[cfg(test)]
+        if take_adopt_crash_point("after-intent") {
+            w.poisoned = true;
+            return Err(Error::Invalid("injected crash after-intent".into()));
         }
 
         // Snapshot prior catalog/annotations for same-head rollback before mutating them.
@@ -1876,7 +2064,7 @@ impl Store {
         };
 
         // Helper to cleanly roll back any pre-`CURRENT` mutations on failure, poisoning the
-        // writer if rollback itself fails so live retries never see a dirty catalog (P1-2).
+        // writer if rollback itself fails so live retries never see a dirty catalog (P1-1).
         let rollback_pre_switch =
             |w: &mut WriterState,
              cat_dirty: bool,
@@ -1907,7 +2095,7 @@ impl Store {
                     }
                 }
                 let _ = std::fs::remove_dir_all(&local_gen_dir);
-                {
+                if clean {
                     let mut rep = self.replication.lock();
                     rep.file.pending_adoption = None;
                     if write_replication_file(root, &rep.file)
@@ -1917,7 +2105,13 @@ impl Store {
                         clean = false;
                     }
                 }
-                if !clean {
+                if clean {
+                    cleanup_adopt_rollback_files(
+                        root,
+                        rollback_commits_file.as_deref(),
+                        rollback_annotations_file.as_deref(),
+                    );
+                } else {
                     w.poisoned = true;
                 }
             };
@@ -1955,14 +2149,13 @@ impl Store {
             cat.sync()
         };
         if let Err(e) = cat_res {
-            rollback_pre_switch(
-                &mut w,
-                !is_same_head,
-                false,
-                prev_catalog_records,
-                prev_annotations,
-            );
+            rollback_pre_switch(&mut w, true, false, prev_catalog_records, prev_annotations);
             return Err(e);
+        }
+        #[cfg(test)]
+        if take_adopt_crash_point("after-catalog") {
+            w.poisoned = true;
+            return Err(Error::Invalid("injected crash after-catalog".into()));
         }
 
         // Update annotations.
@@ -1988,6 +2181,11 @@ impl Store {
             rollback_pre_switch(&mut w, true, true, prev_catalog_records, prev_annotations);
             return Err(e);
         }
+        #[cfg(test)]
+        if take_adopt_crash_point("after-annotations") {
+            w.poisoned = true;
+            return Err(Error::Invalid("injected crash after-annotations".into()));
+        }
 
         if let Err(f) = self.switch_generation(&mut w, root, &local_gen_name) {
             if f.maybe_switched {
@@ -1996,6 +2194,11 @@ impl Store {
                 rollback_pre_switch(&mut w, true, true, prev_catalog_records, prev_annotations);
             }
             return Err(f.error);
+        }
+        #[cfg(test)]
+        if take_adopt_crash_point("after-switch") {
+            w.poisoned = true;
+            return Err(Error::Invalid("injected crash after-switch".into()));
         }
 
         self.adopt_generation_log(
@@ -2015,15 +2218,27 @@ impl Store {
         w.next_bnode = w.next_bnode.max(replayed_next_bnode);
         w.tap = None;
 
-        // Register adopted generation in history (old generation stays alive for readers/GC).
-        // On a same-head replacement, drop prior generations from history so historical reads
-        // cannot serve quads from the replaced (potentially divergent) generation (P1-3).
+        // Register adopted generation in history. On a same-head replacement, remove every
+        // superseded generation from memory AND record its directory to retire from disk
+        // once `replication.json` durably records `min_history_generation` (P1-2).
         let old_snap = self.current.load_full();
         let old_gen_no = commit::generation_number(&old_snap.generation.name);
+        let mut displaced_dirs: Vec<PathBuf> = Vec::new();
         if let Some(hist) = &self.history {
             let mut h = hist.lock();
             if is_same_head {
-                h.gens.clear();
+                let superseded: Vec<(u32, PathBuf)> = h
+                    .gens
+                    .iter()
+                    .filter(|(no, _)| **no < local_gen_no)
+                    .map(|(&no, g)| (no, g.dir.clone()))
+                    .collect();
+                for (no, dir) in superseded {
+                    h.gens.remove(&no);
+                    h.open.retain(|(n, _)| *n != no);
+                    h.cache.retain(|c| c.generation != no);
+                    displaced_dirs.push(dir);
+                }
             } else if let Some(old_entry) = h.gens.get_mut(&old_gen_no) {
                 old_entry.end = old_head.seq;
                 old_entry.bytes = dir_bytes(old_entry.dir.as_path());
@@ -2052,12 +2267,22 @@ impl Store {
         self.current.store(Arc::new(new_snap));
         self.commits.send_replace(adopted_head.seq);
 
-        // Finalize replication.json cut and clear `pending_adoption`; poison writer on error.
+        // Finalize replication.json cut, record `min_history_generation` on same-head
+        // replacement, and clear `pending_adoption`; poison writer on error.
         {
             let mut rep = self.replication.lock();
+            if is_same_head {
+                rep.file.min_history_generation = Some(
+                    rep.file
+                        .min_history_generation
+                        .unwrap_or(0)
+                        .max(local_gen_no),
+                );
+                rep.file.prune_record_hashes_through(cut_pos);
+            }
             if let Some(hash) = cut_record_hash {
                 rep.file.note_record_hash(cut_pos, hash);
-            } else if cut_pos > rep.file.applied_stream_pos {
+            } else if is_same_head || cut_pos > rep.file.applied_stream_pos {
                 rep.file.applied_stream_pos = cut_pos;
                 rep.file.last_record_hash = None;
             }
@@ -2065,6 +2290,30 @@ impl Store {
             if let Err(e) = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root)) {
                 w.poisoned = true;
                 return Err(e);
+            }
+        }
+        cleanup_adopt_rollback_files(
+            root,
+            rollback_commits_file.as_deref(),
+            rollback_annotations_file.as_deref(),
+        );
+
+        // Retire superseded same-head generation directories on disk now that
+        // `min_history_generation` is durable in `replication.json` (P1-2).
+        for dir in displaced_dirs {
+            match crate::history::retire_generation(root, &dir) {
+                Ok(Some(doomed)) => {
+                    let _ = std::fs::remove_dir_all(doomed);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        target: "sparkles::replication",
+                        dir = %dir.display(),
+                        error = %e,
+                        "could not retire superseded same-head generation"
+                    );
+                }
             }
         }
 
@@ -2598,6 +2847,338 @@ mod tests {
         assert_eq!(
             cascade_env1.record_hash, env1.record_hash,
             "cascade envelope hash after WAL/catalog crash recovery must match primary"
+        );
+    }
+
+    #[test]
+    fn same_head_adoption_crash_points_recover_consistently_before_and_after_switch() {
+        let dump_quads = |store: &Store| -> BTreeSet<String> {
+            let mut buf = Vec::new();
+            store.dump_nquads(&mut buf).unwrap();
+            String::from_utf8(buf)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+
+        for point in [
+            "after-intent",
+            "after-catalog",
+            "after-annotations",
+            "after-switch",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let p_dir = dir.path().join("primary");
+            let r_dir = dir.path().join("replica");
+            let stage = dir.path().join("stage");
+            let stage_retry = dir.path().join("stage_retry");
+            let opts = StoreOptions {
+                bulk_threshold: 1,
+                ..StoreOptions::default()
+            };
+
+            let primary = Store::open(&p_dir, opts.clone()).unwrap();
+            materialize_test_capture(&primary, &r_dir);
+            let replica = Store::open(&r_dir, opts.clone()).unwrap();
+
+            // Primary commit 1: bulk load (`bulk = true`) with annotation "primary-c1".
+            primary
+                .load(&[Source::from_bytes(
+                    b"<http://example.org/s1> <http://example.org/p> \"primary-v1\" .\n".to_vec(),
+                    RdfFormat::NTriples,
+                    None,
+                )])
+                .unwrap();
+            let p_c1 = primary.commit(1).unwrap();
+            assert!(p_c1.bulk);
+
+            // Replica commit 1: divergent normal write (`bulk = false`) with annotation "local-c1".
+            insert_test_quad(
+                &replica,
+                &make_quad("s1", "p", "divergent-v1"),
+                Some("local-c1"),
+            );
+            let r_c1_before = replica.commit(1).unwrap();
+            assert!(!r_c1_before.bulk);
+            let old_hash = [0x11u8; 32];
+            let new_hash = [0x22u8; 32];
+            replica
+                .set_role(Role::Replica {
+                    primary: test_primary_ref(),
+                })
+                .unwrap();
+            replica
+                .note_canonical_record_hash(1, old_hash, true)
+                .unwrap();
+            {
+                let mut rep = replica.replication.lock();
+                rep.file.note_record_hash(1, old_hash);
+                write_replication_file(&r_dir, &rep.file).unwrap();
+                sync_dir(&r_dir).unwrap();
+            }
+
+            let primary_quads = dump_quads(&primary);
+            let divergent_quads = dump_quads(&replica);
+            assert_ne!(primary_quads, divergent_quads);
+
+            materialize_test_capture(&primary, &stage);
+            set_adopt_crash_point(Some(point));
+            let err = replica
+                .adopt_generation_with_cut(&stage, Some(1), Some(new_hash))
+                .expect_err("injected crash must abort adopt_generation_with_cut");
+            assert!(matches!(err, Error::Invalid(_)));
+            drop(replica);
+
+            let recovered = Store::open(&r_dir, opts.clone()).unwrap();
+            let rec_rep = recovered.replication_file();
+            assert!(
+                rec_rep.pending_adoption.is_none(),
+                "pending_adoption must be cleared on reopen for crash point {point}"
+            );
+            assert!(
+                !r_dir.join(ADOPT_ROLLBACK_COMMITS_FILE).exists(),
+                "rollback commits backup must be cleaned up for {point}"
+            );
+            assert!(
+                !r_dir.join(ADOPT_ROLLBACK_ANNOTATIONS_FILE).exists(),
+                "rollback annotations backup must be cleaned up for {point}"
+            );
+
+            if point == "after-switch" {
+                assert_eq!(
+                    dump_quads(&recovered),
+                    primary_quads,
+                    "post-switch crash must recover to adopted primary quads"
+                );
+                assert!(
+                    recovered.commit(1).unwrap().bulk,
+                    "post-switch crash must preserve adopted catalog metadata"
+                );
+                assert!(
+                    recovered.annotation(1).is_none(),
+                    "post-switch crash must preserve adopted annotations (none on bulk load)"
+                );
+                assert_eq!(
+                    rec_rep.last_hash_bytes().unwrap(),
+                    Some(new_hash),
+                    "post-switch crash must certify new cut hash"
+                );
+                assert!(rec_rep.min_history_generation.is_some_and(|g| g >= 2));
+                assert!(
+                    !r_dir.join("gen-0001").exists(),
+                    "post-switch crash recovery must retire superseded gen-0001"
+                );
+            } else {
+                assert_eq!(
+                    dump_quads(&recovered),
+                    divergent_quads,
+                    "pre-switch crash ({point}) must retain old generation quads"
+                );
+                assert!(
+                    !recovered.commit(1).unwrap().bulk,
+                    "pre-switch crash ({point}) must restore old catalog metadata"
+                );
+                assert_eq!(
+                    recovered.annotation(1).and_then(|a| a.message).as_deref(),
+                    Some("local-c1"),
+                    "pre-switch crash ({point}) must restore old annotations"
+                );
+                assert_eq!(
+                    rec_rep.last_hash_bytes().unwrap(),
+                    Some(old_hash),
+                    "pre-switch crash ({point}) must NEVER certify the new upstream cut hash"
+                );
+
+                // Retrying same-head adoption after pre-switch crash recovery must succeed cleanly.
+                materialize_test_capture(&primary, &stage_retry);
+                recovered
+                    .adopt_generation_with_cut(&stage_retry, Some(1), Some(new_hash))
+                    .unwrap();
+                assert_eq!(dump_quads(&recovered), primary_quads);
+                assert!(recovered.commit(1).unwrap().bulk);
+                assert_eq!(
+                    recovered.replication_file().last_hash_bytes().unwrap(),
+                    Some(new_hash)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_head_adoption_catalog_failure_preserves_on_disk_catalog_and_recovers() {
+        let dir = TempDir::new().unwrap();
+        let p_dir = dir.path().join("primary");
+        let r_dir = dir.path().join("replica");
+        let stage = dir.path().join("stage");
+        let opts = StoreOptions::default();
+
+        let primary = Store::open(&p_dir, opts.clone()).unwrap();
+        materialize_test_capture(&primary, &r_dir);
+        let replica = Store::open(&r_dir, opts.clone()).unwrap();
+
+        insert_test_quad(&primary, &make_quad("s1", "p", "primary-v1"), Some("p1"));
+        insert_test_quad(&replica, &make_quad("s1", "p", "divergent-v1"), Some("r1"));
+        let old_hash = [0x33u8; 32];
+        let new_hash = [0x44u8; 32];
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        {
+            let mut rep = replica.replication.lock();
+            rep.file.note_record_hash(1, old_hash);
+            write_replication_file(&r_dir, &rep.file).unwrap();
+            sync_dir(&r_dir).unwrap();
+        }
+
+        let before_bytes = std::fs::read(r_dir.join("commits.bin")).unwrap();
+        materialize_test_capture(&primary, &stage);
+        replica.fail_catalog_writes(true);
+        let err = replica
+            .adopt_generation_with_cut(&stage, Some(1), Some(new_hash))
+            .expect_err("same-head adoption must fail when catalog replace fails");
+        assert!(matches!(err, Error::Invalid(_)));
+
+        // Live `commits.bin` must never be truncated or corrupted.
+        assert_eq!(
+            std::fs::read(r_dir.join("commits.bin")).unwrap(),
+            before_bytes
+        );
+        drop(replica);
+
+        let recovered = Store::open(&r_dir, opts).unwrap();
+        assert_eq!(
+            recovered.annotation(1).and_then(|a| a.message).as_deref(),
+            Some("r1")
+        );
+        assert_eq!(
+            recovered.replication_file().last_hash_bytes().unwrap(),
+            Some(old_hash)
+        );
+        assert!(recovered.replication_file().pending_adoption.is_none());
+    }
+
+    #[test]
+    fn bulk_pending_batch_recovery_syncs_already_present_catalog_before_clearing_journal() {
+        let dir = TempDir::new().unwrap();
+        let p_dir = dir.path().join("primary");
+        let r_dir = dir.path().join("replica");
+        let opts = StoreOptions {
+            commit_digests: true,
+            bulk_threshold: 1,
+            ..StoreOptions::default()
+        };
+
+        let primary = Store::open(&p_dir, opts.clone()).unwrap();
+        materialize_test_capture(&primary, &r_dir);
+        let replica = Store::open(&r_dir, opts.clone()).unwrap();
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+
+        primary
+            .load(&[Source::from_bytes(
+                b"<http://example.org/b1> <http://example.org/p> \"v1\" .\n<http://example.org/b2> <http://example.org/p> \"v2\" .\n".to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let p_c1 = primary.commit(1).unwrap();
+        assert!(p_c1.bulk);
+        let diff1 = primary
+            .diff(&At::Commit(0), &At::Commit(1), &DiffOptions::default())
+            .unwrap();
+        let ann1 = primary.annotation(1);
+        let env1 = ReplicationEnvelope::data_commit(
+            primary.dataset_id(),
+            1,
+            [0u8; 32],
+            ReplicatedCommit {
+                commit: p_c1,
+                next_bnode: primary.commit_next_bnode(1).unwrap(),
+                message: ann1.as_ref().and_then(|a| a.message.clone()),
+                digest: ann1.as_ref().and_then(|a| a.digest),
+                changes: diff1.iter().collect(),
+            },
+        );
+
+        // Apply commit 1 normally so `commits.bin` already has the full record on disk
+        // (simulating a kill after `flush_pending()` wrote to page cache, before `catalog.sync()`).
+        assert_eq!(
+            replica
+                .apply_replicated_envelopes(std::slice::from_ref(&env1))
+                .unwrap(),
+            1
+        );
+        drop(replica);
+
+        // Re-instate `pending_batch` with stale cursor while `commits.bin` already has all rows.
+        let mut rep = read_replication_file(&r_dir).unwrap().unwrap();
+        rep.applied_stream_pos = 0;
+        rep.last_record_hash = None;
+        rep.record_hashes.clear();
+        rep.pending_batch = Some(PendingBatch {
+            base_seq: 0,
+            entries: vec![PendingBatchEntry {
+                seq: 1,
+                stream_pos: 1,
+                record_hash: hex_encode(&env1.record_hash),
+                message: ann1
+                    .as_ref()
+                    .and_then(|a| a.message.as_deref().map(str::to_string)),
+                digest: ann1
+                    .as_ref()
+                    .and_then(|a| a.digest.as_ref().map(|d| hex_encode(d))),
+                commit_meta: Some(PendingCommitMeta::from(&p_c1)),
+            }],
+        });
+        write_replication_file(&r_dir, &rep).unwrap();
+        sync_dir(&r_dir).unwrap();
+
+        let disk_cat = commit::read_catalog(&r_dir.join("commits.bin"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            disk_cat.1.len(),
+            2,
+            "commits.bin must already contain commit 0 and commit 1 before open"
+        );
+
+        // 1. If catalog sync_all fails during recovery, open MUST fail and keep `pending_batch`.
+        commit::fail_next_catalog_sync_all(true);
+        let err = Store::open(&r_dir, opts.clone())
+            .err()
+            .expect("open must fail when catalog sync fails during pending_batch recovery");
+        assert!(matches!(err, Error::Invalid(_)));
+        assert!(
+            read_replication_file(&r_dir)
+                .unwrap()
+                .unwrap()
+                .pending_batch
+                .is_some(),
+            "pending_batch must NOT be cleared when catalog sync fails"
+        );
+
+        // 2. Normal reopen MUST sync `commits.bin` even though all rows were already present,
+        //    then clear `pending_batch` and preserve canonical bulk flags.
+        let _ = commit::take_catalog_syncs();
+        let recovered = Store::open(&r_dir, opts).unwrap();
+        let syncs = commit::take_catalog_syncs();
+        assert!(
+            syncs.iter().any(|(p, _)| p == &r_dir.join("commits.bin")),
+            "recovery must explicitly fsync commits.bin before clearing pending_batch even when already complete on disk; got {syncs:?}"
+        );
+        assert!(recovered.commit(1).unwrap().bulk);
+        assert!(recovered.replication_file().pending_batch.is_none());
+        assert_eq!(recovered.replication_file().applied_stream_pos, 1);
+        assert_eq!(
+            recovered.replication_file().last_hash_bytes().unwrap(),
+            Some(env1.record_hash)
         );
     }
 }

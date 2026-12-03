@@ -19,6 +19,23 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+thread_local! {
+    static CATALOG_SYNCS: std::cell::RefCell<Vec<(PathBuf, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static FAIL_NEXT_CATALOG_SYNC_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_catalog_syncs() -> Vec<(PathBuf, u64)> {
+    CATALOG_SYNCS.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_catalog_sync_all(fail: bool) {
+    FAIL_NEXT_CATALOG_SYNC_ALL.with(|f| f.set(fail));
+}
+
 /// A dataset id (a version 4 UUID), named here for crates that do not depend on `uuid`.
 pub type DatasetId = uuid::Uuid;
 
@@ -2044,6 +2061,40 @@ impl Catalog {
         Ok(())
     }
 
+    /// Make every record and file metadata durable on disk, even when `Catalog::open`
+    /// found the full record length already present in the OS page cache (P1-3).
+    pub(crate) fn sync_all(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_NEXT_CATALOG_SYNC_ALL.with(|f| f.replace(false)) {
+            return Err(Error::Invalid(
+                "the commit catalog could not be synced (injected)".into(),
+            ));
+        }
+        #[cfg(any(test, feature = "failpoints"))]
+        if self.fail_writes {
+            return Err(Error::Invalid(
+                "the commit catalog could not be written".into(),
+            ));
+        }
+        if !self.pending.is_empty() {
+            self.flush_pending();
+            if !self.pending.is_empty() {
+                return Err(Error::Invalid(
+                    "the commit catalog could not be written".into(),
+                ));
+            }
+        }
+        if let Some(f) = &self.file {
+            f.sync_all()?;
+            #[cfg(test)]
+            if let Some(path) = &self.path {
+                let len = f.metadata().map_or(0, |m| m.len());
+                CATALOG_SYNCS.with(|s| s.borrow_mut().push((path.clone(), len)));
+            }
+        }
+        Ok(())
+    }
+
     /// Re-open the underlying catalog file handle after an atomic on-disk reidentify.
     pub(crate) fn reopen_after_reidentify(&mut self) -> Result<()> {
         if let Some(path) = &self.path {
@@ -2099,7 +2150,7 @@ impl Catalog {
             for c in &records {
                 buf.extend_from_slice(&encode_record(c));
             }
-            crate::store::write_synced(path, &buf)?;
+            crate::store::write_atomic(path, &buf)?;
             self.file = Some(OpenOptions::new().append(true).open(path)?);
         }
         self.first = first;
