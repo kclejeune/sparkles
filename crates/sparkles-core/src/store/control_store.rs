@@ -687,7 +687,11 @@ impl WriteTxn<'_> {
 
     /// Commit a transaction with control changes and no net change to the quads as a
     /// control-only frame (spec C26 §7.1). It is not a commit, and the receipt says so.
-    pub(super) fn publish_control_only(&mut self) -> Result<(Receipt, Arc<Snapshot>)> {
+    pub(super) fn publish_control_only(
+        &mut self,
+        staged_prefixes: BTreeMap<String, String>,
+        filter_eval: PrefixFilterEval,
+    ) -> Result<(Receipt, Arc<Snapshot>)> {
         #[cfg(any(test, feature = "failpoints"))]
         if let Some(refusal) = self.store.control_refusal.lock().take() {
             return Err(refusal());
@@ -702,10 +706,16 @@ impl WriteTxn<'_> {
             .as_ref()
             .is_some_and(|c| c.base.get(control::ORIGIN_KEY).is_some())
             && state.get(control::ORIGIN_KEY).is_none();
-        let staged_prefixes = std::mem::take(&mut self.staged_prefixes);
         let store = self.store;
+        // User-supplied `prefix_filter` was already evaluated before acquiring
+        // `metadata_publish_gate` and `publish_fence`.
+        let _liveness = store.lock_branch_publish_fence()?;
         let mut prep = if !staged_prefixes.is_empty() {
-            Some(store.prepare_added_prefixes(&staged_prefixes)?)
+            Some(store.prepare_added_prefixes_with_eval(
+                &staged_prefixes,
+                &BTreeSet::new(),
+                &filter_eval,
+            )?)
         } else {
             None
         };

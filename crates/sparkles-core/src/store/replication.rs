@@ -770,6 +770,7 @@ impl Store {
     /// the administrative transition kind (`"promote"`, `"demote"`, `"follow"`).
     pub fn set_role_with_transition(&self, role: Role, transition: Option<&str>) -> Result<()> {
         let _w = self.writer.lock();
+        let _fence = self.lock_branch_publish_fence()?;
         let mut rep = self.replication.lock();
         rep.file.set_role(&role);
         if let Some(t) = transition {
@@ -897,6 +898,7 @@ impl Store {
         hash: [u8; 32],
         persist: bool,
     ) -> Result<()> {
+        let _fence = self.lock_branch_publish_fence()?;
         let mut rep = self.replication.lock();
         rep.file.record_hashes.insert(seq, hex_encode(&hash));
         while rep.file.record_hashes.len() > crate::replication::MAX_RETAINED_RECORD_HASHES {
@@ -923,6 +925,7 @@ impl Store {
         persist: bool,
         expected: HistoryEpoch,
     ) -> Result<bool> {
+        let _fence = self.lock_branch_publish_fence()?;
         if !expected.is_stable() {
             return Ok(false);
         }
@@ -950,6 +953,7 @@ impl Store {
 
     /// Record the last applied followed settings tag in `replication.json`.
     pub fn set_replication_settings_tag(&self, tag: Option<String>) -> Result<()> {
+        let _fence = self.lock_branch_publish_fence()?;
         let mut rep = self.replication.lock();
         rep.file.settings_tag = tag;
         if let Some(root) = &self.root {
@@ -977,6 +981,7 @@ impl Store {
                 "apply_replicated_prefixes requires a replica dataset".into(),
             ));
         }
+        let _fence = self.lock_branch_publish_fence()?;
         // Acquire `removed_prefixes` before `prefixes` (matching `set_prefix` lock order).
         let mut cur_removed = self.removed_prefixes.lock();
         let mut cur_prefixes = self.prefixes.lock();
@@ -1016,7 +1021,12 @@ impl Store {
         address: Option<String>,
         hold_ttl_ms: u64,
     ) -> Result<()> {
+        self.check_branch_writable()?;
+        // Read the clock (which may invoke a test/custom clock callback) BEFORE acquiring
+        // `publish_fence`, then linearize the durable `replication.json` write against
+        // branch deletion/retirement under `publish_fence`.
         let now = self.now_ms();
+        let _fence = self.lock_branch_publish_fence()?;
         let expire_window = if hold_ttl_ms > 0 {
             hold_ttl_ms.min(i64::MAX as u64) as i64
         } else {
@@ -1096,7 +1106,13 @@ impl Store {
     /// Initialize persisted follower holds on open with a configured hold TTL, evicting
     /// expired followers and enforcing [`MAX_FOLLOWER_RECORDS`] before history GC runs.
     pub fn refresh_follower_holds(&self, hold_ttl_ms: u64) {
+        if self.check_branch_writable().is_err() {
+            return;
+        }
         let now = self.now_ms();
+        let Ok(_fence) = self.lock_branch_publish_fence() else {
+            return;
+        };
         let expire_window = if hold_ttl_ms > 0 {
             hold_ttl_ms.min(i64::MAX as u64) as i64
         } else {
@@ -1346,6 +1362,7 @@ impl Store {
                 .expect("uncancellable family entry"),
         );
         let mut w = self.writer.lock();
+        self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
         }
@@ -1669,7 +1686,7 @@ impl Store {
                     let computed_digest = if digests_on && (!rc.commit.bulk || rc.digest.is_some())
                     {
                         let d = change_digest(
-                            dataset_id,
+                            expected_origin,
                             &commit_info,
                             parent_digest.as_ref(),
                             deleted_nquads,
@@ -1736,6 +1753,7 @@ impl Store {
             }
         }
 
+        let publish_fence = self.lock_branch_publish_fence()?;
         if prepared.is_empty() {
             if !settings_updates.is_empty() {
                 let mut rep = self.replication.lock();
@@ -1865,6 +1883,7 @@ impl Store {
                     changes: Some(&p.ops),
                     change,
                     validated: false,
+                    release_fences: PublishFences::default(),
                 }));
             }
             if let Err(e) = self.catalog.lock().sync() {
@@ -1916,9 +1935,11 @@ impl Store {
                     changes: Some(&p.ops),
                     change,
                     validated: false,
+                    release_fences: PublishFences::default(),
                 }));
             }
         }
+        drop(publish_fence);
 
         // Update history's current generation end.
         if let Some(hist) = &self.history {
@@ -1946,6 +1967,7 @@ impl Store {
         cut_stream_pos: Option<u64>,
         cut_record_hash: Option<[u8; 32]>,
     ) -> Result<CommitInfo> {
+        self.check_branch_writable()?;
         let Some(root) = &self.root else {
             return Err(Error::unsupported(
                 "adopt_generation requires a persistent replica store",
@@ -2018,6 +2040,7 @@ impl Store {
                 .expect("uncancellable family entry"),
         );
         let mut w = self.writer.lock();
+        self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
         }
@@ -2063,6 +2086,11 @@ impl Store {
         let local_gen_no = max_gen + 1;
         let local_gen_name = commit::generation_name(local_gen_no);
         let local_gen_dir = root.join(&local_gen_name);
+
+        // Hold this branch's publish fence across directory installation and `CURRENT`
+        // switching so forced deletion/retirement linearizes atomically with the switch
+        // (and drop it before `self.history.lock()` and `collect_history` below).
+        let publish_fence = self.lock_branch_publish_fence()?;
 
         // Move staged generation directory into `<root>/gen-NNNN` and remap `commit.json`
         // to the local generation name (spec F10 §4.1, §4.3).
@@ -2507,13 +2535,64 @@ impl Store {
         w.next_bnode = w.next_bnode.max(replayed_next_bnode);
         w.tap = None;
 
-        // Register adopted generation in history. On a same-head replacement, move every
-        // superseded generation out of `h.gens` into `h.superseded_gens` so it is immediately
-        // ineligible for main history reads and cascade reconstruction while `collect_history`
-        // (after `replication.json` durably records `min_history_generation`) retires only
-        // unheld directories and preserves files still needed by linked branches or leases.
         let old_snap = self.current.load_full();
         let old_gen_no = commit::generation_number(&old_snap.generation.name);
+
+        // Finalize replication.json cut, record `min_history_generation` on same-head
+        // replacement, and clear `pending_adoption` while `publish_fence` is still held,
+        // then drop `publish_fence` BEFORE updating `self.history` and publishing
+        // `self.current`. Defer any final-sidecar write/sync error until AFTER history
+        // ownership and the live snapshot are updated coherently (since `CURRENT` has
+        // already switched on disk), keeping `same_head_guard` closed on error.
+        let final_sidecar_err: Option<Error> = {
+            let mut rep = self.replication.lock();
+            if is_same_head {
+                rep.file.min_history_generation = Some(
+                    rep.file
+                        .min_history_generation
+                        .unwrap_or(0)
+                        .max(local_gen_no),
+                );
+                rep.file.prune_record_hashes_through(cut_pos);
+            }
+            if let Some(hash) = cut_record_hash {
+                rep.file.note_record_hash(cut_pos, hash);
+            } else if is_same_head || cut_pos > rep.file.applied_stream_pos {
+                rep.file.applied_stream_pos = cut_pos;
+                rep.file.last_record_hash = None;
+            }
+            rep.file.pending_adoption = None;
+            #[cfg(any(test, feature = "failpoints"))]
+            let injected_final_err = take_adopt_crash_point("final-sidecar")
+                .then(|| Error::Invalid("injected failure at final-sidecar".into()));
+            #[cfg(not(any(test, feature = "failpoints")))]
+            let injected_final_err: Option<Error> = None;
+            let write_res = match injected_final_err {
+                Some(e) => Err(e),
+                None => write_replication_file(root, &rep.file).and_then(|()| sync_dir(root)),
+            };
+            if let Err(e) = write_res {
+                w.poisoned = true;
+                rep.history_poisoned = true;
+                rep.history_epoch = rep.history_epoch.wrapping_add(1);
+                Some(e)
+            } else {
+                None
+            }
+        };
+        if final_sidecar_err.is_none() {
+            cleanup_adopt_rollback_files(
+                root,
+                rollback_commits_file.as_deref(),
+                rollback_annotations_file.as_deref(),
+            );
+        }
+        drop(publish_fence);
+
+        // Register adopted generation in history outside `publish_fence` and BEFORE
+        // publishing `self.current`, so point-in-time readers can never observe the new
+        // head while resolving historical commits through superseded generations — even
+        // when the final sidecar write above failed.
         if let Some(hist) = &self.history {
             let mut h = hist.lock();
             if is_same_head {
@@ -2545,8 +2624,7 @@ impl Store {
             );
         }
 
-        // Build and publish new snapshot BEFORE clearing `pending_adoption` so live
-        // readers and writer always see the same generation even if clearing fails.
+        // Build and publish new snapshot AFTER history ownership is updated.
         let mut new_snap = self
             .snapshot_of(gen_, adopted_head.seq)
             .version(old_snap.version + 1)
@@ -2557,41 +2635,16 @@ impl Store {
         self.current.store(Arc::new(new_snap));
         self.commits.send_replace(adopted_head.seq);
 
-        // Finalize replication.json cut, record `min_history_generation` on same-head
-        // replacement, and clear `pending_adoption`; poison writer on error.
-        {
-            let mut rep = self.replication.lock();
-            if is_same_head {
-                rep.file.min_history_generation = Some(
-                    rep.file
-                        .min_history_generation
-                        .unwrap_or(0)
-                        .max(local_gen_no),
-                );
-                rep.file.prune_record_hashes_through(cut_pos);
-            }
-            if let Some(hash) = cut_record_hash {
-                rep.file.note_record_hash(cut_pos, hash);
-            } else if is_same_head || cut_pos > rep.file.applied_stream_pos {
-                rep.file.applied_stream_pos = cut_pos;
-                rep.file.last_record_hash = None;
-            }
-            rep.file.pending_adoption = None;
-            if let Err(e) = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root)) {
-                w.poisoned = true;
-                rep.history_poisoned = true;
-                rep.history_epoch = rep.history_epoch.wrapping_add(1);
-                return Err(e);
-            }
-            if let Some(guard) = same_head_guard.as_mut() {
-                guard.finish_locked(&mut rep);
-            }
+        if let Some(e) = final_sidecar_err {
+            // Keep `same_head_guard` un-finished so the cascade history epoch remains
+            // closed/poisoned until reopen.
+            return Err(e);
         }
-        cleanup_adopt_rollback_files(
-            root,
-            rollback_commits_file.as_deref(),
-            rollback_annotations_file.as_deref(),
-        );
+
+        if let Some(guard) = same_head_guard.as_mut() {
+            let mut rep = self.replication.lock();
+            guard.finish_locked(&mut rep);
+        }
 
         // Run history GC (which refreshes branch holds and retires unheld superseded
         // generations while preserving directories held by linked branches or active leases).
@@ -2616,11 +2669,13 @@ impl Store {
                 .expect("uncancellable family entry"),
         );
         let mut w = self.writer.lock();
+        self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
         }
         self.drain_group(&mut w, None)?;
         let _family = family;
+        let _publish_fence = self.lock_branch_publish_fence()?;
 
         if !self.role().is_replica() {
             return Err(Error::Conflict(format!(
@@ -2747,11 +2802,13 @@ impl Store {
                 .expect("uncancellable family entry"),
         );
         let mut w = self.writer.lock();
+        self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
         }
         self.drain_group(&mut w, None)?;
         let _family = family;
+        let _publish_fence = self.lock_branch_publish_fence()?;
 
         if !self.role().is_replica() {
             return Err(Error::Conflict(
@@ -3358,6 +3415,91 @@ mod tests {
     }
 
     #[test]
+    fn same_head_adoption_final_sidecar_failure_keeps_history_and_head_coherent() {
+        let dir = TempDir::new().unwrap();
+        let p_dir = dir.path().join("primary");
+        let r_dir = dir.path().join("replica");
+        let stage = dir.path().join("stage");
+        let opts = StoreOptions::default();
+
+        let primary = Store::open(&p_dir, opts.clone()).unwrap();
+        materialize_test_capture(&primary, &r_dir);
+        let replica = Store::open(&r_dir, opts.clone()).unwrap();
+
+        insert_test_quad(&primary, &make_quad("s1", "p", "primary-v1"), Some("p1"));
+        insert_test_quad(&primary, &make_quad("s2", "p", "primary-v2"), Some("p2"));
+        insert_test_quad(&replica, &make_quad("s1", "p", "divergent-v1"), Some("r1"));
+        insert_test_quad(&replica, &make_quad("s2", "p", "divergent-v2"), Some("r2"));
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+
+        let new_hash = [0x55u8; 32];
+        materialize_test_capture(&primary, &stage);
+        set_adopt_crash_point(Some("final-sidecar"));
+        let err = replica
+            .adopt_generation_with_cut(&stage, Some(2), Some(new_hash))
+            .expect_err("injected final-sidecar write failure must return Err");
+        set_adopt_crash_point(None);
+        assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+
+        // Cascade history epoch must stay closed until reopen.
+        assert!(
+            !replica.history_epoch().is_stable(),
+            "final-sidecar failure after same-head switch must keep cascade epoch closed"
+        );
+
+        // Live head already shows primary's state after CURRENT switched.
+        let head_res = crate::sparql::query(
+            replica.snapshot(),
+            "SELECT ?o WHERE { <http://example.org/s2> <http://example.org/p> ?o }",
+            &Default::default(),
+        )
+        .unwrap();
+        let head_vals: Vec<String> = head_res
+            .test_application_rows()
+            .into_iter()
+            .map(|r| r[0].as_ref().unwrap().to_string())
+            .collect();
+        assert_eq!(head_vals, vec!["\"primary-v2\""]);
+
+        // Before reopen, point-in-time reads at commit 1 must NEVER serve pre-repair
+        // divergent data (`divergent-v1`): either primary's commit 1 or `HistoryGone`.
+        match replica.snapshot_at(&At::Commit(1), &Default::default()) {
+            Ok((snap1, _)) => {
+                let res1 = crate::sparql::query(
+                    snap1,
+                    "SELECT ?o WHERE { <http://example.org/s1> <http://example.org/p> ?o }",
+                    &Default::default(),
+                )
+                .unwrap();
+                let vals1: Vec<String> = res1
+                    .test_application_rows()
+                    .into_iter()
+                    .map(|r| r[0].as_ref().unwrap().to_string())
+                    .collect();
+                assert_eq!(
+                    vals1,
+                    vec!["\"primary-v1\""],
+                    "point-in-time read must never serve pre-repair divergent data"
+                );
+            }
+            Err(Error::HistoryGone(_)) => {}
+            Err(other) => panic!("unexpected point-in-time error: {other:?}"),
+        }
+        drop(replica);
+
+        let recovered = Store::open(&r_dir, opts).unwrap();
+        assert!(recovered.replication_file().pending_adoption.is_none());
+        assert_eq!(
+            recovered.replication_file().last_hash_bytes().unwrap(),
+            Some(new_hash)
+        );
+    }
+
+    #[test]
     fn bulk_pending_batch_recovery_syncs_already_present_catalog_before_clearing_journal() {
         let dir = TempDir::new().unwrap();
         let p_dir = dir.path().join("primary");
@@ -3569,5 +3711,232 @@ mod tests {
             dumped.contains("local-1") && dumped.contains("branch-only"),
             "linked branch data must remain intact: {dumped}"
         );
+    }
+
+    #[test]
+    fn post_promotion_prefork_commit_digests_replay_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let p1_dir = dir.path().join("primary1");
+        let r1_dir = dir.path().join("replica1");
+        let r2_dir = dir.path().join("replica2");
+        let opts = StoreOptions {
+            commit_digests: true,
+            ..StoreOptions::default()
+        };
+
+        let p1 = Store::open(&p1_dir, opts.clone()).unwrap();
+        let u1 = p1.dataset_id();
+        materialize_test_capture(&p1, &r1_dir);
+        materialize_test_capture(&p1, &r2_dir);
+
+        let r1 = Store::open(&r1_dir, opts.clone()).unwrap();
+        let r2 = Store::open(&r2_dir, opts).unwrap();
+        for r in [&r1, &r2] {
+            r.set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        }
+
+        // Write pre-fork commits 1..=4 on original primary P1.
+        for seq in 1..=4u64 {
+            insert_test_quad(
+                &p1,
+                &make_quad(&format!("s{seq}"), "p", &format!("v{seq}")),
+                Some(&format!("pre-{seq}")),
+            );
+        }
+
+        let build_envelope =
+            |src: &Store, seq: u64, parent_hash: [u8; 32]| -> ReplicationEnvelope {
+                let c = src.commit(seq).unwrap();
+                let diff = src
+                    .diff(
+                        &At::Commit(seq - 1),
+                        &At::Commit(seq),
+                        &DiffOptions::default(),
+                    )
+                    .unwrap();
+                let ann = src.annotation(seq);
+                let digest = ann.as_ref().and_then(|a| a.digest);
+                assert!(
+                    digest.is_some(),
+                    "commit {seq} must carry an F06 change digest"
+                );
+                ReplicationEnvelope::data_commit(
+                    src.origin_dataset_id(seq),
+                    seq,
+                    parent_hash,
+                    ReplicatedCommit {
+                        commit: c,
+                        next_bnode: src.commit_next_bnode(seq).unwrap(),
+                        message: ann.as_ref().and_then(|a| a.message.clone()),
+                        digest,
+                        changes: diff.iter().collect(),
+                    },
+                )
+            };
+
+        // Replicate commits 1..=4 to R1 and only 1..=2 to lagging R2.
+        let mut pre_envelopes = Vec::new();
+        let mut prev_hash = [0u8; 32];
+        for seq in 1..=4u64 {
+            let env = build_envelope(&p1, seq, prev_hash);
+            prev_hash = env.record_hash;
+            pre_envelopes.push(env);
+        }
+        assert_eq!(r1.apply_replicated_envelopes(&pre_envelopes).unwrap(), 4);
+        assert_eq!(
+            r2.apply_replicated_envelopes(&pre_envelopes[..2]).unwrap(),
+            2
+        );
+
+        // Promote R1 at fork_seq = 4, then write post-fork commits 5 and 6 on promoted R1.
+        let (u2, entry) = r1.promote().unwrap();
+        assert_ne!(u2, u1);
+        assert_eq!(entry.id, u1);
+        assert_eq!(entry.end, 4);
+        insert_test_quad(&r1, &make_quad("s5", "p", "v5"), Some("post-5"));
+        insert_test_quad(&r1, &make_quad("s6", "p", "v6"), Some("post-6"));
+
+        // Lagging R2 adopts R1's new identity and lineage while still behind fork_seq.
+        r2.adopt_lineage(u2, &r1.lineage()).unwrap();
+        assert_eq!(r2.dataset_id(), u2);
+        assert_eq!(r2.head_commit().seq, 2);
+
+        // Build replay envelopes 3..=6 from promoted R1: 3..=4 have origin U1, 5..=6 have origin U2.
+        let mut catchup_envelopes = Vec::new();
+        let mut chain_hash = pre_envelopes[1].record_hash;
+        for seq in 3..=6u64 {
+            let env = build_envelope(&r1, seq, chain_hash);
+            if seq <= 4 {
+                assert_eq!(env.dataset_id, u1);
+            } else {
+                assert_eq!(env.dataset_id, u2);
+            }
+            chain_hash = env.record_hash;
+            catchup_envelopes.push(env);
+        }
+
+        // First check that a tampered pre-fork F06 digest is still rejected as Diverged.
+        let mut tampered_rc = match &catchup_envelopes[0].variant {
+            EnvelopeVariant::DataCommit(rc) => rc.clone(),
+            _ => unreachable!(),
+        };
+        let mut bad_digest = tampered_rc.digest.unwrap();
+        bad_digest[0] ^= 0xFF;
+        tampered_rc.digest = Some(bad_digest);
+        let tampered_env =
+            ReplicationEnvelope::data_commit(u1, 3, pre_envelopes[1].record_hash, tampered_rc);
+        let err = r2
+            .apply_replicated_envelopes(std::slice::from_ref(&tampered_env))
+            .expect_err("tampered pre-fork F06 digest must be rejected");
+        assert!(matches!(err, Error::Diverged(_)), "got {err:?}");
+
+        // Replay valid pre-fork (3..=4) and post-fork (5..=6) envelopes cleanly.
+        assert_eq!(
+            r2.apply_replicated_envelopes(&catchup_envelopes).unwrap(),
+            6
+        );
+        assert_eq!(r2.head_commit().seq, 6);
+        for seq in 1..=6u64 {
+            let expected = r1.annotation(seq).and_then(|a| a.digest);
+            let actual = r2.annotation(seq).and_then(|a| a.digest);
+            assert!(expected.is_some());
+            assert_eq!(
+                actual, expected,
+                "F06 digest mismatch on replica at commit {seq}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_identity_restore_preserves_origin_dataset_id_and_lagging_follower_replay() {
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("src");
+        let restored_dir = dir.path().join("restored");
+        let follower_dir = dir.path().join("follower");
+        let opts = StoreOptions {
+            commit_digests: true,
+            ..StoreOptions::default()
+        };
+
+        let src = Store::open(&src_dir, opts.clone()).unwrap();
+        let id_a = src.dataset_id();
+        materialize_test_capture(&src, &follower_dir);
+        let follower = Store::open(&follower_dir, opts.clone()).unwrap();
+        follower
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+
+        insert_test_quad(&src, &make_quad("s1", "p", "v1"), Some("c1"));
+        insert_test_quad(&src, &make_quad("s2", "p", "v2"), Some("c2"));
+
+        let build_envelope =
+            |store: &Store, seq: u64, parent_hash: [u8; 32]| -> ReplicationEnvelope {
+                let c = store.commit(seq).unwrap();
+                let diff = store
+                    .diff(
+                        &At::Commit(seq - 1),
+                        &At::Commit(seq),
+                        &DiffOptions::default(),
+                    )
+                    .unwrap();
+                let ann = store.annotation(seq);
+                ReplicationEnvelope::data_commit(
+                    store.origin_dataset_id(seq),
+                    seq,
+                    parent_hash,
+                    ReplicatedCommit {
+                        commit: c,
+                        next_bnode: store.commit_next_bnode(seq).unwrap(),
+                        message: ann.as_ref().and_then(|a| a.message.clone()),
+                        digest: ann.as_ref().and_then(|a| a.digest),
+                        changes: diff.iter().collect(),
+                    },
+                )
+            };
+
+        // Follower applies commit 1 only, lagging behind the restore cut at seq 2.
+        let env1 = build_envelope(&src, 1, [0u8; 32]);
+        assert_eq!(
+            follower
+                .apply_replicated_envelopes(std::slice::from_ref(&env1))
+                .unwrap(),
+            1
+        );
+
+        // Capture source at seq 2 and run legacy new-identity restore (`commit::reidentify`).
+        materialize_test_capture(&src, &restored_dir);
+        drop(src);
+        let id_b = uuid::Uuid::new_v4();
+        commit::reidentify(&restored_dir, id_b, ForkedFrom { id: id_a, seq: 2 }).unwrap();
+
+        let restored = Store::open(&restored_dir, opts).unwrap();
+        assert_eq!(restored.dataset_id(), id_b);
+        assert_eq!(restored.origin_dataset_id(1), id_a);
+        assert_eq!(restored.origin_dataset_id(2), id_a);
+        insert_test_quad(&restored, &make_quad("s3", "p", "v3"), Some("c3"));
+        assert_eq!(restored.origin_dataset_id(3), id_b);
+
+        // Lagging follower adopts the restored lineage and replays pre-restore seq 2 and post-restore seq 3.
+        follower.adopt_lineage(id_b, &restored.lineage()).unwrap();
+        let env2 = build_envelope(&restored, 2, env1.record_hash);
+        assert_eq!(env2.dataset_id, id_a);
+        let env3 = build_envelope(&restored, 3, env2.record_hash);
+        assert_eq!(env3.dataset_id, id_b);
+        assert_eq!(
+            follower.apply_replicated_envelopes(&[env2, env3]).unwrap(),
+            3
+        );
+        for seq in 1..=3u64 {
+            assert_eq!(
+                follower.annotation(seq).and_then(|a| a.digest),
+                restored.annotation(seq).and_then(|a| a.digest),
+                "F06 digest mismatch after restore replay at commit {seq}"
+            );
+        }
     }
 }

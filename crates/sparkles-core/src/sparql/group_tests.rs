@@ -4552,3 +4552,121 @@ fn integer_subtotal_i64_promotion_admits_before_allocating_in_fold_and_merge() {
         }
     }
 }
+
+#[test]
+fn retractable_min_max_date_time_never_retains_deleted_value() {
+    use crate::sparql::value::order_cmp;
+
+    let ctx = ctx();
+    let table = Table::new(vec![0]);
+    let dt = |lex: &str| {
+        ctx.intern_value(&Value::from_typed(
+            lex,
+            oxrdf::vocab::xsd::DATE_TIME.as_str(),
+        ))
+    };
+
+    // Includes both the B3 3-cycle (A, B, C) and the 4-value retractable-MIN failure case.
+    let ids = [
+        dt("2020-01-01T12:00:00Z"),
+        dt("2020-01-01T08:00:00-05:00"),
+        dt("2020-01-01T10:00:00"),
+        dt("2020-01-01T13:00:00"),
+    ];
+
+    fn perms(n: usize) -> Vec<Vec<usize>> {
+        let mut a: Vec<usize> = (0..n).collect();
+        let mut out = Vec::new();
+        fn heap(k: usize, a: &mut [usize], out: &mut Vec<Vec<usize>>) {
+            if k == 1 {
+                out.push(a.to_vec());
+                return;
+            }
+            heap(k - 1, a, out);
+            for i in 0..k - 1 {
+                if k.is_multiple_of(2) {
+                    a.swap(i, k - 1);
+                } else {
+                    a.swap(0, k - 1);
+                }
+                heap(k - 1, a, out);
+            }
+        }
+        heap(n, &mut a, &mut out);
+        out
+    }
+
+    let expected_extremum = |live: &[Id], func: &AggregateFunction| -> Id {
+        if live.is_empty() {
+            return Id::UNDEF;
+        }
+        let mut sorted = live.to_vec();
+        sorted.sort_by(|&x, &y| order_cmp(ctx.value(x).as_ref(), ctx.value(y).as_ref()));
+        match func {
+            AggregateFunction::Min => sorted[0],
+            AggregateFunction::Max => *sorted.last().unwrap(),
+            _ => unreachable!(),
+        }
+    };
+
+    for subset in [&ids[..3], &ids[..4]] {
+        let orders = perms(subset.len());
+        for func in [AggregateFunction::Min, AggregateFunction::Max] {
+            let a = agg(func.clone(), true, false);
+            for ins_order in &orders {
+                for del_order in &orders {
+                    let mut acc = retractable(&a, 1).unwrap();
+                    acc.init(1);
+                    let mut live: Vec<Id> = Vec::new();
+                    for &idx in ins_order {
+                        let id = subset[idx];
+                        let vals = [id];
+                        let w = [1i64];
+                        let slots = [0u32];
+                        let batch = Batch {
+                            table: &table,
+                            arg: Arg::Column(&vals),
+                            rows: None,
+                            weights: Some(&w),
+                            base: 0,
+                        };
+                        add_batch_ok(&ctx, &mut *acc, &batch, &slots).unwrap();
+                        live.push(id);
+                        assert_eq!(
+                            acc.read(&ctx, 0).unwrap(),
+                            expected_extremum(&live, &func),
+                            "insert mismatch for {func:?} ins={ins_order:?} del={del_order:?}"
+                        );
+                    }
+                    for &idx in del_order {
+                        let id = subset[idx];
+                        let vals = [id];
+                        let w = [-1i64];
+                        let slots = [0u32];
+                        let batch = Batch {
+                            table: &table,
+                            arg: Arg::Column(&vals),
+                            rows: None,
+                            weights: Some(&w),
+                            base: 0,
+                        };
+                        assert!(acc.retract(&ctx, &batch, &slots).unwrap());
+                        let pos = live.iter().position(|&x| x == id).unwrap();
+                        live.remove(pos);
+                        let got = acc.read(&ctx, 0).unwrap();
+                        assert_ne!(
+                            got, id,
+                            "retracted dateTime must never be retained by {func:?} ins={ins_order:?} del={del_order:?}"
+                        );
+                        assert_eq!(
+                            got,
+                            expected_extremum(&live, &func),
+                            "retract mismatch for {func:?} ins={ins_order:?} del={del_order:?}"
+                        );
+                    }
+                    assert_eq!(acc.read(&ctx, 0).unwrap(), Id::UNDEF);
+                }
+            }
+        }
+    }
+}

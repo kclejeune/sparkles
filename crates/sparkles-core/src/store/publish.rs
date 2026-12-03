@@ -39,6 +39,9 @@ pub(super) enum Publication<'a> {
     Switch {
         previous: &'a Snapshot,
         snapshot: Arc<Snapshot>,
+        /// Per-branch publish fence released once `CURRENT` and `self.current` have
+        /// switched, before `CommitGuard::rekey` runs (which may acquire hold locks).
+        release_fence: Option<BranchPublishFence>,
     },
 }
 
@@ -58,6 +61,9 @@ pub(super) struct Committed<'a> {
     pub change: Option<changelog::Pending>,
     /// the guard checked the commit and learns of its publication
     pub validated: bool,
+    /// Per-branch publish fence and optional branch-metadata gate released once the
+    /// commit is durable and recorded in the catalog, before `CommitGuard::committed` runs.
+    pub release_fences: PublishFences,
 }
 
 impl Store {
@@ -88,8 +94,18 @@ impl Store {
     pub(super) fn publish_committed(&self, p: Publication<'_>) {
         match p {
             Publication::Commit(c) => self.publish_commit(c),
-            Publication::Switch { previous, snapshot } => {
+            Publication::Switch {
+                previous,
+                snapshot,
+                release_fence,
+            } => {
                 self.current.store(snapshot.clone());
+                // Drop the per-branch publish fence once `CURRENT` and `self.current`
+                // reflect the switch, before running `CommitGuard::rekey` so a guard
+                // calling `source_holds()` cannot invert against branch deletion's
+                // `holds.state -> publish_fence`. The writer lock stays held across
+                // `rekey` and `send_replace`.
+                drop(release_fence);
                 // the guard keeps ids of the old generation and translates them while the
                 // writer lock is held, before any waiter learns of the switch
                 if let Some(g) = self.guard() {
@@ -141,6 +157,12 @@ impl Store {
         if self.root.is_none() {
             self.forget_annotations();
         }
+        // Drop both the per-branch publish fence and any branch-metadata publish gate
+        // before invoking the public guard callback so `CommitGuard::committed` cannot
+        // invert against branch deletion's `holds.state -> metadata_publish_gate ->
+        // publish_fence`. The commit is already durable and recorded in the catalog,
+        // and the writer/group drain still protects storage cleanup.
+        drop(c.release_fences);
         // The guard learns of the commit before anyone can see it published, so a writer
         // that waited for the publication checks against the state this commit left.
         if c.validated {

@@ -601,10 +601,45 @@ pub struct CompactReport {
     pub total_ms: f64,
 }
 
+thread_local! {
+    static ACTIVE_COMPACTIONS: std::cell::RefCell<Vec<uuid::Uuid>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII registration of an active compaction on the current thread so same-thread or
+/// worker-thread callbacks (including Rayon build workers) cannot self-deadlock by
+/// force-deleting the branch being compacted.
+struct ActiveCompactionGuard(uuid::Uuid);
+
+impl ActiveCompactionGuard {
+    fn enter(id: uuid::Uuid) -> Self {
+        ACTIVE_COMPACTIONS.with(|active| active.borrow_mut().push(id));
+        Self(id)
+    }
+}
+
+impl Drop for ActiveCompactionGuard {
+    fn drop(&mut self) {
+        ACTIVE_COMPACTIONS.with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(pos) = active.iter().rposition(|id| *id == self.0) {
+                active.remove(pos);
+            }
+        });
+    }
+}
+
+/// Whether the current thread is actively executing a compaction on `store`.
+pub(super) fn owns_compaction(store: &Store) -> bool {
+    let id = store.dataset_id();
+    ACTIVE_COMPACTIONS.with(|active| active.borrow().contains(&id))
+}
+
 /// Undoes what an unfinished compaction set up: the tap, the reserved number, the
 /// quota's exclusion and the new generation's directory.
 struct Run<'a> {
     store: &'a Store,
+    _caller_guard: ActiveCompactionGuard,
     dir: Option<PathBuf>,
     published: bool,
     started: bool,
@@ -881,6 +916,7 @@ impl Store {
     pub fn set_compaction_settings(&self, s: Option<CompactionSettings>) -> Result<()> {
         let s = s.unwrap_or_default();
         s.validate()?;
+        let _fence = self.lock_branch_publish_fence()?;
         let mut cur = self.compaction.settings.lock();
         if let Some(root) = &self.root {
             let path = root.join(COMPACTION_FILE);
@@ -1082,18 +1118,33 @@ impl Store {
         relink: Option<(&Store, RelinkSource)>,
     ) -> Result<CompactReport> {
         let t0 = Instant::now();
+        self.check_branch_writable()?;
         if self.compaction.running.swap(true, Ordering::Acquire) {
             return Err(Error::Conflict(
                 "a compaction of this dataset is already running".into(),
             ));
         }
+        let id = self.dataset_id();
         let mut run = Run {
             store: self,
+            _caller_guard: ActiveCompactionGuard::enter(id),
             dir: None,
             published: false,
             started: false,
             active: Arc::new(AtomicBool::new(true)),
         };
+        // Wrap any user progress callback so invocations from Rayon build-pool workers
+        // or helper threads also carry the active-compaction registration.
+        let wrapped_opts = o.progress.as_ref().map(|p| {
+            let p = p.clone();
+            let mut cloned = o.clone();
+            cloned.progress = Some(Arc::new(move |msg: &str| {
+                let _guard = ActiveCompactionGuard::enter(id);
+                p(msg);
+            }));
+            cloned
+        });
+        let o = wrapped_opts.as_ref().unwrap_or(o);
         let cancelled = || o.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
         // start: the snapshot to build, with the tap on from its commit
         let (snap0, base, base_configuration, next_bnode, name, dir, tmp) = {
@@ -1104,6 +1155,7 @@ impl Store {
             if w.poisoned {
                 return Err(Error::Poisoned);
             }
+            self.check_branch_writable()?;
             // the commits up to here are durable in the catalog, and the full-text index
             // at its position, before the old generation's log can go
             self.catalog.lock().sync()?;
@@ -1290,7 +1342,10 @@ impl Store {
                     .is_some_and(|tap| Arc::ptr_eq(&tap.active, &run.active))
             {
                 Some("a bulk commit rebuilt the dataset during the build".into())
-            } else if w.poisoned {
+            } else if w.poisoned
+                || self.branching.deleted.load(Ordering::Acquire)
+                || self.branching.retired.load(Ordering::Acquire)
+            {
                 Some("the store stopped taking writes".into())
             } else if persistent
                 && self.control_enabled()
@@ -1335,6 +1390,12 @@ impl Store {
         // the commits up to the new base are in the old generation's log only: the change
         // log must hold them durably before that log can go
         self.sync_change_log()?;
+        // Evaluate user-supplied `prefix_filter` OUTSIDE the writer lock and OUTSIDE
+        // `publish_fence` on a single snapshot of `removed_prefixes` and `prefixes`,
+        // skipping any names already bound or removed so a filter that reads
+        // `head_commit()` cannot self-deadlock on `writer`, existing bindings are never
+        // re-filtered, and no newly unbound name can slip past the filter at switch time.
+        let prefix_eval = self.evaluate_prefix_filter(&meta.prefixes);
         // the switch, under the writer lock
         let mut w = self.lock_writer(&crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
@@ -1375,6 +1436,9 @@ impl Store {
             sync_dir(&dir)?;
             sync_dir(root)?;
             self.failpoint("compact-before-current");
+            if let Some(why) = superseded(&w) {
+                return Ok(abandoned(why));
+            }
             if let Some((main, source)) = &relink {
                 main.add_relink_hold(self.dataset_id(), &source.segment)?;
                 self.failpoint("relink-held");
@@ -1382,6 +1446,21 @@ impl Store {
                     return Err(Error::Cancelled);
                 }
             }
+        }
+        // Serialize the final liveness check and the durable (`CURRENT`) + in-memory
+        // snapshot switch against branch deletion/retirement under this branch's
+        // per-branch `publish_fence`. `Publication::Switch` releases the fence right
+        // after `self.current.store` and before `CommitGuard::rekey`, `vectors_switched`,
+        // and history collection so neither callbacks nor hold/table locks run under it.
+        let switch_fence = if self.branching.ident.is_some() {
+            Some(self.branching.publish_fence.read_arc())
+        } else {
+            None
+        };
+        if let Some(why) = superseded(&w) {
+            return Ok(abandoned(why));
+        }
+        if let Some(root) = &self.root {
             if let Err(f) = self.switch_generation(&mut w, root, &name) {
                 if f.maybe_switched {
                     w.tap = None;
@@ -1414,7 +1493,7 @@ impl Store {
         }
         w.tap = None;
         run.published = true;
-        if let Err(e) = self.add_prefixes(meta.prefixes.clone()) {
+        if let Err(e) = self.add_prefixes_already_fenced(&meta.prefixes, &prefix_eval) {
             w.poisoned = true;
             return Err(e);
         }
@@ -1439,6 +1518,7 @@ impl Store {
         self.publish_committed(Publication::Switch {
             previous: &view,
             snapshot: Arc::new(new_snap),
+            release_fence: switch_fence,
         });
         // the switch is published: the writer that `switch_generation` armed is usable
         self.disarm_switch(&mut w);

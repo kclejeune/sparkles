@@ -10,7 +10,7 @@
 
 use super::ctx::Ctx;
 use super::expr::{Expr, Row, Val, eval};
-use super::value::{EvalResult, Num, TypeError, Value, compare, equals, order_cmp};
+use super::value::{EvalResult, Num, TypeError, Value, compare, equals, order_value_cmp};
 use oxrdf::vocab::xsd;
 use oxrdf::{BlankNode, Literal, NamedNode, Term};
 use std::cmp::Ordering;
@@ -4023,16 +4023,12 @@ pub fn equals_cdt(lex1: &str, dt1: &str, lex2: &str, dt2: &str) -> EvalResult<bo
     }
 }
 
-/// Compare two elements. In `sort` mode this is the ORDER BY order, with nulls first;
-/// otherwise it is `<` (`None`: equal), which fails for values that are neither ordered
-/// nor equal.
-fn elem_cmp(a: &Elem, b: &Elem, sort: bool) -> EvalResult<Ordering> {
+/// Compare two elements in FILTER `<` mode (`Equal` when equal, `Err(TypeError)` when
+/// incomparable).
+fn elem_cmp(a: &Elem, b: &Elem) -> EvalResult<Ordering> {
     match (a, b) {
         (Elem::Term(x), Elem::Term(y)) => {
             let (vx, vy) = (val(x), val(y));
-            if sort {
-                return Ok(order_cmp(Some(&vx), Some(&vy)));
-            }
             if x.is_blank_node() && y.is_blank_node() {
                 return Err(TypeError);
             }
@@ -4047,55 +4043,107 @@ fn elem_cmp(a: &Elem, b: &Elem, sort: bool) -> EvalResult<Ordering> {
             }
         }
         (Elem::Null, Elem::Null) => Ok(Ordering::Equal),
-        _ if !sort => Err(TypeError),
-        (Elem::Null, _) => Ok(Ordering::Less),
-        (_, Elem::Null) => Ok(Ordering::Greater),
+        _ => Err(TypeError),
+    }
+}
+
+/// Value-space element comparison for `ORDER BY` (nulls first, value-space order without
+/// per-element lexical tie-breaking so composite `ORDER BY` agrees with FILTER `<` on
+/// compatible exact-value comparisons, while intentionally using exact numeric ordering
+/// rather than lossy IEEE-754 promotion so `ORDER BY` remains a strict weak order).
+fn elem_value_cmp(a: &Elem, b: &Elem) -> Ordering {
+    match (a, b) {
+        (Elem::Term(x), Elem::Term(y)) => {
+            let (vx, vy) = (val(x), val(y));
+            order_value_cmp(Some(&vx), Some(&vy))
+        }
+        (Elem::Null, Elem::Null) => Ordering::Equal,
+        (Elem::Null, _) => Ordering::Less,
+        (_, Elem::Null) => Ordering::Greater,
+    }
+}
+
+/// Value-space strict weak preorder for composite literals (`cdt:List` / `cdt:Map`).
+/// Well-formed composite literals sort strictly before malformed literals of the same
+/// datatype, preventing cycles between parsed value order and lexical fallback.
+pub(crate) fn compare_cdt_value(lex1: &str, lex2: &str, dt: &str) -> Ordering {
+    if dt == LIST {
+        match (parse_list(lex1), parse_list(lex2)) {
+            (Some(a), Some(b)) => {
+                for (x, y) in a.iter().zip(&b) {
+                    let o = elem_value_cmp(x, y);
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => lex1.cmp(lex2),
+        }
+    } else {
+        match (parse_map(lex1), parse_map(lex2)) {
+            (Some(a), Some(b)) => {
+                for ((k1, v1), (k2, v2)) in a.iter().zip(&b) {
+                    let o = key_cmp(k1, k2);
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                    let o = elem_value_cmp(v1, v2);
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => lex1.cmp(lex2),
+        }
     }
 }
 
 /// Compare two composite literals of the same datatype: `<` (list-less-than and
 /// map-less-than) unless `sort`, the ORDER BY order when `sort`. In the ORDER BY order,
-/// literals that are otherwise equal are ordered by lexical form.
+/// well-formed composite literals precede malformed ones, elements compare by value order
+/// before lexical tie-breaking, and value-equal literals are ordered by lexical form.
 pub fn compare_cdt(lex1: &str, lex2: &str, dt: &str, sort: bool) -> EvalResult<Ordering> {
-    let tie = || {
-        if sort {
-            lex1.cmp(lex2)
-        } else {
-            Ordering::Equal
-        }
-    };
+    if sort {
+        return Ok(compare_cdt_value(lex1, lex2, dt).then_with(|| lex1.cmp(lex2)));
+    }
     if dt == LIST {
         let (Some(a), Some(b)) = (parse_list(lex1), parse_list(lex2)) else {
             return Err(TypeError);
         };
         if a.is_empty() || b.is_empty() {
-            return Ok(a.len().cmp(&b.len()).then_with(tie));
+            return Ok(a.len().cmp(&b.len()));
         }
         for (x, y) in a.iter().zip(&b) {
-            let o = elem_cmp(x, y, sort)?;
+            let o = elem_cmp(x, y)?;
             if o != Ordering::Equal {
                 return Ok(o);
             }
         }
-        Ok(a.len().cmp(&b.len()).then_with(tie))
+        Ok(a.len().cmp(&b.len()))
     } else {
         let (Some(a), Some(b)) = (parse_map(lex1), parse_map(lex2)) else {
             return Err(TypeError);
         };
         if a.is_empty() || b.is_empty() {
-            return Ok(a.len().cmp(&b.len()).then_with(tie));
+            return Ok(a.len().cmp(&b.len()));
         }
         for ((k1, v1), (k2, v2)) in a.iter().zip(&b) {
             let o = key_cmp(k1, k2);
             if o != Ordering::Equal {
                 return Ok(o);
             }
-            let o = elem_cmp(v1, v2, sort)?;
+            let o = elem_cmp(v1, v2)?;
             if o != Ordering::Equal {
                 return Ok(o);
             }
         }
-        Ok(a.len().cmp(&b.len()).then_with(tie))
+        Ok(a.len().cmp(&b.len()))
     }
 }
 
