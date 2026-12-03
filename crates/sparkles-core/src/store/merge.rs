@@ -640,12 +640,7 @@ impl Store {
                     };
                     unchanged_target_toggles(self, &set, base, tc, &dopts, &report)?;
                 }
-                let _publish_gate = o
-                    .write
-                    .before_publish
-                    .as_ref()
-                    .map(|_| set.metadata_publish_gate.read());
-                o.write.check_publish()?;
+                let _publish_gate = tgt.check_publish_gated(&o.write)?;
                 report.up_to_date = true;
                 return Ok(MergeOutcome::UpToDate(report));
             }
@@ -816,10 +811,7 @@ impl Store {
         report.conflicts_resolved = plan.resolved;
         report.inferences_excluded = plan.excluded;
         if !plan.remaining.is_empty() {
-            if o.write.before_publish.is_some() {
-                let _publish_gate = set.metadata_publish_gate.read();
-                o.write.check_publish()?;
-            }
+            let _publish_gate = tgt.check_publish_gated(&o.write)?;
             let c = conflict_report(&snap, &plan, o, &w.what, &report)?;
             if preview {
                 report.conflicts = Some(c);
@@ -829,10 +821,7 @@ impl Store {
         }
         if !w.force && plan.changes.is_empty() {
             // nothing to write and no second parent to record
-            if o.write.before_publish.is_some() {
-                let _publish_gate = set.metadata_publish_gate.read();
-                o.write.check_publish()?;
-            }
+            let _publish_gate = tgt.check_publish_gated(&o.write)?;
             report.up_to_date = true;
             return Ok(Step::Done(MergeOutcome::UpToDate(report)));
         }
@@ -840,10 +829,7 @@ impl Store {
         // the refusal that the commit would meet.
         tgt.admit_managed_keys(plan.changes.keys().map(|k| &*k[0]))?;
         if preview {
-            if o.write.before_publish.is_some() {
-                let _publish_gate = set.metadata_publish_gate.read();
-                o.write.check_publish()?;
-            }
+            let _publish_gate = tgt.check_publish_gated(&o.write)?;
             o.progress.report(1.0, "previewed");
             return Ok(Step::Done(MergeOutcome::Merged(report)));
         }

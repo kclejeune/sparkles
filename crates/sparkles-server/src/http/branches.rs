@@ -2268,10 +2268,7 @@ pub(crate) async fn execute(
         let check_p = p.clone();
         let source_id = source_info.id;
         let prev = o.write.before_publish.take();
-        o.write.before_publish = Some(sparkles::guard::PublishHook::new(move || {
-            if let Some(prev) = &prev {
-                (prev.0)()?;
-            }
+        let hook = sparkles::guard::PublishHook::branch_metadata(move || {
             let Some((live_name, live_scratch)) =
                 check_ds.store.branch_name_and_scratch_by_id(source_id)?
             else {
@@ -2311,7 +2308,11 @@ pub(crate) async fn execute(
                 ));
             }
             Ok(())
-        }));
+        });
+        o.write.before_publish = Some(match prev {
+            Some(prev) => sparkles::guard::PublishHook::compose(prev, hook),
+            None => hook,
+        });
     }
     if let Some(a) = p.log_name() {
         o.write.author = Some(a.into());

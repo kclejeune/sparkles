@@ -1160,7 +1160,19 @@ impl Store {
     /// between the two commits; across a bulk commit, a gap in the retained history, or
     /// in an in-memory store it compares the two states.
     pub fn diff(&self, from: &At, to: &At, o: &DiffOptions) -> Result<Diff> {
-        self.diff_with_admission(from, to, o, None)
+        self.diff_inner(from, to, o, None, None)
+    }
+
+    /// Like [`diff`](Self::diff), binding evidence-visibility and state-dependent triple
+    /// masks through the caller's controlled [`Preparation`](crate::access::Preparation).
+    pub fn diff_controlled(
+        &self,
+        from: &At,
+        to: &At,
+        o: &DiffOptions,
+        preparation: &crate::access::Preparation,
+    ) -> Result<Diff> {
+        self.diff_inner(from, to, o, None, Some(preparation))
     }
 
     /// Run a diff with a caller that admits the staging it keeps alive.
@@ -1170,6 +1182,17 @@ impl Store {
         to: &At,
         o: &DiffOptions,
         admission: Option<DiffAdmission<'_>>,
+    ) -> Result<Diff> {
+        self.diff_inner(from, to, o, admission, None)
+    }
+
+    fn diff_inner(
+        &self,
+        from: &At,
+        to: &At,
+        o: &DiffOptions,
+        admission: Option<DiffAdmission<'_>>,
+        preparation: Option<&crate::access::Preparation>,
     ) -> Result<Diff> {
         let head = self.head_commit_until(&crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
@@ -1202,6 +1225,30 @@ impl Store {
         if let Some(view) = data_view
             && (lo != hi || evidence_vis)
         {
+            let fallback_prep = if preparation.is_none()
+                && (o.cancel.is_some() || o.cancellation.is_some() || o.deadline.is_some())
+            {
+                Some(crate::access::Preparation::for_query_controls(
+                    &crate::sparql::QueryOptions::default(),
+                    o.deadline,
+                    o.cancel.clone(),
+                    o.cancellation.clone(),
+                )?)
+            } else {
+                None
+            };
+            let active_prep = preparation.or(fallback_prep.as_ref());
+            let mask_pair =
+                |sa: &Arc<Snapshot>, sb: &Arc<Snapshot>, net: &mut Net<'_>| -> Result<u64> {
+                    if let Some(prep) = active_prep {
+                        let pa = view.masked_controlled_read_only(sa, prep)?;
+                        let pb = view.masked_controlled_read_only(sb, prep)?;
+                        compare_states(pa.query_input().0, pb.query_input().0, net)
+                    } else {
+                        let (ma, mb) = (view.bound(sa).masked(sa)?, view.bound(sb).masked(sb)?);
+                        compare_states(&ma, &mb, net)
+                    }
+                };
             let (at_lo, at_hi) = if a <= b { (from, to) } else { (to, from) };
             if lo == hi {
                 let (sa, _) = self.snapshot_at(at_lo, &self.history_opts(o))?;
@@ -1213,8 +1260,7 @@ impl Store {
                         self.check_readable(r, at)?;
                     }
                     method = DiffMethod::Compare;
-                    let (sa, sb) = (view.bound(&sa).masked(&sa)?, view.bound(&sb).masked(&sb)?);
-                    compared += compare_states(&sa, &sb, &mut net)?;
+                    compared += mask_pair(&sa, &sb, &mut net)?;
                 }
             } else {
                 for (r, at) in [(&rf, from), (&rt, to)] {
@@ -1223,8 +1269,7 @@ impl Store {
                 method = DiffMethod::Compare;
                 let (sa, _) = self.snapshot_at(at_lo, &self.history_opts(o))?;
                 let (sb, _) = self.snapshot_at(at_hi, &self.history_opts(o))?;
-                let (sa, sb) = (view.bound(&sa).masked(&sa)?, view.bound(&sb).masked(&sb)?);
-                compared += compare_states(&sa, &sb, &mut net)?;
+                compared += mask_pair(&sa, &sb, &mut net)?;
             }
         } else if lo != hi
             && let Some(n) = self.diff_via_change_log(&rf, from, &rt, to, o, &mut net)?

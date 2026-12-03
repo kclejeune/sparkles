@@ -6565,6 +6565,34 @@ impl Store {
         w
     }
 
+    /// Run `opts.before_publish` under the scoped lock hierarchy:
+    /// 1. Ordinary hooks (`PublishHook::new`) run before `metadata_publish_gate`, so
+    ///    hold-taking hooks (jobs, evidence) never invert lock order with branch deletion.
+    /// 2. Only when a branch-metadata phase (`PublishHook::branch_metadata`) is present is
+    ///    `BranchSet::metadata_publish_gate.read_arc()` acquired and returned to be held
+    ///    across publication.
+    pub(crate) fn check_publish_gated(
+        &self,
+        opts: &crate::guard::WriteOptions,
+    ) -> Result<Option<parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>>> {
+        opts.check()?;
+        let Some(hook) = &opts.before_publish else {
+            return Ok(None);
+        };
+        hook.run_ordinary()?;
+        opts.check()?;
+        if !hook.has_branch_metadata() {
+            return Ok(None);
+        }
+        let gate = self
+            .branching
+            .set()
+            .map(|s| s.metadata_publish_gate.read_arc());
+        hook.run_branch_metadata()?;
+        opts.check()?;
+        Ok(gate)
+    }
+
     /// Current read snapshot.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
@@ -8173,6 +8201,11 @@ impl Store {
                 drop(candidate);
                 drop(gen_);
                 cleanup_dir(&dir);
+                self.failpoint("before-publish-gate");
+                let publish_gate = self
+                    .check_publish_gated(o)
+                    .map_err(SparqlLoadError::Store)?;
+                drop(publish_gate);
                 return Err(SparqlLoadError::Store(Error::DryRun(Box::new(
                     preview.map_err(SparqlLoadError::Store)?,
                 ))));
@@ -8181,9 +8214,12 @@ impl Store {
             drop(tmp);
             cleanup_dir(&dir);
             checked.map_err(SparqlLoadError::Store)?;
+            self.failpoint("before-publish-gate");
+            let _publish_gate = self
+                .check_publish_gated(o)
+                .map_err(SparqlLoadError::Store)?;
             let mut combined = meta.prefixes;
             if !bulk.staged_prefixes.is_empty() {
-                o.check_publish().map_err(SparqlLoadError::Store)?;
                 combined.extend(bulk.staged_prefixes);
             }
             self.add_prefixes(combined)
@@ -8296,34 +8332,29 @@ impl Store {
             // a walk of the directory during the build counted the candidate
             self.quota.invalidate();
             self.failpoint("before-publish-gate");
-            let publish_gate = o.before_publish.as_ref().and_then(|_| {
-                self.branching
-                    .set()
-                    .map(|s| s.metadata_publish_gate.read_arc())
-            });
-            o.check_publish().map_err(SparqlLoadError::Store)?;
+            let publish_gate = self
+                .check_publish_gated(o)
+                .map_err(SparqlLoadError::Store)?;
             drop(publish_gate);
             return Err(SparqlLoadError::Store(Error::DryRun(Box::new(
                 preview.map_err(SparqlLoadError::Store)?,
             ))));
         }
         // the last check of the bulk commit, before anything of it becomes durable.
-        // Hold the branch-metadata publish gate across `check_publish` and generation
-        // publication so concurrent scratch revocations or renames linearize strictly
-        // before or after this commit.
+        // Hold the branch-metadata publish gate (when required by a branch-metadata hook)
+        // across `check_publish_gated` and generation publication so concurrent scratch
+        // revocations or renames linearize strictly before or after this commit.
         self.failpoint("before-publish-gate");
-        let _publish_gate = o.before_publish.as_ref().and_then(|_| {
-            self.branching
-                .set()
-                .map(|s| s.metadata_publish_gate.read_arc())
-        });
-        if let Err(e) = o.check_publish() {
-            drop(gen_);
-            if self.root.is_some() {
-                let _ = std::fs::remove_dir_all(&dir);
+        let publish_gate = match self.check_publish_gated(o) {
+            Ok(gate) => gate,
+            Err(e) => {
+                drop(gen_);
+                if self.root.is_some() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                return Err(SparqlLoadError::Store(e));
             }
-            return Err(SparqlLoadError::Store(e));
-        }
+        };
         // Prepare any prefixes contributed by sources or `WriteTxn::stage_prefixes` ONLY
         // after generation build, validation guard, dry-run, quota, and `check_publish`
         // have succeeded, and stage them durably before `switch_generation`.
@@ -8543,6 +8574,9 @@ impl Store {
             change,
             validated: validation.is_some(),
         }));
+        // Release the branch-metadata publish gate before history collection or link
+        // release so neither can acquire holds or table locks under `metadata_publish_gate`.
+        drop(publish_gate);
         self.disarm_switch(w);
         if tracked {
             w.poisoned = false;
@@ -10048,14 +10082,8 @@ impl WriteTxn<'_> {
         if self.bulk.is_empty() {
             if let Some(dr) = self.opts.dry_run.clone() {
                 self.store.failpoint("before-publish-gate");
-                let _publish_gate = self.opts.before_publish.as_ref().and_then(|_| {
-                    self.store
-                        .branching
-                        .set()
-                        .map(|s| s.metadata_publish_gate.read_arc())
-                });
-                self.opts.check_publish()?;
-                drop(_publish_gate);
+                let publish_gate = self.store.check_publish_gated(&self.opts)?;
+                drop(publish_gate);
                 return Err(Error::DryRun(Box::new(self.preview_log(&dr)?)));
             }
             if self.net_ins == 0 && self.net_del == 0 && !self.force {
@@ -10065,35 +10093,18 @@ impl WriteTxn<'_> {
                     // `publish_control_only` so a refused control frame never publishes
                     // them.
                     self.store.failpoint("before-publish-gate");
-                    let _publish_gate = self.opts.before_publish.as_ref().and_then(|_| {
-                        self.store
-                            .branching
-                            .set()
-                            .map(|s| s.metadata_publish_gate.read_arc())
-                    });
-                    self.opts.check_publish()?;
+                    let _publish_gate = self.store.check_publish_gated(&self.opts)?;
                     return self.publish_control_only();
                 }
                 // no net change: no commit, nothing to validate or publish
                 if !self.staged_prefixes.is_empty() {
                     self.store.failpoint("before-publish-gate");
-                    let _publish_gate = self.opts.before_publish.as_ref().and_then(|_| {
-                        self.store
-                            .branching
-                            .set()
-                            .map(|s| s.metadata_publish_gate.read_arc())
-                    });
-                    self.opts.check_publish()?;
+                    let _publish_gate = self.store.check_publish_gated(&self.opts)?;
                     let staged = std::mem::take(&mut self.staged_prefixes);
                     self.store.add_prefixes(staged)?;
                 } else if self.opts.before_publish.is_some() {
                     self.store.failpoint("before-publish-gate");
-                    let _publish_gate = self
-                        .store
-                        .branching
-                        .set()
-                        .map(|s| s.metadata_publish_gate.read_arc());
-                    self.opts.check_publish()?;
+                    let _publish_gate = self.store.check_publish_gated(&self.opts)?;
                 }
                 let head = self.guard.head;
                 return Ok(Receipt {
@@ -10122,17 +10133,12 @@ impl WriteTxn<'_> {
                 other => other?,
             };
             // the last check, after the validation, right before publication. Hold the
-            // branch-metadata publish gate across `check_publish` and publication so a
-            // concurrent scratch revocation or rename linearizes strictly before or
-            // after this commit (lock order: writer -> metadata_publish_gate -> table).
+            // branch-metadata publish gate (only when a branch-metadata hook is present)
+            // across publication so a concurrent scratch revocation or rename linearizes
+            // strictly before or after this commit (global lock order:
+            // writer -> holds.publishing -> holds.state -> metadata_publish_gate -> table).
             self.store.failpoint("before-publish-gate");
-            let _publish_gate = self.opts.before_publish.as_ref().and_then(|_| {
-                self.store
-                    .branching
-                    .set()
-                    .map(|s| s.metadata_publish_gate.read_arc())
-            });
-            self.opts.check_publish()?;
+            let _publish_gate = self.store.check_publish_gated(&self.opts)?;
             let staged_prefixes = std::mem::take(&mut self.staged_prefixes);
             if staged_prefixes.is_empty() {
                 if self.guard.wal.is_none() {
@@ -10825,6 +10831,20 @@ impl crate::budgeted::Control for HistoryCeiling<'_> {
 
     fn read_limit(&self) -> crate::history::ReadLimit<'_> {
         self.limit
+    }
+
+    fn no_wait(&self) -> bool {
+        self.limit.options.no_wait()
+    }
+
+    fn lock<'m, T>(
+        &self,
+        mutex: &'m parking_lot::Mutex<T>,
+    ) -> Result<parking_lot::MutexGuard<'m, T>> {
+        if let Some(guard) = mutex.try_lock() {
+            return Ok(guard);
+        }
+        self.limit.lock(mutex)
     }
 
     fn read_lock<'m, T>(

@@ -188,19 +188,91 @@ pub trait CommitIntent: Sync {
 #[doc(hidden)]
 pub type CommitHook<'a> = &'a dyn CommitIntent;
 
+type PublishHookFn = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
 /// The check of [`WriteOptions::before_publish`].
+///
+/// Ordinary hooks created with [`PublishHook::new`] run without holding
+/// `BranchSet::metadata_publish_gate`, so hooks that acquire source-hold publication
+/// locks (such as jobs and evidence) never invert lock order with branch deletion.
+/// Hooks created with [`PublishHook::branch_metadata`] run under
+/// `metadata_publish_gate.read()` after any ordinary hooks, keeping a single global lock
+/// order (`writer -> holds.publishing -> holds.state -> metadata_publish_gate -> table`)
+/// even when hooks are composed.
 #[derive(Clone)]
-pub struct PublishHook(pub Arc<dyn Fn() -> Result<()> + Send + Sync>);
+pub struct PublishHook {
+    ordinary: Option<PublishHookFn>,
+    branch_metadata: Option<PublishHookFn>,
+}
 
 impl PublishHook {
     pub fn new(f: impl Fn() -> Result<()> + Send + Sync + 'static) -> PublishHook {
-        PublishHook(Arc::new(f))
+        PublishHook {
+            ordinary: Some(Arc::new(f)),
+            branch_metadata: None,
+        }
+    }
+
+    /// A publish hook that inspects live branch metadata (such as scratch/handoff
+    /// membership, review-queue marks, or branch names) and must serialize against
+    /// concurrent branch metadata updates, renames, and deletions via
+    /// `BranchSet::metadata_publish_gate`.
+    pub fn branch_metadata(f: impl Fn() -> Result<()> + Send + Sync + 'static) -> PublishHook {
+        PublishHook {
+            ordinary: None,
+            branch_metadata: Some(Arc::new(f)),
+        }
+    }
+
+    /// Compose two publish hooks while preserving the phase boundary: all ordinary hooks
+    /// run before `metadata_publish_gate` is acquired, and all branch-metadata hooks run
+    /// after it is acquired.
+    pub fn compose(first: PublishHook, second: PublishHook) -> PublishHook {
+        fn chain(a: Option<PublishHookFn>, b: Option<PublishHookFn>) -> Option<PublishHookFn> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(Arc::new(move || {
+                    a()?;
+                    b()
+                })),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        }
+        PublishHook {
+            ordinary: chain(first.ordinary, second.ordinary),
+            branch_metadata: chain(first.branch_metadata, second.branch_metadata),
+        }
+    }
+
+    /// Whether this hook has a branch-metadata phase requiring `metadata_publish_gate`.
+    pub(crate) fn has_branch_metadata(&self) -> bool {
+        self.branch_metadata.is_some()
+    }
+
+    /// Run only the ordinary (non-metadata-gated) phase.
+    pub(crate) fn run_ordinary(&self) -> Result<()> {
+        if let Some(f) = &self.ordinary {
+            f()?;
+        }
+        Ok(())
+    }
+
+    /// Run only the branch-metadata phase (caller holds `metadata_publish_gate.read()`).
+    pub(crate) fn run_branch_metadata(&self) -> Result<()> {
+        if let Some(f) = &self.branch_metadata {
+            f()?;
+        }
+        Ok(())
     }
 }
 
 impl std::fmt::Debug for PublishHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PublishHook")
+        f.debug_struct("PublishHook")
+            .field("ordinary", &self.ordinary.is_some())
+            .field("branch_metadata", &self.branch_metadata.is_some())
+            .finish()
     }
 }
 
@@ -259,7 +331,9 @@ impl WriteOptions {
     pub fn check_publish(&self) -> Result<()> {
         self.check()?;
         if let Some(hook) = &self.before_publish {
-            (hook.0)()?;
+            hook.run_ordinary()?;
+            self.check()?;
+            hook.run_branch_metadata()?;
             self.check()?;
         }
         Ok(())

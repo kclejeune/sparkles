@@ -280,6 +280,9 @@ impl Store {
                 receipt: Some(receipt),
             });
         }
+        if preview {
+            let _publish_gate = tgt.check_publish_gated(&o.write)?;
+        }
         o.progress.report(1.0, "replayed");
         report.merged = !preview;
         if !o.include_inferences && !source_restricted {
@@ -471,13 +474,7 @@ impl Store {
                     commit.seq = before.commit + 1;
                 }
                 {
-                    let _publish_gate = txn.opts.before_publish.as_ref().and_then(|_| {
-                        target
-                            .branching
-                            .set()
-                            .map(|s| s.metadata_publish_gate.read_arc())
-                    });
-                    txn.opts.check_publish()?;
+                    let _publish_gate = target.check_publish_gated(&txn.opts)?;
                 }
                 return Err(Error::DryRun(Box::new(preview)));
             }

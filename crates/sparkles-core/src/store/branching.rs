@@ -2148,6 +2148,28 @@ impl Store {
         Ok(BranchStore::Other(set.open_store(id)?))
     }
 
+    /// The store of branch `name` (`main` for the dataset itself), bounding table
+    /// resolution and cold branch opens to `o`'s deadline and cancellation controls.
+    pub fn branch_until(
+        &self,
+        name: &str,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<BranchStore<'_>> {
+        o.check()?;
+        if name == MAIN {
+            return Ok(BranchStore::Main(self));
+        }
+        let set = self.owned_set()?;
+        let id = {
+            let t = crate::budgeted::Control::lock(o, &set.table)?;
+            t.by_name(name)
+                .ok_or_else(|| branch::no_such_branch(name))?
+                .id
+        };
+        let store = set.open_store_until(id, o)?;
+        Ok(BranchStore::Other(store))
+    }
+
     /// The store of listed branch `id` (`main` for the dataset id), bounding table
     /// resolution and cold branch opens to `o`'s deadline and cancellation controls.
     /// Returns `None` when `id` is not a listed branch.
@@ -2576,7 +2598,7 @@ impl Store {
         if info.broken {
             return Ok(info);
         }
-        let store = set.open_store(e.id)?;
+        let store = set.open_store_until(e.id, o)?;
         let head = store.head_commit_until(o)?;
         info.head = Some(head);
         info.storage.generation = store.snapshot().generation.name.clone();
@@ -2603,7 +2625,7 @@ impl Store {
             .sum();
         // relative to the upstream, if it still exists
         if let Some(up) = &upstream_name {
-            let up_head = self.branch(up)?.head_commit_until(o)?.seq;
+            let up_head = self.branch_until(up, o)?.head_commit_until(o)?.seq;
             let me = CommitRef {
                 branch_id: e.id,
                 seq: head.seq,
@@ -3343,6 +3365,7 @@ impl Store {
             }
         }
         let up = self.branch(&o.from)?;
+        let source_id = up.dataset_id;
         let id = uuid::Uuid::new_v4();
         // under the upstream's writer lock: the starting commit, where it ends in the
         // log, the delta vocabulary's length, and the holds (in memory first)
@@ -3369,6 +3392,7 @@ impl Store {
             }
         };
         let build = start.segments.len() > self.opts.max_branch_depth;
+        self.failpoint("branch-create-before-table-insert");
         // Serialize with `open_store`: the entry enters the table before its directory is
         // renamed into place so `refresh_holds` protects upstream generations immediately,
         // and a concurrent reader must not open (or create) `branches/<id>` in that window.
@@ -3379,6 +3403,57 @@ impl Store {
                 return Err(branch::conflict(
                     "branch-exists",
                     format!("branch {name} exists"),
+                ));
+            }
+            // Coordinate with concurrent deletion: if the source branch or any segment
+            // owner captured above was deleted before this fork registered its dependency,
+            // refuse before publishing a dangling `from` or `holds` reference.
+            if o.from != MAIN {
+                match t.by_name(&o.from) {
+                    Some(b) if b.id == source_id => {}
+                    None => return Err(branch::no_such_branch(&o.from)),
+                    Some(_) => {
+                        return Err(branch::conflict(
+                            "branch-changed",
+                            format!("branch {} changed during fork; retry", o.from),
+                        ));
+                    }
+                }
+            }
+            if up_store.dataset_id != self.dataset_id && t.any_by_id(up_store.dataset_id).is_none()
+            {
+                return Err(branch::conflict(
+                    "branch-changed",
+                    format!("upstream of {} was deleted during fork; retry", o.from),
+                ));
+            }
+            if !build
+                && start
+                    .segments
+                    .iter()
+                    .any(|s| s.branch_id != self.dataset_id && t.any_by_id(s.branch_id).is_none())
+            {
+                return Err(branch::conflict(
+                    "branch-changed",
+                    format!(
+                        "an ancestor segment of {} was deleted during fork; retry",
+                        o.from
+                    ),
+                ));
+            }
+            if 1 + t.branches.len() >= self.opts.max_branches {
+                return Err(branch::conflict(
+                    "branch-limit",
+                    format!(
+                        "the dataset has reached its limit of {} branches",
+                        self.opts.max_branches
+                    ),
+                ));
+            }
+            if t.next_ordinal > u16::MAX as u32 {
+                return Err(branch::conflict(
+                    "branch-limit",
+                    "the dataset has used all 65,535 branch ordinals",
                 ));
             }
             let ordinal = t.next_ordinal as u16;
@@ -3481,6 +3556,7 @@ impl Store {
         prepare: impl FnOnce(&Store, Arc<Store>) -> Result<F>,
     ) -> Result<BranchInfo> {
         let source = self.branch(&o.from)?;
+        let source_id = source.dataset_id;
         let preparation = super::managed_history::administrative_preparation()?;
         let pair = self.select_branch_configuration(&source, &o.at, &preparation)?;
         let captured_at = pair
@@ -3604,8 +3680,27 @@ impl Store {
         };
         let publish = prepare(&facade_upstream, store.clone())?;
         let mut t = set.table.lock();
-        // another creation may have taken the name or the last slot meanwhile
+        // another creation may have taken the name or the last slot meanwhile, or a
+        // concurrent deletion may have removed the source or snapshot owner
         admit(&t, false)?;
+        if o.from != MAIN {
+            match t.by_name(&o.from) {
+                Some(b) if b.id == source_id => {}
+                None => return Err(branch::no_such_branch(&o.from)),
+                Some(_) => {
+                    return Err(branch::conflict(
+                        "branch-changed",
+                        format!("branch {} changed during fork; retry", o.from),
+                    ));
+                }
+            }
+        }
+        if owner_id != self.dataset_id && t.any_by_id(owner_id).is_none() {
+            return Err(branch::conflict(
+                "branch-changed",
+                format!("upstream of {} was deleted during fork; retry", o.from),
+            ));
+        }
         let next = next.max(t.next_ordinal);
         t.branches.push(Entry {
             name: name.into(),
@@ -4025,7 +4120,6 @@ impl Store {
             None
         };
         self.failpoint("branch-delete-head-checked");
-        let retire = !children.is_empty();
         // The source holds that name the branch go first, durably, when the caller
         // releases them. A failure after that leaves the branch without its holds. The
         // holds' lock comes before the table, which a collection takes under its
@@ -4058,6 +4152,44 @@ impl Store {
                 format!("branch {name} changed during deletion; check it and retry"),
             ));
         }
+        // Recheck live child and file-hold dependencies at the commit point under
+        // `set.table`, so a child forked after the pre-check cannot be orphaned by
+        // tombstoning and removing this branch's directory.
+        let live_children: Vec<String> = t
+            .all()
+            .filter(|c| {
+                c.id != e.id
+                    && (c.from.branch_id == e.id || c.holds.iter().any(|h| h.branch_id == e.id))
+            })
+            .map(|c| c.name.clone())
+            .collect();
+        if !live_children.is_empty() && !o.reparent {
+            return Err(branch::conflict(
+                "has-children",
+                format!(
+                    "branch {} was created from {name} or reads its files; delete it first, or re-parent it",
+                    live_children[0]
+                ),
+            ));
+        }
+        let kept_now = t
+            .all()
+            .filter(|c| c.from.branch_id == e.id)
+            .map(|c| c.from.seq)
+            .max()
+            .unwrap_or(0);
+        if !o.force
+            && !only_if_unadvanced
+            && let Some((_, head)) = &checked
+            && *head > e.from.seq
+            && kept_now < kept
+        {
+            return Err(branch::conflict(
+                "branch-changed",
+                format!("branch {name} children changed during deletion; check it and retry"),
+            ));
+        }
+        let retire = !live_children.is_empty();
         let records = match &*holds {
             crate::holds::HoldsState::Ready(r) => r,
             crate::holds::HoldsState::Unavailable(reason) => {

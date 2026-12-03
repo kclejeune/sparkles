@@ -421,9 +421,23 @@ impl Coordinator {
     /// the next writer would, and only then does a fence run past its controls. A failed
     /// group answers as [`drain`](Self::drain) does.
     pub fn await_led(&self, store: &Store, o: &crate::guard::WriteOptions) -> Result<()> {
+        self.await_led_under(store, o)
+    }
+
+    pub(crate) fn await_led_under<C: crate::budgeted::Control>(
+        &self,
+        store: &Store,
+        limit: &C,
+    ) -> Result<()> {
         store.failpoint("group-settling");
+        {
+            let s = self.state.lock();
+            if !s.failed && !s.busy() && s.queue.is_empty() {
+                return Ok(());
+            }
+        }
         loop {
-            o.check()?;
+            limit.check(0)?;
             let orphaned = {
                 let mut s = self.state.lock();
                 if s.failed {
@@ -435,7 +449,7 @@ impl Coordinator {
                     false
                 } else if !s.busy() && s.queue.is_empty() {
                     return Ok(());
-                } else if o.no_wait {
+                } else if limit.no_wait() {
                     return Err(Error::WriterBusy);
                 } else if !s.busy() && s.queue.iter().all(|p| Arc::strong_count(&p.ticket) == 1) {
                     true
