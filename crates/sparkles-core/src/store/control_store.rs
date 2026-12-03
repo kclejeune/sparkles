@@ -753,6 +753,7 @@ impl WriteTxn<'_> {
                 }
                 prep.disarm_staged_fence();
                 *prep.cur = next;
+                store.bump_query_config_revision();
             }
             let skipped = prep.skipped;
             drop(prep);

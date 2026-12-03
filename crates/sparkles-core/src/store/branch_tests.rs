@@ -4139,3 +4139,396 @@ fn diff_and_changes_honor_controls_under_post_head_contention() {
         }
     }
 }
+
+/// Regression test for r5 P2.2: persistent `changes` (both retained-WAL metadata lookup
+/// and `HistoryGone` fallback) and change-log fallbacks in `changes` / `diff` must bound
+/// catalog and change-log lock waits to the caller's deadline after the head sample.
+#[test]
+fn r5_p22_changes_and_diff_respect_controls_under_catalog_and_changelog_contention() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let hold_catalog_after = |store: &Arc<Store>, fp: &'static str| {
+        let (locked_tx, locked_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let bg: Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let locked_tx = Arc::new(parking_lot::Mutex::new(Some(locked_tx)));
+        let locked_rx = Arc::new(parking_lot::Mutex::new(locked_rx));
+        let release_rx = Arc::new(parking_lot::Mutex::new(Some(release_rx)));
+        let s_bg = Arc::clone(store);
+        let bg_slot = Arc::clone(&bg);
+        store.set_failpoint(
+            fp,
+            Some(Arc::new(move |_| {
+                let Some(ltx) = locked_tx.lock().take() else {
+                    return;
+                };
+                let Some(rrx) = release_rx.lock().take() else {
+                    return;
+                };
+                let s_thread = Arc::clone(&s_bg);
+                let h = std::thread::spawn(move || {
+                    let _g = s_thread.catalog.lock();
+                    let _ = ltx.send(());
+                    let _ = rrx.recv_timeout(Duration::from_secs(5));
+                });
+                *bg_slot.lock() = Some(h);
+                locked_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("helper must acquire catalog lock");
+            })),
+        );
+        (release_tx, bg)
+    };
+
+    let hold_changelog_after = |store: &Arc<Store>, fp: &'static str| {
+        let (locked_tx, locked_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let bg: Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let locked_tx = Arc::new(parking_lot::Mutex::new(Some(locked_tx)));
+        let locked_rx = Arc::new(parking_lot::Mutex::new(locked_rx));
+        let release_rx = Arc::new(parking_lot::Mutex::new(Some(release_rx)));
+        let s_bg = Arc::clone(store);
+        let bg_slot = Arc::clone(&bg);
+        store.set_failpoint(
+            fp,
+            Some(Arc::new(move |_| {
+                let Some(ltx) = locked_tx.lock().take() else {
+                    return;
+                };
+                let Some(rrx) = release_rx.lock().take() else {
+                    return;
+                };
+                let s_thread = Arc::clone(&s_bg);
+                let h = std::thread::spawn(move || {
+                    let log = s_thread.change_log().expect("change log enabled");
+                    let _g = log.hold_inner_for_test();
+                    let _ = ltx.send(());
+                    let _ = rrx.recv_timeout(Duration::from_secs(5));
+                });
+                *bg_slot.lock() = Some(h);
+                locked_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("helper must acquire changelog inner lock");
+            })),
+        );
+        (release_tx, bg)
+    };
+
+    // Part 1: Persistent store without change log -> retained-WAL metadata lookup AND
+    // `HistoryGone` fallback must time out on post-head `catalog` lock contention.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(
+            Store::open(
+                dir.path(),
+                StoreOptions {
+                    change_log: false,
+                    ..StoreOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        apply(&s, "+<urn:s1> <urn:p> <urn:o1> ."); // commit 1
+        apply(&s, "+<urn:s2> <urn:p> <urn:o2> ."); // commit 2
+        s.compact().unwrap(); // drops gen-1; gen-2 starts at 2
+        apply(&s, "+<urn:s3> <urn:p> <urn:o3> ."); // commit 3 in retained WAL of gen-2
+
+        // (1a) Normal retained-WAL `changes(2)` hits `meta(3)` -> `commit_until` on `catalog`.
+        {
+            let (release_tx, bg) = hold_catalog_after(&s, "changes-after-head");
+            let start = Instant::now();
+            let err = match s.changes(
+                2,
+                &crate::store::ChangesOptions {
+                    deadline: Some(Instant::now() + Duration::from_millis(80)),
+                    ..Default::default()
+                },
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("retained-WAL changes must time out under catalog contention"),
+            };
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(err, Error::Timeout),
+                "expected Timeout, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "retained-WAL changes blocked past deadline: {elapsed:?}"
+            );
+            s.set_failpoint("changes-after-head", None);
+            let _ = release_tx.send(());
+            if let Some(h) = bg.lock().take() {
+                h.join().unwrap();
+            }
+        }
+
+        // (1b) `HistoryGone` fallback `changes(0)` hits `commit_until` before locking `hist`.
+        {
+            let (release_tx, bg) = hold_catalog_after(&s, "changes-after-head");
+            let start = Instant::now();
+            let err = match s.changes(
+                0,
+                &crate::store::ChangesOptions {
+                    deadline: Some(Instant::now() + Duration::from_millis(80)),
+                    ..Default::default()
+                },
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("HistoryGone fallback must time out under catalog contention"),
+            };
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(err, Error::Timeout),
+                "expected Timeout, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "HistoryGone fallback blocked past deadline: {elapsed:?}"
+            );
+            s.set_failpoint("changes-after-head", None);
+            let _ = release_tx.send(());
+            if let Some(h) = bg.lock().take() {
+                h.join().unwrap();
+            }
+        }
+        // Without contention, `changes(0)` reports `HistoryGone` as expected.
+        assert!(matches!(
+            s.changes(0, &crate::store::ChangesOptions::default()),
+            Err(Error::HistoryGone(_))
+        ));
+    }
+
+    // Part 2: Persistent store WITH change log -> compacted commits fall back to the
+    // change log in both `changes` and `diff`, and both must time out on post-head
+    // `changelog.inner` lock contention.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(
+            Store::open(
+                dir.path(),
+                StoreOptions {
+                    change_log: true,
+                    ..StoreOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        apply(&s, "+<urn:s1> <urn:p> <urn:o1> ."); // commit 1
+        apply(&s, "+<urn:s2> <urn:p> <urn:o2> ."); // commit 2
+        s.flush_change_log().unwrap();
+        s.compact().unwrap(); // drops gen-1; commits 1..=2 now live only in change log
+        apply(&s, "+<urn:s3> <urn:p> <urn:o3> ."); // commit 3
+        s.flush_change_log().unwrap();
+
+        // (2a) `changes(0)` change-log fallback under `changelog.inner` contention.
+        {
+            let (release_tx, bg) = hold_changelog_after(&s, "changes-after-head");
+            let start = Instant::now();
+            let err = match s.changes(
+                0,
+                &crate::store::ChangesOptions {
+                    deadline: Some(Instant::now() + Duration::from_millis(80)),
+                    ..Default::default()
+                },
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("changes change-log fallback must time out under log contention"),
+            };
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(err, Error::Timeout),
+                "expected Timeout, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "changes change-log fallback blocked past deadline: {elapsed:?}"
+            );
+            s.set_failpoint("changes-after-head", None);
+            let _ = release_tx.send(());
+            if let Some(h) = bg.lock().take() {
+                h.join().unwrap();
+            }
+        }
+        // Without contention, `changes(0)` succeeds via the change log.
+        let page = s
+            .changes(0, &crate::store::ChangesOptions::default())
+            .expect("changes from change log must succeed once lock is released");
+        assert!(!page.commits.is_empty());
+
+        // (2b) `diff(0 -> 3)` change-log fallback under `changelog.inner` contention.
+        {
+            let (release_tx, bg) = hold_changelog_after(&s, "diff-after-head");
+            let start = Instant::now();
+            let err = match s.diff(
+                &crate::history::At::Commit(0),
+                &crate::history::At::Commit(3),
+                &crate::store::DiffOptions {
+                    deadline: Some(Instant::now() + Duration::from_millis(80)),
+                    ..Default::default()
+                },
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("diff change-log fallback must time out under log contention"),
+            };
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(err, Error::Timeout),
+                "expected Timeout, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "diff change-log fallback blocked past deadline: {elapsed:?}"
+            );
+            s.set_failpoint("diff-after-head", None);
+            let _ = release_tx.send(());
+            if let Some(h) = bg.lock().take() {
+                h.join().unwrap();
+            }
+        }
+        // Without contention, `diff(0 -> 3)` succeeds via the change log.
+        let diff = s
+            .diff(
+                &crate::history::At::Commit(0),
+                &crate::history::At::Commit(3),
+                &crate::store::DiffOptions::default(),
+            )
+            .expect("diff from change log must succeed once lock is released");
+        assert_eq!(diff.added, 3);
+
+        // (2c) Direct contention checks for `commits_until` and `scan_with_control`
+        // (independent of `flush_until`) under `no_wait` and tight deadlines.
+        {
+            let log = s.change_log().expect("change log enabled").clone();
+            let (locked_tx, locked_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let log_bg = Arc::clone(&log);
+            let holder = std::thread::spawn(move || {
+                let _g = log_bg.hold_inner_for_test();
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            locked_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("helper must acquire changelog inner lock");
+
+            let wo_timeout = crate::guard::WriteOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(80)),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let err = log
+                .commits_until(1, 3, &wo_timeout, &mut || Ok(()), &mut |_| Ok(true))
+                .unwrap_err();
+            assert!(matches!(err, Error::Timeout), "commits_until: {err:?}");
+            assert!(start.elapsed() < Duration::from_millis(400));
+
+            let wo_timeout2 = crate::guard::WriteOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(80)),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let err = log
+                .scan_with_control(
+                    1,
+                    3,
+                    &super::changelog::LogFilter::default(),
+                    false,
+                    true,
+                    false,
+                    Some(&wo_timeout2),
+                    None,
+                    &mut || Ok(()),
+                    None,
+                    &mut |_, _, _| Ok(true),
+                )
+                .unwrap_err();
+            assert!(matches!(err, Error::Timeout), "scan_with_control: {err:?}");
+            assert!(start.elapsed() < Duration::from_millis(400));
+
+            let _ = release_tx.send(());
+            holder.join().unwrap();
+        }
+    }
+}
+
+/// Regression test for r5 P3.1: `BranchSet::merges_of_until` must use `Control::read_lock`
+/// on `self.merges` so `no_wait` and tight deadlines never block behind a merge-record writer.
+#[test]
+fn r5_p31_merges_of_until_respects_no_wait_and_deadline_under_merges_lock() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(dir.path(), StoreOptions::default()).unwrap());
+    apply(&s, "+<urn:s0> <urn:p> <urn:o0> .");
+    s.create_branch("work", &BranchOptions::default()).unwrap();
+    let work = s.branch("work").unwrap();
+    apply(&work, "+<urn:s1> <urn:p> <urn:o1> .");
+
+    let set = s.branching.set().expect("branch set");
+    let (locked_tx, locked_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let set_bg = Arc::clone(&set);
+    let holder = std::thread::spawn(move || {
+        let _g = set_bg.hold_merges_write_for_test();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+    locked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("helper must acquire merges write lock");
+
+    let start = Instant::now();
+    let err = s
+        .branch_info_until(
+            "work",
+            &crate::guard::WriteOptions {
+                no_wait: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::WriterBusy),
+        "expected WriterBusy under no_wait, got {err:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "no_wait branch_info_until blocked: {:?}",
+        start.elapsed()
+    );
+
+    let start = Instant::now();
+    let err = s
+        .branch_info_until(
+            "work",
+            &crate::guard::WriteOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(80)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Timeout),
+        "expected Timeout under deadline, got {err:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "deadline branch_info_until blocked past deadline: {:?}",
+        start.elapsed()
+    );
+
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+
+    let info = s
+        .branch_info_until("work", &crate::guard::WriteOptions::default())
+        .expect("branch_info_until must succeed after merges write lock is released");
+    assert_eq!(info.ahead, 1);
+}

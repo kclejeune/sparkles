@@ -1667,8 +1667,15 @@ impl BranchSet {
         o: &crate::guard::WriteOptions,
     ) -> Result<Vec<MergeRec>> {
         self.ensure_merges_open_until(id, o)?;
-        o.check()?;
-        Ok(self.merges.read().get(&id).cloned().unwrap_or_default())
+        Ok(crate::budgeted::Control::read_lock(o, &self.merges)?
+            .get(&id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_merges_write_for_test(&self) -> impl Drop + '_ {
+        self.merges.write()
     }
 
     /// The frontiers of commits: for each, the newest own commit of every branch it

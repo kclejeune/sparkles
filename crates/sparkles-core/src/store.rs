@@ -2761,6 +2761,9 @@ pub struct Store {
     /// the dataset's own reading of errors in aggregates (`aggregate-errors.json` of a
     /// persistent store)
     aggregate_errors: parking_lot::RwLock<Option<crate::sparql::AggregateErrors>>,
+    /// monotonic counter bumped on every query-affecting store setting change (prefixes,
+    /// DESCRIBE, aggregate error mode) so watchers detect A -> B -> A races
+    query_config_revision: AtomicU64,
     /// the branch this store is, and the dataset's branches
     branching: branching::Branching,
     /// who keeps the dataset-managed definitions that captures record
@@ -3432,6 +3435,7 @@ impl Store {
             compaction: compaction::Track::new(0, None, Some(root.timestamp_ms)),
             describe: Default::default(),
             aggregate_errors: Default::default(),
+            query_config_revision: AtomicU64::new(0),
             definitions: Default::default(),
             #[cfg(any(test, feature = "failpoints"))]
             failpoints: Default::default(),
@@ -4111,6 +4115,7 @@ impl Store {
             ),
             describe: parking_lot::RwLock::new(describe::read_settings(root)?),
             aggregate_errors: parking_lot::RwLock::new(aggregates::read_setting(root)?),
+            query_config_revision: AtomicU64::new(0),
             definitions: Default::default(),
             #[cfg(any(test, feature = "failpoints"))]
             failpoints: Default::default(),
@@ -5911,6 +5916,34 @@ impl Store {
         self.mem_history.as_ref()?.lock().kept_commit(seq)
     }
 
+    /// Like [`commit`](Self::commit), bounding catalog and in-memory history locks to
+    /// `o`'s deadline, cancellation, and `no_wait` controls.
+    pub(crate) fn commit_until(
+        &self,
+        seq: u64,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<CommitInfo>> {
+        o.check()?;
+        if let Some(c) = crate::budgeted::Control::lock(o, &self.catalog)?.get(seq) {
+            return Ok(Some(c));
+        }
+        let Some(mem) = self.mem_history.as_ref() else {
+            return Ok(None);
+        };
+        Ok(crate::budgeted::Control::lock(o, mem)?.kept_commit(seq))
+    }
+
+    /// Monotonic revision that advances on every change to query-affecting store settings
+    /// (prefixes, DESCRIBE options, aggregate error mode), including changes that restore
+    /// a previous value.
+    pub fn query_config_revision(&self) -> u64 {
+        self.query_config_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_query_config_revision(&self) {
+        self.query_config_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Whether a commit after `after`, up to and including `at`, may have changed the
     /// default graph. Commits that changed named graphs alone do not count. A commit
     /// whose record is no longer retained, or was written before the flag existed,
@@ -6626,6 +6659,7 @@ impl Store {
         if let Some(next) = next {
             self.save_prefixes(&next)?;
             *cur = next;
+            self.bump_query_config_revision();
         }
         drop(cur);
         drop(_removed);
@@ -6822,6 +6856,7 @@ impl Store {
         }
         self.save_prefixes(&next)?;
         *cur = next;
+        self.bump_query_config_revision();
         Ok(())
     }
 
@@ -6840,6 +6875,7 @@ impl Store {
         next.remove(prefix);
         self.save_prefixes(&next)?;
         *cur = next;
+        self.bump_query_config_revision();
         Ok(true)
     }
 
@@ -6890,6 +6926,7 @@ impl Store {
         if *cur != bindings {
             self.save_prefixes(&bindings)?;
             *cur = bindings;
+            self.bump_query_config_revision();
         }
         Ok(())
     }
@@ -8527,6 +8564,7 @@ impl Store {
                 }
                 prep.disarm_staged_fence();
                 *prep.cur = next;
+                self.bump_query_config_revision();
             }
             let skipped = prep.skipped;
             drop(prep);
@@ -10173,6 +10211,7 @@ impl WriteTxn<'_> {
                         }
                         prep.disarm_staged_fence();
                         *prep.cur = next;
+                        store.bump_query_config_revision();
                         let skipped = prep.skipped;
                         drop(prep);
                         store.warn_skipped_prefixes(skipped);

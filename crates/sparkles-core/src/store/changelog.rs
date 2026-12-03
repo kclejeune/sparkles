@@ -2258,6 +2258,11 @@ impl ChangeLog {
         self.enabled.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(super) fn hold_inner_for_test(&self) -> impl Drop + '_ {
+        self.inner.lock()
+    }
+
     /// The newest commit recorded (queued commits not included).
     pub(crate) fn last(&self) -> Option<u64> {
         if self.readonly.is_some() {
@@ -2307,6 +2312,45 @@ impl ChangeLog {
             }
         }
         if sync || inner.last_sync.elapsed() >= SYNC_EVERY {
+            self.sync_locked(&mut inner)?;
+        }
+        Ok(())
+    }
+
+    /// Like [`flush`](Self::flush), bounding log and pending-queue lock waits and
+    /// backlog work to `o`'s deadline, cancellation, and `no_wait` controls.
+    pub(crate) fn flush_until(&self, sync: bool, o: &crate::guard::WriteOptions) -> Result<()> {
+        if self.readonly.is_some() {
+            // This mode cannot queue a record or own a writable file.
+            return Ok(());
+        }
+        o.check()?;
+        let mut inner = crate::budgeted::Control::lock(o, &self.inner)?;
+        loop {
+            o.check()?;
+            let next = {
+                let mut pending = crate::budgeted::Control::lock(o, &self.pending)?;
+                let item = pending.pop_front();
+                if item.is_none() {
+                    self.scheduled.store(false, Ordering::Release);
+                }
+                item
+            };
+            let Some(p) = next else {
+                break;
+            };
+            if inner.failed.is_some() {
+                continue;
+            }
+            if let Err(e) = self.append_pending(&mut inner, p) {
+                tracing::warn!(target: "sparkles::store::changelog", error = %e, "the change log stopped recording");
+                inner.failed = Some(e.to_string());
+            }
+        }
+        if sync {
+            self.sync_locked(&mut inner)?;
+        } else if inner.last_sync.elapsed() >= SYNC_EVERY {
+            o.check()?;
             self.sync_locked(&mut inner)?;
         }
         Ok(())
@@ -2983,18 +3027,53 @@ impl ChangeLog {
         no_wait: bool,
         budget: Option<&MemoryBudget>,
         check: &mut dyn FnMut() -> Result<()>,
+        paged: Option<&mut PageHooks<'_, '_>>,
+        visit: &mut Visit<'_>,
+    ) -> Result<Vec<Unrecorded>> {
+        self.scan_with_control(
+            from,
+            to,
+            filter,
+            descending,
+            holes_after_stop,
+            no_wait,
+            None,
+            budget,
+            check,
+            paged,
+            visit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan_with_control(
+        &self,
+        from: u64,
+        to: u64,
+        filter: &LogFilter,
+        descending: bool,
+        holes_after_stop: bool,
+        no_wait: bool,
+        lock_control: Option<&crate::guard::WriteOptions>,
+        budget: Option<&MemoryBudget>,
+        check: &mut dyn FnMut() -> Result<()>,
         mut paged: Option<&mut PageHooks<'_, '_>>,
         visit: &mut Visit<'_>,
     ) -> Result<Vec<Unrecorded>> {
         if let Some(reader) = &self.readonly {
             return reader.scan(from, to, filter, descending, check, visit);
         }
-        let checked = no_wait || paged.is_some() || budget.is_some();
+        let checked = no_wait || lock_control.is_some() || paged.is_some() || budget.is_some();
+        if let Some(wo) = lock_control {
+            wo.check()?;
+        }
         if checked {
             check()?;
         }
         let mut inner = if no_wait {
             self.inner.try_lock().ok_or(Error::WriterBusy)?
+        } else if let Some(wo) = lock_control {
+            crate::budgeted::Control::lock(wo, &self.inner)?
         } else {
             self.inner.lock()
         };
@@ -3521,6 +3600,39 @@ impl ChangeLog {
             return Ok(());
         }
         let mut inner = self.inner.lock();
+        self.commits_locked(&mut inner, from, to, check, visit)
+    }
+
+    /// Like [`commits`](Self::commits), bounding the log lock wait to `o`'s deadline,
+    /// cancellation, and `no_wait` controls.
+    pub(crate) fn commits_until(
+        &self,
+        from: u64,
+        to: u64,
+        o: &crate::guard::WriteOptions,
+        check: &mut dyn FnMut() -> Result<()>,
+        visit: &mut dyn FnMut(LogCommit) -> Result<bool>,
+    ) -> Result<()> {
+        o.check()?;
+        check()?;
+        if let Some(reader) = &self.readonly {
+            return reader.commits(from, to, check, visit);
+        }
+        if from > to {
+            return Ok(());
+        }
+        let mut inner = crate::budgeted::Control::lock(o, &self.inner)?;
+        self.commits_locked(&mut inner, from, to, check, visit)
+    }
+
+    fn commits_locked(
+        &self,
+        inner: &mut Inner,
+        from: u64,
+        to: u64,
+        check: &mut dyn FnMut() -> Result<()>,
+        visit: &mut dyn FnMut(LogCommit) -> Result<bool>,
+    ) -> Result<()> {
         let mut next = from;
         let start = inner.segs.partition_point(|s| s.last < next);
         for i in start..inner.segs.len() {
@@ -3535,14 +3647,14 @@ impl ChangeLog {
                 visit(LogCommit::Missing)?;
                 return Ok(());
             }
-            let ix = self.index(&mut inner, i)?;
+            let ix = self.index(inner, i)?;
             let lo = ix.recs.partition_point(|r| r.seq < next);
             let hi = ix.recs.partition_point(|r| r.seq <= to);
             for e in &ix.recs[lo..hi] {
                 check()?;
                 let item = match e.hole {
                     Some((_, UnrecordedReason::Gap)) => LogCommit::Missing,
-                    _ => match self.read(&inner, i, e.offset)? {
+                    _ => match self.read(inner, i, e.offset)? {
                         Record::Changes(c, changes) => LogCommit::Changes(c, changes),
                         Record::Summary(c) => LogCommit::Summary(c),
                         Record::Gap { .. } => LogCommit::Missing,

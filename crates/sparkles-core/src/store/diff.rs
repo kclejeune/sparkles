@@ -1631,7 +1631,7 @@ impl Store {
         if readable {
             return Ok(None);
         }
-        log.flush(false)?;
+        log.flush_until(false, wo)?;
         let mut filter = super::changelog::LogFilter::default();
         if let Some(g) = &o.graph {
             filter.keys[0] = Some(vec![graph_key(g)]);
@@ -1642,13 +1642,14 @@ impl Store {
             n += 1;
             if n & 0xFF == 0 { o.check() } else { Ok(()) }
         };
-        let holes = log.scan(
+        let holes = log.scan_with_control(
             lo + 1,
             hi,
             &filter,
             false,
             true,
             false,
+            Some(wo),
             None,
             &mut check,
             None,

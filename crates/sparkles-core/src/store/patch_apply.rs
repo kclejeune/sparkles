@@ -487,6 +487,7 @@ impl Store {
         if !check && next != *cur {
             self.save_prefixes(&next)?;
             *cur = next;
+            self.bump_query_config_revision();
         }
         Ok((set, removed))
     }
