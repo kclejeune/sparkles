@@ -7924,6 +7924,68 @@ mod source_tests {
             !dev.prefixes().contains_key("staged"),
             "staged prefix evaluated under replaced filter f1 must not bypass f2"
         );
+
+        // Part C: Replacing a prefix filter whose dropped closure commits on the same store
+        // (both without staged prefixes and with staged prefixes) must not deadlock on
+        // `prefix_filter`.
+        struct CommitOnDrop {
+            store: Arc<Store>,
+            ran: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for CommitOnDrop {
+            fn drop(&mut self) {
+                let mut tx1 = self
+                    .store
+                    .try_write_with(crate::commit::CommitKind::Transaction, Default::default())
+                    .unwrap();
+                let q1 = oxttl::NQuadsParser::new()
+                    .for_slice(b"<urn:drop-plain> <urn:p> \"v\" .")
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                let id1 = tx1.encode_quad(&q1, &mut Default::default()).unwrap();
+                tx1.insert(id1).unwrap();
+                tx1.commit().unwrap();
+
+                let mut tx2 = self
+                    .store
+                    .try_write_with(crate::commit::CommitKind::Transaction, Default::default())
+                    .unwrap();
+                let q2 = oxttl::NQuadsParser::new()
+                    .for_slice(b"<urn:drop-staged> <urn:p> \"v\" .")
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                let id2 = tx2.encode_quad(&q2, &mut Default::default()).unwrap();
+                tx2.insert(id2).unwrap();
+                tx2.stage_prefixes(BTreeMap::from([("dropok".into(), "urn:dropok:".into())]));
+                tx2.commit().unwrap();
+                self.ran.store(true, Ordering::SeqCst);
+            }
+        }
+        let drop_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = CommitOnDrop {
+            store: dev.clone(),
+            ran: drop_ran.clone(),
+        };
+        dev.set_prefix_filter(Some(Arc::new(move |_| {
+            let _ = &guard;
+            true
+        })));
+        let dev_rep = dev.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            dev_rep.set_prefix_filter(Some(Arc::new(|name| name == "dropok")));
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("replacing prefix_filter whose closure commits on drop must not deadlock");
+        assert!(drop_ran.load(Ordering::SeqCst));
+        assert_eq!(
+            dev.prefixes().get("dropok").map(String::as_str),
+            Some("urn:dropok:")
+        );
     }
 }
 

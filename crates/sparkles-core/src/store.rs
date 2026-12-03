@@ -6875,18 +6875,18 @@ impl Store {
     /// `prefixes`, without holding `metadata_publish_gate`, `publish_fence`,
     /// `removed_prefixes`, or `prefixes` across the callback.
     pub(super) fn evaluate_prefix_filter(&self, p: &BTreeMap<String, String>) -> PrefixFilterEval {
-        let (filter_gen, filter) = {
-            let slot = self.prefix_filter.lock();
-            (slot.0, slot.1.clone())
-        };
         if p.is_empty() {
             return PrefixFilterEval {
-                filter_gen,
-                filtered: filter.is_some(),
+                filter_gen: 0,
+                filtered: false,
                 allowed: BTreeSet::new(),
                 rejected: BTreeSet::new(),
             };
         }
+        let (filter_gen, filter) = {
+            let slot = self.prefix_filter.lock();
+            (slot.0, slot.1.clone())
+        };
         let Some(f) = filter else {
             return PrefixFilterEval {
                 filter_gen,
@@ -7348,9 +7348,13 @@ impl Store {
     /// Set which prefix names loaded data may bind (spec C20 §3.4): the server keeps the
     /// names its settings file declares or locks for the dataset.
     pub fn set_prefix_filter(&self, filter: Option<PrefixFilter>) {
-        let mut slot = self.prefix_filter.lock();
-        slot.0 = slot.0.wrapping_add(1);
-        slot.1 = filter;
+        // Release `prefix_filter` before dropping the replaced closure so a destructor
+        // that touches this store cannot re-enter the mutex or stall concurrent writers.
+        let _old = {
+            let mut slot = self.prefix_filter.lock();
+            slot.0 = slot.0.wrapping_add(1);
+            std::mem::replace(&mut slot.1, filter)
+        };
     }
 
     /// Whether loaded data may bind `prefix`: it is not removed and the filter allows it.
@@ -15050,16 +15054,20 @@ mod ordinary_sync_tests {
             commit_digests: false,
             ..Default::default()
         };
-        {
+        let dataset_id = {
+            let _g = crate::annotations::annotation_test_hooks::install(
+                crate::annotations::annotation_test_hooks::Faults {
+                    fail_sync: true,
+                    fail_cut: true,
+                    // Keep the abandoned tail intact across `Store::drop` so `Store::open`
+                    // below genuinely exercises reopen-time truncation (as after a crash).
+                    fail_trim: true,
+                },
+            );
             let store = Store::open(dir.path(), opts.clone()).unwrap();
+            let dataset_id = store.dataset_id();
             let intent = OkIntent(std::sync::atomic::AtomicU64::new(0));
             {
-                let _g = crate::annotations::annotation_test_hooks::install(
-                    crate::annotations::annotation_test_hooks::Faults {
-                        fail_sync: true,
-                        fail_cut: true,
-                    },
-                );
                 let write_opts = crate::guard::WriteOptions {
                     message: Some("abandoned bulk".into()),
                     ..Default::default()
@@ -15088,8 +15096,7 @@ mod ordinary_sync_tests {
             // The complete annotation record for seq 1 remains in `annotations.bin` because
             // the rollback cut failed.
             assert!(
-                crate::annotations::seqs_of(dir.path(), store.dataset_id())
-                    .is_some_and(|s| s.contains(&1)),
+                crate::annotations::seqs_of(dir.path(), dataset_id).is_some_and(|s| s.contains(&1)),
                 "abandoned seq 1 annotation record should remain on disk after failed cut"
             );
 
@@ -15111,7 +15118,18 @@ mod ordinary_sync_tests {
                 matches!(res, Err(Error::Poisoned)),
                 "tracked bulk write with failed annotation rollback must keep writer poisoned, got {res:?}"
             );
-        }
+            // Drop `store` while `fail_trim` is armed so `Store::drop` cannot trim the
+            // abandoned tail before reopen.
+            drop(store);
+            dataset_id
+        };
+
+        // Confirm the abandoned seq 1 annotation record is still on disk after close and
+        // before reopen, proving `Store::open` itself performs reopen-time truncation.
+        assert!(
+            crate::annotations::seqs_of(dir.path(), dataset_id).is_some_and(|s| s.contains(&1)),
+            "abandoned seq 1 annotation record must survive close to test reopen-time truncation"
+        );
 
         // Reopen truncates `annotations.bin` past the durable head (seq 0), discarding the
         // abandoned annotation record, so a fresh message-free commit at seq 1 has no message.

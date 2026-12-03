@@ -739,6 +739,10 @@ impl Tail {
     fn trim(&self) -> std::io::Result<()> {
         let mut io = self.io.lock();
         if io.alloc > io.end {
+            #[cfg(test)]
+            if annotation_test_hooks::take_fail_trim() {
+                return Err(std::io::Error::other("injected annotation trim failure"));
+            }
             let end = io.end;
             io.file.set_len(end)?;
             io.alloc = end;
@@ -1186,12 +1190,14 @@ pub(crate) mod annotation_test_hooks {
     pub(crate) struct Faults {
         pub fail_sync: bool,
         pub fail_cut: bool,
+        pub fail_trim: bool,
     }
 
     thread_local! {
         static FAULTS: RefCell<Faults> = const { RefCell::new(Faults {
             fail_sync: false,
             fail_cut: false,
+            fail_trim: false,
         }) };
     }
 
@@ -1213,6 +1219,10 @@ pub(crate) mod annotation_test_hooks {
 
     pub(super) fn take_fail_cut() -> bool {
         FAULTS.with(|f| std::mem::take(&mut f.borrow_mut().fail_cut))
+    }
+
+    pub(super) fn take_fail_trim() -> bool {
+        FAULTS.with(|f| std::mem::take(&mut f.borrow_mut().fail_trim))
     }
 }
 
