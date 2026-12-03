@@ -1453,6 +1453,7 @@ async fn delete_branch_inner(
                         Ok(info) => info,
                         Err(e) => {
                             whole(&p, &name, &branch)?;
+                            authorized = true;
                             return Err(e.into());
                         }
                     };

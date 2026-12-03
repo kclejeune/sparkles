@@ -304,7 +304,7 @@ fn a_branch_table_of_a_newer_format_than_6_is_refused() {
     drop(s);
     let mut j: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(j["format"], 6);
-    j["format"] = 7.into();
+    j["format"] = 8.into();
     std::fs::write(&file, serde_json::to_vec(&j).unwrap()).unwrap();
     assert!(Store::open(&dir.path().join("ds"), StoreOptions::default()).is_err());
 }

@@ -1100,7 +1100,37 @@ impl ReplicationManager {
     pub fn render_metrics(&self, st: &AppState, out: &mut String) {
         use std::fmt::Write as _;
 
-        let mut roles: Vec<(String, &'static str, u64, Option<FollowerSnapshot>, usize)> =
+        let escape_label = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+        };
+
+        const ROLE_NAMES: [&str; 3] = ["primary", "replica", "demoted"];
+        const STATE_NAMES: [&str; 7] = [
+            "bootstrapping",
+            "catching-up",
+            "following",
+            "paused",
+            "disconnected",
+            "stalled",
+            "diverged",
+        ];
+
+        #[derive(Default)]
+        struct RoleAgg {
+            roles: [u64; 3],
+            has_replica_state: bool,
+            states: [u64; 7],
+            lag_commits: Option<u64>,
+            lag_ms: Option<u64>,
+            last_contact_age_ms: Option<u64>,
+            has_primary: bool,
+            followers: u64,
+            captures_active: u64,
+        }
+
+        let mut raw_entries: Vec<(String, &'static str, Option<FollowerSnapshot>, usize)> =
             Vec::new();
         for (name, ds) in st.open_datasets() {
             let role = ds.store.role();
@@ -1113,19 +1143,47 @@ impl ReplicationManager {
                 None
             };
             let followers = ds.store.replication_file().followers.len();
-            roles.push((name, role.as_str(), applied, snap, followers));
+            raw_entries.push((name, role.as_str(), snap, followers));
         }
         // Also include bootstrapping replicas not yet opened in AppState.
         for (name, fh) in self.followers.read().iter() {
-            if !roles.iter().any(|(n, _, _, _, _)| n == name) {
-                roles.push((
-                    name.clone(),
-                    "replica",
-                    0,
-                    Some(fh.snapshot(None, 0, None)),
-                    0,
-                ));
+            if !raw_entries.iter().any(|(n, _, _, _)| n == name) {
+                raw_entries.push((name.clone(), "replica", Some(fh.snapshot(None, 0, None)), 0));
             }
+        }
+
+        // Aggregate per capped dataset label so datasets beyond `--metrics-max-datasets`
+        // share `$other` without leaking raw names or emitting duplicate series.
+        let mut by_label: BTreeMap<String, RoleAgg> = BTreeMap::new();
+        for (name, role, snap, followers) in raw_entries {
+            let label = st.metrics.dataset_label(Some(&name));
+            let agg = by_label.entry(label).or_default();
+            if let Some(i) = ROLE_NAMES.iter().position(|r| *r == role) {
+                agg.roles[i] += 1;
+            }
+            if let Some(s) = snap {
+                agg.has_replica_state = true;
+                if let Some(i) = STATE_NAMES.iter().position(|st_name| *st_name == s.state) {
+                    agg.states[i] += 1;
+                }
+                if let Some(lag) = s.lag_commits {
+                    agg.lag_commits = Some(agg.lag_commits.map_or(lag, |prev| prev.max(lag)));
+                }
+                if let Some(lag_ms) = s.lag_ms {
+                    agg.lag_ms = Some(agg.lag_ms.map_or(lag_ms, |prev| prev.max(lag_ms)));
+                }
+                if let Some(age_ms) = s.last_contact_age_ms {
+                    agg.last_contact_age_ms = Some(
+                        agg.last_contact_age_ms
+                            .map_or(age_ms, |prev| prev.max(age_ms)),
+                    );
+                }
+            }
+            if role == "primary" {
+                agg.has_primary = true;
+                agg.followers += followers as u64;
+            }
+            agg.captures_active += self.prune_and_count_captures(&name) as u64;
         }
 
         let _ = writeln!(
@@ -1133,9 +1191,9 @@ impl ReplicationManager {
             "# HELP sparkles_replication_role Current replication role per dataset."
         );
         let _ = writeln!(out, "# TYPE sparkles_replication_role gauge");
-        for (ds, role, _, _, _) in &roles {
-            for r in ["primary", "replica", "demoted"] {
-                let v = i32::from(*role == r);
+        for (ds, agg) in &by_label {
+            let ds = escape_label(ds);
+            for (r, v) in ROLE_NAMES.iter().zip(agg.roles) {
                 let _ = writeln!(
                     out,
                     "sparkles_replication_role{{dataset=\"{ds}\",role=\"{r}\"}} {v}"
@@ -1148,18 +1206,10 @@ impl ReplicationManager {
             "# HELP sparkles_replication_state Current replica follower state per dataset."
         );
         let _ = writeln!(out, "# TYPE sparkles_replication_state gauge");
-        for (ds, _, _, snap, _) in &roles {
-            if let Some(s) = snap {
-                for st_name in [
-                    "bootstrapping",
-                    "catching-up",
-                    "following",
-                    "paused",
-                    "disconnected",
-                    "stalled",
-                    "diverged",
-                ] {
-                    let v = i32::from(s.state == st_name);
+        for (ds, agg) in &by_label {
+            if agg.has_replica_state {
+                let ds = escape_label(ds);
+                for (st_name, v) in STATE_NAMES.iter().zip(agg.states) {
                     let _ = writeln!(
                         out,
                         "sparkles_replication_state{{dataset=\"{ds}\",state=\"{st_name}\"}} {v}"
@@ -1173,13 +1223,12 @@ impl ReplicationManager {
             "# HELP sparkles_replication_lag_commits Commits behind the primary."
         );
         let _ = writeln!(out, "# TYPE sparkles_replication_lag_commits gauge");
-        for (ds, _, _, snap, _) in &roles {
-            if let Some(s) = snap
-                && let Some(lag) = s.lag_commits
-            {
+        for (ds, agg) in &by_label {
+            if let Some(lag) = agg.lag_commits {
                 let _ = writeln!(
                     out,
-                    "sparkles_replication_lag_commits{{dataset=\"{ds}\"}} {lag}"
+                    "sparkles_replication_lag_commits{{dataset=\"{}\"}} {lag}",
+                    escape_label(ds)
                 );
             }
         }
@@ -1189,13 +1238,12 @@ impl ReplicationManager {
             "# HELP sparkles_replication_lag_seconds Estimated replication lag in seconds."
         );
         let _ = writeln!(out, "# TYPE sparkles_replication_lag_seconds gauge");
-        for (ds, _, _, snap, _) in &roles {
-            if let Some(s) = snap
-                && let Some(lag_ms) = s.lag_ms
-            {
+        for (ds, agg) in &by_label {
+            if let Some(lag_ms) = agg.lag_ms {
                 let _ = writeln!(
                     out,
-                    "sparkles_replication_lag_seconds{{dataset=\"{ds}\"}} {:.6}",
+                    "sparkles_replication_lag_seconds{{dataset=\"{}\"}} {:.6}",
+                    escape_label(ds),
                     lag_ms as f64 / 1000.0
                 );
             }
@@ -1209,13 +1257,12 @@ impl ReplicationManager {
             out,
             "# TYPE sparkles_replication_last_contact_age_seconds gauge"
         );
-        for (ds, _, _, snap, _) in &roles {
-            if let Some(s) = snap
-                && let Some(age_ms) = s.last_contact_age_ms
-            {
+        for (ds, agg) in &by_label {
+            if let Some(age_ms) = agg.last_contact_age_ms {
                 let _ = writeln!(
                     out,
-                    "sparkles_replication_last_contact_age_seconds{{dataset=\"{ds}\"}} {:.6}",
+                    "sparkles_replication_last_contact_age_seconds{{dataset=\"{}\"}} {:.6}",
+                    escape_label(ds),
                     age_ms as f64 / 1000.0
                 );
             }
@@ -1226,11 +1273,13 @@ impl ReplicationManager {
             "# HELP sparkles_replication_followers Known replication followers per primary dataset."
         );
         let _ = writeln!(out, "# TYPE sparkles_replication_followers gauge");
-        for (ds, role, _, _, followers) in &roles {
-            if *role == "primary" {
+        for (ds, agg) in &by_label {
+            if agg.has_primary {
                 let _ = writeln!(
                     out,
-                    "sparkles_replication_followers{{dataset=\"{ds}\"}} {followers}"
+                    "sparkles_replication_followers{{dataset=\"{}\"}} {}",
+                    escape_label(ds),
+                    agg.followers
                 );
             }
         }
@@ -1240,15 +1289,52 @@ impl ReplicationManager {
             "# HELP sparkles_replication_captures_active Active capture leases per dataset."
         );
         let _ = writeln!(out, "# TYPE sparkles_replication_captures_active gauge");
-        for (ds, _, _, _, _) in &roles {
-            let active = self.prune_and_count_captures(ds);
+        for (ds, agg) in &by_label {
             let _ = writeln!(
                 out,
-                "sparkles_replication_captures_active{{dataset=\"{ds}\"}} {active}"
+                "sparkles_replication_captures_active{{dataset=\"{}\"}} {}",
+                escape_label(ds),
+                agg.captures_active
             );
         }
 
-        let per = self.metrics.per_dataset.read();
+        #[derive(Default)]
+        struct CounterAgg {
+            commits_applied: u64,
+            bytes_received: u64,
+            bytes_sent: u64,
+            errors_network: u64,
+            errors_auth: u64,
+            errors_diverged: u64,
+            errors_storage: u64,
+            errors_other: u64,
+            reseeds: u64,
+            min_commit_ok: u64,
+            min_commit_timeouts: u64,
+        }
+
+        let mut counters_by_label: BTreeMap<String, CounterAgg> = BTreeMap::new();
+        {
+            let per = self.metrics.per_dataset.read();
+            for (ds, m) in per.iter() {
+                let label = st.metrics.dataset_label(Some(ds));
+                let agg = counters_by_label.entry(label).or_default();
+                agg.commits_applied += m.commits_applied.load(Ordering::Relaxed);
+                agg.bytes_received += m.bytes_received.load(Ordering::Relaxed);
+                agg.bytes_sent += m.bytes_sent.load(Ordering::Relaxed);
+                agg.errors_network += m.errors_network.load(Ordering::Relaxed);
+                agg.errors_auth += m.errors_auth.load(Ordering::Relaxed);
+                agg.errors_diverged += m.errors_diverged.load(Ordering::Relaxed);
+                agg.errors_storage += m.errors_storage.load(Ordering::Relaxed);
+                agg.errors_other += m.errors_other.load(Ordering::Relaxed);
+                agg.reseeds += m.reseeds.load(Ordering::Relaxed);
+                let waits = m.min_commit_waits.load(Ordering::Relaxed);
+                let timeouts = m.min_commit_timeouts.load(Ordering::Relaxed);
+                agg.min_commit_ok += waits.saturating_sub(timeouts);
+                agg.min_commit_timeouts += timeouts;
+            }
+        }
+
         let _ = writeln!(
             out,
             "# HELP sparkles_replication_commits_applied_total Total commits applied by replication."
@@ -1257,11 +1343,12 @@ impl ReplicationManager {
             out,
             "# TYPE sparkles_replication_commits_applied_total counter"
         );
-        for (ds, m) in per.iter() {
+        for (ds, agg) in &counters_by_label {
             let _ = writeln!(
                 out,
-                "sparkles_replication_commits_applied_total{{dataset=\"{ds}\"}} {}",
-                m.commits_applied.load(Ordering::Relaxed)
+                "sparkles_replication_commits_applied_total{{dataset=\"{}\"}} {}",
+                escape_label(ds),
+                agg.commits_applied
             );
         }
 
@@ -1270,16 +1357,17 @@ impl ReplicationManager {
             "# HELP sparkles_replication_bytes_total Bytes transferred for replication."
         );
         let _ = writeln!(out, "# TYPE sparkles_replication_bytes_total counter");
-        for (ds, m) in per.iter() {
+        for (ds, agg) in &counters_by_label {
+            let ds = escape_label(ds);
             let _ = writeln!(
                 out,
                 "sparkles_replication_bytes_total{{dataset=\"{ds}\",direction=\"in\"}} {}",
-                m.bytes_received.load(Ordering::Relaxed)
+                agg.bytes_received
             );
             let _ = writeln!(
                 out,
                 "sparkles_replication_bytes_total{{dataset=\"{ds}\",direction=\"out\"}} {}",
-                m.bytes_sent.load(Ordering::Relaxed)
+                agg.bytes_sent
             );
         }
 
@@ -1288,13 +1376,14 @@ impl ReplicationManager {
             "# HELP sparkles_replication_errors_total Replication errors by kind."
         );
         let _ = writeln!(out, "# TYPE sparkles_replication_errors_total counter");
-        for (ds, m) in per.iter() {
+        for (ds, agg) in &counters_by_label {
+            let ds = escape_label(ds);
             for (kind, val) in [
-                ("network", m.errors_network.load(Ordering::Relaxed)),
-                ("auth", m.errors_auth.load(Ordering::Relaxed)),
-                ("diverged", m.errors_diverged.load(Ordering::Relaxed)),
-                ("storage", m.errors_storage.load(Ordering::Relaxed)),
-                ("other", m.errors_other.load(Ordering::Relaxed)),
+                ("network", agg.errors_network),
+                ("auth", agg.errors_auth),
+                ("diverged", agg.errors_diverged),
+                ("storage", agg.errors_storage),
+                ("other", agg.errors_other),
             ] {
                 let _ = writeln!(
                     out,
@@ -1308,11 +1397,12 @@ impl ReplicationManager {
             "# HELP sparkles_replication_reseeds_total Total replica reseeds."
         );
         let _ = writeln!(out, "# TYPE sparkles_replication_reseeds_total counter");
-        for (ds, m) in per.iter() {
+        for (ds, agg) in &counters_by_label {
             let _ = writeln!(
                 out,
-                "sparkles_replication_reseeds_total{{dataset=\"{ds}\"}} {}",
-                m.reseeds.load(Ordering::Relaxed)
+                "sparkles_replication_reseeds_total{{dataset=\"{}\"}} {}",
+                escape_label(ds),
+                agg.reseeds
             );
         }
 
@@ -1324,18 +1414,17 @@ impl ReplicationManager {
             out,
             "# TYPE sparkles_replication_min_commit_waits_total counter"
         );
-        for (ds, m) in per.iter() {
+        for (ds, agg) in &counters_by_label {
+            let ds = escape_label(ds);
             let _ = writeln!(
                 out,
                 "sparkles_replication_min_commit_waits_total{{dataset=\"{ds}\",outcome=\"ok\"}} {}",
-                m.min_commit_waits
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(m.min_commit_timeouts.load(Ordering::Relaxed))
+                agg.min_commit_ok
             );
             let _ = writeln!(
                 out,
                 "sparkles_replication_min_commit_waits_total{{dataset=\"{ds}\",outcome=\"timeout\"}} {}",
-                m.min_commit_timeouts.load(Ordering::Relaxed)
+                agg.min_commit_timeouts
             );
         }
     }

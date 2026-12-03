@@ -1560,7 +1560,7 @@ async fn readiness_reports_phase_and_datasets() {
     assert!(j["uptimeSeconds"].as_u64().is_some());
     assert_eq!(
         j["datasets"],
-        serde_json::json!([{"name":"ds","type":"mem","state":"open","ready":true,"walBytes":0,"deltaQuads":0}])
+        serde_json::json!([{"name":"ds","type":"mem","state":"open","ready":true,"walBytes":0,"deltaQuads":0,"replication":{"role":"primary","ready":true}}])
     );
     assert_eq!(get(&s.app, "/$/ready/ds").await.status, StatusCode::OK);
     assert_eq!(

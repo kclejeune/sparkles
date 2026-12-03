@@ -881,6 +881,8 @@ pub async fn replication_middleware(
     if route_str.starts_with("/$/replication/")
         || route_str.starts_with("/$/health/")
         || route_str.starts_with("/$/ready")
+        || route_str == "/$/datasets/{ds}/rename"
+        || (route_str == "/$/datasets/{ds}" && *req.method() == Method::DELETE)
     {
         return next.run(req).await;
     }
@@ -888,12 +890,12 @@ pub async fn replication_middleware(
     let Some(ds_name) = crate::obs::ds_param(Some(route_str), req.uri()) else {
         return next.run(req).await;
     };
-    let Lookup::Open(dataset) = st.lookup(&ds_name) else {
-        return next.run(req).await;
+    let role = {
+        let Lookup::Open(dataset) = st.lookup(&ds_name) else {
+            return next.run(req).await;
+        };
+        dataset.store.role()
     };
-
-    let store = &dataset.store;
-    let role = store.role();
 
     // 1. Write & followed-settings fencing on Replica / Demoted / startup-fenced datasets.
     let mutation = is_fenced_mutation(route_str, req.method(), req.uri(), req.headers());
@@ -915,9 +917,11 @@ pub async fn replication_middleware(
 
     // 3. Attach RFC 9651 `Sparkles-Replication` response header on replica datasets.
     if role.is_replica() {
-        let dataset_id = store.dataset_id();
-        let applied = store.head_commit().seq;
-        let hdr = if let Some(fh) = st.replication.follower(&ds_name) {
+        let hdr = if let (Lookup::Open(dataset), Some(fh)) =
+            (st.lookup(&ds_name), st.replication.follower(&ds_name))
+        {
+            let dataset_id = dataset.store.dataset_id();
+            let applied = dataset.store.head_commit().seq;
             let snap = fh.snapshot(Some(dataset_id), applied, None);
             let mut parts = vec![
                 "role=\"replica\"".to_string(),

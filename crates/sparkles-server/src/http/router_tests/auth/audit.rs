@@ -140,7 +140,7 @@ fn item62_audit_http_lifecycle_uses_actual_ids_and_selected_commit() {
     let deleted = find("branch_deleted");
     assert_eq!(deleted["fields"]["branch"], "review");
     assert_eq!(deleted["fields"]["id"], source);
-    assert!(deleted["fields"].get("branch_id").is_none());
+    assert_eq!(deleted["fields"]["branch_id"], branch);
     let cloned = find("dataset_cloned");
     assert_eq!(cloned["fields"]["source"], "audit-source");
     assert_eq!(cloned["fields"]["source_commit"], 1);
