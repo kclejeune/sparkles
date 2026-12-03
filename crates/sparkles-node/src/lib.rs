@@ -1090,7 +1090,7 @@ fn pull(
                 drained = true;
                 break;
             };
-            if let Some(ids) = table.quad_ids(scan.snapshot(), q) {
+            if let Some(ids) = table.quad_ids(scan.snapshot(), q)? {
                 cells.extend_from_slice(&ids);
                 c.pos += 1;
                 width = 4;
@@ -1177,7 +1177,7 @@ fn pull(
         width = row.len();
         for cell in row {
             cells.push(match cell {
-                Some(cell) => table.cell(cell),
+                Some(cell) => table.cell(cell)?,
                 None => 0,
             });
         }

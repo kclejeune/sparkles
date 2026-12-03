@@ -25,7 +25,7 @@ pub struct Mimalloc;
 /// The alignment of every block `mi_malloc` returns. Blocks of 16 bytes or more are
 /// aligned to 16, but smaller ones only to the word, and a layout may ask for an alignment
 /// of 16 with a size below it.
-pub const WORD: usize = 8;
+pub const WORD: usize = std::mem::size_of::<usize>();
 
 // SAFETY: every block comes from mimalloc and goes back to it through `mi_free` or a
 // reallocation. Blocks from the plain calls are aligned to `WORD`, which these calls
@@ -90,7 +90,8 @@ mod tests {
     /// aligned calls, a full block column of 256 KiB took 320 KiB.
     #[test]
     fn powers_of_two_keep_their_size_class() {
-        for align in [1, 8] {
+        assert_eq!(super::WORD, std::mem::size_of::<usize>());
+        for align in [1, super::WORD] {
             for size in [64 << 10, 128 << 10, 256 << 10, 1 << 20] {
                 let layout = Layout::from_size_align(size, align).unwrap();
                 // SAFETY: the layout has a non-zero size, and each block is freed with the
