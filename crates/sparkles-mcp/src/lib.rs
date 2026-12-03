@@ -43,8 +43,8 @@ use sparkles_runtime::state::{AppState, McpHooks};
 use std::sync::Arc;
 
 /// All HTTP routes provided by `sparkles-mcp` (Ask, Explain, MCP REST/review/streamable-HTTP,
-/// Ingest, Memory maintenance, and GraphRAG).
-pub fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+/// Ingest, Memory maintenance, and GraphRAG), together with whether `/$/mcp` was mounted.
+pub fn routes(state: &Arc<AppState>) -> sparkles_runtime::http::ExtraRoutes {
     install_hooks(state);
     let app = Router::new()
         .merge(ask::http::routes())
@@ -55,8 +55,11 @@ pub fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(ingest::maintain::routes())
         .merge(graphrag::http::routes());
     match mcp::http::route(state) {
-        Some(r) => app.route("/$/mcp", r),
-        None => app,
+        Some(r) => sparkles_runtime::http::ExtraRoutes {
+            router: app.route("/$/mcp", r),
+            mcp_mounted: true,
+        },
+        None => sparkles_runtime::http::ExtraRoutes::new(app),
     }
 }
 
@@ -69,14 +72,13 @@ fn render_metrics(st: &AppState, out: &mut String) {
 }
 
 /// Function-pointer hooks connecting `sparkles-runtime` observability, branch handlers,
-/// notifications, and OAuth discovery to `sparkles-mcp`.
+/// and notifications to `sparkles-mcp`.
 pub fn hooks() -> McpHooks {
     McpHooks {
         render_metrics: Some(render_metrics),
         memory_review_json: Some(mcp::memory::pending::series_json),
         on_branch_change: Some(mcp::memory::pending::touch),
         scratch_expiring: Some(mcp::branches::scratch_expiring_event),
-        mcp_mounted: Some(|st| mcp::http::conf(st).is_some()),
     }
 }
 
@@ -325,8 +327,8 @@ mod integration_hook_tests {
         assert_eq!(v["error"], "server is read-only", "{v}");
     }
 
-    #[test]
-    fn mcp_hooks_and_slots_are_instance_bound_typed_and_immutable_after_bind() {
+    #[tokio::test]
+    async fn mcp_hooks_and_slots_are_instance_bound_typed_and_immutable_after_bind() {
         let core_only = Arc::new(AppState::standalone(
             sparkles::store::StoreOptions::default(),
             Duration::from_secs(30),
@@ -343,10 +345,8 @@ mod integration_hook_tests {
         let _app = crate::router(mcp_state.clone());
         assert!(mcp_state.mcp_hooks().render_metrics.is_some());
         assert!(mcp_state.mcp_hooks().on_branch_change.is_some());
-        assert!(mcp_state.mcp_hooks().mcp_mounted.is_some());
         assert!(core_only.mcp_hooks().render_metrics.is_none());
         assert!(core_only.mcp_hooks().on_branch_change.is_none());
-        assert!(core_only.mcp_hooks().mcp_mounted.is_none());
 
         // Building the router sealed mcp_state's MCP config slot against later set_conf.
         let dummy_conf = Arc::new(crate::mcp::http::HttpConf {
@@ -360,13 +360,17 @@ mod integration_hook_tests {
             "set_conf must refuse replacement once a router has sealed the slot"
         );
 
-        // Once set_conf binds a configuration on a fresh state, a second set_conf is refused.
+        // Once set_conf binds a configuration on a fresh state, a second set_conf is refused,
+        // and `routes(&bound_state)` reports `mcp_mounted == true` while `ExtraRoutes::default()`
+        // keeps `mcp_mounted == false`.
         let bound_state = Arc::new(AppState::standalone(
             sparkles::store::StoreOptions::default(),
             Duration::from_secs(30),
         ));
         crate::mcp::http::set_conf(&bound_state, Some(dummy_conf.clone())).unwrap();
         assert!(crate::mcp::http::set_conf(&bound_state, Some(dummy_conf)).is_err());
+        assert!(crate::routes(&bound_state).mcp_mounted);
+        assert!(!sparkles_runtime::http::ExtraRoutes::default().mcp_mounted);
 
         // An unrelated extension type stored on AppState cannot collide with or panic ingest::runtime.
         core_only
@@ -376,19 +380,13 @@ mod integration_hook_tests {
         assert!(rt.list("ds").is_empty());
 
         // Binding an unrelated concrete type into mcp_slot is never treated as a mounted
-        // HttpConf by mcp::http::conf or by the mcp_mounted hook.
+        // HttpConf by mcp::http::conf or by crate::routes.
         let wrong_mcp = Arc::new(AppState::standalone(
             sparkles::store::StoreOptions::default(),
             Duration::from_secs(30),
         ));
         wrong_mcp.bind_mcp_conf(Some(Arc::new(99u64))).unwrap();
-        crate::install_hooks(&wrong_mcp);
         assert!(crate::mcp::http::conf(&wrong_mcp).is_none());
-        assert!(
-            !wrong_mcp
-                .mcp_hooks()
-                .mcp_mounted
-                .is_some_and(|f| f(&wrong_mcp))
-        );
+        assert!(!crate::routes(&wrong_mcp).mcp_mounted);
     }
 }

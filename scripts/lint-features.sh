@@ -66,6 +66,7 @@ run "sparkles-mapping [mapping-parquet]" -p sparkles-mapping --all-targets --fea
 run "sparkles [no features]" -p sparkles --all-targets
 run "sparkles [ontology]" -p sparkles --all-targets --features ontology
 run "sparkles-fmt [no features]" -p sparkles-fmt --all-targets
+run "sparkles-openapi [no features]" -p sparkles-openapi --all-targets
 run "sparkles-lsp [no features]" -p sparkles-lsp --all-targets
 run "sparkles-runtime [no features]" -p sparkles-runtime --all-targets
 run "sparkles-runtime [auth]" -p sparkles-runtime --all-targets --features auth

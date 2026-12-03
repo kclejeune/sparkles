@@ -897,7 +897,9 @@ async fn edits_keep_their_pairs_and_mismatches_are_rewritten() {
     for c in &mut st.last_build.as_mut().unwrap().communities {
         c.report = Some("urn:uuid:00000000-0000-0000-0000-00000000dead".into());
     }
-    e.s.state.graphrag.set_state(ds.store().dataset_id(), st);
+    e.s.state
+        .graphrag
+        .set_state_if_live(&e.s.state, &e.ds(), st);
     let (e2, s2) = (e.clone(), s.clone());
     let o = tokio::task::spawn_blocking(move || e2.run(s2, Mode::Refresh).unwrap())
         .await
@@ -1075,7 +1077,7 @@ async fn an_interrupted_policy_run_is_rewritten_without_the_policy() {
     // the state as it was before the policy run saved its own
     e.s.state
         .graphrag
-        .set_state(ds.store().dataset_id(), before);
+        .set_state_if_live(&e.s.state, &e.ds(), before);
     let (e2, s2) = (e.clone(), plain.clone());
     let o = tokio::task::spawn_blocking(move || e2.run(s2, Mode::Refresh).unwrap())
         .await
@@ -1211,7 +1213,9 @@ async fn private_checks_start_refreshes_only_for_changed_inputs() {
         for c in &mut st.last_build.as_mut().unwrap().communities {
             c.report = Some("urn:uuid:00000000-0000-0000-0000-00000000dead".into());
         }
-        e.s.state.graphrag.set_state(ds.store().dataset_id(), st);
+        e.s.state
+            .graphrag
+            .set_state_if_live(&e.s.state, &e.ds(), st);
         let mut w: HashMap<String, Watch> = HashMap::new();
         tick_once(&e.s.state, &mut w, now);
         assert_eq!(tasks().len(), 2, "{:?}", tasks());

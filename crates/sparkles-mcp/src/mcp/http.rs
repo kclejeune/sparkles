@@ -526,7 +526,7 @@ impl Endpoint {
     fn scope_challenge(&self, p: &Principal, message: &Value) -> Option<Response> {
         use crate::auth::{Level, ServerPerm, oauth};
         let auth = self.state.auth.as_ref()?;
-        let (public, _) = crate::auth::protected_resource(&self.state, &auth.policy())?;
+        let (public, _) = crate::auth::protected_resource(&auth.policy(), true)?;
         // a response or notification of the client asks for nothing
         let method = message.get("method").and_then(Value::as_str)?;
         message.get("id")?;

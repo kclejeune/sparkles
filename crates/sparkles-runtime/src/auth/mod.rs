@@ -59,7 +59,7 @@ pub use routes::insufficient_scope;
 pub use routes::mcp_authentication_required;
 #[cfg(feature = "auth")]
 pub use routes::protected_resource;
-pub use routes::{AuthReport, Denied, dataset_denial, forbidden, middleware};
+pub use routes::{AuthReport, Denied, McpEndpointMounted, dataset_denial, forbidden, middleware};
 pub use routes::{Need, need};
 
 #[cfg(feature = "auth")]

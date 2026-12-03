@@ -678,15 +678,14 @@ pub type ScratchExpiringHook =
     fn(&Arc<AppState>, &str, chrono::DateTime<chrono::Utc>) -> Option<crate::notify::Raised>;
 
 /// Plain function-pointer hooks installed per [`AppState`] instance by `sparkles-mcp` so
-/// core runtime observability, branch handlers, notifications, and OAuth discovery can
-/// invoke MCP/GraphRAG/Ingest callbacks without creating a cyclic dependency or global state.
+/// core runtime observability, branch handlers, and notifications can invoke
+/// MCP/GraphRAG/Ingest callbacks without creating a cyclic dependency or global state.
 #[derive(Clone, Copy, Default)]
 pub struct McpHooks {
     pub render_metrics: Option<fn(&AppState, &mut String)>,
     pub memory_review_json: Option<fn(&AppState) -> serde_json::Value>,
     pub on_branch_change: Option<fn(&Arc<AppState>, &str)>,
     pub scratch_expiring: Option<ScratchExpiringHook>,
-    pub mcp_mounted: Option<fn(&AppState) -> bool>,
 }
 
 impl AppState {
@@ -707,9 +706,6 @@ impl AppState {
         }
         if hooks.scratch_expiring.is_some() {
             slot.scratch_expiring = hooks.scratch_expiring;
-        }
-        if hooks.mcp_mounted.is_some() {
-            slot.mcp_mounted = hooks.mcp_mounted;
         }
     }
 

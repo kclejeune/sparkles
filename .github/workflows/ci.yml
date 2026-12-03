@@ -623,13 +623,15 @@ jobs:
         if: ${{ always() && env.CI_WORKSPACE_LINK != '' }}
         run: sudo rm -f "$CI_WORKSPACE_LINK" || true
 
-  # The server's unit and integration tests with the default features off and one feature
-  # set on (scripts/test-features.sh, mise run test:features). The archive above builds
-  # the default features only, so a test that assumes a feature's routes, or their absence,
-  # would pass there and fail here. Each set compiles the whole server crate again, so the
-  # sets are separate manual compatibility jobs that restore the test build's cache. Ordinary pushes and
-  # pull requests validate the default server. A new set goes in the script's default
-  # list and in this matrix.
+  # The split server crates' unit and integration tests (`sparkles-openapi`, `sparkles-lsp`,
+  # `sparkles-runtime`, `sparkles-server`, and `sparkles-mcp` when MCP features are active)
+  # with default features off and one feature set on (scripts/test-features.sh,
+  # mise run test:features). The archive above builds the default features only, so a test
+  # that assumes a feature's routes, or their absence, would pass there and fail here. Each
+  # set recompiles the selected server-layer crates under its own feature combination, so
+  # the sets are separate manual compatibility jobs that restore the test build's cache.
+  # Ordinary pushes and pull requests validate the default server. A new set goes in the
+  # script's default list and in this matrix.
   features:
     name: Features (${{ matrix.set }})
     needs: changes

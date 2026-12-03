@@ -1418,6 +1418,12 @@ pub fn authentication_required(st: &AppState, p: &Principal, headers: &HeaderMap
     authentication_required_with(st, p, headers, "")
 }
 
+/// Request extension attached by the router indicating whether that router composition
+/// mounted `/$/mcp`. Derived from router assembly rather than [`AppState`] so a core-only
+/// router sharing the same state with an MCP-enabled router never advertises `/$/mcp`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct McpEndpointMounted(pub bool);
+
 /// [`authentication_required`] at `/$/mcp`: when the endpoint is an OAuth protected
 /// resource, the `Bearer` challenge names its metadata and the scope to ask for
 /// (RFC 9728 §5.1).
@@ -1427,7 +1433,7 @@ pub fn mcp_authentication_required(st: &AppState, p: &Principal, headers: &Heade
     let params = st
         .auth
         .as_ref()
-        .and_then(|a| protected_resource(st, &a.policy()))
+        .and_then(|a| protected_resource(&a.policy(), true))
         .map(|(public, _)| super::oauth::bearer_params(&public, true))
         .unwrap_or_default();
     #[cfg(not(feature = "auth"))]
@@ -1466,22 +1472,15 @@ fn authentication_required_with(
 }
 
 /// `server.public_url` and the OIDC issuer when `/$/mcp` is an OAuth protected
-/// resource: the endpoint is mounted (`serve --mcp`) and the policy has an `[oidc]`
-/// provider, which requires `server.public_url`. The URLs built from it never come from
-/// forwarded headers.
+/// resource on the router serving the request: `/$/mcp` must be mounted on that router
+/// (`mcp_mounted`) and the policy must have an `[oidc]` provider, which requires
+/// `server.public_url`. The URLs built from it never come from forwarded headers.
 #[cfg(feature = "auth")]
 pub fn protected_resource(
-    st: &AppState,
     policy: &super::policy::Policy,
+    mcp_mounted: bool,
 ) -> Option<(String, String)> {
-    #[cfg(feature = "mcp")]
-    let mounted = st.mcp_hooks().mcp_mounted.is_some_and(|f| f(st));
-    #[cfg(not(feature = "mcp"))]
-    let mounted = {
-        let _ = st;
-        false
-    };
-    if !mounted {
+    if !mcp_mounted {
         return None;
     }
     Some((
@@ -1711,8 +1710,12 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
         let basic = policy.has_users();
         // at `/$/mcp` as an OAuth protected resource, the resource identifier is an
         // accepted audience, and a 401 names the metadata
-        let oauth_public = (route == super::oauth::MCP_PATH)
-            .then(|| protected_resource(st, &policy))
+        let mcp_mounted = req
+            .extensions()
+            .get::<McpEndpointMounted>()
+            .is_some_and(|m| m.0);
+        let oauth_public = (mcp_mounted && route == super::oauth::MCP_PATH)
+            .then(|| protected_resource(&policy, mcp_mounted))
             .flatten()
             .map(|(public, _)| public);
         let resource = oauth_public.as_deref().map(super::oauth::resource);

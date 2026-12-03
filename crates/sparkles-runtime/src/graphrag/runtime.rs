@@ -229,12 +229,6 @@ impl Runtime {
             .unwrap_or_default()
     }
 
-    /// Overwrite an in-memory dataset's build state directly (tests).
-    #[doc(hidden)]
-    pub fn set_state(&self, dataset_id: uuid::Uuid, s: super::state::BuildState) {
-        self.states.lock().insert(dataset_id, s);
-    }
-
     /// Save an in-memory dataset's build state only while `ds` is still the live
     /// registered dataset instance under `ds.name`.
     pub fn set_state_if_live(
@@ -605,5 +599,60 @@ impl Runtime {
         for k in gone {
             self.detach_if_not_live_owner(&k, &is_live);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::state::{BuildRecord, BuildState};
+    use crate::state::{AppState, DbType};
+    use std::time::Duration;
+
+    fn sample_state(source_commit: u64) -> BuildState {
+        BuildState {
+            last_build: Some(BuildRecord {
+                source_commit,
+                branch: "main".into(),
+                finished_at: "2026-01-01T00:00:00Z".into(),
+                communities: Vec::new(),
+                pending: Vec::new(),
+                tokens: 0,
+                reports_graph: String::new(),
+                footprint: String::new(),
+                policy: None,
+                pairs: Vec::new(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn set_state_if_live_requires_registered_owner() {
+        let st = AppState::standalone(
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+        );
+        let rt = super::Runtime::default();
+        let ds = st.create("gr_live", DbType::Mem).unwrap();
+        let ds_id = ds.store.dataset_id();
+
+        rt.set_state_if_live(&st, &ds, sample_state(42));
+        assert_eq!(
+            rt.state(ds_id).last_build.map(|b| b.source_commit),
+            Some(42)
+        );
+
+        // After deletion, the old handle is no longer the registered owner and cannot
+        // overwrite or insert build state into the runtime.
+        st.delete("gr_live").unwrap();
+        rt.set_state_if_live(&st, &ds, sample_state(99));
+        assert_eq!(
+            rt.state(ds_id).last_build.map(|b| b.source_commit),
+            Some(42)
+        );
+
+        rt.forget("gr_live", Some(ds_id));
+        rt.set_state_if_live(&st, &ds, sample_state(99));
+        assert!(rt.state(ds_id).last_build.is_none());
     }
 }

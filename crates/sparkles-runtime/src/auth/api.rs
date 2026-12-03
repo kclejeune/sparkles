@@ -230,18 +230,22 @@ pub fn proxy_host_warning(st: &AppState, public_hosts: bool) -> Option<String> {
 
 /// The `/$/whoami` and `/$/auth/*` routes (without auth, `/$/auth/config` says so and
 /// the other `/$/auth/*` routes do not exist).
-pub fn routes() -> axum::Router<Arc<AppState>> {
+///
+/// `mcp_mounted` records whether the router being assembled actually mounts `/$/mcp`;
+/// OAuth protected-resource discovery derives from this router-level flag rather than
+/// shared [`AppState`] so a core-only router never advertises an absent MCP route.
+pub fn routes(mcp_mounted: bool) -> axum::Router<Arc<AppState>> {
     use axum::routing::get;
     let r = axum::Router::new()
         .route("/$/whoami", get(whoami))
         // RFC 9728 metadata of `/$/mcp`, in every build (`404` unless it applies)
         .route(
             "/.well-known/oauth-protected-resource",
-            get(protected_resource_metadata),
+            get(move |st| protected_resource_metadata(st, mcp_mounted)),
         )
         .route(
             "/.well-known/oauth-protected-resource/$/mcp",
-            get(protected_resource_metadata),
+            get(move |st| protected_resource_metadata(st, mcp_mounted)),
         );
     #[cfg(feature = "auth")]
     return r.merge(super::handlers::routes());
@@ -254,16 +258,19 @@ pub fn routes() -> axum::Router<Arc<AppState>> {
 
 /// `GET /.well-known/oauth-protected-resource[/$/mcp]`: the protected-resource metadata
 /// of `/$/mcp` (RFC 9728 §3), or `404` when the endpoint is not an OAuth protected
-/// resource (no `--mcp`, no auth, or no `[oidc]` provider).
-async fn protected_resource_metadata(State(st): State<Arc<AppState>>) -> axum::response::Response {
+/// resource (no `--mcp` mounted on this router, no auth, or no `[oidc]` provider).
+async fn protected_resource_metadata(
+    State(st): State<Arc<AppState>>,
+    mcp_mounted: bool,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
     #[cfg(feature = "auth")]
     if let Some(a) = &st.auth
-        && let Some((public, issuer)) = super::protected_resource(&st, &a.policy())
+        && let Some((public, issuer)) = super::protected_resource(&a.policy(), mcp_mounted)
     {
         return axum::Json(super::oauth::metadata(&public, &issuer)).into_response();
     }
-    let _ = &st;
+    let _ = (&st, mcp_mounted);
     super::routes::json_error(
         axum::http::StatusCode::NOT_FOUND,
         "no OAuth protected resource here: /$/mcp is one only on a server with --mcp, an auth \

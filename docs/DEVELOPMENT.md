@@ -1354,23 +1354,26 @@ manual **compatibility-features** input.
 |---|---|
 | Checks | Formatting of the Rust, UI, JavaScript and shell sources, shellcheck, the cited doc paths, the benchmark scripts' tests, the license notices, the generated TypeScript client against `docs/openapi.json`, the API compatibility inventory and checker fixtures, and the UI's build, type check and unit tests. It compiles small tooling fixtures and leaves the workspace crates unbuilt. |
 | Clippy | Clippy with warnings as errors on the workspace, on the formatter's wasm32 build and on the three binding crates with and without their default features. |
-| Build tests | The job builds the server's unit tests alone, then `mbx nextest archive` builds every other test binary once and uploads three artifacts. These are the whole archive, a small archive of the binaries in `HEAVY_1` and `HEAVY_2`, and the debug server binary. `scripts/ci-free-disk.sh` removes unused preinstalled toolchains from GitHub's runner when it has less than 60 GiB free and reports the least free disk the job reached. |
+| Build tests | The job builds the workspace's library `cfg(test)` targets (and the ordinary libraries they link, including `sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime` and `sparkles-mcp`) with `mbx test --locked --workspace --lib --no-run`, then `mbx nextest archive` builds the remaining integration-test targets and the debug `sparkles` binary once and uploads three artifacts. These are the whole archive, a small archive of the binaries in `HEAVY_1` and `HEAVY_2`, and the debug server binary. `scripts/ci-free-disk.sh` removes unused preinstalled toolchains from GitHub's runner when it has less than 60 GiB free and reports the least free disk the job reached. |
 | Doctests | The workspace's doctests, which nextest does not run. They build in parallel with the test archive, so the test jobs do not wait for them. |
 | Test | Two heavy shards run the binaries with the slowest tests from the small archive. The `timing` shard runs the `timing` group of `.config/nextest.toml`, which needs a machine to itself. Eight more shards split the other tests by count, and the `SPARKLES_TEST_SLICES` variable changes how many. |
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
-| Features | A manual run with **compatibility-features** checked runs six jobs through `scripts/test-features.sh`, with the default features off and one feature set each. They build apart from the archive and restore the test build's cache. |
+| Features | A manual run with **compatibility-features** checked runs six jobs through `scripts/test-features.sh`, compiling and testing the split server crates (`sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-server` and, when MCP features are selected, `sparkles-mcp`) with the default features off and one feature set each. They build apart from the archive and restore the test build's cache. |
 
-The Build tests job compiles the server's non-test library (linked by the thin `sparkles`
-binary) and its `cfg(test)` library unit tests in single compiler processes of about 7 GiB
-and 11 GiB on four CPUs. Built together they leave a 16 GB runner unresponsive, so the job
-builds the workspace's library unit tests first with
-`mbx test --locked --workspace --lib --no-run`. The archive commands that follow select
-the same packages, features and profile, so they find those tests fresh and the second
-large compile starts after the first has ended. The job adds only 2 GiB of swap, where the
-Doctests job adds 16 GiB, because a large swap lets overlapping compiles thrash for the
-whole job limit instead of ending in an out-of-memory kill with a log. GitHub's image may
-enable swap of its own, so the step prints the runner's memory and swap to record
-the total.
+The Build tests job builds the workspace's library unit tests first with
+`mbx test --locked --workspace --lib --no-run` and then archives the remaining test targets
+with `mbx nextest archive`. Splitting the server into `sparkles-openapi`, `sparkles-lsp`,
+`sparkles-runtime`, `sparkles-mcp` and `sparkles-server` broke up the old monolithic server
+compilation, though the `--lib` pass still compiles ordinary upstream libraries alongside
+library `cfg(test)` harnesses (so `sparkles-runtime` and `sparkles-mcp` compiles can
+overlap). The archive commands that follow select the same packages, features and profile,
+reusing those compiled library targets while building the integration-test targets and the
+thin `sparkles` binary. The job adds only 2 GiB of swap, where the Doctests job adds
+16 GiB, because a large swap lets overlapping compiles thrash for the whole job limit
+instead of ending in an out-of-memory kill with a log. GitHub's image may enable swap of
+its own, so the step prints the runner's memory and swap to record the total, and
+`scripts/ci-memory.sh` tracks RSS across the split graph to guide job-limit or staging
+adjustments.
 
 `scripts/ci-swap.sh` adds the swap as a file in the root file system. Some of GitHub's
 Linux VMs mount the root on a device-mapper snapshot, so wherever the root is on device

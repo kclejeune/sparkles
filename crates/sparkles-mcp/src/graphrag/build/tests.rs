@@ -2228,7 +2228,9 @@ async fn circuit_refresh_stale_tick_does_not_clobber_or_detach_newer_circuit() {
                 if let Some(b) = cur_state.last_build.as_mut() {
                     b.source_commit = new_head;
                 }
-                st_hook.graphrag.set_state(ds_id, cur_state);
+                st_hook
+                    .graphrag
+                    .set_state_if_live(&st_hook, &ds_hook, cur_state);
                 after_build(&st_hook, &ds_hook, new_head);
             }
         });
@@ -2257,7 +2259,7 @@ async fn circuit_refresh_stale_tick_does_not_clobber_or_detach_newer_circuit() {
         // first build's circuit published concurrently.
         let saved_state = state_of(&f.st, &ds).unwrap();
         f.st.graphrag
-            .set_state(ds.store.dataset_id(), Default::default());
+            .set_state_if_live(&f.st, &ds, Default::default());
         f.st.graphrag.detach_circuit("org");
         let mut w_nobuild: HashMap<String, Watch> = HashMap::new();
         tick_once(&f.st, &mut w_nobuild, now + Duration::from_secs(4));
@@ -2277,7 +2279,7 @@ async fn circuit_refresh_stale_tick_does_not_clobber_or_detach_newer_circuit() {
                 fired = true;
                 st_hook
                     .graphrag
-                    .set_state(ds_hook.store.dataset_id(), saved_state.clone());
+                    .set_state_if_live(&st_hook, &ds_hook, saved_state.clone());
                 after_build(&st_hook, &ds_hook, source_commit);
             }
         });
@@ -2304,7 +2306,7 @@ async fn circuit_refresh_stale_tick_does_not_clobber_or_detach_newer_circuit() {
                 store_settings(&st_hook, &ds_new, &proj_a_hook);
                 st_hook
                     .graphrag
-                    .set_state(ds_new.store.dataset_id(), saved_for_new.clone());
+                    .set_state_if_live(&st_hook, &ds_new, saved_for_new.clone());
                 after_build(&st_hook, &ds_new, 0);
             }
         });

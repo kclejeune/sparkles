@@ -86,7 +86,7 @@ mod http {
     pub fn router(state: std::sync::Arc<crate::state::AppState>) -> axum::Router {
         #[cfg(feature = "mcp")]
         sparkles_mcp::install_hooks(&state);
-        let extra = crate::ui::routes();
+        let extra = sparkles_runtime::http::ExtraRoutes::new(crate::ui::routes());
         #[cfg(feature = "mcp")]
         let extra = extra.merge(sparkles_mcp::routes(&state));
         sparkles_runtime::http::router_with_extra(state, extra)

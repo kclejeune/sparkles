@@ -102,6 +102,30 @@ build_selection() {
   done
 }
 
+check_no_runtime_mcp() {
+  local label=$1
+  shift
+  local tree_out
+  echo "==> verifying $label keeps sparkles-runtime/mcp off"
+  if ! tree_out=$(mbx tree --locked -p sparkles-server --no-default-features "$@" -i sparkles-runtime 2>&1); then
+    printf '%s\n' "$tree_out"
+    echo "ERROR: mbx tree failed while checking $label"
+    return 1
+  fi
+  if [[ "$tree_out" == *'sparkles-runtime feature "mcp"'* ]]; then
+    printf '%s\n' "$tree_out"
+    echo "ERROR: $label unexpectedly enabled sparkles-runtime/mcp"
+    return 1
+  fi
+}
+
+verify_minimal_none() {
+  echo "==> mbx check --locked -p sparkles-server --no-default-features --bin sparkles"
+  mbx check --locked -p sparkles-server --no-default-features --bin sparkles || return 1
+  check_no_runtime_mcp "minimal sparkles-server binary graph" -e features,no-dev || return 1
+  check_no_runtime_mcp "minimal sparkles-server dev-inclusive graph" -e features || return 1
+}
+
 results=()
 failed=0
 for s in "${sets[@]}"; do
@@ -118,18 +142,12 @@ for s in "${sets[@]}"; do
   start=$SECONDS
   status=pass
 
-  # For `none`, first verify the minimal binary graph independently of dev-dependencies
-  # so a server dev-dependency cannot hide missing direct deps or silently enable `mcp`.
+  # For `none`, verify the minimal binary build and both normal and dev-inclusive feature
+  # graphs so a missing direct dependency or dev-dep MCP leak fails this cell explicitly.
   if [ "$s" = none ]; then
-    {
-      echo "==> mbx check --locked -p sparkles-server --no-default-features --bin sparkles"
-      mbx check --locked -p sparkles-server --no-default-features --bin sparkles
-      echo "==> verifying minimal binary graph keeps sparkles-runtime/mcp off"
-      if mbx tree --locked -p sparkles-server --no-default-features -e features,no-dev -i sparkles-runtime | grep -q 'sparkles-runtime feature "mcp"'; then
-        echo "ERROR: minimal sparkles-server binary graph unexpectedly enabled sparkles-runtime/mcp"
-        exit 1
-      fi
-    } 2>&1 | tee "$log" >&2 || status=FAIL
+    if ! verify_minimal_none 2>&1 | tee "$log" >&2; then
+      status=FAIL
+    fi
   else
     : > "$log"
   fi

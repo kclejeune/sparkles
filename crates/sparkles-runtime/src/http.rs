@@ -141,11 +141,39 @@ pub use sparkles::reasoning::INFERRED_GRAPH;
 
 type St = State<Arc<AppState>>;
 
-pub fn router(state: Arc<AppState>) -> Router {
-    router_with_extra(state, Router::new())
+/// Additional routes merged into the core runtime router during server assembly.
+#[derive(Default)]
+pub struct ExtraRoutes {
+    pub router: Router<Arc<AppState>>,
+    /// True only when this router composition mounts the `/$/mcp` endpoint.
+    /// OAuth protected-resource discovery (`/.well-known/oauth-protected-resource*`)
+    /// derives from this router-level flag rather than shared [`AppState`] so a
+    /// core-only router sharing the same state never advertises an absent MCP route.
+    pub mcp_mounted: bool,
 }
 
-pub fn router_with_extra(state: Arc<AppState>, extra: Router<Arc<AppState>>) -> Router {
+impl ExtraRoutes {
+    pub fn new(router: Router<Arc<AppState>>) -> Self {
+        Self {
+            router,
+            mcp_mounted: false,
+        }
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            router: self.router.merge(other.router),
+            mcp_mounted: self.mcp_mounted || other.mcp_mounted,
+        }
+    }
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    router_with_extra(state, ExtraRoutes::default())
+}
+
+pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
+    let mcp_mounted = extra.mcp_mounted;
     #[cfg_attr(not(feature = "fmt"), allow(unused_mut))]
     let mut exposed = vec![
         header::HeaderName::from_static(SPARKLES_COMMIT),
@@ -191,7 +219,7 @@ pub fn router_with_extra(state: Arc<AppState>, extra: Router<Arc<AppState>>) -> 
         .route("/$/ping", get(ping).post(ping))
         .route("/$/openapi.json", get(crate::openapi::serve_json))
         .route("/$/openapi.yaml", get(crate::openapi::serve_yaml))
-        .merge(crate::auth::routes())
+        .merge(crate::auth::routes(mcp_mounted))
         .route("/$/server", get(server_info).post(server_info))
         .route("/$/server/memory", get(server_memory))
         .route("/$/metrics", get(crate::obs::metrics_endpoint))
@@ -496,7 +524,7 @@ pub fn router_with_extra(state: Arc<AppState>, extra: Router<Arc<AppState>>) -> 
     #[cfg(feature = "fmt")]
     let app = app.merge(format::routes(&state));
     // extension routes supplied by the caller (web UI, MCP, Ask, Explain, Ingest, GraphRAG)
-    let app = app.merge(extra);
+    let app = app.merge(extra.router);
     let app = app
         // replication fencing, minCommit wait and Sparkles-Replication header (inside auth
         // so hidden datasets stay 404)
@@ -546,6 +574,9 @@ pub fn router_with_extra(state: Arc<AppState>, extra: Router<Arc<AppState>>) -> 
             state.clone(),
             crate::auth::middleware,
         ))
+        .layer(axum::Extension(crate::auth::McpEndpointMounted(
+            mcp_mounted,
+        )))
         // outside the auth layer: names the client, and charges its failed credential checks
         // to it (an address that failed too often has its password checks refused)
         .layer(axum::middleware::from_fn_with_state(
