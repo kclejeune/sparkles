@@ -19,6 +19,7 @@ pub mod cursor;
 mod demand;
 pub mod depth;
 pub mod describe;
+mod distinct;
 pub mod enhancer;
 mod eqkey;
 pub mod exec;

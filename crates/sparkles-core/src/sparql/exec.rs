@@ -1729,7 +1729,7 @@ fn run_node<'ctx>(
                 }
             }
         }
-        Kind::Distinct => distinct_of(ctx, n, child(0, infos)?)?,
+        Kind::Distinct => super::distinct::distinct_of(ctx, n, child(0, infos)?, &mut note)?,
         Kind::PatternCount(spec) => {
             let input = if n.children.is_empty() {
                 None
@@ -3105,7 +3105,7 @@ fn apply_unary_noted(
         }
         Kind::Project(vars) => t.project(vars),
         Kind::Unpack { t: tv, parts } => unpack(ctx, t, *tv, parts, &n.vars)?,
-        Kind::Distinct => distinct_of(ctx, n, t)?,
+        Kind::Distinct => super::distinct::distinct_of(ctx, n, t, note)?,
         Kind::IndexJoin(spec) => {
             let (t, stats) = super::indexjoin::run(ctx, spec, &t, &n.vars)?;
             *note = Some(stats.note());
@@ -4818,7 +4818,7 @@ fn spilled_join(
 
 /// A VALUES leaf that holds the table `t`, with the order and the bound variables it has,
 /// for an eager operator that falls back to its cursor twin over its input tables.
-fn values_leaf(t: Table) -> Node {
+pub(super) fn values_leaf(t: Table) -> Node {
     let certain: Vec<VarId> = t
         .vars
         .iter()
@@ -8817,55 +8817,6 @@ fn order_by_rows(
         .for_each(super::exprcache::Column::drop_in_parallel);
     ctx.check_output(idx.len(), t.width())?;
     Ok(t.take_rows(&idx))
-}
-
-/// The rows of `t` that DISTINCT keeps, each value's first, in input order.
-fn distinct_rows(t: &Table) -> Vec<usize> {
-    if t.width() == 1 {
-        let mut seen = FxHashSet::default();
-        return (0..t.len())
-            .filter(|&i| seen.insert(t.cols[0][i]))
-            .collect();
-    }
-    if t.width() == 0 {
-        return (0..t.len().min(1)).collect();
-    }
-    let mut seen: FxHashSet<Vec<Id>> = FxHashSet::default();
-    (0..t.len()).filter(|&i| seen.insert(t.row(i))).collect()
-}
-
-fn distinct(t: Table) -> Table {
-    if t.width() == 0 {
-        let mut t = t;
-        t.len = t.len.min(1);
-        return t;
-    }
-    let idx = distinct_rows(&t);
-    let sorted = t.sorted.clone();
-    let mut out = t.take_rows(&idx);
-    out.sorted = sorted;
-    out
-}
-
-/// The DISTINCT `n` over `t`. A numbered DISTINCT below an ORDER BY (item 85) adds to
-/// each row it keeps the number of that row's first occurrence in its input, as the
-/// cursor's DISTINCT does, and the sort above orders ties on it.
-fn distinct_of(ctx: &Ctx, n: &Node, t: Table) -> Result<Table> {
-    if !super::demand::numbered_distinct(n) {
-        return Ok(distinct(t));
-    }
-    let number = *n.vars.last().expect("a numbered DISTINCT's number");
-    let idx = distinct_rows(&t);
-    ctx.check_output(idx.len(), t.width() + 1)?;
-    let column = idx
-        .iter()
-        .map(|&i| Id::from_i64(i as i64).ok_or_else(|| Error::invalid("too many DISTINCT rows")))
-        .collect::<Result<Vec<Id>>>()?;
-    let mut out = t.take_rows(&idx);
-    out.sorted.clear();
-    out.vars.push(number);
-    out.cols.push(column);
-    Ok(out)
 }
 
 // ------------------------------------------------------------------ group ------
