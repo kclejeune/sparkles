@@ -1142,6 +1142,16 @@ impl Val {
             Val::V(_) => None,
         }
     }
+    /// The signed 64-bit value of an inline or unboxed integer, avoiding [`Ctx::value`]
+    /// and [`Value`] construction on the hot integer arithmetic path.
+    #[inline]
+    fn inline_int(&self) -> Option<i64> {
+        match self {
+            Val::Id(id) | Val::Dec(id, _) if id.tag() == Tag::Int => Some(id.as_i64()),
+            Val::V(Value::Integer(i)) => Some(i64::from(*i)),
+            _ => None,
+        }
+    }
 }
 
 fn b(v: bool) -> Val {
@@ -1246,93 +1256,38 @@ pub fn eval(e: &Expr, row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
             if err { Err(TypeError) } else { Ok(b(false)) }
         }
         Expr::Arith(a, c, op) => {
-            let x = eval(a, row, ctx)?.value(ctx)?;
-            let y = eval(c, row, ctx)?.value(ctx)?;
-            let op = match op {
-                ArithOp::Add => NumOp::Add,
-                ArithOp::Sub => NumOp::Sub,
-                ArithOp::Mul => NumOp::Mul,
-                ArithOp::Div => NumOp::Div,
-            };
-            // date/time arithmetic
-            match (&x, &y, &op) {
-                (Value::DateTime(d), Value::DateTime(e), NumOp::Sub) => {
-                    return d
-                        .checked_sub(*e)
-                        .map(|r| Val::V(Value::DayTime(r)))
-                        .ok_or(TypeError);
-                }
-                (Value::DateTime(d), Value::DayTime(e), NumOp::Add) => {
-                    return d
-                        .checked_add_day_time_duration(*e)
-                        .map(|r| Val::V(Value::DateTime(r)))
-                        .ok_or(TypeError);
-                }
-                (Value::DateTime(d), Value::DayTime(e), NumOp::Sub) => {
-                    return d
-                        .checked_sub_day_time_duration(*e)
-                        .map(|r| Val::V(Value::DateTime(r)))
-                        .ok_or(TypeError);
-                }
-                (Value::DateTime(d), Value::YearMonth(e), NumOp::Add) => {
-                    return d
-                        .checked_add_year_month_duration(*e)
-                        .map(|r| Val::V(Value::DateTime(r)))
-                        .ok_or(TypeError);
-                }
-                (Value::DateTime(d), Value::Duration(e), NumOp::Add) => {
-                    return d
-                        .checked_add_duration(*e)
-                        .map(|r| Val::V(Value::DateTime(r)))
-                        .ok_or(TypeError);
-                }
-                (Value::DateTime(d), Value::Duration(e), NumOp::Sub) => {
-                    return d
-                        .checked_sub_duration(*e)
-                        .map(|r| Val::V(Value::DateTime(r)))
-                        .ok_or(TypeError);
-                }
-                (Value::Date(d), Value::Date(e), NumOp::Sub) => {
-                    return d
-                        .checked_sub(*e)
-                        .map(|r| Val::V(Value::DayTime(r)))
-                        .ok_or(TypeError);
-                }
-                (Value::DayTime(d), Value::DayTime(e), NumOp::Add) => {
-                    return d
-                        .checked_add(*e)
-                        .map(|r| Val::V(Value::DayTime(r)))
-                        .ok_or(TypeError);
-                }
-                (Value::DayTime(d), Value::DayTime(e), NumOp::Sub) => {
-                    return d
-                        .checked_sub(*e)
-                        .map(|r| Val::V(Value::DayTime(r)))
-                        .ok_or(TypeError);
-                }
-                (Value::YearMonth(d), Value::YearMonth(e), NumOp::Add) => {
-                    return d
-                        .checked_add(*e)
-                        .map(|r| Val::V(Value::YearMonth(r)))
-                        .ok_or(TypeError);
-                }
-                (Value::YearMonth(d), Value::YearMonth(e), NumOp::Sub) => {
-                    return d
-                        .checked_sub(*e)
-                        .map(|r| Val::V(Value::YearMonth(r)))
-                        .ok_or(TypeError);
-                }
-                // ARQ's and F&O's other operators on dates, times and durations
-                _ => {
-                    if let Some(r) = fnlib::temporal(&x, &y, &op) {
-                        return r.map(Val::V);
+            let va = eval(a, row, ctx)?;
+            if !matches!(op, ArithOp::Div)
+                && let Some(ia) = va.inline_int()
+            {
+                drop(va);
+                let vc = eval(c, row, ctx)?;
+                if let Some(ic) = vc.inline_int() {
+                    let r = match op {
+                        ArithOp::Add => ia.checked_add(ic),
+                        ArithOp::Sub => ia.checked_sub(ic),
+                        ArithOp::Mul => ia.checked_mul(ic),
+                        ArithOp::Div => unreachable!(),
+                    };
+                    if let Some(id) = r.and_then(Id::from_i64) {
+                        return Ok(Val::Id(id));
                     }
                 }
+                let y = vc.value(ctx)?;
+                return arith_values(op, &Value::Integer(ia.into()), &y);
             }
-            arith(op, &x, &y).map(Val::V)
+            let x = va.value(ctx)?;
+            let y = eval(c, row, ctx)?.value(ctx)?;
+            arith_values(op, &x, &y)
         }
         Expr::Neg(a) => {
-            let x = eval(a, row, ctx)?.value(ctx)?;
+            let va = eval(a, row, ctx)?;
+            if let Some(i) = va.inline_int()
+                && let Some(id) = i.checked_neg().and_then(Id::from_i64)
+            {
+                return Ok(Val::Id(id));
+            }
+            let x = va.value(ctx)?;
             Ok(Val::V(match Num::of(&x)? {
                 Num::Integer(i) => i.checked_neg().map(Value::Integer).unwrap_or_else(|| {
                     Value::from_bigint(super::bignum::BigInt::from_i64(i64::from(i)).negated())
@@ -1625,13 +1580,122 @@ fn round_half_up_double(d: f64) -> f64 {
     (d + 0.5).floor()
 }
 
+fn arith_values(op: &ArithOp, x: &Value, y: &Value) -> EvalResult<Val> {
+    let op = match op {
+        ArithOp::Add => NumOp::Add,
+        ArithOp::Sub => NumOp::Sub,
+        ArithOp::Mul => NumOp::Mul,
+        ArithOp::Div => NumOp::Div,
+    };
+    // date/time arithmetic
+    match (x, y, &op) {
+        (Value::DateTime(d), Value::DateTime(e), NumOp::Sub) => {
+            return d
+                .checked_sub(*e)
+                .map(|r| Val::V(Value::DayTime(r)))
+                .ok_or(TypeError);
+        }
+        (Value::DateTime(d), Value::DayTime(e), NumOp::Add) => {
+            return d
+                .checked_add_day_time_duration(*e)
+                .map(|r| Val::V(Value::DateTime(r)))
+                .ok_or(TypeError);
+        }
+        (Value::DateTime(d), Value::DayTime(e), NumOp::Sub) => {
+            return d
+                .checked_sub_day_time_duration(*e)
+                .map(|r| Val::V(Value::DateTime(r)))
+                .ok_or(TypeError);
+        }
+        (Value::DateTime(d), Value::YearMonth(e), NumOp::Add) => {
+            return d
+                .checked_add_year_month_duration(*e)
+                .map(|r| Val::V(Value::DateTime(r)))
+                .ok_or(TypeError);
+        }
+        (Value::DateTime(d), Value::Duration(e), NumOp::Add) => {
+            return d
+                .checked_add_duration(*e)
+                .map(|r| Val::V(Value::DateTime(r)))
+                .ok_or(TypeError);
+        }
+        (Value::DateTime(d), Value::Duration(e), NumOp::Sub) => {
+            return d
+                .checked_sub_duration(*e)
+                .map(|r| Val::V(Value::DateTime(r)))
+                .ok_or(TypeError);
+        }
+        (Value::Date(d), Value::Date(e), NumOp::Sub) => {
+            return d
+                .checked_sub(*e)
+                .map(|r| Val::V(Value::DayTime(r)))
+                .ok_or(TypeError);
+        }
+        (Value::DayTime(d), Value::DayTime(e), NumOp::Add) => {
+            return d
+                .checked_add(*e)
+                .map(|r| Val::V(Value::DayTime(r)))
+                .ok_or(TypeError);
+        }
+        (Value::DayTime(d), Value::DayTime(e), NumOp::Sub) => {
+            return d
+                .checked_sub(*e)
+                .map(|r| Val::V(Value::DayTime(r)))
+                .ok_or(TypeError);
+        }
+        (Value::YearMonth(d), Value::YearMonth(e), NumOp::Add) => {
+            return d
+                .checked_add(*e)
+                .map(|r| Val::V(Value::YearMonth(r)))
+                .ok_or(TypeError);
+        }
+        (Value::YearMonth(d), Value::YearMonth(e), NumOp::Sub) => {
+            return d
+                .checked_sub(*e)
+                .map(|r| Val::V(Value::YearMonth(r)))
+                .ok_or(TypeError);
+        }
+        // ARQ's and F&O's other operators on dates, times and durations
+        _ => {
+            if let Some(r) = fnlib::temporal(x, y, &op) {
+                return r.map(Val::V);
+            }
+        }
+    }
+    arith(op, x, y).map(Val::V)
+}
+
 fn call(f: &Func, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
     match f {
+        Func::Builtin(Function::Abs) if args.len() == 1 => {
+            let va = eval(&args[0], row, ctx)?;
+            if let Some(i) = va.inline_int()
+                && let Some(id) = i.checked_abs().and_then(Id::from_i64)
+            {
+                return Ok(Val::Id(id));
+            }
+            builtin_abs(&va.value(ctx)?)
+        }
         Func::Builtin(f) => builtin(f, args, row, ctx),
         Func::Cast(dt) => cast(dt, arg(args, 0, row, ctx)?.into_owned(), ctx),
         Func::Ext(iri) => extension(iri, args, row, ctx),
         Func::Registered(descriptor) => registered(descriptor, args, row, ctx),
     }
+}
+
+fn builtin_abs(v: &Value) -> EvalResult<Val> {
+    Ok(Val::V(match Num::of(v)? {
+        Num::Integer(i) => i.checked_abs().map(Value::Integer).unwrap_or_else(|| {
+            Value::from_bigint(super::bignum::BigInt::from_i64(i64::from(i)).abs())
+        }),
+        Num::BigInteger(i) => Value::from_bigint(i.abs()),
+        Num::Decimal(d) => d.checked_abs().map(Value::Decimal).unwrap_or_else(|| {
+            Value::from_bigdec(super::bignum::BigDec::from_oxs_decimal(d).abs())
+        }),
+        Num::BigDecimal(d) => Value::from_bigdec(d.abs()),
+        Num::Float(f) => Value::Float(f.abs()),
+        Num::Double(d) => Value::Double(d.abs()),
+    }))
 }
 
 fn registered(
@@ -1801,18 +1865,7 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
             }
         }
         F::Rand => Val::V(Value::Double(rand::random::<f64>().into())),
-        F::Abs => Val::V(match Num::of(&*a0()?)? {
-            Num::Integer(i) => i.checked_abs().map(Value::Integer).unwrap_or_else(|| {
-                Value::from_bigint(super::bignum::BigInt::from_i64(i64::from(i)).abs())
-            }),
-            Num::BigInteger(i) => Value::from_bigint(i.abs()),
-            Num::Decimal(d) => d.checked_abs().map(Value::Decimal).unwrap_or_else(|| {
-                Value::from_bigdec(super::bignum::BigDec::from_oxs_decimal(d).abs())
-            }),
-            Num::BigDecimal(d) => Value::from_bigdec(d.abs()),
-            Num::Float(f) => Value::Float(f.abs()),
-            Num::Double(d) => Value::Double(d.abs()),
-        }),
+        F::Abs => builtin_abs(a0()?.as_ref())?,
         F::Ceil => Val::V(match Num::of(&*a0()?)? {
             Num::Integer(i) => Value::Integer(i),
             Num::BigInteger(i) => Value::from_bigint(i.clone()),
@@ -3112,5 +3165,100 @@ mod exists_admission_tests {
         });
         assert!(largest < new, "rehash allocated {largest} bytes");
         assert_eq!(ctx.live_bytes(), 0);
+    }
+
+    #[test]
+    fn inline_integer_arith_neg_and_abs_handle_boundaries_and_overflow() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let v = ctx.var("v");
+        let max_inline = (1i64 << 59) - 1;
+        let min_inline = -(1i64 << 59);
+        let mut t = crate::sparql::Table::new(vec![v]);
+        t.cols[0] = vec![
+            Id::from_i64(42).unwrap(),
+            Id::from_i64(-42).unwrap(),
+            Id::from_i64(max_inline).unwrap(),
+            Id::from_i64(min_inline).unwrap(),
+        ];
+        t.len = 4;
+        let map = t.var_map(ctx.nvars());
+        let eval_row = |expr: &Expr, i: usize| -> Value {
+            let row = Row {
+                table: &t,
+                i,
+                map: &map,
+                dec: None,
+                exists: None,
+            };
+            let id = eval(expr, &row, &ctx).unwrap().into_id(&ctx);
+            ctx.value(id).unwrap()
+        };
+
+        // ABS(?v - 100000) stays inline for ordinary values and overflows cleanly past 60 bits
+        let sub_abs = Expr::Call(
+            Func::Builtin(Function::Abs),
+            vec![Expr::Arith(
+                Box::new(Expr::Var(v)),
+                Box::new(Expr::Const(Id::from_i64(100_000).unwrap())),
+                ArithOp::Sub,
+            )],
+        );
+        assert_eq!(
+            eval_row(&sub_abs, 0).to_term(),
+            Value::Integer(99_958.into()).to_term()
+        );
+        assert_eq!(
+            eval_row(&sub_abs, 1).to_term(),
+            Value::Integer(100_042.into()).to_term()
+        );
+        assert_eq!(
+            eval_row(&sub_abs, 3).to_term(),
+            Value::Integer((1i64 << 59).checked_add(100_000).unwrap().into()).to_term()
+        );
+
+        // Negation and ABS at min_inline overflow 60-bit inline Id and fall back to interned Integer
+        let neg = Expr::Neg(Box::new(Expr::Var(v)));
+        let abs = Expr::Call(Func::Builtin(Function::Abs), vec![Expr::Var(v)]);
+        assert_eq!(
+            eval_row(&neg, 0).to_term(),
+            Value::Integer((-42).into()).to_term()
+        );
+        assert_eq!(
+            eval_row(&neg, 3).to_term(),
+            Value::Integer((1i64 << 59).into()).to_term()
+        );
+        assert_eq!(
+            eval_row(&abs, 3).to_term(),
+            Value::Integer((1i64 << 59).into()).to_term()
+        );
+
+        // Addition/multiplication overflow past 60-bit and 64-bit bounds falls back to BigInt
+        let add1 = Expr::Arith(
+            Box::new(Expr::Var(v)),
+            Box::new(Expr::Const(Id::from_i64(1).unwrap())),
+            ArithOp::Add,
+        );
+        assert_eq!(
+            eval_row(&add1, 2).to_term(),
+            Value::Integer((1i64 << 59).into()).to_term()
+        );
+        let mul_big = Expr::Arith(Box::new(Expr::Var(v)), Box::new(Expr::Var(v)), ArithOp::Mul);
+        let expected_sq = (max_inline as i128 * max_inline as i128).to_string();
+        assert_eq!(
+            eval_row(&mul_big, 2).to_term(),
+            Term::Literal(oxrdf::Literal::new_typed_literal(
+                expected_sq,
+                oxrdf::vocab::xsd::INTEGER
+            ))
+        );
+
+        // Division still promotes integer / integer -> decimal
+        let div2 = Expr::Arith(
+            Box::new(Expr::Var(v)),
+            Box::new(Expr::Const(Id::from_i64(4).unwrap())),
+            ArithOp::Div,
+        );
+        assert!(matches!(eval_row(&div2, 0), Value::Decimal(_)));
     }
 }

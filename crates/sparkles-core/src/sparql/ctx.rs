@@ -3867,13 +3867,30 @@ impl Ctx {
         }
     }
 
-    pub fn intern_value(&self, v: &Value) -> Id {
-        match self.try_intern_value(v) {
+    #[inline(never)]
+    fn intern_value_slow(&self, v: &Value) -> Id {
+        match self.try_intern_term(&v.to_term()) {
             Ok(id) => id,
             Err(error) => {
                 self.fail_memory(&error);
                 Id::UNDEF
             }
+        }
+    }
+
+    #[inline]
+    pub fn intern_value(&self, v: &Value) -> Id {
+        match v {
+            Value::Bool(b) => Id::from_bool(*b),
+            Value::Integer(i) => match Id::from_i64(i64::from(*i)) {
+                Some(id) => id,
+                None => self.intern_value_slow(v),
+            },
+            Value::Decimal(d) => match id::pack_decimal(*d) {
+                Some(p) => Id::new(Tag::Decimal, p),
+                None => self.intern_value_slow(v),
+            },
+            _ => self.intern_value_slow(v),
         }
     }
 
