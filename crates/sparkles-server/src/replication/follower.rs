@@ -1292,7 +1292,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             && *fh.paused.lock()
                             && !*fh.stopped.lock()
                         {
-                            fh.note_contact(local_head, remote_head);
+                            fh.note_paused_observation(local_head, remote_head);
                         }
                     }
                 }

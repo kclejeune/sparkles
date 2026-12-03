@@ -191,13 +191,41 @@ impl FollowerHandle {
     }
 
     /// Record verified primary contact with a validated `primary_head` and update
-    /// `CLOCK_BOOTTIME`-based lag tracking coherently (P2-2).
+    /// `CLOCK_BOOTTIME`-based lag tracking coherently (P2-2). Preserves the greatest
+    /// validated `primary_head` on this follower handle so stale same-lineage responses
+    /// cannot lower observed lag.
     pub fn note_contact(&self, applied: u64, primary_head: u64) {
         let now = boottime_ms();
+        let mut head = self.primary_head.lock();
+        let effective = head.map_or(primary_head, |prev| prev.max(primary_head));
+        *head = Some(effective);
         *self.last_contact_boottime_ms.lock() = Some(now);
-        *self.primary_head.lock() = Some(primary_head);
         let mut lag_since = self.lag_since_boottime_ms.lock();
-        if primary_head > applied {
+        if effective > applied {
+            lag_since.get_or_insert(now);
+        } else {
+            *lag_since = None;
+        }
+    }
+
+    /// Record a validated same-lineage status observation while paused.
+    ///
+    /// Ignores any response whose `remote_head` is strictly below previously validated
+    /// `primary_head` evidence so a stale status probe while paused can neither erase
+    /// existing lag nor refresh `last_contact_boottime_ms` across a pause/resume cycle.
+    pub fn note_paused_observation(&self, applied: u64, remote_head: u64) {
+        let now = boottime_ms();
+        let mut head = self.primary_head.lock();
+        if let Some(prev) = *head
+            && remote_head < prev
+        {
+            return;
+        }
+        let effective = head.map_or(remote_head, |prev| prev.max(remote_head));
+        *head = Some(effective);
+        *self.last_contact_boottime_ms.lock() = Some(now);
+        let mut lag_since = self.lag_since_boottime_ms.lock();
+        if effective > applied {
             lag_since.get_or_insert(now);
         } else {
             *lag_since = None;
@@ -482,6 +510,9 @@ pub struct DatasetReplicationReadiness {
 #[cfg(test)]
 pub(crate) type CaptureBuildHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[cfg(test)]
+pub(crate) type CommitsBeforeCacheHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
 /// Process-wide replication coordinator mounted on [`AppState`].
 pub struct ReplicationManager {
     pub config: ArcSwap<ReplicationConfig>,
@@ -500,6 +531,8 @@ pub struct ReplicationManager {
     auth_policy_digest: ArcSwap<String>,
     #[cfg(test)]
     pub(crate) capture_build_hook: Mutex<Option<CaptureBuildHook>>,
+    #[cfg(test)]
+    pub(crate) commits_before_cache_hook: Mutex<Option<CommitsBeforeCacheHook>>,
 }
 
 impl ReplicationManager {
@@ -518,6 +551,8 @@ impl ReplicationManager {
             auth_policy_digest: ArcSwap::from_pointee(String::new()),
             #[cfg(test)]
             capture_build_hook: Mutex::new(None),
+            #[cfg(test)]
+            commits_before_cache_hook: Mutex::new(None),
         })
     }
 
@@ -526,6 +561,14 @@ impl ReplicationManager {
         let hook = self.capture_build_hook.lock().clone();
         if let Some(h) = hook {
             h(capture_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_commits_before_cache_hook(&self, ds: &str, seq: u64) {
+        let hook = self.commits_before_cache_hook.lock().clone();
+        if let Some(h) = hook {
+            h(ds, seq);
         }
     }
 

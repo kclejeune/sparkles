@@ -173,20 +173,47 @@ pub fn collect_followed_settings(
 /// state and persisted anchors — never trusting caller-supplied hashes (P1-6).
 ///
 /// Returns `Error::HistoryGone` if no persisted anchor covers the history prefix needed to
-/// compute `target_seq`.
+/// compute `target_seq`, or `Error::Conflict` if a same-head replacement superseded history
+/// during resolution.
 pub fn resolve_canonical_hash(
     store: &sparkles::store::Store,
     target_seq: u64,
 ) -> Result<[u8; 32], Error> {
+    let epoch = store.history_epoch();
+    resolve_canonical_hash_for_epoch(store, target_seq, epoch)
+}
+
+/// Epoch-fenced variant of [`resolve_canonical_hash`], ensuring that a same-head cutover
+/// cannot allow a concurrent cascade worker to cache or return hashes from superseded history.
+pub fn resolve_canonical_hash_for_epoch(
+    store: &sparkles::store::Store,
+    target_seq: u64,
+    expected_epoch: sparkles::store::HistoryEpoch,
+) -> Result<[u8; 32], Error> {
+    if !store.check_history_epoch(expected_epoch) {
+        return Err(Error::Conflict(
+            "replication history superseded during hash resolution".into(),
+        ));
+    }
     if target_seq == 0 {
         return Ok([0u8; 32]);
     }
     if let Some(h) = store.canonical_record_hash(target_seq)? {
+        if !store.check_history_epoch(expected_epoch) {
+            return Err(Error::Conflict(
+                "replication history superseded during hash lookup".into(),
+            ));
+        }
         return Ok(h);
     }
 
     // Find the highest persisted/cached anchor strictly below `target_seq` (or genesis 0).
     let rep = store.replication_file();
+    if !store.check_history_epoch(expected_epoch) {
+        return Err(Error::Conflict(
+            "replication history superseded before hash reconstruction".into(),
+        ));
+    }
     let (start_seq, mut parent_hash) = rep
         .record_hashes
         .range(..target_seq)
@@ -236,9 +263,33 @@ pub fn resolve_canonical_hash(
             ReplicationEnvelope::data_commit(origin_id, seq, parent_hash, rc)
         };
         parent_hash = env.record_hash;
-        store.note_canonical_record_hash(seq, parent_hash, seq == target_seq)?;
+        if !store.note_canonical_record_hash_for_epoch(
+            seq,
+            parent_hash,
+            seq == target_seq,
+            expected_epoch,
+        )? {
+            return Err(Error::Conflict(
+                "replication history superseded during hash publication".into(),
+            ));
+        }
+    }
+    if !store.check_history_epoch(expected_epoch) {
+        return Err(Error::Conflict(
+            "replication history superseded after hash resolution".into(),
+        ));
     }
     Ok(parent_hash)
+}
+
+fn history_superseded_error() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({
+            "error": "replication history replaced during stream construction; retry",
+            "code": "history-superseded",
+        }),
+    )
 }
 
 fn open_dataset(st: &AppState, ds: &str) -> Result<Arc<crate::state::Dataset>, ApiError> {
@@ -533,20 +584,31 @@ pub async fn commits(
         .clamp(1, HARD_MAX_BYTES);
     let bulk_changes = q.bulk_changes;
     let ds_handle = Arc::clone(&dataset);
+    #[cfg(test)]
+    let rep_mgr_hook = Arc::clone(&st.replication);
+    #[cfg(test)]
+    let ds_hook_name = ds.clone();
 
     let result =
         tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, u64, u64, String), ApiError> {
             let store = &ds_handle.store;
+            let start_epoch = store.history_epoch();
+            if !start_epoch.is_stable() {
+                return Err(history_superseded_error());
+            }
             let mut body = Vec::new();
             let mut last_seq = q.after;
             let mut emitted_any = false;
             let mut parent_hash = if q.after == 0 || q.after >= head {
                 [0u8; 32]
             } else {
-                match resolve_canonical_hash(store, q.after) {
+                match resolve_canonical_hash_for_epoch(store, q.after, start_epoch) {
                     Ok(h) => h,
                     Err(Error::HistoryGone(_)) => {
                         return Err(history_gone_error(store, head, q.after));
+                    }
+                    Err(Error::Conflict(_)) => {
+                        return Err(history_superseded_error());
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -557,6 +619,9 @@ pub async fn commits(
                     break;
                 }
                 let Some(info) = store.commit(seq) else {
+                    if !store.check_history_epoch(start_epoch) {
+                        return Err(history_superseded_error());
+                    }
                     if emitted == 0 {
                         return Err(history_gone_error(store, head, seq));
                     }
@@ -565,6 +630,9 @@ pub async fn commits(
                 let next_bnode = match store.commit_next_bnode(seq) {
                     Ok(n) => n,
                     Err(Error::HistoryGone(_)) => {
+                        if !store.check_history_epoch(start_epoch) {
+                            return Err(history_superseded_error());
+                        }
                         if emitted == 0 {
                             return Err(history_gone_error(store, head, seq));
                         }
@@ -595,7 +663,16 @@ pub async fn commits(
                     }
                     body.extend_from_slice(&tmp);
                     parent_hash = env.record_hash;
-                    store.note_canonical_record_hash(seq, parent_hash, false)?;
+                    #[cfg(test)]
+                    rep_mgr_hook.run_commits_before_cache_hook(&ds_hook_name, seq);
+                    if !store.note_canonical_record_hash_for_epoch(
+                        seq,
+                        parent_hash,
+                        false,
+                        start_epoch,
+                    )? {
+                        return Err(history_superseded_error());
+                    }
                     emitted_any = true;
                     last_seq = seq;
                     // BulkCopy stops the batch so follower can adopt the generation cleanly.
@@ -609,6 +686,9 @@ pub async fn commits(
                 ) {
                     Ok(d) => d,
                     Err(Error::HistoryGone(_)) => {
+                        if !store.check_history_epoch(start_epoch) {
+                            return Err(history_superseded_error());
+                        }
                         if emitted == 0 {
                             return Err(history_gone_error(store, head, seq));
                         }
@@ -636,13 +716,31 @@ pub async fn commits(
                 }
                 body.extend_from_slice(&tmp);
                 parent_hash = env.record_hash;
-                store.note_canonical_record_hash(seq, parent_hash, false)?;
+                #[cfg(test)]
+                rep_mgr_hook.run_commits_before_cache_hook(&ds_hook_name, seq);
+                if !store.note_canonical_record_hash_for_epoch(
+                    seq,
+                    parent_hash,
+                    false,
+                    start_epoch,
+                )? {
+                    return Err(history_superseded_error());
+                }
                 emitted_any = true;
                 last_seq = seq;
             }
 
             if emitted_any {
-                store.note_canonical_record_hash(last_seq, parent_hash, true)?;
+                if !store.note_canonical_record_hash_for_epoch(
+                    last_seq,
+                    parent_hash,
+                    true,
+                    start_epoch,
+                )? {
+                    return Err(history_superseded_error());
+                }
+            } else if !store.check_history_epoch(start_epoch) {
+                return Err(history_superseded_error());
             }
 
             let settings = collect_followed_settings(store, store.root());
@@ -720,6 +818,12 @@ pub async fn create_capture(
     // `(ActiveCapture, CaptureReservation)` drops both cleanly without publishing `Ready` (P2-1).
     let (active_cap, reservation) = tokio::task::spawn_blocking(
         move || -> Result<(Arc<ActiveCapture>, super::CaptureReservation), Error> {
+            let start_epoch = ds_handle.store.history_epoch();
+            if !start_epoch.is_stable() {
+                return Err(Error::Conflict(
+                    "replication history replacement in progress; retry capture".into(),
+                ));
+            }
             let cap = ds_handle.store.replication_capture(&id_clone)?;
             #[cfg(test)]
             rep_mgr_hook.run_capture_build_hook(&id_clone);
@@ -728,31 +832,45 @@ pub async fn create_capture(
             let cut_hash = if cap.commit.seq == 0 {
                 None
             } else {
-                let h = match resolve_canonical_hash(&ds_handle.store, cap.commit.seq) {
-                    Ok(h) => h,
-                    Err(Error::HistoryGone(_)) => {
-                        let next_bnode = ds_handle
-                            .store
-                            .commit_next_bnode(cap.commit.seq)
-                            .unwrap_or_else(|_| ds_handle.store.next_bnode_counter());
-                        let ann = ds_handle.store.annotation(cap.commit.seq);
-                        let origin_id = ds_handle.store.origin_dataset_id(cap.commit.seq);
-                        let anchor = compute_cut_anchor_hash(
-                            origin_id,
-                            &cap.commit,
-                            next_bnode,
-                            ann.as_ref().and_then(|a| a.message.as_deref()),
-                            ann.as_ref().and_then(|a| a.digest),
-                        );
-                        ds_handle
-                            .store
-                            .note_canonical_record_hash(cap.commit.seq, anchor, true)?;
-                        anchor
-                    }
-                    Err(e) => return Err(e),
-                };
+                let h =
+                    match resolve_canonical_hash_for_epoch(&ds_handle.store, cap.commit.seq, start_epoch) {
+                        Ok(h) => h,
+                        Err(Error::HistoryGone(_)) => {
+                            let next_bnode = ds_handle
+                                .store
+                                .commit_next_bnode(cap.commit.seq)
+                                .unwrap_or_else(|_| ds_handle.store.next_bnode_counter());
+                            let ann = ds_handle.store.annotation(cap.commit.seq);
+                            let origin_id = ds_handle.store.origin_dataset_id(cap.commit.seq);
+                            let anchor = compute_cut_anchor_hash(
+                                origin_id,
+                                &cap.commit,
+                                next_bnode,
+                                ann.as_ref().and_then(|a| a.message.as_deref()),
+                                ann.as_ref().and_then(|a| a.digest),
+                            );
+                            if !ds_handle.store.note_canonical_record_hash_for_epoch(
+                                cap.commit.seq,
+                                anchor,
+                                true,
+                                start_epoch,
+                            )? {
+                                return Err(Error::Conflict(
+                                    "replication history superseded during capture cut anchor publication"
+                                        .into(),
+                                ));
+                            }
+                            anchor
+                        }
+                        Err(e) => return Err(e),
+                    };
                 Some(hex_encode(&h))
             };
+            if !ds_handle.store.check_history_epoch(start_epoch) {
+                return Err(Error::Conflict(
+                    "replication history superseded during capture creation".into(),
+                ));
+            }
 
             let files: Vec<CaptureFileEntry> = cap
                 .files
