@@ -517,16 +517,18 @@ fn history_gone_error(store: &sparkles::store::Store, head: u64, seq: u64) -> Ap
 }
 
 /// Build `410 history-gone` only if the store's history epoch remains valid AFTER reading
-/// retention metadata under the history lock; otherwise return `503 history-superseded` (P2-1).
-fn history_gone_or_superseded(
+/// retention metadata under the history lock; returns `Ok(err)` for a validated 410 payload
+/// (which the async handler still fences right before publication) or `Err(503
+/// history-superseded)` if a same-head cutover invalidated `start_epoch` (P2-1).
+fn prepare_history_gone_for_epoch(
     store: &sparkles::store::Store,
     start_epoch: sparkles::store::HistoryEpoch,
     head: u64,
     seq: u64,
     #[cfg(test)] hook: Option<(&super::ReplicationManager, &str)>,
-) -> ApiError {
+) -> Result<ApiError, ApiError> {
     if !store.check_history_epoch(start_epoch) {
-        return history_superseded_error();
+        return Err(history_superseded_error());
     }
     #[cfg(test)]
     if let Some((mgr, ds)) = hook {
@@ -534,9 +536,9 @@ fn history_gone_or_superseded(
     }
     let err = history_gone_error(store, head, seq);
     if !store.check_history_epoch(start_epoch) {
-        return history_superseded_error();
+        return Err(history_superseded_error());
     }
-    err
+    Ok(err)
 }
 
 fn validate_follower_name(raw: Option<&str>) -> Result<Option<&str>, ApiError> {
@@ -668,17 +670,25 @@ pub async fn commits(
     let rep_mgr_metrics = Arc::clone(&st.replication);
     let ds_metrics_name = ds.clone();
 
-    struct PreparedCommitsResponse {
-        body: Vec<u8>,
-        current_head: u64,
-        last_seq: u64,
-        settings_tag: String,
-        start_epoch: sparkles::store::HistoryEpoch,
-        ds_metrics: Arc<super::DatasetMetrics>,
+    enum PreparedCommitsOutcome {
+        Batch {
+            body: Vec<u8>,
+            current_head: u64,
+            last_seq: u64,
+            settings_tag: String,
+            start_epoch: sparkles::store::HistoryEpoch,
+            ds_metrics: Arc<super::DatasetMetrics>,
+        },
+        HistoryGone {
+            err: ApiError,
+            #[cfg(test)]
+            seq: u64,
+            start_epoch: sparkles::store::HistoryEpoch,
+        },
     }
 
     let result =
-        tokio::task::spawn_blocking(move || -> Result<PreparedCommitsResponse, ApiError> {
+        tokio::task::spawn_blocking(move || -> Result<PreparedCommitsOutcome, ApiError> {
             let store = &ds_handle.store;
             let start_epoch = store.history_epoch();
             if !start_epoch.is_stable() {
@@ -702,14 +712,20 @@ pub async fn commits(
                         return Err(history_superseded_error());
                     }
                     Err(Error::HistoryGone(_)) => {
-                        return Err(history_gone_or_superseded(
+                        let err = prepare_history_gone_for_epoch(
                             store,
                             start_epoch,
                             head,
                             q.after,
                             #[cfg(test)]
                             Some((&rep_mgr_metrics, &ds_metrics_name)),
-                        ));
+                        )?;
+                        return Ok(PreparedCommitsOutcome::HistoryGone {
+                            err,
+                            #[cfg(test)]
+                            seq: q.after,
+                            start_epoch,
+                        });
                     }
                     Err(e) => {
                         if !store.check_history_epoch(start_epoch) {
@@ -729,14 +745,20 @@ pub async fn commits(
                         return Err(history_superseded_error());
                     }
                     if emitted == 0 {
-                        return Err(history_gone_or_superseded(
+                        let err = prepare_history_gone_for_epoch(
                             store,
                             start_epoch,
                             head,
                             seq,
                             #[cfg(test)]
                             Some((&rep_mgr_metrics, &ds_metrics_name)),
-                        ));
+                        )?;
+                        return Ok(PreparedCommitsOutcome::HistoryGone {
+                            err,
+                            #[cfg(test)]
+                            seq,
+                            start_epoch,
+                        });
                     }
                     break;
                 };
@@ -747,14 +769,20 @@ pub async fn commits(
                             return Err(history_superseded_error());
                         }
                         if emitted == 0 {
-                            return Err(history_gone_or_superseded(
+                            let err = prepare_history_gone_for_epoch(
                                 store,
                                 start_epoch,
                                 head,
                                 seq,
                                 #[cfg(test)]
                                 Some((&rep_mgr_metrics, &ds_metrics_name)),
-                            ));
+                            )?;
+                            return Ok(PreparedCommitsOutcome::HistoryGone {
+                                err,
+                                #[cfg(test)]
+                                seq,
+                                start_epoch,
+                            });
                         }
                         break;
                     }
@@ -815,14 +843,20 @@ pub async fn commits(
                             return Err(history_superseded_error());
                         }
                         if emitted == 0 {
-                            return Err(history_gone_or_superseded(
+                            let err = prepare_history_gone_for_epoch(
                                 store,
                                 start_epoch,
                                 head,
                                 seq,
                                 #[cfg(test)]
                                 Some((&rep_mgr_metrics, &ds_metrics_name)),
-                            ));
+                            )?;
+                            return Ok(PreparedCommitsOutcome::HistoryGone {
+                                err,
+                                #[cfg(test)]
+                                seq,
+                                start_epoch,
+                            });
                         }
                         break;
                     }
@@ -888,7 +922,7 @@ pub async fn commits(
             if !store.check_history_epoch(start_epoch) {
                 return Err(history_superseded_error());
             }
-            Ok(PreparedCommitsResponse {
+            Ok(PreparedCommitsOutcome::Batch {
                 body,
                 current_head: head,
                 last_seq,
@@ -900,50 +934,77 @@ pub async fn commits(
         .await
         .map_err(|e| ApiError::internal(&format!("replication stream task failed: {e}")))??;
 
-    let PreparedCommitsResponse {
-        body,
-        current_head,
-        last_seq,
-        settings_tag,
-        start_epoch,
-        ds_metrics,
-    } = result;
-    let body_len = body.len() as u64;
-    let ct = if binary {
-        "application/rdf-patch+binary"
-    } else {
-        "application/rdf-patch"
-    };
-    let mut resp = (StatusCode::OK, body).into_response();
-    let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
-    if let Ok(v) = HeaderValue::from_str(&ds_id_now.to_string()) {
-        h.insert(SPARKLES_DATASET_ID, v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&current_head.to_string()) {
-        h.insert(crate::http::history::SPARKLES_HEAD, v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&last_seq.to_string()) {
-        h.insert(SPARKLES_REPLICATION_NEXT, v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&settings_tag) {
-        h.insert(SPARKLES_SETTINGS_TAG, v);
-    }
+    match result {
+        PreparedCommitsOutcome::HistoryGone {
+            err,
+            #[cfg(test)]
+            seq,
+            start_epoch,
+        } => {
+            // Assemble the complete HTTP 410 response BEFORE the final epoch fence so
+            // neither the spawn_blocking join handoff nor response serialization can
+            // publish a superseded 410 after a concurrent same-head cutover (P2-1).
+            let resp = err.into_response();
+            #[cfg(test)]
+            {
+                let mgr = Arc::clone(&st.replication);
+                let ds_h = ds.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    mgr.run_commits_before_history_gone_publish_hook(&ds_h, seq);
+                })
+                .await;
+            }
+            if !dataset.store.check_history_epoch(start_epoch) {
+                return Err(history_superseded_error());
+            }
+            Ok(resp)
+        }
+        PreparedCommitsOutcome::Batch {
+            body,
+            current_head,
+            last_seq,
+            settings_tag,
+            start_epoch,
+            ds_metrics,
+        } => {
+            let body_len = body.len() as u64;
+            let ct = if binary {
+                "application/rdf-patch+binary"
+            } else {
+                "application/rdf-patch"
+            };
+            let mut resp = (StatusCode::OK, body).into_response();
+            let h = resp.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            if let Ok(v) = HeaderValue::from_str(&ds_id_now.to_string()) {
+                h.insert(SPARKLES_DATASET_ID, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&current_head.to_string()) {
+                h.insert(crate::http::history::SPARKLES_HEAD, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&last_seq.to_string()) {
+                h.insert(SPARKLES_REPLICATION_NEXT, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&settings_tag) {
+                h.insert(SPARKLES_SETTINGS_TAG, v);
+            }
 
-    #[cfg(test)]
-    {
-        let mgr = Arc::clone(&st.replication);
-        let ds_h = ds.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            mgr.run_commits_before_publish_hook(&ds_h, last_seq);
-        })
-        .await;
+            #[cfg(test)]
+            {
+                let mgr = Arc::clone(&st.replication);
+                let ds_h = ds.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    mgr.run_commits_before_publish_hook(&ds_h, last_seq);
+                })
+                .await;
+            }
+            if !dataset.store.check_history_epoch(start_epoch) {
+                return Err(history_superseded_error());
+            }
+            ds_metrics.bytes_sent.fetch_add(body_len, Ordering::Relaxed);
+            Ok(resp)
+        }
     }
-    if !dataset.store.check_history_epoch(start_epoch) {
-        return Err(history_superseded_error());
-    }
-    ds_metrics.bytes_sent.fetch_add(body_len, Ordering::Relaxed);
-    Ok(resp)
 }
 
 /// `POST /$/replication/{ds}/captures` — create a consistent snapshot capture for bootstrap

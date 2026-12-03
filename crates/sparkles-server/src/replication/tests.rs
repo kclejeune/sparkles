@@ -7259,6 +7259,154 @@ async fn cascade_history_gone_410_construction_superseded_returns_503_not_410() 
     assert_eq!(resp_json(steady_resp).await["code"], "history-gone");
 }
 
+/// P2-1 (r7): Even after the blocking worker validates `start_epoch` and hands back a
+/// prepared `410 history-gone` across the `spawn_blocking` join, a same-head replacement
+/// completing before the async handler publishes the 410 response must convert it into
+/// `503 history-superseded` (never `410`).
+#[tokio::test]
+async fn cascade_history_gone_410_handoff_superseded_returns_503_not_410() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let old_stage_dir = TempDir::new().unwrap();
+    let new_stage_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    let p_ds = primary.st.get("ds").unwrap();
+    let p_store = &p_ds.store;
+
+    let mut r_cfg = ReplicationConfig::default();
+    r_cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(r_cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Primary writes commits 1 and 2 and compacts at 2 so its capture has base 2, head 2.
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/hg-handoff1> <http://example.org/p> \"p1\" }",
+    )
+    .await;
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/hg-handoff2> <http://example.org/p> \"p2\" }",
+    )
+    .await;
+    let new_hash_2 = super::primary::resolve_canonical_hash(p_store, 2).unwrap();
+    p_store.compact().unwrap();
+
+    // Adopt the compacted capture onto `replica` so `replica` is at head 2 with base 2 and
+    // commit 1 is genuinely `HistoryGone` under the matching dataset UUID.
+    stage_capture_to_dir(p_store, "initial-handoff-base2", old_stage_dir.path());
+    let r_ds = replica.st.get("ds").unwrap();
+    let r_store = &r_ds.store;
+    r_store
+        .adopt_generation_with_cut(old_stage_dir.path(), Some(2), Some(new_hash_2))
+        .unwrap();
+    assert!(
+        matches!(
+            super::primary::resolve_canonical_hash(r_store, 1),
+            Err(sparkles::error::Error::HistoryGone(_))
+        ),
+        "setup requires commit 1 to be genuinely HistoryGone before the request"
+    );
+
+    // Let the blocking worker finish reading retention metadata and validating `start_epoch`,
+    // then pause the async handler AFTER the spawn_blocking join and 410 response assembly,
+    // right before the final `check_history_epoch(start_epoch)` publication fence.
+    let worker_validated_410 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_flag = Arc::clone(&worker_validated_410);
+    let rep_cleanup = Arc::clone(&replica.st.replication);
+    let mut barrier = TestBarrier::new(move || {
+        *rep_cleanup.commits_before_history_gone_hook.lock() = None;
+        *rep_cleanup.commits_before_history_gone_publish_hook.lock() = None;
+    });
+    *replica
+        .st
+        .replication
+        .commits_before_history_gone_hook
+        .lock() = Some(Arc::new(move |ds: &str, seq: u64| {
+        if ds == "ds" && seq == 1 {
+            worker_flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }));
+    let gate_hook = barrier.hook_state();
+    *replica
+        .st
+        .replication
+        .commits_before_history_gone_publish_hook
+        .lock() = Some(Arc::new(move |ds: &str, seq: u64| {
+        if ds != "ds" || seq != 1 {
+            return;
+        }
+        TestBarrier::park_once(&gate_hook);
+    }));
+
+    let c = client.clone();
+    let url = format!("{}/$/replication/ds/commits?after=1", replica.url);
+    let inflight = tokio::spawn(async move { c.get(url).send().await.unwrap() });
+    barrier
+        .expect_arrived(
+            Duration::from_secs(10),
+            "commits_before_history_gone_publish_hook at seq 1",
+        )
+        .await;
+    assert!(
+        worker_validated_410.load(std::sync::atomic::Ordering::Acquire),
+        "blocking worker must have already constructed and epoch-validated the 410 before handoff"
+    );
+
+    // Complete same-head replacement after the blocking worker validated `start_epoch` and
+    // returned the prepared 410 across the join.
+    stage_capture_to_dir(p_store, "hg-handoff-cut2", new_stage_dir.path());
+    r_store
+        .adopt_generation_with_cut(new_stage_dir.path(), Some(2), Some(new_hash_2))
+        .unwrap();
+
+    barrier.release();
+    let resp = inflight.await.unwrap();
+    assert_eq!(
+        resp.status(),
+        503,
+        "epoch change across 410 spawn_blocking handoff must return 503 (not 410)"
+    );
+    let body = resp_json(resp).await;
+    assert_eq!(body["code"], "history-superseded");
+
+    // Without a concurrent epoch change, the same cursor still returns 410 history-gone.
+    let steady_resp = client
+        .get(format!("{}/$/replication/ds/commits?after=1", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(steady_resp.status(), 410);
+    assert_eq!(resp_json(steady_resp).await["code"], "history-gone");
+}
+
 /// P2-2 (r6): Immediately after `adopt_lineage` publishes a new dataset UUID (even while the
 /// blocking worker is parked before `reset_observations()`, catalog save, and the first
 /// verified poll of the new lineage), `/$/ready/{ds}` must return 503 and `/$/replication/{ds}`

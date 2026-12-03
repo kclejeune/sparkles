@@ -646,6 +646,8 @@ pub struct ReplicationManager {
     pub(crate) commits_before_hash_reconstruct_hook: Mutex<Option<CommitsBeforeCacheHook>>,
     #[cfg(test)]
     pub(crate) commits_before_history_gone_hook: Mutex<Option<CommitsBeforeCacheHook>>,
+    #[cfg(test)]
+    pub(crate) commits_before_history_gone_publish_hook: Mutex<Option<CommitsBeforeCacheHook>>,
 }
 
 impl ReplicationManager {
@@ -674,6 +676,8 @@ impl ReplicationManager {
             commits_before_hash_reconstruct_hook: Mutex::new(None),
             #[cfg(test)]
             commits_before_history_gone_hook: Mutex::new(None),
+            #[cfg(test)]
+            commits_before_history_gone_publish_hook: Mutex::new(None),
         })
     }
 
@@ -720,6 +724,14 @@ impl ReplicationManager {
     #[cfg(test)]
     pub(crate) fn run_commits_before_history_gone_hook(&self, ds: &str, seq: u64) {
         let hook = self.commits_before_history_gone_hook.lock().clone();
+        if let Some(h) = hook {
+            h(ds, seq);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_commits_before_history_gone_publish_hook(&self, ds: &str, seq: u64) {
+        let hook = self.commits_before_history_gone_publish_hook.lock().clone();
         if let Some(h) = hook {
             h(ds, seq);
         }
