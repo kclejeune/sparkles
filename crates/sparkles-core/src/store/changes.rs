@@ -258,11 +258,13 @@ impl Store {
         Self::check_change_feed_triple_admission(o)?;
         // Bound the upper commit BEFORE checking family evidence admission so raw log
         // reads remain bounded to commits <= `head.seq` if Evidence enables concurrently.
-        let head = self.head_commit_until(&crate::guard::WriteOptions {
+        let wo = crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
             deadline: o.deadline,
             ..Default::default()
-        })?;
+        };
+        let head = self.head_commit_until(&wo)?;
+        self.failpoint("changes-after-head");
         self.check_change_feed_evidence_admission(o)?;
         if after > head.seq {
             return Err(Error::NotFound(format!(
@@ -294,6 +296,7 @@ impl Store {
             for s in after + 1..=last {
                 let d = match self.diff(&At::Commit(s - 1), &At::Commit(s), &o.diff_options(0)) {
                     Ok(d) => d,
+                    Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
                     Err(e) if page.commits.is_empty() => {
                         return match self.changes_from_log(after, last, head, o)? {
                             Some(p) => Ok(p),
@@ -319,14 +322,14 @@ impl Store {
             });
         };
         // the page stays within one atomically planned and opened readable range
-        let steps = match self.plan_and_open_changes(after, last)? {
+        let steps = match self.plan_and_open_changes_until(after, last, &wo)? {
             Ok((_planned_last, steps)) => steps,
             Err(seq) => {
                 // the write-ahead logs no longer hold the next commit: the change log may
                 if let Some(p) = self.changes_from_log(after, last, head, o)? {
                     return Ok(p);
                 }
-                let h = hist.lock();
+                let h = crate::budgeted::Control::lock(&wo, hist)?;
                 return Err(self.history_gone(&h, seq, head.seq, None, self.commit(seq)));
             }
         };
@@ -461,11 +464,16 @@ impl Store {
             }
             return Ok(page.commits);
         };
-        let steps = match self.plan_and_open_changes(after, last)? {
+        let wo = crate::guard::WriteOptions {
+            cancel: o.cancel.clone(),
+            deadline: o.deadline,
+            ..Default::default()
+        };
+        let steps = match self.plan_and_open_changes_until(after, last, &wo)? {
             Ok((_planned_last, steps)) => steps,
             Err(seq) => {
                 let head = self.snapshot().commit;
-                let h = hist.lock();
+                let h = crate::budgeted::Control::lock(&wo, hist)?;
                 return Err(self.history_gone(&h, seq, head, None, self.commit(seq)));
             }
         };

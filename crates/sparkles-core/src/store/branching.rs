@@ -1416,6 +1416,15 @@ impl BranchSet {
         self.upstream_in(&self.table.lock(), id)
     }
 
+    fn upstream_of_until(
+        &self,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<uuid::Uuid>> {
+        let t = crate::budgeted::Control::lock(o, &self.table)?;
+        Ok(self.upstream_in(&t, id))
+    }
+
     // Resolve against the caller's locked table so rename checks exactly the entry
     // and upstream whose metadata it is about to publish.
     fn upstream_in(&self, t: &TableFile, id: uuid::Uuid) -> Option<uuid::Uuid> {
@@ -1440,6 +1449,13 @@ impl BranchSet {
             .ok_or_else(|| branch::no_such_branch(name))
     }
 
+    fn entry_until(&self, name: &str, o: &crate::guard::WriteOptions) -> Result<Entry> {
+        crate::budgeted::Control::lock(o, &self.table)?
+            .by_name(name)
+            .cloned()
+            .ok_or_else(|| branch::no_such_branch(name))
+    }
+
     /// The starting point of branch `id` (`None` for `main` and unknown branches).
     fn start_of(&self, t: &TableFile, id: uuid::Uuid) -> Option<CommitRef> {
         if id == self.dataset_id {
@@ -1458,12 +1474,33 @@ impl BranchSet {
         self.table.lock().by_id(id).map(|e| e.name.clone())
     }
 
+    fn name_of_until(
+        &self,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<String>> {
+        if id == self.dataset_id {
+            return Ok(Some(MAIN.to_string()));
+        }
+        Ok(crate::budgeted::Control::lock(o, &self.table)?
+            .by_id(id)
+            .map(|e| e.name.clone()))
+    }
+
     pub(crate) fn named(&self, c: CommitRef) -> NamedCommitRef {
         NamedCommitRef {
             branch: self.name_of(c.branch_id),
             branch_id: c.branch_id,
             seq: c.seq,
         }
+    }
+
+    fn named_until(&self, c: CommitRef, o: &crate::guard::WriteOptions) -> Result<NamedCommitRef> {
+        Ok(NamedCommitRef {
+            branch: self.name_of_until(c.branch_id, o)?,
+            branch_id: c.branch_id,
+            seq: c.seq,
+        })
     }
 
     /// The branch store whose history serves each of `commits`, which name `main` or a
@@ -1599,10 +1636,38 @@ impl BranchSet {
         Ok(())
     }
 
+    /// Like [`ensure_merges_open`](Self::ensure_merges_open), bounding table locks and
+    /// cold merge-ancestor store opens to `o`'s deadline and cancellation controls.
+    fn ensure_merges_open_until(
+        self: &Arc<Self>,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<()> {
+        o.check()?;
+        if id != self.dataset_id
+            && crate::budgeted::Control::lock(o, &self.table)?
+                .any_by_id(id)
+                .is_some()
+        {
+            self.open_store_until(id, o)?;
+        }
+        Ok(())
+    }
+
     /// The merges branch `id` made, ensuring the branch's store is open so that its
     /// records are known (a record above the head is dropped at open).
     fn merges_of(&self, id: uuid::Uuid) -> Result<Vec<MergeRec>> {
         self.ensure_merges_open(id)?;
+        Ok(self.merges.read().get(&id).cloned().unwrap_or_default())
+    }
+
+    fn merges_of_until(
+        self: &Arc<Self>,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Vec<MergeRec>> {
+        self.ensure_merges_open_until(id, o)?;
+        o.check()?;
         Ok(self.merges.read().get(&id).cloned().unwrap_or_default())
     }
 
@@ -1611,6 +1676,8 @@ impl BranchSet {
     pub(crate) fn frontiers(&self, cs: &[CommitRef]) -> Result<Vec<Frontier>> {
         let mut calc = FrontierCalc {
             set: self,
+            set_arc: None,
+            controls: None,
             merges: HashMap::new(),
             memo: HashMap::new(),
         };
@@ -1619,10 +1686,43 @@ impl BranchSet {
             .collect()
     }
 
+    /// Like [`frontiers`](Self::frontiers), bounding cold merge-ancestor opens and table
+    /// locks to `o`'s deadline and cancellation controls.
+    pub(crate) fn frontiers_until(
+        self: &Arc<Self>,
+        cs: &[CommitRef],
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Vec<Frontier>> {
+        let mut calc = FrontierCalc {
+            set: self,
+            set_arc: Some(self),
+            controls: Some(o),
+            merges: HashMap::new(),
+            memo: HashMap::new(),
+        };
+        cs.iter()
+            .map(|c| {
+                let norm = self.normalize_with(*c, o)?;
+                calc.frontier(norm)
+            })
+            .collect()
+    }
+
     /// The merge bases of two commits: the common ancestors that no other common
     /// ancestor descends from.
     pub(crate) fn merge_bases(&self, a: CommitRef, b: CommitRef) -> Result<Vec<CommitRef>> {
         self.merge_bases_of(&[a], b)
+    }
+
+    /// Like [`merge_bases`](Self::merge_bases), bounding cold merge-ancestor opens and
+    /// table locks to `o`'s deadline and cancellation controls.
+    pub(crate) fn merge_bases_until(
+        self: &Arc<Self>,
+        a: CommitRef,
+        b: CommitRef,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Vec<CommitRef>> {
+        self.merge_bases_of_until(&[a], b, o)
     }
 
     /// Best common ancestors of a virtual commit with `parents`, and commit `b`.
@@ -1634,24 +1734,52 @@ impl BranchSet {
     ) -> Result<Vec<CommitRef>> {
         let mut calc = FrontierCalc {
             set: self,
+            set_arc: None,
+            controls: None,
             merges: HashMap::new(),
             memo: HashMap::new(),
         };
+        self.merge_bases_with(&mut calc, parents, b)
+    }
+
+    pub(crate) fn merge_bases_of_until(
+        self: &Arc<Self>,
+        parents: &[CommitRef],
+        b: CommitRef,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Vec<CommitRef>> {
+        let mut calc = FrontierCalc {
+            set: self,
+            set_arc: Some(self),
+            controls: Some(o),
+            merges: HashMap::new(),
+            memo: HashMap::new(),
+        };
+        self.merge_bases_with(&mut calc, parents, b)
+    }
+
+    fn merge_bases_with(
+        &self,
+        calc: &mut FrontierCalc<'_>,
+        parents: &[CommitRef],
+        b: CommitRef,
+    ) -> Result<Vec<CommitRef>> {
         let mut fa = Frontier::new();
         for a in parents {
-            for (id, seq) in calc.frontier(self.normalize(*a))? {
+            let norm = calc.normalize(*a)?;
+            for (id, seq) in calc.frontier(norm)? {
                 let current = fa.entry(id).or_insert(0);
                 *current = (*current).max(seq);
             }
         }
-        let fb = calc.frontier(self.normalize(b))?;
+        let fb = calc.frontier(calc.normalize(b)?)?;
         let mut cands: Vec<CommitRef> = Vec::new();
         for (id, va) in fa.iter() {
             if let Some(vb) = fb.get(id) {
-                let c = self.normalize(CommitRef {
+                let c = calc.normalize(CommitRef {
                     branch_id: *id,
                     seq: (*va).min(*vb),
-                });
+                })?;
                 if !cands.contains(&c) {
                     cands.push(c);
                 }
@@ -1663,6 +1791,11 @@ impl BranchSet {
         }
         let mut bases = Vec::new();
         for (i, c) in cands.iter().enumerate() {
+            if let Some(o) = calc.controls
+                && i.is_multiple_of(256)
+            {
+                o.check()?;
+            }
             let dominated = cands.iter().enumerate().any(|(j, d)| {
                 j != i && d != c && fronts[j].get(&c.branch_id).is_some_and(|v| *v >= c.seq)
             });
@@ -1675,16 +1808,24 @@ impl BranchSet {
     }
 
     /// Own commits of `a` that `b` does not descend from, counted over every branch of
-    /// `a`'s frontier.
-    pub(crate) fn ahead(&self, fa: &Frontier, fb: &Frontier) -> u64 {
-        let t = self.table.lock();
+    /// `a`'s frontier, waiting for the branch table under `o`.
+    fn ahead_until(
+        &self,
+        fa: &Frontier,
+        fb: &Frontier,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<u64> {
+        let t = crate::budgeted::Control::lock(o, &self.table)?;
         let mut n = 0;
-        for (id, va) in fa {
+        for (i, (id, va)) in fa.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                o.check()?;
+            }
             let floor = self.start_of(&t, *id).map_or(0, |f| f.seq);
             let seen = fb.get(id).copied().unwrap_or(0).max(floor);
             n += va.saturating_sub(seen);
         }
-        n
+        Ok(n)
     }
 }
 
@@ -1717,14 +1858,29 @@ pub(crate) type Frontier = Map<uuid::Uuid, u64>;
 /// point and its first `i` merges contribute.
 struct FrontierCalc<'a> {
     set: &'a BranchSet,
+    set_arc: Option<&'a Arc<BranchSet>>,
+    controls: Option<&'a crate::guard::WriteOptions>,
     merges: HashMap<uuid::Uuid, Vec<MergeRec>>,
     memo: HashMap<(uuid::Uuid, usize), Arc<Frontier>>,
 }
 
 impl FrontierCalc<'_> {
+    fn normalize(&self, c: CommitRef) -> Result<CommitRef> {
+        match self.controls {
+            Some(o) => self.set.normalize_with(c, o),
+            None => Ok(self.set.normalize(c)),
+        }
+    }
+
     fn merges(&mut self, id: uuid::Uuid) -> Result<&Vec<MergeRec>> {
+        if let Some(o) = self.controls {
+            o.check()?;
+        }
         if !self.merges.contains_key(&id) {
-            let m = self.set.merges_of(id)?;
+            let m = match (self.set_arc, self.controls) {
+                (Some(arc), Some(o)) => arc.merges_of_until(id, o)?,
+                _ => self.set.merges_of(id)?,
+            };
             self.merges.insert(id, m);
         }
         Ok(&self.merges[&id])
@@ -1751,6 +1907,11 @@ impl FrontierCalc<'_> {
         let mut steps = 0u64;
         while let Some(&(b, i)) = stack.last() {
             steps += 1;
+            if let Some(o) = self.controls
+                && steps.is_multiple_of(256)
+            {
+                o.check()?;
+            }
             if steps > 50_000_000 {
                 return Err(Error::Corrupt(
                     "the merge records of the dataset's branches form a cycle".into(),
@@ -1761,9 +1922,15 @@ impl FrontierCalc<'_> {
                 continue;
             }
             if i == 0 {
-                let from = {
-                    let t = self.set.table.lock();
-                    self.set.start_of(&t, b)
+                let from = match self.controls {
+                    Some(o) => {
+                        let t = crate::budgeted::Control::lock(o, &self.set.table)?;
+                        self.set.start_of(&t, b)
+                    }
+                    None => {
+                        let t = self.set.table.lock();
+                        self.set.start_of(&t, b)
+                    }
                 };
                 match from {
                     None => {
@@ -1771,7 +1938,7 @@ impl FrontierCalc<'_> {
                         stack.pop();
                     }
                     Some(f) => {
-                        let f = self.set.normalize(f);
+                        let f = self.normalize(f)?;
                         let k = self.key_of(f)?;
                         match self.memo.get(&k) {
                             Some(cf) => {
@@ -1786,7 +1953,8 @@ impl FrontierCalc<'_> {
                 }
                 continue;
             }
-            let src = self.set.normalize(self.merges(b)?[i - 1].source);
+            let src_raw = self.merges(b)?[i - 1].source;
+            let src = self.normalize(src_raw)?;
             let k = self.key_of(src)?;
             let prev = self.memo.get(&(b, i - 1)).cloned();
             let other = self.memo.get(&k).cloned();
@@ -2446,19 +2614,56 @@ impl Store {
     }
 
     /// Like [`branches`](Self::branches), honoring cancellation and deadline controls
-    /// while waiting for branch writers.
+    /// while waiting for branch writers, branch tables, and cold branch opens.
     pub fn branches_until(&self, o: &crate::guard::WriteOptions) -> Result<Vec<BranchInfo>> {
         o.check()?;
         let set = self.owned_set()?;
-        let mut names: Vec<String> = set
-            .table
-            .lock()
+        let mut names: Vec<String> = crate::budgeted::Control::lock(o, &set.table)?
             .branches
             .iter()
             .map(|e| e.name.clone())
             .collect();
         names.sort();
         let mut out = vec![self.branch_info_until(MAIN, o)?];
+        for n in names {
+            o.check()?;
+            match self.branch_info_until(&n, o) {
+                Ok(i) => out.push(i),
+                Err(e) if matches!(&e, Error::Branch(b) if b.code == "no-such-branch") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Like [`branches_until`](Self::branches_until), inspecting only non-`main` branches
+    /// for which `keep(name, scratch)` returns `true` under the branch table before opening
+    /// any branch store.
+    pub fn branches_matching_until<F>(
+        &self,
+        o: &crate::guard::WriteOptions,
+        mut keep: F,
+    ) -> Result<Vec<BranchInfo>>
+    where
+        F: FnMut(&str, Option<&crate::branch::Scratch>) -> bool,
+    {
+        o.check()?;
+        let set = self.owned_set()?;
+        let mut names: Vec<String> = {
+            let table = crate::budgeted::Control::lock(o, &set.table)?;
+            let mut matched = Vec::new();
+            for (i, e) in table.branches.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    o.check()?;
+                }
+                if keep(&e.name, e.scratch.as_ref()) {
+                    matched.push(e.name.clone());
+                }
+            }
+            matched
+        };
+        names.sort();
+        let mut out = Vec::with_capacity(names.len());
         for n in names {
             o.check()?;
             match self.branch_info_until(&n, o) {
@@ -2489,6 +2694,27 @@ impl Store {
         Ok(())
     }
 
+    fn check_branch_writer_until(
+        &self,
+        set: &BranchSet,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<()> {
+        let held = if id == self.dataset_id {
+            crate::sparql::extensions::owns_writer(self)
+        } else {
+            crate::budgeted::Control::lock(o, &set.stores)?
+                .get(&id)
+                .is_some_and(|store| crate::sparql::extensions::owns_writer(store))
+        };
+        if held {
+            return Err(Error::Conflict(
+                "branch operation would wait for this thread's open write transaction".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// BranchInfo reads both the branch and upstream heads. Metadata setters must
     /// check these dependencies before persisting, rather than partially succeeding
     /// and then refusing while constructing their return value.
@@ -2507,6 +2733,26 @@ impl Store {
         Ok(())
     }
 
+    fn check_branch_info_writers_until(
+        &self,
+        set: &BranchSet,
+        name: &str,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<()> {
+        if name == MAIN {
+            return self.check_branch_writer_until(set, self.dataset_id, o);
+        }
+        let entry = set.entry_until(name, o)?;
+        if crate::budgeted::Control::lock(o, &set.broken)?.contains(&entry.id) {
+            return Ok(());
+        }
+        self.check_branch_writer_until(set, entry.id, o)?;
+        if let Some(upstream) = set.upstream_of_until(entry.id, o)? {
+            self.check_branch_writer_until(set, upstream, o)?;
+        }
+        Ok(())
+    }
+
     /// One branch. Refuses with a conflict if its head or its upstream's head
     /// needs a write transaction held by this thread.
     pub fn branch_info(&self, name: &str) -> Result<BranchInfo> {
@@ -2514,7 +2760,7 @@ impl Store {
     }
 
     /// Like [`branch_info`](Self::branch_info), honoring cancellation and deadline
-    /// controls while waiting for branch writers.
+    /// controls while waiting for branch writers, branch tables, and cold branch opens.
     pub fn branch_info_until(
         &self,
         name: &str,
@@ -2522,13 +2768,13 @@ impl Store {
     ) -> Result<BranchInfo> {
         o.check()?;
         let set = self.owned_set()?;
-        self.check_branch_info_writers(set, name)?;
+        self.check_branch_info_writers_until(set, name, o)?;
         if name == MAIN {
             // Copy the table's fields and release it before the writer, catalog and
             // disk reads below: the history collector takes the writer and then the
             // table, so waiting for the writer under the table can deadlock with it.
             let (protected, note, change_requests) = {
-                let t = set.table.lock();
+                let t = crate::budgeted::Control::lock(o, &set.table)?;
                 (
                     t.main.protected,
                     t.main.note.clone(),
@@ -2564,16 +2810,19 @@ impl Store {
                 scratch: None,
             });
         }
-        let e = set.entry(name)?;
-        let upstream_id = set.upstream_of(e.id);
-        let upstream_name = upstream_id.and_then(|u| set.name_of(u));
+        let e = set.entry_until(name, o)?;
+        let upstream_id = set.upstream_of_until(e.id, o)?;
+        let upstream_name = match upstream_id {
+            Some(u) => set.name_of_until(u, o)?,
+            None => None,
+        };
         let created_ms = commit::parse_rfc3339_ms(&e.created).unwrap_or(0);
         let mut info = BranchInfo {
             name: e.name.clone(),
             id: e.id,
             ordinal: e.ordinal,
             head: None,
-            from: Some(set.named(e.from.into())),
+            from: Some(set.named_until(e.from.into(), o)?),
             upstream: upstream_name.clone(),
             merge_base: None,
             ahead: 0,
@@ -2592,7 +2841,7 @@ impl Store {
                 held_bytes: 0,
                 generation: String::new(),
             },
-            broken: set.broken.lock().contains(&e.id),
+            broken: crate::budgeted::Control::lock(o, &set.broken)?.contains(&e.id),
             scratch: e.scratch.clone(),
         };
         if info.broken {
@@ -2634,10 +2883,14 @@ impl Store {
                 branch_id: upstream_id.unwrap_or(e.from.branch_id),
                 seq: up_head,
             };
-            let f = set.frontiers(&[me, them])?;
-            info.ahead = set.ahead(&f[0], &f[1]);
-            info.behind = set.ahead(&f[1], &f[0]);
-            info.merge_base = set.merge_bases(me, them)?.first().map(|c| set.named(*c));
+            let f = set.frontiers_until(&[me, them], o)?;
+            info.ahead = set.ahead_until(&f[0], &f[1], o)?;
+            info.behind = set.ahead_until(&f[1], &f[0], o)?;
+            info.merge_base = set
+                .merge_bases_until(me, them, o)?
+                .first()
+                .map(|c| set.named_until(*c, o))
+                .transpose()?;
         }
         Ok(info)
     }
