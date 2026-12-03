@@ -370,10 +370,25 @@ impl Annotations {
         dataset_id: uuid::Uuid,
         prealloc: impl FnOnce() -> u64,
     ) -> Result<Option<Written>> {
+        self.append_checked(seq, a, dataset_id, prealloc)
+            .map_err(|(e, _)| e)
+    }
+
+    /// Like [`Self::append`], returning `(error, rollback_failed)` on failure where
+    /// `rollback_failed` is true when a record write failed and truncating/syncing the
+    /// file back to `at` also failed (meaning a complete record for `seq` may remain on
+    /// disk and the caller must keep the writer poisoned).
+    pub(crate) fn append_checked(
+        &mut self,
+        seq: u64,
+        a: Annotation,
+        dataset_id: uuid::Uuid,
+        prealloc: impl FnOnce() -> u64,
+    ) -> std::result::Result<Option<Written>, (Error, bool)> {
         if a.is_empty() {
             return Ok(None);
         }
-        let Some(tail) = self.ensure_file(dataset_id)? else {
+        let Some(tail) = self.ensure_file(dataset_id).map_err(|e| (e, false))? else {
             self.remember(seq, a);
             return Ok(None);
         };
@@ -386,10 +401,11 @@ impl Annotations {
                 Ok(Some(w))
             }
             Err(e) => {
-                // leave no record behind that may not be on the disk, and keep the
-                // header that this very append may have created
-                let _ = tail.cut(at, false);
-                Err(e)
+                // Leave no record behind that may not be on disk, and keep the header
+                // that this very append may have created. Synchronize the cut so any
+                // failed truncation/sync signals `rollback_failed = true`.
+                let rollback_failed = tail.cut(at, true).is_err();
+                Err((e, rollback_failed))
             }
         }
     }
@@ -677,6 +693,12 @@ impl Tail {
         let before = io.alloc;
         let cap = if end > io.alloc { prealloc() } else { 0 };
         wal::write_commit(&io.file, at, &mut io.alloc, data, cap)?;
+        #[cfg(test)]
+        if annotation_test_hooks::take_fail_sync() {
+            return Err(Error::Io(std::io::Error::other(
+                "injected annotation sync_data failure",
+            )));
+        }
         io.file.sync_data()?;
         io.end = end;
         Ok(Written {
@@ -690,6 +712,11 @@ impl Tail {
     fn cut(&self, at: u64, sync: bool) -> std::io::Result<()> {
         let mut io = self.io.lock();
         io.end = at;
+        #[cfg(test)]
+        if annotation_test_hooks::take_fail_cut() {
+            io.direct = Direct::Off;
+            return Err(std::io::Error::other("injected annotation cut failure"));
+        }
         let cut = io.file.set_len(at);
         match &cut {
             Ok(()) => {
@@ -1148,6 +1175,44 @@ pub fn nquads_line(q: &oxrdf::Quad) -> String {
             format!("{} {} {} .", q.subject, q.predicate, q.object)
         }
         g => format!("{} {} {} {g} .", q.subject, q.predicate, q.object),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod annotation_test_hooks {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct Faults {
+        pub fail_sync: bool,
+        pub fail_cut: bool,
+    }
+
+    thread_local! {
+        static FAULTS: RefCell<Faults> = const { RefCell::new(Faults {
+            fail_sync: false,
+            fail_cut: false,
+        }) };
+    }
+
+    pub(crate) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FAULTS.with(|f| *f.borrow_mut() = Faults::default());
+        }
+    }
+
+    pub(crate) fn install(f: Faults) -> Guard {
+        FAULTS.with(|slot| *slot.borrow_mut() = f);
+        Guard
+    }
+
+    pub(super) fn take_fail_sync() -> bool {
+        FAULTS.with(|f| std::mem::take(&mut f.borrow_mut().fail_sync))
+    }
+
+    pub(super) fn take_fail_cut() -> bool {
+        FAULTS.with(|f| std::mem::take(&mut f.borrow_mut().fail_cut))
     }
 }
 

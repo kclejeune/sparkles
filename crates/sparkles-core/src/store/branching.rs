@@ -7828,6 +7828,103 @@ mod source_tests {
             "prefix removed between filter and admission must not bypass prefix_filter: {prefixes:?}"
         );
     }
+
+    #[test]
+    fn prefix_filter_replacement_mid_evaluation_cannot_be_bypassed() {
+        use std::collections::BTreeMap;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Part A: `add_prefixes` retries outside locks when an installed filter `f1` is
+        // replaced with a stricter filter `f2` while `f1` is paused, so `f1`'s `true`
+        // decision is never admitted past `f2`.
+        let dir = tempfile::tempdir().unwrap();
+        let main = Arc::new(Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap());
+        main.create_branch("dev", &BranchOptions::default())
+            .unwrap();
+        let dev = main.branch("dev").unwrap().shared().unwrap();
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let paused_tx = Mutex::new(Some(paused_tx));
+        let go_rx = Mutex::new(go_rx);
+        dev.set_prefix_filter(Some(Arc::new(move |name| {
+            if name == "fresh"
+                && let Some(tx) = paused_tx.lock().take()
+            {
+                let _ = tx.send(());
+                let _ = go_rx.lock().recv_timeout(Duration::from_secs(30));
+            }
+            true
+        })));
+
+        let dev_add = dev.clone();
+        let adder = std::thread::spawn(move || {
+            dev_add.add_prefixes(BTreeMap::from([
+                ("fresh".into(), "urn:fresh:".into()),
+                ("kept".into(), "urn:kept:".into()),
+            ]))
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("first prefix filter should pause on fresh");
+
+        // Replace `f1` with `f2` rejecting `"fresh"` and allowing `"kept"` before `f1` resumes.
+        dev.set_prefix_filter(Some(Arc::new(|name| name == "kept")));
+        go_tx.send(()).unwrap();
+        adder.join().unwrap().unwrap();
+
+        let prefixes = dev.prefixes();
+        assert_eq!(prefixes.get("kept").map(String::as_str), Some("urn:kept:"));
+        assert!(
+            !prefixes.contains_key("fresh"),
+            "replaced prefix_filter f2 must not be bypassed by paused f1: {prefixes:?}"
+        );
+
+        // Part B: Already-fenced commit path (`retry_on_unchecked = false`) treats a stale
+        // evaluation as unchecked when `f1` is replaced by `f2` mid-evaluation.
+        let (paused2_tx, paused2_rx) = mpsc::channel();
+        let (go2_tx, go2_rx) = mpsc::channel();
+        let paused2_tx = Mutex::new(Some(paused2_tx));
+        let go2_rx = Mutex::new(go2_rx);
+        dev.set_prefix_filter(Some(Arc::new(move |name| {
+            if name == "staged"
+                && let Some(tx) = paused2_tx.lock().take()
+            {
+                let _ = tx.send(());
+                let _ = go2_rx.lock().recv_timeout(Duration::from_secs(30));
+            }
+            true
+        })));
+
+        let dev_tx = dev.clone();
+        let committer = std::thread::spawn(move || {
+            let mut txn = dev_tx
+                .try_write_with(crate::commit::CommitKind::Transaction, Default::default())
+                .unwrap();
+            let q = oxttl::NQuadsParser::new()
+                .for_slice(b"<urn:filter-rep> <urn:p> \"v\" .")
+                .next()
+                .unwrap()
+                .unwrap();
+            let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+            txn.insert(ids).unwrap();
+            txn.stage_prefixes(BTreeMap::from([("staged".into(), "urn:staged:".into())]));
+            txn.commit()
+        });
+        paused2_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("staged prefix filter should pause on staged");
+
+        dev.set_prefix_filter(Some(Arc::new(|_| false)));
+        go2_tx.send(()).unwrap();
+        committer.join().unwrap().unwrap();
+
+        assert!(
+            !dev.prefixes().contains_key("staged"),
+            "staged prefix evaluated under replaced filter f1 must not bypass f2"
+        );
+    }
 }
 
 /// Take `mutex` under the cancellation, deadline and no-wait choice of `options`.

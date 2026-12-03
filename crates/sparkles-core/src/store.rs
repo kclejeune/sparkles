@@ -2747,8 +2747,9 @@ pub struct Store {
     /// the prefix names the runtime layer removes (spec C20 §3.2), kept in
     /// `prefixes-removed.json`; a name is never both bound and removed
     removed_prefixes: Mutex<BTreeSet<String>>,
-    /// which prefix names loaded data may bind (spec C20 §3.4), set by the server
-    prefix_filter: Mutex<Option<PrefixFilter>>,
+    /// which prefix names loaded data may bind (spec C20 §3.4), set by the server,
+    /// paired with a monotonically bumped generation so admission detects replacement
+    prefix_filter: Mutex<(u64, Option<PrefixFilter>)>,
     dataset_id: ArcSwap<uuid::Uuid>,
     /// replication role (`primary`, `replica`, `demoted`), checked at every write path
     role: parking_lot::RwLock<crate::replication::Role>,
@@ -3459,7 +3460,7 @@ impl Store {
             prefixes: Mutex::new(prefixes),
             prefixes_poisoned: AtomicBool::new(false),
             removed_prefixes: Mutex::new(BTreeSet::new()),
-            prefix_filter: Mutex::new(None),
+            prefix_filter: Mutex::new((0, None)),
             imported_opening: None,
             _lock: None,
             family: family.clone(),
@@ -4180,7 +4181,7 @@ impl Store {
             prefixes: Mutex::new(prefixes),
             prefixes_poisoned: AtomicBool::new(false),
             removed_prefixes: Mutex::new(removed_prefixes),
-            prefix_filter: Mutex::new(None),
+            prefix_filter: Mutex::new((0, None)),
             imported_opening: imported_retained,
             _lock: Some(lock.clone()),
             family: family.clone(),
@@ -5906,10 +5907,24 @@ impl Store {
         message: Option<Arc<str>>,
         changes: impl FnOnce() -> Option<(Vec<String>, Vec<String>)>,
     ) -> Result<crate::annotations::Annotation> {
+        self.annotate_checked(c, message, changes)
+            .map_err(|(e, _)| e)
+    }
+
+    /// Like [`Self::annotate`], returning `(error, rollback_failed)` on failure where
+    /// `rollback_failed` is true when cutting/syncing `annotations.bin` back also failed
+    /// (meaning an abandoned record for `c.seq` may remain on disk and the writer must
+    /// remain poisoned).
+    fn annotate_checked(
+        &self,
+        c: &CommitInfo,
+        message: Option<Arc<str>>,
+        changes: impl FnOnce() -> Option<(Vec<String>, Vec<String>)>,
+    ) -> std::result::Result<crate::annotations::Annotation, (Error, bool)> {
         let mut a = self.annotations.lock();
         let ann = self.annotation_of(&a, c, message, changes);
         let measures = self.quota.measures();
-        let written = a.append(c.seq, ann.clone(), self.dataset_id(), || {
+        let written = a.append_checked(c.seq, ann.clone(), self.dataset_id(), || {
             self.annotation_prealloc()
         });
         let (_, padding) = a.take_prealloc();
@@ -5919,10 +5934,10 @@ impl Store {
                     .account_annotations(self.dataset_id(), padding, Some((w.grew, measures)))
             }
             Ok(None) => {}
-            Err(e) => {
+            Err((e, rollback_failed)) => {
                 self.quota
                     .account_annotations(self.dataset_id(), padding, None);
-                return Err(e);
+                return Err((e, rollback_failed));
             }
         }
         Ok(ann)
@@ -6785,19 +6800,10 @@ struct PublishFences {
 /// Outcome of evaluating `Store::prefix_filter` outside store/branch locks on a single
 /// snapshot of currently unbound and unremoved candidate keys.
 pub(super) struct PrefixFilterEval {
+    filter_gen: u64,
     filtered: bool,
     allowed: BTreeSet<String>,
     rejected: BTreeSet<String>,
-}
-
-impl PrefixFilterEval {
-    fn empty() -> Self {
-        Self {
-            filtered: false,
-            allowed: BTreeSet::new(),
-            rejected: BTreeSet::new(),
-        }
-    }
 }
 
 impl Store {
@@ -6869,12 +6875,21 @@ impl Store {
     /// `prefixes`, without holding `metadata_publish_gate`, `publish_fence`,
     /// `removed_prefixes`, or `prefixes` across the callback.
     pub(super) fn evaluate_prefix_filter(&self, p: &BTreeMap<String, String>) -> PrefixFilterEval {
+        let (filter_gen, filter) = {
+            let slot = self.prefix_filter.lock();
+            (slot.0, slot.1.clone())
+        };
         if p.is_empty() {
-            return PrefixFilterEval::empty();
+            return PrefixFilterEval {
+                filter_gen,
+                filtered: filter.is_some(),
+                allowed: BTreeSet::new(),
+                rejected: BTreeSet::new(),
+            };
         }
-        let filter = self.prefix_filter.lock().clone();
         let Some(f) = filter else {
             return PrefixFilterEval {
+                filter_gen,
                 filtered: false,
                 allowed: BTreeSet::new(),
                 rejected: BTreeSet::new(),
@@ -6898,6 +6913,7 @@ impl Store {
             }
         }
         PrefixFilterEval {
+            filter_gen,
             filtered: true,
             allowed,
             rejected,
@@ -7034,9 +7050,14 @@ impl Store {
         if self.prefixes_poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        // Check whether a filter exists now (never invoking it under lock) so a filter
-        // installed after an unfiltered pre-check cannot be bypassed.
-        let has_live_filter = self.prefix_filter.lock().is_some();
+        // Check the live filter generation and presence (never invoking the callback
+        // under lock) so a filter installed or replaced after `evaluate_prefix_filter`
+        // ran cannot be bypassed.
+        let (live_gen, has_live_filter) = {
+            let slot = self.prefix_filter.lock();
+            (slot.0, slot.1.is_some())
+        };
+        let filter_stale = live_gen != filter_eval.filter_gen;
         let mut next: Option<BTreeMap<String, String>> = None;
         let mut skipped = 0usize;
         let required = required.iter().map(|k| (k, &p[k], true));
@@ -7059,7 +7080,21 @@ impl Store {
                 }
                 continue;
             }
-            if filter_eval.filtered {
+            if has_live_filter {
+                if filter_stale {
+                    // The installed filter was set or replaced after
+                    // `evaluate_prefix_filter` ran; never admit unchecked.
+                    if retry_on_unchecked {
+                        return Ok(None);
+                    }
+                    if required {
+                        return Err(Error::NotPermitted(format!(
+                            "prefix {k} is removed or controlled by settings"
+                        )));
+                    }
+                    continue;
+                }
+                debug_assert!(filter_eval.filtered);
                 if filter_eval.rejected.contains(k) {
                     if required {
                         return Err(Error::NotPermitted(format!(
@@ -7081,16 +7116,6 @@ impl Store {
                     }
                     continue;
                 }
-            } else if has_live_filter {
-                if retry_on_unchecked {
-                    return Ok(None);
-                }
-                if required {
-                    return Err(Error::NotPermitted(format!(
-                        "prefix {k} is removed or controlled by settings"
-                    )));
-                }
-                continue;
             }
             if self.prefixes_full(map.len() + removed.len())
                 || k.len() > MAX_PREFIX_NAME_BYTES
@@ -7323,7 +7348,9 @@ impl Store {
     /// Set which prefix names loaded data may bind (spec C20 §3.4): the server keeps the
     /// names its settings file declares or locks for the dataset.
     pub fn set_prefix_filter(&self, filter: Option<PrefixFilter>) {
-        *self.prefix_filter.lock() = filter;
+        let mut slot = self.prefix_filter.lock();
+        slot.0 = slot.0.wrapping_add(1);
+        slot.1 = filter;
     }
 
     /// Whether loaded data may bind `prefix`: it is not removed and the filter allows it.
@@ -7331,7 +7358,7 @@ impl Store {
         if self.removed_prefixes.lock().contains(prefix) {
             return false;
         }
-        let filter = self.prefix_filter.lock().clone();
+        let filter = self.prefix_filter.lock().1.clone();
         filter.is_none_or(|f| f(prefix))
     }
 
@@ -8919,22 +8946,23 @@ impl Store {
         let tracked = armed.is_tracked();
         // the commit's message is durable before the switch (no digest: its change
         // set is not at hand)
-        let annotation = match self.annotate(&head, message.clone(), || None) {
+        let annotation = match self.annotate_checked(&head, message.clone(), || None) {
             Ok(ann) => ann,
-            Err(e) => {
-                let cleaned = if prepared_prefixes.is_some() {
-                    let ok = self.clear_staged_prefixes().is_ok();
-                    if ok {
+            Err((e, ann_rollback_failed)) => {
+                let mut cleaned = !ann_rollback_failed;
+                if ann_rollback_failed {
+                    w.poisoned = true;
+                }
+                if prepared_prefixes.is_some() {
+                    if self.clear_staged_prefixes().is_ok() {
                         if let Some(prep) = prepared_prefixes.as_mut() {
                             prep.disarm_staged_fence();
                         }
                     } else {
+                        cleaned = false;
                         w.poisoned = true;
                     }
-                    ok
-                } else {
-                    true
-                };
+                }
                 drop(prepared_prefixes);
                 drop(fences);
                 armed.retire(w, cleaned);
@@ -10869,11 +10897,14 @@ impl WriteTxn<'_> {
         let tracked = armed.is_tracked();
         let annotation = match self
             .store
-            .annotate(&c, message, || Some(self.change_lines()))
+            .annotate_checked(&c, message, || Some(self.change_lines()))
         {
             Ok(ann) => ann,
-            Err(e) => {
-                self.abort_pre_durable(staged, fences, armed, true);
+            Err((e, ann_rollback_failed)) => {
+                if ann_rollback_failed {
+                    self.guard.poisoned = true;
+                }
+                self.abort_pre_durable(staged, fences, armed, !ann_rollback_failed);
                 return Err(e);
             }
         };
@@ -14996,6 +15027,117 @@ mod ordinary_sync_tests {
         assert_eq!(reopened3.snapshot().len(), 0);
         assert!(!reopened3.prefixes().contains_key("ghost-tracked"));
         assert!(!dir3.path().join(STAGED_PREFIXES_FILE).exists());
+    }
+
+    #[test]
+    fn bulk_annotation_rollback_failure_keeps_writer_poisoned_and_reopen_discards() {
+        use oxrdf::{GraphName, Literal, NamedNode, Quad};
+
+        struct OkIntent(std::sync::atomic::AtomicU64);
+        impl crate::guard::CommitIntent for OkIntent {
+            fn persist(&self, _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn retire(&self, seq: u64) -> Result<()> {
+                self.0.store(seq, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let opts = StoreOptions {
+            bulk_threshold: 1,
+            commit_digests: false,
+            ..Default::default()
+        };
+        {
+            let store = Store::open(dir.path(), opts.clone()).unwrap();
+            let intent = OkIntent(std::sync::atomic::AtomicU64::new(0));
+            {
+                let _g = crate::annotations::annotation_test_hooks::install(
+                    crate::annotations::annotation_test_hooks::Faults {
+                        fail_sync: true,
+                        fail_cut: true,
+                    },
+                );
+                let write_opts = crate::guard::WriteOptions {
+                    message: Some("abandoned bulk".into()),
+                    ..Default::default()
+                };
+                let mut tx = store
+                    .try_write_with(CommitKind::Transaction, write_opts)
+                    .unwrap();
+                let mut labels = std::collections::HashMap::new();
+                let mut bulk = Vec::new();
+                for i in 0..2i64 {
+                    let q = Quad::new(
+                        NamedNode::new_unchecked(format!("http://example.org/ann-bulk-{i}")),
+                        NamedNode::new_unchecked("http://example.org/p"),
+                        Literal::from(i),
+                        GraphName::DefaultGraph,
+                    );
+                    bulk.push(tx.encode_quad(&q, &mut labels).unwrap());
+                }
+                tx.insert_bulk(bulk).unwrap();
+                let err = tx
+                    .commit_with_hook(Some(&intent))
+                    .expect_err("injected annotation sync_data failure must abort bulk commit");
+                assert!(matches!(err, Error::Io(_)), "{err:?}");
+            }
+            assert_eq!(intent.0.load(Ordering::SeqCst), 1);
+            // The complete annotation record for seq 1 remains in `annotations.bin` because
+            // the rollback cut failed.
+            assert!(
+                crate::annotations::seqs_of(dir.path(), store.dataset_id())
+                    .is_some_and(|s| s.contains(&1)),
+                "abandoned seq 1 annotation record should remain on disk after failed cut"
+            );
+
+            // A subsequent message-free WAL commit must NOT reuse seq 1 and inherit the
+            // abandoned annotation: the writer must remain poisoned despite intent retirement.
+            let mut next = store.write();
+            let mut labels = std::collections::HashMap::new();
+            let q = Quad::new(
+                NamedNode::new_unchecked("http://example.org/ann-bulk-after"),
+                NamedNode::new_unchecked("http://example.org/p"),
+                Literal::from(99i64),
+                GraphName::DefaultGraph,
+            );
+            let res = next
+                .encode_quad(&q, &mut labels)
+                .and_then(|id| next.insert(id))
+                .and_then(|_| next.commit());
+            assert!(
+                matches!(res, Err(Error::Poisoned)),
+                "tracked bulk write with failed annotation rollback must keep writer poisoned, got {res:?}"
+            );
+        }
+
+        // Reopen truncates `annotations.bin` past the durable head (seq 0), discarding the
+        // abandoned annotation record, so a fresh message-free commit at seq 1 has no message.
+        let reopened = Store::open(dir.path(), opts).unwrap();
+        assert_eq!(reopened.snapshot().len(), 0);
+        assert_eq!(reopened.head_commit().seq, 0);
+        assert!(reopened.annotation(1).is_none());
+        assert!(
+            !crate::annotations::seqs_of(dir.path(), reopened.dataset_id())
+                .is_some_and(|s| s.contains(&1)),
+            "reopen must truncate the abandoned seq 1 annotation record on disk"
+        );
+
+        let mut fresh = reopened.write();
+        let mut labels = std::collections::HashMap::new();
+        let q = Quad::new(
+            NamedNode::new_unchecked("http://example.org/ann-bulk-reopen"),
+            NamedNode::new_unchecked("http://example.org/p"),
+            Literal::from(100i64),
+            GraphName::DefaultGraph,
+        );
+        let id = fresh.encode_quad(&q, &mut labels).unwrap();
+        fresh.insert(id).unwrap();
+        let receipt = fresh.commit().unwrap();
+        assert_eq!(receipt.commit.seq, 1);
+        assert!(reopened.annotation(1).is_none());
     }
 
     #[test]
