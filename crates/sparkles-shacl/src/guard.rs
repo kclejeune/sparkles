@@ -30,15 +30,18 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use oxrdf::{NamedNode, Term};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use sparkles_core::commit::CommitKind;
+use sparkles_core::commit::{CommitInfo, CommitKind};
 pub use sparkles_core::guard::config::{
     Baseline, BaselinePolicy, CONFIG_FILE, CheckRecord, Counters, DataGraphSel, STATUS_FILE,
 };
 use sparkles_core::guard::config::{
-    CheckHistory, DecisionCounts, INFERRED_GRAPH as INFERRED, StatusFile, sha256_hex, write_atomic,
+    INFERRED_GRAPH as INFERRED, StatusFile, sha256_hex, write_atomic,
+};
+use sparkles_core::guard::generic::{
+    self, Before, CheckAction, EvalContext, ExactState, GenericCommitGuard, GuardCheck, GuardEngine,
 };
 use sparkles_core::guard::{
     Candidate, Changes, CommitGuard, GuardLanguage, GuardMode, GuardStatus, Severity,
@@ -49,8 +52,7 @@ use sparkles_core::sparql::ctx::{DEFAULT_GRAPH_IRI, UNION_GRAPH_IRI};
 use sparkles_core::store::{Snapshot, Store};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// A shapes file copied into the database directory.
 pub const SHAPES_FILE: &str = sparkles_core::guard::config::SHACL_SHAPES_FILE;
@@ -248,21 +250,17 @@ struct Exact {
     focus: Arc<Vec<Option<usize>>>,
 }
 
-struct Pending {
-    seq: u64,
-    loaded: Option<Loaded>,
-    baseline: Baseline,
-    exact: Option<Exact>,
-}
+impl ExactState for Exact {
+    fn commit(&self) -> u64 {
+        self.commit
+    }
 
-/// Which pre-state report can be used for grandfather comparison.
-#[derive(Clone, Copy)]
-enum Before<'a> {
-    /// Initial configuration establishes a baseline, including existing violations.
-    Establish,
-    Known(&'a Arc<Snapshot>, &'a Loaded),
-    /// A bypass left unparseable pre-shapes; no result is proven grandfathered.
-    Unproven,
+    fn with_commit(&self, seq: u64) -> Self {
+        Self {
+            commit: seq,
+            ..self.clone()
+        }
+    }
 }
 
 /// A validation and the exact state it leaves.
@@ -305,24 +303,17 @@ pub struct FullShape {
     pub reason: &'static str,
 }
 
-/// Write-time SHACL validation of one store.
-pub struct ShaclGuard {
+struct ShaclEngine {
     cfg: ValidationConfig,
-    loaded: RwLock<Loaded>,
-    /// the states of the commits checked and not yet published, in commit order
-    pending: Mutex<Vec<Pending>>,
-    baseline: Mutex<Option<Baseline>>,
-    exact: Mutex<Option<Exact>>,
-    counters: DecisionCounts,
-    last_full: AtomicU64,
     tuning: RwLock<Tuning>,
-    history: CheckHistory,
-    /// the database directory and the SHA-256 of its `validation.json`, where the state
-    /// of each validated commit is kept
-    persist: Option<(PathBuf, String)>,
     /// the shapes file's triples, when the shapes are graphs and a file: they are merged
     /// with the graphs whenever a write changes them
     file_shapes: Option<Arc<oxrdf::Graph>>,
+}
+
+/// Write-time SHACL validation of one store.
+pub struct ShaclGuard {
+    inner: GenericCommitGuard<ShaclEngine>,
 }
 
 /// The data graph of one state, ready to validate.
@@ -333,19 +324,19 @@ struct State {
 }
 
 impl ShaclGuard {
-    fn new(cfg: ValidationConfig, loaded: Loaded, persist: Option<(PathBuf, String)>) -> Self {
-        ShaclGuard {
+    fn new(
+        cfg: ValidationConfig,
+        loaded: Loaded,
+        file_shapes: Option<Arc<oxrdf::Graph>>,
+        persist: Option<(PathBuf, String)>,
+    ) -> Self {
+        let engine = ShaclEngine {
             cfg,
-            loaded: RwLock::new(loaded),
-            pending: Mutex::new(Vec::new()),
-            baseline: Mutex::new(None),
-            exact: Mutex::new(None),
-            counters: DecisionCounts::default(),
-            last_full: AtomicU64::new(u64::MAX),
             tuning: RwLock::new(Tuning::default()),
-            history: CheckHistory::default(),
-            persist,
-            file_shapes: None,
+            file_shapes,
+        };
+        ShaclGuard {
+            inner: GenericCommitGuard::new(engine, loaded, persist),
         }
     }
 
@@ -359,69 +350,68 @@ impl ShaclGuard {
 
     #[doc(hidden)]
     pub fn fork_detached(&self, snap: &Snapshot) -> Result<Arc<Self>> {
-        let loaded = if let Some(graphs) = &self.cfg.shapes.graphs {
+        let eng = self.inner.engine();
+        let loaded = if let Some(graphs) = &eng.cfg.shapes.graphs {
             Loaded::new(Shapes::from_store_graphs_with(
                 snap,
                 graphs,
-                self.file_shapes.as_deref(),
+                eng.file_shapes.as_deref(),
             )?)
         } else {
-            self.loaded.read().clone()
+            self.inner.model()
         };
-        let mut fork = Self::new(self.cfg.clone(), loaded, None);
-        fork.file_shapes = self.file_shapes.clone();
-        *fork.tuning.write() = *self.tuning.read();
-        Ok(Arc::new(fork))
+        let engine = ShaclEngine {
+            cfg: eng.cfg.clone(),
+            tuning: RwLock::new(*eng.tuning.read()),
+            file_shapes: eng.file_shapes.clone(),
+        };
+        Ok(Arc::new(Self {
+            inner: self.inner.fork_with(engine, loaded),
+        }))
     }
 
     pub fn config(&self) -> &ValidationConfig {
-        &self.cfg
+        &self.inner.engine().cfg
     }
 
     /// The shapes every write is validated against now. They are read again when a
     /// write changes a shapes graph.
     pub fn shapes(&self) -> Arc<Shapes> {
-        self.loaded.read().shapes.clone()
+        self.inner.model().shapes
     }
 
     /// The data graph a validation of `snap` reads under this guard's configuration, as
     /// validation options (no limits set): `None` when the configuration lists data
     /// graphs none of which exists in `snap`.
     pub fn data_graph_options(&self, snap: &Snapshot) -> Option<ValidateOptions> {
-        self.cfg.validate_options(snap)
+        self.config().validate_options(snap)
     }
 
     /// The limits past which a write is validated in full.
     pub fn tuning(&self) -> Tuning {
-        *self.tuning.read()
+        *self.inner.engine().tuning.read()
     }
 
     /// Change the limits past which a write is validated in full (for tests and
     /// benchmarks).
     #[doc(hidden)]
     pub fn set_tuning(&self, t: Tuning) {
-        *self.tuning.write() = t;
-    }
-
-    fn count(&self, s: GuardStatus) {
-        self.counters.count(s);
-    }
-
-    fn grandfather(&self) -> bool {
-        self.cfg.baseline == BaselinePolicy::Grandfather
+        *self.inner.engine().tuning.write() = t;
     }
 
     pub fn status(&self) -> ValidationStatus {
-        let loaded = self.loaded.read().clone();
+        let loaded = self.inner.model();
         let shape_count = loaded.shapes.len();
-        let last = self.last_full.load(Ordering::Relaxed);
+        let last = self.inner.last_full_millis();
         let mut warnings = Vec::new();
         if shape_count == 0 {
             warnings.push("the shapes graph has no shapes".to_string());
         }
-        if last != u64::MAX && last > 1000 {
+        if let Some(ms) = last
+            && ms > 1000
+        {
             warnings.push(format!(
-                "full validation took {last} ms; writes that are not validated incrementally wait for it"
+                "full validation took {ms} ms; writes that are not validated incrementally wait for it"
             ));
         }
         let full_shapes: Vec<FullShape> = loaded
@@ -436,72 +426,33 @@ impl ShaclGuard {
             .filter(|&si| loaded.model.validated(si))
             .count();
         ValidationStatus {
-            mode: self.cfg.mode,
+            mode: self.config().mode,
             shape_count,
-            baseline: self.baseline.lock().clone(),
-            last_full_millis: (last != u64::MAX).then_some(last),
-            counters: self.counters.get(),
+            baseline: self.inner.baseline(),
+            last_full_millis: last,
+            counters: self.inner.counters(),
             warnings,
             incremental: IncrementalStatus {
                 local_shapes: validated - full_shapes.len(),
                 full_shapes,
             },
-            last_check: self.history.last(),
-            recent_rejections: self.history.rejected(),
+            last_check: self.inner.history().last(),
+            recent_rejections: self.inner.history().rejected(),
         }
     }
+}
 
-    /// What the guard knows of the state at commit `base`: the shapes in force, and the
-    /// baseline and exact counts when they are known. A commit of a group is checked
-    /// while the commits before it wait for their fence, so the state comes from the
-    /// commit in flight when there is one, and from the published state otherwise.
-    fn state_at(&self, base: u64) -> (Loaded, Option<Baseline>, Option<Exact>) {
-        let pending = self.pending.lock();
-        let loaded = pending
-            .iter()
-            .rev()
-            .filter(|p| p.seq <= base)
-            .find_map(|p| p.loaded.clone())
-            .unwrap_or_else(|| self.loaded.read().clone());
-        match pending.iter().find(|p| p.seq == base) {
-            Some(p) => (loaded, Some(p.baseline.clone()), p.exact.clone()),
-            // A baseline of another commit says nothing of this one: a write that bypassed
-            // the guard sits between them (its mark is on the published baseline, and
-            // the publication of an earlier commit may have put the old one back).
-            None => (
-                loaded,
-                self.baseline.lock().clone().map(|b| {
-                    if b.commit == base {
-                        b
-                    } else {
-                        Baseline {
-                            conforms: None,
-                            ..b
-                        }
-                    }
-                }),
-                self.exact.lock().clone().filter(|e| e.commit == base),
-            ),
-        }
-    }
-
-    /// Keep the state commit `p.seq` leaves until it is published. A state kept for
-    /// that commit or a later one belongs to a write that did not happen.
-    fn stage(&self, p: Pending) {
-        let mut pending = self.pending.lock();
-        pending.retain(|q| q.seq < p.seq);
-        pending.push(p);
+impl ShaclEngine {
+    fn grandfather(&self) -> bool {
+        self.cfg.baseline == BaselinePolicy::Grandfather
     }
 
     fn deadline(&self, t0: Instant, o: &WriteOptions) -> Instant {
-        let d = t0 + Duration::from_secs_f64(self.cfg.timeout_seconds);
-        o.deadline.map_or(d, |x| d.min(x))
+        generic::deadline(self.cfg.timeout_seconds, t0, o)
     }
 
     fn limit(&self, o: &WriteOptions) -> usize {
-        o.report_limit
-            .unwrap_or(self.cfg.report_limit)
-            .clamp(1, 10_000)
+        generic::report_limit(self.cfg.report_limit, o)
     }
 
     /// The data graph of `snap` (`None`: none of the listed data graphs exists).
@@ -555,14 +506,16 @@ impl ShaclGuard {
     /// before the write, with the shapes it had) is validated too, and the results
     /// `view` adds decide. Initial installation establishes a baseline; an unparseable
     /// bypassed pre-schema instead leaves post-state blocking results unproven.
+    #[allow(clippy::too_many_arguments)]
     fn full(
         &self,
         view: &Arc<Snapshot>,
         loaded: &Loaded,
-        before: Before<'_>,
+        before: Before<'_, Loaded>,
         o: &WriteOptions,
         reason: Option<Fallback>,
         commit: u64,
+        record_full: impl FnOnce(u64),
     ) -> sparkles_core::Result<Checked> {
         let t0 = Instant::now();
         let deadline = self.deadline(t0, o);
@@ -614,9 +567,7 @@ impl ShaclGuard {
             None => vec![false; listed.len()],
         });
         let ms = t0.elapsed().as_millis() as u64;
-        if o.dry_run.is_none() {
-            self.last_full.store(ms, Ordering::Relaxed);
-        }
+        record_full(ms);
         let summary = summarize(
             &self.cfg,
             listed,
@@ -655,7 +606,7 @@ impl ShaclGuard {
         let base = Arc::new(c.base.clone());
         let mut post = self.state(&c.view, shapes, c.opts)?;
         let mut pre = self.state(&base, shapes, c.opts)?;
-        let tuning = self.tuning();
+        let tuning = *self.tuning.read();
         let mut extra;
         let mut changes = changes;
         if model.uses_classes() {
@@ -756,40 +707,6 @@ impl ShaclGuard {
         }))
     }
 
-    /// A write that cannot change the results: the state of the head carries over
-    /// (unless the write is a dry run, which records nothing).
-    fn skipped(
-        &self,
-        seq: u64,
-        live: bool,
-        baseline: Option<Baseline>,
-        exact: Option<Exact>,
-    ) -> ValidationSummary {
-        if !live {
-            let mut s =
-                ValidationSummary::empty(GuardStatus::Skipped, self.cfg.mode, self.cfg.threshold);
-            s.limit = self.cfg.report_limit;
-            return s;
-        }
-        self.count(GuardStatus::Skipped);
-        let baseline = baseline.map(|b| Baseline { commit: seq, ..b });
-        let exact = exact.map(|e| Exact { commit: seq, ..e });
-        if let Some(baseline) = baseline {
-            self.stage(Pending {
-                seq,
-                loaded: None,
-                baseline,
-                exact,
-            });
-        } else {
-            self.discard_pending(seq);
-        }
-        let mut s =
-            ValidationSummary::empty(GuardStatus::Skipped, self.cfg.mode, self.cfg.threshold);
-        s.limit = self.cfg.report_limit;
-        s
-    }
-
     /// Validate a write to the data graph with unchanged shapes: incrementally when the
     /// guard knows the state of the head exactly, in full otherwise.
     fn check_data(
@@ -797,8 +714,9 @@ impl ShaclGuard {
         c: &Candidate<'_>,
         loaded: &Loaded,
         exact: Option<Exact>,
+        ctx: &EvalContext<'_>,
     ) -> sparkles_core::Result<Checked> {
-        let seq = c.base.commit + 1;
+        let seq = ctx.seq();
         let base = Arc::new(c.base.clone());
         let full = |reason| {
             self.full(
@@ -808,6 +726,7 @@ impl ShaclGuard {
                 c.opts,
                 Some(reason),
                 seq,
+                |ms| ctx.record_full_millis(ms),
             )
         };
         let Changes::Log(log) = c.changes else {
@@ -857,6 +776,139 @@ impl ShaclGuard {
             .map(|(_, q)| q[1])
             .collect();
         loaded.model.reads_any(&c.view, &preds)
+    }
+}
+
+impl GuardEngine for ShaclEngine {
+    type Model = Loaded;
+    type Exact = Exact;
+    type Extra = ();
+
+    const LANGUAGE: GuardLanguage = GuardLanguage::Shacl;
+    const SPECULATIVE: bool = true;
+
+    fn mode(&self) -> GuardMode {
+        self.cfg.mode
+    }
+
+    fn threshold(&self) -> Severity {
+        self.cfg.threshold
+    }
+
+    fn baseline_policy(&self) -> BaselinePolicy {
+        self.cfg.baseline
+    }
+
+    fn timeout_seconds(&self) -> f64 {
+        self.cfg.timeout_seconds
+    }
+
+    fn report_limit(&self) -> usize {
+        self.cfg.report_limit
+    }
+
+    fn skip_extra(&self) -> Self::Extra {}
+
+    fn evaluate(
+        &self,
+        c: &Candidate<'_>,
+        ctx: &EvalContext<'_>,
+        loaded: &Loaded,
+        base_baseline: Option<&Baseline>,
+        base_exact: Option<Exact>,
+    ) -> sparkles_core::Result<CheckAction<Loaded, Exact, ()>> {
+        // relevance: a write that touches neither the data graph nor the shapes cannot
+        // change the report
+        let (mut data, mut shapes_changed) = (false, false);
+        match c.changes.graphs() {
+            Some(gs) => {
+                for g in gs {
+                    let (d, s) = self.cfg.touches(&c.view, g);
+                    data |= d;
+                    shapes_changed |= s;
+                }
+            }
+            None => (data, shapes_changed) = (true, !self.cfg.shapes_graphs().is_empty()),
+        }
+        if !data && !shapes_changed {
+            return Ok(CheckAction::Skipped);
+        }
+        let unknown = base_baseline.is_none_or(|b| b.conforms.is_none());
+        let refresh = unknown && !self.cfg.shapes_graphs().is_empty();
+        let (checked, new_loaded) = if shapes_changed || refresh {
+            // A bypass or unknown base invalidates the cached graph-backed schema too.
+            // Refreshed shapes stay with this sequence until successful publication.
+            let new = match Shapes::from_store_graphs_classified(
+                &c.view,
+                self.cfg.shapes_graphs(),
+                self.file_shapes.as_deref(),
+            ) {
+                Ok(s) => Loaded::new(s),
+                Err(GraphShapesError::Read(e)) => return Err(engine_error(e)),
+                Err(GraphShapesError::Parse(e)) => {
+                    return Ok(CheckAction::ShapesError(format!("{e:#}")));
+                }
+            };
+            let base = Arc::new(c.base.clone());
+            let pre_loaded = if refresh && shapes_changed && self.grandfather() {
+                Some(
+                    match Shapes::from_store_graphs_classified(
+                        &base,
+                        self.cfg.shapes_graphs(),
+                        self.file_shapes.as_deref(),
+                    ) {
+                        Ok(shapes) => Ok(Loaded::new(shapes)),
+                        // Only a parse failure permits conservative post-state comparison.
+                        Err(GraphShapesError::Parse(_)) => Err(()),
+                        Err(GraphShapesError::Read(e)) => return Err(engine_error(e)),
+                    },
+                )
+            } else {
+                None
+            };
+            let before = match &pre_loaded {
+                Some(Ok(old)) => Before::Known(&base, old),
+                Some(Err(())) => Before::Unproven,
+                None => Before::Known(
+                    &base,
+                    if refresh && !shapes_changed {
+                        &new
+                    } else {
+                        loaded
+                    },
+                ),
+            };
+            let checked = self.full(
+                &c.view,
+                &new,
+                before,
+                c.opts,
+                // a load from sources may have changed anything, the shapes included
+                Some(if shapes_changed {
+                    match c.changes {
+                        Changes::Unknown => Fallback::Bulk,
+                        _ => Fallback::Shapes,
+                    }
+                } else {
+                    Fallback::Baseline
+                }),
+                ctx.seq(),
+                |ms| ctx.record_full_millis(ms),
+            )?;
+            (checked, Some(new))
+        } else {
+            // a write no shape can read: with the state of the head known, it carries over
+            if base_exact.is_some() && !self.reads_changes(c, loaded) {
+                return Ok(CheckAction::Skipped);
+            }
+            (self.check_data(c, loaded, base_exact, ctx)?, None)
+        };
+        Ok(CheckAction::Checked(GuardCheck {
+            summary: checked.summary,
+            exact: Some(checked.exact),
+            model: new_loaded,
+            extra: (),
+        }))
     }
 }
 
@@ -986,20 +1038,13 @@ fn new_blocking(
     before: &[ValidationResult],
     threshold: Severity,
 ) -> Vec<bool> {
-    let mut left: FxHashMap<ResultKey, usize> = FxHashMap::default();
-    for r in before {
-        *left.entry(key(r)).or_default() += 1;
-    }
-    after
-        .iter()
-        .map(|r| match left.get_mut(&key(r)) {
-            Some(n) if *n > 0 => {
-                *n -= 1;
-                false
-            }
-            _ => severity_of(r.severity.as_str()) >= threshold,
-        })
-        .collect()
+    generic::new_blocking_multiset(
+        after,
+        before,
+        key,
+        |_| true,
+        |r| severity_of(r.severity.as_str()) >= threshold,
+    )
 }
 
 /// Rank and bound the results listed, and decide under `cfg` with the exact counts of
@@ -1046,11 +1091,7 @@ fn summarize(
         .take(limit)
         .map(|(_, _, _, _, r)| r)
         .collect();
-    let status = match (introduced_n.unwrap_or(blocking) > 0, cfg.mode) {
-        (true, GuardMode::Reject) => GuardStatus::Rejected,
-        (true, _) => GuardStatus::Warned,
-        (false, _) => GuardStatus::Passed,
-    };
+    let status = generic::decide_status(cfg.mode, blocking, introduced_n);
     let report_turtle = (status == GuardStatus::Rejected).then(|| {
         ValidationReport {
             conforms: total == 0,
@@ -1081,194 +1122,37 @@ fn summarize(
     }
 }
 
-fn baseline_of(s: &ValidationSummary, commit: u64) -> Baseline {
-    Baseline {
-        commit,
-        conforms: Some(s.blocking == 0),
-        blocking: s.blocking,
-        total: s.total,
-        by_severity: s.by_severity,
-        millis: s.millis,
-    }
-}
-
 impl CommitGuard for ShaclGuard {
     fn check(&self, c: &Candidate<'_>) -> sparkles_core::Result<ValidationSummary> {
-        let seq = c.base.commit + 1;
-        // a dry run validates like a write and records nothing: no counters, no history,
-        // no state for the next commit
-        let live = c.opts.dry_run.is_none();
-        // relevance: a write that touches neither the data graph nor the shapes cannot
-        // change the report
-        let (mut data, mut shapes_changed) = (false, false);
-        match c.changes.graphs() {
-            Some(gs) => {
-                for g in gs {
-                    let (d, s) = self.cfg.touches(&c.view, g);
-                    data |= d;
-                    shapes_changed |= s;
-                }
-            }
-            None => (data, shapes_changed) = (true, !self.cfg.shapes_graphs().is_empty()),
-        }
-        let (loaded, base_baseline, base_exact) = self.state_at(c.base.commit);
-        if !data && !shapes_changed {
-            return Ok(self.skipped(seq, live, base_baseline, base_exact));
-        }
-        let unknown = base_baseline.as_ref().is_none_or(|b| b.conforms.is_none());
-        let refresh = unknown && !self.cfg.shapes_graphs().is_empty();
-        let (checked, new_loaded) = if shapes_changed || refresh {
-            // A bypass or unknown base invalidates the cached graph-backed schema too.
-            // Refreshed shapes stay with this sequence until successful publication.
-            let new = match Shapes::from_store_graphs_classified(
-                &c.view,
-                self.cfg.shapes_graphs(),
-                self.file_shapes.as_deref(),
-            ) {
-                Ok(s) => Loaded::new(s),
-                Err(GraphShapesError::Read(e)) => return Err(engine_error(e)),
-                Err(GraphShapesError::Parse(e)) => {
-                    let mut s = ValidationSummary::empty(
-                        GuardStatus::Rejected,
-                        self.cfg.mode,
-                        self.cfg.threshold,
-                    );
-                    s.limit = self.cfg.report_limit;
-                    s.shapes_error = Some(format!("{e:#}"));
-                    if live {
-                        self.count(GuardStatus::Rejected);
-                        self.history.record(c.kind, &s);
-                    }
-                    return Ok(s);
-                }
-            };
-            let base = Arc::new(c.base.clone());
-            let pre_loaded = if refresh && shapes_changed && self.grandfather() {
-                Some(
-                    match Shapes::from_store_graphs_classified(
-                        &base,
-                        self.cfg.shapes_graphs(),
-                        self.file_shapes.as_deref(),
-                    ) {
-                        Ok(shapes) => Ok(Loaded::new(shapes)),
-                        // Only a parse failure permits conservative post-state comparison.
-                        Err(GraphShapesError::Parse(_)) => Err(()),
-                        Err(GraphShapesError::Read(e)) => return Err(engine_error(e)),
-                    },
-                )
-            } else {
-                None
-            };
-            let before = match &pre_loaded {
-                Some(Ok(old)) => Before::Known(&base, old),
-                Some(Err(())) => Before::Unproven,
-                None => Before::Known(
-                    &base,
-                    if refresh && !shapes_changed {
-                        &new
-                    } else {
-                        &loaded
-                    },
-                ),
-            };
-            let checked = self.full(
-                &c.view,
-                &new,
-                before,
-                c.opts,
-                // a load from sources may have changed anything, the shapes included
-                Some(if shapes_changed {
-                    match c.changes {
-                        Changes::Unknown => Fallback::Bulk,
-                        _ => Fallback::Shapes,
-                    }
-                } else {
-                    Fallback::Baseline
-                }),
-                seq,
-            )?;
-            (checked, Some(new))
-        } else {
-            // a write no shape can read: with the state of the head known, it carries over
-            if base_exact.is_some() && !self.reads_changes(c, &loaded) {
-                return Ok(self.skipped(seq, live, base_baseline, base_exact));
-            }
-            (self.check_data(c, &loaded, base_exact)?, None)
-        };
-        let summary = checked.summary;
-        if !live {
-            return Ok(summary);
-        }
-        self.count(summary.status);
-        self.history.record(c.kind, &summary);
-        if summary.status != GuardStatus::Rejected {
-            self.stage(Pending {
-                seq,
-                loaded: new_loaded,
-                baseline: baseline_of(&summary, seq),
-                exact: Some(checked.exact),
-            });
-        }
-        Ok(summary)
+        self.inner.check(c)
     }
 
     fn committed(&self, seq: u64) {
-        // the state moves from the commits in flight to the published one under the lock
-        // the checks read both under
-        let mut pending = self.pending.lock();
-        let at = pending
-            .iter()
-            .position(|p| p.seq == seq)
-            .map(|i| pending.remove(i));
-        // a state kept for an earlier commit belongs to one that was never published
-        pending.retain(|p| p.seq > seq);
-        match at {
-            Some(p) => {
-                if let Some(l) = p.loaded.clone() {
-                    *self.loaded.write() = l;
-                }
-                *self.baseline.lock() = Some(p.baseline.clone());
-                *self.exact.lock() = p.exact.clone();
-                drop(pending);
-                if let (Some((root, hash)), Some(_)) = (&self.persist, &p.exact)
-                    && let Err(e) = StatusFile::of(&p.baseline, hash).write(root)
-                {
-                    tracing::warn!("cannot write {STATUS_FILE}: {e}");
-                }
-            }
-            // a commit the guard did not judge: the state is unknown
-            None => {
-                if let Some(b) = self.baseline.lock().as_mut() {
-                    b.commit = seq;
-                    b.conforms = None;
-                }
-                *self.exact.lock() = None;
-            }
-        }
+        self.inner.committed(seq);
     }
 
     fn speculative(&self) -> bool {
-        true
+        self.inner.speculative()
     }
 
     fn bypassed(&self, seq: u64) {
-        self.pending.lock().retain(|p| p.seq < seq);
-        self.count(GuardStatus::Bypassed);
-        if let Some(b) = self.baseline.lock().as_mut() {
-            b.conforms = None;
-        }
-        *self.exact.lock() = None;
+        self.inner.bypassed(seq);
+    }
+
+    fn close(&self, head: &CommitInfo, snapshot: &Snapshot) {
+        self.inner.close(head, snapshot);
+    }
+
+    fn rekey(&self, old: &Snapshot, new: &Snapshot) {
+        self.inner.rekey(old, new);
     }
 
     fn describe(&self) -> String {
-        format!(
-            "write-time SHACL validation ({})",
-            match self.cfg.mode {
-                GuardMode::Reject => "reject",
-                GuardMode::Warn => "warn",
-                GuardMode::Off => "off",
-            }
-        )
+        self.inner.describe()
+    }
+
+    fn language(&self) -> GuardLanguage {
+        self.inner.language()
     }
 }
 
@@ -1276,12 +1160,10 @@ impl CommitGuard for ShaclGuard {
 
 /// `validation.json` of a database, if any, and the SHA-256 of the file.
 fn read_config_hashed(root: &Path) -> Result<Option<(ValidationConfig, String)>> {
-    let path = root.join(CONFIG_FILE);
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let Some(bytes) = generic::read_config_bytes(root)? else {
+        return Ok(None);
     };
+    let path = root.join(CONFIG_FILE);
     let cfg: ValidationConfig =
         serde_json::from_slice(&bytes).with_context(|| format!("{}", path.display()))?;
     cfg.check()?;
@@ -1372,8 +1254,7 @@ pub fn validate_staged(dir: &Path, snap: &Snapshot) -> Result<Option<Arc<ShaclGu
     }
     let (shapes, file_shapes) = load_shapes(&cfg, Some(dir), snap)?;
     let loaded = Loaded::new(shapes);
-    let mut g = ShaclGuard::new(cfg, loaded, Some((dir.to_path_buf(), hash)));
-    g.file_shapes = file_shapes;
+    let g = ShaclGuard::new(cfg, loaded, file_shapes, Some((dir.to_path_buf(), hash)));
     Ok(Some(Arc::new(g)))
 }
 
@@ -1396,18 +1277,21 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShaclGuard>>> {
     let (shapes, file_shapes) = load_shapes(&cfg, Some(root), &store.snapshot())?;
     let loaded = Loaded::new(shapes);
     let n = loaded.shapes.len();
-    let mut g = ShaclGuard::new(cfg, loaded, Some((root.to_path_buf(), hash.clone())));
-    g.file_shapes = file_shapes;
-    let g = Arc::new(g);
+    let g = Arc::new(ShaclGuard::new(
+        cfg,
+        loaded,
+        file_shapes,
+        Some((root.to_path_buf(), hash.clone())),
+    ));
     let head = store.head_commit().seq;
     if let Some(b) = StatusFile::read(root, head, &hash) {
-        *g.exact.lock() = Some(Exact {
+        g.inner.set_exact(Some(Exact {
             commit: head,
             counts: b.by_severity,
             per_shape: FxHashMap::default(),
             focus: Arc::new(vec![None; n]),
-        });
-        *g.baseline.lock() = Some(b);
+        }));
+        g.inner.set_baseline(Some(b));
     }
     store.set_guard(Some(g.clone()));
     store.set_guard_required(true);
@@ -1432,12 +1316,7 @@ pub fn set_config(store: &Store, cfg: Option<ValidationConfig>) -> Result<SetOut
     let root = store.root().map(Path::to_path_buf);
     let txn = store.write_as(CommitKind::Transaction);
     let Some(cfg) = cfg.filter(|c| c.mode != GuardMode::Off) else {
-        store.set_guard(None);
-        store.set_guard_required(false);
-        if let Some(r) = &root {
-            sparkles_core::guard::config::remove_files(r, &[])?;
-            StatusFile::remove(r)?;
-        }
+        generic::remove_guard_config(store, root.as_deref())?;
         drop(txn);
         return Ok(SetOutcome::Removed);
     };
@@ -1447,7 +1326,7 @@ pub fn set_config(store: &Store, cfg: Option<ValidationConfig>) -> Result<SetOut
     if guard.rejects_initial(&summary) {
         return Ok(SetOutcome::NotConforming(summary));
     }
-    let cfg = &mut guard.cfg;
+    let cfg = &mut guard.inner.engine_mut().cfg;
     let mut persist = None;
     if let Some(r) = &root {
         // a ShEx configuration this one replaces leaves nothing behind
@@ -1472,9 +1351,9 @@ pub fn set_config(store: &Store, cfg: Option<ValidationConfig>) -> Result<SetOut
         write_atomic(&r.join(CONFIG_FILE), &bytes)?;
         persist = Some((r.clone(), sha256_hex(&bytes)));
     }
-    guard.persist = persist;
-    if let Some((r, hash)) = &guard.persist {
-        StatusFile::of(&baseline_of(&summary, head), hash).write(r)?;
+    guard.inner.set_persist(persist);
+    if let Some((r, hash)) = guard.inner.persist() {
+        StatusFile::of(&generic::baseline_of(&summary, head), hash).write(r)?;
     }
     let guard = Arc::new(guard);
     store.set_guard(Some(guard.clone()));
@@ -1512,24 +1391,29 @@ fn prepare(
     if establish {
         cfg.updated = Some(sparkles_core::guard::config::now_rfc3339());
     }
-    let mut guard = ShaclGuard::new(cfg, loaded.clone(), None);
-    guard.file_shapes = file_shapes;
+    let guard = ShaclGuard::new(cfg, loaded.clone(), file_shapes, None);
     let summary = if establish {
-        let checked = guard.full(
+        let checked = guard.inner.engine().full(
             snap,
             &loaded,
             Before::Establish,
             &WriteOptions::default(),
             None,
             snap.commit,
+            |ms| guard.inner.record_full_millis(ms),
         )?;
         let summary = checked.summary;
-        *guard.baseline.lock() = Some(baseline_of(&summary, snap.commit));
-        *guard.exact.lock() = Some(checked.exact);
-        guard.last_full.store(summary.millis, Ordering::Relaxed);
+        guard
+            .inner
+            .set_baseline(Some(generic::baseline_of(&summary, snap.commit)));
+        guard.inner.set_exact(Some(checked.exact));
         summary
     } else {
-        ValidationSummary::empty(GuardStatus::Skipped, guard.cfg.mode, guard.cfg.threshold)
+        ValidationSummary::empty(
+            GuardStatus::Skipped,
+            guard.config().mode,
+            guard.config().threshold,
+        )
     };
     Ok((guard, summary))
 }
@@ -1545,37 +1429,25 @@ impl ShaclGuard {
         hash: String,
         head: u64,
     ) -> (Arc<Self>, Option<StatusFile>) {
-        let baseline = self.baseline.lock().clone();
-        let exact = self.exact.lock().clone();
-        let status = baseline
-            .as_ref()
-            .filter(|b| b.commit == head && b.conforms.is_some() && exact.is_some())
-            .map(|b| StatusFile::of(b, &hash));
-        let guard = Self {
+        let eng = self.inner.engine();
+        let engine = ShaclEngine {
             cfg,
-            loaded: RwLock::new(self.loaded.read().clone()),
-            pending: Mutex::new(Vec::new()),
-            baseline: Mutex::new(baseline),
-            exact: Mutex::new(exact),
-            counters: self.counters.clone(),
-            last_full: AtomicU64::new(self.last_full.load(Ordering::Relaxed)),
-            tuning: RwLock::new(*self.tuning.read()),
-            history: self.history.clone(),
-            persist: Some((root.to_path_buf(), hash)),
-            file_shapes: self.file_shapes.clone(),
+            tuning: RwLock::new(*eng.tuning.read()),
+            file_shapes: eng.file_shapes.clone(),
         };
-        (Arc::new(guard), status)
+        let (inner, status) = self.inner.retain_persistent(engine, root, hash, head);
+        (Arc::new(Self { inner }), status)
     }
 
     /// Discard a candidate's state when a different guard refused it.
     #[doc(hidden)]
     pub fn discard_pending(&self, seq: u64) {
-        self.pending.lock().retain(|p| p.seq < seq);
+        self.inner.discard_pending(seq);
     }
 
     #[doc(hidden)]
     pub fn rejects_initial(&self, summary: &ValidationSummary) -> bool {
-        self.cfg.mode == GuardMode::Reject && self.cfg.baseline.is_strict() && summary.blocking > 0
+        self.inner.rejects_initial(summary)
     }
 }
 
@@ -1584,7 +1456,8 @@ mod control_tests {
     use super::*;
     use sparkles_core::io::RdfFormat;
     use sparkles_core::store::StoreOptions;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     #[test]
     fn operation_controls_survive_guard_adapter_and_runtime() {
@@ -1593,7 +1466,7 @@ mod control_tests {
         let cfg =
             serde_json::from_value(serde_json::json!({"mode":"warn", "shapes":{"inline":text}}))
                 .unwrap();
-        let guard = ShaclGuard::new(cfg, Loaded::new(shapes.clone()), None);
+        let guard = ShaclGuard::new(cfg, Loaded::new(shapes.clone()), None, None);
         let store = Store::in_memory(StoreOptions::default());
         let snap = store.snapshot();
         let flag = Arc::new(AtomicBool::new(false));
@@ -1614,7 +1487,12 @@ mod control_tests {
             if source == 2 {
                 opts.deadline = Some(Instant::now());
             }
-            let mut state = guard.state(&snap, &shapes, &opts).unwrap().unwrap();
+            let mut state = guard
+                .inner
+                .engine()
+                .state(&snap, &shapes, &opts)
+                .unwrap()
+                .unwrap();
             assert_eq!(state.opts.deadline, opts.deadline);
             assert!(state.opts.cancellation.as_ref().unwrap().check().is_ok());
             if source == 0 {
@@ -1623,7 +1501,7 @@ mod control_tests {
             if source == 1 {
                 primary.store(true, Ordering::Relaxed);
             }
-            let result = ShaclGuard::run(Some(&mut state), &shapes, &[Sel::All], None, deadline);
+            let result = ShaclEngine::run(Some(&mut state), &shapes, &[Sel::All], None, deadline);
             assert_eq!(
                 state.opts.deadline, opts.deadline,
                 "no renewed guard deadline"
@@ -1641,10 +1519,13 @@ mod control_tests {
 #[cfg(test)]
 mod pending_tests {
     use super::*;
+    use parking_lot::Mutex;
     use sparkles_core::Error;
     use sparkles_core::sparql::QueryOptions;
     use sparkles_core::sparql::update::update;
     use sparkles_core::store::StoreOptions;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     fn configured(grouped: bool) -> (tempfile::TempDir, Store, Arc<ShaclGuard>) {
         let dir = tempfile::tempdir().unwrap();
@@ -1700,7 +1581,7 @@ mod pending_tests {
             &QueryOptions::default(),
         )
         .unwrap();
-        let mut cfg = previous.cfg.clone();
+        let mut cfg = previous.config().clone();
         cfg.mode = mode;
         cfg.baseline = policy;
         cfg.shapes = ShapesSource {
@@ -1769,7 +1650,10 @@ mod pending_tests {
                 (GuardStatus::Passed, 0, Some(0))
             );
             assert_eq!(summary.by_severity.warning, 1);
-            assert_eq!(guard.baseline.lock().as_ref().unwrap().conforms, Some(true));
+            assert_eq!(
+                guard.inner.baseline().as_ref().unwrap().conforms,
+                Some(true)
+            );
         }
     }
 
@@ -1791,7 +1675,7 @@ mod pending_tests {
             },
         )
         .unwrap();
-        assert_eq!(guard.baseline.lock().as_ref().unwrap().conforms, None);
+        assert_eq!(guard.inner.baseline().as_ref().unwrap().conforms, None);
         let before = store.snapshot().commit;
         let result = update(
             &store,
@@ -1830,7 +1714,7 @@ mod pending_tests {
         let (_dir, store, guard) =
             graph_configured(false, GuardMode::Reject, BaselinePolicy::Strict);
         change_count(&store, "1", &bypass()).unwrap();
-        let old = guard.loaded.read().shapes.clone();
+        let old = guard.shapes();
         let unrelated = update(
             &store,
             "INSERT DATA { GRAPH <urn:unrelated> { <urn:x> <urn:y> <urn:z> } }",
@@ -1841,9 +1725,9 @@ mod pending_tests {
             unrelated.commit.unwrap().validation.unwrap().status,
             GuardStatus::Skipped
         );
-        assert_eq!(guard.baseline.lock().as_ref().unwrap().conforms, None);
+        assert_eq!(guard.inner.baseline().as_ref().unwrap().conforms, None);
         let head = store.snapshot().commit;
-        let baseline = guard.baseline.lock().clone();
+        let baseline = guard.inner.baseline();
         let before = serde_json::to_value(guard.status()).unwrap();
         let preview = update(
             &store,
@@ -1866,9 +1750,9 @@ mod pending_tests {
         );
         assert_eq!(serde_json::to_value(guard.status()).unwrap(), before);
         assert_eq!(store.snapshot().commit, head);
-        assert!(Arc::ptr_eq(&old, &guard.loaded.read().shapes));
-        assert!(guard.pending.lock().is_empty());
-        assert!(guard.exact.lock().is_none());
+        assert!(Arc::ptr_eq(&old, &guard.shapes()));
+        assert!(guard.inner.pending().is_empty());
+        assert!(guard.inner.exact().is_none());
         let refused = update(
             &store,
             "INSERT DATA { <urn:hub> <urn:link> <urn:one>, <urn:two> }",
@@ -1876,11 +1760,11 @@ mod pending_tests {
         );
         assert!(matches!(refused, Err(Error::Rejected(_))), "{refused:?}");
         assert_eq!(
-            serde_json::to_value(guard.baseline.lock().clone()).unwrap(),
+            serde_json::to_value(guard.inner.baseline()).unwrap(),
             serde_json::to_value(baseline).unwrap()
         );
-        assert!(Arc::ptr_eq(&old, &guard.loaded.read().shapes));
-        assert!(guard.pending.lock().is_empty());
+        assert!(Arc::ptr_eq(&old, &guard.shapes()));
+        assert!(guard.inner.pending().is_empty());
         let accepted = update(
             &store,
             "INSERT DATA { <urn:hub> <urn:link> <urn:one> }",
@@ -1891,8 +1775,11 @@ mod pending_tests {
             accepted.commit.unwrap().validation.unwrap().strategy,
             Strategy::Full
         );
-        assert!(!Arc::ptr_eq(&old, &guard.loaded.read().shapes));
-        assert_eq!(guard.baseline.lock().as_ref().unwrap().conforms, Some(true));
+        assert!(!Arc::ptr_eq(&old, &guard.shapes()));
+        assert_eq!(
+            guard.inner.baseline().as_ref().unwrap().conforms,
+            Some(true)
+        );
         assert!(matches!(
             update(
                 &store,
@@ -1908,7 +1795,7 @@ mod pending_tests {
         for grouped in [false, true] {
             let (_dir, store, guard) =
                 graph_configured(grouped, GuardMode::Reject, BaselinePolicy::Strict);
-            let old = guard.loaded.read().shapes.clone();
+            let old = guard.shapes();
             let head = store.snapshot().commit;
             store.set_quota(Some(1)).unwrap();
             let refused = update(
@@ -1934,7 +1821,7 @@ mod pending_tests {
                 accepted.commit.unwrap().validation.unwrap().strategy,
                 Strategy::Full
             );
-            assert!(!Arc::ptr_eq(&old, &guard.loaded.read().shapes));
+            assert!(!Arc::ptr_eq(&old, &guard.shapes()));
             assert!(matches!(
                 update(
                     &store,
@@ -1952,7 +1839,7 @@ mod pending_tests {
             for policy in [BaselinePolicy::Strict, BaselinePolicy::Grandfather] {
                 let (_dir, store, guard) = graph_configured(false, mode, policy);
                 change_count(&store, "\"bad\"", &bypass()).unwrap();
-                let old = guard.loaded.read().shapes.clone();
+                let old = guard.shapes();
                 let head = store.snapshot().commit;
                 let result = update(
                     &store,
@@ -1964,12 +1851,12 @@ mod pending_tests {
                 };
                 assert!(rejected.summary.shapes_error.is_some());
                 assert_eq!(store.snapshot().commit, head);
-                assert!(Arc::ptr_eq(&old, &guard.loaded.read().shapes));
-                assert!(guard.pending.lock().is_empty());
+                assert!(Arc::ptr_eq(&old, &guard.shapes()));
+                assert!(guard.inner.pending().is_empty());
                 let repaired = change_count(&store, "1", &QueryOptions::default()).unwrap();
                 let summary = repaired.commit.unwrap().validation.unwrap();
                 assert_eq!((summary.status, summary.blocking), (GuardStatus::Passed, 0));
-                assert!(!Arc::ptr_eq(&old, &guard.loaded.read().shapes));
+                assert!(!Arc::ptr_eq(&old, &guard.shapes()));
                 update(
                     &store,
                     "INSERT DATA { <urn:hub> <urn:link> <urn:one> }",
@@ -1997,7 +1884,7 @@ mod pending_tests {
             )
             .unwrap();
             change_count(&store, "\"bad\"", &bypass()).unwrap();
-            let old = guard.loaded.read().shapes.clone();
+            let old = guard.shapes();
             let head = store.snapshot().commit;
             let result = change_count(&store, "1", &QueryOptions::default());
             if mode == GuardMode::Reject {
@@ -2009,8 +1896,8 @@ mod pending_tests {
                     (1, Some(1))
                 );
                 assert_eq!(store.snapshot().commit, head);
-                assert!(Arc::ptr_eq(&old, &guard.loaded.read().shapes));
-                assert!(guard.pending.lock().is_empty());
+                assert!(Arc::ptr_eq(&old, &guard.shapes()));
+                assert!(guard.inner.pending().is_empty());
             } else {
                 let summary = result.unwrap().commit.unwrap().validation.unwrap();
                 assert_eq!(
@@ -2018,7 +1905,7 @@ mod pending_tests {
                     (GuardStatus::Warned, 1, Some(1))
                 );
                 assert_eq!(store.snapshot().commit, head + 1);
-                assert!(!Arc::ptr_eq(&old, &guard.loaded.read().shapes));
+                assert!(!Arc::ptr_eq(&old, &guard.shapes()));
             }
         }
     }
@@ -2107,7 +1994,7 @@ mod pending_tests {
             appended
                 .recv_timeout(Duration::from_secs(10))
                 .map_err(|e| format!("bypass append: {e}"))?;
-            let lower: Vec<_> = guard.pending.lock().iter().map(|p| p.seq).collect();
+            let lower: Vec<_> = guard.inner.pending().iter().map(|p| p.seq).collect();
             accepted = Some(
                 std::thread::Builder::new()
                     .name("shapes-accepted".into())
@@ -2127,10 +2014,10 @@ mod pending_tests {
                 .recv_timeout(Duration::from_secs(10))
                 .map_err(|e| format!("refreshed data append: {e}"))?;
             let refreshed = guard
-                .pending
-                .lock()
+                .inner
+                .pending()
                 .iter()
-                .any(|p| p.seq == head + 3 && p.loaded.is_some());
+                .any(|p| p.seq == head + 3 && p.model.is_some());
             let rejected = guard.status().counters.rejected;
             let (tx, draining) = mpsc::channel();
             store.set_failpoint(
@@ -2188,8 +2075,11 @@ mod pending_tests {
         accepted.unwrap().unwrap().unwrap();
         assert!(matches!(late.unwrap().unwrap(), Err(Error::Rejected(_))));
         assert_eq!(store.snapshot().commit, head + 3);
-        assert_eq!(guard.baseline.lock().as_ref().unwrap().conforms, Some(true));
-        assert!(guard.pending.lock().is_empty());
+        assert_eq!(
+            guard.inner.baseline().as_ref().unwrap().conforms,
+            Some(true)
+        );
+        assert!(guard.inner.pending().is_empty());
     }
 
     fn undecodable_shapes_row(snapshot: &Snapshot) -> Snapshot {
@@ -2223,7 +2113,7 @@ mod pending_tests {
         let healthy = store.snapshot();
         let bad = Arc::new(undecodable_shapes_row(&healthy));
         let state = serde_json::to_value(guard.status()).unwrap();
-        let loaded = guard.loaded.read().shapes.clone();
+        let loaded = guard.shapes();
         let opts = WriteOptions::default();
         let checked = guard.check(&Candidate {
             base: if pre { &bad } else { &healthy },
@@ -2235,9 +2125,9 @@ mod pending_tests {
         let err = checked.expect_err("a shapes read failure cannot validate");
         assert!(err.to_string().contains("cannot decode quad"), "{err}");
         assert_eq!(serde_json::to_value(guard.status()).unwrap(), state);
-        assert!(Arc::ptr_eq(&loaded, &guard.loaded.read().shapes));
-        assert!(guard.pending.lock().is_empty());
-        assert!(guard.exact.lock().is_none());
+        assert!(Arc::ptr_eq(&loaded, &guard.shapes()));
+        assert!(guard.inner.pending().is_empty());
+        assert!(guard.inner.exact().is_none());
     }
 
     #[test]
@@ -2266,7 +2156,7 @@ mod pending_tests {
         );
         assert_eq!(store.snapshot().commit, before);
         {
-            let pending = guard.pending.lock();
+            let pending = guard.inner.pending();
             assert_eq!(pending.len(), 1);
             assert_eq!(pending[0].seq, seq);
             assert!(pending[0].exact.is_some());
@@ -2288,8 +2178,8 @@ mod pending_tests {
         );
         assert!(matches!(preview, Err(Error::DryRun(_))), "{preview:?}");
         assert_eq!(store.snapshot().commit, before);
-        assert_eq!(guard.pending.lock().len(), 1);
-        assert_eq!(guard.pending.lock()[0].seq, seq);
+        assert_eq!(guard.inner.pending().len(), 1);
+        assert_eq!(guard.inner.pending()[0].seq, seq);
         assert_eq!(guard.status().counters.bypassed, bypasses);
         let bypassed = update(
             &store,
@@ -2304,12 +2194,12 @@ mod pending_tests {
         )
         .unwrap();
         assert_eq!(bypassed.commit.unwrap().commit.seq, seq);
-        assert!(guard.pending.lock().is_empty());
+        assert!(guard.inner.pending().is_empty());
         assert!(
-            guard.exact.lock().is_none(),
+            guard.inner.exact().is_none(),
             "bypassed state has no exact counts"
         );
-        assert_eq!(guard.baseline.lock().as_ref().unwrap().conforms, None);
+        assert_eq!(guard.inner.baseline().as_ref().unwrap().conforms, None);
         let before_rejections = guard.status().counters.rejected;
         let refused = update(
             &store,
@@ -2392,7 +2282,7 @@ mod pending_tests {
         };
         appended.recv_timeout(Duration::from_secs(10)).unwrap();
         // The earlier checked write is still legitimate and has not passed its fence.
-        let pending: Vec<_> = guard.pending.lock().iter().map(|p| p.seq).collect();
+        let pending: Vec<_> = guard.inner.pending().iter().map(|p| p.seq).collect();
         release_tx.send(()).unwrap();
         let checked = checked.join().unwrap().unwrap();
         let bypassed = bypassed.join().unwrap().unwrap();
@@ -2401,8 +2291,8 @@ mod pending_tests {
         assert_eq!(pending, vec![seq]);
         assert_eq!(checked.commit.unwrap().commit.seq, seq);
         assert_eq!(bypassed.commit.unwrap().commit.seq, seq + 1);
-        assert!(guard.pending.lock().is_empty());
-        assert!(guard.exact.lock().is_none());
-        assert_eq!(guard.baseline.lock().as_ref().unwrap().conforms, None);
+        assert!(guard.inner.pending().is_empty());
+        assert!(guard.inner.exact().is_none());
+        assert_eq!(guard.inner.baseline().as_ref().unwrap().conforms, None);
     }
 }

@@ -26,7 +26,7 @@
 //! blank node's id is derived from its label). A compaction renumbers the ids of the
 //! typing in memory instead ([`rekey`]).
 
-use super::{HeadTyping, ShexGuard};
+use super::{HeadTyping, Model, ShexEngine};
 use crate::engine::PairValues;
 use crate::ir::{Ir, PairKind};
 use crate::typing::Verdict;
@@ -356,38 +356,40 @@ pub(super) fn translate(t: &HeadTyping, old: &Snapshot, new: &Snapshot) -> Optio
     Some(HeadTyping::new(t.commit, new.generation.uid, values))
 }
 
-impl ShexGuard {
+impl ShexEngine {
     /// Whether the typing is kept in a file: a persistent dataset whose schema is a copy
     /// in its directory.
-    pub(super) fn persists_typing(&self) -> bool {
-        self.persist.is_some() && self.cfg.schema.graphs.is_none()
+    pub(super) fn persists_typing(&self, persist: Option<&(std::path::PathBuf, String)>) -> bool {
+        persist.is_some() && self.cfg.schema.graphs.is_none()
     }
 
-    fn header<'a>(&self, snap: &Snapshot, head: &CommitInfo, hash: &'a str) -> Header<'a> {
+    fn header<'a>(model: &Model, snap: &Snapshot, head: &CommitInfo, hash: &'a str) -> Header<'a> {
         Header {
             dataset: *snap.dataset_id.as_bytes(),
             commit: head.seq,
             timestamp_ms: head.timestamp_ms,
             quads: head.quads,
             config_hash: hash,
-            fingerprint: {
-                let model = self.model();
-                fingerprint(model.schema.ir(), &model.digest)
-            },
+            fingerprint: fingerprint(model.schema.ir(), &model.digest),
         }
     }
 
     /// Read the typing of the head from its file (see the module documentation), and
     /// remember that the file is there.
-    pub(super) fn restore_typing(&self, snap: &Snapshot, head: &CommitInfo) {
-        let Some((root, hash)) = self.persist.as_ref().filter(|_| self.persists_typing()) else {
+    pub(super) fn restore_typing(
+        &self,
+        snap: &Snapshot,
+        head: &CommitInfo,
+        persist: Option<&(std::path::PathBuf, String)>,
+        model: &Model,
+    ) {
+        let Some((root, hash)) = persist.filter(|_| self.persists_typing(persist)) else {
             return;
         };
-        let model = self.model();
         if !model.keeps_typing() || snap.commit != head.seq {
             return;
         }
-        let h = self.header(snap, head, hash);
+        let h = Self::header(model, snap, head, hash);
         if let Some(t) = read(root, snap, &h, model.schema.ir().pairs.len()) {
             *self.saved.lock() = Some(t.commit);
             *self.typing.lock() = Some(t);
@@ -396,10 +398,10 @@ impl ShexGuard {
 
     /// The commit after a read of the file moved the head on (or a write bypassed the
     /// guard): the file is no longer the typing of the head, and goes.
-    pub(super) fn forget_saved_typing(&self) {
+    pub(super) fn forget_saved_typing(&self, persist: Option<&(std::path::PathBuf, String)>) {
         let mut saved = self.saved.lock();
         if saved.take().is_some()
-            && let Some((root, _)) = &self.persist
+            && let Some((root, _)) = persist
             && let Err(e) = std::fs::remove_file(root.join(TYPING_FILE))
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -409,8 +411,14 @@ impl ShexGuard {
 
     /// The clean close of the store: keep the typing of the head, unless the file
     /// already is it.
-    pub(super) fn save_typing(&self, head: &CommitInfo, snap: &Snapshot) {
-        let Some((root, hash)) = self.persist.as_ref().filter(|_| self.persists_typing()) else {
+    pub(super) fn save_typing(
+        &self,
+        head: &CommitInfo,
+        snap: &Snapshot,
+        persist: Option<&(std::path::PathBuf, String)>,
+        model: &Model,
+    ) {
+        let Some((root, hash)) = persist.filter(|_| self.persists_typing(persist)) else {
             return;
         };
         let typing = self.typing.lock();
@@ -424,7 +432,7 @@ impl ShexGuard {
         if *saved == Some(head.seq) {
             return;
         }
-        let h = self.header(snap, head, hash);
+        let h = Self::header(model, snap, head, hash);
         match write(root, snap, t, &h) {
             Ok(()) => *saved = Some(head.seq),
             Err(e) => {

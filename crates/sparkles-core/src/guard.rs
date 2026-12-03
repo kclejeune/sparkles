@@ -4,8 +4,13 @@
 //! knows this interface (and reads `mode` from [`config::CONFIG_FILE`]).
 
 pub mod config;
+pub mod generic;
 pub mod precondition;
 
+pub use generic::{
+    Before, CheckAction, EvalContext, ExactState, GenericCommitGuard, GuardCheck, GuardEngine,
+    Pending,
+};
 pub use precondition::{HeadPrecondition, WriteGuardContract};
 
 use crate::commit::{CommitInfo, CommitKind};
