@@ -302,6 +302,60 @@ CRSs). It never changes a dataset without the setting. Acceptance: with the mode
 each of the benchmark's misses that the Conformance paragraph attributes to these
 choices passes, and the score with the mode is reported beside the default's.
 
+### Item 24 core and geometry delivery
+
+The `sparkles-geometry` and `sparkles-core` parts of item 24 landed on branch
+`feat/geosparql-24`, leaving only the server CLI `--geo-grids DIR` flag exposure open
+pending the `sparkles-server` split.
+
+* **Curved GML segments.** `sparkles-geometry` reads `gml:Arc`, `gml:ArcString`, and
+  `gml:Circle` (including inside `gml:Ring` and `gml:Polygon`) by densifying circular
+  arcs into straight segments within a chord error tolerance of 0.1 m (or 1e-6 of
+  geometry extent in a CRS without known length units) while respecting `max_vertices`.
+  Queries reading linearized GML literals emit the `geo-gml-linearized` plan warning.
+* **Geographic CRSs, exact Helmert shifts, and opt-in shift grids.** `crs.rs` now accepts
+  non-WGS 84 geographic CRSs (`+proj=longlat`) alongside projected CRSs, applying their
+  datum shifts before WGS 84 geodesic and spherical measures. Authority-defined exact
+  Helmert shifts drop the `geo-crs-approximate` warning, which remains for
+  grid-superseded legacy national datums (such as OSGB36, Amersfoort, DHDN, CH1903, and
+  NAD27). Across the 6,184 definitions in `crs-definitions`, the census is now 3,434
+  exact, 1,611 exact Helmert, 228 approximate Helmert, 403 without a datum shift, 239
+  requiring grid files, 196 geocentric (refused), and 73 unreadable. Pure-Rust NTv2
+  (`.gsb`) and NADCON (`.las`/`.los` binary pairs and `.lla` ASCII) readers in
+  `sparkles_geometry::grids` interpolate operator-supplied shift grids via
+  `crs::register_grid_dir`, cleanly refusing definitions whose required grids are missing
+  and mixing loaded grid digests into persisted index identity.
+* **Polygon approximations and index format v2.** Indexed regions of 32 or more vertices
+  persist a `RegionApprox` combining the cell grid, a conservative simplified outer ring
+  (at most 64 vertices), and up to eight maximal disjoint interior rectangles. The
+  on-disk index format increments to version 2 (`FILE_VERSION = 2`) with explicit
+  versioned approximation records and clean refusal of unknown versions. On a join of
+  10,000 48-vertex administrative regions against 10,000 48-vertex parcels reopened from
+  v2 files without reparsing, `SpatialJoin` runs in 344.1 ms, matches the plain plan, and
+  skips 7,323 of 8,316 exact tests (88.1%, reported in `approxSkipped`).
+* **Metric-property rewrites.** Under `queryRewrite`, `georewrite.rs` and both eager and
+  streaming cursor `SpatialRelate` executors derive `geo:hasMetricArea`,
+  `geo:hasMetricLength`, `geo:hasMetricPerimeterLength`, and `geo:hasMetricSize` from
+  geometry serializations when a spatial object has no asserted value, while asserted
+  values take precedence.
+* **Per-row nearest-neighbour joins.** `LATERAL` subqueries ranking an independent right
+  pattern by ascending `geof:metricDistance` or `geof:distance` under `LIMIT k` (with
+  optional `OFFSET`, upper distance bounds, residual filters, and secondary `ORDER BY`
+  keys) plan as a per-row `SpatialKnn` join (`SpatialKnnJoinSpec`) that evaluates the
+  right pattern once, packs its distinct geometries into a `PackedTree`, and runs
+  parallel best-first k-NN searches per distinct left geometry. On 10,000 stations and
+  100,000 restaurants (`k = 5`), the optimized plan produces all 50,000 rows in 103.8 ms
+  (evaluating 50,760 exact distances across 84,490 visited tree nodes). Head-to-head on
+  20 stations against all 100,000 restaurants, the optimized plan runs in 37.2 ms against
+  14,577.4 ms for generic `LATERAL` with identical answers, projecting a ~70,200× speedup
+  at the full 10,000-station scale.
+* **QLever `SERVICE spatialSearch:` syntax.** `spatialsearch.rs` recognizes
+  `<https://qlever.cs.uni-freiburg.de/spatialSearch/>` before remote `SERVICE` planning
+  (bypassing outbound policies) and translates `left`, `right`, `numNearestNeighbors`,
+  `maxDistance`, `bindDistance`, `joinType`, `payload`, and `algorithm` into the
+  corresponding `SpatialJoin`, `SpatialScan`, or per-row `SpatialKnn` forms, returning
+  `400` (`Error::Invalid`) naming any unknown or unsupported option.
+
 #### Interop and query surfaces workstream
 
 These phases belong to [ROADMAP](../../ROADMAP.md) item 465, the interop and query surfaces workstream. Each phase gets its own numbered item when it is ready to start.
