@@ -20,14 +20,45 @@ use super::ctx::Ctx;
 use super::plan::{ActiveGraph, GraphFilter, Node, Planner};
 use super::table::VarId;
 use crate::error::Result;
-use crate::geo::{GeomRef, Relation};
+use crate::geo::{GeomRef, MetricProperty, Relation};
 use crate::id::Id;
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 
-/// A topological triple (or `spatial:equals`) taken out of a basic graph pattern.
+/// Which GeoSPARQL property a [`SpatialRelateSpec`] rewrites: one of the 24 topological
+/// relations (or `spatial:equals`) or one of the four metric properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RewriteOp {
+    Relation(Relation),
+    Metric(MetricProperty),
+}
+
+impl RewriteOp {
+    pub fn local(self) -> &'static str {
+        match self {
+            RewriteOp::Relation(r) => r.local(),
+            RewriteOp::Metric(m) => m.local(),
+        }
+    }
+
+    pub fn relation(self) -> Option<Relation> {
+        match self {
+            RewriteOp::Relation(r) => Some(r),
+            RewriteOp::Metric(_) => None,
+        }
+    }
+
+    pub fn metric(self) -> Option<MetricProperty> {
+        match self {
+            RewriteOp::Metric(m) => Some(m),
+            RewriteOp::Relation(_) => None,
+        }
+    }
+}
+
+/// A topological or metric triple (or `spatial:equals`) taken out of a basic graph pattern.
 #[derive(Clone, Debug)]
 pub struct RewriteCall {
-    pub rel: Relation,
+    pub op: RewriteOp,
     pub subject: TermPattern,
     pub object: TermPattern,
     /// the predicate is a data property whose asserted triples count too (false for
@@ -40,7 +71,8 @@ pub struct RewriteCall {
 pub enum RelateEnd {
     Var(VarId),
     /// an IRI or blank node of the data (a feature or a geometry); also a literal that
-    /// is not a geometry, which only asserted triples can hold
+    /// is not a geometry, which only asserted triples (or metric-property derived values)
+    /// can hold
     Node(Id),
     /// a geometry literal written in the query
     Geometry(Id, GeomRef),
@@ -48,11 +80,12 @@ pub enum RelateEnd {
     Absent,
 }
 
-/// A topological property (or `spatial:equals`) planned as a leaf: the asserted triples
-/// of `property` and the derived ones, as a set.
+/// A topological or metric property (or `spatial:equals`) planned as a leaf: the
+/// asserted triples of `property` and the derived ones, as a set (for metric properties,
+/// an asserted value on a spatial object suppresses the derived value for that object).
 #[derive(Clone)]
 pub struct SpatialRelateSpec {
-    pub rel: Relation,
+    pub op: RewriteOp,
     pub subject: RelateEnd,
     pub object: RelateEnd,
     /// the property's id when asserted triples count and the data holds it
@@ -63,7 +96,7 @@ pub struct SpatialRelateSpec {
     pub graph_var: Option<VarId>,
     /// one solution per pair across graphs (merged default graph)
     pub dedup: bool,
-    /// result-cache key of the relation and the constant ends
+    /// result-cache key of the relation/metric property and the constant ends
     pub key: u64,
 }
 
@@ -94,19 +127,23 @@ pub fn take_rewrite_triples(
             rest.push(tp);
             continue;
         };
-        let (rel, asserted) = if p.as_str() == SPATIAL_EQUALS {
-            (Relation::SfEquals, false)
-        } else {
-            match Relation::from_property(p.as_str()) {
-                Some(r) if rewrite => (r, true),
-                _ => {
-                    rest.push(tp);
-                    continue;
-                }
+        let (op, asserted) = if p.as_str() == SPATIAL_EQUALS {
+            (RewriteOp::Relation(Relation::SfEquals), false)
+        } else if rewrite {
+            if let Some(r) = Relation::from_property(p.as_str()) {
+                (RewriteOp::Relation(r), true)
+            } else if let Some(m) = MetricProperty::from_property(p.as_str()) {
+                (RewriteOp::Metric(m), true)
+            } else {
+                rest.push(tp);
+                continue;
             }
+        } else {
+            rest.push(tp);
+            continue;
         };
         calls.push(RewriteCall {
-            rel,
+            op,
             subject: tp.subject,
             object: tp.object,
             asserted,
@@ -138,7 +175,7 @@ mod on {
     use std::sync::Arc;
 
     /// The end of a triple: a variable, a node of the data, or a geometry literal.
-    fn end(p: &Planner<'_>, t: &TermPattern) -> Result<RelateEnd> {
+    fn end(p: &Planner<'_>, t: &TermPattern, allow_local: bool) -> Result<RelateEnd> {
         let id = match p.term_pattern(t) {
             PT::V(v) => return Ok(RelateEnd::Var(v)),
             PT::C(id) => id,
@@ -151,7 +188,7 @@ mod on {
             return Ok(RelateEnd::Geometry(id, Arc::new(g)));
         }
         // an ill-typed geometry literal is a term like any other (it relates to nothing)
-        Ok(if id.tag() == Tag::Local {
+        Ok(if !allow_local && id.tag() == Tag::Local {
             RelateEnd::Absent
         } else {
             RelateEnd::Node(id)
@@ -168,10 +205,10 @@ mod on {
         }
     }
 
-    /// The predicate as written: `geo:sfContains`, `spatial:equals`.
+    /// The predicate as written: `geo:sfContains`, `geo:hasMetricArea`, `spatial:equals`.
     fn predicate_name(c: &RewriteCall) -> String {
         if c.asserted {
-            format!("geo:{}", c.rel.local())
+            format!("geo:{}", c.op.local())
         } else {
             "spatial:equals".into()
         }
@@ -179,8 +216,11 @@ mod on {
 
     pub(super) fn rewrite_leaf(p: &Planner<'_>, c: RewriteCall, g: &ActiveGraph) -> Result<Node> {
         let ctx = p.ctx;
-        let subject = end(p, &c.subject)?;
-        let object = end(p, &c.object)?;
+        let is_metric = c.op.metric().is_some();
+        let subject = end(p, &c.subject, false)?;
+        // A metric property can derive a literal (xsd:double) not present in the store's
+        // dictionary, so a Tag::Local object constant may still match a derived value.
+        let object = end(p, &c.object, is_metric)?;
         let mut vars = Vec::new();
         for e in [&subject, &object] {
             if let RelateEnd::Var(v) = e
@@ -202,7 +242,7 @@ mod on {
         }
         let property = if c.asserted {
             ctx.snap
-                .lookup_iri(&format!("{}{}", vocab::GEO, c.rel.local()))
+                .lookup_iri(&format!("{}{}", vocab::GEO, c.op.local()))
         } else {
             None
         };
@@ -223,28 +263,34 @@ mod on {
             .geo
             .as_ref()
             .is_some_and(|v| v.state() == IndexState::Ready);
-        let (est, cost) = match (is_var(&subject), is_var(&object)) {
-            (false, false) => (1.0, 16.0),
-            (true, true) => {
-                let pairs = if c.rel.index_usable() {
-                    2.0 * rows
-                } else {
-                    rows * rows
-                };
-                (
-                    pairs + asserted,
-                    rows * rows.log2().max(1.0) * 4.0 + pairs + asserted,
-                )
-            }
-            _ => {
-                let found = (rows * 0.01).max(1.0) * 2.0;
-                let read = if ready && c.rel.index_usable() {
-                    found * 4.0
-                } else {
-                    rows * 2.0
-                };
-                (found + asserted.min(rows).sqrt(), read + found)
-            }
+        let (est, cost) = match c.op {
+            RewriteOp::Metric(_) => match is_var(&subject) {
+                false => (1.0, 8.0),
+                true => (rows + asserted, rows * 2.0 + asserted),
+            },
+            RewriteOp::Relation(rel) => match (is_var(&subject), is_var(&object)) {
+                (false, false) => (1.0, 16.0),
+                (true, true) => {
+                    let pairs = if rel.index_usable() {
+                        2.0 * rows
+                    } else {
+                        rows * rows
+                    };
+                    (
+                        pairs + asserted,
+                        rows * rows.log2().max(1.0) * 4.0 + pairs + asserted,
+                    )
+                }
+                _ => {
+                    let found = (rows * 0.01).max(1.0) * 2.0;
+                    let read = if ready && rel.index_usable() {
+                        found * 4.0
+                    } else {
+                        rows * 2.0
+                    };
+                    (found + asserted.min(rows).sqrt(), read + found)
+                }
+            },
         };
         let desc = format!(
             "{} {} {} [{}]",
@@ -266,7 +312,7 @@ mod on {
             }
         }
         let spec = SpatialRelateSpec {
-            rel: c.rel,
+            op: c.op,
             subject,
             object,
             property,
@@ -309,7 +355,7 @@ mod tests {
         assert!(!rewrite_enabled(&ctx));
         let (calls, rest) = take_rewrite_triples(bgp(&pattern), &ctx).unwrap();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].rel, Relation::SfEquals);
+        assert_eq!(calls[0].op, RewriteOp::Relation(Relation::SfEquals));
         assert!(!calls[0].asserted);
         assert_eq!(rest.len(), 3);
     }

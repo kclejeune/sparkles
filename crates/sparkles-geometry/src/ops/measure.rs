@@ -30,10 +30,21 @@ fn metric(g: &Geom, m: DistanceModel, what: &str) -> Result<Metric, OpError> {
     }
 }
 
+fn wgs84_if_needed<'a>(g: &'a Geom, what: &str) -> Result<std::borrow::Cow<'a, Geom>, OpError> {
+    match g.crs.known() {
+        Some(id) if id.is_geographic() && !id.is_wgs84() => g
+            .transformed(crate::crs::CRS84)
+            .map(std::borrow::Cow::Owned)
+            .ok_or_else(|| type_error(format!("{what}: cannot shift CRS to WGS 84"))),
+        _ => Ok(std::borrow::Cow::Borrowed(g)),
+    }
+}
+
 /// Area in square metres (square CRS units for projected CRSs): the union of the areal
 /// parts (overlapping members count once); 0 for points and curves.
 pub fn area_m2(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
     let metric = metric(g, m, "area")?;
+    let g = wgs84_if_needed(g, "area")?;
     let polys = areal_union(&g.g)?;
     Ok(match metric {
         Metric::Planar => polys.unsigned_area(),
@@ -46,6 +57,7 @@ pub fn area_m2(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
 /// points.
 pub fn length_m(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
     let metric = metric(g, m, "length")?;
+    let g = wgs84_if_needed(g, "length")?;
     let mut total = 0.0;
     lines(&g.g, &mut |l| total += line_length(l, metric));
     Ok(total)
@@ -55,6 +67,7 @@ pub fn length_m(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
 /// points and curves.
 pub fn perimeter_m(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
     let metric = metric(g, m, "perimeter")?;
+    let g = wgs84_if_needed(g, "perimeter")?;
     let polys = areal_union(&g.g)?;
     Ok(polys
         .0
@@ -86,6 +99,37 @@ pub fn perimeter(g: &Geom, u: &Unit, m: DistanceModel) -> Result<f64, OpError> {
         return Err(type_error("perimeter: the unit is not a length unit"));
     }
     Ok(perimeter_m(g, m)? / u.factor)
+}
+
+/// GeoSPARQL 1.1 `geo:hasMetricSize`: metric area for 2D geometries, metric length for
+/// 1D geometries, and 0 for 0D or empty geometries.
+pub fn metric_size(g: &Geom, m: DistanceModel) -> Result<f64, OpError> {
+    if g.empty {
+        let _ = metric(g, m, "size")?;
+        return Ok(0.0);
+    }
+    match g.dim() {
+        2 => area_m2(g, m),
+        1 => length_m(g, m),
+        _ => {
+            let _ = metric(g, m, "size")?;
+            Ok(0.0)
+        }
+    }
+}
+
+/// Evaluate one of the GeoSPARQL 1.1 metric properties in SI metric units (`m²` or `m`).
+pub fn metric_property(
+    prop: crate::vocab::MetricProperty,
+    g: &Geom,
+    m: DistanceModel,
+) -> Result<f64, OpError> {
+    match prop {
+        crate::vocab::MetricProperty::HasMetricArea => area_m2(g, m),
+        crate::vocab::MetricProperty::HasMetricLength => length_m(g, m),
+        crate::vocab::MetricProperty::HasMetricPerimeterLength => perimeter_m(g, m),
+        crate::vocab::MetricProperty::HasMetricSize => metric_size(g, m),
+    }
 }
 
 /// The polygons of a geometry, unioned when there are several (so overlaps count once).

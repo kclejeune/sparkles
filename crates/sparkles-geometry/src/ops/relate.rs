@@ -15,23 +15,34 @@
 //! * an empty geometry is disjoint from everything (`sfDisjoint`, `ehDisjoint`) and in no
 //!   other relation (`rcc8dc` included, since it is not a region).
 
-use super::cells::{CellGrid, Side};
+use super::cells::{RegionApprox, Side};
 use super::{OpError, guarded, in_crs, type_error};
 use crate::geom::Geom;
 use crate::{GeomRef, Relation};
 use georust::dimensions::Dimensions;
 use georust::relate::IntersectionMatrix;
 use georust::{BoundingRect, Geometry, HasDimensions, Intersects, PreparedGeometry, Rect, Relate};
+use std::sync::Arc;
 
 /// Whether `r(a, b)` holds (`b` is transformed into `a`'s CRS).
 pub fn relation(a: &Geom, b: &Geom, r: Relation) -> Result<bool, OpError> {
+    relation_tracked(a, b, r).map(|(ok, _)| ok)
+}
+
+/// [`relation`], also reporting whether the exact DE-9IM computation was skipped by
+/// envelopes or [`RegionApprox`] approximations.
+pub fn relation_tracked(a: &Geom, b: &Geom, r: Relation) -> Result<(bool, bool), OpError> {
     let b = in_crs(b, &a.crs)?;
     let (fa, fb) = (Facts::of(a), Facts::of(&b));
     if let Some(v) = decided(&fa, &fb, r) {
-        return Ok(v);
+        return Ok((v, true));
+    }
+    if let Some(v) = decide_by_approx(a, &fa, a.approx.as_deref(), &b, &fb, b.approx.as_deref(), r)
+    {
+        return Ok((v, true));
     }
     let im = guarded(r.local(), || a.g.relate(&b.g))?;
-    Ok(holds(&im, r, fa.dim, fb.dim))
+    Ok((holds(&im, r, fa.dim, fb.dim), false))
 }
 
 /// Whether the DE-9IM matrix of `(a, b)` matches `pattern` (9 characters of `TF*012`,
@@ -60,9 +71,10 @@ pub struct Prepared {
     /// plain geometry)
     prep: Option<PreparedGeometry<'static, Geometry<f64>>>,
     facts: Facts,
-    /// a region's cell grid, which decides points and regions well inside or outside
-    /// it (regions of [`MIN_VERTICES`](super::cells::MIN_VERTICES) vertices or more)
-    cells: Option<CellGrid>,
+    /// a region's spatial approximation (cell grid, simplified outer ring, interior
+    /// rectangles), reused from `g.approx` when indexed or built on demand for regions of
+    /// [`MIN_VERTICES`](super::cells::MIN_VERTICES) vertices or more
+    approx: Option<Arc<RegionApprox>>,
 }
 
 impl Prepared {
@@ -73,26 +85,33 @@ impl Prepared {
             guarded("prepare", || PreparedGeometry::from(g.g.clone())).ok()
         };
         let facts = Facts::of(&g);
-        let cells = if g.empty {
+        let approx = if g.empty {
             None
+        } else if let Some(a) = &g.approx {
+            Some(a.clone())
         } else {
-            guarded("prepare", || CellGrid::build(&g.g, g.vertices))
+            guarded("prepare", || RegionApprox::build(&g.g, g.vertices))
                 .ok()
                 .flatten()
+                .map(Arc::new)
         };
         Prepared {
             g,
             prep,
             facts,
-            cells,
+            approx,
         }
     }
 
-    /// The matrix of `(self, b)`, with `b`'s facts `fb`, when the cell grid decides where `b` lies: `b` in the
-    /// region's interior, or disjoint from it. Only for points and regions, whose
-    /// boundaries' dimensions are known without computing them.
-    fn matrix_by_cells(&self, fb: &Facts) -> Option<IntersectionMatrix> {
-        let grid = self.cells.as_ref()?;
+    /// The matrix of `(self, b)`, with `b`'s facts `fb`, when the approximation decides
+    /// where `b` lies: `b` in the region's interior, or disjoint from it. Only for points
+    /// and regions, whose boundaries' dimensions are known without computing them.
+    fn matrix_by_cells(
+        &self,
+        fb: &Facts,
+        b_approx: Option<&RegionApprox>,
+    ) -> Option<IntersectionMatrix> {
+        let approx = self.approx.as_deref()?;
         let rb = fb.rect?;
         // b's interior and boundary dimensions
         let (ib, bb) = match fb.dim {
@@ -100,7 +119,15 @@ impl Prepared {
             2 if fb.areal => ('2', '1'),
             _ => return None,
         };
-        let m = match grid.side([rb.min().x, rb.min().y, rb.max().x, rb.max().y])? {
+        let box_b = rect_arr(rb);
+        let side = match approx.grid.side(box_b) {
+            Some(s) => Some(s),
+            None if approx.interior_contains_box(box_b) => Some(Side::Inside),
+            None if !approx.outer_intersects_box(box_b) => Some(Side::Outside),
+            None if b_approx.is_some_and(|ba| !approx.outers_intersect(ba)) => Some(Side::Outside),
+            None => None,
+        }?;
+        let m = match side {
             Side::Inside => format!("{ib}{bb}2FF1FF2"),
             Side::Outside => format!("FF2FF1{ib}{bb}2"),
         };
@@ -120,29 +147,241 @@ impl Prepared {
 
     /// `r(self, b)`.
     pub fn relation(&self, b: &Geom, r: Relation) -> Result<bool, OpError> {
+        self.relation_tracked(b, r).map(|(ok, _)| ok)
+    }
+
+    /// `r(self, b)`, also reporting whether the exact DE-9IM computation was skipped.
+    pub fn relation_tracked(&self, b: &Geom, r: Relation) -> Result<(bool, bool), OpError> {
         let b = in_crs(b, &self.g.crs)?;
         let fb = Facts::of(&b);
         if let Some(v) = decided(&self.facts, &fb, r) {
-            return Ok(v);
+            return Ok((v, true));
         }
-        let im = match self.matrix_by_cells(&fb) {
-            Some(im) => im,
-            None => self.matrix(&b, r.local())?,
-        };
-        Ok(holds(&im, r, self.facts.dim, fb.dim))
+        if let Some(v) = decide_by_approx(
+            &self.g,
+            &self.facts,
+            self.approx.as_deref(),
+            &b,
+            &fb,
+            b.approx.as_deref(),
+            r,
+        ) {
+            return Ok((v, true));
+        }
+        let im = self.matrix(&b, r.local())?;
+        Ok((holds(&im, r, self.facts.dim, fb.dim), false))
     }
 
     /// The DE-9IM matrix of `(self, b)` against `pattern`.
     pub fn relate(&self, b: &Geom, pattern: &str) -> Result<bool, OpError> {
+        self.relate_tracked(b, pattern).map(|(ok, _)| ok)
+    }
+
+    /// [`Prepared::relate`], also reporting whether the exact DE-9IM computation was skipped.
+    pub fn relate_tracked(&self, b: &Geom, pattern: &str) -> Result<(bool, bool), OpError> {
         check_pattern(pattern)?;
         let b = in_crs(b, &self.g.crs)?;
         let fb = Facts::of(&b);
-        let im = match (fb.empty, self.matrix_by_cells(&fb)) {
-            (false, Some(im)) => im,
-            _ => self.matrix(&b, "relate")?,
-        };
-        matches(&im, pattern)
+        match (fb.empty, self.matrix_by_cells(&fb, b.approx.as_deref())) {
+            (false, Some(im)) => Ok((matches(&im, pattern)?, true)),
+            _ => Ok((matches(&self.matrix(&b, "relate")?, pattern)?, false)),
+        }
     }
+}
+
+#[inline]
+fn rect_arr(r: Rect<f64>) -> [f64; 4] {
+    [r.min().x, r.min().y, r.max().x, r.max().y]
+}
+
+/// Exact relation answer when `a` and/or `b`'s [`RegionApprox`] decides it without running
+/// the full DE-9IM computation.
+///
+/// Precondition: `a` and `b` are in the same CRS, non-empty, and [`decided`] returned
+/// `None` (so RCC8 areal checks and dimension exclusions already passed).
+fn decide_by_approx(
+    a_geom: &Geom,
+    fa: &Facts,
+    aa: Option<&RegionApprox>,
+    b_geom: &Geom,
+    fb: &Facts,
+    ab: Option<&RegionApprox>,
+    r: Relation,
+) -> Option<bool> {
+    use Relation::*;
+    use georust::CoordsIter;
+    if aa.is_none() && ab.is_none() {
+        return None;
+    }
+    let (ra, rb) = (fa.rect?, fb.rect?);
+    let (ba, bb) = (rect_arr(ra), rect_arr(rb));
+    let disjoint_val = matches!(r, SfDisjoint | EhDisjoint | Rcc8Dc);
+
+    // 1. Disjointness via cell grid or conservative outer polygons (`g ⊆ outer`).
+    let side_a = aa.and_then(|a| a.grid.side(bb));
+    if side_a == Some(Side::Outside) {
+        return Some(disjoint_val);
+    }
+    let side_b = ab.and_then(|b| b.grid.side(ba));
+    if side_b == Some(Side::Outside) {
+        return Some(disjoint_val);
+    }
+    if let (Some(a), Some(b)) = (aa, ab) {
+        if !a.outers_intersect(b) {
+            return Some(disjoint_val);
+        }
+    } else if let Some(a) = aa {
+        if !a.outer_intersects_box(bb) {
+            return Some(disjoint_val);
+        }
+    } else if let Some(b) = ab
+        && !b.outer_intersects_box(ba)
+    {
+        return Some(disjoint_val);
+    }
+
+    // 2. Strict interior containment: `b ⊆ Int(a)` (via grid or interior rectangles).
+    let b_in_a = side_a == Some(Side::Inside) || aa.is_some_and(|a| a.interior_contains_box(bb));
+    if b_in_a {
+        if let Some(im) = inside_matrix(fb, false) {
+            return Some(holds(&im, r, fa.dim, fb.dim));
+        }
+        return Some(matches!(r, SfIntersects | SfContains | EhContains));
+    }
+
+    // 3. Symmetric strict interior containment: `a ⊆ Int(b)`.
+    let a_in_b = side_b == Some(Side::Inside) || ab.is_some_and(|b| b.interior_contains_box(ba));
+    if a_in_b {
+        if let Some(im) = inside_matrix(fa, true) {
+            return Some(holds(&im, r, fa.dim, fb.dim));
+        }
+        return Some(matches!(r, SfIntersects | SfWithin | EhInside));
+    }
+
+    // 4. Interior rectangles against each other and against the other's cell grid/outer.
+    let mut interiors_meet = match (aa, ab) {
+        (Some(a), Some(b)) => a.interiors_intersect(b),
+        _ => false,
+    };
+    let mut a_outside_b = match (aa, ab) {
+        (Some(a), Some(b)) => a.has_interior_outside_outer(b),
+        (Some(a), None) => a.has_interior_outside_box(bb),
+        _ => false,
+    };
+    let mut b_outside_a = match (aa, ab) {
+        (Some(a), Some(b)) => b.has_interior_outside_outer(a),
+        (None, Some(b)) => b.has_interior_outside_box(ba),
+        _ => false,
+    };
+    if let (Some(a), Some(b)) = (aa, ab) {
+        for &rect in &b.interior_rects {
+            match a.grid.side(rect) {
+                Some(Side::Inside) => interiors_meet = true,
+                Some(Side::Outside) => b_outside_a = true,
+                None => {}
+            }
+        }
+        for &rect in &a.interior_rects {
+            match b.grid.side(rect) {
+                Some(Side::Inside) => interiors_meet = true,
+                Some(Side::Outside) => a_outside_b = true,
+                None => {}
+            }
+        }
+    }
+
+    // 5. Cheap vertex probes into the other's cell grid (O(1) per sample, up to 32
+    //    vertices): any vertex of `b` in an `INSIDE` cell of `a` proves `b ∩ Int(a) ≠ ∅`,
+    //    and any vertex of `b` in an `OUTSIDE` cell of `a` proves `b ∩ Ext(a) ≠ ∅`.
+    let mut b_hits_a_interior = interiors_meet;
+    if let Some(a) = aa
+        && (!b_hits_a_interior || !b_outside_a)
+    {
+        let step = (b_geom.vertices as usize / 32).max(1);
+        for c in b_geom.g.coords_iter().step_by(step) {
+            match a.grid.side([c.x, c.y, c.x, c.y]) {
+                Some(Side::Inside) => b_hits_a_interior = true,
+                Some(Side::Outside) => b_outside_a = true,
+                None => {}
+            }
+            if b_hits_a_interior && b_outside_a {
+                break;
+            }
+        }
+    }
+    let mut a_hits_b_interior = interiors_meet;
+    if let Some(b) = ab
+        && (!a_hits_b_interior || !a_outside_b)
+    {
+        let step = (a_geom.vertices as usize / 32).max(1);
+        for c in a_geom.g.coords_iter().step_by(step) {
+            match b.grid.side([c.x, c.y, c.x, c.y]) {
+                Some(Side::Inside) => a_hits_b_interior = true,
+                Some(Side::Outside) => a_outside_b = true,
+                None => {}
+            }
+            if a_hits_b_interior && a_outside_b {
+                break;
+            }
+        }
+    }
+
+    if b_hits_a_interior || a_hits_b_interior {
+        match r {
+            SfIntersects => return Some(true),
+            SfDisjoint | EhDisjoint | Rcc8Dc => return Some(false),
+            _ => {}
+        }
+    }
+    if interiors_meet {
+        match r {
+            SfTouches | EhMeet | Rcc8Ec => return Some(false),
+            SfOverlaps | EhOverlap if fa.areal && fb.areal && a_outside_b && b_outside_a => {
+                return Some(true);
+            }
+            _ => {}
+        }
+    }
+    if a_outside_b
+        && matches!(
+            r,
+            SfWithin | SfEquals | EhEquals | EhCoveredBy | EhInside | Rcc8Eq | Rcc8Tpp | Rcc8Ntpp
+        )
+    {
+        return Some(false);
+    }
+    if b_outside_a
+        && matches!(
+            r,
+            SfContains
+                | SfEquals
+                | EhEquals
+                | EhCovers
+                | EhContains
+                | Rcc8Eq
+                | Rcc8Tppi
+                | Rcc8Ntppi
+        )
+    {
+        return Some(false);
+    }
+    None
+}
+
+/// DE-9IM matrix when `inner` (point or areal) lies strictly in the interior of an areal
+/// geometry (`transposed == false`: `inner` is `b`, `transposed == true`: `inner` is `a`).
+fn inside_matrix(inner: &Facts, transposed: bool) -> Option<IntersectionMatrix> {
+    let (ii, ib) = match inner.dim {
+        0 => ('0', 'F'),
+        2 if inner.areal => ('2', '1'),
+        _ => return None,
+    };
+    let s = if transposed {
+        format!("{ii}FF{ib}FF212")
+    } else {
+        format!("{ii}{ib}2FF1FF2")
+    };
+    s.parse().ok()
 }
 
 fn check_pattern(p: &str) -> Result<(), OpError> {
@@ -549,7 +788,7 @@ mod tests {
         );
         let a = Arc::new(g(&region));
         let p = Prepared::new(a.clone());
-        assert!(p.cells.is_some());
+        assert!(p.approx.is_some());
         let mut x: u64 = 0x2545_f491_4f6c_dd1d;
         let mut next = || {
             x ^= x << 13;
@@ -572,7 +811,7 @@ mod tests {
                 _ => format!("LINESTRING({cx} {cy}, {} {})", cx + 0.2, cy + 0.1),
             };
             let b = g(&b);
-            if p.matrix_by_cells(&Facts::of(&b)).is_some() {
+            if p.matrix_by_cells(&Facts::of(&b), None).is_some() {
                 by_cells += 1;
             }
             for r in Relation::ALL {
@@ -597,5 +836,99 @@ mod tests {
             }
         }
         assert!(by_cells > 600, "{by_cells}");
+    }
+
+    /// Two large regions (100+ vertices each, non-convex stars and thin diagonal strips
+    /// with holes): RegionApprox (cell grid, simplified outer ring <= 64 vertices, interior
+    /// rectangles) agrees 100% with exact DE-9IM on all 24 relations and skips >50% of
+    /// exact tests on overlapping-envelope pairs, and round-trips through binary encoding.
+    #[test]
+    fn region_approx_agrees_on_pairs_of_large_regions_and_round_trips() {
+        let make_star = |cx: f64, cy: f64, r_out: f64, r_in: f64, pts: usize, hole: bool| {
+            let mut ring = Vec::with_capacity(2 * pts + 1);
+            for i in 0..2 * pts {
+                let a = std::f64::consts::PI * i as f64 / pts as f64;
+                let r = if i % 2 == 0 { r_out } else { r_in };
+                ring.push(format!("{} {}", cx + r * a.cos(), cy + r * a.sin()));
+            }
+            ring.push(ring[0].clone());
+            let wkt = if hole {
+                let hr = r_in * 0.25;
+                format!(
+                    "POLYGON(({}), ({} {}, {} {}, {} {}, {} {}, {} {}))",
+                    ring.join(", "),
+                    cx - hr,
+                    cy - hr,
+                    cx + hr,
+                    cy - hr,
+                    cx + hr,
+                    cy + hr,
+                    cx - hr,
+                    cy + hr,
+                    cx - hr,
+                    cy - hr
+                )
+            } else {
+                format!("POLYGON(({}))", ring.join(", "))
+            };
+            let mut geom = g(&wkt);
+            geom.build_approx();
+            geom
+        };
+
+        let a = make_star(0.0, 0.0, 10.0, 5.0, 60, true);
+        let approx = a.approx.as_ref().expect("region approx built");
+        assert!(approx.outer.iter().all(|p| p.exterior().0.len() <= 64));
+        assert!(!approx.interior_rects.is_empty());
+
+        // Binary encoding round-trip
+        let mut buf = Vec::new();
+        approx.encode(&mut buf);
+        assert_eq!(buf.len(), approx.encoded_len());
+        let mut at = 0;
+        let decoded = RegionApprox::decode(&buf, &mut at).expect("decoded approx");
+        assert_eq!(at, buf.len());
+        assert_eq!(decoded.interior_rects, approx.interior_rects);
+        assert_eq!(decoded.outer.len(), approx.outer.len());
+
+        // Compare exact DE-9IM (without approx) against relation_tracked (with approx)
+        let mut a_plain = a.clone();
+        a_plain.approx = None;
+        let mut x: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % 20_000) as f64 / 1000.0 - 10.0
+        };
+        let mut total_overlap_env = 0usize;
+        let mut skipped_overlap_env = 0usize;
+        for i in 0..80 {
+            let (cx, cy) = (next(), next());
+            let r_out = if i % 3 == 0 { 8.0 } else { 2.5 };
+            let r_in = if i % 3 == 0 { 4.0 } else { 1.2 };
+            let b = make_star(cx, cy, r_out, r_in, 40, i % 2 == 0);
+            let mut b_plain = b.clone();
+            b_plain.approx = None;
+            let env_meets =
+                a.g.bounding_rect()
+                    .zip(b.g.bounding_rect())
+                    .is_some_and(|(ra, rb)| ra.intersects(&rb));
+            for r in Relation::ALL {
+                let exact = relation(&a_plain, &b_plain, r).unwrap();
+                let (got, skipped) = relation_tracked(&a, &b, r).unwrap();
+                assert_eq!(got, exact, "{r:?} at ({cx}, {cy}) i={i}");
+                if env_meets && matches!(r, Relation::SfIntersects | Relation::SfContains) {
+                    total_overlap_env += 1;
+                    if skipped {
+                        skipped_overlap_env += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            skipped_overlap_env * 2 >= total_overlap_env,
+            "expected >=50% exact tests skipped on overlapping envelopes: {skipped_overlap_env}/{total_overlap_env}"
+        );
     }
 }

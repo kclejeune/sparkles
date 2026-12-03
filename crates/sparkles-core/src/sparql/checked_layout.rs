@@ -703,6 +703,15 @@ impl<'a> Layout<'a> {
                 self.vector(&spec.placeholder)?;
                 self.expr(&spec.order)
             }
+            Kind::SpatialKnnJoin(spec) => {
+                self.slots::<super::geojoin::SpatialKnnJoinSpec>(1)?;
+                self.expressions(&spec.post_filters)?;
+                self.vector(&spec.rest_order)?;
+                for (expr, _) in &spec.rest_order {
+                    self.expr(expr)?;
+                }
+                self.optional_vector(spec.right_project.as_ref())
+            }
             Kind::SpatialRelate(spec) => {
                 self.slots::<super::georewrite::SpatialRelateSpec>(1)?;
                 self.graph(&spec.graph)

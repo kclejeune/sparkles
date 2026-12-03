@@ -31,6 +31,15 @@ use quick_xml::events::{BytesStart, Event};
 pub const GML_NS: &str = "http://www.opengis.net/gml/3.2";
 /// The KML 2.2 namespace, written on KML output.
 pub const KML_NS: &str = "http://www.opengis.net/kml/2.2";
+/// Default chord error bound (metres) when linearizing curved GML segments in CRSs with
+/// known length/geographic units.
+pub const DEFAULT_ARC_TOLERANCE_M: f64 = 0.1;
+/// Default relative chord error bound (fraction of diameter) when linearizing curved GML
+/// segments in CRSs without known units.
+pub const DEFAULT_ARC_TOLERANCE_REL: f64 = 1e-6;
+/// Metres per degree of latitude on WGS 84 (used to convert [`DEFAULT_ARC_TOLERANCE_M`]
+/// into a conservative degree bound for geographic CRSs).
+const METRES_PER_DEGREE: f64 = 111_319.490_793_273_57;
 
 /// Deepest element nesting read.
 const MAX_ELEMENT_DEPTH: usize = 4 * MAX_DEPTH;
@@ -179,10 +188,38 @@ fn numbers(text: &str) -> Result<Vec<f64>, String> {
 // ---------------------------------------------------------------------------------------
 // GML
 
+#[derive(Clone, Copy, Debug)]
+enum ArcTolerance {
+    /// Fixed chord error bound in internal CRS units (metres for projected, degrees for geographic).
+    Fixed(f64),
+    /// Relative chord error bound (fraction of the arc circle's diameter) for unknown CRSs.
+    Relative(f64),
+}
+
+impl ArcTolerance {
+    fn for_crs(crs: &CrsRef) -> ArcTolerance {
+        match crs.known() {
+            Some(id) if id.is_geographic() => {
+                ArcTolerance::Fixed(DEFAULT_ARC_TOLERANCE_M / METRES_PER_DEGREE)
+            }
+            Some(_) => ArcTolerance::Fixed(DEFAULT_ARC_TOLERANCE_M),
+            None => ArcTolerance::Relative(DEFAULT_ARC_TOLERANCE_REL),
+        }
+    }
+
+    fn for_radius(self, radius: f64) -> f64 {
+        match self {
+            ArcTolerance::Fixed(t) => t,
+            ArcTolerance::Relative(rel) => (2.0 * radius * rel).max(1e-12),
+        }
+    }
+}
+
 struct Gml {
     acc: Acc,
     /// ordinates per `posList` position, unless the element says
     dim: usize,
+    arc_tol: ArcTolerance,
 }
 
 /// Parse a `geo:gmlLiteral`.
@@ -208,7 +245,8 @@ pub(super) fn parse_gml(lex: &str, max_vertices: u32) -> Result<Geom, GeomError>
     };
     let mut acc = Acc::new(max_vertices);
     acc.swap = crs.known().is_some_and(|id| id.lat_first());
-    let mut p = Gml { acc, dim };
+    let arc_tol = ArcTolerance::for_crs(&crs);
+    let mut p = Gml { acc, dim, arc_tol };
     let (declared, g) = p.geometry(&root, 0).map_err(GeomError::new)?;
     Ok(p.acc.finish(crs, declared, g))
 }
@@ -408,20 +446,57 @@ impl Gml {
         }
     }
 
-    /// A `Curve` of linear segments (`LineStringSegment`), or the curve members of an
-    /// orientable or composite curve, joined end to end.
+    /// A `Curve` of linear or circular-arc segments (`LineStringSegment`, `Arc`,
+    /// `ArcString`, `Circle`), or the curve members of an orientable or composite curve,
+    /// joined end to end.
     fn curve(&mut self, el: &El, depth: usize) -> Result<LineString<f64>, String> {
         let mut cs: Vec<Coord<f64>> = Vec::new();
         if let Some(segs) = el.child("segments") {
             for s in &segs.children {
-                if s.name != "LineStringSegment" {
-                    return Err(format!(
-                        "gml:{} segments are not supported (only gml:LineStringSegment)",
-                        s.name
-                    ));
+                match s.name.as_str() {
+                    "LineStringSegment" => {
+                        let part = self.positions(s)?;
+                        join(&mut cs, part);
+                    }
+                    "Arc" => {
+                        let pts = self.positions(s)?;
+                        if pts.len() != 3 {
+                            return Err(format!("a gml:Arc needs 3 positions, got {}", pts.len()));
+                        }
+                        let part = self.densify_arc(pts[0], pts[1], pts[2], false)?;
+                        join(&mut cs, part);
+                    }
+                    "ArcString" => {
+                        let pts = self.positions(s)?;
+                        if pts.len() < 3 || pts.len() % 2 == 0 {
+                            return Err(format!(
+                                "a gml:ArcString needs 2n+1 (>= 3) positions, got {}",
+                                pts.len()
+                            ));
+                        }
+                        for i in (0..pts.len() - 2).step_by(2) {
+                            let part = self.densify_arc(pts[i], pts[i + 1], pts[i + 2], false)?;
+                            join(&mut cs, part);
+                        }
+                    }
+                    "Circle" => {
+                        let pts = self.positions(s)?;
+                        if pts.len() != 3 {
+                            return Err(format!(
+                                "a gml:Circle needs 3 positions, got {}",
+                                pts.len()
+                            ));
+                        }
+                        let part = self.densify_arc(pts[0], pts[1], pts[2], true)?;
+                        join(&mut cs, part);
+                    }
+                    other => {
+                        return Err(format!(
+                            "gml:{other} segments are not supported (only gml:LineStringSegment, \
+                             gml:Arc, gml:ArcString and gml:Circle)"
+                        ));
+                    }
                 }
-                let part = self.positions(s)?;
-                join(&mut cs, part);
             }
         } else {
             for m in self.members(el, &["baseCurve", "curveMember"]) {
@@ -433,6 +508,92 @@ impl Gml {
             return Err("a curve has 1 point, at least 2 needed".into());
         }
         Ok(LineString::new(cs))
+    }
+
+    /// Densify a circular arc passing through `(p0, p1, p2)` (or a full circle when
+    /// `full_circle` is true) into line segments whose chord error (sagitta) does not
+    /// exceed `self.arc_tol`.
+    fn densify_arc(
+        &mut self,
+        p0: Coord<f64>,
+        p1: Coord<f64>,
+        p2: Coord<f64>,
+        full_circle: bool,
+    ) -> Result<Vec<Coord<f64>>, String> {
+        let bx = p1.x - p0.x;
+        let by = p1.y - p0.y;
+        let cx = p2.x - p0.x;
+        let cy = p2.y - p0.y;
+        let d = 2.0 * (bx * cy - by * cx);
+        let scale = bx
+            .hypot(by)
+            .max(cx.hypot(cy))
+            .max((p2.x - p1.x).hypot(p2.y - p1.y));
+        if scale == 0.0 || !d.is_finite() || d.abs() <= 1e-12 * scale * scale {
+            if full_circle {
+                return Err("a gml:Circle requires 3 non-collinear positions".into());
+            }
+            return Ok(vec![p0, p1, p2]);
+        }
+        let b2 = bx * bx + by * by;
+        let c2 = cx * cx + cy * cy;
+        let ux = (cy * b2 - by * c2) / d;
+        let uy = (bx * c2 - cx * b2) / d;
+        let radius = ux.hypot(uy);
+        if !(radius > 0.0 && radius.is_finite()) {
+            if full_circle {
+                return Err("a gml:Circle requires 3 non-collinear positions".into());
+            }
+            return Ok(vec![p0, p1, p2]);
+        }
+        let ox = p0.x + ux;
+        let oy = p0.y + uy;
+        let a0 = (p0.y - oy).atan2(p0.x - ox);
+        let a2 = (p2.y - oy).atan2(p2.x - ox);
+        let tau = std::f64::consts::TAU;
+        let sweep = if full_circle {
+            if d > 0.0 { tau } else { -tau }
+        } else if d > 0.0 {
+            let s = (a2 - a0).rem_euclid(tau);
+            if s == 0.0 { tau } else { s }
+        } else {
+            let s = (a0 - a2).rem_euclid(tau);
+            if s == 0.0 { -tau } else { -s }
+        };
+        let tol = self.arc_tol.for_radius(radius);
+        // sagitta s = R (1 - cos(alpha/2)) = 2 R sin^2(alpha/4) <= tol
+        let ratio = (tol / (2.0 * radius)).clamp(0.0, 1.0);
+        let max_step = if ratio >= 1.0 {
+            tau
+        } else {
+            4.0 * ratio.sqrt().asin()
+        };
+        let min_segs = if full_circle { 8usize } else { 2usize };
+        let segs_f = if max_step > 0.0 {
+            (sweep.abs() / max_step).ceil()
+        } else {
+            f64::INFINITY
+        };
+        let segs = if !segs_f.is_finite() || segs_f > u32::MAX as f64 {
+            usize::MAX
+        } else {
+            (segs_f as usize).max(min_segs)
+        };
+        // 3 control points were already accounted for by `positions`
+        self.acc.add_vertices(segs.saturating_sub(2))?;
+        self.acc.linearized = true;
+        let mut pts = Vec::with_capacity(segs + 1);
+        pts.push(p0);
+        for i in 1..segs {
+            let theta = a0 + sweep * (i as f64 / segs as f64);
+            let (st, ct) = theta.sin_cos();
+            pts.push(Coord {
+                x: ox + radius * ct,
+                y: oy + radius * st,
+            });
+        }
+        pts.push(if full_circle { p0 } else { p2 });
+        Ok(pts)
     }
 
     /// A `Polygon` or polygon patch: its exterior and interior rings (GML 3) or outer and
@@ -838,7 +999,7 @@ fn escape_into(out: &mut String, s: &str) {
 /// geometry is an empty `MultiGeometry`.
 pub fn to_kml(g: &Geom) -> String {
     let to84 = match g.crs.known() {
-        Some(id) if !id.is_geographic() => Some(id),
+        Some(id) if !id.is_wgs84() => Some(id),
         _ => None,
     };
     let mut w = KmlWriter {
@@ -1241,8 +1402,20 @@ mod tests {
             ("<a/><b/>", "more than one root"),
             ("POINT(1 2)", "root element"),
             (
-                "<gml:Curve><gml:segments><gml:Arc><gml:posList>0 0 1 1 2 0</gml:posList></gml:Arc></gml:segments></gml:Curve>",
-                "only gml:LineStringSegment",
+                "<gml:Curve><gml:segments><gml:BSpline><gml:posList>0 0 1 1 2 0</gml:posList></gml:BSpline></gml:segments></gml:Curve>",
+                "not supported",
+            ),
+            (
+                "<gml:Curve><gml:segments><gml:Arc><gml:posList>0 0 1 1</gml:posList></gml:Arc></gml:segments></gml:Curve>",
+                "needs 3 positions",
+            ),
+            (
+                "<gml:Curve><gml:segments><gml:ArcString><gml:posList>0 0 1 1 2 0 3 1</gml:posList></gml:ArcString></gml:segments></gml:Curve>",
+                "2n+1",
+            ),
+            (
+                "<gml:Curve><gml:segments><gml:Circle><gml:posList>0 0 1 0 2 0</gml:posList></gml:Circle></gml:segments></gml:Curve>",
+                "non-collinear",
             ),
             (
                 "<gml:Point srsDimension=\"7\"><gml:pos>1 2</gml:pos></gml:Point>",
@@ -1339,5 +1512,94 @@ mod tests {
             "GEOMETRYCOLLECTION(POINT(1 2), POINT(3 4))"
         );
         assert!(kml(&to_kml(&parse("POINT EMPTY", WKT_LITERAL).unwrap())).empty);
+    }
+
+    #[test]
+    fn gml_curved_segments_densify_within_tolerance() {
+        // Semicircle in projected CRS (Web Mercator, metres): radius 1000 m, center (0, 0)
+        // from (-1000, 0) through (0, 1000) to (1000, 0) -> clockwise sweep of pi.
+        let arc = gml(r#"<gml:Curve xmlns:gml="http://www.opengis.net/gml/3.2"
+                  srsName="http://www.opengis.net/def/crs/EPSG/0/3857">
+                <gml:segments>
+                  <gml:Arc><gml:posList>-1000 0 0 1000 1000 0</gml:posList></gml:Arc>
+                </gml:segments>
+               </gml:Curve>"#);
+        assert!(arc.linearized);
+        let Geometry::LineString(ls) = &arc.g else {
+            panic!("expected LineString");
+        };
+        assert!(ls.0.len() > 100, "densified to {}", ls.0.len());
+        assert_eq!(ls.0[0], Coord { x: -1000.0, y: 0.0 });
+        assert_eq!(*ls.0.last().unwrap(), Coord { x: 1000.0, y: 0.0 });
+        // Every vertex lies on the circle of radius 1000 m, and every chord midpoint is
+        // within DEFAULT_ARC_TOLERANCE_M (0.1 m) of the circle.
+        for c in &ls.0 {
+            let r = c.x.hypot(c.y);
+            assert!((r - 1000.0).abs() < 1e-9, "vertex off circle: {c:?} r={r}");
+            assert!(c.y >= -1e-9, "wrong arc orientation: {c:?}");
+        }
+        for w in ls.0.windows(2) {
+            let mx = 0.5 * (w[0].x + w[1].x);
+            let my = 0.5 * (w[0].y + w[1].y);
+            let sagitta = 1000.0 - mx.hypot(my);
+            assert!(
+                sagitta <= DEFAULT_ARC_TOLERANCE_M + 1e-9,
+                "sagitta {sagitta} exceeds tolerance"
+            );
+        }
+
+        // ArcString with two consecutive quarter-arcs forming a semicircle
+        let s = std::f64::consts::FRAC_1_SQRT_2 * 1000.0;
+        let arc_str = gml(&format!(
+            r#"<gml:Curve xmlns:gml="http://www.opengis.net/gml/3.2"
+                  srsName="http://www.opengis.net/def/crs/EPSG/0/3857">
+                <gml:segments>
+                  <gml:ArcString><gml:posList>-1000 0 -{s} {s} 0 1000 {s} {s} 1000 0</gml:posList></gml:ArcString>
+                </gml:segments>
+               </gml:Curve>"#
+        ));
+        assert!(arc_str.linearized);
+        let Geometry::LineString(ls2) = &arc_str.g else {
+            panic!("expected LineString");
+        };
+        assert_eq!(ls2.0[0], Coord { x: -1000.0, y: 0.0 });
+        assert_eq!(*ls2.0.last().unwrap(), Coord { x: 1000.0, y: 0.0 });
+        assert!(ls2.0.iter().all(|c| (c.x.hypot(c.y) - 1000.0).abs() < 1e-6));
+
+        // Circle as the exterior Ring of a Polygon in an unknown CRS (relative tolerance 1e-6)
+        let poly = gml(r#"<gml:Polygon xmlns:gml="http://www.opengis.net/gml/3.2"
+                  srsName="http://example.org/crs/local">
+                <gml:exterior><gml:Ring><gml:curveMember>
+                  <gml:Curve><gml:segments>
+                    <gml:Circle><gml:posList>10 0 0 10 -10 0</gml:posList></gml:Circle>
+                  </gml:segments></gml:Curve>
+                </gml:curveMember></gml:Ring></gml:exterior>
+               </gml:Polygon>"#);
+        assert!(poly.linearized);
+        let Geometry::Polygon(p) = &poly.g else {
+            panic!("expected Polygon");
+        };
+        assert_eq!(p.exterior().0.first(), p.exterior().0.last());
+        let area = georust::Area::unsigned_area(p);
+        let exact_area = std::f64::consts::PI * 100.0;
+        assert!(
+            (area - exact_area).abs() / exact_area < 1e-4,
+            "circle area {area} vs {exact_area}"
+        );
+
+        // Collinear gml:Arc degrades cleanly to straight segments without flagging linearized
+        let straight = gml(
+            r#"<gml:Curve><gml:segments><gml:Arc><gml:posList>0 0 1 0 2 0</gml:posList></gml:Arc></gml:segments></gml:Curve>"#,
+        );
+        assert!(!straight.linearized);
+        assert_eq!(wkt(&straight), "LINESTRING(0 0, 1 0, 2 0)");
+
+        // Vertex budget enforced before allocation
+        assert!(parse_limited_vertices(
+            r#"<gml:Curve srsName="http://www.opengis.net/def/crs/EPSG/0/3857">
+                <gml:segments><gml:Circle><gml:posList>10000 0 0 10000 -10000 0</gml:posList></gml:Circle></gml:segments>
+               </gml:Curve>"#,
+            50
+        ));
     }
 }

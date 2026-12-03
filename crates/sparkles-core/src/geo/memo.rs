@@ -10,7 +10,7 @@ use crate::sparql::value::{EvalResult, TypeError, Value};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Bytes of parsed geometries one query keeps.
 pub const MEMO_BYTES: usize = 64 << 20;
@@ -51,6 +51,8 @@ pub struct GeoMemo {
     noted: [AtomicU64; 2],
     /// the unknown CRS IRIs whose geometries this query has seen
     noted_unknown: Mutex<Vec<Arc<str>>>,
+    /// whether this query has already warned about linearized curved GML segments
+    noted_linearized: AtomicBool,
 }
 
 impl Default for GeoMemo {
@@ -68,6 +70,7 @@ impl GeoMemo {
             op_vertices: AtomicU64::new(DEFAULT_OP_VERTICES),
             noted: Default::default(),
             noted_unknown: Default::default(),
+            noted_linearized: AtomicBool::new(false),
         }
     }
 
@@ -179,9 +182,25 @@ impl GeoMemo {
 
 /// Add a warning to the plan, once per query and CRS, when `g` is in a CRS whose
 /// transforms to WGS 84 are approximate (`geo-crs-approximate`), or in an EPSG CRS of the
-/// build's table that was refused (`geo-crs-unsupported`), with the reason.
+/// build's table that was refused (`geo-crs-unsupported`), with the reason. Also warns
+/// once per query (`geo-gml-linearized`) when `g` came from linearized curved GML segments.
 pub(crate) fn note_crs(ctx: &Ctx, g: &Geom) {
     note_crs_ref(ctx, &g.crs);
+    if g.linearized && !ctx.geo.noted_linearized.load(Ordering::Relaxed) {
+        use crate::sparql::ctx::PlanWarning;
+        if ctx.try_warn(PlanWarning {
+            code: "geo-gml-linearized",
+            message: format!(
+                "curved GML segments (gml:Arc, gml:ArcString, gml:Circle) were linearized into \
+                 line segments within a chord error bound of {} m (or {} of the extent in a CRS \
+                 without units)",
+                super::xml::DEFAULT_ARC_TOLERANCE_M,
+                super::xml::DEFAULT_ARC_TOLERANCE_REL,
+            ),
+        }) {
+            ctx.geo.noted_linearized.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// [`note_crs`] for a CRS on its own (the target of `geof:transform`).

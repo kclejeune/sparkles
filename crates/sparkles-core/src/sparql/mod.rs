@@ -58,6 +58,7 @@ pub mod results;
 mod sample;
 #[doc(hidden)]
 pub mod sortkey;
+pub mod spatialsearch;
 pub(crate) mod stable;
 pub mod stats;
 pub mod svccache;

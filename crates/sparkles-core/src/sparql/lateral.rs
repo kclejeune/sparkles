@@ -143,6 +143,12 @@ fn plan_with(
     optional: Option<Option<spargebra::algebra::Expression>>,
     unscoped: bool,
 ) -> Result<Node> {
+    if optional.is_none()
+        && !unscoped
+        && let Some(knn_join) = super::geojoin::lateral_knn(p, &left, right, g)?
+    {
+        return Ok(knn_join);
+    }
     let ctx = p.ctx;
     let names = if unscoped {
         super::enhancer::all_vars(right)

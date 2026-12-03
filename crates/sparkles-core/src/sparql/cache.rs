@@ -674,6 +674,12 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
             );
             true
         }
+        Kind::SpatialKnnJoin(sp) => {
+            let (epoch, config) = geo_view_key(ctx);
+            let _ = write!(s, "kj{:x}e{epoch}h{config:x}", sp.key);
+            sp.post_filters.iter().all(deterministic)
+                && sp.rest_order.iter().all(|(e, _)| deterministic(e))
+        }
         Kind::SpatialRelate(sp) => {
             let (epoch, config) = geo_view_key(ctx);
             let _ = write!(

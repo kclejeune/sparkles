@@ -3988,6 +3988,7 @@ fn ranked(kind: &Kind) -> bool {
             | Kind::VectorSearch(_)
             | Kind::HybridSearch(_)
             | Kind::SpatialKnn(_)
+            | Kind::SpatialKnnJoin(_)
             | Kind::Service { .. }
             | Kind::ViewRead(_)
             | Kind::PathSearch(_)

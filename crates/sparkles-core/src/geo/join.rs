@@ -77,7 +77,7 @@ struct Exact<'a> {
 fn same_frame(a: &Geom, b: &Geom) -> bool {
     a.crs == b.crs
         || matches!((a.crs.known(), b.crs.known()),
-            (Some(x), Some(y)) if x.is_geographic() && y.is_geographic())
+            (Some(x), Some(y)) if x.is_wgs84() && y.is_wgs84())
 }
 
 impl<'a> Exact<'a> {
@@ -97,49 +97,50 @@ impl<'a> Exact<'a> {
         u64::from(a.vertices) + u64::from(b.vertices) <= self.op_vertices
     }
 
-    fn holds(&self, a: &Geom, b: &Geom) -> bool {
+    /// Returns `(holds, skipped_exact)`.
+    fn holds(&self, a: &Geom, b: &Geom) -> (bool, bool) {
         if !self.sized(a, b) {
-            return false;
+            return (false, true);
         }
         match self.test {
-            JoinTest::Relation(r) => relate::relation(a, b, *r),
-            JoinTest::Relate(p) => relate::relate(a, b, p),
-            JoinTest::Within { metres, inclusive } => {
-                return distance::distance_m(a, b, self.model)
-                    .is_ok_and(|d| d < *metres || *inclusive && d == *metres);
-            }
+            JoinTest::Relation(r) => relate::relation_tracked(a, b, *r).unwrap_or((false, false)),
+            JoinTest::Relate(p) => (relate::relate(a, b, p).unwrap_or(false), false),
+            JoinTest::Within { metres, inclusive } => (
+                distance::distance_m(a, b, self.model)
+                    .is_ok_and(|d| d < *metres || *inclusive && d == *metres),
+                false,
+            ),
         }
-        .unwrap_or(false)
     }
 
-    /// The test with the left geometry prepared.
-    fn holds_left(&self, a: &Prepared, b: &Geom) -> bool {
+    /// The test with the left geometry prepared. Returns `(holds, skipped_exact)`.
+    fn holds_left(&self, a: &Prepared, b: &Geom) -> (bool, bool) {
         if !self.sized(a.geom(), b) {
-            return false;
+            return (false, true);
         }
         match self.test {
-            JoinTest::Relation(r) => a.relation(b, *r).unwrap_or(false),
-            JoinTest::Relate(p) => a.relate(b, p).unwrap_or(false),
+            JoinTest::Relation(r) => a.relation_tracked(b, *r).unwrap_or((false, false)),
+            JoinTest::Relate(p) => a.relate_tracked(b, p).unwrap_or((false, false)),
             JoinTest::Within { .. } => self.holds(a.geom(), b),
         }
     }
 
     /// The test with the right geometry prepared: the converse question, when the two
     /// share their coordinates (otherwise the left one's CRS decides, as in the
-    /// function).
-    fn holds_right(&self, a: &Geom, b: &Prepared) -> bool {
+    /// function). Returns `(holds, skipped_exact)`.
+    fn holds_right(&self, a: &Geom, b: &Prepared) -> (bool, bool) {
         if !self.sized(a, b.geom()) {
-            return false;
+            return (false, true);
         }
         if !same_frame(a, b.geom()) {
             return self.holds(a, b.geom());
         }
         match (self.test, &self.transposed) {
             (JoinTest::Relation(r), _) => match r.converse() {
-                Some(c) => b.relation(a, c).unwrap_or(false),
+                Some(c) => b.relation_tracked(a, c).unwrap_or((false, false)),
                 None => self.holds(a, b.geom()),
             },
-            (JoinTest::Relate(_), Some(tp)) => b.relate(a, tp).unwrap_or(false),
+            (JoinTest::Relate(_), Some(tp)) => b.relate_tracked(a, tp).unwrap_or((false, false)),
             _ => self.holds(a, b.geom()),
         }
     }
@@ -243,12 +244,13 @@ pub fn pairs(
                             if st.refined.is_multiple_of(CHECK_TESTS) {
                                 ctx.check()?;
                             }
-                            let ok = match (&prep, left_outer) {
+                            let (ok, skipped) = match (&prep, left_outer) {
                                 (Some(p), true) => exact.holds_left(p, &other.geom),
                                 (Some(p), false) => exact.holds_right(&other.geom, p),
                                 (None, true) => exact.holds(&it.geom, &other.geom),
                                 (None, false) => exact.holds(&other.geom, &it.geom),
                             };
+                            st.approx_skipped += u64::from(skipped);
                             if ok {
                                 out.push(if left_outer {
                                     (it.row, other.row)
@@ -287,7 +289,9 @@ pub fn pairs(
             st.candidates += 1;
             st.refined += 1;
             budget.add(1)?;
-            if exact.holds(&a.geom, &b.geom) {
+            let (ok, skipped) = exact.holds(&a.geom, &b.geom);
+            st.approx_skipped += u64::from(skipped);
+            if ok {
                 st.matched += 1;
                 out.push((a.row, b.row));
             }
@@ -302,6 +306,7 @@ pub fn pairs(
 fn add_stats(st: &mut SearchStats, s: &SearchStats) {
     st.candidates += s.candidates;
     st.refined += s.refined;
+    st.approx_skipped += s.approx_skipped;
     st.matched += s.matched;
     st.nodes += s.nodes;
     st.rechecked += s.rechecked;
@@ -641,7 +646,7 @@ fn probe<'c>(
                         let Ok(geom) = super::memo::noted(ctx, g[0].entry.geom(&ctx.snap)) else {
                             continue;
                         };
-                        let ok = match (prepared, outer_is_left) {
+                        let (ok, skipped) = match (prepared, outer_is_left) {
                             (true, true) => exact.holds_left(
                                 prep.get_or_init(|| Prepared::new(it.geom.clone())),
                                 &geom,
@@ -653,6 +658,7 @@ fn probe<'c>(
                             (false, true) => exact.holds(&it.geom, &geom),
                             (false, false) => exact.holds(&geom, &it.geom),
                         };
+                        st.approx_skipped += u64::from(skipped);
                         if ok {
                             st.matched += 1;
                             pass.extend(g);
@@ -782,6 +788,7 @@ pub fn spatial_join(
     let mut c = Counters::new();
     c.insert("candidates".into(), st.candidates.into());
     c.insert("refined".into(), st.refined.into());
+    c.insert("approxSkipped".into(), st.approx_skipped.into());
     c.insert("matched".into(), (t.len() as u64).into());
     c.insert("pairs".into(), (npairs as u64).into());
     c.insert("treeNodesVisited".into(), st.nodes.into());

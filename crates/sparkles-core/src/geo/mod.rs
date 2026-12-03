@@ -13,7 +13,7 @@
 pub mod config;
 mod validate;
 
-pub use sparkles_geometry::{Fnv, crs, types, units, vocab};
+pub use sparkles_geometry::{Fnv, crs, grids, types, units, vocab};
 
 #[cfg(feature = "geo")]
 pub mod aggregates;
@@ -69,7 +69,7 @@ pub mod memo {
 
 pub use config::{DistanceModel, GeoConfig, GeoStatus, IndexState};
 pub use validate::validate_query;
-pub use vocab::{GEOJSON_LITERAL, Relation, SpatialPfKind, WKT_LITERAL};
+pub use vocab::{GEOJSON_LITERAL, MetricProperty, Relation, SpatialPfKind, WKT_LITERAL};
 
 #[cfg(feature = "geo")]
 pub use geom::{Geom, GeomError, GeomType, Layout};

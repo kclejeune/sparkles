@@ -85,6 +85,7 @@ pub(super) fn form(node: &Node) -> Option<Form> {
         // These read their input whatever their arguments.
         Kind::RegisteredProperty(_)
         | Kind::SpatialJoin(_)
+        | Kind::SpatialKnnJoin(_)
         | Kind::Path { .. }
         | Kind::Lateral(_)
             if !node.children.is_empty() =>

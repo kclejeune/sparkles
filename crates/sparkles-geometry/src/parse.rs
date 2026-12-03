@@ -55,6 +55,8 @@ pub(super) struct Acc {
     max_vertices: u32,
     /// the literal is latitude first: swap into internal (east, north) order
     pub(super) swap: bool,
+    /// whether curved GML segments were densified into line segments
+    pub(super) linearized: bool,
 }
 
 impl Acc {
@@ -65,7 +67,23 @@ impl Acc {
             vertices: 0,
             max_vertices,
             swap: false,
+            linearized: false,
         }
+    }
+
+    /// Charge `extra` additional synthesized vertices (e.g. from densifying curved GML
+    /// segments) against `max_vertices` before allocating them.
+    pub(super) fn add_vertices(&mut self, extra: usize) -> Result<(), String> {
+        let extra = u32::try_from(extra).unwrap_or(u32::MAX);
+        let next = self.vertices.saturating_add(extra);
+        if next > self.max_vertices {
+            return Err(format!(
+                "geometry too complex (more than {} vertices)",
+                self.max_vertices
+            ));
+        }
+        self.vertices = next;
+        Ok(())
     }
 
     /// Fix the layout, or check that `l` agrees with it.
@@ -137,6 +155,8 @@ impl Acc {
             g,
             z: self.z,
             vertices: self.vertices,
+            linearized: self.linearized,
+            approx: None,
         }
     }
 }

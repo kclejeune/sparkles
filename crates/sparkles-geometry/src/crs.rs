@@ -172,6 +172,12 @@ impl CrsId {
         self.kind() != CrsKind::Projected
     }
 
+    /// Geographic coordinates directly on WGS 84 (internal coordinates require no datum
+    /// shift or projection to reach CRS84).
+    pub fn is_wgs84(self) -> bool {
+        self.def().projection == Projection::None
+    }
+
     /// The literal writes northing (latitude) first; internal coordinates are swapped.
     pub fn lat_first(self) -> bool {
         self.def().lat_first
@@ -277,6 +283,10 @@ struct Registered {
     label: String,
     #[cfg(feature = "proj4")]
     proj: proj4rs::Proj,
+    /// operator-supplied datum shift grids (`+nadgrids` / `+datum=NAD27` / OSTN15) when
+    /// active for this CRS; empty when `proj` handles the datum shift itself
+    #[cfg(feature = "proj4")]
+    grids: Vec<Arc<crate::grids::ShiftGrid>>,
 }
 
 /// The registered CRSs by index. Slots are set once and never change, so ids handed out
@@ -308,18 +318,34 @@ impl std::fmt::Display for RegisterError {
 
 impl std::error::Error for RegisterError {}
 
-/// Register the projected CRS `iri` with the proj4 definition `proj4`, whose literals
-/// write northing first when `lat_first`. Registering the same definition again returns
-/// the same id. These are refused: a built-in CRS, a different definition for a
-/// registered IRI, a geographic definition (`+proj=longlat`, since geographic CRSs other
-/// than the built-in WGS 84 ones are not supported), a definition whose datum shift needs
-/// grid files (`+nadgrids`, or `+datum=NAD27`), and one `proj4rs` cannot read. A
-/// definition with a Helmert shift (`+towgs84`) is accepted, and [`approximation`]
-/// describes it.
+/// Register a CRS `iri` (projected or geographic) with the proj4 definition `proj4`,
+/// whose literals write northing/latitude first when `lat_first`. Registering the same
+/// definition again returns the same id. These are refused: a built-in CRS, a different
+/// definition for a registered IRI, a geocentric definition (`+proj=geocent`), a
+/// definition whose datum shift needs grid files that have not been registered via
+/// [`register_grid_dir`], and one `proj4rs` cannot read.
 pub fn register(iri: &str, proj4: &str, lat_first: bool) -> Result<CrsId, RegisterError> {
     let label = format!("<{}>", iri.trim());
-    register_as(iri, proj4, lat_first, None, label)
+    register_as(iri, proj4, lat_first, None, label, None)
         .map_err(|m| RegisterError(format!("CRS <{iri}>: {m}")))
+}
+
+/// Register a directory of operator-supplied NTv2 (`.gsb`) and NADCON (`.las`/`.los`,
+/// `.lla`) datum shift grid files. Returns the number of grids loaded.
+pub fn register_grid_dir(dir: &std::path::Path) -> Result<usize, crate::grids::GridError> {
+    crate::grids::register_dir(dir)
+}
+
+/// Deterministic fingerprint of all operator-supplied datum shift grids (0 when none are
+/// registered). Part of persisted spatial index identity.
+pub fn grids_fingerprint() -> u64 {
+    crate::grids::fingerprint()
+}
+
+/// Clear cached EPSG resolution misses (called when new grid files are registered).
+pub(crate) fn clear_epsg_misses() {
+    #[cfg(feature = "epsg")]
+    epsg::clear_misses();
 }
 
 /// [`register`], with the reason of a refusal on its own. `auto` is the EPSG code of a
@@ -330,6 +356,7 @@ fn register_as(
     lat_first: bool,
     auto: Option<u16>,
     label: String,
+    wkt: Option<&str>,
 ) -> Result<CrsId, String> {
     if oxiri::Iri::parse(iri.trim()).is_err() && !iri.contains(':') {
         return Err("not an IRI".into());
@@ -353,13 +380,21 @@ fn register_as(
     if reg.n >= MAX_REGISTERED {
         return Err(format!("more than {MAX_REGISTERED} CRSs are registered"));
     }
-    let accuracy = datum_accuracy(proj4)?;
+    let (accuracy, grids) = datum_accuracy_and_grids(proj4, wkt)?;
     let i = reg.n;
     let id = CrsId(u8::try_from(usize::from(BUILTIN) + i).map_err(|_| "too many CRSs")?);
+    #[cfg(feature = "proj4")]
+    let (proj, is_latlong) = proj::read(proj4, !grids.is_empty())?;
+    #[cfg(not(feature = "proj4"))]
+    let is_latlong = false;
     let r = Registered {
         def: CrsDef {
             iri: Cow::Owned(n.clone()),
-            kind: CrsKind::Projected,
+            kind: if is_latlong {
+                CrsKind::Geographic2D
+            } else {
+                CrsKind::Projected
+            },
             lat_first,
             projection: Projection::Registered(i as u8),
         },
@@ -368,11 +403,13 @@ fn register_as(
         accuracy,
         label,
         #[cfg(feature = "proj4")]
-        proj: proj::read(proj4)?,
+        proj,
+        #[cfg(feature = "proj4")]
+        grids,
     };
     #[cfg(not(feature = "proj4"))]
     {
-        let _ = (r, id, &mut reg);
+        let _ = (r, id, grids, &mut reg);
         Err("this build has no proj4 support (cargo feature \"geo-proj4\")".into())
     }
     #[cfg(feature = "proj4")]
@@ -392,19 +429,26 @@ fn register_as(
 /// goes through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accuracy {
-    /// The datum is WGS 84, or a GRS 80 datum (ETRS89, NAD83, GDA94 and others) that
-    /// Sparkles takes as WGS 84. Transforms are exact up to the projection formulas.
+    /// The datum is WGS 84, a GRS 80 datum (ETRS89, NAD83, GDA94 and others) taken as
+    /// WGS 84, or shifted through operator-supplied datum grid files. Transforms are
+    /// exact up to the projection formulas and grid interpolation.
     Exact,
+    /// The definition shifts its datum to WGS 84 by an authority-defined 3- or
+    /// 7-parameter Helmert transformation (`+towgs84`) that is exact for its published
+    /// parameters rather than a stand-in for a national grid.
+    HelmertExact,
     /// The definition shifts its datum to WGS 84 by a 3- or 7-parameter Helmert
-    /// transformation (`+towgs84`, or a proj4 datum that implies one). Transformed
-    /// coordinates are approximate, typically within a few metres.
+    /// transformation (`+towgs84`, or a proj4 datum that implies one) that stands in for
+    /// a national transformation grid (such as OSGB36 for OSTN15 or Amersfoort for
+    /// RDNAPTRANS). Transformed coordinates are approximate, typically within a few
+    /// metres of the grid-based ones.
     Helmert,
     /// The definition is on another ellipsoid and gives no datum shift. Its coordinates
     /// are taken as WGS 84 ones, which can be tens or hundreds of metres off.
     NoDatumShift,
 }
 
-/// The proj4 datums whose definitions in `proj4rs` are Helmert shifts.
+/// The proj4 datums whose definitions in `proj4rs` are Helmert stand-ins for national grids.
 const HELMERT_DATUMS: [&str; 14] = [
     "ggrs87",
     "potsdam",
@@ -422,10 +466,110 @@ const HELMERT_DATUMS: [&str; 14] = [
     "rnb72",
 ];
 
+/// National datums whose authorities publish shift grids, so a Helmert `+towgs84` shift
+/// is an approximation to the grid rather than the exact authority transformation.
+const GRID_SUPERSEDED_DATUMS: [&str; 24] = [
+    "osgb_1936",
+    "osgb 1936",
+    "osgb36",
+    "amersfoort",
+    "dhdn",
+    "deutsches_hauptdreiecksnetz",
+    "potsdam",
+    "ch1903",
+    "ntf",
+    "nouvelle_triangulation_francaise",
+    "ed50",
+    "european_datum_1950",
+    "nad27",
+    "north_american_datum_1927",
+    "nzgd49",
+    "new_zealand_geodetic_datum_1949",
+    "mgi",
+    "militar_geographische_institut",
+    "hermannskogel",
+    "s-jtsk",
+    "s_jtsk",
+    "agd66",
+    "agd84",
+    "tokyo",
+];
+
+/// Known national grid-stand-in `+towgs84` prefixes (OSGB36, Amersfoort/RD, CH1903, DHDN,
+/// NTF, ED50, MGI, S-JTSK, Belge 1972) when no WKT datum name is available.
+const GRID_STANDIN_TOWGS84: [&str; 10] = [
+    "446.448,-125.157,542.06",
+    "565.2369,50.0087,465.658",
+    "565.417",
+    "674.374,15.056,405.346",
+    "598.1,73.7,418.2",
+    "582,105,414",
+    "-168,-60,320",
+    "-87,-98,-121",
+    "577.326,90.129,463.919",
+    "589,76,480",
+];
+
+/// OSGB36 OSTN15 NTv2 filenames recognized automatically when loaded in the grid store.
+const OSGB36_GRIDS: [&str; 2] = [
+    "OSTN15_NTv2_OSGBtoETRS.gsb",
+    "uk_os_OSTN15_NTv2_OSGBtoETRS.gsb",
+];
+
+/// NAD27 grid names implied by `+datum=NAD27`.
+const NAD27_GRIDS: [&str; 4] = ["conus", "alaska", "ntv2_0.gsb", "ntv1_can.dat"];
+
+fn is_grid_superseded_helmert(datum: Option<&str>, towgs84: &str, wkt: Option<&str>) -> bool {
+    if let Some(d) = datum
+        && (HELMERT_DATUMS.contains(&d) || d == "nad27")
+    {
+        return true;
+    }
+    if let Some(w) = wkt {
+        let lower = w.to_ascii_lowercase();
+        if GRID_SUPERSEDED_DATUMS.iter().any(|k| lower.contains(k)) {
+            return true;
+        }
+    }
+    let compact: String = towgs84
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    GRID_STANDIN_TOWGS84
+        .iter()
+        .any(|prefix| compact.starts_with(prefix))
+}
+
+fn is_osgb36(datum: Option<&str>, towgs84: Option<&str>, wkt: Option<&str>) -> bool {
+    if datum == Some("osgb36") {
+        return true;
+    }
+    if let Some(w) = wkt {
+        let lower = w.to_ascii_lowercase();
+        if lower.contains("osgb_1936") || lower.contains("osgb 1936") || lower.contains("osgb36") {
+            return true;
+        }
+    }
+    if let Some(t) = towgs84 {
+        let compact: String = t.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if compact.starts_with("446.448,-125.157,542.06") {
+            return true;
+        }
+    }
+    false
+}
+
 /// How a proj4 definition's datum relates to WGS 84, by the precedence `proj4rs` gives
 /// the parameters (`+nadgrids`, then `+towgs84`, then `+datum`). A definition whose shift
-/// needs grid files is refused, with the reason.
+/// needs grid files that are not registered is refused, naming the missing file(s).
 pub fn datum_accuracy(proj4: &str) -> Result<Accuracy, String> {
+    datum_accuracy_and_grids(proj4, None).map(|(acc, _)| acc)
+}
+
+fn datum_accuracy_and_grids(
+    proj4: &str,
+    wkt: Option<&str>,
+) -> Result<(Accuracy, Vec<Arc<crate::grids::ShiftGrid>>), String> {
     let params: Vec<(String, &str)> = proj4
         .split_whitespace()
         .map(|t| {
@@ -453,45 +597,112 @@ pub fn datum_accuracy(proj4: &str) -> Result<Accuracy, String> {
         // `proj4rs` defaults to WGS 84
         get("r").is_none()
     };
-    if let Some(grids) = get("nadgrids") {
-        let named: Vec<&str> = grids
+    if let Some(grids_param) = get("nadgrids") {
+        let mut required_missing: Vec<&str> = Vec::new();
+        let mut any_named: Vec<&str> = Vec::new();
+        let mut loaded: Vec<Arc<crate::grids::ShiftGrid>> = Vec::new();
+        for raw in grids_param
             .split(',')
-            .map(|g| g.trim().trim_start_matches('@'))
-            .filter(|g| !g.is_empty() && *g != "null")
-            .collect();
-        if !named.is_empty() {
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+        {
+            let optional = raw.starts_with('@');
+            let name = raw.trim_start_matches('@');
+            if name.is_empty() || name == "null" {
+                continue;
+            }
+            any_named.push(name);
+            if let Some(g) = crate::grids::lookup(name) {
+                loaded.push(g);
+            } else if !optional {
+                required_missing.push(name);
+            }
+        }
+        if !required_missing.is_empty() {
+            let missing: Vec<&str> = any_named
+                .iter()
+                .copied()
+                .filter(|name| crate::grids::lookup(name).is_none())
+                .collect();
             return Err(format!(
-                "its datum shift needs the grid file{} {}, and Sparkles has no grid files",
-                if named.len() == 1 { "" } else { "s" },
-                named.join(", ")
+                "its datum shift needs the grid file{} {}, which {} not loaded",
+                if missing.len() == 1 { "" } else { "s" },
+                missing.join(", "),
+                if missing.len() == 1 { "is" } else { "are" }
             ));
+        }
+        if !any_named.is_empty() {
+            if loaded.is_empty() {
+                return Err(format!(
+                    "its datum shift needs the grid file{} {}, which {} not loaded",
+                    if any_named.len() == 1 { "" } else { "s" },
+                    any_named.join(", "),
+                    if any_named.len() == 1 { "is" } else { "are" }
+                ));
+            }
+            return Ok((Accuracy::Exact, loaded));
         }
         // the null grid: no shift, the coordinates are WGS 84 ones (the Web Mercator
         // definitions on a sphere of WGS 84's semi-major axis among them)
-        return Ok(if wgs84_ellipsoid || num("a") == Some(WGS84_A) {
-            Accuracy::Exact
-        } else {
-            Accuracy::NoDatumShift
-        });
+        return Ok((
+            if wgs84_ellipsoid || num("a") == Some(WGS84_A) {
+                Accuracy::Exact
+            } else {
+                Accuracy::NoDatumShift
+            },
+            Vec::new(),
+        ));
+    }
+    // If an OSGB36 OSTN15 NTv2 grid has been registered, automatically upgrade OSGB36
+    // definitions (such as EPSG:27700 and EPSG:4277) to exact grid shifts.
+    if is_osgb36(datum.as_deref(), get("towgs84"), wkt) {
+        let loaded: Vec<Arc<crate::grids::ShiftGrid>> = OSGB36_GRIDS
+            .iter()
+            .filter_map(|name| crate::grids::lookup(name))
+            .collect();
+        if !loaded.is_empty() {
+            return Ok((Accuracy::Exact, loaded));
+        }
     }
     if let Some(t) = get("towgs84") {
         let zero = t.split(',').all(|v| v.trim().parse::<f64>() == Ok(0.0));
-        return Ok(if zero && wgs84_ellipsoid {
-            Accuracy::Exact
-        } else {
+        if zero {
+            return Ok((
+                if wgs84_ellipsoid {
+                    Accuracy::Exact
+                } else {
+                    Accuracy::Helmert
+                },
+                Vec::new(),
+            ));
+        }
+        let acc = if is_grid_superseded_helmert(datum.as_deref(), t, wkt) {
             Accuracy::Helmert
-        });
+        } else {
+            Accuracy::HelmertExact
+        };
+        return Ok((acc, Vec::new()));
     }
     match datum.as_deref() {
-        Some("wgs84" | "nad83") => Ok(Accuracy::Exact),
-        Some("nad27") => Err("its datum, NAD27, needs the grid files conus, alaska, \
-             ntv2_0.gsb and ntv1_can.dat to shift to WGS 84, and Sparkles has no grid files"
-            .into()),
-        Some(d) if HELMERT_DATUMS.contains(&d) => Ok(Accuracy::Helmert),
+        Some("wgs84" | "nad83") => Ok((Accuracy::Exact, Vec::new())),
+        Some("nad27") => {
+            let loaded: Vec<Arc<crate::grids::ShiftGrid>> = NAD27_GRIDS
+                .iter()
+                .filter_map(|name| crate::grids::lookup(name))
+                .collect();
+            if loaded.is_empty() {
+                Err("its datum, NAD27, needs the grid files conus, alaska, \
+                     ntv2_0.gsb and ntv1_can.dat to shift to WGS 84, which are not loaded"
+                    .into())
+            } else {
+                Ok((Accuracy::Exact, loaded))
+            }
+        }
+        Some(d) if HELMERT_DATUMS.contains(&d) => Ok((Accuracy::Helmert, Vec::new())),
         // a datum `proj4rs` does not know, which it refuses
-        Some(_) => Ok(Accuracy::Helmert),
-        None if wgs84_ellipsoid => Ok(Accuracy::Exact),
-        None => Ok(Accuracy::NoDatumShift),
+        Some(_) => Ok((Accuracy::Helmert, Vec::new())),
+        None if wgs84_ellipsoid => Ok((Accuracy::Exact, Vec::new())),
+        None => Ok((Accuracy::NoDatumShift, Vec::new())),
     }
 }
 
@@ -503,11 +714,11 @@ pub fn accuracy(id: CrsId) -> Accuracy {
 }
 
 /// Why transforms through `id` are approximate, for the plan's warnings (`None`:
-/// exact).
+/// exact or exact authority Helmert).
 pub fn approximation(id: CrsId) -> Option<String> {
     let r = REGISTERED[id.registered_index()?].get()?;
     match r.accuracy {
-        Accuracy::Exact => None,
+        Accuracy::Exact | Accuracy::HelmertExact => None,
         Accuracy::Helmert => Some(format!(
             "{} shifts its datum to WGS 84 by a Helmert transformation (+towgs84), which \
              is approximate: coordinates transformed to or from other CRSs are typically \
@@ -605,7 +816,7 @@ pub fn register_file(text: &str) -> Result<usize, RegisterError> {
 
 #[cfg(feature = "proj4")]
 mod proj {
-    use super::REGISTERED;
+    use super::{REGISTERED, Registered};
     use std::sync::LazyLock;
 
     static WGS84: LazyLock<proj4rs::Proj> = LazyLock::new(|| {
@@ -613,39 +824,118 @@ mod proj {
             .expect("the WGS 84 definition reads")
     });
 
-    /// A projected CRS's proj4 definition, read.
-    pub(super) fn read(proj4: &str) -> Result<proj4rs::Proj, String> {
-        let p = proj4rs::Proj::from_proj_string(proj4)
-            .map_err(|e| format!("the proj4 definition does not read: {e}"))?;
-        if p.is_latlong() || p.is_geocent() {
-            return Err(
-                "only projected CRSs can be registered (geographic CRSs other than \
-                        the built-in WGS 84 ones are not supported)"
-                    .into(),
-            );
+    static WGS84_NULL: LazyLock<proj4rs::Proj> = LazyLock::new(|| {
+        proj4rs::Proj::from_proj_string("+proj=longlat +datum=WGS84 +nadgrids=@null +no_defs")
+            .expect("the WGS 84 null-grid definition reads")
+    });
+
+    /// Rewrite a proj4 definition for use with an external datum shift grid: strip
+    /// `+nadgrids` and `+towgs84`, expand known `+datum=` names to their ellipsoid so
+    /// `proj4rs` performs only the pure ellipsoid projection, and add `+nadgrids=@null`
+    /// so `proj4rs` skips its own datum shift.
+    fn strip_datum_shift(proj4: &str) -> String {
+        let mut out = Vec::new();
+        let mut has_ellps = false;
+        let mut datum_ellps: Option<&str> = None;
+        for tok in proj4.split_whitespace() {
+            let bare = tok.strip_prefix('+').unwrap_or(tok);
+            let (k, v) = bare.split_once('=').unwrap_or((bare, ""));
+            match k.to_ascii_lowercase().as_str() {
+                "nadgrids" | "towgs84" => continue,
+                "datum" => {
+                    datum_ellps = Some(match v.to_ascii_lowercase().as_str() {
+                        "nad27" => "clrk66",
+                        "osgb36" => "airy",
+                        "nzgd49" => "intl",
+                        "potsdam" | "ch1903" | "hermannskogel" => "bessel",
+                        "ire65" | "osni52" => "mod_airy",
+                        "ggrs87" | "nad83" => "GRS80",
+                        "wgs84" => "WGS84",
+                        _ => "WGS84",
+                    });
+                    continue;
+                }
+                "ellps" | "a" | "r" => {
+                    has_ellps = true;
+                    out.push(tok.to_string());
+                }
+                _ => out.push(tok.to_string()),
+            }
         }
-        if !p.has_forward() || !p.has_inverse() {
+        if !has_ellps && let Some(e) = datum_ellps {
+            out.push(format!("+ellps={e}"));
+        }
+        out.push("+nadgrids=@null".to_string());
+        out.join(" ")
+    }
+
+    /// A projected or geographic CRS's proj4 definition, read. Returns `(proj, is_latlong)`.
+    pub(super) fn read(
+        proj4: &str,
+        use_external_grid: bool,
+    ) -> Result<(proj4rs::Proj, bool), String> {
+        let effective = if use_external_grid {
+            std::borrow::Cow::Owned(strip_datum_shift(proj4))
+        } else {
+            std::borrow::Cow::Borrowed(proj4)
+        };
+        let p = proj4rs::Proj::from_proj_string(&effective)
+            .map_err(|e| format!("the proj4 definition does not read: {e}"))?;
+        if p.is_geocent() {
+            return Err("geocentric CRSs are not supported".into());
+        }
+        let is_latlong = p.is_latlong();
+        if !is_latlong && (!p.has_forward() || !p.has_inverse()) {
             return Err("the projection has no inverse".into());
         }
-        Ok(p)
+        Ok((p, is_latlong))
     }
 
-    fn get(i: u8) -> Option<&'static proj4rs::Proj> {
-        REGISTERED.get(usize::from(i))?.get().map(|r| &r.proj)
+    fn get(i: u8) -> Option<&'static Registered> {
+        REGISTERED.get(usize::from(i))?.get()
     }
 
-    /// Projected coordinates of registered CRS `i` → longitude, latitude in degrees.
+    /// Internal coordinates of registered CRS `i` → WGS 84 (longitude, latitude) in degrees.
     pub(super) fn to_lonlat(i: u8, x: f64, y: f64) -> Option<(f64, f64)> {
-        let mut p = (x, y, 0.0);
-        proj4rs::transform::transform(get(i)?, &WGS84, &mut p).ok()?;
+        let r = get(i)?;
+        if !r.grids.is_empty() {
+            let (lon_src, lat_src) = if r.proj.is_latlong() {
+                (x, y)
+            } else {
+                let mut p = (x, y, 0.0);
+                proj4rs::transform::transform(&r.proj, &WGS84_NULL, &mut p).ok()?;
+                (p.0.to_degrees(), p.1.to_degrees())
+            };
+            return crate::grids::shift_forward(&r.grids, lon_src, lat_src);
+        }
+        let mut p = if r.proj.is_latlong() {
+            (x.to_radians(), y.to_radians(), 0.0)
+        } else {
+            (x, y, 0.0)
+        };
+        proj4rs::transform::transform(&r.proj, &WGS84, &mut p).ok()?;
         Some((p.0.to_degrees(), p.1.to_degrees()))
     }
 
-    /// Longitude, latitude in degrees → projected coordinates of registered CRS `i`.
+    /// WGS 84 (longitude, latitude) in degrees → internal coordinates of registered CRS `i`.
     pub(super) fn from_lonlat(i: u8, lon: f64, lat: f64) -> Option<(f64, f64)> {
+        let r = get(i)?;
+        if !r.grids.is_empty() {
+            let (lon_src, lat_src) = crate::grids::shift_inverse(&r.grids, lon, lat)?;
+            if r.proj.is_latlong() {
+                return Some((lon_src, lat_src));
+            }
+            let mut p = (lon_src.to_radians(), lat_src.to_radians(), 0.0);
+            proj4rs::transform::transform(&WGS84_NULL, &r.proj, &mut p).ok()?;
+            return Some((p.0, p.1));
+        }
         let mut p = (lon.to_radians(), lat.to_radians(), 0.0);
-        proj4rs::transform::transform(&WGS84, get(i)?, &mut p).ok()?;
-        Some((p.0, p.1))
+        proj4rs::transform::transform(&WGS84, &r.proj, &mut p).ok()?;
+        if r.proj.is_latlong() {
+            Some((p.0.to_degrees(), p.1.to_degrees()))
+        } else {
+            Some((p.0, p.1))
+        }
     }
 }
 
@@ -706,6 +996,13 @@ mod epsg {
         }
     }
 
+    /// Clear cached misses (e.g. after operator-supplied shift grids are registered).
+    pub(super) fn clear_misses() {
+        if let Ok(mut m) = MISSES.lock() {
+            m.clear();
+        }
+    }
+
     /// Register the table's definition of `code` (`Err(None)`: not in the table).
     fn definition(n: &str, code: u16) -> Result<CrsId, Option<String>> {
         let def = crs_definitions::from_code(code).ok_or(None)?;
@@ -715,18 +1012,31 @@ mod epsg {
                 "{label} is not supported: the EPSG table has no proj4 definition of it"
             )));
         }
-        // the projected axes as the definition's WKT gives them, easting first otherwise
+        // Axis order from the definition's WKT (`AXIS[...]`): latitude/northing first
+        // when the first axis is North/Latitude, or for geographic EPSG CRSs that omit
+        // explicit AXIS tags (EPSG geographic CRSs are latitude-first by convention).
+        let is_geographic = def.proj4.contains("+proj=longlat");
         let lat_first = {
             let wkt = def.wkt;
-            let first = wkt.find("AXIS[").map(|i| &wkt[i..]);
-            first.is_some_and(|a| {
-                a.split(']')
-                    .next()
-                    .is_some_and(|a| a.contains("NORTH") || a.contains("North"))
-            })
+            match wkt.find("AXIS[").map(|i| &wkt[i..]) {
+                Some(first) => first.split(']').next().is_some_and(|a| {
+                    a.contains("NORTH")
+                        || a.contains("North")
+                        || a.contains("Latitude")
+                        || a.contains("latitude")
+                }),
+                None => is_geographic,
+            }
         };
-        register_as(n, def.proj4, lat_first, Some(code), label.clone())
-            .map_err(|why| Some(format!("{label} is not supported: {why}")))
+        register_as(
+            n,
+            def.proj4,
+            lat_first,
+            Some(code),
+            label.clone(),
+            Some(def.wkt),
+        )
+        .map_err(|why| Some(format!("{label} is not supported: {why}")))
     }
 }
 
@@ -1012,6 +1322,9 @@ mod tm {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "proj4")]
+    static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn aliases() {
         let epsg = "http://www.opengis.net/def/crs/EPSG/0/4326";
@@ -1062,6 +1375,7 @@ mod tests {
     #[cfg(feature = "proj4")]
     #[test]
     fn registered_crss_transform() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let utm = register(
             "http://example.org/crs/test-utm31",
             "+proj=utm +zone=31 +datum=WGS84 +units=m +no_defs",
@@ -1095,12 +1409,22 @@ mod tests {
             Ok(utm)
         );
         assert!(register("http://example.org/crs/test-utm31", "+proj=merc", false).is_err());
-        // built-in, geographic and unreadable definitions are refused
+        // built-in, geocentric and unreadable definitions are refused; geographic ones work
         assert!(register("EPSG:32631", "+proj=utm +zone=31 +datum=WGS84", false).is_err());
+        let ll_grs80 = register(
+            "http://example.org/crs/test-ll",
+            "+proj=longlat +ellps=GRS80 +no_defs",
+            true,
+        )
+        .unwrap();
+        assert_eq!(ll_grs80.kind(), CrsKind::Geographic2D);
+        assert!(ll_grs80.is_geographic() && !ll_grs80.is_wgs84() && ll_grs80.lat_first());
+        let (lo, la) = to_lonlat(ll_grs80, 2.35, 48.85).unwrap();
+        assert!((lo - 2.35).abs() < 1e-9 && (la - 48.85).abs() < 1e-9);
         assert!(
             register(
-                "http://example.org/crs/test-ll",
-                "+proj=longlat +ellps=GRS80",
+                "http://example.org/crs/test-geocent",
+                "+proj=geocent +datum=WGS84 +no_defs",
                 false
             )
             .is_err()
@@ -1137,15 +1461,29 @@ mod tests {
     #[cfg(feature = "epsg")]
     #[test]
     fn epsg_codes_resolve() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let bng = lookup("http://www.opengis.net/def/crs/EPSG/0/27700").unwrap();
         assert_eq!(lookup("EPSG:27700"), Some(bng));
         let (e, n) = from_lonlat(bng, 0.0, 51.4779).unwrap();
         assert!((538_000.0..540_000.0).contains(&e) && (176_500.0..178_500.0).contains(&n));
         // Lambert-93
         assert!(lookup("urn:ogc:def:crs:EPSG::2154").is_some());
-        // geographic codes and unknown ones do not
-        assert_eq!(lookup("EPSG:4258"), None);
-        assert_eq!(lookup("EPSG:4258"), None);
+        // Geographic CRSs on other datums (ETRS89 EPSG:4258, OSGB36 EPSG:4277) now resolve!
+        let etrs89 = lookup("EPSG:4258").unwrap();
+        assert!(etrs89.is_geographic() && etrs89.lat_first());
+        assert_eq!(accuracy(etrs89), Accuracy::Exact);
+        let osgb36_ll = lookup("EPSG:4277").unwrap();
+        assert!(osgb36_ll.is_geographic() && osgb36_ll.lat_first());
+        assert_eq!(accuracy(osgb36_ll), Accuracy::Helmert);
+        // OSGB36 (EPSG:4277) shifts ~100 m relative to WGS 84 at Greenwich
+        let (lon84, lat84) = to_lonlat(osgb36_ll, 0.0, 51.4779).unwrap();
+        assert!(
+            (lon84 - 0.0).abs() > 1e-3 && (lat84 - 51.4779).abs() > 1e-4,
+            "OSGB36 geographic should shift relative to WGS84: {lon84} {lat84}"
+        );
+        let (lo_back, la_back) = from_lonlat(osgb36_ll, lon84, lat84).unwrap();
+        assert!((lo_back - 0.0).abs() < 1e-7 && (la_back - 51.4779).abs() < 1e-7);
+        // Unknown code still returns None
         assert_eq!(lookup("EPSG:1"), None);
         // and they leave no fingerprint
         assert!(
@@ -1294,11 +1632,11 @@ mod tests {
         // a definition without a datum shift (Anguilla 1957)
         let id = lookup("EPSG:2000").unwrap();
         assert_eq!(accuracy(id), Accuracy::NoDatumShift);
-        // definitions whose shift needs grids are refused, and the reason is kept
+        // definitions whose shift needs grids (or are geocentric) are refused, and the reason is kept
         for (c, why) in [
             ("EPSG:26717", "NAD27"),
             ("urn:ogc:def:crs:EPSG::27200", "nzgd2kgrid0005.gsb"),
-            ("EPSG:4258", "geographic"),
+            ("EPSG:4978", "geocentric"),
         ] {
             assert_eq!(lookup(c), None, "{c}");
             let r = refusal(c).unwrap_or_else(|| panic!("{c}"));
@@ -1328,17 +1666,17 @@ mod tests {
             let Some(def) = crs_definitions::from_code(code) else {
                 continue;
             };
-            let kind = match datum_accuracy(def.proj4) {
+            let kind = match datum_accuracy_and_grids(def.proj4, Some(def.wkt)) {
                 Err(e) => {
                     assert!(e.contains("grid file"), "{code}: {e}");
                     "refused: grid files"
                 }
-                Ok(a) => match proj::read(def.proj4) {
-                    Err(_) if def.proj4.contains("+proj=longlat") => "refused: geographic",
+                Ok((a, grids)) => match proj::read(def.proj4, !grids.is_empty()) {
                     Err(_) if def.proj4.contains("+proj=geocent") => "refused: geocentric",
                     Err(_) => "refused: unreadable",
                     Ok(_) => match a {
                         Accuracy::Exact => "exact",
+                        Accuracy::HelmertExact => "exact Helmert",
                         Accuracy::Helmert => "Helmert",
                         Accuracy::NoDatumShift => "no datum shift",
                     },
@@ -1348,7 +1686,91 @@ mod tests {
         }
         eprintln!("EPSG table: {counts:?}");
         assert!(counts["refused: grid files"] > 200);
-        assert!(counts["exact"] > 3000 && counts["Helmert"] > 1000);
+        assert!(
+            counts["exact"] > 3000
+                && counts.get("Helmert").copied().unwrap_or(0)
+                    + counts.get("exact Helmert").copied().unwrap_or(0)
+                    > 1000
+        );
+    }
+
+    #[cfg(feature = "proj4")]
+    #[test]
+    fn exact_helmert_and_opt_in_grid_shift() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Authority-defined Helmert transformation (not a stand-in for a national grid)
+        // produces Accuracy::HelmertExact and no geo-crs-approximate warning.
+        let exact_h = register(
+            "http://example.org/crs/test-exact-helmert",
+            "+proj=longlat +ellps=GRS80 +towgs84=-0.06155,0.01087,0.04019,-0.0394924,-0.0327221,-0.0328979,-0.009994 +no_defs",
+            true,
+        )
+        .unwrap();
+        assert_eq!(accuracy(exact_h), Accuracy::HelmertExact);
+        assert_eq!(approximation(exact_h), None);
+
+        // Missing grid file is cleanly refused, naming the missing file.
+        let err = register(
+            "http://example.org/crs/test-missing-grid",
+            "+proj=longlat +ellps=airy +nadgrids=definitely_missing_grid.gsb +no_defs",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.0.contains("definitely_missing_grid.gsb"),
+            "unexpected error: {}",
+            err.0
+        );
+
+        // Once the operator loads the NTv2 grid, a CRS requiring it is accepted with
+        // Accuracy::Exact, transforms via bilinear interpolation, and changes grids_fingerprint().
+        let gsb = crate::grids::tests::build_ntv2(
+            50.0,
+            52.0,
+            -2.0,
+            0.0,
+            2,
+            2,
+            &[(3.6, -7.2), (3.6, -7.2), (3.6, -7.2), (3.6, -7.2)],
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("test_optin_shift.gsb"), &gsb).unwrap();
+        let loaded = register_grid_dir(tmp.path()).unwrap();
+        assert_eq!(loaded, 1);
+        assert_ne!(grids_fingerprint(), 0);
+
+        // Geographic CRS backed by the loaded NTv2 grid
+        let grid_ll = register(
+            "http://example.org/crs/test-grid-ll",
+            "+proj=longlat +ellps=airy +nadgrids=test_optin_shift.gsb +no_defs",
+            false,
+        )
+        .unwrap();
+        assert_eq!(accuracy(grid_ll), Accuracy::Exact);
+        assert_eq!(approximation(grid_ll), None);
+        assert!(grid_ll.is_geographic() && !grid_ll.is_wgs84());
+        // dlat = +3.6" (+0.001 deg), dlon_west = -7.2" -> dlon_east = +7.2" (+0.002 deg)
+        let (lon, lat) = to_lonlat(grid_ll, -1.0, 51.0).unwrap();
+        assert!((lon - (-1.0 + 0.002)).abs() < 1e-10, "{lon}");
+        assert!((lat - (51.0 + 0.001)).abs() < 1e-10, "{lat}");
+        let (lo_b, la_b) = from_lonlat(grid_ll, lon, lat).unwrap();
+        assert!((lo_b - (-1.0)).abs() < 1e-10 && (la_b - 51.0).abs() < 1e-10);
+
+        // Projected CRS (British National Grid projection) backed by the loaded NTv2 grid
+        let grid_proj = register(
+            "http://example.org/crs/test-grid-bng",
+            "+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy +nadgrids=test_optin_shift.gsb +units=m +no_defs",
+            false,
+        )
+        .unwrap();
+        assert_eq!(accuracy(grid_proj), Accuracy::Exact);
+        assert!(!grid_proj.is_geographic());
+        let (e, n) = from_lonlat(grid_proj, -1.0 + 0.002, 51.0 + 0.001).unwrap();
+        let (lo2, la2) = to_lonlat(grid_proj, e, n).unwrap();
+        assert!(
+            (lo2 - (-1.0 + 0.002)).abs() < 1e-8 && (la2 - (51.0 + 0.001)).abs() < 1e-8,
+            "{lo2} {la2}"
+        );
     }
 
     #[test]

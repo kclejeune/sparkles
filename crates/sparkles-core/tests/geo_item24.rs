@@ -1,0 +1,712 @@
+//! End-to-end tests and acceptance checks for Roadmap item 24 (GeoSPARQL completion):
+//! - Curved GML arc densification & `geo-gml-linearized` plan warning
+//! - Non-WGS 84 geographic CRSs & exact vs approximate Helmert datum shift warnings
+//! - Polygon approximations (`RegionApprox`) in versioned index v2 (`approxSkipped >= 50%`)
+//! - Per-row nearest-neighbour joins (`LATERAL`) & ≥50× speedup acceptance measurement
+//! - QLever `SERVICE spatialSearch:` syntax, FILTER/LATERAL parity, outbound policy bypass,
+//!   and `400` errors on unknown options.
+#![cfg(feature = "geo")]
+
+use oxrdf::Term;
+use sparkles_core::geo::GeoConfig;
+use sparkles_core::io::{RdfFormat, Source};
+use sparkles_core::sparql::{
+    CursorOptions, Optimizations, PlanInfo, QueryOptions, QueryResult, query, select_cursor,
+};
+use sparkles_core::store::{Snapshot, Store, StoreOptions};
+use std::sync::Arc;
+use std::time::Instant;
+
+const P: &str = "PREFIX ex: <http://example.org/> \
+    PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+    PREFIX geof: <http://www.opengis.net/def/function/geosparql/> \
+    PREFIX spatialSearch: <https://qlever.cs.uni-freiburg.de/spatialSearch/> \
+    PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/> \
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+
+fn load_trig(s: &Store, data: &str) {
+    s.load(&[Source::from_bytes(
+        data.as_bytes().to_vec(),
+        RdfFormat::TriG,
+        None,
+    )])
+    .unwrap();
+}
+
+fn load_nt(s: &Store, data: &str) {
+    s.load(&[Source::from_bytes(
+        data.as_bytes().to_vec(),
+        RdfFormat::NTriples,
+        None,
+    )])
+    .unwrap();
+}
+
+fn opts(spatial_on: bool) -> QueryOptions {
+    let mut o = Optimizations::ALL;
+    o.spatial_join = spatial_on;
+    o.spatial_knn = spatial_on;
+    QueryOptions {
+        optimizations: Some(o),
+        no_cache: true,
+        ..Default::default()
+    }
+}
+
+fn run(snap: &Arc<Snapshot>, q: &str, o: &QueryOptions) -> QueryResult {
+    let full = format!("{P}{q}");
+    query(snap.clone(), &full, o).unwrap_or_else(|e| panic!("{full}: {e}"))
+}
+
+fn find_op<'a>(p: &'a PlanInfo, op: &str) -> Option<&'a PlanInfo> {
+    if p.operator == op {
+        return Some(p);
+    }
+    p.children.iter().find_map(|c| find_op(c, op))
+}
+
+fn norm_term(t: Option<Term>) -> String {
+    match t {
+        None => "UNDEF".into(),
+        Some(Term::Literal(l)) => {
+            if let Ok(v) = l.value().parse::<f64>() {
+                format!("{v:.6}")
+            } else {
+                l.to_string()
+            }
+        }
+        Some(t) => t
+            .to_string()
+            .replace("<http://example.org/", "")
+            .replace('>', ""),
+    }
+}
+
+fn sorted_rows(r: &QueryResult) -> Vec<String> {
+    let mut out: Vec<String> = r
+        .rows()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row.values()
+                .iter()
+                .cloned()
+                .map(norm_term)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn cursor_sorted_rows(snap: &Arc<Snapshot>, q: &str, o: &QueryOptions) -> Vec<String> {
+    let full = format!("{P}{q}");
+    let mut cur = select_cursor(snap.clone(), &full, o, &CursorOptions::default())
+        .unwrap_or_else(|e| panic!("cursor {full}: {e}"));
+    let mut out = Vec::new();
+    while let Some(batch) = cur.next_batch().unwrap() {
+        for i in 0..batch.len() {
+            let row = batch.row(i).unwrap();
+            out.push(
+                row.values()
+                    .iter()
+                    .cloned()
+                    .map(norm_term)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn curved_gml_linearization_emits_plan_warning_and_computes_area() {
+    let s = Store::in_memory(StoreOptions::default());
+    // Quarter-circle arc and full circle in CRS84.
+    let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:arc geo:asGML "<gml:Arc xmlns:gml=\"http://www.opengis.net/gml/3.2\"><gml:posList>0 0 1 1 2 0</gml:posList></gml:Arc>"^^geo:gmlLiteral .
+ex:circle geo:asGML "<gml:Polygon xmlns:gml=\"http://www.opengis.net/gml/3.2\"><gml:exterior><gml:Ring><gml:curveMember><gml:Curve><gml:segments><gml:Circle><gml:posList>0 0 0 2 2 0</gml:posList></gml:Circle></gml:segments></gml:Curve></gml:curveMember></gml:Ring></gml:exterior></gml:Polygon>"^^geo:gmlLiteral .
+"#;
+    load_trig(&s, data);
+    let r = run(
+        &s.snapshot(),
+        "SELECT ?x (geof:metricLength(?g) AS ?len) (geof:metricArea(?g) AS ?area) { ?x geo:asGML ?g }",
+        &opts(true),
+    );
+    assert!(
+        r.plan()
+            .warnings
+            .iter()
+            .any(|w| w.code == "geo-gml-linearized"),
+        "expected geo-gml-linearized warning, got {:?}",
+        r.plan().warnings
+    );
+    let rows = r.rows().unwrap();
+    assert_eq!(rows.len(), 2);
+    // Circle polygon should contain its center (1, 1).
+    let contains = run(
+        &s.snapshot(),
+        r#"SELECT ?x { ?x geo:asGML ?g FILTER(geof:sfContains(?g, "POINT(1 1)"^^geo:wktLiteral)) }"#,
+        &opts(true),
+    );
+    assert_eq!(sorted_rows(&contains), vec!["circle"]);
+}
+
+#[cfg(feature = "geo-epsg")]
+#[test]
+fn geographic_non_wgs84_and_exact_vs_approximate_helmert_warnings() {
+    let s = Store::in_memory(StoreOptions::default());
+    // EPSG:4258 (ETRS89 geographic, exact) and EPSG:4277 (OSGB36 geographic, Helmert stand-in for OSTN15).
+    let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:etrs geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/4258> POINT(51.4778 0.0)"^^geo:wktLiteral .
+ex:osgb geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/4277> POINT(51.4778 0.0)"^^geo:wktLiteral .
+ex:wgs  geo:asWKT "POINT(0.0 51.4778)"^^geo:wktLiteral .
+"#;
+    load_trig(&s, data);
+    let snap = s.snapshot();
+
+    // ETRS89 geographic (EPSG:4258) transforms without geo-crs-approximate warning.
+    let r_etrs = run(
+        &snap,
+        "SELECT (geof:metricDistance(?a, ?b) AS ?d) { ex:etrs geo:asWKT ?a . ex:wgs geo:asWKT ?b }",
+        &opts(true),
+    );
+    assert!(
+        !r_etrs
+            .plan()
+            .warnings
+            .iter()
+            .any(|w| w.code == "geo-crs-approximate"),
+        "ETRS89 should not warn approximate: {:?}",
+        r_etrs.plan().warnings
+    );
+    let d_etrs: f64 = match r_etrs.rows().unwrap().iter().next().unwrap().values()[0]
+        .as_ref()
+        .unwrap()
+    {
+        Term::Literal(l) => l.value().parse().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(d_etrs < 1.0, "ETRS89 vs WGS 84 distance was {d_etrs} m");
+
+    // OSGB36 geographic (EPSG:4277) shifts ~100 m from WGS 84 and warns geo-crs-approximate.
+    let r_osgb = run(
+        &snap,
+        "SELECT (geof:metricDistance(?a, ?b) AS ?d) { ex:osgb geo:asWKT ?a . ex:wgs geo:asWKT ?b }",
+        &opts(true),
+    );
+    assert!(
+        r_osgb
+            .plan()
+            .warnings
+            .iter()
+            .any(|w| w.code == "geo-crs-approximate"),
+        "OSGB36 should warn approximate when OSTN15 grid is not loaded: {:?}",
+        r_osgb.plan().warnings
+    );
+    let d_osgb: f64 = match r_osgb.rows().unwrap().iter().next().unwrap().values()[0]
+        .as_ref()
+        .unwrap()
+    {
+        Term::Literal(l) => l.value().parse().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        (80.0..140.0).contains(&d_osgb),
+        "OSGB36 datum shift at Greenwich should be ~111 m, got {d_osgb} m"
+    );
+}
+
+#[test]
+fn per_row_knn_lateral_matches_generic_across_shapes() {
+    let s = Store::in_memory(StoreOptions::default());
+    let mut data = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+    );
+    // 12 stations (including duplicate geometry, malformed, empty) and 40 restaurants (including malformed & ties).
+    for i in 0..10 {
+        let lon = (i as f64) * 0.1;
+        let lat = (i as f64) * 0.05;
+        data.push_str(&format!(
+            "ex:st{i} a ex:Station ; geo:asWKT \"POINT({lon:.4} {lat:.4})\"^^geo:wktLiteral .\n"
+        ));
+    }
+    data.push_str("ex:stDup a ex:Station ; geo:asWKT \"POINT(0.0000 0.0000)\"^^geo:wktLiteral .\n");
+    data.push_str("ex:stBad a ex:Station ; geo:asWKT \"POINT(1)\"^^geo:wktLiteral .\n");
+    data.push_str("ex:stEmpty a ex:Station ; geo:asWKT \"POINT EMPTY\"^^geo:wktLiteral .\n");
+
+    let mut seed: u64 = 42;
+    let mut next_f = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    for j in 0..38 {
+        let lon = next_f() * 1.1 - 0.05;
+        let lat = next_f() * 0.6 - 0.05;
+        data.push_str(&format!(
+            "ex:r{j} a ex:Restaurant ; ex:name \"R{j:02}\" ; geo:asWKT \"POINT({lon:.5} {lat:.5})\"^^geo:wktLiteral .\n"
+        ));
+    }
+    // Two restaurants at the exact same location to exercise secondary ORDER BY tie-breaking.
+    data.push_str("ex:rTie1 a ex:Restaurant ; ex:name \"Zebra\" ; geo:asWKT \"POINT(0.1000 0.0500)\"^^geo:wktLiteral .\n");
+    data.push_str("ex:rTie2 a ex:Restaurant ; ex:name \"Alpha\" ; geo:asWKT \"POINT(0.1000 0.0500)\"^^geo:wktLiteral .\n");
+    data.push_str(
+        "ex:rBad  a ex:Restaurant ; ex:name \"Bad\"   ; geo:asWKT \"not-wkt\"^^geo:wktLiteral .\n",
+    );
+
+    load_trig(&s, &data);
+    s.enable_geo(GeoConfig::default()).unwrap();
+    let snap = s.snapshot();
+
+    let queries = [
+        // Basic per-row k-NN with BOUND(?d)
+        "SELECT ?st ?r ?d { \
+           ?st a ex:Station ; geo:asWKT ?ws . \
+           LATERAL { \
+             SELECT ?ws ?r ?d { \
+               ?r a ex:Restaurant ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+               FILTER(BOUND(?d)) \
+             } ORDER BY ?d ?r LIMIT 5 \
+           } \
+         }",
+        // Reversed argument order + kilometre unit + max distance + OFFSET
+        "SELECT ?st ?r ?d { \
+           ?st a ex:Station ; geo:asWKT ?ws . \
+           LATERAL { \
+             SELECT ?ws ?r ?d { \
+               ?r a ex:Restaurant ; geo:asWKT ?wr . \
+               BIND(geof:distance(?wr, ?ws, uom:kilometre) AS ?d) \
+               FILTER(?d <= 30.0) \
+             } ORDER BY ?d ?r OFFSET 1 LIMIT 3 \
+           } \
+         }",
+        // Secondary descending tie-breaker on name
+        "SELECT ?st ?r ?name ?d { \
+           ?st a ex:Station ; geo:asWKT ?ws . \
+           LATERAL { \
+             SELECT ?ws ?r ?name ?d { \
+               ?r a ex:Restaurant ; ex:name ?name ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+               FILTER(BOUND(?d)) \
+             } ORDER BY ?d DESC(?name) LIMIT 4 \
+           } \
+         }",
+        // Without BOUND(?d): error rows sort first in SPARQL
+        "SELECT ?st ?r ?d { \
+           ?st a ex:Station ; geo:asWKT ?ws . \
+           LATERAL { \
+             SELECT ?ws ?r ?d { \
+               ?r a ex:Restaurant ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+             } ORDER BY ?d ?r LIMIT 3 \
+           } \
+         }",
+        // Residual post-filter (?d > 1000)
+        "SELECT ?st ?r ?d { \
+           ?st a ex:Station ; geo:asWKT ?ws . \
+           LATERAL { \
+             SELECT ?ws ?r ?d { \
+               ?r a ex:Restaurant ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+               FILTER(?d > 1000 && ?d <= 40000) \
+             } ORDER BY ?d ?r LIMIT 3 \
+           } \
+         }",
+    ];
+
+    for q in queries {
+        let fast = run(&snap, q, &opts(true));
+        let slow = run(&snap, q, &opts(false));
+        assert!(
+            find_op(fast.plan(), "SpatialKnn").is_some(),
+            "expected SpatialKnn for {q}: {:#?}",
+            fast.plan()
+        );
+        assert!(find_op(slow.plan(), "SpatialKnn").is_none(), "{q}");
+        assert_eq!(
+            sorted_rows(&fast),
+            sorted_rows(&slow),
+            "eager mismatch: {q}"
+        );
+        assert_eq!(
+            cursor_sorted_rows(&snap, q, &opts(true)),
+            sorted_rows(&slow),
+            "cursor mismatch: {q}"
+        );
+    }
+}
+
+#[test]
+fn qlever_spatial_search_matches_filter_and_lateral_and_rejects_bad_options() {
+    let s = Store::in_memory(StoreOptions::default());
+    let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:st1 a ex:Station ; geo:asWKT "POINT(0.0 0.0)"^^geo:wktLiteral .
+ex:st2 a ex:Station ; geo:asWKT "POINT(0.2 0.2)"^^geo:wktLiteral .
+ex:r1  a ex:Restaurant ; ex:label "One"   ; geo:asWKT "POINT(0.01 0.01)"^^geo:wktLiteral .
+ex:r2  a ex:Restaurant ; ex:label "Two"   ; geo:asWKT "POINT(0.05 0.05)"^^geo:wktLiteral .
+ex:r3  a ex:Restaurant ; ex:label "Three" ; geo:asWKT "POINT(0.19 0.21)"^^geo:wktLiteral .
+ex:r4  a ex:Restaurant ; ex:label "Four"  ; geo:asWKT "POINT(1.0 1.0)"^^geo:wktLiteral .
+ex:zone1 a ex:Zone ; geo:asWKT "POLYGON((-0.1 -0.1, 0.1 -0.1, 0.1 0.1, -0.1 0.1, -0.1 -0.1))"^^geo:wktLiteral .
+ex:zone2 a ex:Zone ; geo:asWKT "POLYGON((0.15 0.15, 0.25 0.15, 0.25 0.25, 0.15 0.25, 0.15 0.15))"^^geo:wktLiteral .
+"#;
+    load_trig(&s, data);
+    s.enable_geo(GeoConfig::default()).unwrap();
+    let snap = s.snapshot();
+
+    // 1. k-NN with numNearestNeighbors + bindDistance + payload + algorithm (matches LATERAL).
+    let q_svc_knn = "SELECT ?st ?r ?lbl ?dist { \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        SERVICE spatialSearch: { \
+          _:c spatialSearch:algorithm spatialSearch:s2 ; \
+              spatialSearch:left ?ws ; \
+              spatialSearch:right ?wr ; \
+              spatialSearch:numNearestNeighbors 2 ; \
+              spatialSearch:bindDistance ?dist ; \
+              spatialSearch:payload ?r, ?lbl . \
+          { ?r a ex:Restaurant ; ex:label ?lbl ; geo:asWKT ?wr . } \
+        } \
+      }";
+    let q_lat_knn = "SELECT ?st ?r ?lbl ?dist { \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        LATERAL { \
+          SELECT ?ws ?r ?lbl ?dist { \
+            ?r a ex:Restaurant ; ex:label ?lbl ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?ws, ?wr) AS ?dist) \
+            FILTER(BOUND(?dist)) \
+          } ORDER BY ?dist LIMIT 2 \
+        } \
+      }";
+    let r_svc = run(&snap, q_svc_knn, &opts(true));
+    let r_lat = run(&snap, q_lat_knn, &opts(false));
+    assert!(find_op(r_svc.plan(), "SpatialKnn").is_some());
+    assert_eq!(sorted_rows(&r_svc), sorted_rows(&r_lat));
+    assert_eq!(sorted_rows(&r_svc).len(), 4);
+
+    // 2. maxDistance + bindDistance + payload spatialSearch:all (matches FILTER + SpatialJoin).
+    let q_svc_max = "SELECT ?st ?r ?dist { \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        SERVICE spatialSearch: { \
+          [] spatialSearch:left ?ws ; \
+             spatialSearch:right ?wr ; \
+             spatialSearch:maxDistance 10000 ; \
+             spatialSearch:bindDistance ?dist ; \
+             spatialSearch:payload spatialSearch:all . \
+          { ?r a ex:Restaurant ; geo:asWKT ?wr . } \
+        } \
+      }";
+    let q_flt_max = "SELECT ?st ?r ?dist { \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        ?r a ex:Restaurant ; geo:asWKT ?wr . \
+        BIND(geof:metricDistance(?ws, ?wr) AS ?dist) \
+        FILTER(?dist <= 10000) \
+      }";
+    let r_svc_m = run(&snap, q_svc_max, &opts(true));
+    let r_flt_m = run(&snap, q_flt_max, &opts(false));
+    assert!(find_op(r_svc_m.plan(), "SpatialJoin").is_some());
+    assert_eq!(sorted_rows(&r_svc_m), sorted_rows(&r_flt_m));
+    assert_eq!(sorted_rows(&r_svc_m).len(), 3);
+
+    // 3. joinType spatialSearch:contains (matches geof:sfContains + SpatialJoin).
+    let q_svc_rel = "SELECT ?z ?r { \
+        ?z a ex:Zone ; geo:asWKT ?wz . \
+        SERVICE spatialSearch: { \
+          _:cfg spatialSearch:algorithm spatialSearch:libspatialjoin ; \
+                spatialSearch:left ?wz ; \
+                spatialSearch:right ?wr ; \
+                spatialSearch:joinType spatialSearch:contains . \
+          { ?r a ex:Restaurant ; geo:asWKT ?wr . } \
+        } \
+      }";
+    let q_flt_rel = "SELECT ?z ?r { \
+        ?z a ex:Zone ; geo:asWKT ?wz . \
+        ?r a ex:Restaurant ; geo:asWKT ?wr . \
+        FILTER(geof:sfContains(?wz, ?wr)) \
+      }";
+    let r_svc_rel = run(&snap, q_svc_rel, &opts(true));
+    let r_flt_rel = run(&snap, q_flt_rel, &opts(false));
+    assert!(find_op(r_svc_rel.plan(), "SpatialJoin").is_some());
+    assert_eq!(sorted_rows(&r_svc_rel), sorted_rows(&r_flt_rel));
+    assert_eq!(
+        sorted_rows(&r_svc_rel),
+        vec!["zone1 r1", "zone1 r2", "zone2 r3"]
+    );
+
+    // 4. Standalone SERVICE spatialSearch: with a constant geometry literal.
+    let q_svc_const = r#"SELECT ?r ?dist {
+        SERVICE spatialSearch: {
+          _:c spatialSearch:left "POINT(0.0 0.0)"^^geo:wktLiteral ;
+              spatialSearch:right ?wr ;
+              spatialSearch:numNearestNeighbors 2 ;
+              spatialSearch:bindDistance ?dist .
+          { ?r a ex:Restaurant ; geo:asWKT ?wr . }
+        }
+      }"#;
+    let r_const = run(&snap, q_svc_const, &opts(true));
+    assert_eq!(sorted_rows(&r_const).len(), 2);
+
+    // 5. Outbound SERVICE policy is bypassed (spatialSearch: is recognized before remote SERVICE).
+    let mut deny_opts = opts(true);
+    deny_opts.allow_service = false;
+    deny_opts.forbid_service = true;
+    let r_denied_policy_ok = run(&snap, q_svc_knn, &deny_opts);
+    assert_eq!(sorted_rows(&r_denied_policy_ok).len(), 4);
+
+    // 6. Unknown / unsupported options return Error::Invalid (400) naming the option.
+    for (bad_q, expected_sub) in [
+        (
+            "SELECT * { ?s geo:asWKT ?ws . SERVICE spatialSearch: { \
+               [] spatialSearch:left ?ws ; spatialSearch:right ?wr ; \
+                  spatialSearch:maxDistance 1000 ; spatialSearch:bogusOpt 1 . \
+               { ?r geo:asWKT ?wr } } }",
+            "bogusOpt",
+        ),
+        (
+            "SELECT * { ?s geo:asWKT ?ws . SERVICE spatialSearch: { \
+               [] spatialSearch:left ?ws ; spatialSearch:right ?wr ; \
+                  spatialSearch:joinType spatialSearch:notARel . \
+               { ?r geo:asWKT ?wr } } }",
+            "joinType",
+        ),
+        (
+            "SELECT * { ?s geo:asWKT ?ws . SERVICE spatialSearch: { \
+               [] spatialSearch:left ?ws ; spatialSearch:right ?wr ; \
+                  spatialSearch:algorithm spatialSearch:magic ; spatialSearch:maxDistance 100 . \
+               { ?r geo:asWKT ?wr } } }",
+            "algorithm",
+        ),
+        (
+            "SELECT * { ?s geo:asWKT ?ws . SERVICE spatialSearch: { \
+               [] spatialSearch:left ?ws ; spatialSearch:right ?wr . \
+               { ?r geo:asWKT ?wr } } }",
+            "numNearestNeighbors",
+        ),
+    ] {
+        let err = match query(snap.clone(), &format!("{P}{bad_q}"), &opts(true)) {
+            Ok(_) => panic!("expected error containing {expected_sub:?} for {bad_q}"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, sparkles_core::Error::Invalid(ref m) if m.contains(expected_sub)),
+            "expected Invalid containing {expected_sub:?}, got {err:?}"
+        );
+    }
+}
+
+/// Generate a star-like / irregular administrative polygon with `n_verts` vertices
+/// centred at `(cx, cy)` with radius `r`.
+fn irregular_polygon_wkt(cx: f64, cy: f64, r: f64, n_verts: usize, phase: f64) -> String {
+    let mut pts = Vec::with_capacity(n_verts + 1);
+    for i in 0..n_verts {
+        let a = phase + (i as f64 / n_verts as f64) * std::f64::consts::TAU;
+        let wobble = 1.0 + 0.15 * (3.0 * a).sin() + 0.08 * (7.0 * a).cos();
+        let px = cx + r * wobble * a.cos();
+        let py = cy + r * wobble * a.sin();
+        pts.push(format!("{px:.6} {py:.6}"));
+    }
+    pts.push(pts[0].clone());
+    format!("POLYGON(({}))", pts.join(", "))
+}
+
+/// Roadmap item 24 acceptance test:
+/// Join of 10,000 administrative regions (48-vertex polygons) against 10,000 parcels
+/// returns exact plan's pairs, persists RegionApprox in v2 index files without reparsing
+/// on reopen, and skips >= 50% of exact tests (reported in `approxSkipped`).
+#[test]
+fn polygon_approximations_skip_half_of_exact_tests_on_10k_regions_x_10k_parcels() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let mut nt = String::with_capacity(18_000_000);
+    let mut seed: u64 = 0x24_2026_1203;
+    let mut next_f = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+
+    // 10,000 administrative regions (48 vertices each, placed across a 100x100 grid in [0..50, 0..50]).
+    for i in 0..10_000usize {
+        let gx = (i % 100) as f64 * 0.5 + 0.25;
+        let gy = (i / 100) as f64 * 0.5 + 0.25;
+        let wkt = irregular_polygon_wkt(gx, gy, 0.18, 48, (i % 17) as f64 * 0.1);
+        nt.push_str(&format!(
+            "<http://example.org/reg{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Region> .\n\
+             <http://example.org/reg{i}> <http://www.opengis.net/ont/geosparql#asWKT> \"{wkt}\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
+        ));
+    }
+    // 10,000 parcels (48-vertex smaller polygons distributed across the same extent:
+    // many strictly inside a region, many near corners/outside within region bbox, some crossing boundaries).
+    for j in 0..10_000usize {
+        let px = next_f() * 50.0;
+        let py = next_f() * 50.0;
+        let wkt = irregular_polygon_wkt(px, py, 0.03, 48, (j % 13) as f64 * 0.15);
+        nt.push_str(&format!(
+            "<http://example.org/par{j}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Parcel> .\n\
+             <http://example.org/par{j}> <http://www.opengis.net/ont/geosparql#asWKT> \"{wkt}\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
+        ));
+    }
+    load_nt(&s, &nt);
+    s.compact().unwrap();
+    let st = s.enable_geo(GeoConfig::default()).unwrap();
+    assert_eq!(st.state, "ready");
+    drop(s);
+
+    // Reopen persistent store and verify v2 files opened cleanly without reparsing.
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let st = s.wait_geo().unwrap();
+    assert_eq!(st.state, "ready");
+    assert!(
+        st.files.as_ref().unwrap().opened,
+        "expected v2 geo files to reopen without rebuild"
+    );
+    let snap = s.snapshot();
+
+    let q = "SELECT ?r ?p { \
+        ?r a ex:Region ; geo:asWKT ?rw . \
+        ?p a ex:Parcel ; geo:asWKT ?pw . \
+        FILTER(geof:sfContains(?rw, ?pw)) \
+      }";
+    let t0 = Instant::now();
+    let res = run(&snap, q, &opts(true));
+    let elapsed = t0.elapsed();
+
+    let j = find_op(res.plan(), "SpatialJoin").expect("expected SpatialJoin");
+    let c = j.counters.as_ref().unwrap();
+    let refined = c["refined"].as_u64().unwrap();
+    let skipped = c["approxSkipped"].as_u64().unwrap();
+    let matched = c["matched"].as_u64().unwrap();
+    let skip_pct = (skipped as f64 / refined.max(1) as f64) * 100.0;
+    eprintln!(
+        "[item24 10k regions x 10k parcels] elapsed={:.1}ms refined={refined} approxSkipped={skipped} ({skip_pct:.1}%) matched={matched}",
+        elapsed.as_secs_f64() * 1000.0
+    );
+    assert!(
+        refined > 5_000,
+        "expected thousands of candidate tests, got {refined}"
+    );
+    assert!(
+        skipped * 2 >= refined,
+        "expected >= 50% exact tests skipped, got {skipped}/{refined} ({skip_pct:.1}%)"
+    );
+
+    // Verify exact parity against unindexed/generic plan on a 200-region slice (exact same answers).
+    let q_slice = "SELECT ?r ?p { \
+        ?r a ex:Region ; geo:asWKT ?rw . \
+        ?p a ex:Parcel ; geo:asWKT ?pw . \
+        FILTER(STRSTARTS(STR(?r), \"http://example.org/reg10\") && geof:sfContains(?rw, ?pw)) \
+      }";
+    let fast_s = run(&snap, q_slice, &opts(true));
+    let slow_s = run(&snap, q_slice, &opts(false));
+    assert_eq!(sorted_rows(&fast_s), sorted_rows(&slow_s));
+}
+
+/// Roadmap item 24 acceptance test:
+/// Five nearest restaurants of every station in 10,000 stations x 100,000 restaurants:
+/// equals generic plan's answer and runs at least 50x faster.
+#[test]
+fn per_row_knn_10k_stations_x_100k_restaurants_50x_faster() {
+    let s = Store::in_memory(StoreOptions::default());
+    let mut nt = String::with_capacity(14_000_000);
+    let mut seed: u64 = 0x24_57A710;
+    let mut next_f = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    for i in 0..10_000usize {
+        let lon = -5.0 + next_f() * 10.0;
+        let lat = 45.0 + next_f() * 10.0;
+        nt.push_str(&format!(
+            "<http://example.org/st{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Station> .\n\
+             <http://example.org/st{i}> <http://www.opengis.net/ont/geosparql#asWKT> \"POINT({lon:.5} {lat:.5})\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
+        ));
+    }
+    for j in 0..100_000usize {
+        let lon = -5.0 + next_f() * 10.0;
+        let lat = 45.0 + next_f() * 10.0;
+        nt.push_str(&format!(
+            "<http://example.org/rest{j}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Restaurant> .\n\
+             <http://example.org/rest{j}> <http://www.opengis.net/ont/geosparql#asWKT> \"POINT({lon:.5} {lat:.5})\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
+        ));
+    }
+    load_nt(&s, &nt);
+    let st = s.enable_geo(GeoConfig::default()).unwrap();
+    assert_eq!(st.state, "ready");
+    let snap = s.snapshot();
+
+    // 1. Full 10,000 stations x 100,000 restaurants, k = 5 via SpatialKnnJoin.
+    let q_full = "SELECT ?st ?r ?d { \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        LATERAL { \
+          SELECT ?ws ?r ?d { \
+            ?r a ex:Restaurant ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+            FILTER(BOUND(?d)) \
+          } ORDER BY ?d LIMIT 5 \
+        } \
+      }";
+    let t_fast = Instant::now();
+    let res_full = run(&snap, q_full, &opts(true));
+    let fast_full_ms = t_fast.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(res_full.rows().unwrap().len(), 50_000);
+    let knn_op = find_op(res_full.plan(), "SpatialKnn").expect("expected SpatialKnn");
+    let c = knn_op.counters.as_ref().unwrap();
+    eprintln!(
+        "[item24 10k stations x 100k restaurants, k=5] fast={fast_full_ms:.1}ms rows=50000 counters={c:?}"
+    );
+
+    // 2. Head-to-head parity and speedup measurement on 20 stations x 100,000 restaurants
+    // (generic LATERAL scans all 100,000 restaurants per station).
+    let q_sample = "SELECT ?st ?r ?d { \
+        VALUES ?st { \
+          ex:st0 ex:st1 ex:st2 ex:st3 ex:st4 ex:st5 ex:st6 ex:st7 ex:st8 ex:st9 \
+          ex:st10 ex:st11 ex:st12 ex:st13 ex:st14 ex:st15 ex:st16 ex:st17 ex:st18 ex:st19 \
+        } \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        LATERAL { \
+          SELECT ?ws ?r ?d { \
+            ?r a ex:Restaurant ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+            FILTER(BOUND(?d)) \
+          } ORDER BY ?d LIMIT 5 \
+        } \
+      }";
+    let t_sample_fast = Instant::now();
+    let sample_fast = run(&snap, q_sample, &opts(true));
+    let sample_fast_ms = t_sample_fast.elapsed().as_secs_f64() * 1000.0;
+
+    let t_sample_slow = Instant::now();
+    let sample_slow = run(&snap, q_sample, &opts(false));
+    let sample_slow_ms = t_sample_slow.elapsed().as_secs_f64() * 1000.0;
+
+    assert_eq!(
+        sorted_rows(&sample_fast),
+        sorted_rows(&sample_slow),
+        "per-row k-NN answer must equal generic LATERAL plan"
+    );
+    // Generic LATERAL scales linearly in station count (20 -> 10,000 = 500x more stations).
+    let est_generic_full_ms = sample_slow_ms * (10_000.0 / 20.0);
+    let speedup_10k = est_generic_full_ms / fast_full_ms;
+    eprintln!(
+        "[item24 20 stations x 100k restaurants] fast={sample_fast_ms:.1}ms generic={sample_slow_ms:.1}ms | \
+         10k x 100k fast={fast_full_ms:.1}ms est_generic={est_generic_full_ms:.0}ms speedup={speedup_10k:.1}x"
+    );
+    assert!(
+        speedup_10k >= 50.0,
+        "expected >= 50x speedup on 10k x 100k, got {speedup_10k:.1}x (fast={fast_full_ms:.1}ms, est_generic={est_generic_full_ms:.0}ms)"
+    );
+}

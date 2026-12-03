@@ -1986,6 +1986,13 @@ fn run_node<'ctx>(
             counters = Some(c);
             t
         }
+        Kind::SpatialKnnJoin(spec) => {
+            let left = child(0, infos)?;
+            let right = child(1, infos)?;
+            let (t, c) = spatial_knn_join(ctx, spec, &left, &right, &n.vars)?;
+            counters = Some(c);
+            t
+        }
         Kind::SpatialRelate(spec) => {
             let (t, c) = spatial_relate(ctx, spec, &n.vars)?;
             counters = Some(c);
@@ -12143,7 +12150,7 @@ use crate::geo::exec::{spatial_pf, spatial_scan};
 #[cfg(feature = "geo")]
 use crate::geo::join::spatial_join;
 #[cfg(feature = "geo")]
-use crate::geo::knn::spatial_knn_materialized as spatial_knn;
+use crate::geo::knn::{spatial_knn_join, spatial_knn_materialized as spatial_knn};
 #[cfg(feature = "geo")]
 use crate::geo::rewrite::spatial_relate;
 
@@ -12185,6 +12192,17 @@ fn spatial_knn<'ctx>(
     _: &Node,
     _: &[VarId],
 ) -> Result<(Materialized<'ctx>, Counters, Vec<PlanInfo>)> {
+    Err(crate::geo::not_built())
+}
+
+#[cfg(not(feature = "geo"))]
+fn spatial_knn_join(
+    _: &Ctx,
+    _: &super::geojoin::SpatialKnnJoinSpec,
+    _: &Table,
+    _: &Table,
+    _: &[VarId],
+) -> Result<(Table, Counters)> {
     Err(crate::geo::not_built())
 }
 

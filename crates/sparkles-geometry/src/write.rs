@@ -167,7 +167,7 @@ pub fn to_geojson(g: &Geom) -> String {
         return out;
     }
     let to84 = match g.crs.known() {
-        Some(id) if !id.is_geographic() => Some(id),
+        Some(id) if !id.is_wgs84() => Some(id),
         _ => None,
     };
     let mut w = JsonWriter {

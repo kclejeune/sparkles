@@ -233,7 +233,7 @@ pub(crate) fn extract_lex(key: &[u8]) -> Option<&str> {
 pub(crate) fn parse_slot(lex: &str, dt: &'static str, cfg: &GeoConfig, recheck: bool) -> Slot {
     // the parser is not trusted with arbitrary input: a panic is a malformed literal
     let parsed = std::panic::catch_unwind(|| super::parse::parse(lex, dt));
-    let g = match parsed {
+    let mut g = match parsed {
         Ok(Ok(g)) => g,
         _ => return Slot::Skipped(Skip::Malformed),
     };
@@ -248,6 +248,9 @@ pub(crate) fn parse_slot(lex: &str, dt: &'static str, cfg: &GeoConfig, recheck: 
     }
     match g.bbox84() {
         Some(b) if b.iter().all(|x| x.is_finite()) => {
+            if !recheck {
+                g.build_approx();
+            }
             Slot::Geom(Arc::new(ColumnEntry::new(Arc::new(g), b)))
         }
         _ if recheck => Slot::Geom(Arc::new(ColumnEntry::new(

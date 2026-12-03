@@ -24,13 +24,13 @@ use super::geom::Geom;
 use super::join::JoinItem;
 use super::ops::relate::{self, Prepared};
 use super::search::{self, SearchStats};
-use super::vocab::{self, Relation};
+use super::vocab::{self, MetricProperty, Relation};
 use crate::error::Result;
 use crate::id::{Id, Tag};
 use crate::index::Perm;
 use crate::sparql::ctx::{Charge, Ctx};
 use crate::sparql::geojoin::JoinTest;
-use crate::sparql::georewrite::{RelateEnd, SpatialRelateSpec};
+use crate::sparql::georewrite::{RelateEnd, RewriteOp, SpatialRelateSpec};
 use crate::sparql::table::{Table, VarId};
 use crate::store::Chunk;
 use rayon::prelude::*;
@@ -82,6 +82,7 @@ pub fn spatial_relate(
     let mut c = Counters::new();
     c.insert("candidates".into(), st.candidates.into());
     c.insert("refined".into(), st.refined.into());
+    c.insert("approxSkipped".into(), st.approx_skipped.into());
     c.insert("matched".into(), st.matched.into());
     c.insert("treeNodesVisited".into(), st.nodes.into());
     c.insert("rechecked".into(), st.rechecked.into());
@@ -112,6 +113,8 @@ struct Relate<'a> {
     all: Option<Vec<Ser>>,
     /// `(subject, object, graph)` (the graph `UNDEF` without a graph variable)
     out: FxHashSet<(Id, Id, Id)>,
+    /// `(subject, graph)` with an asserted metric value (metric properties only)
+    asserted_subjects: FxHashSet<(Id, Id)>,
     st: SearchStats,
     /// literal pairs that passed
     pairs: u64,
@@ -140,6 +143,7 @@ impl<'a> Relate<'a> {
             features: FxHashMap::default(),
             all: None,
             out: FxHashSet::default(),
+            asserted_subjects: FxHashSet::default(),
             st: SearchStats::default(),
             pairs: 0,
             geoms_charge,
@@ -222,8 +226,144 @@ impl<'a> Relate<'a> {
             }
             Ok(())
         })?;
+        let is_metric = self.spec.op.metric().is_some();
         for q in quads {
+            if is_metric {
+                let g = if self.spec.graph_var.is_some() {
+                    q[3]
+                } else {
+                    Id::UNDEF
+                };
+                self.asserted_subjects.insert((q[0], g));
+            }
             self.emit(q[0], q[2], q[3])?;
+        }
+        Ok(())
+    }
+
+    fn has_asserted_metric(&self, so: Id, g: Id) -> Result<bool> {
+        let Some(p) = self.spec.property else {
+            return Ok(false);
+        };
+        let key_g = if self.spec.graph_var.is_some() {
+            g
+        } else {
+            Id::UNDEF
+        };
+        if matches!(self.spec.object, RelateEnd::Var(_)) {
+            return Ok(self.asserted_subjects.contains(&(so, key_g)));
+        }
+        if so.tag() == Tag::Local {
+            return Ok(false);
+        }
+        let mut found = false;
+        let graph_var = self.spec.graph_var.is_some();
+        let graph = &self.spec.graph;
+        self.ctx.snap.scan(Perm::Spo, &[so.0, p.0], |chunk| {
+            match chunk {
+                Chunk::Block(b, from, to) => {
+                    for i in from..to {
+                        let k = b.key(i);
+                        if graph.accepts(k[3]) && (!graph_var || k[3] == g.0) {
+                            found = true;
+                            return Ok(false);
+                        }
+                    }
+                }
+                Chunk::Row(k) => {
+                    if graph.accepts(k[3]) && (!graph_var || k[3] == g.0) {
+                        found = true;
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+
+    fn metric_id(&self, prop: MetricProperty, g: &Geom) -> Option<Id> {
+        if u64::from(g.vertices) > self.op_vertices {
+            return None;
+        }
+        let val = super::ops::measure::metric_property(prop, g, self.cfg.distance).ok()?;
+        if !val.is_finite() {
+            return None;
+        }
+        Some(
+            self.ctx
+                .intern_value(&crate::sparql::value::Value::Double(val.into())),
+        )
+    }
+
+    fn derived_metric(&mut self, prop: MetricProperty) -> Result<()> {
+        let obj_filter = match &self.spec.object {
+            RelateEnd::Var(_) => None,
+            RelateEnd::Node(id) | RelateEnd::Geometry(id, _) => Some(*id),
+            RelateEnd::Absent => return Ok(()),
+        };
+        match &self.spec.subject {
+            RelateEnd::Var(_) => {
+                if self.preds.is_empty() {
+                    return Ok(());
+                }
+                let rows = self.all_rows()?;
+                for r in rows {
+                    let Some(geom) = self.geom(r.o)? else {
+                        continue;
+                    };
+                    self.st.refined += 1;
+                    let Some(val_id) = self.metric_id(prop, &geom) else {
+                        continue;
+                    };
+                    if obj_filter.is_some_and(|o| o != val_id) {
+                        continue;
+                    }
+                    for so in self.objects(&r)? {
+                        if !self.has_asserted_metric(so, r.g)? {
+                            self.st.matched += 1;
+                            self.emit(so, val_id, r.g)?;
+                        }
+                    }
+                }
+            }
+            RelateEnd::Node(sid) => {
+                if self.preds.is_empty() {
+                    return Ok(());
+                }
+                let sid = *sid;
+                let lits = self.const_lits(&RelateEnd::Node(sid))?;
+                for cl in lits {
+                    let Some(geom) = self.geom(cl.lit)? else {
+                        continue;
+                    };
+                    self.st.refined += 1;
+                    let Some(val_id) = self.metric_id(prop, &geom) else {
+                        continue;
+                    };
+                    if obj_filter.is_some_and(|o| o != val_id) {
+                        continue;
+                    }
+                    let g = cl.g.unwrap_or(Id::UNDEF);
+                    if !self.has_asserted_metric(sid, g)? {
+                        self.st.matched += 1;
+                        self.emit(sid, val_id, g)?;
+                    }
+                }
+            }
+            RelateEnd::Geometry(sid, geom) => {
+                if self.spec.graph_var.is_none() {
+                    self.st.refined += 1;
+                    if let Some(val_id) = self.metric_id(prop, geom)
+                        && obj_filter.is_none_or(|o| o == val_id)
+                        && !self.has_asserted_metric(*sid, Id::UNDEF)?
+                    {
+                        self.st.matched += 1;
+                        self.emit(*sid, val_id, Id::UNDEF)?;
+                    }
+                }
+            }
+            RelateEnd::Absent => {}
         }
         Ok(())
     }
@@ -232,6 +372,9 @@ impl<'a> Relate<'a> {
 
     fn derived(&mut self) -> Result<()> {
         let spec = self.spec;
+        if let RewriteOp::Metric(prop) = spec.op {
+            return self.derived_metric(prop);
+        }
         if self.preds.is_empty() {
             return Ok(());
         }
@@ -247,6 +390,13 @@ impl<'a> Relate<'a> {
             }
             (a, b) => self.both_constant(a, b),
         }
+    }
+
+    fn rel(&self) -> Relation {
+        self.spec
+            .op
+            .relation()
+            .expect("topological relation expected")
     }
 
     /// Whether serialization quads of graph `g` are in the index's scope.
@@ -439,7 +589,7 @@ impl<'a> Relate<'a> {
     /// The rows whose literal may relate to `q` (its envelope meets `q`'s, when the
     /// relation needs the geometries to meet and the index can search).
     fn candidates(&mut self, q: &Geom) -> Result<Vec<Ser>> {
-        let window = q.bbox84().filter(|_| self.spec.rel.index_usable());
+        let window = q.bbox84().filter(|_| self.rel().index_usable());
         let ctx = self.ctx;
         match window {
             Some(w) if search::indexed(&ctx.snap, &self.preds).is_some() => {
@@ -464,7 +614,7 @@ impl<'a> Relate<'a> {
                 Ok(rows)
             }
             // an empty geometry meets nothing
-            None if self.spec.rel.index_usable() && q.empty => Ok(Vec::new()),
+            None if self.rel().index_usable() && q.empty => Ok(Vec::new()),
             Some(w) => {
                 let mut rows = self.all_rows()?;
                 // envelopes that miss the window cannot meet `q`
@@ -539,7 +689,7 @@ impl<'a> Relate<'a> {
         q_first: bool,
         items: &[(Id, GeomRef)],
     ) -> Result<FxHashSet<Id>> {
-        let (ctx, rel, opv) = (self.ctx, self.spec.rel, self.op_vertices);
+        let (ctx, rel, opv) = (self.ctx, self.rel(), self.op_vertices);
         let run = |part: &[(Id, GeomRef)]| -> Result<Vec<Id>> {
             let mut t = ConstTest::new(q.clone(), rel, q_first, opv);
             let mut out = Vec::new();
@@ -587,13 +737,7 @@ impl<'a> Relate<'a> {
         }
         // a sweep over the envelopes, in parallel; the spatial join kernel
         // (`super::join::pairs`) can take its place for the geometries with an envelope
-        let pairs = literal_pairs(
-            self.ctx,
-            self.spec.rel,
-            &items,
-            self.op_vertices,
-            &mut self.st,
-        )?;
+        let pairs = literal_pairs(self.ctx, self.rel(), &items, self.op_vertices, &mut self.st)?;
         self.pairs += pairs.len() as u64;
         let graph_var = self.spec.graph_var.is_some();
         for (i, j) in pairs {
@@ -639,7 +783,7 @@ impl<'a> Relate<'a> {
             let Some(gx) = self.geom(x.lit)? else {
                 continue;
             };
-            let mut tester = ConstTest::new(gx, self.spec.rel, true, self.op_vertices);
+            let mut tester = ConstTest::new(gx, self.rel(), true, self.op_vertices);
             for y in &lb {
                 let g = match (x.g, y.g) {
                     (Some(p), Some(q)) if graph_var && p != q => continue,
@@ -687,7 +831,7 @@ fn meets(a: [f64; 4], b: [f64; 4]) -> bool {
 fn same_frame(a: &Geom, b: &Geom) -> bool {
     a.crs == b.crs
         || matches!((a.crs.known(), b.crs.known()),
-            (Some(x), Some(y)) if x.is_geographic() && y.is_geographic())
+            (Some(x), Some(y)) if x.is_wgs84() && y.is_wgs84())
 }
 
 /// `R(a, b)` as the `geof:` function computes it (`b` transformed into `a`'s CRS); an
@@ -980,5 +1124,217 @@ ex:A geo:sfTouches ex:p2 .
         // A, gA, g1, p1
         assert_eq!(ready[0].0.len(), 4, "{:?}", ready[0]);
         assert!(ready.iter().all(|(r, _)| !r.is_empty()), "{ready:?}");
+    }
+
+    #[test]
+    fn metric_property_rewrites_and_asserted_override() {
+        let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+ex:polyF geo:hasDefaultGeometry ex:polyG .
+ex:polyG geo:asWKT "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"^^geo:wktLiteral .
+ex:overF geo:hasDefaultGeometry ex:overG .
+ex:overG geo:asWKT "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"^^geo:wktLiteral .
+ex:overF geo:hasMetricArea "42.0"^^xsd:double .
+ex:lineF geo:hasDefaultGeometry ex:lineG .
+ex:lineG geo:asWKT "LINESTRING(0 0, 1 0)"^^geo:wktLiteral .
+ex:ptF geo:hasDefaultGeometry ex:ptG .
+ex:ptG geo:asWKT "POINT(2 2)"^^geo:wktLiteral .
+ex:G1 {
+    ex:gPoly geo:asWKT "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"^^geo:wktLiteral .
+}
+"#;
+        let s = Store::in_memory(StoreOptions::default());
+        s.load(&[Source::from_bytes(
+            data.as_bytes().to_vec(),
+            RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+
+        let pfx = "PREFIX ex: <http://example.org/> \
+                   PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+                   PREFIX geof: <http://www.opengis.net/def/function/geosparql/> \
+                   PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+
+        // Without queryRewrite, only the asserted triple is returned.
+        let r0 = query(
+            s.snapshot(),
+            &format!("{pfx}SELECT ?x ?a {{ ?x geo:hasMetricArea ?a }}"),
+            &QueryOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r0.test_application_rows().len(), 1);
+
+        // Enable geo index with queryRewrite = true.
+        s.enable_geo(GeoConfig {
+            query_rewrite: true,
+            ..GeoConfig::default()
+        })
+        .unwrap();
+
+        // Reference values from geof:metricArea / metricLength / metricPerimeter.
+        let ref_val = |expr: &str| -> f64 {
+            let q = format!("{pfx}SELECT ?v {{ BIND({expr} AS ?v) }}");
+            let r = query(s.snapshot(), &q, &QueryOptions::default()).unwrap();
+            match r.test_application_rows()[0][0].as_ref().unwrap() {
+                oxrdf::Term::Literal(l) => l.value().parse().unwrap(),
+                other => panic!("expected literal, got {other:?}"),
+            }
+        };
+        let poly_area =
+            ref_val(r#"geof:metricArea("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"^^geo:wktLiteral)"#);
+        let poly_perim = ref_val(
+            r#"geof:metricPerimeter("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"^^geo:wktLiteral)"#,
+        );
+        let line_len = ref_val(r#"geof:metricLength("LINESTRING(0 0, 1 0)"^^geo:wktLiteral)"#);
+        assert!(poly_area > 1e10);
+        assert!(poly_perim > 4e5);
+        assert!(line_len > 1e5);
+
+        // Check both eager and cursor execution paths agree on every query.
+        let run_both = |q_body: &str| -> Vec<(String, f64)> {
+            let q = format!("{pfx}{q_body}");
+            let eager = query(
+                s.snapshot(),
+                &q,
+                &QueryOptions {
+                    no_cache: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                index(eager.plan()).is_some(),
+                "expected SpatialRelate in {q_body}"
+            );
+            let mut eager_rows: Vec<(String, f64)> = eager
+                .test_application_rows()
+                .into_iter()
+                .map(|r| {
+                    let s = r[0].as_ref().unwrap().to_string();
+                    let v = match r[1].as_ref().unwrap() {
+                        oxrdf::Term::Literal(l) => l.value().parse().unwrap(),
+                        other => panic!("expected literal, got {other:?}"),
+                    };
+                    (s, v)
+                })
+                .collect();
+            eager_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+
+            // Cursor path via select_cursor (strict streaming, no eager materialization)
+            let mut cur = crate::sparql::select_cursor(
+                s.snapshot(),
+                &q,
+                &QueryOptions {
+                    no_cache: true,
+                    ..Default::default()
+                },
+                &crate::sparql::CursorOptions {
+                    batch_rows: 2,
+                    fallback: crate::sparql::FallbackPolicy::RejectMaterialization,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut cur_rows = Vec::new();
+            while let Some(batch) = cur.next_batch().unwrap() {
+                for i in 0..batch.len() {
+                    let row = batch.row(i).unwrap();
+                    let vals = row.values();
+                    let s = vals[0].as_ref().unwrap().to_string();
+                    let v: f64 = match vals[1].as_ref().unwrap() {
+                        oxrdf::Term::Literal(l) => l.value().parse().unwrap(),
+                        other => panic!("expected literal, got {other:?}"),
+                    };
+                    cur_rows.push((s, v));
+                }
+            }
+            cur_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            assert_eq!(
+                eager_rows, cur_rows,
+                "eager vs cursor mismatch for {q_body}"
+            );
+            eager_rows
+        };
+
+        // 1. geo:hasMetricArea — asserted value (42.0) wins for ex:overF, derived for ex:overG/polyF/polyG/line/pt.
+        let areas = run_both("SELECT ?x ?a { ?x geo:hasMetricArea ?a }");
+        let area_of = |name: &str| -> Vec<f64> {
+            let iri = format!("<http://example.org/{name}>");
+            areas
+                .iter()
+                .filter(|(s, _)| s == &iri)
+                .map(|(_, v)| *v)
+                .collect()
+        };
+        assert_eq!(area_of("overF"), vec![42.0]);
+        assert_eq!(area_of("overG"), vec![poly_area]);
+        assert_eq!(area_of("polyF"), vec![poly_area]);
+        assert_eq!(area_of("polyG"), vec![poly_area]);
+        assert_eq!(area_of("lineF"), vec![0.0]);
+        assert_eq!(area_of("ptF"), vec![0.0]);
+
+        // 2. Constant object matching derived area must NOT match ex:overF (asserted wins).
+        let q_const = format!(
+            "{pfx}SELECT ?x {{ ?x geo:hasMetricArea \"{}\"^^xsd:double }}",
+            oxsdatatypes::Double::from(poly_area)
+        );
+        let rc = query(
+            s.snapshot(),
+            &q_const,
+            &QueryOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let matched: Vec<String> = rc
+            .test_application_rows()
+            .into_iter()
+            .map(|r| r[0].as_ref().unwrap().to_string())
+            .collect();
+        assert!(!matched.contains(&"<http://example.org/overF>".to_string()));
+        assert!(matched.contains(&"<http://example.org/polyF>".to_string()));
+        assert!(matched.contains(&"<http://example.org/overG>".to_string()));
+
+        // 3. geo:hasMetricLength, geo:hasMetricPerimeterLength, geo:hasMetricSize
+        let lengths = run_both("SELECT ?x ?v { ?x geo:hasMetricLength ?v }");
+        let len_of = |name: &str| -> f64 {
+            let iri = format!("<http://example.org/{name}>");
+            lengths.iter().find(|(s, _)| s == &iri).unwrap().1
+        };
+        assert!((len_of("lineF") - line_len).abs() < 1e-6);
+        assert!((len_of("ptF") - 0.0).abs() < 1e-9);
+
+        let perims = run_both("SELECT ?x ?v { ?x geo:hasMetricPerimeterLength ?v }");
+        let perim_of = |name: &str| -> f64 {
+            let iri = format!("<http://example.org/{name}>");
+            perims.iter().find(|(s, _)| s == &iri).unwrap().1
+        };
+        assert!((perim_of("polyF") - poly_perim).abs() < 1e-6);
+        assert!((perim_of("lineF") - 0.0).abs() < 1e-9);
+
+        let sizes = run_both("SELECT ?x ?v { ?x geo:hasMetricSize ?v }");
+        let size_of = |name: &str| -> f64 {
+            let iri = format!("<http://example.org/{name}>");
+            sizes.iter().find(|(s, _)| s == &iri).unwrap().1
+        };
+        assert!((size_of("polyF") - poly_area).abs() < 1e-6);
+        assert!((size_of("lineF") - line_len).abs() < 1e-6);
+        assert!((size_of("ptF") - 0.0).abs() < 1e-9);
+
+        // 4. Constant subject and GRAPH ?g
+        let csubj = run_both("SELECT ?x ?v { BIND(ex:overF AS ?x) ex:overF geo:hasMetricArea ?v }");
+        assert_eq!(csubj.len(), 1);
+        assert_eq!(csubj[0].1, 42.0);
+        let gq = run_both("SELECT ?g ?v { GRAPH ?g { ex:gPoly geo:hasMetricArea ?v } }");
+        assert_eq!(gq.len(), 1);
+        assert_eq!(gq[0].0, "<http://example.org/G1>");
+        assert!((gq[0].1 - poly_area).abs() < 1e-6);
     }
 }

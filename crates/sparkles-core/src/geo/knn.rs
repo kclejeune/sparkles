@@ -18,25 +18,31 @@
 //! them.
 
 use super::GeomRef;
-use super::column::{Slot, classify_controlled};
+use super::column::{Slot, classify_controlled, round_out};
+use super::config::DistanceModel;
 use super::exec::{Counters, config, state};
 use super::geom::Geom;
-use super::ops::in_crs;
+use super::ops::{distance, in_crs};
 use super::search::{self, Rechecked, SearchStats};
+use super::tree::PackedTree;
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::{G, O, S};
 use crate::sparql::ctx::Ctx;
 use crate::sparql::exec::{PlanInfo, execute_materialized};
-use crate::sparql::expr::{Row, eval};
-use crate::sparql::geojoin::SpatialKnnSpec;
+use crate::sparql::expr::{Row, ebv, eval};
+use crate::sparql::geojoin::{SpatialKnnJoinSpec, SpatialKnnSpec};
 use crate::sparql::geopf::{ScanShape, number};
 use crate::sparql::plan::{Kind, Node, PathEnd};
 use crate::sparql::table::Materialized;
 use crate::sparql::table::{Table, VarId};
+use crate::sparql::value::{Value, order_cmp};
 use crate::store::Chunk;
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Template runs kept for EXPLAIN.
 const RUNS_SHOWN: usize = 4;
@@ -509,10 +515,10 @@ impl Measurable<'_> {
         {
             return false;
         }
-        let geographic = g.crs.known().is_some_and(|c| c.is_geographic());
+        let wgs84 = g.crs.known().is_some_and(|c| c.is_wgs84());
         if self.w_first {
-            // the constant into the row's CRS (nothing to do between geographic CRSs)
-            geographic || {
+            // the constant into the row's CRS (nothing to do between WGS 84 geographic CRSs)
+            wgs84 || {
                 let q = self.q;
                 *self
                     .crs
@@ -521,9 +527,655 @@ impl Measurable<'_> {
             }
         } else {
             // the row into the constant's (geographic) CRS
-            geographic || in_crs(g, &self.q.crs).is_ok()
+            wgs84 || in_crs(g, &self.q.crs).is_ok()
         }
     }
+}
+
+// ------------------------------------------------------- per-row k-NN join --
+
+/// Radius at least as large as every radius of curvature of the WGS 84 ellipsoid (and
+/// haversine sphere), used for conservative geometry-to-box distance lower bounds.
+const R_MAX: f64 = 6_400_000.0;
+
+#[derive(Clone, Copy)]
+struct QueryBound {
+    c: [f64; 2],
+    reach: f64,
+}
+
+impl QueryBound {
+    fn of(q: &Geom) -> Option<Self> {
+        let b = q.bbox84()?;
+        let c = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
+        if b[0] == b[2] && b[1] == b[3] {
+            return Some(Self { c, reach: 0.0 });
+        }
+        let min_abs_lat = if b[1] <= 0.0 && b[3] >= 0.0 {
+            0.0
+        } else {
+            b[1].abs().min(b[3].abs())
+        };
+        let half_lat = ((b[3] - b[1]) / 2.0).to_radians();
+        let half_lon = ((b[2] - b[0]) / 2.0).to_radians();
+        let reach = R_MAX * (half_lat + min_abs_lat.to_radians().cos() * half_lon);
+        Some(Self { c, reach })
+    }
+
+    #[inline]
+    fn of_box(&self, b: [f32; 4]) -> f64 {
+        (distance::lower_bound_m(self.c, b.map(f64::from)) - self.reach).max(0.0)
+    }
+}
+
+struct RightItem {
+    geom: GeomRef,
+    bbox84: [f64; 4],
+    rows: Vec<usize>,
+}
+
+fn exact_dist_m(
+    q: &Geom,
+    r: &Geom,
+    left_first: bool,
+    model: DistanceModel,
+    op_vertices: u64,
+) -> Option<f64> {
+    if u64::from(q.vertices) + u64::from(r.vertices) > op_vertices {
+        return None;
+    }
+    let res = if left_first {
+        distance::distance_m(q, r, model)
+    } else {
+        distance::distance_m(r, q, model)
+    };
+    res.ok().filter(|d| d.is_finite())
+}
+
+fn build_eval_row(
+    right: &Table,
+    ri: usize,
+    bind_dist_var: Option<VarId>,
+    dist_units: Option<f64>,
+    ctx: &Ctx,
+) -> (Table, Vec<Option<usize>>) {
+    let mut vars = right.vars.clone();
+    if let Some(dv) = bind_dist_var
+        && !vars.contains(&dv)
+    {
+        vars.push(dv);
+    }
+    let mut t = Table::new(vars);
+    let mut row = Vec::with_capacity(t.width());
+    for c in 0..right.width() {
+        row.push(right.cols[c][ri]);
+    }
+    if t.width() > right.width() {
+        let id = dist_units
+            .map(|d| ctx.intern_value(&Value::Double(d.into())))
+            .unwrap_or(Id::UNDEF);
+        row.push(id);
+    }
+    t.push_row(&row);
+    let map = t.var_map(ctx.nvars());
+    (t, map)
+}
+
+fn passes_post_filters(
+    spec: &SpatialKnnJoinSpec,
+    right: &Table,
+    ri: usize,
+    dist_units: Option<f64>,
+    ctx: &Ctx,
+) -> Result<bool> {
+    if spec.post_filters.is_empty() {
+        return Ok(true);
+    }
+    let (t, map) = build_eval_row(right, ri, spec.bind_dist_var, dist_units, ctx);
+    let row = Row {
+        table: &t,
+        i: 0,
+        map: &map,
+        dec: None,
+        exists: None,
+    };
+    for f in &spec.post_filters {
+        match ebv(f, &row, ctx) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(_) => {
+                if ctx.has_memory_failure() {
+                    ctx.check()?;
+                }
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn eval_rest_order(
+    spec: &SpatialKnnJoinSpec,
+    right: &Table,
+    ri: usize,
+    dist_units: Option<f64>,
+    ctx: &Ctx,
+) -> Result<Vec<Option<Value>>> {
+    if spec.rest_order.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (t, map) = build_eval_row(right, ri, spec.bind_dist_var, dist_units, ctx);
+    let row = Row {
+        table: &t,
+        i: 0,
+        map: &map,
+        dec: None,
+        exists: None,
+    };
+    let mut vals = Vec::with_capacity(spec.rest_order.len());
+    for (expr, _) in &spec.rest_order {
+        let val = match eval(expr, &row, ctx) {
+            Ok(v) => match v.value(ctx) {
+                Ok(val) => Some(val),
+                Err(_) => {
+                    if ctx.has_memory_failure() {
+                        ctx.check()?;
+                    }
+                    None
+                }
+            },
+            Err(_) => {
+                if ctx.has_memory_failure() {
+                    ctx.check()?;
+                }
+                None
+            }
+        };
+        vals.push(val);
+    }
+    Ok(vals)
+}
+
+fn sort_candidates(
+    spec: &SpatialKnnJoinSpec,
+    right: &Table,
+    cands: &mut [(Option<f64>, usize)],
+    ctx: &Ctx,
+) -> Result<()> {
+    if spec.rest_order.is_empty() {
+        cands.sort_by(|a, b| match (a.0, b.0) {
+            (None, None) => a.1.cmp(&b.1),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => x.total_cmp(&y).then(a.1.cmp(&b.1)),
+        });
+        return Ok(());
+    }
+    let mut keyed: Vec<(Option<f64>, usize, Vec<Option<Value>>)> = Vec::with_capacity(cands.len());
+    for &(d, ri) in cands.iter() {
+        let sk = eval_rest_order(spec, right, ri, d, ctx)?;
+        keyed.push((d, ri, sk));
+    }
+    keyed.sort_by(|a, b| {
+        let primary = match (a.0, b.0) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => x.total_cmp(&y),
+        };
+        if primary != std::cmp::Ordering::Equal {
+            return primary;
+        }
+        for (i, (_, asc)) in spec.rest_order.iter().enumerate() {
+            let ord = order_cmp(a.2[i].as_ref(), b.2[i].as_ref());
+            if ord != std::cmp::Ordering::Equal {
+                return if *asc { ord } else { ord.reverse() };
+            }
+        }
+        a.1.cmp(&b.1)
+    });
+    for (dst, (d, ri, _)) in cands.iter_mut().zip(keyed) {
+        *dst = (d, ri);
+    }
+    Ok(())
+}
+
+/// Execute a per-row [`SpatialKnnJoinSpec`]: pack distinct right geometries into an
+/// R-tree once and run one k-NN search per distinct left geometry in parallel.
+pub fn spatial_knn_join(
+    ctx: &Ctx,
+    spec: &SpatialKnnJoinSpec,
+    left: &Table,
+    right: &Table,
+    vars: &[VarId],
+) -> Result<(Table, Counters)> {
+    let mut c = Counters::new();
+    if left.is_empty() || right.is_empty() || spec.limit == 0 {
+        c.insert("leftGroups".into(), 0u64.into());
+        c.insert("rightItems".into(), 0u64.into());
+        c.insert("candidates".into(), 0u64.into());
+        c.insert("refined".into(), 0u64.into());
+        c.insert("matched".into(), 0u64.into());
+        c.insert("treeNodesVisited".into(), 0u64.into());
+        c.insert("index".into(), state(ctx).to_string().into());
+        c.insert("fallback".into(), false.into());
+        return Ok((Table::new(vars.to_vec()), c));
+    }
+    let Some(lcol) = left.col_of(spec.left_geom_var) else {
+        return Ok((Table::new(vars.to_vec()), c));
+    };
+    let Some(rcol) = right.col_of(spec.right_geom_var) else {
+        return Ok((Table::new(vars.to_vec()), c));
+    };
+    let model = config(ctx).distance;
+    let op_vertices = ctx.geo.op_vertices();
+
+    // 1. Group left rows by distinct geometry literal id (preserving first-seen order).
+    let mut left_index: FxHashMap<Id, usize> = FxHashMap::default();
+    let mut left_groups: Vec<(Id, Vec<usize>)> = Vec::new();
+    for i in 0..left.len() {
+        if i.is_multiple_of(4096) {
+            ctx.check()?;
+        }
+        let id = left.cols[lcol][i];
+        if let Some(&idx) = left_index.get(&id) {
+            left_groups[idx].1.push(i);
+        } else {
+            let idx = left_groups.len();
+            left_index.insert(id, idx);
+            left_groups.push((id, vec![i]));
+        }
+    }
+
+    // 2. Group right rows by distinct geometry literal id and parse each once.
+    let mut right_index: FxHashMap<Id, usize> = FxHashMap::default();
+    let mut right_groups: Vec<(Id, Vec<usize>)> = Vec::new();
+    for i in 0..right.len() {
+        if i.is_multiple_of(4096) {
+            ctx.check()?;
+        }
+        let id = right.cols[rcol][i];
+        if let Some(&idx) = right_index.get(&id) {
+            right_groups[idx].1.push(i);
+        } else {
+            let idx = right_groups.len();
+            right_index.insert(id, idx);
+            right_groups.push((id, vec![i]));
+        }
+    }
+
+    let mut placed: Vec<RightItem> = Vec::new();
+    let mut unplaced: Vec<RightItem> = Vec::new();
+    let mut error_right_rows: Vec<usize> = Vec::new();
+    let mut max_placed_vertices: u32 = 0;
+    let mut all_placed_geographic = true;
+
+    for (i, (id, rows)) in right_groups.into_iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            ctx.check()?;
+        }
+        match super::memo::by_id_checked(ctx, id)? {
+            Some(g) if !g.empty => {
+                if let Some(bbox84) = g.bbox84() {
+                    max_placed_vertices = max_placed_vertices.max(g.vertices);
+                    if !g.crs.known().is_some_and(|c| c.is_geographic()) {
+                        all_placed_geographic = false;
+                    }
+                    placed.push(RightItem {
+                        geom: g,
+                        bbox84,
+                        rows,
+                    });
+                } else {
+                    unplaced.push(RightItem {
+                        geom: g,
+                        bbox84: [f64::NAN; 4],
+                        rows,
+                    });
+                }
+            }
+            _ => error_right_rows.extend(rows),
+        }
+    }
+
+    let tree = PackedTree::pack(placed.iter().map(|it| round_out(it.bbox84)));
+
+    // Pre-parse distinct left geometries sequentially so any CRS / GML warnings and
+    // memo charges run cleanly before parallel search.
+    let mut left_geoms: Vec<Option<GeomRef>> = Vec::with_capacity(left_groups.len());
+    for (i, (id, _)) in left_groups.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            ctx.check()?;
+        }
+        left_geoms.push(super::memo::by_id_checked(ctx, *id)?);
+    }
+
+    let need = spec.offset.saturating_add(spec.limit);
+    let total_candidates = AtomicU64::new(0);
+    let total_refined = AtomicU64::new(0);
+    let total_nodes = AtomicU64::new(0);
+
+    // 3. Run one k-NN search per distinct left geometry in parallel.
+    type KnnWinner = (Option<f64>, usize);
+    let per_group: Result<Vec<Vec<KnnWinner>>> = left_geoms
+        .par_iter()
+        .enumerate()
+        .map(|(gi, q_opt)| {
+            if gi.is_multiple_of(64) {
+                ctx.check()?;
+            }
+            let mut local_cands = 0u64;
+            let mut local_refined = 0u64;
+            let mut local_nodes = 0u64;
+
+            let mut out: Vec<(Option<f64>, usize)> = Vec::new();
+            let Some(q) = q_opt.as_ref().filter(|g| !g.empty) else {
+                if !spec.drop_errors {
+                    for ri in 0..right.len() {
+                        if passes_post_filters(spec, right, ri, None, ctx)? {
+                            out.push((None, ri));
+                            if spec.rest_order.is_empty() && out.len() >= need {
+                                break;
+                            }
+                        }
+                    }
+                    sort_candidates(spec, right, &mut out, ctx)?;
+                    out.truncate(need);
+                }
+                return Ok(if out.len() > spec.offset {
+                    out.split_off(spec.offset)
+                } else {
+                    Vec::new()
+                });
+            };
+
+            let q_geographic = q.crs.known().is_some_and(|c| c.is_geographic());
+            let tree_eligible = q_geographic
+                && (spec.left_first || all_placed_geographic)
+                && tree.is_some()
+                && QueryBound::of(q).is_some();
+
+            if tree_eligible {
+                let bound = QueryBound::of(q).unwrap();
+                let tree_ref = tree.as_ref().unwrap();
+                let tr = tree_ref.tree();
+
+                // Error rows sort first when `drop_errors` is false.
+                if !spec.drop_errors {
+                    for &ri in &error_right_rows {
+                        if passes_post_filters(spec, right, ri, None, ctx)? {
+                            out.push((None, ri));
+                            if spec.rest_order.is_empty() && out.len() >= need {
+                                break;
+                            }
+                        }
+                    }
+                    if !(spec.rest_order.is_empty() && out.len() >= need) {
+                        for it in &unplaced {
+                            for &ri in &it.rows {
+                                if passes_post_filters(spec, right, ri, None, ctx)? {
+                                    out.push((None, ri));
+                                    if spec.rest_order.is_empty() && out.len() >= need {
+                                        break;
+                                    }
+                                }
+                            }
+                            if spec.rest_order.is_empty() && out.len() >= need {
+                                break;
+                            }
+                        }
+                    }
+                    if !(spec.rest_order.is_empty() && out.len() >= need)
+                        && u64::from(q.vertices) + u64::from(max_placed_vertices) > op_vertices
+                    {
+                        for it in &placed {
+                            if u64::from(q.vertices) + u64::from(it.geom.vertices) > op_vertices {
+                                for &ri in &it.rows {
+                                    if passes_post_filters(spec, right, ri, None, ctx)? {
+                                        out.push((None, ri));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if out.len() >= need {
+                        sort_candidates(spec, right, &mut out, ctx)?;
+                        out.truncate(need);
+                        return Ok(if out.len() > spec.offset {
+                            out.split_off(spec.offset)
+                        } else {
+                            Vec::new()
+                        });
+                    }
+                }
+
+                let rem_need = need.saturating_sub(out.len());
+                if rem_need > 0 {
+                    let mut pq: BinaryHeap<Reverse<(Key, usize)>> = BinaryHeap::new();
+                    let root = tr.root();
+                    pq.push(Reverse((Key(bound.of_box(tr.bbox(root))), root)));
+                    let mut best: BinaryHeap<Key> = BinaryHeap::new();
+                    let mut hits: Vec<(Option<f64>, usize)> = Vec::new();
+                    let mut steps = 0usize;
+
+                    while let Some(Reverse((Key(lb_m), pos))) = pq.pop() {
+                        steps += 1;
+                        if steps.is_multiple_of(512) {
+                            ctx.check()?;
+                        }
+                        if let Some((lim, incl)) = spec.max_metres
+                            && (lb_m > lim || (!incl && lb_m >= lim && lb_m > 0.0))
+                        {
+                            break;
+                        }
+                        if best.len() >= rem_need {
+                            let cutoff_m = best.peek().unwrap().0 * spec.metres_per_unit;
+                            if lb_m > cutoff_m {
+                                break;
+                            }
+                        }
+                        if tr.is_item(pos) {
+                            let idx = tr.item(pos);
+                            let it = &placed[idx];
+                            local_cands += 1;
+                            local_refined += 1;
+                            let Some(d_m) =
+                                exact_dist_m(q, &it.geom, spec.left_first, model, op_vertices)
+                            else {
+                                continue;
+                            };
+                            if let Some((lim, incl)) = spec.max_metres
+                                && !(d_m < lim || (incl && d_m == lim))
+                            {
+                                continue;
+                            }
+                            let d_u = d_m / spec.metres_per_unit;
+                            if best.len() >= rem_need && d_u > best.peek().unwrap().0 {
+                                continue;
+                            }
+                            for &ri in &it.rows {
+                                if passes_post_filters(spec, right, ri, Some(d_u), ctx)? {
+                                    hits.push((Some(d_u), ri));
+                                    if best.len() < rem_need {
+                                        best.push(Key(d_u));
+                                    } else if d_u < best.peek().unwrap().0 {
+                                        best.pop();
+                                        best.push(Key(d_u));
+                                    }
+                                }
+                            }
+                        } else {
+                            local_nodes += 1;
+                            let cutoff_m = if best.len() >= rem_need {
+                                Some(best.peek().unwrap().0 * spec.metres_per_unit)
+                            } else {
+                                None
+                            };
+                            for ch in tr.children(pos) {
+                                let clb = bound.of_box(tr.bbox(ch));
+                                if let Some((lim, incl)) = spec.max_metres
+                                    && (clb > lim || (!incl && clb >= lim && clb > 0.0))
+                                {
+                                    continue;
+                                }
+                                if let Some(cm) = cutoff_m
+                                    && clb > cm
+                                {
+                                    continue;
+                                }
+                                pq.push(Reverse((Key(clb), ch)));
+                            }
+                        }
+                    }
+                    out.extend(hits);
+                }
+            } else {
+                // Non-geographic left geometry or mixed projected CRS with right-first:
+                // exact linear evaluation over right items.
+                if !spec.drop_errors {
+                    for &ri in &error_right_rows {
+                        if passes_post_filters(spec, right, ri, None, ctx)? {
+                            out.push((None, ri));
+                        }
+                    }
+                }
+                for it in placed.iter().chain(unplaced.iter()) {
+                    local_cands += 1;
+                    local_refined += 1;
+                    match exact_dist_m(q, &it.geom, spec.left_first, model, op_vertices) {
+                        Some(d_m) => {
+                            if let Some((lim, incl)) = spec.max_metres
+                                && !(d_m < lim || (incl && d_m == lim))
+                            {
+                                continue;
+                            }
+                            let d_u = d_m / spec.metres_per_unit;
+                            for &ri in &it.rows {
+                                if passes_post_filters(spec, right, ri, Some(d_u), ctx)? {
+                                    out.push((Some(d_u), ri));
+                                }
+                            }
+                        }
+                        None => {
+                            if !spec.drop_errors {
+                                for &ri in &it.rows {
+                                    if passes_post_filters(spec, right, ri, None, ctx)? {
+                                        out.push((None, ri));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            sort_candidates(spec, right, &mut out, ctx)?;
+            out.truncate(need);
+            total_candidates.fetch_add(local_cands, Ordering::Relaxed);
+            total_refined.fetch_add(local_refined, Ordering::Relaxed);
+            total_nodes.fetch_add(local_nodes, Ordering::Relaxed);
+            Ok(if out.len() > spec.offset {
+                out.split_off(spec.offset)
+            } else {
+                Vec::new()
+            })
+        })
+        .collect();
+
+    let per_group = per_group?;
+
+    // 4. Materialize output table (checking row & output budgets).
+    let total_rows: usize = left_groups
+        .iter()
+        .zip(&per_group)
+        .map(|((_, lrows), winners)| lrows.len().saturating_mul(winners.len()))
+        .sum();
+    ctx.check_rows(total_rows)?;
+    ctx.check_output(total_rows, vars.len())?;
+
+    enum ColSrc {
+        Left(usize),
+        Right(usize),
+        Dist,
+        Undef,
+    }
+    let srcs: Vec<ColSrc> = vars
+        .iter()
+        .map(|v| {
+            if let Some(lc) = left.col_of(*v) {
+                ColSrc::Left(lc)
+            } else if spec.bind_dist_var == Some(*v)
+                && spec
+                    .right_project
+                    .as_ref()
+                    .is_none_or(|proj| proj.contains(v))
+            {
+                ColSrc::Dist
+            } else if let Some(rc) = right.col_of(*v)
+                && spec
+                    .right_project
+                    .as_ref()
+                    .is_none_or(|proj| proj.contains(v))
+            {
+                ColSrc::Right(rc)
+            } else {
+                ColSrc::Undef
+            }
+        })
+        .collect();
+
+    let mut out = Table::new(vars.to_vec());
+    let mut row = vec![Id::UNDEF; vars.len()];
+    let mut interned_dists: Vec<Id> = Vec::new();
+    for ((_, lrows), winners) in left_groups.iter().zip(&per_group) {
+        if winners.is_empty() {
+            continue;
+        }
+        interned_dists.clear();
+        if spec.bind_dist_var.is_some() {
+            for &(d, _) in winners {
+                interned_dists.push(
+                    d.map(|val| ctx.intern_value(&Value::Double(val.into())))
+                        .unwrap_or(Id::UNDEF),
+                );
+            }
+        }
+        for &li in lrows {
+            for (wi, &(_, ri)) in winners.iter().enumerate() {
+                for (dst, src) in row.iter_mut().zip(&srcs) {
+                    *dst = match *src {
+                        ColSrc::Left(lc) => left.cols[lc][li],
+                        ColSrc::Right(rc) => right.cols[rc][ri],
+                        ColSrc::Dist => interned_dists[wi],
+                        ColSrc::Undef => Id::UNDEF,
+                    };
+                }
+                out.push_row(&row);
+            }
+        }
+    }
+
+    c.insert("leftGroups".into(), (left_groups.len() as u64).into());
+    c.insert(
+        "rightItems".into(),
+        ((placed.len() + unplaced.len()) as u64).into(),
+    );
+    c.insert(
+        "candidates".into(),
+        total_candidates.load(Ordering::Relaxed).into(),
+    );
+    c.insert(
+        "refined".into(),
+        total_refined.load(Ordering::Relaxed).into(),
+    );
+    c.insert("matched".into(), (out.len() as u64).into());
+    c.insert(
+        "treeNodesVisited".into(),
+        total_nodes.load(Ordering::Relaxed).into(),
+    );
+    c.insert("index".into(), state(ctx).to_string().into());
+    c.insert("fallback".into(), false.into());
+    Ok((out, c))
 }
 
 #[cfg(test)]

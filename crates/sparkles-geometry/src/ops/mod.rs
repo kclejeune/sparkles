@@ -71,7 +71,7 @@ pub fn in_crs<'a>(g: &'a Geom, to: &CrsRef) -> Result<Cow<'a, Geom>, OpError> {
         ))
     };
     match (g.crs.known(), to.known()) {
-        (Some(a), Some(b)) if a.is_geographic() && b.is_geographic() => Ok(Cow::Borrowed(g)),
+        (Some(a), Some(b)) if a.is_wgs84() && b.is_wgs84() => Ok(Cow::Borrowed(g)),
         (Some(_), Some(b)) => g.transformed(b).map(Cow::Owned).ok_or_else(no_transform),
         _ => Err(no_transform()),
     }

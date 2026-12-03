@@ -28,15 +28,21 @@ pub const LOWER_BOUND_RADIUS: f64 = 6_335_439.0;
 
 /// Shortest distance in metres between `a` and `b` (0 when they intersect).
 pub fn distance_m(a: &Geom, b: &Geom, m: DistanceModel) -> Result<f64, OpError> {
-    let b = pair(a, b)?;
-    let b = &*b;
     match is_geographic(&a.crs) {
         None => Err(unknown_crs()),
-        Some(false) => euclidean(a, b),
-        Some(true) => Ok(match closest(a, b, m)? {
-            None => 0.0,
-            Some(c) => c.metres,
-        }),
+        Some(false) => {
+            let b = pair(a, b)?;
+            euclidean(a, &b)
+        }
+        Some(true) => {
+            // Geographic CRSs on datums other than WGS 84 shift to WGS 84 for geodesic
+            // and spherical measures.
+            let (a84, b84) = pair_wgs84(a, b)?;
+            Ok(match closest(&a84, &b84, m)? {
+                None => 0.0,
+                Some(c) => c.metres,
+            })
+        }
     }
 }
 
@@ -46,7 +52,6 @@ pub fn distance(a: &Geom, b: &Geom, u: &Unit, m: DistanceModel) -> Result<f64, O
     match u.kind {
         UnitKind::Length => Ok(distance_m(a, b, m)? / u.factor),
         UnitKind::Angle => {
-            let b = pair(a, b)?;
             match is_geographic(&a.crs) {
                 Some(true) => {}
                 Some(false) => {
@@ -54,7 +59,8 @@ pub fn distance(a: &Geom, b: &Geom, u: &Unit, m: DistanceModel) -> Result<f64, O
                 }
                 None => return Err(unknown_crs()),
             }
-            Ok(match closest(a, &b, m)? {
+            let (a84, b84) = pair_wgs84(a, b)?;
+            Ok(match closest(&a84, &b84, m)? {
                 None => 0.0,
                 Some(c) => central_angle(c.p, c.q) / u.factor,
             })
@@ -157,6 +163,20 @@ fn pair<'a>(a: &Geom, b: &'a Geom) -> Result<std::borrow::Cow<'a, Geom>, OpError
         ));
     }
     in_crs(b, &a.crs)
+}
+
+/// Both geometries on WGS 84 (CRS84), shifting any non-WGS84 geographic or projected CRS.
+fn pair_wgs84<'a>(
+    a: &'a Geom,
+    b: &'a Geom,
+) -> Result<(std::borrow::Cow<'a, Geom>, std::borrow::Cow<'a, Geom>), OpError> {
+    if a.empty || b.empty {
+        return Err(type_error(
+            "distance: an empty geometry has no closest point",
+        ));
+    }
+    let wgs84 = crate::crs::CrsRef::Known(crate::crs::CRS84);
+    Ok((in_crs(a, &wgs84)?, in_crs(b, &wgs84)?))
 }
 
 /// Two closest points (longitude/latitude) of disjoint geometries, and their distance.
