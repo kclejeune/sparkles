@@ -399,25 +399,28 @@ jobs:
       # get it next to the archive. The Jena clients job gets the server binary alone.
       - name: Disk space before test archive
         run: &free-disk-wait scripts/ci-free-disk.sh wait
-      # One managed-target lease (scripts/cargo-sparkles-task) covers the server's unit
-      # tests, both archive commands and the copy of the server binary. Without it
-      # Boxington collects the target after the first command, and the next rebuilds the
-      # workspace.
+      # One managed-target lease (scripts/cargo-sparkles-task) covers the workspace's
+      # library unit tests, both archive commands and the copy of the server binary.
+      # Without it Boxington collects the target after the first command, and the next
+      # rebuilds the workspace.
       #
-      # The server's non-test library (linked by the thin `sparkles` binary) and its
-      # `cfg(test)` library unit tests each compile in one rustc process, of about 7 GiB
-      # and 11 GiB on four CPUs. Built by one archive command they overlap, and on a
-      # 16 GB runner that left the machine unresponsive past the job's limit, so the job
-      # ended without a log and without its cleanup steps. The first command therefore
-      # builds the workspace's library unit tests (including `sparkles-server`) on their
-      # own. The archive commands that follow find them fresh, because they select the
-      # same packages, features and profile, so the second large compile starts after the
-      # first has ended. The test --no-run line must keep the --workspace and --locked
-      # flags of the archive commands, since a package selection of its own can unify
-      # different features and rebuild the tests.
-      # A sampler prints memory, swap, load and the largest compilers every 30 seconds,
-      # and the commands stop at 38 minutes, so a run that still stalls fails inside the
-      # step, lists its processes and keeps its log.
+      # The server implementation is split across `sparkles-runtime` (core HTTP/SPARQL
+      # runtime, auth, replication, backup and observability), `sparkles-mcp` (MCP,
+      # ingest, GraphRAG, Ask and Explain), `sparkles-openapi`, `sparkles-lsp`, and
+      # `sparkles-server` (CLI, UI and the thin `sparkles` binary). The first command
+      # (`mbx test --locked --workspace --lib --no-run`) builds the ordinary upstream
+      # libraries (`sparkles-runtime`, `sparkles-mcp`, `sparkles-openapi`, `sparkles-lsp`)
+      # needed to link downstream unit-test binaries alongside each crate's `cfg(test)`
+      # library unit-test harness. Because the ordinary and `cfg(test)` compiles of
+      # `sparkles-runtime` and `sparkles-mcp` can overlap inside that step, this two-step
+      # sequence separates library unit-test compilation from integration tests and binary
+      # linking rather than guaranteeing non-overlapping ordinary/test builds of each
+      # extracted crate. The archive commands that follow find those library targets fresh
+      # because they keep the same `--workspace`, `--locked`, features and profile.
+      # A sampler prints memory, swap, load and the largest compilers every 30 seconds
+      # (use its runner RSS measurements to decide whether the split compile graph needs
+      # further staging or a different job limit), and the commands stop at 38 minutes, so
+      # a run that still stalls fails inside the step, lists its processes and keeps its log.
       - name: Build the test archives
         run: |
           scripts/ci-memory.sh 30 &
@@ -620,13 +623,15 @@ jobs:
         if: ${{ always() && env.CI_WORKSPACE_LINK != '' }}
         run: sudo rm -f "$CI_WORKSPACE_LINK" || true
 
-  # The server's unit and integration tests with the default features off and one feature
-  # set on (scripts/test-features.sh, mise run test:features). The archive above builds
-  # the default features only, so a test that assumes a feature's routes, or their absence,
-  # would pass there and fail here. Each set compiles the whole server crate again, so the
-  # sets are separate manual compatibility jobs that restore the test build's cache. Ordinary pushes and
-  # pull requests validate the default server. A new set goes in the script's default
-  # list and in this matrix.
+  # The split server crates' unit and integration tests (`sparkles-openapi`, `sparkles-lsp`,
+  # `sparkles-runtime`, `sparkles-server`, and `sparkles-mcp` when MCP features are active)
+  # with default features off and one feature set on (scripts/test-features.sh,
+  # mise run test:features). The archive above builds the default features only, so a test
+  # that assumes a feature's routes, or their absence, would pass there and fail here. Each
+  # set recompiles the selected server-layer crates under its own feature combination, so
+  # the sets are separate manual compatibility jobs that restore the test build's cache.
+  # Ordinary pushes and pull requests validate the default server. A new set goes in the
+  # script's default list and in this matrix.
   features:
     name: Features (${{ matrix.set }})
     needs: changes

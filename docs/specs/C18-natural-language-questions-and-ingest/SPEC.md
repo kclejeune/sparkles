@@ -3929,7 +3929,7 @@ for her principal. The memory directory belongs to a project whose remote is
   project rules with `description`, `globs` and `alwaysApply`.
 - The documented token formats of GitHub, AWS, Slack, Anthropic, OpenAI and Google, for
   the built-in redaction patterns of §8.10.7.
-- The Sparkles code, in particular the MCP server in `crates/sparkles-server/src/mcp/`,
+- The Sparkles code, in particular the MCP server in `crates/sparkles-mcp/src/mcp/`,
   the UI in `ui/` with `PlanView` in `ui/src/lib/components/PlanView.svelte`, the plan
   structures in `crates/sparkles-core/src/sparql/exec.rs`, `plan.rs` and `cursor.rs`,
   the content security policy in `crates/sparkles-server/src/ui.rs`, and the CLI's

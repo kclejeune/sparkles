@@ -1125,7 +1125,7 @@ Oxigraph with the query `ASK{}`, so Oxigraph's query path has run once before th
 request, while it waits for Sparkles on `/$/ready`, which runs no query. The harness is
 unchanged, and the timed requests of both engines are the same queries as before.
 
-`serve` now takes two steps before it reports ready, in `crates/sparkles-server/src/warm.rs`.
+`serve` now takes two steps before it reports ready, in `crates/sparkles-runtime/src/warm.rs`.
 
 * It runs one query that reads no data, `SELECT (COUNT(*) AS ?c) WHERE { VALUES ?x { 1 } }`,
   through the query path of the HTTP API on a tokio worker, against a scratch in-memory

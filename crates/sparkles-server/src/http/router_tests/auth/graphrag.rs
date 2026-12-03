@@ -1189,12 +1189,15 @@ async fn circuit_refresh_respects_principal_visibility_and_protections() {
     });
     let ds = s.state.attach("rag", DbType::Persistent, None).unwrap();
     let mock = mock::MockModel::start(|r, _| {
-        (200, mock::openai(&crate::graphrag::build::tests::answer(r)))
+        (
+            200,
+            mock::openai(&super::graphrag::build_helpers::answer(r)),
+        )
     });
     let pair = serde_json::json!({ "provider": "p", "model": "m" });
     s.state
         .models
-        .store(Some(Arc::new(crate::graphrag::build::tests::models_for(
+        .store(Some(Arc::new(super::graphrag::build_helpers::models_for(
             &mock.url(),
             &pair,
         ))));
@@ -1343,11 +1346,14 @@ async fn circuit_refresh_respects_principal_visibility_and_protections() {
     });
     let ds_pat = s2.state.attach("rag", DbType::Persistent, None).unwrap();
     let mock2 = mock::MockModel::start(|r, _| {
-        (200, mock::openai(&crate::graphrag::build::tests::answer(r)))
+        (
+            200,
+            mock::openai(&super::graphrag::build_helpers::answer(r)),
+        )
     });
     s2.state
         .models
-        .store(Some(Arc::new(crate::graphrag::build::tests::models_for(
+        .store(Some(Arc::new(super::graphrag::build_helpers::models_for(
             &mock2.url(),
             &pair,
         ))));
@@ -1436,12 +1442,15 @@ async fn circuit_refresh_detaches_on_principal_revocation_and_protection_reload(
     });
     let ds = s.state.attach("rag", DbType::Persistent, None).unwrap();
     let mock = mock::MockModel::start(|r, _| {
-        (200, mock::openai(&crate::graphrag::build::tests::answer(r)))
+        (
+            200,
+            mock::openai(&super::graphrag::build_helpers::answer(r)),
+        )
     });
     let pair = serde_json::json!({ "provider": "p", "model": "m" });
     s.state
         .models
-        .store(Some(Arc::new(crate::graphrag::build::tests::models_for(
+        .store(Some(Arc::new(super::graphrag::build_helpers::models_for(
             &mock.url(),
             &pair,
         ))));
@@ -1596,4 +1605,51 @@ async fn circuit_refresh_detaches_on_principal_revocation_and_protection_reload(
         0,
         "reloading into data-dependent protection must detach the circuit"
     );
+}
+
+#[cfg(feature = "mcp")]
+pub(super) mod build_helpers {
+    use crate::models::mock::{self, Received};
+    use crate::models::{Models, ModelsConfig};
+    use serde_json::{Value, json};
+
+    pub fn answer(r: &Received) -> String {
+        let prompt = mock::prompt_of(r);
+        let first = prompt
+            .lines()
+            .find_map(|l| l.strip_prefix("[1] "))
+            .unwrap_or("");
+        let subject = first.split(' ').next().unwrap_or("");
+        let entity = prompt
+            .lines()
+            .filter_map(|l| l.strip_prefix('E'))
+            .find_map(|l| {
+                let (n, rest) = l.split_once(' ')?;
+                (rest.split(' ').next() == Some(subject)).then(|| n.parse::<u64>().ok())?
+            })
+            .unwrap_or(1);
+        json!({
+            "title": "A community",
+            "summary": "People who know each other.",
+            "findings": [{ "text": "They know each other.", "entities": [entity], "cites": [1] }],
+            "rating": 5
+        })
+        .to_string()
+    }
+
+    pub fn models_for(url: &str, pair: &Value) -> Models {
+        let cfg = json!({
+            "providers": { "p": { "kind": "openai", "endpoint": url, "requestTimeoutSecs": 5,
+                                  "allowedModels": ["m"], "structuredOutput": "json-schema" } },
+            "roles": { "community": [pair] }
+        });
+        Models::new(
+            ModelsConfig::parse(&cfg.to_string()).unwrap(),
+            Default::default(),
+            sparkles::outbound::OutboundPolicy {
+                allow_private: true,
+                ..Default::default()
+            },
+        )
+    }
 }

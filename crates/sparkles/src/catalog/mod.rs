@@ -28,9 +28,7 @@ mod rename;
 mod restore;
 #[cfg(test)]
 mod source_tests;
-#[cfg(feature = "backup")]
 pub use restore::RESTORE_PREFIX;
-#[cfg(feature = "backup")]
 mod swap;
 
 /// How long a rename or delete waits for a views round of the dataset in progress to
@@ -2170,7 +2168,6 @@ impl Catalog {
     /// Take a managed persistent dataset out of the lookup map for an in-place
     /// restore. It stays registered in what [`save`](Self::save) writes until it is
     /// reinserted or reattached.
-    #[cfg_attr(not(feature = "backup"), allow(dead_code))]
     pub(crate) fn detach_for_swap(&self, name: &str) -> Result<Option<Dataset>> {
         let _g = self.manage()?;
         let mut map = self.inner.entries.write();
@@ -2196,7 +2193,6 @@ impl Catalog {
     }
     /// Ensure the detached predecessor has a durable identity and revision in
     /// `config.json` before an in-place swap renames its directories.
-    #[cfg(feature = "backup")]
     pub(crate) fn bind_swap_revision(&self, name: &str, id: Uuid) -> Result<Uuid> {
         let _g = self.manage()?;
         self.require_determinate_registry(name)?;
@@ -2237,7 +2233,6 @@ impl Catalog {
     }
     /// Record a recovery refusal when live rollback after a pre-replacement swap
     /// error cannot move the directories back, keeping the predecessor detached.
-    #[cfg(feature = "backup")]
     pub(crate) fn mark_swap_rollback_failed(&self, name: &str, message: String) {
         let _g = self.manage_internal();
         self.inner.refused.lock().insert(
@@ -2251,7 +2246,6 @@ impl Catalog {
     /// Put back a dataset taken out by [`detach_for_swap`](Self::detach_for_swap).
     /// Only swap recovery calls it, outside any disposal and without the lock, so it
     /// cannot be refused.
-    #[cfg_attr(not(feature = "backup"), allow(dead_code))]
     pub(crate) fn reinsert(&self, name: &str, ds: Dataset) {
         let _g = self.manage_internal();
         let revision = self
@@ -2270,13 +2264,11 @@ impl Catalog {
             },
         );
     }
-    #[cfg_attr(not(feature = "backup"), allow(dead_code))]
     pub(crate) fn reattach(&self, name: &str) -> Result<Dataset> {
         let _g = self.manage()?;
         self.reattach_locked(name, None)?;
         Ok(self.get(name).expect("reattached"))
     }
-    #[cfg(feature = "backup")]
     fn commit_restored_dataset(
         &self,
         name: &str,

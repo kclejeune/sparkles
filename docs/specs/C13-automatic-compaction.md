@@ -937,7 +937,7 @@ has a spec of its own yet. These are design sketches.
   rate since the last compaction, exceeds the estimated compaction time, within the
   existing minimum interval and size bounds.
 * **Automatic compaction in embedded use.** The scheduler in
-  `crates/sparkles-server/src/compaction.rs` moves into the library as a
+  `crates/sparkles-runtime/src/compaction.rs` moves into the library as a
   `CompactionScheduler` owned by a `Catalog`, with one background thread per catalog that
   evaluates each persistent dataset's `compaction.json` policy and runs the existing
   background build. The server uses the same scheduler. Python, the JVM and Node expose it

@@ -1057,7 +1057,7 @@ with strategy `incremental`, in < 5 ms.
     `crates/sparkles-core/src/error.rs`, `crates/sparkles-core/src/commit.rs` (`Receipt`);
   * `crates/sparkles-reasoner/src/lib.rs` for the `materialize`/`clear` commit kinds and
     the bulk insert;
-  * `crates/sparkles-server/src/{http.rs,shacl.rs,state.rs,obs.rs,clone.rs,main.rs}` for
+  * `crates/sparkles-runtime/src/{http.rs,shacl.rs,state.rs,obs.rs,clone.rs}` and `crates/sparkles-server/src/main.rs` for
     the update, GSP, upload and shacl handlers, error mapping, receipts, metrics and the
     CLI;
   * `docs/API.md` (SHACL validation, metrics, access log);

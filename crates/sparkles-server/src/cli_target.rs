@@ -25,10 +25,7 @@ pub(crate) enum QueryLocal<'a> {
 }
 
 #[cfg(feature = "auth")]
-pub(crate) struct RemoteTarget {
-    pub base: String,
-    pub dataset: String,
-}
+pub(crate) use crate::remote::RemoteTarget;
 
 impl<'a> Selectors<'a> {
     pub fn update(

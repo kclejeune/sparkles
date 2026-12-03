@@ -403,7 +403,7 @@ module scans. It uses planner statistics only to order the predicate loop by est
 size, so that a timeout reports useful progress. Exact counts are affordable, and they
 stay correct under deltas because `scan` already merges base ⊕ delta.
 
-**Server.** A new set of `schema` handlers in `crates/sparkles-server/src/http.rs` does
+**Server.** A new set of `schema` handlers in `crates/sparkles-runtime/src/http.rs` does
 the following:
 
 - Parse the parameters.
@@ -634,7 +634,7 @@ was built, on 2026-10-02.
   - `crates/sparkles-core/src/builder.rs`: `Stats`, `PredicateStat` and the class collector.
   - `crates/sparkles-core/src/index.rs`: the `Perm` key orders.
   - `crates/sparkles-core/src/id.rs`: tags and the key encoding.
-  - `crates/sparkles-server/src/http.rs`: the `stats` handler, parameter conventions and
+  - `crates/sparkles-runtime/src/http.rs`: the `stats` handler, parameter conventions and
     the error format.
   - `crates/sparkles-shacl/src/lib.rs` and `shapes.rs`: `Shapes::from_store` and
     `Constraint`.

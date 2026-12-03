@@ -649,11 +649,11 @@ effect decides whether this stays on by default (§9).
   (projection, Leiden through `sparkles_core::algo`, identity matching, inputs),
   `report.rs` (the prompt, the `CommunityReport` schema and the checks), `store.rs`
   (triples and statuses), `refresh.rs`, and `global.rs` (map and reduce for Ask).
-- `crates/sparkles-server/src/models/config.rs`: the `Role` enum gains `Community`, with
+- `crates/sparkles-runtime/src/models/config.rs`: the `Role` enum gains `Community`, with
   its fallback to `Summarize`, and the settings and UI role lists gain it.
-- `crates/sparkles-server/src/ask/`: the `scope` field, the global path beside the SPARQL
+- `crates/sparkles-mcp/src/ask/`: the `scope` field, the global path beside the SPARQL
   path, and the `reports` member of the response.
-- `crates/sparkles-server/src/mcp/`: `community_reports`, and `communities` on `recall`.
+- `crates/sparkles-mcp/src/mcp/`: `community_reports`, and `communities` on `recall`.
 - Build and refresh run as tasks in the registry that `ingest::Runtime` keeps for
   ingestion and memory maintenance, with progress per level and cancellation between
   model calls, and show in `GET /$/memory/{ds}/maintenance`.

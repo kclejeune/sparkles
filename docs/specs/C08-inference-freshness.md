@@ -631,9 +631,9 @@ finding.
   - `crates/sparkles-core/src/builder.rs`: `IndexMeta`, `FORMAT_VERSION`.
   - `crates/sparkles-core/src/sparql/mod.rs`: `QueryOptions::{default_graph_extra,
     initial_bindings, max_rows}`, `query`.
-  - `crates/sparkles-server/src/state.rs`: `ReasoningInfo`, `read_reasoning_file`/
+  - `crates/sparkles-runtime/src/state.rs`: `ReasoningInfo`, `read_reasoning_file`/
     `write_reasoning_file`, the registry, tasks.
-  - `crates/sparkles-server/src/http.rs`: `reason`/`unreason`, `query_options`,
+  - `crates/sparkles-runtime/src/http.rs`: `reason`/`unreason`, `query_options`,
     `dataset_info`, `stats`.
   - `crates/sparkles-server/src/main.rs`: `infer`, `stats`.
   - `ui/src/routes/datasets/[name]/+page.svelte`: the Reasoning panel.

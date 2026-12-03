@@ -353,7 +353,7 @@ when the status is 1, so that the operator can fix the rest by hand.
 
 ## 10. Code layout
 
-`crates/sparkles-server/src/fuseki_config/` holds the reader of configuration graphs
+`crates/sparkles-runtime/src/fuseki_config/` holds the reader of configuration graphs
 (`graph.rs`), the user files (`users.rs`), the conversion into a plan with its report
 (`convert.rs` and `access.rs`), the writer of the output directory (`write.rs`) and the
 command (`mod.rs`). The endpoint table of §5.1 moves out of
@@ -392,7 +392,7 @@ capabilities and remaining work are described by the spec status and Outcome.
 ## Outcome
 
 **Delivered.** All of §2 to §7 landed on 2026-10-03 in
-`crates/sparkles-server/src/fuseki_config/`. The conversion is split over more files than
+`crates/sparkles-runtime/src/fuseki_config/`. The conversion is split over more files than
 §10 planned: `service.rs` reads services, endpoints and the dataset wrappers, `parts.rs`
 reads text indexes, GeoSPARQL, registries, assembled datasets and reasoners, and
 `report.rs` holds the report. `endpoints.rs` holds the table of §5.1, which the assembler
@@ -510,7 +510,7 @@ direct naming per dataset.** The item's third part, JVM metrics, belongs to
 [P04](P04-jvm-bindings/README.md).
 
 * **What is missing today: assembler bodies.** `POST /$/datasets` with a Fuseki service
-  description is read by `crates/sparkles-server/src/http/fuseki/assembler.rs`, not by the
+  description is read by `crates/sparkles-runtime/src/http/fuseki/assembler.rs`, not by the
   converter. Its module comment lists what it refuses with a `400` that names the
   element: dataset types other than TDB1, TDB2 and the in-memory ones (so text indexes,
   inference models and GeoSPARQL datasets), `ja:data`, access control, contexts, custom
@@ -543,7 +543,7 @@ direct naming per dataset.** The item's third part, JVM metrics, belongs to
   timeouts and custom endpoint names, which §1's non-goals and the Outcome's "Not built"
   keep out. Java classes in `ja:` descriptions.
 * **What is missing today: direct naming.** `serve --gsp-direct-naming` sets one
-  server-wide `AppState::gsp_direct_naming` (`crates/sparkles-server/src/state.rs`), and
+  server-wide `AppState::gsp_direct_naming` (`crates/sparkles-runtime/src/state.rs`), and
   `http/fuseki.rs` serves `/{ds}/{path}` as the graph named by the request URL for every
   dataset when it is on. The converter turns a `fuseki:gsp-direct-rw` or
   `fuseki:gsp-direct-r` endpoint on any one service into that flag and reports it as

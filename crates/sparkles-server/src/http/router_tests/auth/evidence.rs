@@ -2378,6 +2378,7 @@ datasets = {{ ev = "read" }}
     );
 }
 
+#[cfg(feature = "mcp")]
 #[tokio::test]
 async fn graphrag_disclosure_mcp_pins_and_graph_cache_enforce_support_visibility() {
     use sparkles::evidence::{
@@ -2890,6 +2891,7 @@ graphs = ["{ACCEPTED}", "{DECISIONS}", "{SUPPORTS}", "{CLAIMS_A}", "{SOURCES_A}"
     }
 }
 
+#[cfg(feature = "mcp")]
 #[tokio::test(flavor = "multi_thread")]
 async fn production_graphrag_build_ask_history_and_live_sse_evidence_visibility() {
     use crate::models::mock::{self, MockModel};

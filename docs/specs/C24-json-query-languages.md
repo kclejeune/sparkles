@@ -389,10 +389,10 @@ view and cached per view.
 | `crates/sparkles-reasoner/src/parser.rs` | `.decl`, `:-` clauses, `?-` queries, `not`, infix comparisons (Phase 3). |
 | `crates/sparkles-reasoner/src/datalog.rs` (new) | Safety, stratification, relation encoding, unfolding, weak acyclicity (Phase 3). |
 | `crates/sparkles/src/dataset.rs` | `Dataset::query_json`, `Dataset::frame`, `Dataset::query_datalog`, each with `QueryOptions`. |
-| `crates/sparkles-server/src/http.rs` | Content-type dispatch on `/{ds}/query`, `/{ds}/sparql` and `/{ds}`; `POST /{ds}/frame`; OpenAPI entries. |
+| `crates/sparkles-runtime/src/http.rs` | Content-type dispatch on `/{ds}/query`, `/{ds}/sparql` and `/{ds}`; `POST /{ds}/frame`; OpenAPI entries. |
 | `crates/sparkles-server/src/main.rs` | `sparkles query --language`. |
-| `crates/sparkles-server/src/mcp/` | The `language` argument of the `query` tool (Phase 2). |
-| `crates/sparkles-server/src/http/queries.rs` and the stored-query store | `"language": "json" \| "datalog"` (C16). |
+| `crates/sparkles-mcp/src/mcp/` | The `language` argument of the `query` tool (Phase 2). |
+| `crates/sparkles-runtime/src/http/queries.rs` and the stored-query store | `"language": "json" \| "datalog"` (C16). |
 | `crates/sparkles-py`, `crates/sparkles-node`, `crates/sparkles-ffi` | `query_json` taking a dict, an object or a string, mapped by P06's test. |
 | `ui/src/routes/query/` | The JSON mode of the editor (Phase 2). |
 
@@ -525,7 +525,7 @@ capabilities and remaining work are described by the spec status and Outcome.
     "Data exchange: semantics and query answering" (Theoretical Computer Science, 2005);
   - the Sparkles code (`crates/sparkles-graphql/src/{algebra.rs,exec.rs}`,
     `crates/sparkles-core/src/sparql/mod.rs`, `crates/sparkles-reasoner/src/{parser.rs,builtins.rs}`,
-    `crates/sparkles-server/src/http.rs`, `crates/sparkles-server/src/main.rs`) and specs
+    `crates/sparkles-runtime/src/http.rs`, `crates/sparkles-server/src/main.rs`) and specs
     C01, C03, C11, C12, C12b, C16, C20, F01 and F17, FEATURES and COMPARISON.
 - **Implementation:** not built. No new dependency is planned; JSON-LD context processing,
   pattern expansion and framing are to be written in `sparkles-core`.

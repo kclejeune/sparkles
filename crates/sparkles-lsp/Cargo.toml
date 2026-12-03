@@ -1,0 +1,28 @@
+[package]
+name = "sparkles-lsp"
+description = "Formatter CLI, linter CLI, and language server (`sparkles fmt`, `sparkles lint`, `sparkles lsp`) for Sparkles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ignore.workspace = true
+lsp-server.workspace = true
+lsp-types.workspace = true
+oxiri.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+rayon.workspace = true
+reqwest = { workspace = true, optional = true }
+serde_json.workspace = true
+similar.workspace = true
+sparkles-client = { workspace = true, optional = true }
+sparkles-fmt.workspace = true
+tempfile.workspace = true
+toml.workspace = true
+
+[features]
+default = ["auth"]
+auth = ["dep:sparkles-client", "dep:reqwest"]

@@ -5990,6 +5990,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkles-lsp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ignore",
+ "lsp-server",
+ "lsp-types",
+ "oxiri",
+ "parking_lot",
+ "percent-encoding",
+ "rayon",
+ "reqwest",
+ "serde_json",
+ "similar",
+ "sparkles-client",
+ "sparkles-fmt",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "sparkles-mapping"
 version = "0.1.0"
 dependencies = [
@@ -6016,6 +6038,64 @@ dependencies = [
  "sparkles-core",
  "tempfile",
  "yaml-rust2",
+]
+
+[[package]]
+name = "sparkles-mcp"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "arc-swap",
+ "argon2",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "clap",
+ "form_urlencoded",
+ "futures-util",
+ "http-body",
+ "http-body-util",
+ "libc",
+ "mime_guess",
+ "oxilangtag",
+ "oxiri",
+ "oxrdf",
+ "oxrdfio",
+ "parking_lot",
+ "pdf-inspector",
+ "percent-encoding",
+ "quick-xml 0.37.5",
+ "rayon",
+ "regex",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "sparesults",
+ "spargebra",
+ "sparkles",
+ "sparkles-fmt",
+ "sparkles-graphql",
+ "sparkles-lsp",
+ "sparkles-memory-import",
+ "sparkles-office",
+ "sparkles-openapi",
+ "sparkles-reasoner",
+ "sparkles-runtime",
+ "sparkles-shacl",
+ "sparkles-shex",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -6059,6 +6139,14 @@ name = "sparkles-ontology"
 version = "0.1.0"
 dependencies = [
  "oxrdf",
+]
+
+[[package]]
+name = "sparkles-openapi"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "serde_json",
 ]
 
 [[package]]
@@ -6112,6 +6200,83 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkles-runtime"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "arc-swap",
+ "argon2",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "clap",
+ "flate2",
+ "form_urlencoded",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "ipnet",
+ "jsonwebtoken",
+ "libc",
+ "mime_guess",
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "oxilangtag",
+ "oxiri",
+ "oxrdf",
+ "oxrdfio",
+ "parking_lot",
+ "percent-encoding",
+ "quick-xml 0.37.5",
+ "quick_cache",
+ "rayon",
+ "regex",
+ "reqwest",
+ "rpassword",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "sparesults",
+ "spargebra",
+ "sparkles",
+ "sparkles-alloc",
+ "sparkles-backup",
+ "sparkles-client",
+ "sparkles-embed",
+ "sparkles-fmt",
+ "sparkles-graphql",
+ "sparkles-lsp",
+ "sparkles-memory-import",
+ "sparkles-modelstore",
+ "sparkles-openapi",
+ "sparkles-reasoner",
+ "sparkles-shacl",
+ "sparkles-shex",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "sparkles-schema"
 version = "0.1.0"
 dependencies = [
@@ -6134,7 +6299,6 @@ dependencies = [
 name = "sparkles-server"
 version = "0.1.0"
 dependencies = [
- "aho-corasick",
  "anyhow",
  "arc-swap",
  "argon2",
@@ -6148,16 +6312,12 @@ dependencies = [
  "flate2",
  "form_urlencoded",
  "futures-util",
- "getrandom 0.4.3",
  "http-body",
  "http-body-util",
  "httpdate",
- "ignore",
  "ipnet",
  "jsonwebtoken",
  "libc",
- "lsp-server",
- "lsp-types",
  "mime_guess",
  "opentelemetry",
  "opentelemetry-appender-tracing",
@@ -6168,14 +6328,11 @@ dependencies = [
  "oxrdf",
  "oxrdfio",
  "parking_lot",
- "pdf-inspector",
  "percent-encoding",
  "quick-xml 0.37.5",
- "quick_cache",
  "rayon",
  "regex",
  "reqwest",
- "rmcp",
  "rpassword",
  "rust-embed",
  "rustls",
@@ -6184,7 +6341,6 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
- "similar",
  "sparesults",
  "spargebra",
  "sparkles",
@@ -6194,17 +6350,18 @@ dependencies = [
  "sparkles-embed",
  "sparkles-fmt",
  "sparkles-graphql",
- "sparkles-memory-import",
+ "sparkles-lsp",
+ "sparkles-mcp",
  "sparkles-modelstore",
  "sparkles-office",
+ "sparkles-openapi",
  "sparkles-reasoner",
+ "sparkles-runtime",
  "sparkles-shacl",
  "sparkles-shex",
- "subtle",
  "tempfile",
  "tokio",
  "tokio-rustls",
- "tokio-util",
  "toml",
  "tower",
  "tower-http 0.7.1",

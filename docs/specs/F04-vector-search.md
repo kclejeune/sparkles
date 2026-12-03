@@ -823,7 +823,7 @@ GRAPH ex:g2 { ex:a ex:emb "[1, 0, 0]"^^spk:vector . }
     - `sparql/exec.rs`, `sparql/ctx.rs` (cancellation, dataset), `sparql/cache.rs`,
       `sparql/table.rs`.
   - `crates/sparkles/src/dataset.rs`.
-  - `crates/sparkles-server/src/{http.rs,state.rs,main.rs}` and both `Cargo.toml` files.
+  - `crates/sparkles-runtime/src/{http.rs,state.rs}`, `crates/sparkles-server/src/main.rs` and both `Cargo.toml` files.
   - `ui/src/routes/*`, `ui/src/lib/api.ts`, `ui/mock/`.
 - **spargebra 0.4.7 source** (MIT OR Apache-2.0), `spargebra-0.4.7/src/parser.rs` in the
   published crate: the `Collection` rule, which expands `rdf:first`/`rdf:rest` with fresh

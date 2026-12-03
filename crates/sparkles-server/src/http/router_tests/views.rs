@@ -378,12 +378,20 @@ fn no_route_constructs_internal_access() {
             }
         }
     }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let runtime_src = crates_dir.join("sparkles-runtime/src");
+    let mcp_src = crates_dir.join("sparkles-mcp/src");
     let mut files = Vec::new();
-    for sub in ["http", "mcp", "auth"] {
-        walk(&root.join(sub), &mut files);
+    for dir in [
+        runtime_src.join("http"),
+        runtime_src.join("auth"),
+        mcp_src.join("mcp"),
+    ] {
+        walk(&dir, &mut files);
     }
-    files.push(root.join("http.rs"));
+    files.push(runtime_src.join("http.rs"));
     for f in files {
         if f.components().any(|c| c.as_os_str() == "router_tests") {
             continue;

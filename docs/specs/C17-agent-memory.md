@@ -1123,7 +1123,7 @@ commit 41.
   robust approximate nearest neighbor search using Hierarchical Navigable Small World
   graphs" (IEEE TPAMI, 2020). Damerau, "A technique for computer detection and correction
   of spelling errors" (CACM, 1964).
-- The Sparkles code, in particular the MCP server in `crates/sparkles-server/src/mcp/`,
+- The Sparkles code, in particular the MCP server in `crates/sparkles-mcp/src/mcp/`,
   and the specs C02, C10, C11, C12, C12b, C13, C15, C16, F03, F04, F06, F08 and F09.
 
 ## Provenance
@@ -1389,7 +1389,7 @@ endpoint, and the Graph Store endpoints are `gsp-r` and `gsp-rw`.
 
 **Item 57: scratch-branch expiry as a dataset setting, and expiry under stdio.** Expiry
 of idle scratch branches was the `serve` flag `--mcp-scratch-branch-ttl`, read in
-`crates/sparkles-server/src/mcp/http.rs` and run by the background task of
+`crates/sparkles-mcp/src/mcp/http.rs` and run by the background task of
 `mcp/branches.rs`, which counts deletions in
 `sparkles_mcp_scratch_branches_expired_total`. The dataset setting of decision 4 (§13)
 and expiry under `sparkles mcp` over stdio were built for item 57, as the delivery
@@ -1423,7 +1423,7 @@ left, as the second delivery record below describes.
 [C19](C19-layered-settings.md) with no code of its own. The spec's top-level
 `scratchBranches` object is a member of the memory kind because the memory kind already
 holds the other settings of agent memory, as `retention` and `review` do.
-`MemorySettings::scratch_branches` in `crates/sparkles-server/src/assist.rs` validates
+`MemorySettings::scratch_branches` in `crates/sparkles-runtime/src/assist.rs` validates
 it with the rest of the kind, and the OpenAPI document describes it under
 `MemorySettings`.
 

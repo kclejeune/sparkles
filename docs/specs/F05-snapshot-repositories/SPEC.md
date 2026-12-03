@@ -1120,13 +1120,13 @@ directory.
   `restore` origin. `DatasetFile` gains an optional `restoredFrom`.
 * `crates/sparkles-core/src/check.rs`: no change. Restore calls `check::check` and treats
   `Status::Warning` as success. It warns on a missing text index, which the open rebuilds.
-* `crates/sparkles-server/src/state.rs`: tasks (above), a `restoring` state on `Dataset`
+* `crates/sparkles-runtime/src/state.rs`: tasks (above), a `restoring` state on `Dataset`
   (an `AtomicBool` that `dataset()` checks, answering 503), and startup recovery of
   `.restore-*`/`.replaced-*`.
-* `crates/sparkles-server/src/http.rs`: the new routes (§2.5) and
+* `crates/sparkles-runtime/src/http.rs`: the new routes (§2.5) and
   `DELETE /$/tasks/{id}`.
-* `crates/sparkles-server/src/auth/routes.rs` (C09): `ROUTES` entries and needs.
-* `crates/sparkles-server/src/obs.rs`: metrics, and `route_op` → `admin`.
+* `crates/sparkles-runtime/src/auth/routes.rs` (C09): `ROUTES` entries and needs.
+* `crates/sparkles-runtime/src/obs.rs`: metrics, and `route_op` → `admin`.
 * `crates/sparkles-server/src/main.rs`: the `Repo` and `Backup` subcommand groups, with
   the legacy `backup` form kept, and `serve --backup-config` and `--backup-max-tasks`.
 * `ui/`: §6. `docs/API.md`: a "Backup repositories" section. `README.md`: a status row
@@ -1694,14 +1694,14 @@ service. Open question 7 covers an in-process emulator instead.
     origins;
   * `crates/sparkles-core/src/store.rs` `open_text`: the full-text index is opened or rebuilt
     at open;
-  * `crates/sparkles-server/src/http.rs`: the router (including `/$/snapshots`,
+  * `crates/sparkles-runtime/src/http.rs`: the router (including `/$/snapshots`,
     `/$/history`, `/$/backup`), `backup`, `clone_dataset`;
-  * `crates/sparkles-server/src/state.rs`: `Task`, `AppState`, `start_task_as`,
+  * `crates/sparkles-runtime/src/state.rs`: `Task`, `AppState`, `start_task_as`,
     `TaskHandle`, `reserve`/`adopt`, the registry `config.json`, `write_file_atomic`;
-  * `crates/sparkles-server/src/clone.rs` (header), `otel.rs` (`task_span`), `obs.rs`
+  * `crates/sparkles-runtime/src/clone.rs` (header), `otel.rs` (`task_span`), `obs.rs`
     (metric names);
   * `crates/sparkles-server/src/main.rs`: the `Cmd` enum and `serve` flags;
-  * in the access-control work, then in progress: `crates/sparkles-server/src/auth/routes.rs`
+  * in the access-control work, then in progress: `crates/sparkles-runtime/src/auth/routes.rs`
     (`Need`, `ROUTES`) and `crates/sparkles-server/Cargo.toml` (`toml`, `aws-lc-rs`,
     features);
   * `ui/src` route and component listing;

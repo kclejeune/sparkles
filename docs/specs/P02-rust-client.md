@@ -432,7 +432,7 @@ code.
   for `QueryResults` and streaming solutions.
 - The documentation of progenitor (MPL-2.0) and openapi-generator (Apache-2.0), for §2.
 - The docs.rs documentation of reqwest, tokio, tokio-util, sparesults and oxrdfio.
-- The Sparkles code (`crates/sparkles-server/src/remote/`, `src/tools/endpoint.rs`) and
+- The Sparkles code (`crates/sparkles-runtime/src/remote/`, `src/tools/endpoint.rs`) and
   `docs/API.md`.
 
 ## Provenance

@@ -13,9 +13,20 @@
 
 use std::sync::Arc;
 
+use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::get;
+
+/// Routes for the web UI (`/`, `/ui`, `/ui/`, `/ui/{*path}`).
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/", get(|| async { Redirect::temporary("/ui/") }))
+        .route("/ui", get(|| async { Redirect::temporary("/ui/") }))
+        .route("/ui/", get(serve_index))
+        .route("/ui/{*path}", get(serve))
+}
 
 use crate::state::AppState;
 
@@ -384,5 +395,87 @@ mod tests {
         assert!(!accepts(&h("*, br;q=0"), "br"));
         assert!(!accepts(&h("gzip"), "br"));
         assert!(!accepts(&HeaderMap::new(), "gzip"));
+    }
+
+    #[tokio::test]
+    async fn ui_assets_are_served_precompressed() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use sparkles::codec::Codec;
+        use sparkles::store::StoreOptions;
+        use std::io::Read;
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        let Some(path) = precompressed_asset() else {
+            // the UI build is not embedded in this build
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+        );
+        let app = crate::http::router(st);
+        let uri = format!("/ui/{path}");
+        let send = |enc: Option<&str>| {
+            let app = app.clone();
+            let uri = uri.clone();
+            let enc = enc.map(str::to_owned);
+            async move {
+                let mut b = Request::get(&uri);
+                if let Some(e) = enc {
+                    b = b.header(header::ACCEPT_ENCODING, e);
+                }
+                let res = app.oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+                let status = res.status();
+                let headers = res.headers().clone();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec();
+                let decoded = {
+                    let codec = headers
+                        .get("content-encoding")
+                        .map(|v| Codec::from_content_encoding(v.to_str().unwrap()).unwrap())
+                        .unwrap_or_default();
+                    let mut out = Vec::new();
+                    codec
+                        .reader(&body[..], None)
+                        .unwrap()
+                        .read_to_end(&mut out)
+                        .unwrap();
+                    out
+                };
+                (status, headers, body, decoded)
+            }
+        };
+        let (status, headers, plain_body, _) = send(None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("content-encoding").is_none());
+        assert_eq!(
+            headers.get("vary").and_then(|v| v.to_str().ok()),
+            Some("accept-encoding")
+        );
+        let (_, br_headers, br_body, br_decoded) = send(Some("gzip, br")).await;
+        // the prebuilt brotli file, not compressed again
+        assert_eq!(
+            br_headers
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("br")
+        );
+        assert!(br_body.len() < plain_body.len());
+        assert_eq!(br_decoded, plain_body);
+        let (_, gz_headers, _, gz_decoded) = send(Some("gzip, br;q=0")).await;
+        assert_eq!(
+            gz_headers
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(gz_decoded, plain_body);
+        // zstd only: the response layer compresses the identity file
+        let (_, _, _, z_decoded) = send(Some("zstd")).await;
+        assert_eq!(z_decoded, plain_body);
     }
 }

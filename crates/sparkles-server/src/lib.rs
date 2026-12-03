@@ -5,114 +5,96 @@
 //! validate|parse`).
 
 mod algo_cmd;
-mod alloc;
-#[cfg(feature = "mcp")]
-mod ask;
-mod assist;
-mod assistant;
-mod audit;
-mod auth;
 #[cfg(feature = "backup")]
-mod backup;
+mod backup_cmd;
 mod branch_cmd;
 mod check_cmd;
 mod cli_docs;
 mod cli_target;
 mod cli_update;
-mod clone;
-mod compaction;
 mod compaction_cmd;
-mod compress;
 mod config_cmd;
-mod config_watch;
-mod cpus;
 mod csv_cmd;
 mod dataset_cmd;
 mod describe_cmd;
 mod dump_cmd;
-mod evidence;
-#[cfg(feature = "mcp")]
-mod explain;
-mod exposure;
-#[cfg(feature = "fmt")]
-mod fmt;
-mod fuseki_config;
-mod geo;
 mod geo_index_cmd;
 mod git_cmd;
-mod git_sync;
-mod governance;
-#[cfg(feature = "graphql")]
-mod graphql;
-mod graphrag;
-mod http;
 mod index_cmd;
-#[cfg(feature = "mcp")]
-mod ingest;
-mod jobs;
-#[cfg(feature = "fmt")]
-mod lsp;
 mod map_cmd;
-#[cfg(feature = "mcp")]
-mod mcp;
-#[cfg(feature = "memory")]
-mod memory_cmd;
 mod migrate_cmd;
-mod model_store;
-mod views_cmd;
-// the pipeline that uses most of the model clients (`ask`) needs the `mcp` feature
-mod linked_data;
-#[cfg_attr(not(feature = "mcp"), allow(dead_code, unused_imports))]
-mod models;
 mod models_cmd;
-mod notify;
 mod notify_cmd;
-mod obs;
 #[cfg(feature = "ontology")]
 mod ontology_chain;
 #[cfg(feature = "ontology")]
 mod ontology_cmd;
 mod openapi;
-mod otel;
-mod outbound;
 mod patch_cmd;
 #[cfg(feature = "auth")]
 mod ping_cmd;
-mod prewarm;
-mod projection;
 mod queries_cmd;
 mod quota_cmd;
-mod ratelimit;
-mod rdfs;
-mod reasoning;
 #[cfg(feature = "auth")]
-mod remote;
-pub mod replication;
-mod resources;
+mod resources_cmd;
 mod secrets_cmd;
-mod server_memory;
-mod settings;
 mod settings_cmd;
-#[cfg(feature = "shacl")]
-mod shacl;
 mod shex_cmd;
-mod shutdown;
-mod startup;
-mod state;
 #[cfg(feature = "text-cjk-dict")]
 mod text_dict_cmd;
-#[cfg(feature = "tls")]
-mod tls;
 mod tools;
 mod ui;
 #[cfg(any(feature = "shacl", feature = "shex"))]
 mod validation_cmd;
-mod validation_common;
-mod vector;
 mod vector_cmd;
-mod warm;
-mod watches;
-mod write_validation;
+mod views_cmd;
+
+#[cfg(feature = "fmt")]
+use sparkles_lsp::{fmt, lsp};
+#[cfg(feature = "memory")]
+use sparkles_mcp::memory_cmd;
+#[cfg(feature = "mcp")]
+use sparkles_mcp::{ask, graphrag, ingest, mcp};
+#[cfg(feature = "backup")]
+use sparkles_runtime::backup;
+#[cfg(feature = "graphql")]
+use sparkles_runtime::graphql;
+#[cfg(all(test, not(feature = "mcp"), feature = "auth"))]
+use sparkles_runtime::graphrag;
+#[cfg(feature = "auth")]
+use sparkles_runtime::remote;
+pub use sparkles_runtime::replication;
+#[cfg(feature = "shacl")]
+use sparkles_runtime::shacl;
+#[cfg(feature = "tls")]
+use sparkles_runtime::tls;
+#[cfg(feature = "shex")]
+use sparkles_runtime::validation_common;
+use sparkles_runtime::{
+    THREAD_STACK, alloc, assistant, audit, auth, clone, compaction, compress, config_watch, cpus,
+    exposure, fuseki_config, geo, git_sync, governance, jobs, model_store, models, notify, obs,
+    otel, outbound, parse_duration_ms, prewarm, ratelimit, rdfs, reasoning, resources,
+    server_memory, settings, shutdown, startup, state, vector, warm, watches, write_validation,
+};
+#[cfg(all(test, feature = "auth"))]
+use sparkles_runtime::{evidence, projection};
+
+mod http {
+    pub use sparkles_runtime::http::*;
+
+    /// Full HTTP router with web UI and (when enabled) MCP/Ask/Explain/Ingest/GraphRAG routes.
+    pub fn router(state: std::sync::Arc<crate::state::AppState>) -> axum::Router {
+        #[cfg(feature = "mcp")]
+        sparkles_mcp::install_hooks(&state);
+        let extra = sparkles_runtime::http::ExtraRoutes::new(crate::ui::routes());
+        #[cfg(feature = "mcp")]
+        let extra = extra.merge(sparkles_mcp::routes(&state));
+        sparkles_runtime::http::router_with_extra(state, extra)
+    }
+
+    #[cfg(test)]
+    mod router_tests;
+}
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -510,18 +492,6 @@ enum SnapshotCmd {
         #[arg(long, conflicts_with_all = ["keep_commits", "keep_age"])]
         off: bool,
     },
-}
-
-/// `90s`, `30m`, `12h`, `7d`, `2w` (see [`sparkles::duration::parse_duration`]), or
-/// plain seconds, to milliseconds.
-pub(crate) fn parse_duration_ms(s: &str) -> Result<u64> {
-    let d = match s.trim().parse::<u64>() {
-        Ok(secs) => secs.checked_mul(1000),
-        Err(_) => {
-            sparkles::duration::parse_duration(s).and_then(|d| u64::try_from(d.as_millis()).ok())
-        }
-    };
-    d.with_context(|| format!("invalid duration {s:?}: use ms, s, m, h, d or w"))
 }
 
 fn snapshot_cmd(cmd: SnapshotCmd, opts: StoreOptions) -> Result<()> {
@@ -2217,7 +2187,7 @@ enum Cmd {
     },
     /// Browse, register and load checksum-pinned catalog sources on a running server
     #[cfg(feature = "auth")]
-    Source(resources::cli::SourceArgs),
+    Source(resources_cmd::SourceArgs),
     /// Show or change a dataset's automatic compaction settings, on a local database or
     /// on a server
     Compaction(compaction_cmd::CompactionArgs),
@@ -2293,13 +2263,13 @@ enum Cmd {
         license: resources::export::LocalArgs,
         #[cfg(feature = "backup")]
         #[command(subcommand)]
-        cmd: Option<backup::cli::BackupCmd>,
+        cmd: Option<backup_cmd::BackupCmd>,
     },
     /// Backup repositories: add, list, show, test, verify, remove, gc, locks
     #[cfg(feature = "backup")]
     Repo {
         #[command(subcommand)]
-        cmd: backup::cli::RepoCmd,
+        cmd: backup_cmd::RepoCmd,
     },
     /// Manage dataset replication: status, promote, demote, pause, resume, reseed, follow
     Replication(replication::cli::ReplicationCmd),
@@ -2599,11 +2569,24 @@ fn report_index_overrides(
     }
 }
 
+fn cache_flags(cli: &Cli) -> server_memory::CacheFlags {
+    server_memory::CacheFlags {
+        memory_profile: cli.memory_profile,
+        cache_mb: cli.cache_mb,
+        result_cache_mb: cli.result_cache_mb,
+        service_cache_mb: cli.service_cache_mb,
+        history_cache_mb: cli.history_cache_mb,
+        #[cfg(feature = "reasoning")]
+        derived_table_cache_mb: cli.derived_table_cache_mb,
+    }
+}
+
 fn store_opts(cli: &Cli) -> StoreOptions {
+    let flags = cache_flags(cli);
     #[cfg(feature = "reasoning")]
-    sparkles_reasoner::tables::set_capacity(server_memory::derived_table_cache_bytes(cli));
+    sparkles_reasoner::tables::set_capacity(server_memory::derived_table_cache_bytes(&flags));
     sparkles::vector::set_budget(cli.vector_memory_mb << 20);
-    let sizes = server_memory::cache_sizes(cli);
+    let sizes = server_memory::cache_sizes(&flags);
     sparkles::algo::pool::configure(cli.algo_threads, cli.algo_max_threads_per_call);
     sparkles::algo::cache::set_limit(cli.algo_cache_mb << 20);
     sparkles::algo::pool::set_exact_betweenness_max(cli.algo_exact_betweenness_max);
@@ -2789,13 +2772,6 @@ fn print_log(
     }
     Ok(())
 }
-
-/// The stack of the threads that parse and run requests (the async runtime's workers and
-/// blocking pool, the validation and formatting pools): 8 MiB, as a process's main thread
-/// has, rather than the 2 MiB tokio and rayon give theirs. The SPARQL parser takes up to
-/// about 1.5 MiB at the deepest nesting it accepts; the planner and the evaluator size
-/// their own stack (`sparkles::sparql::depth::with_stack`).
-pub(crate) const THREAD_STACK: usize = 8 << 20;
 
 /// Run the `sparkles` CLI and server entrypoint.
 ///
@@ -3035,7 +3011,7 @@ fn run() -> Result<ExitCode> {
         || matches!(
             &cli.cmd,
             Cmd::Backup {
-                cmd: Some(backup::cli::BackupCmd::Create { .. }),
+                cmd: Some(backup_cmd::BackupCmd::Create { .. }),
                 ..
             }
         );
@@ -3125,8 +3101,9 @@ fn run_command(
     #[cfg(feature = "auth")] remote_query_flags: cli_target::RemoteQueryFlags,
 ) -> Result<()> {
     let cli_memory_profile = cli.memory_profile;
-    let cli_cache_sizes = server_memory::cache_sizes(&cli);
-    let cli_derived_table_cache_bytes = server_memory::derived_table_cache_bytes(&cli);
+    let flags = cache_flags(&cli);
+    let cli_cache_sizes = server_memory::cache_sizes(&flags);
+    let cli_derived_table_cache_bytes = server_memory::derived_table_cache_bytes(&flags);
     let no_validate = cli.no_validate;
     match cli.cmd {
         Cmd::Serve {
@@ -3500,7 +3477,7 @@ fn run_command(
             settings::server::start(&mut st, settings.as_deref(), &models)?;
             #[cfg(feature = "mcp")]
             {
-                st.ingest = ingest::Runtime::new(&ingest);
+                ingest::set_runtime(&mut st, ingest::Runtime::new(&ingest));
             }
             Arc::get_mut(&mut st.asks)
                 .expect("unique asks during startup")
@@ -3574,7 +3551,7 @@ fn run_command(
             // after the limits: MCP calls stay within them
             #[cfg(feature = "mcp")]
             {
-                st.mcp = mcp.conf(&st)?.map(Arc::new);
+                mcp::http::set_conf(&st, mcp.conf(&st)?.map(Arc::new))?;
             }
             if let Some(max) = st.limits.max_timeout
                 && (st.default_timeout > max || st.limits.update_timeout.is_some_and(|u| u > max))
@@ -4003,7 +3980,7 @@ fn run_command(
                     startup::begin_shutdown(&st2, &stop_opening);
                     // open MCP streams would hold the shutdown up
                     #[cfg(feature = "mcp")]
-                    if let Some(m) = &st2.mcp {
+                    if let Some(m) = mcp::http::conf(&st2) {
                         m.shutdown.cancel();
                     }
                     tracing::info!(target: "sparkles", "shutting down: finishing requests in flight (up to {grace:?})");
@@ -4113,7 +4090,7 @@ fn run_command(
         #[cfg(feature = "fmt")]
         Cmd::Lint(args) => fmt::lint::run(args),
         #[cfg(feature = "fmt")]
-        Cmd::Lsp(args) => lsp::run(args),
+        Cmd::Lsp(args) => lsp::run(args, sparkles::io::well_known_prefixes),
         Cmd::Openapi { format } => openapi::print(format),
         Cmd::Completions(args) => {
             cli_docs::completions(args, <Cli as clap::CommandFactory>::command())
@@ -4688,7 +4665,7 @@ fn run_command(
         Cmd::TextDict(args) => text_dict_cmd::run(args),
         Cmd::Dataset { cmd } => dataset_cmd::run(cmd, opts),
         #[cfg(feature = "auth")]
-        Cmd::Source(args) => resources::cli::run(args),
+        Cmd::Source(args) => resources_cmd::run(args),
         Cmd::Compaction(args) => compaction_cmd::run(args, opts),
         Cmd::Views(args) => views_cmd::run(args, opts),
         #[cfg(feature = "auth")]
@@ -4749,10 +4726,10 @@ fn run_command(
             Ok(())
         }
         #[cfg(feature = "backup")]
-        Cmd::Repo { cmd } => backup::cli::run_repo(cmd),
+        Cmd::Repo { cmd } => backup_cmd::run_repo(cmd),
         Cmd::Replication(cmd) => replication::cli::run(cmd),
         #[cfg(feature = "backup")]
-        Cmd::Backup { cmd: Some(cmd), .. } => backup::cli::run_backup(cmd, opts),
+        Cmd::Backup { cmd: Some(cmd), .. } => backup_cmd::run_backup(cmd, opts),
         Cmd::Backup {
             loc,
             out,
@@ -7043,5 +7020,92 @@ mod stream_timeout_config_tests {
             parse_stream_timeout("0.25").unwrap(),
             Duration::from_millis(250)
         );
+    }
+}
+
+#[cfg(test)]
+mod server_memory_cli_tests {
+    use super::*;
+    use clap::Parser;
+    use sparkles::store::caches::CacheSizes;
+
+    fn sizes(args: &[&str]) -> CacheSizes {
+        let mut v = vec!["sparkles"];
+        v.extend_from_slice(args);
+        v.push("serve");
+        server_memory::cache_sizes(&cache_flags(&Cli::try_parse_from(v).unwrap()))
+    }
+
+    #[test]
+    fn profiles_set_defaults_and_flags_override_them() {
+        // the complete CLI parser needs the stack of the server's workers
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(|| {
+                assert_eq!(sizes(&[]), CacheSizes::default());
+                assert_eq!(sizes(&["--memory-profile", "small"]), CacheSizes::small());
+                let s = sizes(&["--memory-profile", "small", "--cache-mb", "512"]);
+                assert_eq!(s.blocks, 512 << 20);
+                assert_eq!(s.results, CacheSizes::small().results);
+                assert_eq!(sizes(&["--result-cache-mb", "0"]).results, 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn derived_table_cache_flag_preserves_defaults_and_rejects_overflow() {
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(|| {
+                for profile in ["default", "small"] {
+                    let cli =
+                        Cli::try_parse_from(["sparkles", "--memory-profile", profile, "serve"])
+                            .unwrap();
+                    assert_eq!(
+                        server_memory::derived_table_cache_bytes(&cache_flags(&cli)),
+                        sparkles_reasoner::tables::DEFAULT_CAPACITY
+                    );
+                }
+                let cli =
+                    Cli::try_parse_from(["sparkles", "serve", "--derived-table-cache-mb", "0"])
+                        .unwrap();
+                assert_eq!(
+                    server_memory::derived_table_cache_bytes(&cache_flags(&cli)),
+                    0
+                );
+                let maximum = (u64::MAX >> 20).to_string();
+                let cli = Cli::try_parse_from([
+                    "sparkles",
+                    "serve",
+                    "--derived-table-cache-mb",
+                    maximum.as_str(),
+                ])
+                .unwrap();
+                assert_eq!(
+                    server_memory::derived_table_cache_bytes(&cache_flags(&cli)),
+                    (u64::MAX >> 20) << 20
+                );
+                for bad in [
+                    "-1".to_string(),
+                    "not-a-size".to_string(),
+                    ((u64::MAX >> 20) + 1).to_string(),
+                ] {
+                    assert!(
+                        Cli::try_parse_from([
+                            "sparkles",
+                            "serve",
+                            "--derived-table-cache-mb",
+                            bad.as_str()
+                        ])
+                        .is_err()
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

@@ -1,0 +1,10 @@
+[package]
+name = "sparkles-openapi"
+description = "OpenAPI 3.1 specification builder, schemas, and YAML emitter for Sparkles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+http = "1"
+serde_json.workspace = true

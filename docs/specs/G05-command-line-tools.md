@@ -457,7 +457,7 @@ SPARQL `LOAD`, and Jena's syntaxes loaded without a temporary N-Quads copy.**
   * `sparkles load` does the same in `jena_to_nquads` (`crates/sparkles-server/src/
     csv_cmd.rs`), with temporary files named `sparkles-load-*.nq`.
   * The server's uploads and Graph Store bodies go through `transcode_body`
-    (`crates/sparkles-server/src/http.rs`), which writes the N-Quads in memory and spills
+    (`crates/sparkles-runtime/src/http.rs`), which writes the N-Quads in memory and spills
     to a `sparkles-transcode-` or `sparkles-body-` temporary file past `SPOOL_AFTER`.
   * The Python bindings transcode on a thread through a pipe for `parse`, and spool to a
     temporary file for `Dataset.load` (`crates/sparkles-py/src/io.rs`).

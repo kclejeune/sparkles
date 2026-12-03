@@ -1560,7 +1560,7 @@ list gets updated too, since QLever's libspatialjoin is likely faster on huge se
     * `sparql/textpf.rs` (`take_calls`), `sparql/expr.rs` (`is_extension`, `extension`),
       `sparql/exec.rs` (dispatch, custom aggregates), `sparql/cache.rs`, `sparql/ctx.rs`
       (`Ctx`, `Optimizations`), `sparql/keyfilter.rs`, `error.rs`;
-  * `crates/sparkles-server/src/{main.rs,http.rs}`: `text-index` CLI and `/$/text` routes;
+  * `crates/sparkles-server/src/main.rs` and `crates/sparkles-runtime/src/http.rs`: `text-index` CLI and `/$/text` routes;
   * `crates/sparkles-reasoner/src/lib.rs` (profiles);
   * `ui/package.json`, `ui/src/routes`, `ui/src/lib`; `scripts/` (`bench.sh`, `gen-data.py`,
     `third-party-licenses.py`).

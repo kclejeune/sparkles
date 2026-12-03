@@ -1451,7 +1451,7 @@ dataset page's Backups panel says that the other branch is not backed up.
   - `crates/sparkles-core/src/commit.rs`: `CommitKind` and `ForkedFrom`;
   - `crates/sparkles-core/src/store/quota.rs`, and the storage quota and diff sections of
     `docs/API.md`;
-  - `crates/sparkles-server/src/state.rs`: `valid_name`.
+  - `crates/sparkles-runtime/src/state.rs`: `valid_name`.
 - **Fetched:**
   - Dolt, "Merges" in the SQL reference,
     https://www.dolthub.com/docs/sql-reference/version-control/merges: cell-level data

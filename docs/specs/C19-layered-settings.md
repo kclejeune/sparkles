@@ -1004,7 +1004,7 @@ These points settle what the addendum left open.
 * **What exists today.** The Phase 4 note above that runtime keys "stay unencrypted in
   `<dataDir>/secrets` until F11" is out of date. `serve --secrets-key SOURCE` (with
   `file:`, `env:`, `credential:` or `command:` sources) seals each runtime value
-  (`crates/sparkles-server/src/settings/secrets.rs`, `Sealing`), using
+  (`crates/sparkles-runtime/src/settings/secrets.rs`, `Sealing`), using
   `sparkles_backup::crypto::SecretSealer`, which binds the secret's name to its
   ciphertext. At start, `Sealing::prepare` opens every stored value, seals plaintext
   values in place when a key is given, and stops the start when a sealed value does not
@@ -1155,7 +1155,7 @@ patterns, is in
 [C18's follow-ups](C18-natural-language-questions-and-ingest/OUTCOME.md#roadmap-follow-ups-2026-10-12).
 
 * **What exists today.** §8.1's rule lives in the CLI only: `enable_ingest` in
-  `crates/sparkles-server/src/memory_cmd/ops.rs` reads `/$/settings/{ds}/assistant`,
+  `crates/sparkles-mcp/src/memory_cmd/ops.rs` reads `/$/settings/{ds}/assistant`,
   patches `enabled`, `ingest` and `send = "documents"` (`ingest_fields`) where their
   source is `default`, and retries on a `412`. The Settings tab of Phase 4 shows the same
   three fields separately (`ASSISTANT_FIELDS` in `ui/src/lib/settings-fields.ts`, with
@@ -1164,7 +1164,7 @@ patterns, is in
 * **What is missing.** The UI's ingestion controls do not do it.
   `ui/src/lib/components/IngestPanel.svelte`, the dataset page's "Ingest a document"
   section, is shown whenever the ingest routes answer, whether or not ingestion is on.
-  When it is off, `extract_pairs` in `crates/sparkles-server/src/ingest/pipeline.rs`
+  When it is off, `extract_pairs` in `crates/sparkles-mcp/src/ingest/pipeline.rs`
   returns no provider and the pipeline sets `extract` to false, so the upload registers
   the document as a source and extracts no facts, and the panel does not say why.
   `IngestSettings.svelte` on the memory page edits `keepText` and the profiles and

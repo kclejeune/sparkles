@@ -208,6 +208,53 @@ async fn metadata_is_404_unless_the_endpoint_is_a_protected_resource() {
     assert!(!h.contains("resource_metadata"), "{h}");
 }
 
+/// OAuth discovery derives from the router composition serving the request rather than
+/// shared `AppState`: a core-only runtime router (`sparkles_runtime::http::router`) must
+/// answer `404` on both metadata paths even when the same `AppState` has a bound `HttpConf`
+/// and a composed MCP router (`s.app`) serving `/$/mcp`.
+#[tokio::test]
+async fn core_only_router_does_not_advertise_mcp_on_shared_state() {
+    let (s, m) = server(Some(vec![]), true).await;
+    // Build a core-only router sharing the exact same AppState after the composed router
+    // has bound and sealed MCP on `s.state`.
+    let core_only = sparkles_runtime::http::router(s.state.clone());
+
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/$/mcp",
+    ] {
+        let r = get_as(&core_only, path, None).await;
+        assert_eq!(
+            r.status,
+            StatusCode::NOT_FOUND,
+            "core-only router must not advertise MCP on {path}: {}",
+            r.text()
+        );
+
+        let r = get_as(&s.app, path, None).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "composed router must still advertise MCP on {path}: {}",
+            r.text()
+        );
+        let j = r.json();
+        assert_eq!(j["resource"], RESOURCE);
+        assert_eq!(j["authorization_servers"], json!([m.issuer]));
+    }
+
+    // Unauthenticated `/$/mcp` on the core-only router must not advertise resource_metadata,
+    // and an authenticated admin request confirms the route is absent (`404`).
+    let unauth = get_as(&core_only, "/$/mcp", None).await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "{}", unauth.text());
+    let challenge = unauth.all("www-authenticate").join(" | ");
+    assert!(!challenge.contains("resource_metadata"), "{challenge}");
+
+    let admin_hdr = b("alice");
+    let absent = get_as(&core_only, "/$/mcp", Some(&admin_hdr)).await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND, "{}", absent.text());
+}
+
 /// The `401`s of `/$/mcp` name the metadata: with no token (and the scope to ask for
 /// first), and with an invalid or expired one. Other routes' `401`s do not.
 #[tokio::test]

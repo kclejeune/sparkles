@@ -924,7 +924,7 @@ Record the decision in `PROVENANCE.md`.
 
 ### 5.2 Modules
 
-The code lives in `crates/sparkles-server/src/mcp/`, behind a new default-on feature
+The code lives in `crates/sparkles-mcp/src/mcp/`, behind a new default-on feature
 `mcp` (`mcp = ["dep:rmcp"]`):
 
 | file | content |
@@ -1438,7 +1438,7 @@ If day 2 slips, `explain_query` warnings beyond `unknown-term` move to Phase 2.
   - `crates/sparkles-core/src/{error.rs,store.rs,commit.rs,index.rs,vector/mod.rs}`: `Error`,
     `Budget`, `Snapshot::commit`, the lock, generation unlinking, `CommitInfo`, `Perm`,
     vector constants;
-  - `crates/sparkles-server/src/{http.rs,http/schema.rs,main.rs,state.rs}` and
+  - `crates/sparkles-runtime/src/{http.rs,http/schema.rs,state.rs}`, `crates/sparkles-server/src/main.rs` and
     `Cargo.toml`: routes, error mapping, `query_options`, commits handlers, schema
     cache and cursor, CLI, `AppState`/`Dataset`, features;
   - `docs/API.md` and `README.md` (the auth note);
@@ -1697,7 +1697,7 @@ notifications (deviations 1 and 3 of Phase 3). MCP has no measurements in
 ### OAuth for the MCP endpoint (item 67, 2026-10-24)
 
 `/$/mcp` became an OAuth 2.1 protected resource under the MCP authorization spec, which
-closes deviation 3 of Phase 2. The code is in `crates/sparkles-server/src/auth/oauth.rs`,
+closes deviation 3 of Phase 2. The code is in `crates/sparkles-runtime/src/auth/oauth.rs`,
 the audience check in `auth/oidc.rs`, the challenges in `auth/routes.rs` and the check
 of each message in `mcp/http.rs`.
 
@@ -1783,7 +1783,7 @@ without Sparkles scopes, a per-dataset scope used on another dataset, and
 
 `search_semantic` embeds the text of a question and runs hybrid search, so an agent no
 longer has to write `spk:hybridSearch` by hand or supply a vector to `similar_entities`.
-The code is in `crates/sparkles-server/src/mcp/semantic.rs`.
+The code is in `crates/sparkles-mcp/src/mcp/semantic.rs`.
 
 * The tool takes `query`, an optional embedding `predicate`, `limit` (10, at most 100),
   `withLabels` and the common snapshot and reasoning arguments. Without `predicate` it
@@ -1837,7 +1837,7 @@ The code is in `crates/sparkles-server/src/mcp/semantic.rs`.
   gains `mcp_method`, `mcp_tool` and `mcp_error_code` on lines for `/$/mcp`, and the
   stdio server writes the same fields to its log.
 * **Load enablement.** `sparql_update` refuses `LOAD` with `load-disabled`
-  (`crates/sparkles-server/src/mcp/update.rs`). `serve --mcp-allow-load` (and
+  (`crates/sparkles-mcp/src/mcp/update.rs`). `serve --mcp-allow-load` (and
   `sparkles mcp --allow-load`) lets the tool run `LOAD`, still under the outbound
   policy and its budgets, the caller's `update` grant, the guard of C10 and `dryRun`.
   It is off by default because a `LOAD` makes the server fetch a URL an agent chose.

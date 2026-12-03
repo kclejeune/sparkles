@@ -609,10 +609,22 @@ async fn metrics_report_group_commit_on_by_default_and_off_when_asked() {
         assert_eq!(other.store.groups_commits(), other_opts.group_commit);
         assert!(!mem.store.groups_commits());
         let app = router(state.clone());
-        let (metrics, _) = super::branches::get(&app, "/$/metrics?format=json").await;
+        let metrics = send(
+            &app,
+            Request::get("/$/metrics?format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
         let metrics = metrics.json();
         for (name, on) in expected {
-            let (stats, _) = super::branches::get(&app, &format!("/$/stats/{name}")).await;
+            let stats = send(
+                &app,
+                Request::get(format!("/$/stats/{name}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
             assert_eq!(
                 stats.json()["groupCommit"],
                 serde_json::json!(on),

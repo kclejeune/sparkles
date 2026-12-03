@@ -162,11 +162,11 @@
           keyFile = "/etc/sparkles/tls/key.pem";
         };
       };
-      environment.etc."sparkles/tls/ca.pem".source = ../crates/sparkles-server/src/tls/testdata/ca.pem;
+      environment.etc."sparkles/tls/ca.pem".source = ../crates/sparkles-runtime/src/tls/testdata/ca.pem;
       environment.etc."sparkles/tls/cert.pem".source =
-        ../crates/sparkles-server/src/tls/testdata/cert-a.pem;
+        ../crates/sparkles-runtime/src/tls/testdata/cert-a.pem;
       environment.etc."sparkles/tls/key.pem" = {
-        source = ../crates/sparkles-server/src/tls/testdata/key-a.pem;
+        source = ../crates/sparkles-runtime/src/tls/testdata/key-a.pem;
         mode = "0440";
         user = "sparkles";
       };

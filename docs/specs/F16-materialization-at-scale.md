@@ -534,7 +534,7 @@ those include `lt rdf:type DT` facts derived through rules other than `prp-rng`.
 | `crates/sparkles-core/src/store/compaction.rs` | The remap step of §5.4. |
 | `crates/sparkles-core/src/sparql/` | The virtual inferred graph in scans; `sameas.rs` (new) with constant rewriting, `Expand` and `owl:sameAs` patterns; `QueryOptions::same_as`. |
 | `crates/sparkles/src/reasoning/` | Recorded options and the status fields. |
-| `crates/sparkles-server/src/reasoning.rs`, `http.rs` | Request fields, `--reason-threads`, the `sameAs` query parameter. |
+| `crates/sparkles-runtime/src/reasoning.rs`, `http.rs` | Request fields, `--reason-threads`, the `sameAs` query parameter. |
 | `ui/src/routes/datasets/[name]/+page.svelte` | The run form's options and the status line. |
 
 ## 10. Phases

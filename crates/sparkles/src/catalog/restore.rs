@@ -36,7 +36,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read};
-#[cfg(feature = "backup")]
 use std::path::Path;
 use uuid::Uuid;
 
@@ -45,7 +44,6 @@ pub const RESTORE_PREFIX: &str = ".restore-";
 /// Prefix of the replaced directory of an in-place restore: `.replaced-<ds>-<task>`.
 pub const REPLACED_PREFIX: &str = ".replaced-";
 /// Prefix of a replaced directory kept with `keepReplaced`: `.kept-<ds>-<task>`.
-#[cfg(feature = "backup")]
 pub const KEPT_PREFIX: &str = super::KEPT_PREFIX;
 /// Versioned marker stored inside `.replaced-<ds>-<task>` for registry-backed swaps.
 pub(super) const SWAP_MARKER: &str = ".restore-swap.json";
@@ -63,7 +61,6 @@ pub(super) struct SwapMarker {
     pub(super) restored_revision: Uuid,
 }
 
-#[cfg(feature = "backup")]
 impl SwapMarker {
     pub(super) fn new(
         dataset: impl Into<String>,
@@ -83,15 +80,14 @@ impl SwapMarker {
     }
 }
 
-#[cfg(feature = "backup")]
 pub(super) fn write_swap_marker(replaced: &Path, marker: &SwapMarker) -> Result<()> {
     let bytes = serde_json::to_vec(marker).map_err(|e| Error::invalid(e.to_string()))?;
     super::write_file_atomic(&replaced.join(SWAP_MARKER), &bytes)
 }
 
-#[cfg(all(feature = "backup", test))]
+#[cfg(test)]
 type MarkerRemoveHook = Box<dyn FnMut(&Path)>;
-#[cfg(all(feature = "backup", test))]
+#[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_SWAP_MARKER_REMOVE: std::cell::RefCell<Option<MarkerRemoveHook>> =
         const { std::cell::RefCell::new(None) };
@@ -99,7 +95,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(feature = "backup")]
 pub(super) fn write_keep_marker(replaced: &Path, kept_name: &str) -> Result<()> {
     #[cfg(test)]
     BEFORE_KEEP_MARKER_WRITE.with_borrow_mut(|hook| {
@@ -113,7 +108,6 @@ pub(super) fn write_keep_marker(replaced: &Path, kept_name: &str) -> Result<()> 
     )
 }
 
-#[cfg(feature = "backup")]
 fn remove_regular_marker(replaced: &Path, name: &str) -> Result<()> {
     let path = replaced.join(name);
     match std::fs::symlink_metadata(&path) {
@@ -130,12 +124,10 @@ fn remove_regular_marker(replaced: &Path, name: &str) -> Result<()> {
     super::sync_dir(replaced)
 }
 
-#[cfg(feature = "backup")]
 pub(super) fn remove_keep_marker(replaced: &Path) -> Result<()> {
     remove_regular_marker(replaced, delete::KEEP_REPLACED_MARKER)
 }
 
-#[cfg(feature = "backup")]
 pub(super) fn remove_swap_marker(replaced: &Path) -> Result<()> {
     #[cfg(test)]
     BEFORE_SWAP_MARKER_REMOVE.with_borrow_mut(|hook| {
@@ -797,7 +789,6 @@ pub(super) fn recover(
     Ok(())
 }
 
-#[cfg(feature = "backup")]
 impl super::Catalog {
     /// Publish a downloaded restore under a reservation made before queuing work.
     #[doc(hidden)]
@@ -808,7 +799,8 @@ impl super::Catalog {
     ) -> crate::Result<crate::Dataset> {
         // A close callback's refusal keeps the staged directory and its error kind.
         self.check_manageable()?;
-        super::swap::publish_new(self, reservation, restored).map_err(crate::backup::error)
+        super::swap::publish_new(self, reservation, restored)
+            .map_err(super::swap::SwapError::into_error)
     }
     #[doc(hidden)]
     pub fn replace_restored_reserved(
@@ -840,8 +832,12 @@ impl super::Catalog {
             return Err(crate::Error::invalid("invalid restore reservation"));
         }
         super::swap::replace_reserved(self, reservation, restored, task, keep, on_closed)
-            .map_err(crate::backup::error)
+            .map_err(super::swap::SwapError::into_error)
     }
+}
+
+#[cfg(feature = "backup")]
+impl super::Catalog {
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn download_restore(

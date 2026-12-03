@@ -11,12 +11,12 @@ pub mod convert;
 #[cfg(feature = "auth")]
 pub mod endpoint;
 pub mod out_file;
-pub mod rdfpatch;
+pub use sparkles_runtime::tools::rdfpatch;
 pub mod rset;
 pub mod sniff;
 pub mod sparql;
 pub mod table;
-pub mod terms;
+pub use sparkles_runtime::tools::terms;
 
 #[derive(clap::Subcommand)]
 pub enum ToolCmd {
