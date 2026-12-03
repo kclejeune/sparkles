@@ -115,7 +115,9 @@ mod replication;
 pub(crate) use changelog::reidentify_changelog_dir;
 pub use replication::{DEFAULT_APPLY_BATCH, HistoryEpoch, MAX_APPLY_BATCH_BYTES};
 #[cfg(any(test, feature = "failpoints"))]
-pub use replication::{inspect_wal_committed_head, set_replication_apply_hook};
+pub use replication::{
+    inspect_wal_committed_head, set_adopt_crash_point, set_replication_apply_hook,
+};
 mod schedule;
 mod simulation;
 mod snapshot;
@@ -4152,6 +4154,7 @@ impl Store {
                 mem_commit_bnodes: BTreeMap::new(),
                 history_epoch: 0,
                 same_head_in_progress: false,
+                history_poisoned: false,
             }),
             replica_holds: Arc::new(ArcSwap::from_pointee(Vec::new())),
             forked_mem: None,

@@ -66,10 +66,18 @@ pub(super) struct ReplicationRuntime {
     pub history_epoch: u64,
     /// True while a same-head replacement is mutating catalog, annotations, or `CURRENT`.
     pub same_head_in_progress: bool,
+    /// True once an incomplete cutover or failed rollback poisoned this store instance,
+    /// keeping cascade readers fenced against mixed snapshot/metadata state until reopen.
+    pub history_poisoned: bool,
 }
 
 /// RAII guard marking a same-head adoption window in `ReplicationRuntime` so concurrent
 /// cascade workers cannot cache hashes or return envelopes built across the cutover.
+///
+/// Fails closed on drop: only an explicit [`SameHeadEpochGuard::finish_locked`] call after
+/// a completed cutover or verified clean rollback re-enables cascade readers. Any early
+/// exit (uncertain `CURRENT` switch, failed rollback, crash point, or unwind) leaves
+/// `history_poisoned = true` until the store is reopened and recovered.
 struct SameHeadEpochGuard<'a> {
     replication: &'a Mutex<ReplicationRuntime>,
     active: bool,
@@ -86,7 +94,7 @@ impl<'a> SameHeadEpochGuard<'a> {
         }
     }
 
-    /// Complete the window while the caller already holds `self.replication.lock()`.
+    /// Complete the window cleanly while the caller already holds `self.replication.lock()`.
     fn finish_locked(&mut self, rep: &mut ReplicationRuntime) {
         if self.active {
             rep.same_head_in_progress = false;
@@ -101,6 +109,7 @@ impl Drop for SameHeadEpochGuard<'_> {
         if self.active {
             let mut rep = self.replication.lock();
             rep.same_head_in_progress = false;
+            rep.history_poisoned = true;
             rep.history_epoch = rep.history_epoch.wrapping_add(1);
             self.active = false;
         }
@@ -199,18 +208,19 @@ pub(super) fn apply_pending_batch_metadata(rep: &ReplicationFile, replayed: &mut
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 thread_local! {
     static ADOPT_CRASH_POINT: std::cell::RefCell<Option<&'static str>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
-pub(crate) fn set_adopt_crash_point(point: Option<&'static str>) {
+#[doc(hidden)]
+#[cfg(any(test, feature = "failpoints"))]
+pub fn set_adopt_crash_point(point: Option<&'static str>) {
     ADOPT_CRASH_POINT.with(|p| *p.borrow_mut() = point);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 fn take_adopt_crash_point(expected: &'static str) -> bool {
     ADOPT_CRASH_POINT.with(|p| {
         if *p.borrow() == Some(expected) {
@@ -827,21 +837,54 @@ impl Store {
             epoch: rep.history_epoch,
             min_history_generation: rep.file.min_history_generation.unwrap_or(0),
             dataset_id: self.dataset_id(),
-            in_progress: rep.same_head_in_progress,
+            in_progress: rep.same_head_in_progress || rep.history_poisoned,
         }
     }
 
     /// Return true iff `expected` is a stable epoch that still matches this store's live
-    /// history lineage and no same-head replacement is in progress.
+    /// history lineage and no same-head replacement is in progress or poisoned.
     pub fn check_history_epoch(&self, expected: HistoryEpoch) -> bool {
         if !expected.is_stable() {
             return false;
         }
         let rep = self.replication.lock();
         !rep.same_head_in_progress
+            && !rep.history_poisoned
             && rep.history_epoch == expected.epoch
             && rep.file.min_history_generation.unwrap_or(0) == expected.min_history_generation
             && self.dataset_id() == expected.dataset_id
+    }
+
+    /// Execute `f` while holding the store's replication epoch lock iff `expected` is still
+    /// stable and matches this store's live history lineage.
+    ///
+    /// Used to synchronize publication steps (such as capture registry promotion) with
+    /// epoch validation so a concurrent same-head replacement cannot interleave between
+    /// checking the epoch and registering an obsolete snapshot.
+    pub fn with_history_epoch_checked<T>(
+        &self,
+        expected: HistoryEpoch,
+        f: impl FnOnce() -> T,
+    ) -> Option<T> {
+        if !expected.is_stable() {
+            return None;
+        }
+        let rep = self.replication.lock();
+        if rep.same_head_in_progress
+            || rep.history_poisoned
+            || rep.history_epoch != expected.epoch
+            || rep.file.min_history_generation.unwrap_or(0) != expected.min_history_generation
+            || self.dataset_id() != expected.dataset_id
+        {
+            return None;
+        }
+        Some(f())
+    }
+
+    fn poison_history_epoch(&self) {
+        let mut rep = self.replication.lock();
+        rep.history_poisoned = true;
+        rep.history_epoch = rep.history_epoch.wrapping_add(1);
     }
 
     /// Cache (and optionally persist to `replication.json`) the canonical `recordHash` for
@@ -869,8 +912,8 @@ impl Store {
     /// Epoch-fenced version of [`Store::note_canonical_record_hash`].
     ///
     /// Returns `Ok(false)` without mutating `record_hashes` or writing `replication.json`
-    /// if a same-head replacement is in progress or superseded history since `expected` was
-    /// sampled.
+    /// if a same-head replacement is in progress, poisoned, or superseded history since
+    /// `expected` was sampled.
     pub fn note_canonical_record_hash_for_epoch(
         &self,
         seq: u64,
@@ -883,6 +926,7 @@ impl Store {
         }
         let mut rep = self.replication.lock();
         if rep.same_head_in_progress
+            || rep.history_poisoned
             || rep.history_epoch != expected.epoch
             || rep.file.min_history_generation.unwrap_or(0) != expected.min_history_generation
             || self.dataset_id() != expected.dataset_id
@@ -1732,6 +1776,7 @@ impl Store {
 
             // 1. Write durable pending_batch intent before touching annotations or WAL.
             let batch_base_seq = w.head.seq;
+            #[cfg(any(test, feature = "failpoints"))]
             let batch_end_seq = working_head.seq;
             {
                 let mut rep = self.replication.lock();
@@ -2241,7 +2286,7 @@ impl Store {
                 return Err(e);
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         if take_adopt_crash_point("after-intent") {
             w.poisoned = true;
             return Err(Error::Invalid("injected crash after-intent".into()));
@@ -2260,13 +2305,15 @@ impl Store {
         };
 
         // Helper to cleanly roll back any pre-`CURRENT` mutations on failure, poisoning the
-        // writer if rollback itself fails so live retries never see a dirty catalog (P1-1).
+        // writer and keeping the cascade epoch fence closed if rollback itself fails so live
+        // retries and cascade readers never see a dirty catalog or mixed state (P1-1, P1-2).
         let rollback_pre_switch =
             |w: &mut WriterState,
              cat_dirty: bool,
              ann_dirty: bool,
              prev_cat: Option<Vec<CommitInfo>>,
-             prev_ann: Option<BTreeMap<u64, Annotation>>| {
+             prev_ann: Option<BTreeMap<u64, Annotation>>,
+             same_head_guard: &mut Option<SameHeadEpochGuard<'_>>| {
                 let mut clean = true;
                 if cat_dirty {
                     let res = if let Some(recs) = prev_cat {
@@ -2299,6 +2346,8 @@ impl Store {
                         .is_err()
                     {
                         clean = false;
+                    } else if let Some(guard) = same_head_guard.as_mut() {
+                        guard.finish_locked(&mut rep);
                     }
                 }
                 if clean {
@@ -2309,6 +2358,9 @@ impl Store {
                     );
                 } else {
                     w.poisoned = true;
+                    if same_head_guard.is_none() {
+                        self.poison_history_epoch();
+                    }
                 }
             };
 
@@ -2350,12 +2402,22 @@ impl Store {
             cat.sync()
         };
         if let Err(e) = cat_res {
-            rollback_pre_switch(&mut w, true, false, prev_catalog_records, prev_annotations);
+            rollback_pre_switch(
+                &mut w,
+                true,
+                false,
+                prev_catalog_records,
+                prev_annotations,
+                &mut same_head_guard,
+            );
             return Err(e);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         if take_adopt_crash_point("after-catalog") {
             w.poisoned = true;
+            if same_head_guard.is_none() {
+                self.poison_history_epoch();
+            }
             return Err(Error::Invalid("injected crash after-catalog".into()));
         }
 
@@ -2379,26 +2441,49 @@ impl Store {
             r
         };
         if let Err(e) = ann_res {
-            rollback_pre_switch(&mut w, true, true, prev_catalog_records, prev_annotations);
+            rollback_pre_switch(
+                &mut w,
+                true,
+                true,
+                prev_catalog_records,
+                prev_annotations,
+                &mut same_head_guard,
+            );
             return Err(e);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         if take_adopt_crash_point("after-annotations") {
             w.poisoned = true;
+            if same_head_guard.is_none() {
+                self.poison_history_epoch();
+            }
             return Err(Error::Invalid("injected crash after-annotations".into()));
         }
 
         if let Err(f) = self.switch_generation(&mut w, root, &local_gen_name) {
             if f.maybe_switched {
                 w.poisoned = true;
+                if same_head_guard.is_none() {
+                    self.poison_history_epoch();
+                }
             } else {
-                rollback_pre_switch(&mut w, true, true, prev_catalog_records, prev_annotations);
+                rollback_pre_switch(
+                    &mut w,
+                    true,
+                    true,
+                    prev_catalog_records,
+                    prev_annotations,
+                    &mut same_head_guard,
+                );
             }
             return Err(f.error);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         if take_adopt_crash_point("after-switch") {
             w.poisoned = true;
+            if same_head_guard.is_none() {
+                self.poison_history_epoch();
+            }
             return Err(Error::Invalid("injected crash after-switch".into()));
         }
 
@@ -2491,6 +2576,8 @@ impl Store {
             rep.file.pending_adoption = None;
             if let Err(e) = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root)) {
                 w.poisoned = true;
+                rep.history_poisoned = true;
+                rep.history_epoch = rep.history_epoch.wrapping_add(1);
                 return Err(e);
             }
             if let Some(guard) = same_head_guard.as_mut() {
@@ -2621,6 +2708,8 @@ impl Store {
                 let res = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root));
                 if let Err(e) = res {
                     w.poisoned = true;
+                    rep.history_poisoned = true;
+                    rep.history_epoch = rep.history_epoch.wrapping_add(1);
                     return Err(e);
                 }
             }
@@ -2750,6 +2839,8 @@ impl Store {
                 let res = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root));
                 if let Err(e) = res {
                     w.poisoned = true;
+                    rep.history_poisoned = true;
+                    rep.history_epoch = rep.history_epoch.wrapping_add(1);
                     return Err(e);
                 }
             }
@@ -3235,7 +3326,12 @@ mod tests {
             .expect_err("same-head adoption must fail when catalog replace fails");
         assert!(matches!(err, Error::Invalid(_)));
 
-        // Live `commits.bin` must never be truncated or corrupted.
+        // Live `commits.bin` must never be truncated or corrupted, and the failed rollback
+        // must keep the cascade history epoch fence closed until reopen.
+        assert!(
+            !replica.history_epoch().is_stable(),
+            "failed rollback during same-head adoption must keep cascade epoch fence closed"
+        );
         assert_eq!(
             std::fs::read(r_dir.join("commits.bin")).unwrap(),
             before_bytes
@@ -3417,11 +3513,21 @@ mod tests {
 
         // Inject a crash right after `CURRENT` switches to `gen-0002`, before finalizing
         // `replication.json` or running `collect_history`.
+        let epoch_before = replica.history_epoch();
+        assert!(epoch_before.is_stable());
         set_adopt_crash_point(Some("after-switch"));
         let err = replica
             .adopt_generation_with_cut(&stage_dir, Some(3), Some([0xBBu8; 32]))
             .unwrap_err();
         assert!(matches!(err, Error::Invalid(_)));
+        assert!(
+            !replica.history_epoch().is_stable(),
+            "incomplete cutover after switch must keep the cascade epoch fence closed"
+        );
+        assert!(
+            !replica.check_history_epoch(epoch_before),
+            "prior stable epoch must no longer validate after incomplete cutover"
+        );
         drop(replica);
 
         // Reopen must finalize same-head adoption, keep superseded `gen-0001` excluded from
