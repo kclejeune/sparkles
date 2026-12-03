@@ -156,9 +156,11 @@ fn decide(class: u8, a: Prim, b: Prim, va: &Option<Value>, vb: &Option<Value>) -
         (Prim::Text, Prim::Text) => Some(text(va).cmp(text(vb))),
         (Prim::BaseIri(x), Prim::BaseIri(y)) => Some(x.cmp(&y)),
         (Prim::Lang, Prim::Lang) => match (va, vb) {
-            (Some(Value::Lang(x, lx)), Some(Value::Lang(y, ly))) => {
-                Some(x.cmp(y).then_with(|| lx.cmp(ly)))
-            }
+            (Some(Value::Lang(x, lx)), Some(Value::Lang(y, ly))) => Some(
+                x.cmp(y)
+                    .then_with(|| super::value::cmp_ascii_ci(lx, ly))
+                    .then_with(|| lx.cmp(ly)),
+            ),
             _ => None,
         },
         (Prim::Exact(x, dx), Prim::Exact(y, dy)) => (x != y || dx == dy).then(|| x.cmp(&y)),

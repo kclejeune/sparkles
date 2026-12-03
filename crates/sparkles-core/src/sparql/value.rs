@@ -1209,31 +1209,45 @@ fn as_duration(v: &Value) -> Option<Duration> {
 }
 
 /// Total-order key for `xsd:duration` / `xsd:yearMonthDuration` / `xsd:dayTimeDuration`
-/// that strictly extends `oxsdatatypes::Duration::partial_cmp`.
+/// that strictly extends `oxsdatatypes::Duration::partial_cmp` in O(1) time without
+/// overflow or month-by-month iteration.
 ///
 /// `Duration::partial_cmp` returns `Some(ord)` only when adding both durations to all
-/// four XSD reference dates (starting with `1969-09-01T00:00:00`) agrees on `ord`. Using
-/// that first reference date preserves every comparable `<`/`>` result while defining a
-/// strict weak order across incomparable year-month / day-time combinations.
-fn duration_order_key(d: Duration) -> (u8, i128, i64, i128) {
-    static REF_DT: std::sync::OnceLock<DateTime> = std::sync::OnceLock::new();
-    let ref_dt = *REF_DT.get_or_init(|| {
-        "1969-09-01T00:00:00"
-            .parse()
-            .expect("1969-09-01T00:00:00 is a valid DateTime")
-    });
-    if let Some(dt) = ref_dt.checked_add_duration(d) {
-        return (1, temporal_instant(dt.to_be_bytes()), 0, 0);
-    }
+/// four XSD reference dates (starting with `1969-09-01T00:00:00`) agrees on `ord`.
+/// Computing `(days, subday_1e18s)` of `1969-09-01T00:00:00 + d` by closed-form
+/// proleptic Gregorian arithmetic matches `oxsdatatypes`'s timeline on every comparable
+/// pair while handling extreme durations (such as `P1MT100000000000000000000S`) in O(1).
+fn duration_order_key(d: Duration) -> (i128, i128) {
+    const UNITS_PER_DAY: i128 = 86_400 * 1_000_000_000_000_000_000;
+    const MONTH_DAYS_COMMON: [i128; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
     let bytes = d.to_be_bytes();
     let months = i64::from_be_bytes(bytes[0..8].try_into().expect("8-byte months"));
-    let seconds = i128::from_be_bytes(bytes[8..24].try_into().expect("16-byte seconds"));
-    let bucket = if months < 0 || (months == 0 && seconds < 0) {
-        0
-    } else {
-        2
-    };
-    (bucket, 0, months, seconds)
+    let seconds_raw = i128::from_be_bytes(bytes[8..24].try_into().expect("16-byte seconds"));
+
+    // Exact proleptic Gregorian day count of `(1969-09-01 + months)` matching
+    // `oxsdatatypes`'s `time_on_timeline` formula (year 0 is leap, `da = 1`).
+    let total_months = (1969_i128 * 12 + 8) + i128::from(months);
+    let year = total_months.div_euclid(12);
+    let month_idx = total_months.rem_euclid(12) as usize;
+    let yr_prev = year - 1;
+    let is_leap =
+        year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0);
+    let days_before_month = MONTH_DAYS_COMMON[month_idx] + i128::from(is_leap && month_idx >= 2);
+    let base_days = 365 * yr_prev
+        + (yr_prev.div_euclid(400) - yr_prev.div_euclid(100) + yr_prev.div_euclid(4))
+        + days_before_month;
+
+    let sec_days = seconds_raw.div_euclid(UNITS_PER_DAY);
+    let subday = seconds_raw.rem_euclid(UNITS_PER_DAY);
+    (base_days + sec_days, subday)
+}
+
+#[inline]
+pub(crate) fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
 fn exact_vs_f64(exact: Num<'_>, f: f64) -> Option<Ordering> {
@@ -1283,32 +1297,54 @@ fn exact_vs_f64(exact: Num<'_>, f: f64) -> Option<Ordering> {
     Some(exact_dec.cmp(&f_exact))
 }
 
-/// Total order for ORDER BY (SPARQL 15.1 + ARQ's fallback ordering).
-/// Unbound precedes blank nodes, IRIs and literals. Comparable literals sort by
-/// value. Other literals sort by kind, lexical form and datatype or language.
-pub fn order_cmp(a: Option<&Value>, b: Option<&Value>) -> Ordering {
+fn order_kind(v: &Value) -> u8 {
+    match v {
+        Value::BNode(_) => 0,
+        Value::Iri(_) => 1,
+        Value::Triple(_) => 3,
+        _ => 2,
+    }
+}
+
+fn order_lit_rank(v: &Value) -> u8 {
+    match v {
+        Value::Str(_) => 0,
+        Value::Lang(..) => 1,
+        Value::Integer(_)
+        | Value::BigInteger(_)
+        | Value::Decimal(_)
+        | Value::BigDecimal(_)
+        | Value::Float(_)
+        | Value::Double(_) => 2,
+        Value::Bool(_) => 3,
+        Value::DateTime(_) => 4,
+        Value::Date(_) => 5,
+        Value::Time(_) => 6,
+        Value::Duration(_) | Value::YearMonth(_) | Value::DayTime(_) => 7,
+        Value::Other { dt, .. } if &**dt == super::cdt::LIST => 8,
+        Value::Other { dt, .. } if &**dt == super::cdt::MAP => 9,
+        _ => 10,
+    }
+}
+
+/// Value-space strict weak preorder for `ORDER BY` without lexical/datatype tie-breaking
+/// on value-equal terms (e.g. `1` vs `1.0`, `"a"@EN` vs `"a"@en`, equal temporal instants,
+/// or equal durations). Used both by [`order_cmp`] and by composite literal (`cdt:List`,
+/// `cdt:Map`) element comparison so `ORDER BY` never reverses FILTER `<`.
+pub(crate) fn order_value_cmp(a: Option<&Value>, b: Option<&Value>) -> Ordering {
     let (a, b) = match (a, b) {
         (None, None) => return Ordering::Equal,
         (None, _) => return Ordering::Less,
         (_, None) => return Ordering::Greater,
         (Some(a), Some(b)) => (a, b),
     };
-    fn kind(v: &Value) -> u8 {
-        match v {
-            Value::BNode(_) => 0,
-            Value::Iri(_) => 1,
-            Value::Triple(_) => 3,
-            _ => 2,
-        }
-    }
-    let (ka, kb) = (kind(a), kind(b));
+    let (ka, kb) = (order_kind(a), order_kind(b));
     if ka != kb {
         return ka.cmp(&kb);
     }
     match (a, b) {
         (Value::BNode(x), Value::BNode(y)) | (Value::Iri(x), Value::Iri(y)) => return x.cmp(y),
         (Value::Triple(x), Value::Triple(y)) => {
-            // component-wise (subject, predicate, object) in term order
             let c = |t: &oxrdf::Triple| {
                 [
                     Value::from_term(&t.subject.clone().into()),
@@ -1318,93 +1354,122 @@ pub fn order_cmp(a: Option<&Value>, b: Option<&Value>) -> Ordering {
             };
             let (cx, cy) = (c(x), c(y));
             for (p, q) in cx.iter().zip(cy.iter()) {
-                let o = order_cmp(Some(p), Some(q));
+                let o = order_value_cmp(Some(p), Some(q));
                 if o != Ordering::Equal {
                     return o;
                 }
             }
             return Ordering::Equal;
         }
-        // ARQ orders composite literals after the other value spaces it knows
-        (Value::Other { lex: l1, dt: d1 }, Value::Other { lex: l2, dt: d2 })
-            if d1 == d2 && super::cdt::is_cdt(d1) =>
-        {
-            if let Ok(o) = super::cdt::compare_cdt(l1, l2, d1, true) {
-                return o;
-            }
-        }
         _ => {}
     }
-    if a.is_numeric() && b.is_numeric() {
-        if let (Ok(na), Ok(nb)) = (Num::of(a), Num::of(b))
-            && let Some(o) = order_num_cmp(na, nb)
-            && o != Ordering::Equal
-        {
-            return o;
-        }
-    } else if let (Value::DateTime(x), Value::DateTime(y)) = (a, b) {
-        let o = temporal_instant(x.to_be_bytes()).cmp(&temporal_instant(y.to_be_bytes()));
-        if o != Ordering::Equal {
-            return o;
-        }
-    } else if let (Value::Date(x), Value::Date(y)) = (a, b) {
-        let o = temporal_instant(x.to_be_bytes()).cmp(&temporal_instant(y.to_be_bytes()));
-        if o != Ordering::Equal {
-            return o;
-        }
-    } else if let (Value::Time(x), Value::Time(y)) = (a, b) {
-        let o = temporal_instant(x.to_be_bytes()).cmp(&temporal_instant(y.to_be_bytes()));
-        if o != Ordering::Equal {
-            return o;
-        }
-    } else if let (Some(dx), Some(dy)) = (as_duration(a), as_duration(b)) {
-        let o = duration_order_key(dx).cmp(&duration_order_key(dy));
-        if o != Ordering::Equal {
-            return o;
-        }
-    } else if let Ok(Some(o)) = compare(a, b)
-        && o != Ordering::Equal
-    {
-        return o;
-    }
-    // fallback: group by value-space kind, then lexical form, then datatype / lang
-    fn lit_rank(v: &Value) -> u8 {
-        match v {
-            Value::Str(_) => 0,
-            Value::Lang(..) => 1,
-            Value::Integer(_)
-            | Value::BigInteger(_)
-            | Value::Decimal(_)
-            | Value::BigDecimal(_)
-            | Value::Float(_)
-            | Value::Double(_) => 2,
-            Value::Bool(_) => 3,
-            Value::DateTime(_) => 4,
-            Value::Date(_) => 5,
-            Value::Time(_) => 6,
-            Value::Duration(_) | Value::YearMonth(_) | Value::DayTime(_) => 7,
-            Value::Other { dt, .. } if &**dt == super::cdt::LIST => 8,
-            Value::Other { dt, .. } if &**dt == super::cdt::MAP => 9,
-            _ => 10,
-        }
-    }
-    let (ra, rb) = (lit_rank(a), lit_rank(b));
+    let (ra, rb) = (order_lit_rank(a), order_lit_rank(b));
     if ra != rb {
         return ra.cmp(&rb);
     }
-    let la = a.lexical().unwrap_or_default();
-    let lb = b.lexical().unwrap_or_default();
-    la.cmp(&lb).then_with(|| {
-        let da = match a {
-            Value::Lang(_, l) => l.to_string(),
-            _ => a.datatype().map(|d| d.into_string()).unwrap_or_default(),
-        };
-        let db = match b {
-            Value::Lang(_, l) => l.to_string(),
-            _ => b.datatype().map(|d| d.into_string()).unwrap_or_default(),
-        };
-        da.cmp(&db)
-    })
+    match (a, b) {
+        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+        (Value::Lang(x, lx), Value::Lang(y, ly)) => x.cmp(y).then_with(|| cmp_ascii_ci(lx, ly)),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::DateTime(x), Value::DateTime(y)) => {
+            temporal_instant(x.to_be_bytes()).cmp(&temporal_instant(y.to_be_bytes()))
+        }
+        (Value::Date(x), Value::Date(y)) => {
+            temporal_instant(x.to_be_bytes()).cmp(&temporal_instant(y.to_be_bytes()))
+        }
+        (Value::Time(x), Value::Time(y)) => {
+            temporal_instant(x.to_be_bytes()).cmp(&temporal_instant(y.to_be_bytes()))
+        }
+        (Value::Other { lex: l1, dt: d1 }, Value::Other { lex: l2, dt: d2 })
+            if d1 == d2 && super::cdt::is_cdt(d1) =>
+        {
+            super::cdt::compare_cdt_value(l1, l2, d1)
+        }
+        _ if a.is_numeric() && b.is_numeric() => {
+            if let (Ok(na), Ok(nb)) = (Num::of(a), Num::of(b)) {
+                order_num_cmp(na, nb).unwrap_or(Ordering::Equal)
+            } else {
+                Ordering::Equal
+            }
+        }
+        _ if as_duration(a).is_some() && as_duration(b).is_some() => {
+            let dx = as_duration(a).unwrap();
+            let dy = as_duration(b).unwrap();
+            duration_order_key(dx).cmp(&duration_order_key(dy))
+        }
+        _ => {
+            let la = a.lexical().unwrap_or_default();
+            let lb = b.lexical().unwrap_or_default();
+            la.cmp(&lb).then_with(|| {
+                let da = a.datatype().map(|d| d.into_string()).unwrap_or_default();
+                let db = b.datatype().map(|d| d.into_string()).unwrap_or_default();
+                da.cmp(&db)
+            })
+        }
+    }
+}
+
+/// Deterministic lexical/datatype tie-breaker for values that [`order_value_cmp`]
+/// ranks as equal.
+fn order_tie_cmp(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::BNode(_), Value::BNode(_))
+        | (Value::Iri(_), Value::Iri(_))
+        | (Value::Str(_), Value::Str(_))
+        | (Value::Bool(_), Value::Bool(_)) => Ordering::Equal,
+        (Value::Triple(x), Value::Triple(y)) => {
+            let c = |t: &oxrdf::Triple| {
+                [
+                    Value::from_term(&t.subject.clone().into()),
+                    Value::from_term(&t.predicate.clone().into()),
+                    Value::from_term(&t.object),
+                ]
+            };
+            let (cx, cy) = (c(x), c(y));
+            for (p, q) in cx.iter().zip(cy.iter()) {
+                let o = order_tie_cmp(p, q);
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            Ordering::Equal
+        }
+        (Value::Lang(_, lx), Value::Lang(_, ly)) => lx.cmp(ly),
+        (Value::Other { lex: l1, dt: d1 }, Value::Other { lex: l2, dt: d2 })
+            if d1 == d2 && super::cdt::is_cdt(d1) =>
+        {
+            l1.cmp(l2)
+        }
+        _ => {
+            let la = a.lexical().unwrap_or_default();
+            let lb = b.lexical().unwrap_or_default();
+            la.cmp(&lb).then_with(|| {
+                let da = match a {
+                    Value::Lang(_, l) => l.to_string(),
+                    _ => a.datatype().map(|d| d.into_string()).unwrap_or_default(),
+                };
+                let db = match b {
+                    Value::Lang(_, l) => l.to_string(),
+                    _ => b.datatype().map(|d| d.into_string()).unwrap_or_default(),
+                };
+                da.cmp(&db)
+            })
+        }
+    }
+}
+
+/// Total order for ORDER BY (SPARQL 15.1 + ARQ's fallback ordering).
+/// Unbound precedes blank nodes, IRIs and literals. Comparable literals sort by
+/// value. Other literals sort by kind, lexical form and datatype or language.
+pub fn order_cmp(a: Option<&Value>, b: Option<&Value>) -> Ordering {
+    let o = order_value_cmp(a, b);
+    if o != Ordering::Equal {
+        return o;
+    }
+    match (a, b) {
+        (Some(a), Some(b)) => order_tie_cmp(a, b),
+        _ => Ordering::Equal,
+    }
 }
 
 #[cfg(test)]
@@ -1740,6 +1805,192 @@ mod tests {
                     && ord != Ordering::Equal
                 {
                     assert_eq!(xy, ord, "order_cmp violated SPARQL < for {vx:?} vs {vy:?}");
+                }
+                for z in &corpus {
+                    let yz = order_cmp(y.as_ref(), z.as_ref());
+                    let xz = order_cmp(x.as_ref(), z.as_ref());
+                    if xy == Ordering::Less && yz != Ordering::Greater {
+                        assert_eq!(
+                            xz,
+                            Ordering::Less,
+                            "transitivity (<, <=) failed for {x:?}, {y:?}, {z:?}"
+                        );
+                    }
+                    if xy == Ordering::Equal {
+                        assert_eq!(
+                            xz, yz,
+                            "equivalence substitution failed for {x:?}, {y:?}, {z:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn order_cmp_extreme_mixed_durations_are_o1_and_match_oxsdatatypes_timeline() {
+        const UNITS_PER_DAY: i128 = 86_400 * 1_000_000_000_000_000_000;
+        let ref_dt: DateTime = "1969-09-01T00:00:00".parse().unwrap();
+
+        // Closed-form `duration_order_key` must match `oxsdatatypes`'s timeline exactly
+        // across leap years, century boundaries (1900, 2000, 2100), year 0/BCE, and
+        // negative/fractional durations.
+        for lex in [
+            "PT0S",
+            "P1M",
+            "P6M",
+            "P1Y",
+            "P31Y",
+            "P131Y",
+            "-P69Y",
+            "-P1969Y",
+            "-P1970Y",
+            "-P2000Y",
+            "P1MT0.000000000000000001S",
+            "-P1MT0.000000000000000001S",
+            "P2Y3M4DT5H6M7.125S",
+            "-P2Y3M4DT5H6M7.125S",
+        ] {
+            let d: Duration = lex.parse().unwrap();
+            let added = ref_dt.checked_add_duration(d).unwrap();
+            let want_units = temporal_instant(added.to_be_bytes());
+            let (days, subday) = duration_order_key(d);
+            assert_eq!(
+                days * UNITS_PER_DAY + subday,
+                want_units,
+                "duration_order_key mismatch for {lex}"
+            );
+        }
+
+        // Extreme mixed durations that previously stalled `oxsdatatypes::normalize_day`
+        // for ~38 trillion iterations must compare in O(1) time.
+        let one_month = lit("P1M", xsd::DURATION);
+        let extreme_pos = lit("P1MT100000000000000000000S", xsd::DURATION);
+        let extreme_neg = lit("-P1MT100000000000000000000S", xsd::DURATION);
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            order_cmp(Some(&extreme_neg), Some(&one_month)),
+            Ordering::Less
+        );
+        assert_eq!(
+            order_cmp(Some(&one_month), Some(&extreme_pos)),
+            Ordering::Less
+        );
+        assert_eq!(
+            order_cmp(Some(&extreme_neg), Some(&extreme_pos)),
+            Ordering::Less
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "extreme duration comparison must be O(1)"
+        );
+
+        // End-to-end two-row VALUES + ORDER BY query must complete promptly in sorted order.
+        let store = crate::store::Store::in_memory(crate::store::StoreOptions::default());
+        let res = crate::sparql::query(
+            store.snapshot(),
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+             SELECT ?d WHERE {
+               VALUES ?d {
+                 \"P1MT100000000000000000000S\"^^xsd:duration
+                 \"P1M\"^^xsd:duration
+               }
+             } ORDER BY ?d",
+            &Default::default(),
+        )
+        .unwrap();
+        let got: Vec<String> = res
+            .test_application_rows()
+            .into_iter()
+            .map(|r| match r[0].as_ref().unwrap() {
+                Term::Literal(l) => l.value().to_string(),
+                other => panic!("unexpected term {other}"),
+            })
+            .collect();
+        assert_eq!(got, vec!["P1M", "P1MT100000000000000000000S"]);
+    }
+
+    #[test]
+    fn order_cmp_composite_literals_are_strict_weak_order_and_match_filter() {
+        let list_dt = NamedNodeRef::new_unchecked(super::super::cdt::LIST);
+        let map_dt = NamedNodeRef::new_unchecked(super::super::cdt::MAP);
+
+        // A8 part 1: malformed cdt:List must not form a 3-cycle with well-formed lists.
+        let l2 = lit("[2]", list_dt);
+        let l10 = lit("[10]", list_dt);
+        let bad = lit("[15", list_dt);
+        assert_eq!(order_cmp(Some(&l2), Some(&l10)), Ordering::Less);
+        assert_eq!(order_cmp(Some(&l10), Some(&bad)), Ordering::Less);
+        assert_eq!(order_cmp(Some(&l2), Some(&bad)), Ordering::Less);
+        let items = [&l2, &l10, &bad];
+        for perm in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut v = [items[perm[0]], items[perm[1]], items[perm[2]]];
+            v.sort_by(|x, y| order_cmp(Some(x), Some(y)));
+            let got: Vec<String> = v.iter().map(|x| x.lexical().unwrap().to_string()).collect();
+            assert_eq!(got, ["[2]", "[10]", "[15"], "perm {perm:?}");
+        }
+
+        // A8 part 2: well-formed composite ORDER BY must agree with FILTER `<` when
+        // earlier elements are value-equal with different lexical forms.
+        let a = lit("[1.0, 1]", list_dt);
+        let b = lit("[1, 2]", list_dt);
+        assert_eq!(compare(&a, &b), Ok(Some(Ordering::Less)));
+        assert_eq!(order_cmp(Some(&a), Some(&b)), Ordering::Less);
+
+        let na = lit("[[1.0], 1]", list_dt);
+        let nb = lit("[[1], 2]", list_dt);
+        assert_eq!(compare(&na, &nb), Ok(Some(Ordering::Less)));
+        assert_eq!(order_cmp(Some(&na), Some(&nb)), Ordering::Less);
+
+        let ma = lit("{1: 1.0, 2: 1}", map_dt);
+        let mb = lit("{1: 1, 2: 2}", map_dt);
+        assert_eq!(compare(&ma, &mb), Ok(Some(Ordering::Less)));
+        assert_eq!(order_cmp(Some(&ma), Some(&mb)), Ordering::Less);
+
+        // Exhaustive strict-weak-order & FILTER `<`-consistency check over composite
+        // literals (well-formed + malformed) and language-tagged strings.
+        let corpus: Vec<Option<Value>> = vec![
+            Some(lit("[]", list_dt)),
+            Some(lit("[1]", list_dt)),
+            Some(lit("[1.0]", list_dt)),
+            Some(lit("[1.0, 1]", list_dt)),
+            Some(lit("[1, 2]", list_dt)),
+            Some(lit("[2]", list_dt)),
+            Some(lit("[10]", list_dt)),
+            Some(lit("[15", list_dt)),
+            Some(lit("not a list", list_dt)),
+            Some(lit("{}", map_dt)),
+            Some(lit("{1: 1.0, 2: 1}", map_dt)),
+            Some(lit("{1: 1, 2: 2}", map_dt)),
+            Some(lit("{1: 10}", map_dt)),
+            Some(lit("{1: 2}", map_dt)),
+            Some(lit("{1: 15", map_dt)),
+            Some(Value::Lang("a".into(), "EN".into())),
+            Some(Value::Lang("a".into(), "en".into())),
+            Some(Value::Lang("a".into(), "FR".into())),
+            Some(Value::Lang("a".into(), "fr".into())),
+        ];
+        for x in &corpus {
+            let kx = super::super::sortkey::SortKey::new(x.clone());
+            assert_eq!(order_cmp(x.as_ref(), x.as_ref()), Ordering::Equal);
+            for y in &corpus {
+                let ky = super::super::sortkey::SortKey::new(y.clone());
+                let xy = order_cmp(x.as_ref(), y.as_ref());
+                let yx = order_cmp(y.as_ref(), x.as_ref());
+                assert_eq!(kx.cmp(&ky), xy, "SortKey mismatch for {x:?} vs {y:?}");
+                assert_eq!(xy, yx.reverse(), "antisymmetry failed for {x:?} vs {y:?}");
+                if let (Some(vx), Some(vy)) = (x, y)
+                    && let Ok(Some(ord)) = compare(vx, vy)
+                    && ord != Ordering::Equal
+                {
+                    assert_eq!(xy, ord, "order_cmp violated FILTER < for {vx:?} vs {vy:?}");
                 }
                 for z in &corpus {
                     let yz = order_cmp(y.as_ref(), z.as_ref());
