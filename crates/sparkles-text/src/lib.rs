@@ -13,15 +13,26 @@ pub mod dict;
 #[cfg(feature = "text")]
 pub mod filters;
 #[cfg(feature = "text")]
+#[rustfmt::skip]
+mod galician_rslp;
+#[cfg(feature = "text")]
 pub mod highlight;
 #[cfg(feature = "text")]
 pub mod light;
 #[cfg(feature = "text")]
 pub mod lucene;
 #[cfg(feature = "text")]
+pub mod lucene_lang;
+#[cfg(feature = "text")]
+#[rustfmt::skip]
+pub mod lucene_stops;
+#[cfg(feature = "text")]
 pub mod porter;
 #[cfg(feature = "text")]
 pub mod sloppy;
+#[cfg(feature = "text")]
+#[rustfmt::skip]
+pub mod snowball;
 #[cfg(feature = "text")]
 pub mod standard;
 #[cfg(feature = "text")]
@@ -107,15 +118,87 @@ pub enum Analyzer {
     /// stemmer
     #[serde(rename = "swedish-lucene")]
     SwedishLucene,
+    /// Lucene's `ArabicAnalyzer`: decimal digit folding, Arabic stop words, Arabic
+    /// normalization and light Arabic stemmer
+    #[serde(rename = "arabic-lucene")]
+    ArabicLucene,
+    /// Lucene's `ArmenianAnalyzer`: Armenian stop words and Snowball Armenian stemmer
+    #[serde(rename = "armenian-lucene")]
+    ArmenianLucene,
+    /// Lucene's `BasqueAnalyzer`: Basque stop words and Snowball Basque stemmer
+    #[serde(rename = "basque-lucene")]
+    BasqueLucene,
+    /// Lucene's `BulgarianAnalyzer`: Bulgarian stop words and Savoy's light Bulgarian stemmer
+    #[serde(rename = "bulgarian-lucene")]
+    BulgarianLucene,
+    /// Lucene's `CatalanAnalyzer`: elided articles removed, Catalan stop words and Snowball
+    /// Catalan stemmer
+    #[serde(rename = "catalan-lucene")]
+    CatalanLucene,
+    /// Lucene's `CzechAnalyzer`: Czech stop words and light Czech stemmer
+    #[serde(rename = "czech-lucene")]
+    CzechLucene,
+    /// Lucene's `DanishAnalyzer`: Danish stop words and Snowball Danish stemmer
+    #[serde(rename = "danish-lucene")]
+    DanishLucene,
+    /// Lucene's `FinnishAnalyzer`: Finnish stop words and Snowball Finnish stemmer
+    #[serde(rename = "finnish-lucene")]
+    FinnishLucene,
+    /// Lucene's `GalicianAnalyzer`: Galician stop words and RSLP Galician stemmer
+    #[serde(rename = "galician-lucene")]
+    GalicianLucene,
+    /// Lucene's `GreekAnalyzer`: Greek lowercasing/diacritic stripping, Greek stop words
+    /// and Ntais' Greek stemmer
+    #[serde(rename = "greek-lucene")]
+    GreekLucene,
+    /// Lucene's `HindiAnalyzer`: decimal digit folding, Indic and Hindi normalization,
+    /// Hindi stop words and light Hindi stemmer
+    #[serde(rename = "hindi-lucene")]
+    HindiLucene,
+    /// Lucene's `HungarianAnalyzer`: Hungarian stop words and Snowball Hungarian stemmer
+    #[serde(rename = "hungarian-lucene")]
+    HungarianLucene,
+    /// Lucene's `IndonesianAnalyzer`: Indonesian stop words and Tala's Indonesian stemmer
+    #[serde(rename = "indonesian-lucene")]
+    IndonesianLucene,
+    /// Lucene's `IrishAnalyzer`: hyphenation stop filter, elision, Irish lowercasing, Irish
+    /// stop words and Snowball Irish stemmer
+    #[serde(rename = "irish-lucene")]
+    IrishLucene,
+    /// Lucene's `LatvianAnalyzer`: Latvian stop words and light Latvian stemmer
+    #[serde(rename = "latvian-lucene")]
+    LatvianLucene,
+    /// Lucene's `NorwegianAnalyzer`: Norwegian stop words and Snowball Norwegian stemmer
+    #[serde(rename = "norwegian-lucene")]
+    NorwegianLucene,
+    /// Lucene's `PersianAnalyzer`: ZWNJ-to-space char filter, decimal digit folding, Arabic
+    /// and Persian normalization and Persian stop words
+    #[serde(rename = "persian-lucene")]
+    PersianLucene,
+    /// Lucene's `RomanianAnalyzer`: Romanian stop words and Snowball Romanian stemmer
+    #[serde(rename = "romanian-lucene")]
+    RomanianLucene,
+    /// Lucene's `TurkishAnalyzer`: apostrophe stripping, Turkish lowercasing, Turkish stop
+    /// words and Snowball Turkish stemmer
+    #[serde(rename = "turkish-lucene")]
+    TurkishLucene,
     /// Lucene's `CJKAnalyzer`: the bigrams of `cjk` without its stop words
     #[serde(rename = "cjk-lucene")]
     CjkLucene,
     /// Japanese words found in an installed MeCab IPADIC dictionary, after Lucene's
-    /// Kuromoji (feature `text-cjk-dict`)
+    /// Kuromoji in search mode (feature `text-cjk-dict`)
     #[serde(rename = "ja-dict")]
     JaDict,
-    /// Chinese words found in an installed word list with frequencies, after Lucene's
-    /// SmartChineseAnalyzer (feature `text-cjk-dict`)
+    /// Japanese words after Lucene's Kuromoji in normal mode (no compound splitting;
+    /// feature `text-cjk-dict`)
+    #[serde(rename = "ja-dict-normal")]
+    JaDictNormal,
+    /// Japanese words after Lucene's Kuromoji in extended mode (search mode plus unigram
+    /// splitting of unknown words; feature `text-cjk-dict`)
+    #[serde(rename = "ja-dict-extended")]
+    JaDictExtended,
+    /// Chinese words found in an installed SmartChineseAnalyzer dictionary (or legacy
+    /// word list with frequencies; feature `text-cjk-dict`)
     #[serde(rename = "zh-dict")]
     ZhDict,
     /// Korean words found in an installed mecab-ko-dic dictionary, after Lucene's Nori
@@ -166,7 +249,7 @@ impl Analyzer {
 
     /// The analyzers that no tag has by default: `cjk`, which the CJK tags have, and
     /// the analyzers that follow Lucene's.
-    pub const NAMED: [Analyzer; 15] = [
+    pub const NAMED: [Analyzer; 36] = [
         Analyzer::Cjk,
         Analyzer::Porter,
         Analyzer::EnglishLucene,
@@ -178,15 +261,43 @@ impl Analyzer {
         Analyzer::DutchLucene,
         Analyzer::RussianLucene,
         Analyzer::SwedishLucene,
+        Analyzer::ArabicLucene,
+        Analyzer::ArmenianLucene,
+        Analyzer::BasqueLucene,
+        Analyzer::BulgarianLucene,
+        Analyzer::CatalanLucene,
+        Analyzer::CzechLucene,
+        Analyzer::DanishLucene,
+        Analyzer::FinnishLucene,
+        Analyzer::GalicianLucene,
+        Analyzer::GreekLucene,
+        Analyzer::HindiLucene,
+        Analyzer::HungarianLucene,
+        Analyzer::IndonesianLucene,
+        Analyzer::IrishLucene,
+        Analyzer::LatvianLucene,
+        Analyzer::NorwegianLucene,
+        Analyzer::PersianLucene,
+        Analyzer::RomanianLucene,
+        Analyzer::TurkishLucene,
         Analyzer::CjkLucene,
         Analyzer::JaDict,
+        Analyzer::JaDictNormal,
+        Analyzer::JaDictExtended,
         Analyzer::ZhDict,
         Analyzer::KoDict,
     ];
 
     /// Whether the analyzer reads an installed dictionary.
     pub fn needs_dictionary(self) -> bool {
-        matches!(self, Analyzer::JaDict | Analyzer::ZhDict | Analyzer::KoDict)
+        matches!(
+            self,
+            Analyzer::JaDict
+                | Analyzer::JaDictNormal
+                | Analyzer::JaDictExtended
+                | Analyzer::ZhDict
+                | Analyzer::KoDict
+        )
     }
 
     /// The analyzer that follows Lucene's analyzer of a primary language tag, as
@@ -202,6 +313,25 @@ impl Analyzer {
             "nl" => Analyzer::DutchLucene,
             "ru" => Analyzer::RussianLucene,
             "sv" => Analyzer::SwedishLucene,
+            "ar" => Analyzer::ArabicLucene,
+            "hy" => Analyzer::ArmenianLucene,
+            "eu" => Analyzer::BasqueLucene,
+            "bg" => Analyzer::BulgarianLucene,
+            "ca" => Analyzer::CatalanLucene,
+            "cs" => Analyzer::CzechLucene,
+            "da" => Analyzer::DanishLucene,
+            "fi" => Analyzer::FinnishLucene,
+            "gl" => Analyzer::GalicianLucene,
+            "el" => Analyzer::GreekLucene,
+            "hi" => Analyzer::HindiLucene,
+            "hu" => Analyzer::HungarianLucene,
+            "id" => Analyzer::IndonesianLucene,
+            "ga" => Analyzer::IrishLucene,
+            "lv" => Analyzer::LatvianLucene,
+            "no" | "nb" | "nn" => Analyzer::NorwegianLucene,
+            "fa" => Analyzer::PersianLucene,
+            "ro" => Analyzer::RomanianLucene,
+            "tr" => Analyzer::TurkishLucene,
             "ja" | "ko" | "zh" => Analyzer::CjkLucene,
             _ => return None,
         })
@@ -249,8 +379,29 @@ impl Analyzer {
             Analyzer::DutchLucene => "dutch-lucene",
             Analyzer::RussianLucene => "russian-lucene",
             Analyzer::SwedishLucene => "swedish-lucene",
+            Analyzer::ArabicLucene => "arabic-lucene",
+            Analyzer::ArmenianLucene => "armenian-lucene",
+            Analyzer::BasqueLucene => "basque-lucene",
+            Analyzer::BulgarianLucene => "bulgarian-lucene",
+            Analyzer::CatalanLucene => "catalan-lucene",
+            Analyzer::CzechLucene => "czech-lucene",
+            Analyzer::DanishLucene => "danish-lucene",
+            Analyzer::FinnishLucene => "finnish-lucene",
+            Analyzer::GalicianLucene => "galician-lucene",
+            Analyzer::GreekLucene => "greek-lucene",
+            Analyzer::HindiLucene => "hindi-lucene",
+            Analyzer::HungarianLucene => "hungarian-lucene",
+            Analyzer::IndonesianLucene => "indonesian-lucene",
+            Analyzer::IrishLucene => "irish-lucene",
+            Analyzer::LatvianLucene => "latvian-lucene",
+            Analyzer::NorwegianLucene => "norwegian-lucene",
+            Analyzer::PersianLucene => "persian-lucene",
+            Analyzer::RomanianLucene => "romanian-lucene",
+            Analyzer::TurkishLucene => "turkish-lucene",
             Analyzer::CjkLucene => "cjk-lucene",
             Analyzer::JaDict => "ja-dict",
+            Analyzer::JaDictNormal => "ja-dict-normal",
+            Analyzer::JaDictExtended => "ja-dict-extended",
             Analyzer::ZhDict => "zh-dict",
             Analyzer::KoDict => "ko-dict",
         }
@@ -363,8 +514,31 @@ pub fn language_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
         | Analyzer::GermanLight
         | Analyzer::DutchLucene
         | Analyzer::RussianLucene
-        | Analyzer::SwedishLucene => return lucene_analyzer(a),
-        Analyzer::JaDict | Analyzer::ZhDict | Analyzer::KoDict => {
+        | Analyzer::SwedishLucene
+        | Analyzer::ArabicLucene
+        | Analyzer::ArmenianLucene
+        | Analyzer::BasqueLucene
+        | Analyzer::BulgarianLucene
+        | Analyzer::CatalanLucene
+        | Analyzer::CzechLucene
+        | Analyzer::DanishLucene
+        | Analyzer::FinnishLucene
+        | Analyzer::GalicianLucene
+        | Analyzer::GreekLucene
+        | Analyzer::HindiLucene
+        | Analyzer::HungarianLucene
+        | Analyzer::IndonesianLucene
+        | Analyzer::IrishLucene
+        | Analyzer::LatvianLucene
+        | Analyzer::NorwegianLucene
+        | Analyzer::PersianLucene
+        | Analyzer::RomanianLucene
+        | Analyzer::TurkishLucene => return lucene_analyzer(a),
+        Analyzer::JaDict
+        | Analyzer::JaDictNormal
+        | Analyzer::JaDictExtended
+        | Analyzer::ZhDict
+        | Analyzer::KoDict => {
             unreachable!("a dictionary analyzer is built by dictionary_analyzer")
         }
         Analyzer::Arabic => L::Arabic,
@@ -400,34 +574,158 @@ pub fn language_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
 #[cfg(feature = "text")]
 fn lucene_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
     use filters::{self as f, MapFilter};
+    use lucene_lang as ll;
+    use lucene_stops as ls;
     use tantivy::tokenizer::{Language as L, StopWordFilter, TextAnalyzer};
-    type Map = fn(&str) -> Option<String>;
-    let (before, stop, stem): (Option<Map>, Option<L>, Map) = match a {
-        Analyzer::EnglishLucene => (Some(f::possessive), Some(L::English), f::porter),
-        Analyzer::FrenchLight => (Some(f::french_elision), Some(L::French), f::french_light),
-        Analyzer::SpanishLight => (None, Some(L::Spanish), f::spanish_light),
-        Analyzer::ItalianLight => (Some(f::italian_elision), Some(L::Italian), f::italian_light),
-        Analyzer::PortugueseLight => (None, Some(L::Portuguese), f::portuguese_light),
-        Analyzer::GermanLight => (None, Some(L::German), f::german_light),
-        Analyzer::DutchLucene => (None, Some(L::Dutch), f::dutch),
-        Analyzer::RussianLucene => (None, Some(L::Russian), f::russian),
-        // Lucene's Swedish list differs from Tantivy's in one word
-        Analyzer::SwedishLucene => (None, None, f::swedish),
-        _ => unreachable!("not a Lucene analyzer: {a:?}"),
-    };
-    let stop = match stop {
-        Some(l) => StopWordFilter::new(l).expect("stop words"),
-        None => StopWordFilter::remove(f::SWEDISH_STOP_WORDS.map(String::from)),
-    };
-    let b = TextAnalyzer::builder(standard::StandardTokenizer).dynamic();
-    let b = match before {
-        Some(g) => b.filter_dynamic(MapFilter(g)),
-        None => b,
-    };
-    b.filter_dynamic(MapFilter(f::lowercase))
-        .filter_dynamic(stop)
-        .filter_dynamic(MapFilter(stem))
-        .build()
+
+    fn stop_list(words: &[&str]) -> StopWordFilter {
+        StopWordFilter::remove(words.iter().map(|&w| w.to_string()))
+    }
+    fn std_builder() -> tantivy::tokenizer::TextAnalyzerBuilder {
+        TextAnalyzer::builder(standard::StandardTokenizer).dynamic()
+    }
+
+    match a {
+        Analyzer::ArabicLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(MapFilter(ll::decimal_digits))
+            .filter_dynamic(stop_list(ls::ARABIC))
+            .filter_dynamic(MapFilter(ll::arabic_normalize))
+            .filter_dynamic(MapFilter(ll::arabic_stem))
+            .build(),
+        Analyzer::ArmenianLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::ARMENIAN))
+            .filter_dynamic(MapFilter(snowball::armenian))
+            .build(),
+        Analyzer::BasqueLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::BASQUE))
+            .filter_dynamic(MapFilter(snowball::basque))
+            .build(),
+        Analyzer::BulgarianLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::BULGARIAN))
+            .filter_dynamic(MapFilter(ll::bulgarian_stem))
+            .build(),
+        Analyzer::CatalanLucene => std_builder()
+            .filter_dynamic(MapFilter(ll::catalan_elision))
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::CATALAN))
+            .filter_dynamic(MapFilter(snowball::catalan))
+            .build(),
+        Analyzer::CzechLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::CZECH))
+            .filter_dynamic(MapFilter(ll::czech_stem))
+            .build(),
+        Analyzer::DanishLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::DANISH))
+            .filter_dynamic(MapFilter(f::danish))
+            .build(),
+        Analyzer::FinnishLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::FINNISH))
+            .filter_dynamic(MapFilter(f::finnish))
+            .build(),
+        Analyzer::GalicianLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::GALICIAN))
+            .filter_dynamic(MapFilter(ll::galician_stem))
+            .build(),
+        Analyzer::GreekLucene => std_builder()
+            .filter_dynamic(MapFilter(ll::greek_lowercase))
+            .filter_dynamic(stop_list(ls::GREEK))
+            .filter_dynamic(MapFilter(ll::greek_stem))
+            .build(),
+        Analyzer::HindiLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(MapFilter(ll::decimal_digits))
+            .filter_dynamic(MapFilter(ll::indic_hindi_normalize))
+            .filter_dynamic(stop_list(ls::HINDI))
+            .filter_dynamic(MapFilter(ll::hindi_stem))
+            .build(),
+        Analyzer::HungarianLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::HUNGARIAN))
+            .filter_dynamic(MapFilter(f::hungarian))
+            .build(),
+        Analyzer::IndonesianLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::INDONESIAN))
+            .filter_dynamic(MapFilter(ll::indonesian_stem))
+            .build(),
+        Analyzer::IrishLucene => std_builder()
+            .filter_dynamic(stop_list(&ll::IRISH_HYPHENATIONS))
+            .filter_dynamic(MapFilter(ll::irish_elision))
+            .filter_dynamic(MapFilter(ll::irish_lowercase))
+            .filter_dynamic(stop_list(ls::IRISH))
+            .filter_dynamic(MapFilter(snowball::irish))
+            .build(),
+        Analyzer::LatvianLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::LATVIAN))
+            .filter_dynamic(MapFilter(ll::latvian_stem))
+            .build(),
+        Analyzer::NorwegianLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::NORWEGIAN))
+            .filter_dynamic(MapFilter(f::norwegian))
+            .build(),
+        Analyzer::PersianLucene => TextAnalyzer::builder(ll::PersianStandardTokenizer)
+            .dynamic()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(MapFilter(ll::decimal_digits))
+            .filter_dynamic(MapFilter(ll::arabic_normalize))
+            .filter_dynamic(MapFilter(ll::persian_normalize))
+            .filter_dynamic(stop_list(ls::PERSIAN))
+            .build(),
+        Analyzer::RomanianLucene => std_builder()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(stop_list(ls::ROMANIAN))
+            .filter_dynamic(MapFilter(f::romanian))
+            .build(),
+        Analyzer::TurkishLucene => std_builder()
+            .filter_dynamic(MapFilter(ll::turkish_apostrophe))
+            .filter_dynamic(MapFilter(ll::turkish_lowercase))
+            .filter_dynamic(stop_list(ls::TURKISH))
+            .filter_dynamic(MapFilter(f::turkish))
+            .build(),
+        _ => {
+            type Map = fn(&str) -> Option<String>;
+            let (before, stop, stem): (Option<Map>, Option<L>, Map) = match a {
+                Analyzer::EnglishLucene => (Some(f::possessive), Some(L::English), f::porter),
+                Analyzer::FrenchLight => {
+                    (Some(f::french_elision), Some(L::French), f::french_light)
+                }
+                Analyzer::SpanishLight => (None, Some(L::Spanish), f::spanish_light),
+                Analyzer::ItalianLight => {
+                    (Some(f::italian_elision), Some(L::Italian), f::italian_light)
+                }
+                Analyzer::PortugueseLight => (None, Some(L::Portuguese), f::portuguese_light),
+                Analyzer::GermanLight => (None, Some(L::German), f::german_light),
+                Analyzer::DutchLucene => (None, Some(L::Dutch), f::dutch),
+                Analyzer::RussianLucene => (None, Some(L::Russian), f::russian),
+                // Lucene's Swedish list differs from Tantivy's in one word
+                Analyzer::SwedishLucene => (None, None, f::swedish),
+                _ => unreachable!("not a Lucene analyzer: {a:?}"),
+            };
+            let stop = match stop {
+                Some(l) => StopWordFilter::new(l).expect("stop words"),
+                None => StopWordFilter::remove(f::SWEDISH_STOP_WORDS.map(String::from)),
+            };
+            let b = std_builder();
+            let b = match before {
+                Some(g) => b.filter_dynamic(MapFilter(g)),
+                None => b,
+            };
+            b.filter_dynamic(MapFilter(f::lowercase))
+                .filter_dynamic(stop)
+                .filter_dynamic(MapFilter(stem))
+                .build()
+        }
+    }
 }
 
 /// A text field's analysis without its tokenizer: a prefix, wildcard, fuzzy or
@@ -436,6 +734,7 @@ fn lucene_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
 #[cfg(feature = "text")]
 pub fn normalizer(analyzer: Option<Analyzer>) -> tantivy::tokenizer::TextAnalyzer {
     use filters::{self as f, MapFilter};
+    use lucene_lang as ll;
     use tantivy::tokenizer::{AsciiFoldingFilter, LowerCaser, RawTokenizer, TextAnalyzer};
     fn width(s: &str) -> Option<String> {
         Some(cjk::fold_word(s))
@@ -456,7 +755,13 @@ pub fn normalizer(analyzer: Option<Analyzer>) -> tantivy::tokenizer::TextAnalyze
             .build(),
         // Nori folds no widths
         Some(Analyzer::KoDict) => java().build(),
-        Some(Analyzer::CjkLucene | Analyzer::JaDict | Analyzer::ZhDict) => raw()
+        Some(
+            Analyzer::CjkLucene
+            | Analyzer::JaDict
+            | Analyzer::JaDictNormal
+            | Analyzer::JaDictExtended
+            | Analyzer::ZhDict,
+        ) => raw()
             .filter_dynamic(MapFilter(width))
             .filter_dynamic(MapFilter(f::lowercase))
             .build(),
@@ -465,6 +770,25 @@ pub fn normalizer(analyzer: Option<Analyzer>) -> tantivy::tokenizer::TextAnalyze
         Some(Analyzer::ItalianLight) => {
             java().filter_dynamic(MapFilter(f::italian_elision)).build()
         }
+        Some(Analyzer::ArabicLucene) => raw()
+            .filter_dynamic(MapFilter(ll::arabic_pipeline_normalize))
+            .build(),
+        Some(Analyzer::PersianLucene) => raw()
+            .filter_dynamic(MapFilter(ll::persian_pipeline_normalize))
+            .build(),
+        Some(Analyzer::HindiLucene) => raw()
+            .filter_dynamic(MapFilter(ll::hindi_pipeline_normalize))
+            .build(),
+        Some(Analyzer::GreekLucene) => raw().filter_dynamic(MapFilter(ll::greek_lowercase)).build(),
+        Some(Analyzer::CatalanLucene) => raw()
+            .filter_dynamic(MapFilter(ll::catalan_pipeline_normalize))
+            .build(),
+        Some(Analyzer::IrishLucene) => raw()
+            .filter_dynamic(MapFilter(ll::irish_pipeline_normalize))
+            .build(),
+        Some(Analyzer::TurkishLucene) => raw()
+            .filter_dynamic(MapFilter(ll::turkish_lowercase))
+            .build(),
         Some(
             Analyzer::EnglishLucene
             | Analyzer::SpanishLight
@@ -472,7 +796,19 @@ pub fn normalizer(analyzer: Option<Analyzer>) -> tantivy::tokenizer::TextAnalyze
             | Analyzer::GermanLight
             | Analyzer::DutchLucene
             | Analyzer::RussianLucene
-            | Analyzer::SwedishLucene,
+            | Analyzer::SwedishLucene
+            | Analyzer::ArmenianLucene
+            | Analyzer::BasqueLucene
+            | Analyzer::BulgarianLucene
+            | Analyzer::CzechLucene
+            | Analyzer::DanishLucene
+            | Analyzer::FinnishLucene
+            | Analyzer::GalicianLucene
+            | Analyzer::HungarianLucene
+            | Analyzer::IndonesianLucene
+            | Analyzer::LatvianLucene
+            | Analyzer::NorwegianLucene
+            | Analyzer::RomanianLucene,
         ) => java().build(),
         Some(_) => raw().filter_dynamic(LowerCaser).build(),
     }

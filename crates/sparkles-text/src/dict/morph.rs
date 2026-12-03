@@ -3,29 +3,34 @@
 //!
 //! Both tokenizers run the Viterbi search over the lattice of every word of the
 //! dictionary, and of every unknown word that `char.def` makes, that starts at each
-//! character of the whole text, with the costs of the words and of each pair of adjacent
-//! ones. They commit to a prefix of the best path wherever a single path is left alive,
-//! and they drop words that start with punctuation.
+//! UTF-16 code unit of the whole text, with the costs of the words and of each pair of
+//! adjacent ones. They commit to a prefix of the best path wherever a single path is
+//! left alive, and they drop words that start with punctuation.
 //!
-//! * Kuromoji runs on the text with its widths folded. An unknown word is one character,
-//!   or the run of characters of its category, punctuation or not as the first is. In
-//!   search mode, where a word on the best path is long (more than two Han characters,
-//!   or more than seven other characters), the lattice under it is scored again with a
-//!   penalty on long words, and the best path under it is taken instead when it costs no
-//!   more than the long word with its penalty. The analyzer replaces inflected words by
-//!   their base form, drops the parts of speech of `stoptags.txt` and the words of
-//!   `stopwords.txt`, removes the final `ー` of a Katakana word of four characters or
-//!   more and lowercases.
+//! * Kuromoji runs on the text with its widths folded, supporting normal, search, and
+//!   extended modes as well as an optional user dictionary. An unknown word is one code
+//!   unit, or the run of code units of its category, punctuation or not as the first is,
+//!   up to 1,024 UTF-16 code units. In search and extended modes, where a non-user word
+//!   on the best path is long (more than two Han code units, or more than seven other
+//!   code units), the lattice under it is scored again with a penalty on long words, and
+//!   the best path under it is taken instead when it costs no more than the long word
+//!   with its penalty. In extended mode, unknown words on the best path are additionally
+//!   split into unigrams. The analyzer replaces inflected words by their base form, drops
+//!   the parts of speech of `stoptags.txt` and the words of `stopwords.txt`, removes the
+//!   final `ー` of a Katakana word of four characters or more and lowercases.
 //! * Nori skips one space before a word and charges 3,000 for a word after a space that
-//!   cannot start one (an ending, a particle, a copula or a suffix). An unknown word is
-//!   one character, or the run of characters of one script, punctuation or digits or
-//!   not as the first is. A compound is replaced by its parts and an inflected or
-//!   preanalyzed word by its morphemes. The analyzer drops the parts of speech of its
-//!   default stop tags, replaces a Hanja word by its Hangul reading and lowercases.
+//!   cannot start one (an ending, a particle, a copula or a suffix), and supports an
+//!   optional user dictionary. An unknown word is one code unit, or the run of code units
+//!   of one script, punctuation or digits or not as the first is, up to 1,024 UTF-16 code
+//!   units. A compound is replaced by its parts and an inflected or preanalyzed word by
+//!   its morphemes. The analyzer drops the parts of speech of its default stop tags,
+//!   replaces a Hanja word by its Hangul reading and lowercases.
 //!
 //! The tokenizers read the text as UTF-16 code units, and Java's character properties
-//! of Unicode 15.0 ([`super::java_tables`]). A character above U+FFFF counts as two
-//! units, and has the properties of its high surrogate, as it does in Java.
+//! of Unicode 15.0 ([`super::java_tables`]). A character above U+FFFF occupies two code
+//! units (high and low surrogate), so a 1,024-unit unknown run whose boundary falls
+//! inside a surrogate pair cuts inside that pair just as Lucene does, emitting U+FFFD for
+//! each unpaired half.
 //!
 //! This module is a port of `JapaneseTokenizer`, `KoreanTokenizer` and the filters of
 //! `JapaneseAnalyzer` and `KoreanAnalyzer` in Lucene 9.11.1 (Apache-2.0, Copyright The
@@ -33,7 +38,8 @@
 //! from the same release.
 
 use super::java_tables::RANGES;
-use super::{Dictionary, Layout, NONE};
+use super::user::{JA_LEFT_ID, JA_RIGHT_ID, KO_LEFT_ID, USER_WORD_COST};
+use super::{Dictionary, JapaneseMode, Layout, NONE};
 use tantivy::tokenizer::Token;
 
 const PUNCT: u16 = 1;
@@ -43,34 +49,33 @@ const DIGIT: u16 = 8;
 const SCRIPT_COMMON: u16 = 1;
 const SCRIPT_INHERITED: u16 = 2;
 /// Kuromoji's and Nori's longest unknown word, in UTF-16 code units.
-const MAX_UNKNOWN: u32 = 1024;
+const MAX_UNKNOWN: usize = 1024;
 /// How far, in UTF-16 code units, the tokenizers search past the committed prefix
 /// before they commit to the cheapest path so far.
-const MAX_BACKTRACE_GAP: u32 = 1024;
+const MAX_BACKTRACE_GAP: usize = 1024;
 
-/// The Java properties of `c`, or of its high surrogate above U+FFFF.
-fn java(c: char) -> u16 {
-    let u = c as u32;
-    let unit = if u > 0xFFFF {
-        0xD800 + ((u - 0x10000) >> 10)
-    } else {
-        u
-    } as u16;
+/// The Java properties of a UTF-16 code unit.
+fn java_u16(unit: u16) -> u16 {
     let i = RANGES.partition_point(|r| r.1 < unit);
     RANGES.get(i).map_or(0, |r| r.2)
 }
 
-/// A character of the text with what the tokenizers ask of it.
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xDC00..=0xDFFF).contains(&unit)
+}
+
+/// A UTF-16 code unit of the text with what the tokenizers ask of it.
 #[derive(Clone, Copy)]
 struct Ch {
-    /// its byte offset in the analyzed text
-    at: usize,
+    /// start byte of the Unicode scalar in the analyzed UTF-8 string
+    byte_from: usize,
+    /// end byte of the Unicode scalar in the analyzed UTF-8 string
+    byte_to: usize,
+    /// true for BMP scalars and high surrogates; false for low surrogates
+    is_char_start: bool,
     /// its `char.def` category, as Lucene's builder keeps it
     class: u8,
     java: u16,
-    units: u8,
-    /// its offset in UTF-16 code units
-    unit: u32,
 }
 
 impl Ch {
@@ -82,8 +87,15 @@ impl Ch {
     }
 }
 
-/// A node of the lattice: a word that ends at a position, with the cost of the best path
-/// to its end and the node before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeKind {
+    Known,
+    Unknown,
+    User,
+}
+
+/// A node of the lattice: a word that ends at a UTF-16 position, with the cost of the
+/// best path to its end and the node before it.
 #[derive(Clone, Copy)]
 struct Node {
     cost: i64,
@@ -95,23 +107,35 @@ struct Node {
     /// the node before it, at `back`
     back_index: usize,
     entry: u32,
+    kind: NodeKind,
 }
 
-/// A word of the best path: its characters and its dictionary entry.
-type Word = (usize, usize, u32);
+#[derive(Clone, Copy)]
+enum WordKind {
+    Dict(u32),
+    User(u32),
+    ExtendedUnigram,
+}
+
+/// A word of the best path: its UTF-16 range and dictionary/user origin.
+#[derive(Clone, Copy)]
+struct Word {
+    start: usize,
+    end: usize,
+    kind: WordKind,
+}
 
 struct Lattice<'a> {
     d: &'a Dictionary,
     text: &'a str,
-    /// the length of `text` in UTF-16 code units
-    units: u32,
+    units: Vec<u16>,
     cs: Vec<Ch>,
-    /// the character at each byte offset of `text` where one starts
-    char_at: Vec<u32>,
+    /// the UTF-16 unit index at each UTF-8 char boundary of `text`
+    unit_at_byte: Vec<u32>,
     nodes: Vec<Vec<Node>>,
-    /// the furthest position a node ends at so far
+    /// the furthest UTF-16 position a node ends at so far
     max_end: usize,
-    /// where the last committed prefix ends
+    /// where the last committed prefix ends (UTF-16 index)
     committed: usize,
     words: Vec<Word>,
     found: Vec<(usize, u32)>,
@@ -119,22 +143,26 @@ struct Lattice<'a> {
 
 impl<'a> Lattice<'a> {
     fn new(d: &'a Dictionary, text: &'a str) -> Self {
+        let mut units = Vec::with_capacity(text.len());
         let mut cs = Vec::with_capacity(text.len());
-        let mut char_at = vec![u32::MAX; text.len() + 1];
-        let mut unit = 0;
+        let mut unit_at_byte = vec![u32::MAX; text.len() + 1];
+        let mut buf = [0u16; 2];
         for (at, c) in text.char_indices() {
-            char_at[at] = cs.len() as u32;
-            cs.push(Ch {
-                at,
-                class: d.lucene_class(c),
-                java: java(c),
-                units: c.len_utf16() as u8,
-                unit,
-            });
-            unit += c.len_utf16() as u32;
+            unit_at_byte[at] = cs.len() as u32;
+            let end = at + c.len_utf8();
+            let encoded = c.encode_utf16(&mut buf);
+            for (idx, &u) in encoded.iter().enumerate() {
+                units.push(u);
+                cs.push(Ch {
+                    byte_from: at,
+                    byte_to: end,
+                    is_char_start: idx == 0,
+                    class: d.lucene_class_u16(u),
+                    java: java_u16(u),
+                });
+            }
         }
-        let units = unit;
-        char_at[text.len()] = cs.len() as u32;
+        unit_at_byte[text.len()] = cs.len() as u32;
         let mut nodes = vec![Vec::new(); cs.len() + 1];
         nodes[0].push(Node {
             cost: 0,
@@ -143,13 +171,14 @@ impl<'a> Lattice<'a> {
             start: 0,
             back_index: 0,
             entry: NONE,
+            kind: NodeKind::Known,
         });
         Lattice {
             d,
             text,
             units,
             cs,
-            char_at,
+            unit_at_byte,
             nodes,
             max_end: 0,
             committed: 0,
@@ -158,18 +187,9 @@ impl<'a> Lattice<'a> {
         }
     }
 
-    fn byte(&self, i: usize) -> usize {
-        self.cs.get(i).map_or(self.text.len(), |c| c.at)
-    }
-
-    /// The UTF-16 offset of position `i`.
-    fn unit(&self, i: usize) -> u32 {
-        self.cs.get(i).map_or(self.units, |c| c.unit)
-    }
-
-    /// Whether the search has gone `MAX_BACKTRACE_GAP` units past the committed prefix.
+    /// Whether the search has gone `MAX_BACKTRACE_GAP` UTF-16 units past the committed prefix.
     fn gap(&self, pos: usize) -> bool {
-        self.unit(pos) - self.unit(self.committed) >= MAX_BACKTRACE_GAP
+        pos - self.committed >= MAX_BACKTRACE_GAP
     }
 
     /// Keeps only the cheapest node at or after `pos`, as Lucene does before it forces a
@@ -205,19 +225,39 @@ impl<'a> Lattice<'a> {
         }
     }
 
-    /// The dictionary words that start at character `i`: (end, entry).
+    /// The dictionary words that start at UTF-16 position `i`: (end_u16, entry).
     fn known(&mut self, i: usize) -> Vec<(usize, u32)> {
+        if !self.cs[i].is_char_start {
+            return Vec::new();
+        }
         self.found.clear();
-        self.d.lookup(self.text, self.cs[i].at, &mut self.found);
+        self.d
+            .lookup(self.text, self.cs[i].byte_from, &mut self.found);
         self.found
             .iter()
-            .map(|&(end, e)| (self.char_at[end] as usize, e))
+            .map(|&(end_byte, e)| (self.unit_at_byte[end_byte] as usize, e))
+            .collect()
+    }
+
+    /// The user-dictionary phrases that start at UTF-16 position `i`: (end_u16, phrase_id).
+    fn user_matches(&mut self, i: usize) -> Vec<(usize, u32)> {
+        let Some(user) = self.d.user.as_deref() else {
+            return Vec::new();
+        };
+        if !self.cs[i].is_char_start {
+            return Vec::new();
+        }
+        self.found.clear();
+        user.lookup(self.text, self.cs[i].byte_from, &mut self.found);
+        self.found
+            .iter()
+            .map(|&(end_byte, id)| (self.unit_at_byte[end_byte] as usize, id))
             .collect()
     }
 
     /// The entries of the unknown words of category `class`.
     fn unknown(&self, class: u8) -> std::ops::Range<u32> {
-        let (s, n) = self.d.unknown[class as usize];
+        let (s, n) = self.d.data.unknown[class as usize];
         s..s + n
     }
 
@@ -255,90 +295,116 @@ impl<'a> Lattice<'a> {
 
     // ------------------------------------------------------------------- Kuromoji
 
-    /// The words of the best path of Kuromoji's search mode.
-    fn kuromoji(mut self) -> Vec<Word> {
+    /// The words of the best path of Kuromoji in `mode`.
+    fn kuromoji(mut self, mode: JapaneseMode) -> Vec<Word> {
+        let search_mode = matches!(mode, JapaneseMode::Search | JapaneseMode::Extended);
+        let extended_mode = mode == JapaneseMode::Extended;
         let n = self.cs.len();
         let mut pos = 0;
+        let mut unknown_word_end_index: isize = -1;
         while pos < n {
             if self.nodes[pos].is_empty() {
                 pos += 1;
                 continue;
             }
             if self.frontier(pos) {
-                self.backtrace_ja(pos, 0);
+                self.backtrace_ja(pos, 0, search_mode, extended_mode);
                 self.nodes[pos][0].cost = 0;
             }
             if self.gap(pos) {
                 // Lucene's safety: commit to the cheapest path so far, which may not be
                 // the best path of the whole text
                 let at = self.prune_to_cheapest(pos);
-                self.backtrace_ja(at, 0);
+                self.backtrace_ja(at, 0, search_mode, extended_mode);
                 for n in &mut self.nodes[at] {
                     n.cost = 0;
                 }
                 pos = at;
                 continue;
             }
-            let known = self.known(pos);
-            for &(end, e) in &known {
-                self.add_ja(pos, end, e, false);
+            let mut any_matches = false;
+            let user_hits = self.user_matches(pos);
+            for &(end, id) in &user_hits {
+                self.add_ja(pos, end, id, NodeKind::User, false);
+                any_matches = true;
+            }
+            if !any_matches {
+                let known = self.known(pos);
+                for &(end, e) in &known {
+                    self.add_ja(pos, end, e, NodeKind::Known, false);
+                    any_matches = true;
+                }
+            }
+            // In normal mode, Kuromoji skips greedy unknown-word generation inside a
+            // previously emitted unknown word.
+            if !search_mode && unknown_word_end_index > pos as isize {
+                pos += 1;
+                continue;
             }
             let first = self.cs[pos];
-            let cat = &self.d.categories[first.class as usize];
-            if known.is_empty() || cat.invoke {
-                // Lucene counts the length in UTF-16 units, and a run whose limit falls
-                // inside a surrogate pair ends before that pair here
-                let (mut len, mut units) = (1, first.units as u32);
+            let cat = &self.d.data.categories[first.class as usize];
+            if !any_matches || cat.invoke {
+                let mut len = 1;
                 if cat.group {
                     while pos + len < n
-                        && units + self.cs[pos + len].units as u32 <= MAX_UNKNOWN
+                        && len < MAX_UNKNOWN
                         && self.cs[pos + len].class == first.class
                         && self.cs[pos + len].punct() == first.punct()
                     {
-                        units += self.cs[pos + len].units as u32;
                         len += 1;
                     }
                 }
                 for e in self.unknown(first.class) {
-                    self.add_ja(pos, pos + len, e, false);
+                    self.add_ja(pos, pos + len, e, NodeKind::Unknown, false);
                 }
+                unknown_word_end_index = (pos + len) as isize;
             }
             pos += 1;
         }
         if n > 0 {
             let k = self.best_end();
-            self.backtrace_ja(n, k);
+            self.backtrace_ja(n, k, search_mode, extended_mode);
         }
         self.words
     }
 
-    fn add_ja(&mut self, from: usize, end: usize, e: u32, penalize: bool) {
-        let entry = self.d.entries[e as usize];
-        let (cost, k) = self.best_before(from, entry.left, 0);
-        let mut cost = cost + entry.cost as i64;
-        if penalize {
+    fn ja_entry_cost_ids(&self, e: u32, kind: NodeKind) -> (u16, u16, i64) {
+        if kind == NodeKind::User {
+            (JA_LEFT_ID, JA_RIGHT_ID, USER_WORD_COST as i64)
+        } else {
+            let entry = self.d.data.entries[e as usize];
+            // Kuromoji's dictionary keeps one id, the left one
+            (entry.left, entry.left, entry.cost as i64)
+        }
+    }
+
+    fn add_ja(&mut self, from: usize, end: usize, e: u32, kind: NodeKind, penalize: bool) {
+        let (left, right, word_cost) = self.ja_entry_cost_ids(e, kind);
+        let (cost, k) = self.best_before(from, left, 0);
+        let mut cost = cost + word_cost;
+        if penalize && kind != NodeKind::User {
             cost += self.penalty(from, end);
         }
-        // Kuromoji's dictionary keeps one id, the left one
         self.nodes[end].push(Node {
             cost,
-            right: entry.left,
+            right,
             back: from,
             start: from,
             back_index: k,
             entry: e,
+            kind,
         });
         self.max_end = self.max_end.max(end);
     }
 
-    /// Kuromoji's search mode penalty of the word from `from` to `end`.
+    /// Kuromoji's search mode penalty of the word from `from` to `end` (in UTF-16 units).
     fn penalty(&self, from: usize, end: usize) -> i64 {
-        let word = &self.cs[from..end];
-        let len: i64 = word.iter().map(|c| c.units as i64).sum();
+        let len = (end - from) as i64;
         if len <= 2 {
             return 0;
         }
-        if word.iter().all(|c| self.d.kanji.contains(&c.class)) {
+        let word = &self.cs[from..end];
+        if word.iter().all(|c| self.d.data.kanji.contains(&c.class)) {
             (len - 2) * 3000
         } else if len > 7 {
             (len - 7) * 1700
@@ -349,7 +415,7 @@ impl<'a> Lattice<'a> {
 
     /// Follows the best path back from node `k` at `end` to the committed prefix, and
     /// appends its words.
-    fn backtrace_ja(&mut self, end: usize, k: usize) {
+    fn backtrace_ja(&mut self, end: usize, k: usize, search_mode: bool, extended_mode: bool) {
         if end == self.committed {
             return;
         }
@@ -362,11 +428,12 @@ impl<'a> Lattice<'a> {
         let mut next_left: Option<u16> = None;
         while pos > self.committed {
             let node = self.nodes[pos][best];
-            let (mut back, mut e, mut next) = (node.back, node.entry, node.back_index);
-            if alternative.is_none() {
+            let (mut back, mut e, mut next, mut kind) =
+                (node.back, node.entry, node.back_index, node.kind);
+            if search_mode && alternative.is_none() && kind != NodeKind::User {
                 let penalty = self.penalty(back, pos);
                 if penalty > 0 {
-                    let right = self.d.entries[e as usize].left;
+                    let right = node.right;
                     let mut max_cost = node.cost + penalty;
                     if let Some(l) = next_left {
                         max_cost += self.d.connect(right, l) as i64;
@@ -388,17 +455,59 @@ impl<'a> Lattice<'a> {
                     {
                         alternative = Some(back);
                         let n = self.nodes[pos][i];
-                        (back, e, next) = (n.back, n.entry, n.back_index);
+                        (back, e, next, kind) = (n.back, n.entry, n.back_index, n.kind);
                     }
                 }
             }
             if alternative.is_some_and(|s| s >= back) {
                 alternative = None;
             }
-            if !self.cs[back].punct() {
-                words.push((back, pos, e));
+            if kind == NodeKind::User {
+                let user = self.d.user.as_deref().expect("user dictionary present");
+                let entry = user.ja_entry(e);
+                let mut segs = Vec::with_capacity(entry.segments.len());
+                let mut cur = back;
+                for &seg_len in &entry.segments {
+                    let seg_end = (cur + seg_len as usize).min(pos);
+                    segs.push((cur, seg_end));
+                    cur = seg_end;
+                }
+                for (s, seg_end) in segs.into_iter().rev() {
+                    if seg_end > s {
+                        words.push(Word {
+                            start: s,
+                            end: seg_end,
+                            kind: WordKind::User(e),
+                        });
+                    }
+                }
+            } else if extended_mode && kind == NodeKind::Unknown {
+                let length = pos - back;
+                let mut i = length;
+                while i > 0 {
+                    i -= 1;
+                    let mut char_len = 1;
+                    if i > 0 && is_low_surrogate(self.units[back + i]) {
+                        i -= 1;
+                        char_len = 2;
+                    }
+                    if !self.cs[back + i].punct() {
+                        words.push(Word {
+                            start: back + i,
+                            end: back + i + char_len,
+                            kind: WordKind::ExtendedUnigram,
+                        });
+                    }
+                }
+            } else if !self.cs[back].punct() {
+                words.push(Word {
+                    start: back,
+                    end: pos,
+                    kind: WordKind::Dict(e),
+                });
             }
-            next_left = Some(self.d.entries[e as usize].left);
+            let (left_id, _, _) = self.ja_entry_cost_ids(e, kind);
+            next_left = Some(left_id);
             pos = back;
             best = next;
         }
@@ -413,11 +522,11 @@ impl<'a> Lattice<'a> {
     /// keeping only the nodes that start at or after `start` and continuing from node
     /// `start_index` at `start` (Kuromoji's `pruneAndRescore`).
     fn rescore(&mut self, start: usize, end: usize, start_index: usize) {
-        let mut forward: Vec<Vec<(usize, u32)>> = vec![Vec::new(); end - start];
+        let mut forward: Vec<Vec<(usize, u32, NodeKind)>> = vec![Vec::new(); end - start];
         for p in (start + 1..=end).rev() {
             for n in &self.nodes[p] {
                 if n.back != usize::MAX && n.back >= start {
-                    forward[n.back - start].push((p, n.entry));
+                    forward[n.back - start].push((p, n.entry, n.kind));
                 }
             }
             self.nodes[p].clear();
@@ -429,29 +538,26 @@ impl<'a> Lattice<'a> {
             }
             if p == start {
                 let s = self.nodes[start][start_index];
-                let right = if start == 0 {
-                    0
-                } else {
-                    self.d.entries[s.entry as usize].left
-                };
-                for (to, e) in arcs {
-                    let entry = self.d.entries[e as usize];
-                    let cost = s.cost
-                        + entry.cost as i64
-                        + self.d.connect(right, entry.left) as i64
-                        + self.penalty(p, to);
+                let prev_right = if start == 0 { 0 } else { s.right };
+                for (to, e, kind) in arcs {
+                    let (left, right, word_cost) = self.ja_entry_cost_ids(e, kind);
+                    let mut cost = s.cost + word_cost + self.d.connect(prev_right, left) as i64;
+                    if kind != NodeKind::User {
+                        cost += self.penalty(p, to);
+                    }
                     self.nodes[to].push(Node {
                         cost,
-                        right: entry.left,
+                        right,
                         back: p,
                         start: p,
                         back_index: start_index,
                         entry: e,
+                        kind,
                     });
                 }
             } else {
-                for (to, e) in arcs {
-                    self.add_ja(p, to, e, true);
+                for (to, e, kind) in arcs {
+                    self.add_ja(p, to, e, kind, true);
                 }
             }
         }
@@ -459,10 +565,11 @@ impl<'a> Lattice<'a> {
 
     // ----------------------------------------------------------------------- Nori
 
-    /// The words of Nori's best path: (start after the skipped space, end, entry).
+    /// The words of Nori's best path: (start after the skipped space, end, kind).
     fn nori(mut self) -> Vec<Word> {
         let n = self.cs.len();
         let mut pos = 0;
+        let mut user_word_max_pos_ahead: isize = -1;
         while pos < n {
             if self.nodes[pos].is_empty() {
                 pos += 1;
@@ -489,19 +596,32 @@ impl<'a> Lattice<'a> {
                     pos = from;
                 }
             }
-            let known = self.known(pos);
-            for &(end, e) in &known {
-                self.add_ko(from, pos, end, e);
+            let mut any_matches = false;
+            let user_hits = self.user_matches(pos);
+            if let Some(&(end_u16, id)) = user_hits.last() {
+                any_matches = true;
+                let max_pos_ahead = end_u16 as isize - 1;
+                if max_pos_ahead > user_word_max_pos_ahead {
+                    self.add_ko_user(from, pos, end_u16, id);
+                    user_word_max_pos_ahead = max_pos_ahead;
+                }
+            }
+            if !any_matches {
+                let known = self.known(pos);
+                for &(end, e) in &known {
+                    self.add_ko(from, pos, end, e, NodeKind::Known);
+                    any_matches = true;
+                }
             }
             let first = self.cs[pos];
-            let cat = &self.d.categories[first.class as usize];
-            if known.is_empty() || cat.invoke {
+            let cat = &self.d.data.categories[first.class as usize];
+            if !any_matches || cat.invoke {
                 let mut class = first.class;
-                let (mut len, mut units) = (1, first.units as u32);
+                let mut len = 1;
                 if cat.group {
                     let mut script = first.script();
                     let common = |s: u16| s == SCRIPT_COMMON || s == SCRIPT_INHERITED;
-                    while pos + len < n && units + self.cs[pos + len].units as u32 <= MAX_UNKNOWN {
+                    while pos + len < n && len < MAX_UNKNOWN {
                         let ch = self.cs[pos + len];
                         let sc = ch.script();
                         let same = script == sc
@@ -511,9 +631,8 @@ impl<'a> Lattice<'a> {
                         if same
                             && ch.punct() == first.punct()
                             && (ch.java & DIGIT) == (first.java & DIGIT)
-                            && self.d.categories[ch.class as usize].group
+                            && self.d.data.categories[ch.class as usize].group
                         {
-                            units += ch.units as u32;
                             len += 1;
                         } else {
                             break;
@@ -525,7 +644,7 @@ impl<'a> Lattice<'a> {
                     }
                 }
                 for e in self.unknown(class) {
-                    self.add_ko(from, pos, pos + len, e);
+                    self.add_ko(from, pos, pos + len, e, NodeKind::Unknown);
                 }
             }
             pos += 1;
@@ -537,8 +656,8 @@ impl<'a> Lattice<'a> {
         self.words
     }
 
-    fn add_ko(&mut self, from: usize, start: usize, end: usize, e: u32) {
-        let entry = self.d.entries[e as usize];
+    fn add_ko(&mut self, from: usize, start: usize, end: usize, e: u32, kind: NodeKind) {
+        let entry = self.d.data.entries[e as usize];
         let spaces = start - from;
         let penalty = if spaces > 0 && space_penalized(self.d.tag(entry.pos)) {
             3000
@@ -553,6 +672,24 @@ impl<'a> Lattice<'a> {
             start,
             back_index: k,
             entry: e,
+            kind,
+        });
+        self.max_end = self.max_end.max(end);
+    }
+
+    fn add_ko_user(&mut self, from: usize, start: usize, end: usize, id: u32) {
+        let user = self.d.user.as_deref().expect("user dictionary present");
+        let right = user.ko_entry(id).right_id;
+        // User dictionary words have left POS NNG, which is never space-penalized.
+        let (cost, k) = self.best_before(from, KO_LEFT_ID, 0);
+        self.nodes[end].push(Node {
+            cost: cost + USER_WORD_COST as i64,
+            right,
+            back: from,
+            start,
+            back_index: k,
+            entry: id,
+            kind: NodeKind::User,
         });
         self.max_end = self.max_end.max(end);
     }
@@ -566,7 +703,15 @@ impl<'a> Lattice<'a> {
         let mut best = k;
         while pos > self.committed {
             let node = self.nodes[pos][best];
-            words.push((node.start, pos, node.entry));
+            let kind = match node.kind {
+                NodeKind::User => WordKind::User(node.entry),
+                NodeKind::Known | NodeKind::Unknown => WordKind::Dict(node.entry),
+            };
+            words.push(Word {
+                start: node.start,
+                end: pos,
+                kind,
+            });
             pos = node.back;
             best = node.back_index;
         }
@@ -806,25 +951,66 @@ impl Out {
 /// The tokens of `ja-dict`: Kuromoji's words of the text with its widths folded, after
 /// the filters of Lucene's `JapaneseAnalyzer`.
 pub(super) fn japanese(d: &Dictionary, text: &str) -> Vec<Token> {
-    debug_assert_eq!(d.layout, Layout::Ipadic);
+    debug_assert_eq!(d.data.layout, Layout::Ipadic);
     let folded = super::super::cjk::fold_chars(text);
     let analyzed: String = folded.iter().map(|c| c.0).collect();
-    // per character of `analyzed`, its source range
-    let origin: Vec<(usize, usize)> = folded.iter().map(|c| (c.1, c.2)).collect();
-    let lattice = Lattice::new(d, &analyzed);
-    let bytes: Vec<usize> = (0..=lattice.cs.len()).map(|i| lattice.byte(i)).collect();
-    let words = lattice.kuromoji();
-    let mut out = Out::new();
-    for (s, e, entry) in words {
-        let en = d.entries[entry as usize];
-        if en.pos != NONE && JA_STOP_TAGS.contains(&d.strings[en.pos as usize].as_str()) {
-            out.drop_one();
-            continue;
+    // per UTF-16 code unit of `analyzed`, its source byte range in `text`
+    let mut origin: Vec<(usize, usize)> = Vec::with_capacity(analyzed.len());
+    for &(c, s, e) in &folded {
+        for _ in 0..c.len_utf16() {
+            origin.push((s, e));
         }
-        let term = if en.base != NONE {
-            d.strings[en.base as usize].clone()
+    }
+    let lattice = Lattice::new(d, &analyzed);
+    let surfaces_units = lattice.units.clone();
+    let cs = lattice.cs.clone();
+    let words = lattice.kuromoji(d.mode);
+    let surface = |s: usize, e: usize| -> String {
+        if s == e {
+            return String::new();
+        }
+        let clean_start = cs[s].is_char_start;
+        let clean_end = e == cs.len() || cs[e].is_char_start;
+        if clean_start && clean_end {
+            let from = cs[s].byte_from;
+            let to = if e == cs.len() {
+                analyzed.len()
+            } else {
+                cs[e].byte_from
+            };
+            analyzed[from..to].to_string()
         } else {
-            analyzed[bytes[s]..bytes[e]].to_string()
+            String::from_utf16_lossy(&surfaces_units[s..e])
+        }
+    };
+    let mut out = Out::new();
+    for w in words {
+        let (s, e) = (w.start, w.end);
+        let term = match w.kind {
+            WordKind::Dict(entry) => {
+                let en = d.data.entries[entry as usize];
+                if en.pos != NONE
+                    && JA_STOP_TAGS.contains(&d.data.strings[en.pos as usize].as_str())
+                {
+                    out.drop_one();
+                    continue;
+                }
+                if en.base != NONE {
+                    d.data.strings[en.base as usize].clone()
+                } else {
+                    surface(s, e)
+                }
+            }
+            WordKind::User(id) => {
+                let user = d.user.as_deref().expect("user dictionary present");
+                let pos = &user.ja_entry(id).pos;
+                if JA_STOP_TAGS.contains(&pos.as_str()) {
+                    out.drop_one();
+                    continue;
+                }
+                surface(s, e)
+            }
+            WordKind::ExtendedUnigram => surface(s, e),
         };
         if JA_STOP_WORDS.contains(&term.as_str()) {
             out.drop_one();
@@ -838,51 +1024,123 @@ pub(super) fn japanese(d: &Dictionary, text: &str) -> Vec<Token> {
 /// The tokens of `ko-dict`: Nori's words, compounds and inflected words split into their
 /// parts, after the filters of Lucene's `KoreanAnalyzer`.
 pub(super) fn korean(d: &Dictionary, text: &str) -> Vec<Token> {
-    debug_assert_eq!(d.layout, Layout::KoDic);
+    debug_assert_eq!(d.data.layout, Layout::KoDic);
     let lattice = Lattice::new(d, text);
-    let bytes: Vec<usize> = (0..=lattice.cs.len()).map(|i| lattice.byte(i)).collect();
-    let first_punct: Vec<bool> = lattice.cs.iter().map(|c| c.punct()).collect();
+    let units = lattice.units.clone();
+    let cs = lattice.cs.clone();
     let words = lattice.nori();
-    let mut out = Out::new();
-    for (s, e, entry) in words {
-        let en = d.entries[entry as usize];
-        let (from, to) = (bytes[s], bytes[e]);
-        let surface = &text[from..to];
-        let morphemes = (en.kind != super::KIND_MORPHEME && en.parts != NONE)
-            .then(|| morphemes(&d.strings[en.parts as usize], en.kind, surface))
-            .filter(|m| !m.is_empty());
-        let Some(morphemes) = morphemes else {
-            if en.kind == super::KIND_MORPHEME && first_punct[s] {
-                continue;
-            }
-            if en.pos != NONE && ko_stop(d.tag(en.pos)) {
-                out.drop_one();
-                continue;
-            }
-            let term = if en.base != NONE {
-                d.strings[en.base as usize].clone()
-            } else {
-                surface.to_string()
-            };
-            out.keep(term, from, to);
-            continue;
-        };
-        // a compound's parts cover their own characters, counted back from its end;
-        // the morphemes of an inflected or preanalyzed word cover all of it
-        let mut ranges = vec![(from, to); morphemes.len()];
-        if en.kind == super::KIND_COMPOUND {
-            let mut end = to;
-            for (i, (form, _)) in morphemes.iter().enumerate().rev() {
-                let start = end.saturating_sub(form.len()).max(from);
-                ranges[i] = (start, end);
-                end = start;
-            }
+    let surface = |s: usize, e: usize| -> String {
+        if s == e {
+            return String::new();
         }
-        for ((form, tag), (a, b)) in morphemes.into_iter().zip(ranges) {
-            if ko_stop(tag) {
-                out.drop_one();
+        let clean_start = cs[s].is_char_start;
+        let clean_end = e == cs.len() || cs[e].is_char_start;
+        if clean_start && clean_end {
+            let from = cs[s].byte_from;
+            let to = if e == cs.len() {
+                text.len()
             } else {
-                out.keep(form, a, b);
+                cs[e].byte_from
+            };
+            text[from..to].to_string()
+        } else {
+            String::from_utf16_lossy(&units[s..e])
+        }
+    };
+    let mut out = Out::new();
+    for w in words {
+        let (s, e) = (w.start, w.end);
+        let (from, to) = (cs[s].byte_from, cs[e - 1].byte_to);
+        match w.kind {
+            WordKind::User(id) => {
+                let user = d.user.as_deref().expect("user dictionary present");
+                let entry = user.ko_entry(id);
+                let Some(segs) = &entry.segments else {
+                    if cs[s].punct() {
+                        continue;
+                    }
+                    out.keep(surface(s, e), from, to);
+                    continue;
+                };
+                // Compound user entry: texts slice forward from `s`, offsets count back from `e`,
+                // matching Nori's UserDictionary.getMorphemes and KoreanTokenizer.backtrace.
+                let mut forms = Vec::with_capacity(segs.len());
+                let mut cur = s;
+                for &seg_len in segs {
+                    let seg_end = (cur + seg_len as usize).min(e);
+                    forms.push((
+                        String::from_utf16_lossy(&units[cur..seg_end]),
+                        seg_len as usize,
+                    ));
+                    cur = seg_end;
+                }
+                let mut ranges = vec![(from, to); forms.len()];
+                let mut end_u16 = e;
+                for (i, &(_, seg_len)) in forms.iter().enumerate().rev() {
+                    let start_u16 = end_u16.saturating_sub(seg_len).max(s);
+                    let a = cs[start_u16].byte_from;
+                    let b = if end_u16 > start_u16 {
+                        cs[end_u16 - 1].byte_to
+                    } else {
+                        a
+                    };
+                    ranges[i] = (a, b);
+                    end_u16 = start_u16;
+                }
+                for ((form, _), (a, b)) in forms.into_iter().zip(ranges) {
+                    out.keep(form, a, b);
+                }
+            }
+            WordKind::Dict(entry) => {
+                let en = d.data.entries[entry as usize];
+                let surf = surface(s, e);
+                let morphemes = (en.kind != super::KIND_MORPHEME && en.parts != NONE)
+                    .then(|| morphemes(&d.data.strings[en.parts as usize], en.kind, &units[s..e]))
+                    .filter(|m| !m.is_empty());
+                let Some(morphemes) = morphemes else {
+                    if en.kind == super::KIND_MORPHEME && cs[s].punct() {
+                        continue;
+                    }
+                    if en.pos != NONE && ko_stop(d.tag(en.pos)) {
+                        out.drop_one();
+                        continue;
+                    }
+                    let term = if en.base != NONE {
+                        d.data.strings[en.base as usize].clone()
+                    } else {
+                        surf
+                    };
+                    out.keep(term, from, to);
+                    continue;
+                };
+                // a compound's parts cover their own characters, counted back from its end;
+                // the morphemes of an inflected or preanalyzed word cover all of it
+                let mut ranges = vec![(from, to); morphemes.len()];
+                if en.kind == super::KIND_COMPOUND {
+                    let mut end_u16 = e;
+                    for (i, (form, _)) in morphemes.iter().enumerate().rev() {
+                        let seg_u16 = form.encode_utf16().count();
+                        let start_u16 = end_u16.saturating_sub(seg_u16).max(s);
+                        let a = cs[start_u16].byte_from;
+                        let b = if end_u16 > start_u16 {
+                            cs[end_u16 - 1].byte_to
+                        } else {
+                            a
+                        };
+                        ranges[i] = (a, b);
+                        end_u16 = start_u16;
+                    }
+                }
+                for ((form, tag), (a, b)) in morphemes.into_iter().zip(ranges) {
+                    if ko_stop(tag) {
+                        out.drop_one();
+                    } else {
+                        out.keep(form, a, b);
+                    }
+                }
+            }
+            WordKind::ExtendedUnigram => {
+                unreachable!("Nori does not emit Kuromoji extended unigrams")
             }
         }
     }
@@ -891,10 +1149,9 @@ pub(super) fn korean(d: &Dictionary, text: &str) -> Vec<Token> {
 
 /// The morphemes of a mecab-ko-dic expression (`form/TAG/*` joined by `+`) as Nori reads
 /// them: an inflected word keeps the forms of the expression, and a compound or a
-/// preanalyzed word takes from its surface as many characters as each form has.
-fn morphemes<'e>(expr: &'e str, kind: u8, surface: &str) -> Vec<(String, &'e str)> {
+/// preanalyzed word takes from its surface as many UTF-16 units as each form has.
+fn morphemes<'e>(expr: &'e str, kind: u8, units: &[u16]) -> Vec<(String, &'e str)> {
     let mut out = Vec::new();
-    let units: Vec<u16> = surface.encode_utf16().collect();
     let mut at = 0;
     for part in expr.split('+') {
         let mut f = part.split('/');

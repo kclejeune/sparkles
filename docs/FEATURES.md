@@ -190,7 +190,7 @@ instruction counts, and the limits of attributing them to layout.
 
 | Capability | Status | Current scope and remaining work |
 |---|---|---|
-| [Full-text and vector search](search/README.md#search) | Core complete | BM25 full-text search supports online configuration, transactional reads and supported historical reads. Vector search supports HNSW indexes, hybrid ranking and embeddings on write. |
+| [Full-text and vector search](search/README.md#search) | Core complete | BM25 full-text search supports 29 Lucene-compatible analyzers, CJK dictionary segmentation with modes and user dictionaries, online configuration, transactional reads and supported historical reads. Vector search supports HNSW indexes, hybrid ranking and embeddings on write. |
 | [Paths and graph algorithms](search/README.md#search) | Core complete | Shortest, k-shortest, length-bounded weighted and bounded all-paths search run beside community detection, centrality, similarity and graph embeddings. Background progress, control-cost follow-up and Graphalytics acceptance remain under items 8 and 276. |
 | [GeoSPARQL](search/README.md#geosparql) | Core complete | OGC GeoSPARQL 1.1 functions, spatial indexes, joins, constant-geometry nearest-neighbour ordering, custom CRSs and map views are available. Per-row nearest-neighbour joins, polygon approximations, datum shifts and extra syntax remain under item 24. |
 

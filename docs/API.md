@@ -7740,24 +7740,37 @@ SELECT ?s ?score ?label WHERE {
     it by default: `{"en": "porter"}` selects it.
   * The analyzers `english-lucene`, `french-light`, `spanish-light`, `italian-light`,
     `portuguese-light`, `german-light`, `dutch-lucene`, `russian-lucene`,
-    `swedish-lucene` and `cjk-lucene` reproduce the Lucene analyzers that jena-text uses
-    for those languages, so a stemmed search finds the literals it finds in Jena. They
-    split words as Lucene does, so `aren't` and `3,14` stay whole. French and Italian
-    remove elided articles such as `l'`, English removes a possessive `'s`, and the stop
-    words are Lucene's. French, Spanish, Italian, Portuguese and German use Savoy's light
-    stemmers, which merge fewer forms than Snowball's, English uses Porter's stemmer,
-    Dutch adds Lucene's stem dictionary, and Russian reads `ё` as `е`. `cjk-lucene` pairs
-    CJK characters as `cjk` does, keeps words that mix Hangul and Latin letters whole and
+    `swedish-lucene`, `cjk-lucene`, `arabic-lucene`, `armenian-lucene`,
+    `basque-lucene`, `bulgarian-lucene`, `catalan-lucene`, `czech-lucene`,
+    `danish-lucene`, `finnish-lucene`, `galician-lucene`, `greek-lucene`,
+    `hindi-lucene`, `hungarian-lucene`, `indonesian-lucene`, `irish-lucene`,
+    `latvian-lucene`, `norwegian-lucene`, `persian-lucene`, `romanian-lucene` and
+    `turkish-lucene` reproduce the Lucene 9.11 analyzers that jena-text uses for those
+    languages, so a stemmed search finds the literals it finds in Jena. They split words
+    as Lucene does, so `aren't` and `3,14` stay whole. French, Italian, Catalan and Irish
+    remove elided articles, English removes a possessive `'s`, Turkish strips apostrophe
+    suffixes and applies Turkish dotless-I lowercasing, Greek strips accents and final
+    sigma, Persian replaces zero-width non-joiners with spaces and folds Arabic/Persian
+    variants, Arabic and Hindi fold non-ASCII decimal digits and script-specific
+    characters, and the stop words and stemmers match Lucene. `cjk-lucene` pairs CJK
+    characters as `cjk` does, keeps words that mix Hangul and Latin letters whole and
     removes Lucene's CJK stop words, such as `the` and `www`. No tag takes them by
-    default: `{"fr": "french-light", "ja": "cjk-lucene"}` selects them. A configuration
-    imported from Fuseki selects them for its languages. Their tokenizer follows the
-    grammar of Lucene's `StandardTokenizer` over Unicode 12.1, so an emoji, a flag or a
-    run of Thai is a word, and prefixes, wildcards and fuzzy words are lowercased as
-    Java lowercases them, so `İS*` finds `İstanbul`.
-  * `ja-dict`, `zh-dict` and `ko-dict` segment Japanese, Chinese and Korean text into
-    words with a dictionary instead of pairing characters. `ja-dict` and `ko-dict`
-    produce the tokens of Lucene's Kuromoji `JapaneseAnalyzer` and Nori
-    `KoreanAnalyzer`, and `zh-dict` cuts Chinese by word frequencies as jieba does.
+    default: `{"fr": "french-light", "el": "greek-lucene", "ja": "cjk-lucene"}` selects
+    them. Their tokenizer follows the grammar of Lucene's `StandardTokenizer` over
+    Unicode 12.1, so an emoji, a flag or a run of Thai is a word, and prefixes, wildcards
+    and fuzzy words are normalized as Lucene normalizes them, so `İS*` finds `İstanbul`.
+  * `ja-dict`, `ja-dict-normal`, `ja-dict-extended`, `zh-dict` and `ko-dict` segment
+    Japanese, Chinese and Korean text into words with a dictionary instead of pairing
+    characters. `ja-dict` runs Lucene's Kuromoji `JapaneseAnalyzer` in search mode,
+    `ja-dict-normal` runs Kuromoji in normal mode without compound splitting, and
+    `ja-dict-extended` runs Kuromoji in extended mode splitting unknown words into
+    unigrams; all three share one compiled `ja-dict.sdict`. `ko-dict` produces the tokens
+    of Lucene's Nori `KoreanAnalyzer`, and `zh-dict` supports Lucene's
+    `SmartChineseAnalyzer` (compiled from `coredict.mem` and `bigramdict.mem` or plain
+    text) as well as legacy jieba word-frequency dictionaries. Optional sidecar user
+    dictionaries (`ja-dict.user.txt` in Kuromoji CSV format and `ko-dict.user.txt` in
+    Nori format) are loaded automatically from the dictionary directory and included in
+    the recorded SHA-256 digest.
     `東京都に住んでいる` is indexed as `東京`, `都` and `住む`, so `京都` does not find it.
     Japanese words are reduced to their base form and particles, auxiliary verbs and
     Kuromoji's stop words are dropped. Korean compounds and inflected words are split
