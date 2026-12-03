@@ -185,15 +185,25 @@ Corpus, Zenodo record 18578. The 298 ontologies that
 ## Consistency and realization runs
 
 `scripts/elk-compare/ore-dl.py scan` accepts `--task classification`, `--task consistency`
-and `--task realization` (mapping to the corpus `instantiation` track) and keeps shared
-ontologies in the same development, held-out and final split across tasks.
-`el_classify`, `scripts/elk-compare/konclude.py`, `scripts/elk-compare/ElkClassify.java`
-and `scripts/elk-compare/elk.sh` accept `--task consistency` and `--task realization`
-together with `--realization FILE` (or `--output FILE` for consistency verdicts).
-`scripts/elk-compare/dl-oracle.py` checks consistency and realization equivalence
-directly between two reasoners, and `scripts/elk-compare/ours-compare.py --task` judges
-Sparkles consistency and realization runs against HermiT or Konclude under the same
-`equal`, `differs`, `sound` and `unsound` outcomes used for classification.
-`scripts/elk-compare/ore-dl-bench.py` runs interleaved rounds against Konclude and
-HermiT, judges round-one outputs and summarizes per-stratum medians, ratios and geometric
-means in JSONL and Markdown.
+and `--task realization` (mapping to the corpus `instantiation` track). It derives one
+deterministic split assignment from the shared inventory across tasks, preserving the
+classification split, and projects each task onto that assignment so task membership
+differences do not shift the development, held-out and final boundaries.
+
+`el_classify` accepts `--task consistency` and `--task realization`. Under `--task consistency`
+it writes the consistency verdict in its JSON line on standard output and takes no `--output FILE`
+option; under `--task realization` it writes the canonical realization output to `--realization FILE`.
+`scripts/elk-compare/konclude.py`, `scripts/elk-compare/ElkClassify.java` and
+`scripts/elk-compare/elk.sh` accept `--task consistency` with `--output FILE` for consistency
+verdicts and `--task realization` with `--realization FILE` (or `--output FILE`) for realization
+outputs.
+
+`scripts/elk-compare/dl-oracle.py` checks consistency and realization equivalence directly
+between two reasoners, and `scripts/elk-compare/ours-compare.py --task` judges Sparkles
+consistency and realization runs against HermiT or Konclude under the `equal`, `equal-common`,
+`differs`, `sound` and `unsound` outcomes, enforcing exact named-individual signature agreement
+when `--strict` is set. `scripts/elk-compare/ore-dl-bench.py` runs interleaved Sparkles and
+Konclude timing rounds, optionally runs HermiT once beforehand (or reads a recorded `--hermit-dir`)
+as a reference oracle outside the interleaved timing loop, judges round-one outputs and summarizes
+accepted, complete, judged-equal pairs alongside coverage and rejected diagnostics in JSONL and
+Markdown.

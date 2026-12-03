@@ -53,6 +53,15 @@ from urllib.parse import urljoin
 THING = "http://www.w3.org/2002/07/owl#Thing"
 NOTHING = "http://www.w3.org/2002/07/owl#Nothing"
 OWL_NS = "http://www.w3.org/2002/07/owl#"
+RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+RDFS_NS = "http://www.w3.org/2000/01/rdf-schema#"
+XSD_NS = "http://www.w3.org/2001/XMLSchema#"
+DEFAULT_PREFIXES = {
+    "owl": OWL_NS,
+    "rdf": RDF_NS,
+    "rdfs": RDFS_NS,
+    "xsd": XSD_NS,
+}
 XML_BASE = "{http://www.w3.org/XML/1998/namespace}base"
 TOKEN = re.compile(r"<([^>]*)>|([A-Za-z][\w.-]*)?:([\w.-]*)")
 
@@ -63,26 +72,47 @@ def expand(term, prefixes):
         return term
     if m.group(1) is not None:
         return m.group(1)
-    return prefixes.get(m.group(2) or "", "") + m.group(3)
+    p = m.group(2) or ""
+    if p not in prefixes:
+        raise ValueError(f"unresolved prefix {p!r} in {term!r}")
+    return prefixes[p] + m.group(3)
+
+
+def _resolve_owx_iri(el, prefixes, el_bases, fallback_base):
+    eff_base = el_bases.get(id(el), fallback_base)
+    if "IRI" in el.attrib:
+        raw = el.attrib["IRI"]
+        return urljoin(eff_base, raw) if eff_base else raw
+    if "abbreviatedIRI" in el.attrib:
+        abbr = el.attrib["abbreviatedIRI"]
+        if ":" not in abbr:
+            raise ValueError(f"malformed OWL/XML abbreviatedIRI: {abbr!r}")
+        p, _, n = abbr.partition(":")
+        if p not in prefixes:
+            raise ValueError(f"unresolved OWL/XML prefix {p!r} in {abbr!r}")
+        return prefixes[p] + n
+    return None
+
+
+def _clear_owx_el(el, el_bases):
+    for node in el.iter():
+        el_bases.pop(id(node), None)
+    el.clear()
 
 
 def read_owx(path):
     """Declared classes, subclass pairs and equivalence groups of an OWL/XML file."""
     declared, subs, eqs = set(), [], []
-    prefixes = {"owl": OWL_NS}
+    prefixes = dict(DEFAULT_PREFIXES)
 
     def local(tag):
         return tag.rsplit("}", 1)[-1]
 
-    base = [""]
+    base_stack = [""]
+    el_bases = {}
 
     def iri(el):
-        if "IRI" in el.attrib:
-            return urljoin(base[0], el.attrib["IRI"]) if base[0] else el.attrib["IRI"]
-        if "abbreviatedIRI" in el.attrib:
-            p, _, n = el.attrib["abbreviatedIRI"].partition(":")
-            return prefixes.get(p, "") + n
-        return None
+        return _resolve_owx_iri(el, prefixes, el_bases, base_stack[-1])
 
     def classes(el):
         out = []
@@ -97,34 +127,49 @@ def read_owx(path):
 
     for event, el in ET.iterparse(path, events=("start", "end")):
         if event == "start":
-            if local(el.tag) == "Ontology":
-                base[0] = el.attrib.get(XML_BASE, "")
+            parent_base = base_stack[-1]
+            raw_base = el.attrib.get(XML_BASE)
+            eff_base = (
+                (urljoin(parent_base, raw_base) if parent_base else raw_base)
+                if raw_base is not None
+                else parent_base
+            )
+            base_stack.append(eff_base)
+            el_bases[id(el)] = eff_base
             continue
         tag = local(el.tag)
         if tag == "Prefix":
-            prefixes[el.attrib.get("name", "")] = el.attrib.get("IRI", "")
+            raw_iri = el.attrib.get("IRI")
+            if raw_iri is None:
+                raise ValueError(f"OWL/XML Prefix element missing IRI attribute: {el.attrib!r}")
+            eff_base = el_bases.get(id(el), base_stack[-1])
+            prefixes[el.attrib.get("name", "")] = urljoin(eff_base, raw_iri) if eff_base else raw_iri
+            _clear_owx_el(el, el_bases)
         elif tag == "Declaration":
             for c in el:
-                if local(c.tag) == "Class" and iri(c) is not None:
-                    declared.add(iri(c))
-            el.clear()
+                if local(c.tag) == "Class":
+                    i = iri(c)
+                    if i is not None:
+                        declared.add(i)
+            _clear_owx_el(el, el_bases)
         elif tag == "SubClassOf":
             cs = classes(el)
             if cs and len(cs) == 2:
                 subs.append((cs[0], cs[1]))
-            el.clear()
+            _clear_owx_el(el, el_bases)
         elif tag == "EquivalentClasses":
             cs = classes(el)
             if cs:
                 eqs.append(cs)
-            el.clear()
+            _clear_owx_el(el, el_bases)
+        base_stack.pop()
     return declared, subs, eqs
 
 
 def read_ofn(path):
     """Declared classes, subclass pairs and equivalence groups of a functional-style file."""
     declared, subs, eqs = set(), [], []
-    prefixes = {"owl": OWL_NS}
+    prefixes = dict(DEFAULT_PREFIXES)
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -166,28 +211,36 @@ def read_realization_owx(path):
     and whether SubClassOf(owl:Thing owl:Nothing) is present in an OWL/XML file."""
     declared_inds, declared_classes, assertions = set(), set(), set()
     sub_inconsistent = False
-    prefixes = {"owl": OWL_NS}
-    base = [""]
+    prefixes = dict(DEFAULT_PREFIXES)
+    base_stack = [""]
+    el_bases = {}
 
     def local(tag):
         return tag.rsplit("}", 1)[-1]
 
     def iri(el):
-        if "IRI" in el.attrib:
-            return urljoin(base[0], el.attrib["IRI"]) if base[0] else el.attrib["IRI"]
-        if "abbreviatedIRI" in el.attrib:
-            p, _, n = el.attrib["abbreviatedIRI"].partition(":")
-            return prefixes.get(p, "") + n
-        return None
+        return _resolve_owx_iri(el, prefixes, el_bases, base_stack[-1])
 
     for event, el in ET.iterparse(path, events=("start", "end")):
         if event == "start":
-            if local(el.tag) == "Ontology":
-                base[0] = el.attrib.get(XML_BASE, "")
+            parent_base = base_stack[-1]
+            raw_base = el.attrib.get(XML_BASE)
+            eff_base = (
+                (urljoin(parent_base, raw_base) if parent_base else raw_base)
+                if raw_base is not None
+                else parent_base
+            )
+            base_stack.append(eff_base)
+            el_bases[id(el)] = eff_base
             continue
         tag = local(el.tag)
         if tag == "Prefix":
-            prefixes[el.attrib.get("name", "")] = el.attrib.get("IRI", "")
+            raw_iri = el.attrib.get("IRI")
+            if raw_iri is None:
+                raise ValueError(f"OWL/XML Prefix element missing IRI attribute: {el.attrib!r}")
+            eff_base = el_bases.get(id(el), base_stack[-1])
+            prefixes[el.attrib.get("name", "")] = urljoin(eff_base, raw_iri) if eff_base else raw_iri
+            _clear_owx_el(el, el_bases)
         elif tag == "Declaration":
             for c in el:
                 ct = local(c.tag)
@@ -198,7 +251,7 @@ def read_realization_owx(path):
                     declared_inds.add(i)
                 elif ct == "Class":
                     declared_classes.add(i)
-            el.clear()
+            _clear_owx_el(el, el_bases)
         elif tag == "ClassAssertion":
             children = [c for c in el if local(c.tag) != "Annotation"]
             if (
@@ -211,7 +264,7 @@ def read_realization_owx(path):
                 if cls is not None and ind is not None:
                     assertions.add((cls, ind))
                     declared_inds.add(ind)
-            el.clear()
+            _clear_owx_el(el, el_bases)
         elif tag == "SubClassOf":
             children = [c for c in el if local(c.tag) != "Annotation"]
             if (
@@ -221,12 +274,13 @@ def read_realization_owx(path):
             ):
                 if iri(children[0]) == THING and iri(children[1]) == NOTHING:
                     sub_inconsistent = True
-            el.clear()
+            _clear_owx_el(el, el_bases)
         elif tag == "NamedIndividual":
             # Also catch NamedIndividual occurrences in other axioms when reading input files
             i = iri(el)
             if i is not None:
                 declared_inds.add(i)
+        base_stack.pop()
     return declared_inds, declared_classes, assertions, sub_inconsistent
 
 
@@ -235,7 +289,7 @@ def read_realization_ofn(path):
     and whether SubClassOf(owl:Thing owl:Nothing) is present in a functional-style file."""
     declared_inds, declared_classes, assertions = set(), set(), set()
     sub_inconsistent = False
-    prefixes = {"owl": OWL_NS}
+    prefixes = dict(DEFAULT_PREFIXES)
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -283,7 +337,7 @@ def input_individuals(path):
     if head.startswith(b"<"):
         return read_realization_owx(path)[0]
     inds = set()
-    prefixes = {"owl": OWL_NS}
+    prefixes = dict(DEFAULT_PREFIXES)
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
@@ -378,15 +432,42 @@ def convert_realization(raw, out=None, input_path=None, log_inconsistent=False):
     return consistent, ind_count, assertion_count
 
 
+TERMINAL_LOAD_ERRORS = (
+    re.compile(r"All parsers failed\b", re.IGNORECASE),
+    re.compile(r"File ['\"].*?['\"] not found", re.IGNORECASE),
+    re.compile(r"(?:Could not|Cannot|Failed to) (?:open|load)\b", re.IGNORECASE),
+)
+
+
+def check_konclude_log(log_text):
+    """Verify Konclude loaded and processed the input without a terminal parser/load failure.
+
+    Konclude tries multiple format parsers in sequence, so an individual parser error
+    followed by a successful fallback (`Ontology parsed in ... ms.` without `All parsers
+    failed`) is accepted. Terminal failures (`All parsers failed`, missing file, or absence
+    of `Ontology parsed in ... ms.` / `Total processing time: ... ms.`) raise ValueError.
+    """
+    for pat in TERMINAL_LOAD_ERRORS:
+        m = pat.search(log_text)
+        if m:
+            raise ValueError(f"Konclude terminal load failure: {m.group(0)}")
+    if log_ms(log_text, r"[Oo]ntology parsed in (\d+(?:\.\d+)?) ms") is None:
+        raise ValueError("Konclude log missing 'Ontology parsed in ... ms' confirmation")
+    if log_ms(log_text, r"Total processing time: (\d+(?:\.\d+)?) ms") is None:
+        raise ValueError("Konclude log missing 'Total processing time: ... ms' confirmation")
+
+
 def parse_consistency(raw_path=None, log_text=""):
     """Parse Konclude's consistency verdict from its output file and/or verbose log."""
     if raw_path and os.path.exists(raw_path):
         with open(raw_path, encoding="utf-8", errors="replace") as f:
             body = f.read().strip().lower()
-        if body == "true" or body == "consistent":
-            return True
-        if body == "false" or body == "inconsistent":
-            return False
+        if body:
+            if body in ("true", "consistent"):
+                return True
+            if body in ("false", "inconsistent"):
+                return False
+            raise ValueError(f"unrecognized Konclude consistency verdict: {body!r}")
     if re.search(r"\bis inconsistent\.", log_text):
         return False
     if re.search(r"\bis consistent\.", log_text):
@@ -576,6 +657,16 @@ def run(args):
         if p.returncode != 0:
             print(f"Konclude exited with status {p.returncode}", file=sys.stderr)
             sys.exit(p.returncode if p.returncode > 0 else 1)
+        try:
+            check_konclude_log(log)
+        except ValueError as exc:
+            if raw and os.path.exists(raw):
+                try:
+                    os.remove(raw)
+                except OSError:
+                    pass
+            print(f"Konclude failed to load ontology: {exc}", file=sys.stderr)
+            sys.exit(1)
         last_log = log
         rss.append(usage.ru_maxrss)
         parse.append(log_ms(log, r"[Oo]ntology parsed in (\d+(?:\.\d+)?) ms"))
@@ -587,7 +678,11 @@ def run(args):
         return round(statistics.median(xs), 1) if xs else None
 
     if task == "classification":
-        consistent, classes, unsat = convert(raw, out_path, args.input) if out_path else (None, None, None)
+        try:
+            consistent, classes, unsat = convert(raw, out_path, args.input) if out_path else (None, None, None)
+        except (OSError, ValueError, ET.ParseError) as exc:
+            print(f"Konclude classification output invalid: {exc}", file=sys.stderr)
+            sys.exit(1)
         print(
             json.dumps(
                 {
@@ -610,7 +705,11 @@ def run(args):
             )
         )
     elif task == "consistency":
-        consistent = parse_consistency(raw, last_log)
+        try:
+            consistent = parse_consistency(raw, last_log)
+        except (OSError, ValueError) as exc:
+            print(f"Konclude consistency output invalid: {exc}", file=sys.stderr)
+            sys.exit(1)
         if out_path:
             with open(out_path, "w", encoding="utf-8") as f:
                 f.write("consistent\n" if consistent else "inconsistent\n")
@@ -636,9 +735,16 @@ def run(args):
         )
     else:
         log_inc = bool(re.search(r"\bis inconsistent\.", last_log))
-        consistent, ind_count, assertion_count = convert_realization(
-            raw, out_path, args.input, log_inconsistent=log_inc
-        )
+        try:
+            if out_path:
+                consistent, ind_count, assertion_count = convert_realization(
+                    raw, out_path, args.input, log_inconsistent=log_inc
+                )
+            else:
+                consistent, ind_count, assertion_count = (not log_inc, None, None)
+        except (OSError, ValueError, ET.ParseError) as exc:
+            print(f"Konclude realization output invalid: {exc}", file=sys.stderr)
+            sys.exit(1)
         print(
             json.dumps(
                 {

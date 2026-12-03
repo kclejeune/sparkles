@@ -362,6 +362,46 @@ impl Subs {
             Subs::List(list) => list.capacity() * 4,
         }
     }
+
+    /// Upper bound on `(net_growth_bytes, transient_overlap_bytes)` from inserting
+    /// `new_items` elements not already present in `self`.
+    pub fn projected_growth_bytes(&self, new_items: usize) -> (usize, usize) {
+        if new_items == 0 {
+            return (0, 0);
+        }
+        let before = self.bytes();
+        let final_len = self.len().saturating_add(new_items);
+        match self {
+            Subs::List(list) if final_len <= SUBS_LIST => {
+                let cap = list.capacity();
+                if final_len <= cap {
+                    return (0, 0);
+                }
+                let next_cap = if final_len <= 8 {
+                    8
+                } else {
+                    final_len.next_power_of_two()
+                };
+                let after = next_cap.saturating_mul(std::mem::size_of::<Ex>());
+                (after.saturating_sub(before), before)
+            }
+            Subs::List(_) => {
+                let target_cap = final_len.max(2 * SUBS_LIST).next_power_of_two();
+                let after = table_bytes(target_cap, std::mem::size_of::<Ex>());
+                (after.saturating_sub(before), before)
+            }
+            Subs::Set(set) => {
+                if final_len <= set.capacity() {
+                    return (0, 0);
+                }
+                let target_cap = final_len
+                    .next_power_of_two()
+                    .max(set.capacity().saturating_mul(2));
+                let after = table_bytes(target_cap, std::mem::size_of::<Ex>());
+                (after.saturating_sub(before), before)
+            }
+        }
+    }
 }
 
 /// Requests 4 KiB (`2^12`) alignment on the caller's ELF input section on Linux x86-64

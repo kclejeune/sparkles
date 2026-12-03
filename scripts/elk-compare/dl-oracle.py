@@ -65,41 +65,78 @@ def read_consistency(path):
         raise ValueError(f"JSON object in {path} has no consistency verdict")
     # Functional-style or el_classify taxonomy/realization file
     prefixes = {"owl": OWL_NS}
+    recognized = 0
+    inconsistent = False
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
             continue
         if line == "INCONSISTENT":
-            return "inconsistent"
-        m = re.match(r"Prefix\(([\w.-]*):=<([^>]*)>\)", line)
+            inconsistent = True
+            recognized += 1
+            continue
+        if line in ("Ontology(", ")"):
+            recognized += 1
+            continue
+        m = re.match(r"Prefix\(([\w.-]*):=<([^>]*)>\)$", line)
         if m:
             prefixes[m.group(1)] = m.group(2)
+            recognized += 1
             continue
         if line.startswith("SubClassOf(") and line.endswith(")"):
             ts = expand_terms(line[len("SubClassOf(") : -1], prefixes)
-            if len(ts) == 2 and ts[0] == THING and ts[1] == NOTHING:
-                return "inconsistent"
+            if len(ts) != 2:
+                raise ValueError(f"malformed SubClassOf in {path}: {line!r}")
+            if ts[0] == THING and ts[1] == NOTHING:
+                inconsistent = True
+            recognized += 1
         elif line.startswith("EquivalentClasses(") and line.endswith(")"):
             ts = set(expand_terms(line[len("EquivalentClasses(") : -1], prefixes))
+            if not ts:
+                raise ValueError(f"malformed EquivalentClasses in {path}: {line!r}")
             if THING in ts and NOTHING in ts:
-                return "inconsistent"
+                inconsistent = True
+            recognized += 1
+        elif line.startswith("Declaration(") and line.endswith(")"):
+            recognized += 1
         elif line.startswith("ClassAssertion(") and line.endswith(")"):
             ts = expand_terms(line[len("ClassAssertion(") : -1], prefixes)
-            if len(ts) == 2 and ts[0] == NOTHING:
-                return "inconsistent"
+            if len(ts) != 2:
+                raise ValueError(f"malformed ClassAssertion in {path}: {line!r}")
+            if ts[0] == NOTHING:
+                inconsistent = True
+            recognized += 1
         elif line.startswith("EQ "):
             ts = set(line.split()[1:])
+            if not ts:
+                raise ValueError(f"malformed EQ line in {path}: {line!r}")
             if THING in ts and NOTHING in ts:
-                return "inconsistent"
+                inconsistent = True
+            recognized += 1
         elif line.startswith("SUB "):
             parts = line.split()
-            if len(parts) == 3 and parts[1] == THING and parts[2] == NOTHING:
-                return "inconsistent"
+            if len(parts) != 3:
+                raise ValueError(f"malformed SUB line in {path}: {line!r}")
+            if parts[1] == THING and parts[2] == NOTHING:
+                inconsistent = True
+            recognized += 1
+        elif line.startswith("IND "):
+            parts = line.split()
+            if len(parts) != 2:
+                raise ValueError(f"malformed IND line in {path}: {line!r}")
+            recognized += 1
         elif line.startswith("TYPE "):
             parts = line.split()
-            if len(parts) == 3 and parts[2] == NOTHING:
-                return "inconsistent"
-    return "consistent"
+            if len(parts) != 3:
+                raise ValueError(f"malformed TYPE line in {path}: {line!r}")
+            if parts[2] == NOTHING:
+                inconsistent = True
+            recognized += 1
+        else:
+            raise ValueError(f"unrecognized consistency content in {path}: {line!r}")
+    if recognized == 0:
+        raise ValueError(f"unrecognized consistency content in {path}")
+    return "inconsistent" if inconsistent else "consistent"
 
 
 def read_realization(path):
@@ -112,11 +149,11 @@ def read_realization(path):
     if not lines:
         return True, set(), {}
     if lines[0] == "INCONSISTENT" or lines[0].startswith(("IND ", "TYPE ")):
-        return _read_ours_realization(lines)
-    return _read_ref_realization(lines)
+        return _read_ours_realization(lines, path)
+    return _read_ref_realization(lines, path)
 
 
-def _read_ours_realization(lines):
+def _read_ours_realization(lines, path="<realization>"):
     consistent = True
     inds = set()
     types = {}
@@ -125,8 +162,6 @@ def _read_ours_realization(lines):
             consistent = False
             continue
         parts = line.split()
-        if not parts:
-            continue
         if parts[0] == "IND" and len(parts) == 2:
             inds.add(parts[1])
             types.setdefault(parts[1], set())
@@ -137,6 +172,8 @@ def _read_ours_realization(lines):
                 consistent = False
             else:
                 types.setdefault(ind, set()).add(cls)
+        else:
+            raise ValueError(f"unrecognized realization line in {path}: {line!r}")
     if not consistent:
         return False, inds, {i: set() for i in inds}
     for i in inds:
@@ -144,38 +181,52 @@ def _read_ours_realization(lines):
     return True, inds, types
 
 
-def _read_ref_realization(lines):
+def _read_ref_realization(lines, path="<realization>"):
     prefixes = {"owl": OWL_NS}
     consistent = True
     inds = set()
     types = {}
     for line in lines:
-        m = re.match(r"Prefix\(([\w.-]*):=<([^>]*)>\)", line)
+        if line in ("Ontology(", ")"):
+            continue
+        m = re.match(r"Prefix\(([\w.-]*):=<([^>]*)>\)$", line)
         if m:
             prefixes[m.group(1)] = m.group(2)
             continue
         if line.startswith("SubClassOf(") and line.endswith(")"):
             ts = expand_terms(line[len("SubClassOf(") : -1], prefixes)
-            if len(ts) == 2 and ts[0] == THING and ts[1] == NOTHING:
+            if len(ts) != 2:
+                raise ValueError(f"malformed SubClassOf in {path}: {line!r}")
+            if ts[0] == THING and ts[1] == NOTHING:
                 consistent = False
         elif line.startswith("EquivalentClasses(") and line.endswith(")"):
             ts = set(expand_terms(line[len("EquivalentClasses(") : -1], prefixes))
+            if not ts:
+                raise ValueError(f"malformed EquivalentClasses in {path}: {line!r}")
             if THING in ts and NOTHING in ts:
                 consistent = False
         elif line.startswith("Declaration(NamedIndividual(") and line.endswith("))"):
             ts = expand_terms(line[len("Declaration(NamedIndividual(") : -2], prefixes)
-            if len(ts) == 1:
-                inds.add(ts[0])
-                types.setdefault(ts[0], set())
+            if len(ts) != 1:
+                raise ValueError(f"malformed Declaration(NamedIndividual) in {path}: {line!r}")
+            inds.add(ts[0])
+            types.setdefault(ts[0], set())
+        elif line.startswith("Declaration(Class(") and line.endswith("))"):
+            ts = expand_terms(line[len("Declaration(Class(") : -2], prefixes)
+            if len(ts) != 1:
+                raise ValueError(f"malformed Declaration(Class) in {path}: {line!r}")
         elif line.startswith("ClassAssertion(") and line.endswith(")"):
             ts = expand_terms(line[len("ClassAssertion(") : -1], prefixes)
-            if len(ts) == 2:
-                cls, ind = ts[0], ts[1]
-                inds.add(ind)
-                if cls == NOTHING:
-                    consistent = False
-                else:
-                    types.setdefault(ind, set()).add(cls)
+            if len(ts) != 2:
+                raise ValueError(f"malformed ClassAssertion in {path}: {line!r}")
+            cls, ind = ts[0], ts[1]
+            inds.add(ind)
+            if cls == NOTHING:
+                consistent = False
+            else:
+                types.setdefault(ind, set()).add(cls)
+        else:
+            raise ValueError(f"unrecognized realization line in {path}: {line!r}")
     if not consistent:
         return False, inds, {i: set() for i in inds}
     for i in inds:
@@ -219,11 +270,13 @@ def compare_realization(ref_path, other_path, strict=False):
         for ind in common:
             ref_count += len(ref_types.get(ind, set())) if ref_c else 0
             our_count += len(our_types.get(ind, set())) if our_c else 0
+    exact_signature = not only_ref and not only_ours
+    has_overlap = bool(common) or (not ref_inds and not our_inds)
     agree = (
         ref_c == our_c
         and not missing
         and not extra
-        and (not strict or (not only_ref and not only_ours))
+        and (exact_signature if strict else has_overlap)
     )
     return {
         "task": "realization",
@@ -232,6 +285,7 @@ def compare_realization(ref_path, other_path, strict=False):
         "individuals": len(common),
         "onlyReference": len(only_ref),
         "onlyOurs": len(only_ours),
+        "exactSignature": exact_signature,
         "referenceAssertions": ref_count,
         "otherAssertions": our_count,
         "missingAssertions": len(missing),
@@ -262,10 +316,14 @@ def build_parser():
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
-    if args.task == "consistency":
-        report = compare_consistency(args.reference, args.other)
-    else:
-        report = compare_realization(args.reference, args.other, strict=args.strict)
+    try:
+        if args.task == "consistency":
+            report = compare_consistency(args.reference, args.other)
+        else:
+            report = compare_realization(args.reference, args.other, strict=args.strict)
+    except (OSError, ValueError) as exc:
+        print(f"dl-oracle error: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(report))
     return 0 if report["agree"] else 1
 

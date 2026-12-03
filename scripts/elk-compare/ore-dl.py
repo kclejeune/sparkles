@@ -16,7 +16,7 @@ under several names, which have the same fingerprint, in one set. `extract` writ
 files of a list to a directory, for the reasoners.
 
     ore-dl.py scan ZIP OUT.jsonl [--task classification|consistency|realization] [--jobs N]
-    ore-dl.py select SCAN.jsonl OUT.tsv
+    ore-dl.py select SCAN.jsonl OUT.tsv [--inventory SHARED.jsonl ...]
     ore-dl.py extract ZIP LIST DIR
 
 An axiom is Horn when the clause it stands for has at most one disjunct, which the
@@ -573,6 +573,9 @@ def scan_one(job):
     }
 
 
+CANONICAL_TASKS = ("classification", "consistency", "realization")
+
+
 def tracks(z, task="classification"):
     if task not in TASK_DIRS:
         raise ValueError(f"unknown ORE 2015 task: {task}")
@@ -589,60 +592,198 @@ def tracks(z, task="classification"):
     return out
 
 
+def all_task_tracks(z, required_task="classification"):
+    """Load track metadata for all tasks present in `z`, requiring `required_task`."""
+    req = CANONICAL_TASK[required_task]
+    present = set(z.namelist())
+    out = {}
+    for task in CANONICAL_TASKS:
+        ore_dir = TASK_DIRS[task]
+        expected = [f"pool_sample/{t}/{ore_dir}/metadata.csv" for t in TRACKS]
+        if task == req or all(p in present for p in expected):
+            out[task] = tracks(z, task=task)
+    return out
+
+
+def _group_digest(rep_file):
+    return hashlib.sha256(("603:" + rep_file).encode()).hexdigest()
+
+
+def assign_shared_splits(inventory_rows, canonical_task="classification"):
+    """Derive one deterministic split assignment over a shared inventory of scanned rows.
+
+    Twin groups are keyed by `(fingerprint, logical)`. Any group with at least one member
+    present in `canonical_task` keeps its lexicographically first `canonical_task` file as
+    its canonical representative and ranks ahead of non-canonical groups in its `(stratum,
+    band)` bucket, preserving the established classification split verbatim. Extra groups
+    present only in other tasks are ranked deterministically after the canonical groups in
+    the same bucket so task membership differences never shift any split boundary.
+    """
+    groups = {}
+    for r in inventory_rows:
+        gkey = (r["fingerprint"], r["logical"])
+        entry = groups.setdefault(gkey, {"canonical": {}, "all": {}})
+        fname = r["file"]
+        entry["all"].setdefault(fname, r)
+        row_tasks = r.get("tasks")
+        if row_tasks is not None:
+            in_canonical = canonical_task in row_tasks
+        else:
+            in_canonical = r.get("task", canonical_task) == canonical_task
+        if in_canonical:
+            entry["canonical"].setdefault(fname, r)
+
+    buckets = {}
+    for gkey, entry in groups.items():
+        if entry["canonical"]:
+            rep_name = min(entry["canonical"])
+            rep = entry["canonical"][rep_name]
+            is_canonical = True
+        else:
+            rep_name = min(entry["all"])
+            rep = entry["all"][rep_name]
+            is_canonical = False
+        bkey = (rep["stratum"], rep["band"])
+        buckets.setdefault(bkey, []).append((is_canonical, _group_digest(rep_name), rep_name, gkey, rep))
+
+    assignments = {}
+    for bkey in sorted(buckets):
+        # Canonical groups first (sorted by digest, matching the original classification
+        # split), followed by groups that only exist in non-classification tasks.
+        ordered = sorted(buckets[bkey], key=lambda item: (0 if item[0] else 1, item[1]))
+        for rank, (_, digest, rep_name, gkey, rep) in enumerate(ordered):
+            assignments[gkey] = {
+                "set": SETS[rank % 3],
+                "split_rep": rep_name,
+                "split_stratum": rep["stratum"],
+                "split_band": rep["band"],
+                "split_rank": rank,
+                "split_digest": digest,
+            }
+    return assignments
+
+
 def cmd_scan(path, out, jobs=6, task="classification"):
     canonical = CANONICAL_TASK[task]
     z = zipfile.ZipFile(path)
-    meta = tracks(z, task=task)
+    by_task = all_task_tracks(z, required_task=task)
+    meta = by_task[canonical]
     names = {i.filename.split("/")[-1]: i.filename for i in z.infolist() if "/files/" in i.filename}
+
+    # Build the shared DL/pure_dl inventory across all tasks in the zip so every unique
+    # ontology is scanned once and every task projects onto one canonical split assignment.
+    file_tasks = {}
+    for tname, tmeta in by_task.items():
+        for n, m in tmeta.items():
+            if set(m["tracks"]) & {"dl", "pure_dl"}:
+                file_tasks.setdefault(n, set()).add(tname)
+
+    todo_all = sorted(
+        file_tasks,
+        key=lambda n: -z.getinfo(names[n]).file_size,
+    )
+    work = [(path, names[n]) for n in todo_all]
+    scanned = {}
+    if jobs == 1:
+        results = map(scan_one, work)
+        for r in results:
+            scanned[r["file"]] = r
+    else:
+        ex = ProcessPoolExecutor(jobs)
+        try:
+            for r in ex.map(scan_one, work):
+                scanned[r["file"]] = r
+        finally:
+            ex.shutdown(wait=True)
+
+    inventory = []
+    for n, r in scanned.items():
+        inv_row = dict(r)
+        inv_row["tasks"] = sorted(file_tasks[n])
+        inventory.append(inv_row)
+    assignments = assign_shared_splits(inventory)
+
     todo = sorted(
         (n for n, m in meta.items() if set(m["tracks"]) & {"dl", "pure_dl"}),
         key=lambda n: -z.getinfo(names[n]).file_size,
     )
-    work = [(path, names[n]) for n in todo]
     with open(out, "w") as w:
-        if jobs == 1:
-            results = map(scan_one, work)
-        else:
-            ex = ProcessPoolExecutor(jobs)
-            results = ex.map(scan_one, work)
-        try:
-            for r in results:
-                r.update(meta[r["file"]])
-                r["task"] = canonical
-                r["bytes"] = z.getinfo(names[r["file"]]).file_size
-                w.write(json.dumps(r, sort_keys=True) + "\n")
-                w.flush()
-                print(r["file"], r["stratum"], r["band"], file=sys.stderr)
-        finally:
-            if jobs != 1:
-                ex.shutdown(wait=True)
+        for n in todo:
+            r = dict(scanned[n])
+            r.update(meta[n])
+            r["task"] = canonical
+            r["bytes"] = z.getinfo(names[n]).file_size
+            assign = assignments[(r["fingerprint"], r["logical"])]
+            r["set"] = assign["set"]
+            r["split_rep"] = assign["split_rep"]
+            r["split_stratum"] = assign["split_stratum"]
+            r["split_band"] = assign["split_band"]
+            r["split_rank"] = assign["split_rank"]
+            w.write(json.dumps(r, sort_keys=True) + "\n")
+            w.flush()
+            print(r["file"], r["stratum"], r["band"], file=sys.stderr)
 
 
 SETS = ("dev", "heldout", "final")
 
 
-def cmd_select(scan, out):
+def cmd_select(scan, out, inventory_paths=None):
     with open(scan) as f:
-        rows = [json.loads(line) for line in f]
-    # copies of one ontology, with the same logical axioms, go to the same set, and the
-    # stratum of the first decides
+        rows = [json.loads(line) for line in f if line.strip()]
+
+    if inventory_paths:
+        inv_rows = list(rows)
+        for inv_path in inventory_paths:
+            with open(inv_path) as inf:
+                inv_rows.extend(json.loads(line) for line in inf if line.strip())
+        assignments = assign_shared_splits(inv_rows)
+    elif rows and all(
+        r.get("set") in SETS and "split_rep" in r and "split_stratum" in r and "split_band" in r
+        for r in rows
+    ):
+        assignments = {}
+        for r in rows:
+            gkey = (r["fingerprint"], r["logical"])
+            assignments.setdefault(
+                gkey,
+                {
+                    "set": r["set"],
+                    "split_rep": r["split_rep"],
+                    "split_stratum": r["split_stratum"],
+                    "split_band": r["split_band"],
+                    "split_rank": r.get("split_rank"),
+                    "split_digest": _group_digest(r["split_rep"]),
+                },
+            )
+    else:
+        assignments = assign_shared_splits(rows)
+
+    # Project the task's rows onto the shared split assignment, preserving twins together.
     twins = {}
     for r in sorted(rows, key=lambda r: r["file"]):
         twins.setdefault((r["fingerprint"], r["logical"]), []).append(r)
+
     strata = {}
-    for group in twins.values():
-        strata.setdefault((group[0]["stratum"], group[0]["band"]), []).append(group)
-    digest = lambda group: hashlib.sha256(("603:" + group[0]["file"]).encode()).hexdigest()
+    for gkey, group in twins.items():
+        assign = assignments[gkey]
+        bkey = (assign["split_stratum"], assign["split_band"])
+        strata.setdefault(bkey, []).append((assign, group))
+
     with open(out, "w") as w:
         w.write("file\tset\tstratum\tband\ttracks\tlogical\tclasses\tnonel_axioms\tnonel_classes\tnonhorn_axioms\texpressivity\tbytes\ttwin_of\n")
         for key in sorted(strata):
-            groups = sorted(strata[key], key=digest)
-            # the groups of each stratum and band go to the three sets in turn, so each
-            # set has about a third and the development set gets the first
-            for i, group in enumerate(groups):
+            entries = sorted(
+                strata[key],
+                key=lambda item: (
+                    item[0]["split_rank"] if item[0].get("split_rank") is not None else -1,
+                    item[0]["split_digest"],
+                ),
+            )
+            for assign, group in entries:
+                split_set = assign["set"]
                 for r in group:
                     w.write("\t".join(str(x) for x in (
-                        r["file"], SETS[i % 3], r["stratum"], r["band"],
+                        r["file"], split_set, r["stratum"], r["band"],
                         ",".join(r["tracks"]), r["logical"], r["classes"], r["nonel_axioms"],
                         r["nonel_classes"], r["nonhorn_axioms"], r["meta"]["expressivity"], r["bytes"],
                         group[0]["file"] if r is not group[0] else "",
@@ -679,6 +820,7 @@ def build_parser():
     sel = sub.add_parser("select")
     sel.add_argument("scan_path")
     sel.add_argument("out_path")
+    sel.add_argument("--inventory", action="append", default=[])
     ext = sub.add_parser("extract")
     ext.add_argument("zip_path")
     ext.add_argument("listing_path")
@@ -698,7 +840,7 @@ def main(argv):
             return 2
         cmd_scan(args.zip_path, args.out_path, jobs=args.jobs, task=args.task)
     elif args.cmd == "select":
-        cmd_select(args.scan_path, args.out_path)
+        cmd_select(args.scan_path, args.out_path, inventory_paths=args.inventory or None)
     elif args.cmd == "extract":
         cmd_extract(args.zip_path, args.listing_path, args.out_dir)
     return 0

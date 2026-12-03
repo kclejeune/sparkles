@@ -10,14 +10,17 @@ forms of `scripts/elk-compare`. The answer is one JSON line with the outcome:
 * `refused`: the reader refused the file, which is not a reasoning answer
 * `timeout` and `failed`: the run did not end with an answer
 * `no-reference`: neither reasoner wrote a reference answer
-* `equal`: the run left nothing out and its answer matches the reference
+* `equal`: the run left nothing out and its answer matches the reference (including
+  exact named-individual signature agreement for realization)
+* `equal-common`: permissive realization agreement on a non-empty common individual
+  signature when the named-individual signatures differ
 * `differs`: the run left nothing out and its answer misses entailments or disagrees
 * `sound`: the run left axioms out or used some in part, and every entailment it answers
   is sound (or consistency is reported as `unknown`)
 * `unsound`: some entailment the run answers is not entailed, or it reports a false
   inconsistency or false consistency
 
-    ours-compare.py [--task classification|consistency|realization] --status S --name N \
+    ours-compare.py [--task classification|consistency|realization] [--strict] --status S --name N \
         --hermit H --konclude K --report R --stderr E [--taxonomy T] [--realization F]
 """
 
@@ -42,7 +45,16 @@ def _load_dl_oracle():
 
 
 def nonempty(path):
-    return path and os.path.exists(path) and os.path.getsize(path) > 0
+    return bool(path) and os.path.isfile(path) and os.path.getsize(path) > 0
+
+
+def valid_ref(path, task):
+    if not path or not os.path.isfile(path):
+        return False
+    if task == "realization":
+        # Consistent ontologies with 0 named individuals validly produce 0-byte realizations.
+        return True
+    return os.path.getsize(path) > 0
 
 
 def reference(path):
@@ -137,7 +149,12 @@ def sparkles_consistency(report):
 
 def judge_consistency(out, report, ref):
     dl = _load_dl_oracle()
-    want = dl.read_consistency(ref)
+    try:
+        want = dl.read_consistency(ref)
+    except (OSError, ValueError) as exc:
+        out["outcome"] = "no-reference"
+        out["why"] = f"invalid reference consistency: {exc}"
+        return
     have = sparkles_consistency(report)
     out["referenceConsistency"] = want
     out["consistency"] = have
@@ -154,19 +171,39 @@ def judge_consistency(out, report, ref):
         out["outcome"] = "sound" if incomplete else "equal"
 
 
-def judge_realization(out, report, ref, real_path):
+def judge_realization(out, report, ref, real_path, strict=False):
     dl = _load_dl_oracle()
-    want_c, want_inds, want_types = dl.read_realization(ref)
-    have_c, have_inds, have_types = dl.read_realization(real_path)
+    try:
+        want_c, want_inds, want_types = dl.read_realization(ref)
+    except (OSError, ValueError) as exc:
+        out["outcome"] = "no-reference"
+        out["why"] = f"invalid reference realization: {exc}"
+        return
+    try:
+        have_c, have_inds, have_types = dl.read_realization(real_path)
+    except (OSError, ValueError) as exc:
+        out["outcome"] = "failed"
+        out["why"] = f"invalid realization output: {exc}"
+        return
     incomplete = is_partial_or_incomplete(report)
     consistency = sparkles_consistency(report)
     common = sorted(want_inds & have_inds)
+    only_ref = sorted(want_inds - have_inds)
+    only_ours = sorted(have_inds - want_inds)
+    exact_signature = not only_ref and not only_ours
+    has_overlap = bool(common) or (not want_inds and not have_inds)
     out["referenceConsistent"] = want_c
     out["otherConsistent"] = have_c
     out["consistency"] = consistency
     out["individuals"] = len(common)
-    out["onlyReference"] = len(want_inds - have_inds)
-    out["onlyOurs"] = len(have_inds - want_inds)
+    out["referenceIndividuals"] = len(want_inds)
+    out["otherIndividuals"] = len(have_inds)
+    out["onlyReference"] = len(only_ref)
+    out["onlyOurs"] = len(only_ours)
+    out["onlyReferenceFirst"] = only_ref[:5]
+    out["onlyOursFirst"] = only_ours[:5]
+    out["exactSignature"] = exact_signature
+    out["strict"] = bool(strict)
     if not have_c and want_c:
         out["unentailed"] = 1
         out["unentailedFirst"] = [["INCONSISTENT", "consistent"]]
@@ -187,7 +224,17 @@ def judge_realization(out, report, ref, real_path):
     if not have_c and not want_c:
         out["unentailed"] = 0
         out["unentailedFirst"] = []
-        out["outcome"] = "sound" if incomplete else "equal"
+        if incomplete:
+            out["outcome"] = "sound"
+        elif exact_signature:
+            out["signatureAgreement"] = "exact"
+            out["outcome"] = "equal"
+        elif strict or not has_overlap:
+            out["signatureAgreement"] = "disjoint" if not has_overlap else "mismatch"
+            out["outcome"] = "differs"
+        else:
+            out["signatureAgreement"] = "common"
+            out["outcome"] = "equal-common"
         return
     extra = []
     missing = []
@@ -200,21 +247,32 @@ def judge_realization(out, report, ref, real_path):
             missing.append((ind, cls))
     out["unentailed"] = len(extra)
     out["unentailedFirst"] = extra[:5]
+    out["missing"] = len(missing)
+    out["missingFirst"] = missing[:5]
     if extra:
         out["outcome"] = "unsound"
     elif incomplete:
-        out["missing"] = len(missing)
-        out["missingFirst"] = missing[:5]
         out["outcome"] = "sound"
+    elif missing:
+        out["outcome"] = "differs"
+    elif exact_signature:
+        out["signatureAgreement"] = "exact"
+        out["outcome"] = "equal"
+    elif strict:
+        out["signatureAgreement"] = "disjoint" if not has_overlap else "mismatch"
+        out["outcome"] = "differs"
+    elif not has_overlap:
+        out["signatureAgreement"] = "disjoint"
+        out["outcome"] = "differs"
     else:
-        out["missing"] = len(missing)
-        out["missingFirst"] = missing[:5]
-        out["outcome"] = "differs" if missing else "equal"
+        out["signatureAgreement"] = "common"
+        out["outcome"] = "equal-common"
 
 
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--task", choices=("classification", "consistency", "realization"), default="classification")
+    p.add_argument("--strict", action="store_true")
     for a in ["name", "hermit", "konclude", "report", "stderr", "taxonomy", "realization", "output"]:
         p.add_argument("--" + a)
     p.add_argument("--status", type=int)
@@ -247,7 +305,7 @@ def main(argv=None):
     ]:
         if k in report:
             out[k] = report[k]
-    ref = a.hermit if nonempty(a.hermit) else a.konclude if nonempty(a.konclude) else None
+    ref = a.hermit if valid_ref(a.hermit, a.task) else a.konclude if valid_ref(a.konclude, a.task) else None
     if ref is None:
         out["outcome"] = "no-reference"
         print(json.dumps(out))
@@ -257,11 +315,16 @@ def main(argv=None):
         judge_consistency(out, report, ref)
     elif a.task == "realization":
         real_path = a.realization or a.output
-        if not nonempty(real_path):
+        if not real_path or not os.path.isfile(real_path):
             out["outcome"] = "failed"
             out["why"] = "missing realization output file"
+        elif os.path.getsize(real_path) == 0 and (
+            sparkles_consistency(report) == "inconsistent" or report.get("individuals", 0) != 0
+        ):
+            out["outcome"] = "failed"
+            out["why"] = "empty realization output contradicts report"
         else:
-            judge_realization(out, report, ref, real_path)
+            judge_realization(out, report, ref, real_path, strict=a.strict)
     else:
         tax_path = a.taxonomy or a.output
         want = Closure(reference(ref))
