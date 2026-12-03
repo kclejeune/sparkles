@@ -7,7 +7,7 @@
 //! order the process issued them, and that can fail chosen calls with `EIO`. Two kinds of
 //! test use it.
 //!
-//!  * `crash_images_keep_every_acknowledged_commit` replays the log to the files as a power
+//!  * `crash_images_keep_every_acknowledged_commit_*` replay the log to the files as a power
 //!    loss after any call would have left them. A write that no synchronization covered yet
 //!    may be lost, kept, or kept in part (any subset of its 4 KiB pages), and a
 //!    synchronization or a write-through (`O_DSYNC`) write that had not returned may have
@@ -66,19 +66,42 @@ fn work_root() -> PathBuf {
     p
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 fn shim() -> &'static Path {
     static SHIM: OnceLock<PathBuf> = OnceLock::new();
     SHIM.get_or_init(|| {
-        let out = work_root().join(format!("libiofault-{}.so", std::process::id()));
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/iofault.c");
+        let src_bytes = std::fs::read(&src).expect("the I/O fault shim source exists");
+        let hash = fnv1a64(&src_bytes);
+        let root = work_root();
+        let out = root.join(format!("libiofault-{hash:016x}.so"));
+        if out.exists() {
+            return out;
+        }
+        let tmp = root.join(format!(
+            "libiofault-{hash:016x}-{}.tmp.so",
+            std::process::id()
+        ));
         let status = Command::new("cc")
             .args(["-shared", "-fPIC", "-O1", "-o"])
-            .arg(&out)
+            .arg(&tmp)
             .arg(&src)
             .arg("-ldl")
             .status()
             .expect("a C compiler (cc) builds the I/O fault shim");
         assert!(status.success(), "the I/O fault shim did not build");
+        if let Err(err) = std::fs::rename(&tmp, &out) {
+            let _ = std::fs::remove_file(&tmp);
+            assert!(out.exists(), "publishing the I/O fault shim failed: {err}");
+        }
         out
     })
 }
@@ -1788,65 +1811,93 @@ fn crash_images(name: &str, cfg: Config, text: bool, background: bool) {
 }
 
 #[test]
-fn crash_images_keep_every_acknowledged_commit() {
-    for (name, cfg) in [
-        (
-            "group-direct",
-            Config {
-                group: true,
-                direct: true,
-                threads: 4,
-                commits: 25,
-            },
-        ),
-        (
-            "group-buffered",
-            Config {
-                group: true,
-                direct: false,
-                threads: 4,
-                commits: 25,
-            },
-        ),
-        (
-            "group-of-one-direct",
-            Config {
-                group: true,
-                direct: true,
-                threads: 1,
-                commits: 25,
-            },
-        ),
-        (
-            "group-of-one-buffered",
-            Config {
-                group: true,
-                direct: false,
-                threads: 1,
-                commits: 25,
-            },
-        ),
-        (
-            "ordinary-direct",
-            Config {
-                group: false,
-                direct: true,
-                threads: 2,
-                commits: 25,
-            },
-        ),
-        (
-            "ordinary-buffered",
-            Config {
-                group: false,
-                direct: false,
-                threads: 2,
-                commits: 25,
-            },
-        ),
-    ] {
-        crash_images(name, cfg, false, false);
-    }
+fn crash_images_keep_every_acknowledged_commit_group_direct() {
+    crash_images(
+        "group-direct",
+        Config {
+            group: true,
+            direct: true,
+            threads: 4,
+            commits: 25,
+        },
+        false,
+        false,
+    );
+}
+
+#[test]
+fn crash_images_keep_every_acknowledged_commit_group_buffered() {
+    crash_images(
+        "group-buffered",
+        Config {
+            group: true,
+            direct: false,
+            threads: 4,
+            commits: 25,
+        },
+        false,
+        false,
+    );
+}
+
+#[test]
+fn crash_images_keep_every_acknowledged_commit_group_of_one_direct() {
+    crash_images(
+        "group-of-one-direct",
+        Config {
+            group: true,
+            direct: true,
+            threads: 1,
+            commits: 25,
+        },
+        false,
+        false,
+    );
+}
+
+#[test]
+fn crash_images_keep_every_acknowledged_commit_group_of_one_buffered() {
+    crash_images(
+        "group-of-one-buffered",
+        Config {
+            group: true,
+            direct: false,
+            threads: 1,
+            commits: 25,
+        },
+        false,
+        false,
+    );
+}
+
+#[test]
+fn crash_images_keep_every_acknowledged_commit_ordinary_direct() {
+    crash_images(
+        "ordinary-direct",
+        Config {
+            group: false,
+            direct: true,
+            threads: 2,
+            commits: 25,
+        },
+        false,
+        false,
+    );
+}
+
+#[test]
+fn crash_images_keep_every_acknowledged_commit_ordinary_buffered() {
+    crash_images(
+        "ordinary-buffered",
+        Config {
+            group: false,
+            direct: false,
+            threads: 2,
+            commits: 25,
+        },
+        false,
+        false,
+    );
 }
 
 /// The crash images of a dataset with full-text search (X09 section 17.8). The writer's
@@ -2167,44 +2218,84 @@ fn failed_sync(name: &str, cfg: Config, fault: &str) {
     let _ = std::fs::remove_dir_all(&run.root);
 }
 
+const GROUPED_FAULT_CONFIG: Config = Config {
+    group: true,
+    direct: false,
+    threads: 4,
+    commits: 12,
+};
+
+const ORDINARY_FAULT_CONFIG: Config = Config {
+    group: false,
+    direct: false,
+    threads: 1,
+    commits: 12,
+};
+
+const DIRECT_FAULT_CONFIG: Config = Config {
+    group: false,
+    direct: true,
+    threads: 1,
+    commits: 12,
+};
+
 #[test]
-fn failed_synchronizations_fail_unacknowledged_commits_and_publish_nothing() {
-    let grouped = Config {
-        group: true,
-        direct: false,
-        threads: 4,
-        commits: 12,
-    };
-    let ordinary = Config {
-        group: false,
-        direct: false,
-        threads: 1,
-        commits: 12,
-    };
-    let direct = Config {
-        group: false,
-        direct: true,
-        threads: 1,
-        commits: 12,
-    };
-    // the first sync, one during a run of fences, the log alone, the vocabulary alone,
-    // and both at once
-    failed_sync("g-first", grouped, "fdatasync:wal.log:1");
-    failed_sync("g-later", grouped, "fdatasync:wal.log:6");
-    failed_sync("g-vocab", grouped, "fdatasync:delta.vocab:4");
+fn failed_synchronizations_group_first() {
+    failed_sync("g-first", GROUPED_FAULT_CONFIG, "fdatasync:wal.log:1");
+}
+
+#[test]
+fn failed_synchronizations_group_later() {
+    failed_sync("g-later", GROUPED_FAULT_CONFIG, "fdatasync:wal.log:6");
+}
+
+#[test]
+fn failed_synchronizations_group_vocab() {
+    failed_sync("g-vocab", GROUPED_FAULT_CONFIG, "fdatasync:delta.vocab:4");
+}
+
+#[test]
+fn failed_synchronizations_group_both() {
     failed_sync(
         "g-both",
-        grouped,
+        GROUPED_FAULT_CONFIG,
         "fdatasync:wal.log:5,fdatasync:delta.vocab:5",
     );
-    failed_sync("g-wal-from", grouped, "fdatasync:wal.log:3+");
-    failed_sync("o-first", ordinary, "fdatasync:wal.log:1");
-    failed_sync("o-later", ordinary, "fdatasync:wal.log:7");
-    failed_sync("o-vocab", ordinary, "fdatasync:delta.vocab:5");
-    failed_sync("d-write", direct, "pwrite:wal.log:5");
-    failed_sync("d-vocab", direct, "pwrite:delta.vocab:5");
-    // the annotation file alone, in a run of fences
-    failed_sync("g-ann", grouped, "fdatasync:annotations.bin:2");
+}
+
+#[test]
+fn failed_synchronizations_group_wal_from() {
+    failed_sync("g-wal-from", GROUPED_FAULT_CONFIG, "fdatasync:wal.log:3+");
+}
+
+#[test]
+fn failed_synchronizations_ordinary_first() {
+    failed_sync("o-first", ORDINARY_FAULT_CONFIG, "fdatasync:wal.log:1");
+}
+
+#[test]
+fn failed_synchronizations_ordinary_later() {
+    failed_sync("o-later", ORDINARY_FAULT_CONFIG, "fdatasync:wal.log:7");
+}
+
+#[test]
+fn failed_synchronizations_ordinary_vocab() {
+    failed_sync("o-vocab", ORDINARY_FAULT_CONFIG, "fdatasync:delta.vocab:5");
+}
+
+#[test]
+fn failed_synchronizations_direct_write() {
+    failed_sync("d-write", DIRECT_FAULT_CONFIG, "pwrite:wal.log:5");
+}
+
+#[test]
+fn failed_synchronizations_direct_vocab() {
+    failed_sync("d-vocab", DIRECT_FAULT_CONFIG, "pwrite:delta.vocab:5");
+}
+
+#[test]
+fn failed_synchronizations_group_annotation() {
+    failed_sync("g-ann", GROUPED_FAULT_CONFIG, "fdatasync:annotations.bin:2");
 }
 
 #[test]
