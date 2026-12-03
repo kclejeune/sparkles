@@ -303,8 +303,8 @@ impl ReplicaSpec {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.dataset.is_empty() {
-            bail!("replica dataset name must not be empty");
+        if !sparkles::catalog::valid_name(&self.dataset) {
+            bail!("invalid replica dataset name '{}'", self.dataset);
         }
         if self.remote.is_empty() {
             bail!(

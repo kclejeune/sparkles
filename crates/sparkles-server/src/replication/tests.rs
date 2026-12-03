@@ -61,7 +61,20 @@ impl TestServer {
         rep: Arc<ReplicationManager>,
         allow_private: bool,
     ) -> Self {
+        Self::start_configured(data_dir, store_opts, rep, allow_private, None).await
+    }
+
+    async fn start_configured(
+        data_dir: &Path,
+        store_opts: StoreOptions,
+        rep: Arc<ReplicationManager>,
+        allow_private: bool,
+        metrics_max_datasets: Option<usize>,
+    ) -> Self {
         let mut st = AppState::new(data_dir, store_opts, Duration::from_secs(30)).unwrap();
+        if let Some(cap) = metrics_max_datasets {
+            st.metrics = crate::obs::Metrics::new(true, cap);
+        }
         st.replication = rep;
         st.outbound.allow_private = allow_private;
         st.set_phase(Phase::Ready);
@@ -7619,5 +7632,638 @@ async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_pol
             .unwrap()
             .status(),
         200
+    );
+}
+
+/// P1 regression: managed quiescent (paused and diverged) replicas must refuse `DELETE`
+/// and `rename` with `409 Conflict` while a follower is registered, and succeed cleanly
+/// once the follower is removed (via demote or promote), leaving no stale follower and
+/// keeping `/$/ready` healthy.
+#[tokio::test]
+async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_removed() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    primary.st.create("ds_p", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/s> <http://example.org/p> \"v1\" }",
+    )
+    .await;
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds_p",
+        "INSERT DATA { <http://example.org/s> <http://example.org/p> \"p1\" }",
+    )
+    .await;
+
+    let mut r_cfg = ReplicationConfig::default();
+    r_cfg.replicas.push(replica_spec("ds", &primary.url));
+    r_cfg.replicas.push(replica_spec("ds_p", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(r_cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+    wait_for_replica_seq(&client, &replica.url, "ds_p", 1).await;
+
+    // 1. Paused quiescent replica: refuse DELETE and rename with 409 Conflict.
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let del_paused = client
+        .delete(format!("{}/$/datasets/ds", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        del_paused.status(),
+        409,
+        "deleting a paused replica with a registered follower must return 409 Conflict"
+    );
+    let ren_paused = client
+        .post(format!("{}/$/datasets/ds/rename", replica.url))
+        .header("content-type", "application/json")
+        .body(json!({ "name": "ds_renamed" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ren_paused.status(),
+        409,
+        "renaming a paused replica with a registered follower must return 409 Conflict"
+    );
+    assert!(replica.st.replication.follower("ds").is_some());
+    assert!(matches!(
+        replica.st.lookup("ds"),
+        crate::state::Lookup::Open(_)
+    ));
+
+    // Also refuse renaming another dataset onto a target alias that already has a follower.
+    replica.st.create("other", DbType::Persistent).unwrap();
+    let ren_onto_follower = client
+        .post(format!("{}/$/datasets/other/rename", replica.url))
+        .header("content-type", "application/json")
+        .body(json!({ "name": "ds" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ren_onto_follower.status(),
+        409,
+        "renaming onto a target with a registered follower must return 409 Conflict"
+    );
+    assert!(matches!(
+        replica.st.lookup("other"),
+        crate::state::Lookup::Open(_)
+    ));
+
+    // 2. Diverged quiescent replica (waits with no dataset handle): still refuse with 409.
+    let fh = replica.st.replication.follower("ds").unwrap();
+    *fh.paused.lock() = false;
+    fh.set_state(FollowerState::Diverged("test divergence".into()));
+    fh.wake.notify_one();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let del_diverged = client
+        .delete(format!("{}/$/datasets/ds", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        del_diverged.status(),
+        409,
+        "deleting a diverged replica with a registered follower must return 409 Conflict"
+    );
+    let ren_diverged = client
+        .post(format!("{}/$/datasets/ds/rename", replica.url))
+        .header("content-type", "application/json")
+        .body(json!({ "name": "ds_renamed" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ren_diverged.status(),
+        409,
+        "renaming a diverged replica with a registered follower must return 409 Conflict"
+    );
+    assert!(replica.st.replication.follower("ds").is_some());
+
+    // 3. Demote removes the follower; rename and delete then succeed cleanly with healthy /$/ready.
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds/demote", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(replica.st.replication.follower("ds").is_none());
+
+    let ren_ok = client
+        .post(format!("{}/$/datasets/ds/rename", replica.url))
+        .header("content-type", "application/json")
+        .body(json!({ "name": "ds_renamed" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ren_ok.status(), 200);
+    assert!(matches!(
+        replica.st.lookup("ds"),
+        crate::state::Lookup::Missing
+    ));
+    assert!(matches!(
+        replica.st.lookup("ds_renamed"),
+        crate::state::Lookup::Open(_)
+    ));
+    assert!(replica.st.replication.follower("ds").is_none());
+    assert!(replica.st.replication.follower("ds_renamed").is_none());
+    assert_eq!(
+        client
+            .get(format!("{}/$/ready", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let del_ok = client
+        .delete(format!("{}/$/datasets/ds_renamed", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), 200);
+    assert!(matches!(
+        replica.st.lookup("ds_renamed"),
+        crate::state::Lookup::Missing
+    ));
+    assert_eq!(
+        client
+            .get(format!("{}/$/ready", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 4. Promote removes the follower on `ds_p`; delete then succeeds and `/$/ready` stays 200.
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds_p/pause", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .delete(format!("{}/$/datasets/ds_p", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds_p/promote", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(replica.st.replication.follower("ds_p").is_none());
+    assert_eq!(
+        client
+            .delete(format!("{}/$/datasets/ds_p", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(replica.st.replication.follower("ds_p").is_none());
+    assert_eq!(
+        client
+            .get(format!("{}/$/ready", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
+
+/// P2 regression: deleting the only dataset after replication counter traffic must drop its
+/// named counter series so a subsequent `/$/metrics` scrape cannot resurrect its label or
+/// consume the freed named slot before a new dataset is created.
+#[tokio::test]
+async fn deleted_dataset_replication_metrics_do_not_reappear_or_consume_slot_on_scrape() {
+    let dir = TempDir::new().unwrap();
+    let client = http_client();
+    let srv = TestServer::start_configured(
+        dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+        false,
+        Some(1),
+    )
+    .await;
+
+    srv.st.create("alpha", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &srv.url,
+        "alpha",
+        "INSERT DATA { <http://example.org/s> <http://example.org/p> \"v1\" }",
+    )
+    .await;
+    // Generate real replication counter traffic on `alpha`.
+    let commits_resp = client
+        .get(format!("{}/$/replication/alpha/commits?after=0", srv.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(commits_resp.status(), 200);
+
+    let before = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        before.contains("sparkles_replication_bytes_total{dataset=\"alpha\",direction=\"out\"}"),
+        "expected named replication counter for alpha before delete:\n{before}"
+    );
+
+    // Delete `alpha`, then scrape `/$/metrics`.
+    assert_eq!(
+        client
+            .delete(format!("{}/$/datasets/alpha", srv.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let after_delete = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !after_delete.contains("dataset=\"alpha\""),
+        "scrape must not resurrect deleted dataset label alpha:\n{after_delete}"
+    );
+
+    // Create a new dataset `beta` and record replication traffic; with cap=1 it must get
+    // the freed named slot rather than overflowing to `$other`.
+    srv.st.create("beta", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &srv.url,
+        "beta",
+        "INSERT DATA { <http://example.org/s> <http://example.org/p> \"v2\" }",
+    )
+    .await;
+    assert_eq!(
+        client
+            .get(format!("{}/$/replication/beta/commits?after=0", srv.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let after_beta = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !after_beta.contains("dataset=\"alpha\""),
+        "deleted dataset alpha must stay absent:\n{after_beta}"
+    );
+    assert!(
+        after_beta.contains("sparkles_replication_role{dataset=\"beta\",role=\"primary\"} 1"),
+        "beta must claim the freed named slot:\n{after_beta}"
+    );
+    assert!(
+        after_beta.contains("sparkles_replication_bytes_total{dataset=\"beta\",direction=\"out\"}"),
+        "beta replication counters must appear under beta, not $other:\n{after_beta}"
+    );
+    assert!(
+        !after_beta.contains("sparkles_replication_bytes_total{dataset=\"$other\""),
+        "beta must not overflow to $other when alpha's slot was freed:\n{after_beta}"
+    );
+}
+
+/// P2 regression: with `cap = 1`, recording replication traffic on 1 named + 2 overflow
+/// datasets and then deleting the named dataset must keep `$other` replication counters
+/// monotonically non-decreasing across scrapes even when an overflow dataset claims the
+/// freed named slot.
+#[tokio::test]
+async fn freeing_named_slot_keeps_other_replication_counters_monotonic() {
+    use std::sync::atomic::Ordering;
+
+    let dir = TempDir::new().unwrap();
+    let client = http_client();
+    let srv = TestServer::start_configured(
+        dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+        false,
+        Some(1),
+    )
+    .await;
+
+    srv.st.create("named", DbType::Persistent).unwrap();
+    srv.st.create("over1", DbType::Persistent).unwrap();
+    srv.st.create("over2", DbType::Persistent).unwrap();
+
+    // Claim the single named slot with `named`, then record overflow traffic on `over1` & `over2`.
+    srv.st
+        .replication
+        .metrics
+        .with_dataset(&srv.st.metrics, "named", |m| {
+            m.commits_applied.fetch_add(5, Ordering::Relaxed);
+            m.bytes_sent.fetch_add(50, Ordering::Relaxed);
+        });
+    srv.st
+        .replication
+        .metrics
+        .with_dataset(&srv.st.metrics, "over1", |m| {
+            m.commits_applied.fetch_add(10, Ordering::Relaxed);
+            m.bytes_sent.fetch_add(100, Ordering::Relaxed);
+        });
+    srv.st
+        .replication
+        .metrics
+        .with_dataset(&srv.st.metrics, "over2", |m| {
+            m.commits_applied.fetch_add(20, Ordering::Relaxed);
+            m.bytes_sent.fetch_add(200, Ordering::Relaxed);
+        });
+
+    let scrape_before = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        scrape_before.contains("sparkles_replication_commits_applied_total{dataset=\"named\"} 5"),
+        "missing named counter:\n{scrape_before}"
+    );
+    assert!(
+        scrape_before.contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 30"),
+        "expected $other commits_applied == 30 before delete:\n{scrape_before}"
+    );
+    assert!(
+        scrape_before
+            .contains("sparkles_replication_bytes_total{dataset=\"$other\",direction=\"out\"} 300"),
+        "expected $other bytes_sent == 300 before delete:\n{scrape_before}"
+    );
+
+    // Delete `named` so one of the overflow datasets (`over1`) can acquire the freed slot on scrape.
+    assert_eq!(
+        client
+            .delete(format!("{}/$/datasets/named", srv.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let scrape_after = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !scrape_after.contains("dataset=\"named\""),
+        "deleted dataset named must disappear:\n{scrape_after}"
+    );
+    assert!(
+        scrape_after.contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 30"),
+        "$other commits_applied must stay >= 30 after freeing named slot:\n{scrape_after}"
+    );
+    assert!(
+        scrape_after
+            .contains("sparkles_replication_bytes_total{dataset=\"$other\",direction=\"out\"} 300"),
+        "$other bytes_sent must stay >= 300 after freeing named slot:\n{scrape_after}"
+    );
+
+    // Subsequent traffic on the newly named dataset goes to its own slot while `$other`
+    // only increases from remaining overflow traffic.
+    srv.st
+        .replication
+        .metrics
+        .with_dataset(&srv.st.metrics, "over1", |m| {
+            m.commits_applied.fetch_add(4, Ordering::Relaxed);
+        });
+    srv.st
+        .replication
+        .metrics
+        .with_dataset(&srv.st.metrics, "over2", |m| {
+            m.commits_applied.fetch_add(7, Ordering::Relaxed);
+        });
+
+    let scrape_final = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        scrape_final.contains("sparkles_replication_commits_applied_total{dataset=\"over1\"} 4"),
+        "expected over1 named counter == 4:\n{scrape_final}"
+    );
+    assert!(
+        scrape_final.contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 37"),
+        "expected $other commits_applied == 37 (monotonic):\n{scrape_final}"
+    );
+}
+
+/// P2 regression: invalid and `$`-prefixed follower aliases must be rejected before
+/// registering a follower (HTTP `follow`, CLI/TOML config) and must never bypass the
+/// dataset label cap in `/$/metrics`.
+#[tokio::test]
+async fn follow_rejects_invalid_and_dollar_prefixed_aliases_before_registering() {
+    let dir = TempDir::new().unwrap();
+    let client = http_client();
+    let srv = TestServer::start_configured(
+        dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+        true,
+        Some(1),
+    )
+    .await;
+
+    for bad in ["$bad", "$", ".hidden", "ui"] {
+        let resp = client
+            .post(format!("{}/$/replication/{bad}/follow", srv.url))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "primary": "http://127.0.0.1:9",
+                    "allowHttp": true,
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            400,
+            "POST /$/replication/{bad}/follow must be rejected with 400 Bad Request"
+        );
+        assert!(
+            srv.st.replication.follower(bad).is_none(),
+            "rejected alias '{bad}' must not register a follower"
+        );
+    }
+
+    // CLI `--replicate` and TOML config loading must also reject `$`-prefixed local aliases.
+    let cli_err = ReplicationConfig::from_cli(&super::config::ReplicationCliArgs {
+        replica_of: Some("http://127.0.0.1:9".into()),
+        replicate: vec!["$bad=ds".into()],
+        ..Default::default()
+    });
+    assert!(
+        cli_err.is_err(),
+        "--replicate $bad=ds must be rejected by config validation"
+    );
+
+    let toml_path = dir.path().join("bad-replication.toml");
+    std::fs::write(
+        &toml_path,
+        "[[replica]]\ndataset = \"$bad\"\nprimary = \"http://127.0.0.1:9\"\nallow_http = true\n",
+    )
+    .unwrap();
+    let toml_err = super::config::load_toml_config(&toml_path);
+    assert!(
+        toml_err.is_err(),
+        "TOML [[replica]] with dataset = \"$bad\" must be rejected"
+    );
+
+    // Defensive check: even if a `$`-prefixed entry were somehow present in metrics or
+    // followers, `render_metrics` must fold it into `$other` and never emit `dataset="$bad"`.
+    srv.st
+        .replication
+        .metrics
+        .per_dataset
+        .write()
+        .insert("$bad".into(), Arc::new(super::DatasetMetrics::default()));
+    srv.st.replication.followers.write().insert(
+        "$bad".into(),
+        super::FollowerHandle::new(
+            "$bad".into(),
+            ReplicaSpec::from_primary_url("$bad".into(), "http://127.0.0.1:9".into()),
+            FollowerState::Bootstrapping,
+        ),
+    );
+    let m = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !m.contains("dataset=\"$bad\""),
+        "metrics output must never emit a $-prefixed dataset label:\n{m}"
+    );
+    assert!(
+        m.contains("sparkles_replication_role{dataset=\"$other\",role=\"replica\"} 1"),
+        "defensive $-prefixed follower gauge must fold into $other:\n{m}"
+    );
+    assert!(
+        m.contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 0"),
+        "defensive $-prefixed counter must fold into $other:\n{m}"
+    );
+    srv.st.replication.followers.write().remove("$bad");
+
+    // Valid bootstrapping aliases must still respect the `cap = 1` dataset label limit.
+    for alias in ["boot1", "boot2"] {
+        let resp = client
+            .post(format!("{}/$/replication/{alias}/follow", srv.url))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "primary": "http://127.0.0.1:9",
+                    "allowHttp": true,
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    let m_boot = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        m_boot.contains("sparkles_replication_role{dataset=\"boot1\",role=\"replica\"} 1"),
+        "first bootstrapping alias should claim the single named slot:\n{m_boot}"
+    );
+    assert!(
+        !m_boot.contains("dataset=\"boot2\""),
+        "second bootstrapping alias must overflow to $other under cap=1:\n{m_boot}"
+    );
+    assert!(
+        m_boot.contains("sparkles_replication_role{dataset=\"$other\",role=\"replica\"} 1"),
+        "second bootstrapping alias must appear under $other:\n{m_boot}"
     );
 }

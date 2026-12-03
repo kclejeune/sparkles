@@ -199,6 +199,11 @@ pub async fn follow(
     Path(ds): Path<String>,
     Json(body): Json<FollowBody>,
 ) -> Result<Response, ApiError> {
+    if !crate::state::valid_name(&ds) {
+        return Err(ApiError::bad_request(&format!(
+            "invalid dataset name '{ds}'"
+        )));
+    }
     let role_guard = st.replication.role_lock(&ds).lock_owned().await;
     validate_primary_url(&body.primary, body.allow_http)
         .map_err(|e| ApiError::bad_request(&format!("{e:#}")))?;
@@ -250,6 +255,8 @@ pub async fn follow(
     if body.max_contact_age_seconds.is_some() {
         spec.max_contact_age_seconds = body.max_contact_age_seconds;
     }
+    spec.validate()
+        .map_err(|e| ApiError::bad_request(&format!("{e:#}")))?;
 
     let pds = spec.primary_dataset(&ds).to_string();
     let open_ds = if let Lookup::Open(dataset) = st.lookup(&ds) {
@@ -788,15 +795,13 @@ pub(crate) async fn enforce_min_commit_wait(
 
     if store.head_commit().seq < target_commit {
         let t0 = Instant::now();
-        st.replication.metrics.with_dataset(ds_name, |m| {
-            m.min_commit_waits.fetch_add(1, Ordering::Relaxed);
-        });
+        let rep_metrics = st.replication.metrics.dataset_handle(&st.metrics, ds_name);
+        rep_metrics.min_commit_waits.fetch_add(1, Ordering::Relaxed);
         let after = wait_for_commit(store, target_commit, wait_dur).await;
         let waited_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        st.replication.metrics.with_dataset(ds_name, |m| {
-            m.min_commit_wait_ms_sum
-                .fetch_add(waited_ms, Ordering::Relaxed);
-        });
+        rep_metrics
+            .min_commit_wait_ms_sum
+            .fetch_add(waited_ms, Ordering::Relaxed);
 
         // Re-check lineage after wait in case a failover happened while waiting.
         if let Some(Ok(caller_id)) = req_dataset_id {
@@ -836,9 +841,9 @@ pub(crate) async fn enforce_min_commit_wait(
         }
 
         if after < target_commit {
-            st.replication.metrics.with_dataset(ds_name, |m| {
-                m.min_commit_timeouts.fetch_add(1, Ordering::Relaxed);
-            });
+            rep_metrics
+                .min_commit_timeouts
+                .fetch_add(1, Ordering::Relaxed);
             let mut r = json_error_resp(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({

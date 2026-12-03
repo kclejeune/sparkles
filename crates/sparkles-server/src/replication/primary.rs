@@ -622,13 +622,14 @@ pub async fn commits(
     // Long-poll when caught up.
     let wait_secs = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
     let head = if q.after == head_now && wait_secs > 0 {
-        st.replication.metrics.with_dataset(&ds, |m| {
-            m.active_streams.fetch_add(1, Ordering::Relaxed);
-        });
+        let stream_metrics = st.replication.metrics.dataset_handle(&st.metrics, &ds);
+        stream_metrics
+            .active_streams
+            .fetch_add(1, Ordering::Relaxed);
         let h = wait_for_commit(&dataset.store, q.after + 1, Duration::from_secs(wait_secs)).await;
-        st.replication.metrics.with_dataset(&ds, |m| {
-            m.active_streams.fetch_sub(1, Ordering::Relaxed);
-        });
+        stream_metrics
+            .active_streams
+            .fetch_sub(1, Ordering::Relaxed);
         // Refresh follower heartbeat at end of wait.
         if let Some(fname) = follower_name {
             let _ = dataset.store.record_follower(
@@ -667,6 +668,7 @@ pub async fn commits(
         .clamp(1, HARD_MAX_BYTES);
     let bulk_changes = q.bulk_changes;
     let ds_handle = Arc::clone(&dataset);
+    let st_metrics = Arc::clone(&st);
     let rep_mgr_metrics = Arc::clone(&st.replication);
     let ds_metrics_name = ds.clone();
 
@@ -918,7 +920,9 @@ pub async fn commits(
             // Resolve the metrics handle inside the blocking worker BEFORE the final epoch
             // fence so contention on `metrics.per_dataset` neither blocks an async worker nor
             // delays past the fence and lets a superseded HTTP 200 escape (P1-1).
-            let ds_metrics = rep_mgr_metrics.metrics.dataset_handle(&ds_metrics_name);
+            let ds_metrics = rep_mgr_metrics
+                .metrics
+                .dataset_handle(&st_metrics.metrics, &ds_metrics_name);
             if !store.check_history_epoch(start_epoch) {
                 return Err(history_superseded_error());
             }
@@ -1305,7 +1309,7 @@ pub async fn download_piece(
         .await
         .map_err(|e| ApiError::internal(&format!("capture piece read failed: {e}")))??;
 
-    st.replication.metrics.with_dataset(&ds, |m| {
+    st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
         m.bytes_sent
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
     });

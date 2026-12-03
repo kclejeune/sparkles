@@ -571,24 +571,50 @@ impl ReplicationMetrics {
         Arc::new(DatasetMetricsSnapshot)
     }
 
-    /// Resolve (or insert) the per-dataset atomic metrics handle so callers can update
-    /// counters later without acquiring `per_dataset` locks across epoch fences.
-    pub fn dataset_handle(&self, ds: &str) -> Arc<DatasetMetrics> {
-        if let Some(m) = self.per_dataset.read().get(ds) {
+    /// Resolve (or insert) the per-label atomic metrics handle at recording time so
+    /// counters are bucketed into the active label (named slot or `$other`) without
+    /// acquiring `per_dataset` locks across epoch fences.
+    pub fn dataset_handle(&self, metrics: &crate::obs::Metrics, ds: &str) -> Arc<DatasetMetrics> {
+        let label = metrics.dataset_label(Some(ds));
+        if let Some(m) = self.per_dataset.read().get(&label) {
             return Arc::clone(m);
         }
         let mut map = self.per_dataset.write();
-        Arc::clone(map.entry(ds.to_string()).or_default())
+        Arc::clone(map.entry(label).or_default())
     }
 
-    pub fn with_dataset<F: FnOnce(&DatasetMetrics)>(&self, ds: &str, f: F) {
-        if let Some(m) = self.per_dataset.read().get(ds) {
+    pub fn with_dataset<F: FnOnce(&DatasetMetrics)>(
+        &self,
+        metrics: &crate::obs::Metrics,
+        ds: &str,
+        f: F,
+    ) {
+        let label = metrics.dataset_label(Some(ds));
+        if let Some(m) = self.per_dataset.read().get(&label) {
             f(m);
             return;
         }
         let mut map = self.per_dataset.write();
-        let entry = map.entry(ds.to_string()).or_default();
+        let entry = map.entry(label).or_default();
         f(entry);
+    }
+
+    /// Drop a deleted dataset's named counter series while preserving `$other`.
+    pub(crate) fn commit_delete(&self, ds: &str) {
+        if !ds.starts_with('$') {
+            self.per_dataset.write().remove(ds);
+        }
+    }
+
+    /// Move a renamed dataset's named counter series to `to` while preserving `$other`.
+    pub(crate) fn rename(&self, from: &str, to: &str) {
+        if from == to || from.starts_with('$') || to.starts_with('$') {
+            return;
+        }
+        let mut map = self.per_dataset.write();
+        if let Some(entry) = map.remove(from) {
+            map.insert(to.to_string(), entry);
+        }
     }
 }
 
@@ -760,6 +786,45 @@ impl ReplicationManager {
             .clone()
     }
 
+    /// Acquire the per-dataset role lock from synchronous catalog operations (`delete`,
+    /// `rename`), avoiding runtime panics when called uncontended or from multi-thread
+    /// Tokio workers.
+    pub fn lock_role_blocking(&self, ds: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.role_lock(ds);
+        if let Ok(guard) = lock.clone().try_lock_owned() {
+            return guard;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| lock.blocking_lock_owned())
+            }
+            _ => lock.blocking_lock_owned(),
+        }
+    }
+
+    /// Acquire per-dataset role locks for `a` and `b` in deterministic sorted order to
+    /// prevent AB-BA deadlocks across concurrent renames or role transitions.
+    pub fn lock_roles_blocking(
+        &self,
+        a: &str,
+        b: &str,
+    ) -> (
+        tokio::sync::OwnedMutexGuard<()>,
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) {
+        if a == b {
+            (self.lock_role_blocking(a), None)
+        } else if a < b {
+            let first = self.lock_role_blocking(a);
+            let second = self.lock_role_blocking(b);
+            (first, Some(second))
+        } else {
+            let first = self.lock_role_blocking(b);
+            let second = self.lock_role_blocking(a);
+            (first, Some(second))
+        }
+    }
+
     /// Whether `ds` is fenced at startup because a configured replica conversion failed.
     pub fn is_startup_fenced(&self, ds: &str) -> bool {
         self.startup_fenced.read().contains(ds)
@@ -768,6 +833,17 @@ impl ReplicationManager {
     /// Clear any startup conversion fence on `ds` after an explicit role transition.
     pub fn clear_startup_fence(&self, ds: &str) {
         self.startup_fenced.write().remove(ds);
+    }
+
+    /// Move any startup conversion fence from `from` to `to` when a dataset is renamed.
+    pub fn rename_startup_fence(&self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let mut set = self.startup_fenced.write();
+        if set.remove(from) {
+            set.insert(to.to_string());
+        }
     }
 
     /// Look up a static mTLS peer by its verified leaf SPKI SHA-256 bytes.
@@ -946,6 +1022,14 @@ impl ReplicationManager {
     /// persisted administrative transitions (`promote`, `demote`) and synchronously fencing
     /// non-promoted existing primaries before serving writes (P1-8).
     fn prepare_configured_follower(&self, st: &Arc<AppState>, spec: &ReplicaSpec) -> bool {
+        if !crate::state::valid_name(&spec.dataset) {
+            tracing::error!(
+                target: "sparkles::replication",
+                dataset = %spec.dataset,
+                "ignoring configured replica with invalid dataset name"
+            );
+            return false;
+        }
         match st.lookup(&spec.dataset) {
             crate::state::Lookup::Missing => true,
             crate::state::Lookup::Unavailable(_) => true,
@@ -1152,11 +1236,11 @@ impl ReplicationManager {
             }
         }
 
-        // Aggregate per capped dataset label so datasets beyond `--metrics-max-datasets`
-        // share `$other` without leaking raw names or emitting duplicate series.
+        // Aggregate per existing capped dataset label without allocating new slots during
+        // scrape, folding overflow datasets and any `$`-prefixed alias into `$other`.
         let mut by_label: BTreeMap<String, RoleAgg> = BTreeMap::new();
         for (name, role, snap, followers) in raw_entries {
-            let label = st.metrics.dataset_label(Some(&name));
+            let label = st.metrics.existing_dataset_label(&name);
             let agg = by_label.entry(label).or_default();
             if let Some(i) = ROLE_NAMES.iter().position(|r| *r == role) {
                 agg.roles[i] += 1;
@@ -1317,7 +1401,13 @@ impl ReplicationManager {
         {
             let per = self.metrics.per_dataset.read();
             for (ds, m) in per.iter() {
-                let label = st.metrics.dataset_label(Some(ds));
+                // Counter keys are already bucketed at recording time; keep scrapes
+                // strictly read-only and defensively fold any `$`-prefixed key into `$other`.
+                let label = if ds.starts_with('$') {
+                    crate::obs::OTHER.to_string()
+                } else {
+                    ds.clone()
+                };
                 let agg = counters_by_label.entry(label).or_default();
                 agg.commits_applied += m.commits_applied.load(Ordering::Relaxed);
                 agg.bytes_received += m.bytes_received.load(Ordering::Relaxed);

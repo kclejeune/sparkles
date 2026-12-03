@@ -387,6 +387,9 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             token_file,
             json: as_json,
         } => {
+            if !sparkles::catalog::valid_name(&dataset) {
+                bail!("invalid dataset name '{dataset}'");
+            }
             let bearer = resolve_bearer(token, token_file)?;
             let url =
                 build_replication_url(&server, &["$", "replication", &dataset, "follow"], &[])?;

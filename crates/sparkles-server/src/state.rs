@@ -1692,6 +1692,13 @@ impl AppState {
         &self,
         name: &str,
     ) -> Result<(bool, Option<uuid::Uuid>)> {
+        let _role_guard = self.replication.lock_role_blocking(name);
+        if self.replication.follower(name).is_some() {
+            return Err(sparkles::Error::Conflict(format!(
+                "dataset /{name} has a registered replication follower; promote or demote it before deleting"
+            ))
+            .into());
+        }
         let (mut leaving, cached) = self.leave_and_take_cached(name, None)?;
         let end = Instant::now() + LEAVE_DRAIN;
         // Only a managed persistent dataset has files that an old handle could write.
@@ -1749,6 +1756,8 @@ impl AppState {
         match deleted {
             Ok(deleted) => {
                 if deleted {
+                    self.replication.metrics.commit_delete(name);
+                    self.replication.clear_startup_fence(name);
                     self.metrics.commit_delete(name, leaving.open_id);
                     leaving.disarm_metrics();
                     drop(leaving);
@@ -1810,6 +1819,19 @@ impl AppState {
             ))
             .into());
         }
+        let role_guards = self.replication.lock_roles_blocking(from, to);
+        if self.replication.follower(from).is_some() {
+            return Err(sparkles::Error::Conflict(format!(
+                "dataset /{from} has a registered replication follower; promote or demote it before renaming"
+            ))
+            .into());
+        }
+        if from != to && self.replication.follower(to).is_some() {
+            return Err(sparkles::Error::Conflict(format!(
+                "target dataset /{to} already has a registered replication follower"
+            ))
+            .into());
+        }
         let (mut leaving, cached) = self.leave_and_take_cached(from, Some(to))?;
         let end = Instant::now() + LEAVE_DRAIN;
         if cached.as_ref().is_some_and(|ds| !drained(ds, end)) {
@@ -1857,10 +1879,14 @@ impl AppState {
             RenameEvent::Publishing(id) => {
                 self.metrics
                     .move_rename_series(from, to, leaving.open_id, id);
+                self.replication.metrics.rename(from, to);
+                self.replication.rename_startup_fence(from, to);
                 published = Some(id);
             }
             RenameEvent::DestinationDetached => {
                 // The source alias is reusable and the destination has no live opening.
+                self.replication.metrics.commit_delete(from);
+                self.replication.clear_startup_fence(from);
                 self.metrics.commit_delete(from, leaving.open_id);
                 leaving.disarm_metrics();
             }
@@ -1870,8 +1896,10 @@ impl AppState {
             if let Some(ds) = self.get(from) {
                 ds.offline.store(offline, Ordering::Relaxed);
             }
+            drop(role_guards);
             return result.map(drop).map_err(Into::into);
         };
+        drop(role_guards);
         #[cfg(all(test, feature = "otel"))]
         self.lifecycle_hooks
             .run(tests::HookPoint::RenamePublished, from);

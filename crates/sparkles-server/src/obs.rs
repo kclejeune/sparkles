@@ -44,7 +44,7 @@ pub const DEFAULT_METRICS_MAX_DATASETS: usize = 100;
 /// Dataset label of requests that name no existing dataset.
 const NONE: &str = "$none";
 /// Dataset label shared by the datasets beyond the label cap.
-const OTHER: &str = "$other";
+pub(crate) const OTHER: &str = "$other";
 
 static NEXT_METRICS_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1002,15 +1002,23 @@ impl Metrics {
     }
 
     /// The counters for a dataset label: the dataset's own while fewer than
-    /// `max_datasets` have one, else `$other`; `None` is `$none`.
+    /// `max_datasets` have one, else `$other`; `None` is `$none`. Any `$`-prefixed
+    /// dataset name maps to `$other` so it can never bypass `max_datasets`.
     fn series(&self, dataset: Option<&str>) -> (String, Arc<DsMetrics>) {
-        let key = dataset.unwrap_or(NONE);
+        let key = match dataset {
+            None => NONE,
+            Some(ds) if ds.starts_with('$') => OTHER,
+            Some(ds) => ds,
+        };
         if let Some(m) = self.datasets.read().get(key) {
             return (key.to_string(), m.clone());
         }
         let mut w = self.datasets.write();
+        if let Some(m) = w.get(key) {
+            return (key.to_string(), m.clone());
+        }
         let named = w.keys().filter(|k| !k.starts_with('$')).count();
-        let key = if dataset.is_some() && named >= self.max_datasets {
+        let key = if !key.starts_with('$') && named >= self.max_datasets {
             OTHER
         } else {
             key
@@ -1096,6 +1104,21 @@ impl Metrics {
     /// The `dataset` label of a request to `dataset` (see [`Metrics::series`]).
     pub fn dataset_label(&self, dataset: Option<&str>) -> String {
         self.series(dataset).0
+    }
+
+    /// Look up the active metric label for `dataset` without allocating a named slot.
+    ///
+    /// Returns `dataset` if it already holds a named slot, or `$other` otherwise
+    /// (including for any `$`-prefixed name).
+    pub fn existing_dataset_label(&self, dataset: &str) -> String {
+        if dataset.starts_with('$') {
+            return OTHER.to_string();
+        }
+        if self.datasets.read().contains_key(dataset) {
+            dataset.to_string()
+        } else {
+            OTHER.to_string()
+        }
     }
 
     /// `--metrics-max-datasets` (other capped labels, like backup repositories, share it).
