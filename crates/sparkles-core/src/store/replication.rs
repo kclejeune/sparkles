@@ -1669,7 +1669,7 @@ impl Store {
                     let computed_digest = if digests_on && (!rc.commit.bulk || rc.digest.is_some())
                     {
                         let d = change_digest(
-                            dataset_id,
+                            expected_origin,
                             &commit_info,
                             parent_digest.as_ref(),
                             deleted_nquads,
@@ -3569,5 +3569,142 @@ mod tests {
             dumped.contains("local-1") && dumped.contains("branch-only"),
             "linked branch data must remain intact: {dumped}"
         );
+    }
+
+    #[test]
+    fn post_promotion_prefork_commit_digests_replay_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let p1_dir = dir.path().join("primary1");
+        let r1_dir = dir.path().join("replica1");
+        let r2_dir = dir.path().join("replica2");
+        let opts = StoreOptions {
+            commit_digests: true,
+            ..StoreOptions::default()
+        };
+
+        let p1 = Store::open(&p1_dir, opts.clone()).unwrap();
+        let u1 = p1.dataset_id();
+        materialize_test_capture(&p1, &r1_dir);
+        materialize_test_capture(&p1, &r2_dir);
+
+        let r1 = Store::open(&r1_dir, opts.clone()).unwrap();
+        let r2 = Store::open(&r2_dir, opts).unwrap();
+        for r in [&r1, &r2] {
+            r.set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        }
+
+        // Write pre-fork commits 1..=4 on original primary P1.
+        for seq in 1..=4u64 {
+            insert_test_quad(
+                &p1,
+                &make_quad(&format!("s{seq}"), "p", &format!("v{seq}")),
+                Some(&format!("pre-{seq}")),
+            );
+        }
+
+        let build_envelope =
+            |src: &Store, seq: u64, parent_hash: [u8; 32]| -> ReplicationEnvelope {
+                let c = src.commit(seq).unwrap();
+                let diff = src
+                    .diff(
+                        &At::Commit(seq - 1),
+                        &At::Commit(seq),
+                        &DiffOptions::default(),
+                    )
+                    .unwrap();
+                let ann = src.annotation(seq);
+                let digest = ann.as_ref().and_then(|a| a.digest);
+                assert!(
+                    digest.is_some(),
+                    "commit {seq} must carry an F06 change digest"
+                );
+                ReplicationEnvelope::data_commit(
+                    src.origin_dataset_id(seq),
+                    seq,
+                    parent_hash,
+                    ReplicatedCommit {
+                        commit: c,
+                        next_bnode: src.commit_next_bnode(seq).unwrap(),
+                        message: ann.as_ref().and_then(|a| a.message.clone()),
+                        digest,
+                        changes: diff.iter().collect(),
+                    },
+                )
+            };
+
+        // Replicate commits 1..=4 to R1 and only 1..=2 to lagging R2.
+        let mut pre_envelopes = Vec::new();
+        let mut prev_hash = [0u8; 32];
+        for seq in 1..=4u64 {
+            let env = build_envelope(&p1, seq, prev_hash);
+            prev_hash = env.record_hash;
+            pre_envelopes.push(env);
+        }
+        assert_eq!(r1.apply_replicated_envelopes(&pre_envelopes).unwrap(), 4);
+        assert_eq!(
+            r2.apply_replicated_envelopes(&pre_envelopes[..2]).unwrap(),
+            2
+        );
+
+        // Promote R1 at fork_seq = 4, then write post-fork commits 5 and 6 on promoted R1.
+        let (u2, entry) = r1.promote().unwrap();
+        assert_ne!(u2, u1);
+        assert_eq!(entry.id, u1);
+        assert_eq!(entry.end, 4);
+        insert_test_quad(&r1, &make_quad("s5", "p", "v5"), Some("post-5"));
+        insert_test_quad(&r1, &make_quad("s6", "p", "v6"), Some("post-6"));
+
+        // Lagging R2 adopts R1's new identity and lineage while still behind fork_seq.
+        r2.adopt_lineage(u2, &r1.lineage()).unwrap();
+        assert_eq!(r2.dataset_id(), u2);
+        assert_eq!(r2.head_commit().seq, 2);
+
+        // Build replay envelopes 3..=6 from promoted R1: 3..=4 have origin U1, 5..=6 have origin U2.
+        let mut catchup_envelopes = Vec::new();
+        let mut chain_hash = pre_envelopes[1].record_hash;
+        for seq in 3..=6u64 {
+            let env = build_envelope(&r1, seq, chain_hash);
+            if seq <= 4 {
+                assert_eq!(env.dataset_id, u1);
+            } else {
+                assert_eq!(env.dataset_id, u2);
+            }
+            chain_hash = env.record_hash;
+            catchup_envelopes.push(env);
+        }
+
+        // First check that a tampered pre-fork F06 digest is still rejected as Diverged.
+        let mut tampered_rc = match &catchup_envelopes[0].variant {
+            EnvelopeVariant::DataCommit(rc) => rc.clone(),
+            _ => unreachable!(),
+        };
+        let mut bad_digest = tampered_rc.digest.unwrap();
+        bad_digest[0] ^= 0xFF;
+        tampered_rc.digest = Some(bad_digest);
+        let tampered_env =
+            ReplicationEnvelope::data_commit(u1, 3, pre_envelopes[1].record_hash, tampered_rc);
+        let err = r2
+            .apply_replicated_envelopes(std::slice::from_ref(&tampered_env))
+            .expect_err("tampered pre-fork F06 digest must be rejected");
+        assert!(matches!(err, Error::Diverged(_)), "got {err:?}");
+
+        // Replay valid pre-fork (3..=4) and post-fork (5..=6) envelopes cleanly.
+        assert_eq!(
+            r2.apply_replicated_envelopes(&catchup_envelopes).unwrap(),
+            6
+        );
+        assert_eq!(r2.head_commit().seq, 6);
+        for seq in 1..=6u64 {
+            let expected = r1.annotation(seq).and_then(|a| a.digest);
+            let actual = r2.annotation(seq).and_then(|a| a.digest);
+            assert!(expected.is_some());
+            assert_eq!(
+                actual, expected,
+                "F06 digest mismatch on replica at commit {seq}"
+            );
+        }
     }
 }
