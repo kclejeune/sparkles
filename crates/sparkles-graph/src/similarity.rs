@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub enum Metric {
     Jaccard,
     Overlap,
+    Cosine,
 }
 #[derive(Clone, Debug)]
 pub struct Params {
@@ -268,6 +269,636 @@ fn grow_output(
     *output = next;
     Ok(())
 }
+#[inline]
+fn compute_sim(metric: Metric, du: usize, dv: usize, inter: usize) -> Result<f64> {
+    let i = inter as f64;
+    Ok(match metric {
+        Metric::Jaccard => {
+            i / (du
+                .checked_add(dv)
+                .ok_or_else(|| bad("nodeSimilarity", "degree sum overflows"))?
+                as f64
+                - i)
+        }
+        Metric::Overlap => i / du.min(dv) as f64,
+        Metric::Cosine => {
+            let denom = if du == dv {
+                du as f64
+            } else {
+                ((du as f64) * (dv as f64)).sqrt()
+            };
+            i / denom
+        }
+    })
+}
+
+/// Exact smallest intersection `c` in `1..=du` that can reach `tau` against some
+/// partner with `dv >= max(c, d_cut)` (for `Overlap`, against `dv >= du`), or `du + 1`
+/// if no partner can reach `tau`.
+fn min_inter_for_source(metric: Metric, du: usize, d_cut: usize, tau: f64) -> usize {
+    if tau > 1.0 || du == 0 {
+        return du.saturating_add(1);
+    }
+    if tau <= 0.0 {
+        return 1;
+    }
+    let achieves = |c: usize| -> bool {
+        let dv_min = match metric {
+            Metric::Overlap => du,
+            Metric::Jaccard | Metric::Cosine => c.max(d_cut),
+        };
+        let sim = match metric {
+            Metric::Jaccard => c as f64 / (du + dv_min - c) as f64,
+            Metric::Overlap => c as f64 / du as f64,
+            Metric::Cosine => {
+                let denom = if du == dv_min {
+                    du as f64
+                } else {
+                    ((du as f64) * (dv_min as f64)).sqrt()
+                };
+                c as f64 / denom
+            }
+        };
+        sim >= tau
+    };
+    if !achieves(du) {
+        return du.saturating_add(1);
+    }
+    let mut lo = 1usize;
+    let mut hi = du;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if achieves(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// Exact inclusive partner degree range `[min_dv, max_dv]` for `Jaccard` and `Cosine`
+/// given source degree `du`, `d_cut`, and `tau` in `(0, 1]`.
+fn degree_bounds(metric: Metric, du: usize, d_cut: usize, tau: f64) -> (usize, usize) {
+    let min_c = min_inter_for_source(metric, du, d_cut, tau);
+    if min_c > du {
+        return (1, 0);
+    }
+    let min_dv = min_c.max(d_cut);
+    let max_dv = match metric {
+        Metric::Jaccard => {
+            if tau >= 1.0 {
+                du
+            } else {
+                let est = (du as f64 / tau).floor();
+                let mut hi = if est >= usize::MAX as f64 {
+                    usize::MAX
+                } else {
+                    (est as usize).max(du)
+                };
+                while hi < usize::MAX && (du as f64 / (hi + 1) as f64) >= tau {
+                    hi += 1;
+                }
+                while hi > du && (du as f64 / hi as f64) < tau {
+                    hi -= 1;
+                }
+                hi
+            }
+        }
+        Metric::Cosine => {
+            if tau >= 1.0 {
+                du
+            } else {
+                let est = (du as f64 / (tau * tau)).floor();
+                let mut hi = if est >= usize::MAX as f64 {
+                    usize::MAX
+                } else {
+                    (est as usize).max(du)
+                };
+                let ok = |dv: usize| -> bool {
+                    let denom = if du == dv {
+                        du as f64
+                    } else {
+                        ((du as f64) * (dv as f64)).sqrt()
+                    };
+                    (du as f64 / denom) >= tau
+                };
+                while hi < usize::MAX && ok(hi + 1) {
+                    hi += 1;
+                }
+                while hi > du && !ok(hi) {
+                    hi -= 1;
+                }
+                hi
+            }
+        }
+        Metric::Overlap => usize::MAX,
+    };
+    (min_dv, max_dv)
+}
+
+/// Exact minimum integer intersection `c` in `1..=min(du, dv)` such that
+/// `compute_sim(metric, du, dv, c) >= cur_tau`, or `min(du, dv) + 1` if impossible.
+#[inline]
+fn min_inter_pair(metric: Metric, du: usize, dv: usize, cur_tau: f64) -> usize {
+    let max_c = du.min(dv);
+    if cur_tau > 1.0 || max_c == 0 {
+        return max_c.saturating_add(1);
+    }
+    if cur_tau <= 0.0 {
+        return 1;
+    }
+    if cur_tau == 1.0 {
+        return match metric {
+            Metric::Jaccard | Metric::Cosine => {
+                if du == dv {
+                    du
+                } else {
+                    max_c.saturating_add(1)
+                }
+            }
+            Metric::Overlap => max_c,
+        };
+    }
+    let exact_ok = |c: usize| -> bool {
+        let i = c as f64;
+        let sim = match metric {
+            Metric::Jaccard => i / ((du as f64 + dv as f64) - i),
+            Metric::Overlap => i / max_c as f64,
+            Metric::Cosine => {
+                let denom = if du == dv {
+                    du as f64
+                } else {
+                    ((du as f64) * (dv as f64)).sqrt()
+                };
+                i / denom
+            }
+        };
+        sim >= cur_tau
+    };
+    let guess = match metric {
+        Metric::Jaccard => (cur_tau * (du as f64 + dv as f64) / (1.0 + cur_tau)).floor(),
+        Metric::Overlap => (cur_tau * max_c as f64).floor(),
+        Metric::Cosine => {
+            let denom = if du == dv {
+                du as f64
+            } else {
+                ((du as f64) * (dv as f64)).sqrt()
+            };
+            (cur_tau * denom).floor()
+        }
+    };
+    let mut c = (guess as usize).clamp(1, max_c);
+    while c > 1 && exact_ok(c - 1) {
+        c -= 1;
+    }
+    while c <= max_c && !exact_ok(c) {
+        c += 1;
+    }
+    c
+}
+
+/// Exact intersection size of two sorted deduplicated slices, aborting early as soon as
+/// reaching `min_req` becomes mathematically impossible. Uses galloping search when one
+/// slice is much longer than the other.
+fn intersect_bounded<'a>(
+    mut a: &'a [u32],
+    mut b: &'a [u32],
+    min_req: usize,
+    poll: &mut Poll<'_>,
+) -> WorkerResult<Option<usize>> {
+    if a.len() > b.len() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let la = a.len();
+    let lb = b.len();
+    if la < min_req {
+        return Ok(None);
+    }
+    let mut inter = 0usize;
+    if lb >= la.saturating_mul(8) {
+        let mut ib = 0usize;
+        for (ia, &target) in a.iter().enumerate() {
+            poll.tick("similarity-intersections")?;
+            if inter + (la - ia) < min_req || inter + (lb - ib) < min_req {
+                return Ok(None);
+            }
+            if ib >= lb {
+                break;
+            }
+            if b[ib] < target {
+                let mut step = 1usize;
+                let mut lo = ib;
+                loop {
+                    let next = lo.saturating_add(step);
+                    if next < lb && b[next] < target {
+                        lo = next;
+                        step = step.saturating_mul(2);
+                    } else {
+                        break;
+                    }
+                }
+                let hi = lo.saturating_add(step).saturating_add(1).min(lb);
+                ib = lo + b[lo..hi].partition_point(|&v| v < target);
+            }
+            if ib < lb && b[ib] == target {
+                inter += 1;
+                ib += 1;
+            }
+        }
+    } else {
+        let mut ia = 0usize;
+        let mut ib = 0usize;
+        while ia < la && ib < lb {
+            poll.tick("similarity-intersections")?;
+            let rem = (la - ia).min(lb - ib);
+            if inter + rem < min_req {
+                return Ok(None);
+            }
+            let va = a[ia];
+            let vb = b[ib];
+            match va.cmp(&vb) {
+                Cmp::Equal => {
+                    inter += 1;
+                    ia += 1;
+                    ib += 1;
+                }
+                Cmp::Less => ia += 1,
+                Cmp::Greater => ib += 1,
+            }
+        }
+    }
+    if inter >= min_req {
+        Ok(Some(inter))
+    } else {
+        Ok(None)
+    }
+}
+
+/// AllPairs prefix-filtered index over distinct outgoing rows ordered by ascending
+/// target in-degree `(inn.deg(x), x)`.
+///
+/// Each qualifying node `u` keeps only its prefix of length `du - min_inter(u) + 1`,
+/// pushing high-degree hubs into the unindexed suffix. Each target `x`'s inverted
+/// posting list `inv_adj[inv_off[x]..inv_off[x + 1]]` is sorted by `(out.deg(v), v)` so
+/// degree-range filters and degree-1 top-k queries slice in `O(log deg_in(x))`.
+struct PrefixIndex {
+    prefix_off: Buffer<u64>,
+    prefix_adj: Buffer<u32>,
+    inv_off: Buffer<u64>,
+    inv_adj: Buffer<u32>,
+    effective_d_cut: usize,
+}
+
+impl PrefixIndex {
+    fn build(out: &Csr, inn: &Csr, p: &Params, ctl: &Control) -> Result<Option<Self>> {
+        let n = out.n();
+        let d_cut = p.degree_cutoff.max(1);
+        let tau = p.similarity_cutoff;
+        let mut work = Work::new(ctl)?;
+        let offsets = n
+            .checked_add(1)
+            .ok_or_else(|| bad("nodeSimilarity", "offset count overflows"))?;
+        let mut max_deg = 0usize;
+        let mut min_qualifying_deg = usize::MAX;
+        for u in 0..n as u32 {
+            work.tick("similarity-prefix-plan")?;
+            let du = out.deg(u);
+            if du < d_cut {
+                continue;
+            }
+            max_deg = max_deg.max(du);
+            min_qualifying_deg = min_qualifying_deg.min(du);
+        }
+        if min_qualifying_deg == usize::MAX {
+            return Ok(None);
+        }
+        let effective_d_cut = d_cut.max(min_qualifying_deg);
+        let mut total_prefix = 0usize;
+        let mut total_qualifying = 0usize;
+        let mut has_deg1_hub = false;
+        let hub_threshold = p.top_k.saturating_mul(4);
+        for u in 0..n as u32 {
+            work.tick("similarity-prefix-plan")?;
+            let du = out.deg(u);
+            if du < effective_d_cut {
+                continue;
+            }
+            total_qualifying = total_qualifying
+                .checked_add(du)
+                .ok_or_else(|| bad("nodeSimilarity", "prefix edge count overflows"))?;
+            let min_c = min_inter_for_source(p.metric, du, effective_d_cut, tau);
+            if min_c <= du {
+                let p_u = du - min_c + 1;
+                total_prefix = total_prefix
+                    .checked_add(p_u)
+                    .ok_or_else(|| bad("nodeSimilarity", "prefix edge count overflows"))?;
+                if du == 1 && inn.deg(out.row(u)[0]) > hub_threshold {
+                    has_deg1_hub = true;
+                }
+            }
+        }
+        if total_prefix == total_qualifying && !has_deg1_hub {
+            return Ok(None);
+        }
+        let mut prefix_off = Buffer::filled("similarity-prefix-offsets", offsets, 0u64, ctl)?;
+        let mut prefix_adj = Buffer::new("similarity-prefix-edges", total_prefix, ctl)?;
+        let mut inv_off = Buffer::filled("similarity-inv-offsets", offsets, 0u64, ctl)?;
+        let mut row_buf = Buffer::new("similarity-prefix-row", max_deg, ctl)?;
+        for u in 0..n as u32 {
+            work.tick("similarity-prefix-build")?;
+            let du = out.deg(u);
+            if du >= effective_d_cut {
+                let min_c = min_inter_for_source(p.metric, du, effective_d_cut, tau);
+                if min_c <= du {
+                    let p_u = du - min_c + 1;
+                    let row = out.row(u);
+                    if p_u == du {
+                        for &x in row {
+                            work.tick("similarity-prefix-build")?;
+                            prefix_adj.push(x)?;
+                            inv_off[x as usize + 1] += 1;
+                        }
+                    } else {
+                        row_buf.clear();
+                        for &x in row {
+                            work.tick("similarity-prefix-build")?;
+                            row_buf.push(x)?;
+                        }
+                        // Partition so `row_buf[..p_u]` holds the exact `p_u` rarest
+                        // neighbours under total order `(inn.deg(x), x)`.
+                        row_buf.select_nth_unstable_by_key(p_u - 1, |&x| (inn.deg(x), x));
+                        for &x in &row_buf[..p_u] {
+                            work.tick("similarity-prefix-build")?;
+                            prefix_adj.push(x)?;
+                            inv_off[x as usize + 1] += 1;
+                        }
+                    }
+                }
+            }
+            prefix_off[u as usize + 1] = u64::try_from(prefix_adj.len())
+                .map_err(|_| bad("nodeSimilarity", "prefix offset overflows"))?;
+        }
+        drop(row_buf);
+        for i in 0..n {
+            work.tick("similarity-prefix-build")?;
+            inv_off[i + 1] += inv_off[i];
+        }
+        let mut cursors = Buffer::new("similarity-inv-cursors", n, ctl)?;
+        for &v in &inv_off[..n] {
+            work.tick("similarity-prefix-build")?;
+            cursors.push(v)?;
+        }
+        let mut inv_adj = Buffer::filled("similarity-inv-edges", total_prefix, 0u32, ctl)?;
+        for u in 0..n as u32 {
+            work.tick("similarity-prefix-build")?;
+            let lo = prefix_off[u as usize] as usize;
+            let hi = prefix_off[u as usize + 1] as usize;
+            for &x in &prefix_adj[lo..hi] {
+                work.tick("similarity-prefix-build")?;
+                let pos = cursors[x as usize] as usize;
+                cursors[x as usize] += 1;
+                inv_adj[pos] = u;
+            }
+        }
+        drop(cursors);
+        for x in 0..n {
+            let lo = inv_off[x] as usize;
+            let hi = inv_off[x + 1] as usize;
+            let len = hi - lo;
+            work.tick_n(len.saturating_add(1), "similarity-prefix-sort")?;
+            if len > 1 {
+                inv_adj[lo..hi].sort_unstable_by_key(|&v| (out.deg(v), v));
+            }
+        }
+        ctl.check()?;
+        Ok(Some(Self {
+            prefix_off,
+            prefix_adj,
+            inv_off,
+            inv_adj,
+            effective_d_cut,
+        }))
+    }
+
+    #[inline]
+    fn prefix_row(&self, u: u32) -> &[u32] {
+        let lo = self.prefix_off[u as usize] as usize;
+        let hi = self.prefix_off[u as usize + 1] as usize;
+        &self.prefix_adj[lo..hi]
+    }
+
+    #[inline]
+    fn inv_row(&self, x: u32) -> &[u32] {
+        let lo = self.inv_off[x as usize] as usize;
+        let hi = self.inv_off[x as usize + 1] as usize;
+        &self.inv_adj[lo..hi]
+    }
+}
+
+struct PrefixCtx<'a> {
+    out: &'a Csr,
+    inn: &'a Csr,
+    index: &'a PrefixIndex,
+    p: &'a Params,
+    pairs: &'a AtomicU64,
+    stop: &'a AtomicBool,
+    ctl: &'a Control,
+}
+
+fn worker_prefix(slot: &mut Workspace, ctx: &PrefixCtx<'_>) -> WorkerResult<()> {
+    let (out, inn, index, p, pairs, stop, ctl) = (
+        ctx.out, ctx.inn, ctx.index, ctx.p, ctx.pairs, ctx.stop, ctx.ctl,
+    );
+    let mut poll = Poll::new(ctl, stop)?;
+    let scratch = slot
+        .scratch
+        .as_mut()
+        .expect("workspace scratch remains owned through joins");
+    let d_cut = index.effective_d_cut;
+    let tau = p.similarity_cutoff;
+    let k = scratch.heap.capacity();
+    for u in slot.lo..slot.hi {
+        poll.tick("similarity-source")?;
+        let du = out.deg(u);
+        if du < d_cut {
+            continue;
+        }
+        scratch.touched.clear();
+        scratch.heap.clear();
+        // Fast exact O(k) path for degree-1 nodes: every shared partner has intersection 1,
+        // so `inv_row(x)` (sorted by `(out.deg(v), v)`) or `inn.row(x)` (sorted by `v` for
+        // Overlap) yields the exact top-k partners directly without scanning hubs.
+        if du == 1 {
+            if k == 0 {
+                continue;
+            }
+            let x = out.row(u)[0];
+            let mut examined = 0usize;
+            match p.metric {
+                Metric::Jaccard | Metric::Cosine => {
+                    let postings = index.inv_row(x);
+                    for &v in postings {
+                        poll.tick("similarity-intersections")?;
+                        if v == u {
+                            continue;
+                        }
+                        let dv = out.deg(v);
+                        if dv < d_cut {
+                            continue;
+                        }
+                        let sim = compute_sim(p.metric, 1, dv, 1)?;
+                        if sim < tau {
+                            break;
+                        }
+                        examined += 1;
+                        scratch.heap.push((v, sim))?;
+                        if examined == k {
+                            break;
+                        }
+                    }
+                }
+                Metric::Overlap => {
+                    if tau <= 1.0 {
+                        for &v in inn.row(x) {
+                            poll.tick("similarity-intersections")?;
+                            if v == u || out.deg(v) < d_cut {
+                                continue;
+                            }
+                            examined += 1;
+                            scratch.heap.push((v, 1.0))?;
+                            if examined == k {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            admit_pairs(pairs, examined, p.max_pairs)?;
+            for &(v, sim) in &*scratch.heap {
+                poll.tick("similarity-output")?;
+                let need = slot
+                    .output
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(|| bad("nodeSimilarity", "output count overflows"))?;
+                grow_output(&mut slot.output, need, slot.limit, ctl, &mut poll)?;
+                slot.output.push((u, v, sim))?;
+            }
+            continue;
+        }
+        match p.metric {
+            Metric::Jaccard | Metric::Cosine => {
+                let (min_dv, max_dv) = degree_bounds(p.metric, du, d_cut, tau);
+                if min_dv > max_dv {
+                    continue;
+                }
+                for &x in index.prefix_row(u) {
+                    poll.tick("similarity-neighbour")?;
+                    let postings = index.inv_row(x);
+                    let lo = postings.partition_point(|&v| out.deg(v) < min_dv);
+                    let hi = postings.partition_point(|&v| out.deg(v) <= max_dv);
+                    for &v in &postings[lo..hi] {
+                        poll.tick("similarity-intersections")?;
+                        if v == u {
+                            continue;
+                        }
+                        let c = &mut scratch.count[v as usize];
+                        if *c == 0 {
+                            *c = 1;
+                            scratch.touched.push(v)?;
+                        }
+                    }
+                }
+            }
+            Metric::Overlap => {
+                // Partners with `dv >= du`: must intersect `u`'s prefix.
+                for &x in index.prefix_row(u) {
+                    poll.tick("similarity-neighbour")?;
+                    for &v in inn.row(x) {
+                        poll.tick("similarity-intersections")?;
+                        if v == u || out.deg(v) < du {
+                            continue;
+                        }
+                        let c = &mut scratch.count[v as usize];
+                        if *c == 0 {
+                            *c = 1;
+                            scratch.touched.push(v)?;
+                        }
+                    }
+                }
+                // Partners with `d_cut <= dv < du`: `u` must intersect `v`'s prefix.
+                for &x in out.row(u) {
+                    poll.tick("similarity-neighbour")?;
+                    let postings = index.inv_row(x);
+                    let hi = postings.partition_point(|&v| out.deg(v) < du);
+                    for &v in &postings[..hi] {
+                        poll.tick("similarity-intersections")?;
+                        if v == u {
+                            continue;
+                        }
+                        let c = &mut scratch.count[v as usize];
+                        if *c == 0 {
+                            *c = 1;
+                            scratch.touched.push(v)?;
+                        }
+                    }
+                }
+            }
+        }
+        admit_pairs(pairs, scratch.touched.len(), p.max_pairs)?;
+        let row_u = out.row(u);
+        for &v in &*scratch.touched {
+            poll.tick("similarity-candidates")?;
+            scratch.count[v as usize] = 0;
+            let dv = out.deg(v);
+            if dv < d_cut {
+                continue;
+            }
+            let cur_tau = if scratch.heap.len() == k && !scratch.heap.is_empty() {
+                tau.max(scratch.heap[0].1)
+            } else {
+                tau
+            };
+            let min_req = min_inter_pair(p.metric, du, dv, cur_tau);
+            if min_req > du.min(dv) {
+                continue;
+            }
+            if let Some(inter) = intersect_bounded(row_u, out.row(v), min_req, &mut poll)? {
+                let sim = compute_sim(p.metric, du, dv, inter)?;
+                if sim >= tau {
+                    select(&mut scratch.heap, (v, sim), &mut poll)?;
+                }
+            }
+        }
+        best_first(&mut scratch.heap, &mut poll)?;
+        for &(v, sim) in &*scratch.heap {
+            poll.tick("similarity-output")?;
+            let need = slot
+                .output
+                .len()
+                .checked_add(1)
+                .ok_or_else(|| bad("nodeSimilarity", "output count overflows"))?;
+            grow_output(&mut slot.output, need, slot.limit, ctl, &mut poll)?;
+            slot.output.push((u, v, sim))?;
+        }
+        #[cfg(test)]
+        probe::at(
+            probe::Event::Scratch {
+                bytes: memory::sum(&[
+                    memory::bytes::<u32>(scratch.count.capacity())?,
+                    memory::bytes::<u32>(scratch.touched.capacity())?,
+                    memory::bytes::<Candidate>(scratch.heap.capacity())?,
+                    memory::bytes::<Pair>(slot.output.capacity())?,
+                ])?,
+            },
+            ctl,
+        );
+    }
+    ctl.check()?;
+    Ok(())
+}
+
 fn worker(
     slot: &mut Workspace,
     out: &Csr,
@@ -309,23 +940,13 @@ fn worker(
         admit_pairs(pairs, scratch.touched.len(), p.max_pairs)?;
         for &v in &*scratch.touched {
             poll.tick("similarity-candidates")?;
-            let inter = scratch.count[v as usize] as f64;
+            let inter = scratch.count[v as usize] as usize;
             scratch.count[v as usize] = 0;
             let dv = out.deg(v);
             if dv < p.degree_cutoff.max(1) {
                 continue;
             }
-            let sim = match p.metric {
-                Metric::Jaccard => {
-                    inter
-                        / (du
-                            .checked_add(dv)
-                            .ok_or_else(|| bad("nodeSimilarity", "degree sum overflows"))?
-                            as f64
-                            - inter)
-                }
-                Metric::Overlap => inter / du.min(dv) as f64,
-            };
+            let sim = compute_sim(p.metric, du, dv, inter)?;
             if sim >= p.similarity_cutoff {
                 select(&mut scratch.heap, (v, sim), &mut poll)?;
             }
@@ -371,8 +992,21 @@ pub fn run_view(
     par: &Par,
     ctl: &Control,
 ) -> Result<Vec<(u32, u32, f64)>> {
+    run_view_impl(g, p, par, ctl, false)
+}
+
+fn run_view_impl(
+    g: super::graph::GraphView<'_>,
+    p: &Params,
+    par: &Par,
+    ctl: &Control,
+    force_prefix: bool,
+) -> Result<Vec<(u32, u32, f64)>> {
     if p.top_k == 0 {
         return Err(bad("nodeSimilarity", "topK must be above 0"));
+    }
+    if p.similarity_cutoff.is_nan() {
+        return Err(bad("nodeSimilarity", "similarityCutoff must not be NaN"));
     }
     #[cfg(test)]
     let _relay = probe::relay(ctl);
@@ -390,6 +1024,25 @@ pub fn run_view(
     } else {
         shared = g.inn(ctl)?;
         &shared
+    };
+    let prefix_index = if p.similarity_cutoff > 0.0 && n > 1 {
+        let mut work_est = 0u64;
+        for x in 0..n as u32 {
+            let d = inn.deg(x) as u64;
+            work_est = work_est.saturating_add(d.saturating_mul(d.saturating_sub(1)));
+        }
+        let min_work = (out.nnz() as u64).saturating_mul(4).max(256);
+        if force_prefix || work_est >= min_work {
+            if p.similarity_cutoff > 1.0 {
+                ctl.check()?;
+                return Ok(Vec::new());
+            }
+            PrefixIndex::build(out, inn, p, ctl)?
+        } else {
+            None
+        }
+    } else {
+        None
     };
     let w = par.threads().min(n);
     let k = p.top_k.min(n.saturating_sub(1));
@@ -424,6 +1077,7 @@ pub fn run_view(
     }
     let pairs = AtomicU64::new(0);
     let stop = AtomicBool::new(false);
+    let prefix_ref = prefix_index.as_ref();
     par.chunks_mut(&mut slots, 1, |_, chunk| {
         #[cfg(test)]
         let _relay = probe::relay(ctl);
@@ -435,7 +1089,22 @@ pub fn run_view(
             ctl,
         );
         let slot = &mut chunk[0];
-        match worker(slot, out, inn, p, &pairs, &stop, ctl) {
+        let outcome = match prefix_ref {
+            Some(index) => {
+                let ctx = PrefixCtx {
+                    out,
+                    inn,
+                    index,
+                    p,
+                    pairs: &pairs,
+                    stop: &stop,
+                    ctl,
+                };
+                worker_prefix(slot, &ctx)
+            }
+            None => worker(slot, out, inn, p, &pairs, &stop, ctl),
+        };
+        match outcome {
             Ok(()) | Err(Failed::Stopped) => {}
             Err(Failed::Original(error)) => {
                 slot.error = Some(error);
@@ -448,6 +1117,7 @@ pub fn run_view(
         probe::at(probe::Event::WorkerDone(slot.lo as usize), ctl);
         Ok(())
     })?;
+    drop(prefix_index);
     for slot in &mut *slots {
         if let Some(error) = slot.error.take() {
             return Err(error);
@@ -679,9 +1349,10 @@ mod probe {
                         }
                         "similarity-count"
                         | "similarity-touched"
-                        | "similarity-distinct-adjacency" => {
-                            super::super::memory::bytes::<u32>(capacity)
-                        }
+                        | "similarity-distinct-adjacency"
+                        | "similarity-prefix-edges"
+                        | "similarity-prefix-row"
+                        | "similarity-inv-edges" => super::super::memory::bytes::<u32>(capacity),
                         "similarity-heap" => super::super::memory::bytes::<Candidate>(capacity),
                         "similarity-worker-output"
                         | "similarity-empty-output"
@@ -691,9 +1362,10 @@ mod probe {
                         }
                         "incoming-edges" => super::super::memory::bytes::<u32>(capacity),
                         "incoming-weights" => super::super::memory::bytes::<f32>(capacity),
-                        "similarity-distinct-offsets" => {
-                            super::super::memory::bytes::<u64>(capacity)
-                        }
+                        "similarity-distinct-offsets"
+                        | "similarity-prefix-offsets"
+                        | "similarity-inv-offsets"
+                        | "similarity-inv-cursors" => super::super::memory::bytes::<u64>(capacity),
                         _ => return,
                     }
                     .unwrap();
@@ -955,6 +1627,14 @@ mod owned_tests {
                 let sim = match p.metric {
                     Metric::Jaccard => inter as f64 / (a.len() + b.len() - inter) as f64,
                     Metric::Overlap => inter as f64 / a.len().min(b.len()) as f64,
+                    Metric::Cosine => {
+                        let denom = if a.len() == b.len() {
+                            a.len() as f64
+                        } else {
+                            ((a.len() as f64) * (b.len() as f64)).sqrt()
+                        };
+                        inter as f64 / denom
+                    }
                 };
                 if sim >= p.similarity_cutoff {
                     mine.push((u, v, sim));
@@ -975,7 +1655,7 @@ mod owned_tests {
         let g = graph();
         for threads in [1, 2, 4] {
             let par = Par::with_threads(threads);
-            for metric in [Metric::Jaccard, Metric::Overlap] {
+            for metric in [Metric::Jaccard, Metric::Overlap, Metric::Cosine] {
                 for top_k in [1, 3, 100] {
                     for degree_cutoff in [0, 1, 2, 4] {
                         for similarity_cutoff in [0., 0.5, 1., 1.1] {
@@ -1848,5 +2528,303 @@ mod regression_tests {
             assert_eq!(state.live.load(Ordering::SeqCst), 0);
             assert!(!state.violated.load(Ordering::SeqCst));
         });
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::super::testutil::*;
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    fn oracle(g: &Graph, p: &Params) -> Vec<Pair> {
+        let rows: Vec<BTreeSet<u32>> = (0..g.n() as u32)
+            .map(|u| g.out.row(u).iter().copied().collect())
+            .collect();
+        let mut output = Vec::new();
+        let d_cut = p.degree_cutoff.max(1);
+        for u in 0..g.n() as u32 {
+            let a = &rows[u as usize];
+            if a.len() < d_cut {
+                continue;
+            }
+            let mut mine = Vec::new();
+            for v in 0..g.n() as u32 {
+                if u == v {
+                    continue;
+                }
+                let b = &rows[v as usize];
+                if b.len() < d_cut {
+                    continue;
+                }
+                let inter = a.intersection(b).count();
+                if inter == 0 {
+                    continue;
+                }
+                let sim = compute_sim(p.metric, a.len(), b.len(), inter).unwrap();
+                if sim >= p.similarity_cutoff {
+                    mine.push((u, v, sim));
+                }
+            }
+            mine.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
+            mine.truncate(p.top_k);
+            output.extend(mine);
+        }
+        output
+    }
+
+    fn bits(rows: &[Pair]) -> Vec<(u32, u32, u64)> {
+        rows.iter().map(|&(u, v, s)| (u, v, s.to_bits())).collect()
+    }
+
+    #[test]
+    fn prefix_filtered_matches_oracle_bit_for_bit_across_metrics_and_edge_cases() {
+        // Construct a rich graph with hubs, self-loops, duplicate edges, degree-1 nodes,
+        // disconnected nodes, and skewed degrees.
+        let mut x = 1337u64;
+        let mut rnd = |m: u32| -> u32 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((x >> 33) as u32) % m
+        };
+        let n = 40u32;
+        let mut edges = vec![
+            (0, 0),
+            (1, 1),
+            (0, 39),
+            (0, 39), // duplicate edge
+            (2, 39),
+            (3, 39),
+        ];
+        // Giant hub 38 connected from many nodes (some degree-1, some higher degree).
+        for u in 0..30u32 {
+            edges.push((u, 38));
+        }
+        // Extra random edges on nodes 0..25 (leaving 25..30 degree-1 and 30..38 disconnected).
+        for u in 0..25u32 {
+            let deg = 1 + rnd(7);
+            for _ in 0..deg {
+                edges.push((u, rnd(38)));
+            }
+        }
+        let graphs = [digraph(n, &edges), ugraph(n, &edges)];
+        for (gi, g) in graphs.iter().enumerate() {
+            for metric in [Metric::Jaccard, Metric::Overlap, Metric::Cosine] {
+                for similarity_cutoff in [1e-6, 1.0 / 7.0, 1.0 / 3.0, 0.5, 0.75, 0.999999, 1.0, 1.1]
+                {
+                    for degree_cutoff in [1, 2, 4] {
+                        for top_k in [1, 3, 10, 50] {
+                            let p = Params {
+                                metric,
+                                top_k,
+                                similarity_cutoff,
+                                degree_cutoff,
+                                max_pairs: 10_000_000,
+                            };
+                            let expected = oracle(g, &p);
+                            for threads in [1, 2, 4] {
+                                let ctl = Control::unlimited();
+                                let got = run_view_impl(
+                                    g.as_view(),
+                                    &p,
+                                    &Par::with_threads(threads),
+                                    &ctl,
+                                    true,
+                                )
+                                .unwrap();
+                                assert_eq!(
+                                    bits(&got),
+                                    bits(&expected),
+                                    "graph={gi} threads={threads} {p:?}"
+                                );
+                                assert_eq!(
+                                    u64::MAX - ctl.remaining(),
+                                    memory::bytes::<Pair>(got.capacity()).unwrap()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_filtering_avoids_hub_quadratic_blowup_with_exact_results() {
+        // 3,000 source nodes each connect to a shared giant hub (node 3999) plus 3 rare
+        // neighbors inside small 5-node groups. Naive 2-hop expansion through node 3999
+        // generates 3,000 * 2,999 = 8,997,000 candidate pairs; prefix filtering with
+        // similarity_cutoff = 0.5 skips the hub completely and examines < 25,000 pairs!
+        let num_sources = 3_000u32;
+        let hub = 3_999u32;
+        let mut edges = Vec::with_capacity(num_sources as usize * 4);
+        for u in 0..num_sources {
+            edges.push((u, hub));
+            let group = u / 5;
+            let base = num_sources + (group % 300) * 3;
+            edges.push((u, base));
+            edges.push((u, base + 1));
+            edges.push((u, base + 2));
+        }
+        let g = digraph(hub + 1, &edges);
+        for metric in [Metric::Jaccard, Metric::Cosine, Metric::Overlap] {
+            let p = Params {
+                metric,
+                top_k: 4,
+                similarity_cutoff: 0.5,
+                degree_cutoff: 1,
+                // Far below the 8.99M naive 2-hop pairs through `hub`!
+                max_pairs: 200_000,
+            };
+            let ctl = Control::unlimited();
+            let got = run(&g, &p, &Par::with_threads(4), &ctl).unwrap();
+            assert_eq!(got.len(), num_sources as usize * 4);
+            for &(u, v, sim) in &got {
+                assert_ne!(u, v);
+                assert_eq!(
+                    (u / 5) % 300,
+                    (v / 5) % 300,
+                    "metric={metric:?} u={u} v={v} sim={sim}"
+                );
+                assert!((sim - 1.0).abs() < 1e-12);
+            }
+            assert_eq!(
+                u64::MAX - ctl.remaining(),
+                memory::bytes::<Pair>(got.capacity()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn degree_one_hub_fast_path_matches_exact_top_k_under_low_max_pairs() {
+        // 2,000 degree-1 nodes all connect solely to hub 2000. Naive expansion is ~4M pairs;
+        // O(k) fast path examines only `top_k = 5` pairs per node (= 10,000 total).
+        let n_leaves = 2_000u32;
+        let hub = n_leaves;
+        let edges: Vec<(u32, u32)> = (0..n_leaves).map(|u| (u, hub)).collect();
+        let g = digraph(hub + 1, &edges);
+        for metric in [Metric::Jaccard, Metric::Cosine, Metric::Overlap] {
+            let p = Params {
+                metric,
+                top_k: 5,
+                similarity_cutoff: 0.5,
+                degree_cutoff: 1,
+                max_pairs: 20_000,
+            };
+            let got = run(&g, &p, &Par::with_threads(2), &Control::unlimited()).unwrap();
+            assert_eq!(got.len(), n_leaves as usize * 5);
+            for u in 0..n_leaves {
+                let row: Vec<u32> = got
+                    .iter()
+                    .filter(|&&(src, _, _)| src == u)
+                    .map(|&(_, dst, sim)| {
+                        assert_eq!(sim, 1.0);
+                        dst
+                    })
+                    .collect();
+                let want: Vec<u32> = (0..n_leaves).filter(|&v| v != u).take(5).collect();
+                assert_eq!(row, want, "metric={metric:?} u={u}");
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_budget_enforcement_cancellation_and_nan_refusal() {
+        let mut edges = Vec::new();
+        for u in 0..80u32 {
+            edges.push((u, 199));
+            edges.push((u, 80 + (u / 4)));
+            edges.push((u, 120 + (u / 4)));
+        }
+        let g = digraph(200, &edges);
+        // NaN cutoff refused cleanly.
+        assert!(matches!(
+            run(
+                &g,
+                &Params {
+                    similarity_cutoff: f64::NAN,
+                    ..Default::default()
+                },
+                &Par::single(),
+                &Control::unlimited()
+            ),
+            Err(Error::Invalid(_))
+        ));
+
+        // Warm incoming CSR so cold/warm transpose scratch is excluded from peak test.
+        drop(g.inn(&Control::unlimited()).unwrap());
+        let p = Params {
+            metric: Metric::Jaccard,
+            top_k: 5,
+            similarity_cutoff: 0.5,
+            degree_cutoff: 1,
+            max_pairs: 100_000,
+        };
+        let unlimited = Control::unlimited();
+        let out = run_view_impl(g.as_view(), &p, &Par::single(), &unlimited, true).unwrap();
+        let retained = memory::bytes::<Pair>(out.capacity()).unwrap();
+        assert_eq!(u64::MAX - unlimited.remaining(), retained);
+        let peak = unlimited.peak();
+        let exact = Control::new(Default::default(), None, peak);
+        run_view_impl(g.as_view(), &p, &Par::single(), &exact, true).unwrap();
+        assert_eq!(exact.remaining(), peak - retained);
+        let short = Control::new(Default::default(), None, peak - 1);
+        assert!(matches!(
+            run_view_impl(g.as_view(), &p, &Par::single(), &short, true),
+            Err(Error::BudgetExceeded(_))
+        ));
+        assert_eq!(short.remaining(), peak - 1);
+
+        // Allocation failure rollback for every prefix-index buffer.
+        for name in [
+            "similarity-prefix-offsets",
+            "similarity-prefix-edges",
+            "similarity-inv-offsets",
+            "similarity-prefix-row",
+            "similarity-inv-cursors",
+            "similarity-inv-edges",
+        ] {
+            let ctl = Control::new(Default::default(), None, 1 << 20);
+            let _hook = memory::probe::install(|_| {}, Some(name));
+            assert!(
+                matches!(
+                    run_view_impl(g.as_view(), &p, &Par::single(), &ctl, true),
+                    Err(Error::Invalid(_))
+                ),
+                "{name}"
+            );
+            assert_eq!(ctl.remaining(), 1 << 20, "{name}");
+        }
+
+        // Cancellation during prefix planning, building, sorting, and verification.
+        for phase in [
+            "similarity-prefix-plan",
+            "similarity-prefix-build",
+            "similarity-prefix-sort",
+            "similarity-intersections",
+        ] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let f = flag.clone();
+            let seen = Arc::new(AtomicBool::new(false));
+            let s = seen.clone();
+            let ctl = Control::new(flag, None, 1 << 20);
+            let _hook = memory::probe::install(
+                move |point| {
+                    if let memory::probe::Point::Work(at, _) = point
+                        && at == phase
+                    {
+                        s.store(true, Ordering::Relaxed);
+                        f.store(true, Ordering::Relaxed);
+                    }
+                },
+                None,
+            );
+            let res = run_view_impl(g.as_view(), &p, &Par::single(), &ctl, true);
+            assert!(seen.load(Ordering::Relaxed), "phase not reached: {phase}");
+            assert!(matches!(res, Err(Error::Cancelled)), "{phase}: {res:?}");
+            assert_eq!(ctl.remaining(), 1 << 20, "{phase}");
+        }
     }
 }
