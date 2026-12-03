@@ -69,9 +69,8 @@ fn attach_mem(st: &AppState) {
 /// An open server with `mem` and the MCP flags `flags`.
 fn mem_server(flags: &[&str]) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.mcp = Some(conf(&st, flags));
+    let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    crate::mcp::http::set_conf(&st, Some(conf(&st, flags)));
     let state = Arc::new(st);
     attach_mem(&state);
     let app = router(state.clone());
@@ -629,7 +628,7 @@ async fn a16_tool_listing() {
     let mut st =
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
     st.read_only = true;
-    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
     let app = router(Arc::new(st));
     let names = tool_names(&app, &[]).await;
     for t in WRITES {
@@ -1291,7 +1290,7 @@ endpoints = ["query", "update", "gsp-rw", "info", "branches"]
         let mut st =
             AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
         st.auth = Some(Arc::new(Auth::open(&config, dir.path()).unwrap().0));
-        st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
         let state = Arc::new(st);
         attach_mem(&state);
         state.set_phase(crate::obs::Phase::Ready);

@@ -6,116 +6,12 @@ use super::*;
 use crate::state::{AppState, DbType};
 use axum::body::Body;
 use axum::extract::Request;
+use axum::http::StatusCode;
+use serde_json::{Value as J, json};
+pub(crate) use sparkles_openapi::mismatch;
 use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
-
-/// Why `v` does not match `schema` (`$ref`s resolve in `doc`), if it does not.
-pub(crate) fn mismatch(doc: &J, schema: &J, v: &J, at: &str) -> Option<String> {
-    let fail = |m: String| Some(format!("{at}: {m}"));
-    if let Some(r) = schema.get("$ref").and_then(J::as_str) {
-        let name = r.trim_start_matches("#/components/schemas/");
-        let target = &doc["components"]["schemas"][name];
-        assert!(!target.is_null(), "unresolved {r}");
-        return mismatch(doc, target, v, at);
-    }
-    if let Some(c) = schema.get("const")
-        && c != v
-    {
-        return fail(format!("{v} is not {c}"));
-    }
-    if let Some(e) = schema.get("enum").and_then(J::as_array)
-        && !e.contains(v)
-    {
-        return fail(format!("{v} is not one of {e:?}"));
-    }
-    if let Some(t) = schema.get("type") {
-        let types: Vec<&str> = match t {
-            J::String(s) => vec![s.as_str()],
-            J::Array(a) => a.iter().filter_map(J::as_str).collect(),
-            _ => Vec::new(),
-        };
-        let ok = types.iter().any(|t| match *t {
-            "null" => v.is_null(),
-            "boolean" => v.is_boolean(),
-            "integer" => v.is_i64() || v.is_u64(),
-            "number" => v.is_number(),
-            "string" => v.is_string(),
-            "array" => v.is_array(),
-            "object" => v.is_object(),
-            _ => false,
-        });
-        if !ok {
-            return fail(format!("{v} is not of type {t}"));
-        }
-    }
-    for s in schema
-        .get("allOf")
-        .and_then(J::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(m) = mismatch(doc, s, v, at) {
-            return Some(m);
-        }
-    }
-    if let Some(any) = schema.get("anyOf").and_then(J::as_array) {
-        let misses: Vec<String> = any.iter().filter_map(|s| mismatch(doc, s, v, at)).collect();
-        if misses.len() == any.len() {
-            return fail(format!("no anyOf branch matches: {misses:?}"));
-        }
-    }
-    if let Some(one) = schema.get("oneOf").and_then(J::as_array) {
-        let n = one
-            .iter()
-            .filter(|s| mismatch(doc, s, v, at).is_none())
-            .count();
-        if n != 1 {
-            return fail(format!("{n} oneOf branches match {v}"));
-        }
-    }
-    if let Some(o) = v.as_object() {
-        for r in schema
-            .get("required")
-            .and_then(J::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let r = r.as_str().unwrap();
-            if !o.contains_key(r) {
-                return fail(format!("the required member {r} is missing"));
-            }
-        }
-        let props = schema.get("properties").and_then(J::as_object);
-        for (k, x) in o {
-            let at = format!("{at}.{k}");
-            match props.and_then(|p| p.get(k)) {
-                Some(s) => {
-                    if let Some(m) = mismatch(doc, s, x, &at) {
-                        return Some(m);
-                    }
-                }
-                None => match schema.get("additionalProperties") {
-                    Some(J::Bool(false)) => return fail(format!("{k} is not described")),
-                    Some(s @ J::Object(_)) => {
-                        if let Some(m) = mismatch(doc, s, x, &at) {
-                            return Some(m);
-                        }
-                    }
-                    _ => {}
-                },
-            }
-        }
-    }
-    if let (Some(items), Some(a)) = (schema.get("items"), v.as_array()) {
-        for (i, x) in a.iter().enumerate() {
-            if let Some(m) = mismatch(doc, items, x, &format!("{at}[{i}]")) {
-                return Some(m);
-            }
-        }
-    }
-    None
-}
 
 #[cfg(feature = "ontology")]
 #[tokio::test]

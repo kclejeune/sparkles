@@ -119,9 +119,8 @@ fn code(r: &J) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn ingest_settings_and_read_tools() {
     let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
     let state = Arc::new(st);
     attach_org(&state);
     let s = Server {
@@ -274,9 +273,8 @@ async fn ingest_settings_and_read_tools() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ingest_and_consolidation_prompts() {
     let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
     let state = Arc::new(st);
     attach_org(&state);
     let app = router(state);
@@ -321,9 +319,8 @@ async fn ingest_and_consolidation_prompts() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a33_elicitation_for_possible_duplicates() {
     let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
     let state = Arc::new(st);
     attach_org(&state);
     let s = Server {
@@ -451,7 +448,7 @@ datasets = {{ mem = "read" }}
         let mut st =
             AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
         st.auth = Some(Arc::new(Auth::open(&config, dir.path()).unwrap().0));
-        st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
         let state = Arc::new(st);
         attach_org(&state);
         state.set_phase(crate::obs::Phase::Ready);

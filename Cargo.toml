@@ -34,6 +34,10 @@ sparkles-memory-import = { path = "crates/sparkles-memory-import" }
 sparkles-modelstore = { path = "crates/sparkles-modelstore" }
 sparkles-embed = { path = "crates/sparkles-embed" }
 sparkles-office = { path = "crates/sparkles-office" }
+sparkles-openapi = { path = "crates/sparkles-openapi" }
+sparkles-lsp = { path = "crates/sparkles-lsp", default-features = false }
+sparkles-runtime = { path = "crates/sparkles-runtime", default-features = false }
+sparkles-mcp = { path = "crates/sparkles-mcp", default-features = false }
 sparkles-alloc = { path = "crates/sparkles-alloc" }
 oxrdf = { version = "0.3.5", features = ["rdfc-10", "rdf-12"] }
 oxrdfio = { version = "0.2", features = ["rdf-12"] }
@@ -171,6 +175,18 @@ debug = false
 # its 38-minute limit. Keep sparkles-server at opt-level = 0 while all other workspace
 # crates (including sparkles-core, sparkles-owl and sparkles-reasoner) build at opt-level = 1.
 [profile.dev.package.sparkles-server]
+opt-level = 0
+
+[profile.dev.package.sparkles-runtime]
+opt-level = 0
+
+[profile.dev.package.sparkles-mcp]
+opt-level = 0
+
+[profile.dev.package.sparkles-openapi]
+opt-level = 0
+
+[profile.dev.package.sparkles-lsp]
 opt-level = 0
 
 # The formatter's browser build (scripts/build-fmt-wasm.sh, nix/fmt-wasm.nix) is built for

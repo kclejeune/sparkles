@@ -4,7 +4,27 @@
 //! without the validation results.
 
 use super::*;
-use crate::http::forms_tests::{DATA, SHAPES};
+
+const SHAPES: &str = r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ex: <http://example.org/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
+  sh:property [ sh:path ex:name ; sh:name "Name" ; sh:minCount 1 ; sh:datatype xsd:string ; sh:order 1 ] ;
+  sh:property [ sh:path ex:email ; sh:name "Email" ; sh:maxCount 1 ;
+                sh:pattern "^[^@]+@[^@]+\\.[a-z]+$" ; sh:order 2 ] ;
+  sh:property [ sh:path ex:worksFor ; sh:name "Works for" ; sh:class ex:Org ; sh:minCount 1 ; sh:order 3 ] ;
+  sh:property [ sh:path ex:role ; sh:name "Role" ; sh:in ( "Engineer" "Manager" "Other" ) ; sh:order 4 ] .
+"#;
+
+const DATA: &str = r#"
+PREFIX ex: <http://example.org/>
+INSERT DATA {
+  ex:alice a ex:Person ; ex:name "Alice Lima" ; ex:email "alice@example.org" ;
+    ex:worksFor ex:acme ; ex:role "Engineer" ; ex:nickname "Al" .
+  ex:acme a ex:Org ; ex:name "Acme Corp" .
+  ex:bob a ex:Person ; ex:name "Bob" ; ex:worksFor ex:acme .
+}"#;
 
 const EX: &str = "http://example.org/";
 

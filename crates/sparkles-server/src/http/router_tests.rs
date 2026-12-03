@@ -40,6 +40,7 @@ mod loads;
 mod mappings;
 #[cfg(feature = "mcp")]
 mod mcp;
+mod nesting_tests;
 mod open;
 mod query_defaults;
 #[cfg(feature = "reasoning")]

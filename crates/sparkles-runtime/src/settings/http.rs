@@ -1,0 +1,667 @@
+//! The routes of spec C19 §6.
+//!
+//! - `GET /$/settings` reports the settings file, its reads and the declared names that
+//!   match no dataset (server `admin`).
+//! - `GET /$/settings/{ds}` answers every kind of a dataset, and
+//!   `GET /$/settings/{ds}/{kind}` one kind with its layers, sources and locks and an
+//!   `ETag` of its runtime layer (`read`).
+//! - `PATCH`, `PUT` and `DELETE /$/settings/{ds}/{kind}` change the runtime layer
+//!   (`admin`). They take `If-Match`, and writes to one kind of one dataset are
+//!   serialized.
+//!
+//! The older routes `PUT /$/assistant/{ds}`, `PUT /$/memory/{ds}` and
+//! `PUT /$/ingest/{ds}/settings` go through [`write`] too.
+//!
+//! The server-wide kinds of §11.3 have the same four methods at
+//! `/$/server/settings/{kind}` (server `admin`), through [`super::server::write`], and
+//! the runtime secrets of §11.2 are at `/$/server/secrets` ([`super::secrets`]).
+
+use super::merge::{
+    at, diff, forbidden_member, merged, parse_path, path_string, prune, remove_at, set_at,
+};
+use super::{
+    KINDS, Kind, Providers, Resolved, SERVER_KINDS, kind, resolve_with_index_codec, runtime,
+    server_kind, store_runtime,
+};
+use crate::auth::Principal;
+use crate::http::{AdminBody, ApiResult, blocking, dataset, err, err_body, err_code};
+use crate::state::{AppState, Dataset};
+use axum::Extension;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+
+type St = State<Arc<AppState>>;
+
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/$/settings", get(status))
+        .route("/$/settings/{ds}", get(get_all))
+        .route(
+            "/$/settings/{ds}/{kind}",
+            get(get_kind)
+                .put(put_kind)
+                .patch(patch_kind)
+                .delete(delete_kind),
+        )
+        .route(
+            "/$/server/settings/{kind}",
+            get(get_server)
+                .put(put_server)
+                .patch(patch_server)
+                .delete(delete_server),
+        )
+        .merge(super::secrets::routes())
+}
+
+/// A change to a kind's runtime layer.
+pub enum Write {
+    /// replace the runtime layer for `index`, or set the effective object for other kinds
+    Put(Bytes),
+    /// merge the body into the runtime layer
+    Patch(Bytes),
+    /// clear the runtime layer, or one field of it
+    Delete(Option<String>),
+}
+
+/// A change to a runtime layer, its body read.
+pub enum Op {
+    Put(Value),
+    Patch(Value),
+    Delete(Option<Vec<String>>),
+}
+
+pub fn bad(msg: impl Into<String>) -> crate::http::ApiError {
+    err_code(StatusCode::BAD_REQUEST, "bad-settings", msg)
+}
+
+/// The body of a write as a JSON object. Only the model configuration (`models`) may
+/// name endpoints and key references.
+fn body_object(body: &[u8], kind: &Kind) -> ApiResult<Value> {
+    let v: Value =
+        serde_json::from_slice(body).map_err(|e| bad(format!("the body is not JSON: {e}")))?;
+    if !v.is_object() {
+        return Err(bad("the body must be a JSON object"));
+    }
+    if kind.scope == super::Scope::Dataset
+        && !super::prefixes::is(kind)
+        && let Some(f) = forbidden_member(&v)
+    {
+        return Err(bad(format!(
+            "{f} is not allowed: providers are defined in the server's model configuration only"
+        )));
+    }
+    if super::index::is(kind) {
+        super::index::validate_layer(&v).map_err(|e| bad(format!("{}: {e}", kind.name)))?;
+    }
+    Ok(v)
+}
+
+/// Whether an `If-Match` value names `etag`.
+fn etag_matches(if_match: &str, etag: &str) -> bool {
+    if_match
+        .split(',')
+        .map(str::trim)
+        .any(|t| t == "*" || t.trim_start_matches("W/") == etag)
+}
+
+/// The runtime layer that `op` makes of `cur`'s (§6): `If-Match` checked, a `PUT`
+/// interpreted as a complete runtime layer for index settings or as a diff for other
+/// kinds, and the locks of §4.1 applied. A write that leaves a locked field alone or restates
+/// its value stores nothing for it, and any other is refused with `locked-by-config`.
+/// `owner` names the dataset, or the server, in the messages. The caller checks the
+/// effective object after the change and stores the layer.
+pub fn plan(cur: &Resolved, op: Op, if_match: Option<&str>, owner: &str) -> ApiResult<Value> {
+    let kind = cur.kind;
+    if let Some(m) = if_match
+        && !etag_matches(m, &cur.etag)
+    {
+        return Err(err_code(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+            format!(
+                "the {} settings of {owner} changed since {m}; read them again",
+                kind.name
+            ),
+        ));
+    }
+    let mut new = match op {
+        Op::Patch(p) => {
+            let mut new = merged(&cur.runtime, &p);
+            // `null` for a member of a removable map that the declared layers define
+            // removes it: the runtime layer keeps the `null`
+            for m in kind.removable {
+                let Some(Value::Object(members)) = p.get(*m) else {
+                    continue;
+                };
+                for (name, v) in members {
+                    let path = [m.to_string(), name.clone()];
+                    if v.is_null() && at(&cur.base, &path).is_some() {
+                        set_at(&mut new, &path, Value::Null);
+                    }
+                }
+            }
+            // the prefixes kind is such a map itself (spec C20 §3)
+            if super::prefixes::is(kind)
+                && let Value::Object(members) = &p
+            {
+                for (name, v) in members {
+                    let path = [name.clone()];
+                    if v.is_null() && at(&cur.base, &path).is_some() {
+                        set_at(&mut new, &path, Value::Null);
+                    }
+                }
+            }
+            new
+        }
+        Op::Put(body) if super::index::is(kind) => {
+            // Keep explicit values even when they match the current base. Omitted
+            // and null values inherit the base again.
+            merged(&Value::Object(Map::new()), &body)
+        }
+        Op::Put(mut body) => {
+            if kind.name == "assistant"
+                && let Some(m) = body.as_object_mut()
+            {
+                // `GET /$/assistant/{ds}` adds it
+                m.remove("status");
+            }
+            let evidence = super::evidence::is(kind);
+            let mut locked: Vec<_> = cur.locked.iter().collect();
+            let locked_values = if evidence {
+                // An omitted map or named policy inherits the whole value when locked.
+                locked.sort_by_key(|l| l.len());
+                &cur.base
+            } else {
+                &cur.effective
+            };
+            let mut omitted_policies = Vec::new();
+            for l in locked {
+                let Some(v) = at(locked_values, l) else {
+                    continue;
+                };
+                if evidence {
+                    // A field lock alone cannot supply a complete missing policy.
+                    if l.len() == 3 && !at(&body, &l[..2]).is_some_and(Value::is_object) {
+                        omitted_policies.push(path_string(l));
+                        continue;
+                    }
+                    // Leave an explicitly supplied non-object map for validation.
+                    if l.len() == 2 && at(&body, &l[..1]).is_some_and(|m| !m.is_object()) {
+                        continue;
+                    }
+                }
+                if at(&body, l).is_none() {
+                    set_at(&mut body, l, v.clone());
+                }
+            }
+            if !omitted_policies.is_empty() {
+                return Err(locked_error_of(kind.name, &omitted_policies, owner));
+            }
+            let target = (kind.normalize)(&body).map_err(|e| {
+                if super::evidence::is(kind) {
+                    super::evidence::write_error(e)
+                } else {
+                    bad(e)
+                }
+            })?;
+            let base = (kind.normalize)(&cur.base).unwrap_or_else(|_| cur.base.clone());
+            diff(&base, &target).unwrap_or_else(|| Value::Object(Map::new()))
+        }
+        Op::Delete(None) => Value::Object(Map::new()),
+        Op::Delete(Some(f)) => {
+            let mut v = cur.runtime.clone();
+            remove_at(&mut v, &f);
+            v
+        }
+    };
+    prune(&mut new);
+    // a locked field: a write that leaves its value alone or restates it stores
+    // nothing for it, and any other is refused (§4.1)
+    // compared with defaults filled in, so restating a value the settings file
+    // implies (one it leaves out) is not a change
+    let norm = |v: Value| (kind.normalize)(&v).unwrap_or(v);
+    let base = norm(cur.base.clone());
+    let before = norm(merged(&cur.base, &cur.runtime));
+    let after = norm(merged(&cur.base, &new));
+    let mut refused = Vec::new();
+    for l in &cur.locked {
+        if at(&after, l) == at(&base, l) {
+            if l.is_empty() {
+                // a lock of the whole kind (`prefixes`)
+                new = Value::Object(Map::new());
+            } else {
+                remove_at(&mut new, l);
+            }
+            continue;
+        }
+        if at(&after, l) == at(&before, l) {
+            continue;
+        }
+        refused.push(path_string(l));
+    }
+    if !refused.is_empty() {
+        return Err(locked_error_of(kind.name, &refused, owner));
+    }
+    Ok(new)
+}
+
+/// The `409` of a write to locked fields of `kind`.
+pub fn locked_error_of(kind: &str, fields: &[String], owner: &str) -> crate::http::ApiError {
+    let shown: Vec<&str> = fields
+        .iter()
+        .map(|f| if f.is_empty() { kind } else { f.as_str() })
+        .collect();
+    err_body(
+        StatusCode::CONFLICT,
+        json!({
+            "error": format!(
+                "the settings file locks {} of {kind} for {owner}",
+                shown.join(", "),
+            ),
+            "code": "locked-by-config",
+            "fields": fields,
+        }),
+    )
+}
+
+/// The `409` of a write to locked prefixes (spec C20 §5).
+pub fn locked_error(prefixes: &[String], owner: &str) -> crate::http::ApiError {
+    let fields: Vec<String> = prefixes
+        .iter()
+        .map(|p| path_string(std::slice::from_ref(p)))
+        .collect();
+    locked_error_of(super::prefixes::NAME, &fields, owner)
+}
+
+fn server_kind_of(name: &str) -> ApiResult<&'static Kind> {
+    server_kind(name).ok_or_else(|| {
+        err_code(
+            StatusCode::NOT_FOUND,
+            "unknown-kind",
+            format!(
+                "no server settings kind {name:?}; the kinds are {}",
+                SERVER_KINDS.map(|k| k.name).join(", ")
+            ),
+        )
+    })
+}
+
+fn kind_of(name: &str) -> ApiResult<&'static Kind> {
+    kind(name).ok_or_else(|| {
+        err_code(
+            StatusCode::NOT_FOUND,
+            "unknown-kind",
+            format!(
+                "no settings kind {name:?}; the kinds are {}",
+                KINDS.map(|k| k.name).join(", ")
+            ),
+        )
+    })
+}
+
+/// Apply `w` to the runtime layer of `kind` for `ds` (§6): check `If-Match`, the locks
+/// and the effective object after the change, then store the layer. The answer is the
+/// kind after the change.
+pub async fn write(
+    st: Arc<AppState>,
+    ds: Arc<Dataset>,
+    kind: &'static Kind,
+    w: Write,
+    headers: &HeaderMap,
+) -> ApiResult<Resolved> {
+    refuse_read_only(&st)?;
+    let if_match = if_match(headers);
+    let ingest_confirmation = headers
+        .get("if-ingest-confirmation")
+        .map(|value| {
+            let value = percent_encoding::percent_decode(value.as_bytes()).decode_utf8_lossy();
+            serde_json::from_str::<Value>(&value)
+                .map_err(|_| bad("invalid If-Ingest-Confirmation header"))
+        })
+        .transpose()?;
+    if ingest_confirmation.is_some()
+        && (kind.name != super::ASSISTANT.name || !matches!(w, Write::Patch(_)))
+    {
+        return Err(bad(
+            "If-Ingest-Confirmation is for PATCH on assistant settings",
+        ));
+    }
+    let op = op_of(w, kind)?;
+    let owner_dataset = (super::index::is(kind) && ds.store.is_branch())
+        .then(|| crate::http::main_dataset(&st, &ds.name))
+        .transpose()?;
+    blocking(move || {
+        let internal = |e: anyhow::Error| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+        let lock = st.settings.write_lock(&ds.name, kind);
+        let _g = lock.lock();
+        // The same lock serializes model edits and declared settings reloads.
+        let model_lock = ingest_confirmation.as_ref().map(|_| st.settings.write_lock("", &super::MODELS));
+        let _model_guard = model_lock.as_ref().map(|lock| lock.lock());
+        let models = st.models();
+        let providers = Providers::Checked(models.as_deref());
+        let declared = st.settings.declared();
+        let rt = runtime(&st, &ds, kind).map_err(internal)?;
+        let current = super::index::current_codec(kind, &ds);
+        let cur = resolve_with_index_codec(kind, &declared, &ds.name, rt, providers, current);
+        let owner = format!("/{}", ds.name);
+        let new = plan(&cur, op, if_match.as_deref(), &owner)?;
+        let r = resolve_with_index_codec(kind, &declared, &ds.name, new, providers, current);
+        if let Err(e) = &r.status {
+            return Err(bad(format!("{}: {e}", kind.name)));
+        }
+        if let Some(confirmed) = ingest_confirmation {
+            check_ingest_confirmation(&cur, &r, models.as_deref(), &confirmed)?;
+        }
+        if super::prefixes::is(kind) {
+            let n = super::prefixes::entries(&r.runtime);
+            let max = st.store_opts.max_prefixes;
+            if max > 0 && n > max && n > super::prefixes::entries(&cur.runtime) {
+                return Err(bad(format!(
+                    "the dataset would have {n} prefixes and removals, more than the {max} allowed; remove one first"
+                )));
+            }
+        }
+        if r.runtime != cur.runtime {
+            let owner_dataset = owner_dataset.as_deref().unwrap_or(&ds);
+            store_runtime(&st, owner_dataset, kind, &r.runtime).map_err(|e| {
+                match e.downcast_ref::<sparkles::Error>() {
+                    Some(sparkles::Error::Invalid(m)) => bad(m.clone()),
+                    _ => internal(e),
+                }
+            })?;
+        }
+        Ok(r)
+    })
+    .await
+}
+
+fn check_ingest_confirmation(
+    cur: &Resolved,
+    next: &Resolved,
+    models: Option<&crate::models::Models>,
+    confirmed: &Value,
+) -> ApiResult<()> {
+    let fields = ["enabled", "ingest", "send"].map(|field| {
+        let path = vec![field.to_string()];
+        json!([
+            field,
+            cur.effective[field],
+            cur.sources.get(&path).copied().unwrap_or("default")
+        ])
+    });
+    let mut recipients = Vec::new();
+    if let Some(models) = models
+        && let Ok(s) =
+            serde_json::from_value::<crate::assistant::AssistantSettings>(next.effective.clone())
+        && s.enabled
+        && s.ingest
+    {
+        for p in crate::assistant::configured_extract_pairs(models, &s) {
+            if s.send_to(&p.provider) >= crate::assistant::Send::Documents {
+                recipients.push([p.provider, p.model]);
+            }
+        }
+    }
+    let revision = models.map(|m| m.revision.to_string());
+    if recipients.is_empty()
+        || *confirmed
+            != json!({ "fields": fields, "recipients": recipients, "modelRevision": revision })
+    {
+        return Err(err_code(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+            "the ingestion settings or document recipients changed: review the changes again",
+        ));
+    }
+    Ok(())
+}
+
+/// A settings write on a read-only server (`serve --read-only`) is refused as other
+/// admin writes are.
+pub fn refuse_read_only(st: &AppState) -> ApiResult<()> {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    Ok(())
+}
+
+/// The `If-Match` value of a write.
+pub fn if_match(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+/// A write with its body read.
+pub fn op_of(w: Write, kind: &Kind) -> ApiResult<Op> {
+    Ok(match w {
+        Write::Put(b) => Op::Put(body_object(&b, kind)?),
+        Write::Patch(b) => Op::Patch(body_object(&b, kind)?),
+        Write::Delete(None) => Op::Delete(None),
+        Write::Delete(Some(f)) => Op::Delete(Some(parse_path(&f).ok_or_else(|| {
+            bad(format!(
+                "{f:?} is not a field such as send or budget.perRequest"
+            ))
+        })?)),
+    })
+}
+
+fn with_etag(r: &Resolved, dataset: &str) -> Response {
+    tagged(Json(r.json(dataset)).into_response(), &r.etag)
+}
+
+fn evidence_response(state: super::evidence::EvidenceState, dataset: &str) -> ApiResult<Response> {
+    Ok(tagged(
+        Json(state.json(dataset)?).into_response(),
+        &state.resolved.etag,
+    ))
+}
+
+async fn write_kind(
+    st: Arc<AppState>,
+    ds: Arc<Dataset>,
+    kind: &'static Kind,
+    w: Write,
+    headers: &HeaderMap,
+    principal: &Principal,
+) -> ApiResult<Response> {
+    if super::index::is(kind) && !principal.admin_everywhere(&ds.name) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "changing index settings requires admin on the whole dataset",
+        ));
+    }
+    if super::evidence::is(kind) {
+        refuse_read_only(&st)?;
+        let if_match = if_match(headers);
+        let op = op_of(w, kind)?;
+        return blocking(move || {
+            let state = super::evidence::write_c19(&st, &ds, op, if_match.as_deref())?;
+            evidence_response(state, &ds.name)
+        })
+        .await;
+    }
+    let r = write(st, ds.clone(), kind, w, headers).await?;
+    Ok(with_etag(&r, &ds.name))
+}
+
+/// Whether `p` may read the `evidence` settings of `ds` (C25 decision 7: needs `admin`).
+fn can_read_evidence(p: &Option<Extension<Principal>>, ds: &str) -> bool {
+    match p {
+        None => true,
+        Some(Extension(p)) => p.can(ds, crate::auth::Level::Admin),
+    }
+}
+
+fn tagged(mut resp: Response, etag: &str) -> Response {
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        resp.headers_mut().insert(header::ETAG, v);
+    }
+    resp
+}
+
+fn with_etag_server(r: &Resolved) -> Response {
+    tagged(Json(r.json_server()).into_response(), &r.etag)
+}
+
+/// The principal's log name, for the audit records.
+pub fn who(p: Option<Extension<Principal>>) -> String {
+    p.map_or_else(|| "local".into(), |Extension(p)| p.id())
+}
+
+async fn status(State(st): St) -> Json<Value> {
+    Json(st.settings.status_json(&st))
+}
+
+async fn get_all(
+    State(st): St,
+    Path(name): Path<String>,
+    p: Option<Extension<Principal>>,
+) -> ApiResult<Json<Value>> {
+    let ds = dataset(&st, &name)?;
+    let allow_evidence = can_read_evidence(&p, &ds.name);
+    blocking(move || {
+        let kinds = KINDS
+            .iter()
+            .filter(|k| allow_evidence || !super::evidence::is(k))
+            .map(|k| {
+                let value = if super::evidence::is(k) {
+                    super::evidence::inspect(&st, &ds).and_then(|state| state.json(&ds.name))?
+                } else {
+                    super::resolved(&st, &ds, k).json(&ds.name)
+                };
+                Ok((k.name.to_string(), value))
+            })
+            .collect::<ApiResult<Map<String, Value>>>()?;
+        Ok(Json(json!({ "dataset": ds.name, "kinds": kinds })))
+    })
+    .await
+}
+
+async fn get_kind(
+    State(st): St,
+    Path((name, kind)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let ds = dataset(&st, &name)?;
+    let kind = kind_of(&kind)?;
+    blocking(move || {
+        if super::evidence::is(kind) {
+            return evidence_response(super::evidence::inspect(&st, &ds)?, &ds.name);
+        }
+        let rt = runtime(&st, &ds, kind)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        let models = st.models();
+        let r = resolve_with_index_codec(
+            kind,
+            &st.settings.declared(),
+            &ds.name,
+            rt,
+            Providers::Checked(models.as_deref()),
+            super::index::current_codec(kind, &ds),
+        );
+        Ok(with_etag(&r, &ds.name))
+    })
+    .await
+}
+
+async fn put_kind(
+    State(st): St,
+    Path((name, kind)): Path<(String, String)>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    AdminBody(body): AdminBody,
+) -> ApiResult<Response> {
+    let ds = dataset(&st, &name)?;
+    let kind = kind_of(&kind)?;
+    write_kind(st, ds, kind, Write::Put(body), &headers, &principal).await
+}
+
+async fn patch_kind(
+    State(st): St,
+    Path((name, kind)): Path<(String, String)>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    AdminBody(body): AdminBody,
+) -> ApiResult<Response> {
+    let ds = dataset(&st, &name)?;
+    let kind = kind_of(&kind)?;
+    write_kind(st, ds, kind, Write::Patch(body), &headers, &principal).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FieldParam {
+    field: Option<String>,
+    /// `?branch=` is read by the branch layer
+    #[allow(dead_code)]
+    branch: Option<String>,
+}
+
+async fn delete_kind(
+    State(st): St,
+    Path((name, kind)): Path<(String, String)>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Query(q): Query<FieldParam>,
+) -> ApiResult<Response> {
+    let ds = dataset(&st, &name)?;
+    let kind = kind_of(&kind)?;
+    write_kind(st, ds, kind, Write::Delete(q.field), &headers, &principal).await
+}
+
+// ------------------------------------------------------ server-wide kinds (§11.3) ------
+
+async fn get_server(State(st): St, Path(kind): Path<String>) -> ApiResult<Response> {
+    let kind = server_kind_of(&kind)?;
+    blocking(move || Ok(with_etag_server(&super::server::resolved_kind(&st, kind)))).await
+}
+
+async fn put_server(
+    State(st): St,
+    Path(kind): Path<String>,
+    p: Option<Extension<Principal>>,
+    headers: HeaderMap,
+    AdminBody(body): AdminBody,
+) -> ApiResult<Response> {
+    let kind = server_kind_of(&kind)?;
+    let r = super::server::write(st, kind, Write::Put(body), &headers, who(p)).await?;
+    Ok(with_etag_server(&r))
+}
+
+async fn patch_server(
+    State(st): St,
+    Path(kind): Path<String>,
+    p: Option<Extension<Principal>>,
+    headers: HeaderMap,
+    AdminBody(body): AdminBody,
+) -> ApiResult<Response> {
+    let kind = server_kind_of(&kind)?;
+    let r = super::server::write(st, kind, Write::Patch(body), &headers, who(p)).await?;
+    Ok(with_etag_server(&r))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerFieldParam {
+    field: Option<String>,
+}
+
+async fn delete_server(
+    State(st): St,
+    Path(kind): Path<String>,
+    p: Option<Extension<Principal>>,
+    headers: HeaderMap,
+    Query(q): Query<ServerFieldParam>,
+) -> ApiResult<Response> {
+    let kind = server_kind_of(&kind)?;
+    let r = super::server::write(st, kind, Write::Delete(q.field), &headers, who(p)).await?;
+    Ok(with_etag_server(&r))
+}

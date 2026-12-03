@@ -2,6 +2,8 @@
 //! `docs/API.md`, and its checked-in copy.
 
 use super::*;
+use crate::auth;
+use serde_json::{Value as J, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const METHODS: &[&str] = &["get", "head", "post", "put", "delete", "patch", "options"];

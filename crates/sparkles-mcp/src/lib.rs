@@ -1,0 +1,322 @@
+//! MCP server (`/$/mcp`, `sparkles mcp`), document ingestion (`/$/ingest`), GraphRAG
+//! community summarization (`/$/graphrag`), natural-language Ask (`/{ds}/ask`),
+//! query explanations (`/{ds}/sparql/explain`), and agent memory import (`sparkles memory`).
+
+pub mod ask;
+pub mod explain;
+pub mod graphrag;
+pub mod ingest;
+pub mod mcp;
+#[cfg(feature = "memory")]
+pub mod memory_cmd;
+
+#[cfg(feature = "fmt")]
+pub use sparkles_lsp::fmt;
+pub use sparkles_openapi as openapi;
+#[cfg(feature = "auth")]
+pub use sparkles_runtime::remote;
+pub use sparkles_runtime::{
+    THREAD_STACK, assist, assistant, audit, auth, evidence, models, obs, outbound,
+    parse_duration_ms, ratelimit, rdfs, reasoning, resources, server_memory, settings, state,
+    validation_common,
+};
+
+/// Re-exports `sparkles_runtime::http` while overriding `router` so intra-crate tests and
+/// `memory_cmd --loc` get the core server router with all MCP/Ask/Explain/Ingest/GraphRAG
+/// routes merged and hooks registered.
+pub mod http {
+    pub use sparkles_runtime::http::*;
+
+    pub fn router(state: std::sync::Arc<crate::state::AppState>) -> axum::Router {
+        crate::router(state)
+    }
+}
+
+use axum::Router;
+use sparkles_runtime::state::{AppState, McpHooks};
+use std::sync::Arc;
+
+/// All HTTP routes provided by `sparkles-mcp` (Ask, Explain, MCP REST/review/streamable-HTTP,
+/// Ingest, Memory maintenance, and GraphRAG).
+pub fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    register_hooks();
+    let app = Router::new()
+        .merge(ask::http::routes())
+        .merge(explain::http::routes())
+        .merge(mcp::rest::routes())
+        .merge(mcp::review_http::routes())
+        .merge(ingest::http::routes())
+        .merge(ingest::maintain::routes())
+        .merge(graphrag::http::routes());
+    match mcp::http::route(state) {
+        Some(r) => app.route("/$/mcp", r),
+        None => app,
+    }
+}
+
+/// Prometheus metrics contributed by `sparkles-mcp` (scratch-branch expiry, memory review
+/// inbox, and GraphRAG).
+fn render_metrics(st: &AppState, out: &mut String) {
+    mcp::branches::metrics(out);
+    mcp::memory::pending::metrics(st, out);
+    graphrag::http::metrics(st, out);
+}
+
+/// Function-pointer hooks connecting `sparkles-runtime` observability, branch handlers, and
+/// notifications to `sparkles-mcp`.
+pub fn hooks() -> McpHooks {
+    McpHooks {
+        render_metrics: Some(render_metrics),
+        memory_review_json: Some(mcp::memory::pending::series_json),
+        on_branch_change: Some(mcp::memory::pending::touch),
+        scratch_expiring: Some(mcp::branches::scratch_expiring_event),
+    }
+}
+
+/// Register the `sparkles-mcp` hooks globally on `sparkles-runtime` so every newly created
+/// [`AppState`] receives them automatically.
+pub fn register_hooks() {
+    sparkles_runtime::state::register_mcp_hooks(hooks());
+}
+
+/// Build the core runtime router with all `sparkles-mcp` routes merged (and hooks registered).
+pub fn router(state: Arc<AppState>) -> Router {
+    register_hooks();
+    let extra = routes(&state);
+    sparkles_runtime::http::router_with_extra(state, extra)
+}
+
+#[cfg(test)]
+mod integration_hook_tests {
+    use crate::state::{AppState, DbType};
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    /// The `ingest` kind holds the settings members of `ingest.json`, and the profiles in
+    /// the same file stay as they are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ingest_settings_share_their_file_with_profiles() {
+        crate::register_hooks();
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("settings.json");
+        std::fs::write(
+            &f,
+            json!({"defaults": {"ingest": {"confirmTokens": 1000}}}).to_string(),
+        )
+        .unwrap();
+        let mut st = AppState::new(
+            &dir.path().join("data"),
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        crate::settings::server::start(&mut st, Some(&f), &Default::default()).unwrap();
+        let st = Arc::new(st);
+        st.create("slurp", DbType::Persistent).unwrap();
+        let app = crate::router(st.clone());
+        let send = |method: &str, uri: &str, body: Option<Value>| {
+            let app = app.clone();
+            let mut b = Request::builder().method(method).uri(uri);
+            let req = match body {
+                Some(v) => {
+                    b = b.header("content-type", "application/json");
+                    b.body(Body::from(v.to_string())).unwrap()
+                }
+                None => b.body(Body::empty()).unwrap(),
+            };
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, v)
+            }
+        };
+        let (s, _) = send(
+            "PUT",
+            "/$/ingest/slurp/profiles/notes",
+            Some(json!({"language": "en"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = send(
+            "PUT",
+            "/$/ingest/slurp/settings",
+            Some(json!({"keepText": false})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(
+            v,
+            json!({"dataset": "slurp", "keepText": false, "confirmTokens": 1000})
+        );
+        let ds = st.get("slurp").unwrap();
+        let file: Value = serde_json::from_slice(
+            &std::fs::read(ds.store.root().unwrap().join("ingest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            file,
+            json!({"format": 1, "keepText": false, "profiles": {"notes": {"language": "en"}}})
+        );
+        let (_, v) = send("GET", "/$/settings/slurp/ingest", None).await;
+        assert_eq!(v["runtime"], json!({"keepText": false}));
+        assert_eq!(v["sources"]["confirmTokens"], "declared");
+        let s = crate::mcp::memory::ingest::ingest_settings(&st, &ds);
+        assert!(!s.keep_text);
+        assert_eq!(s.confirm_tokens, Some(1000));
+        assert!(s.profiles.contains_key("notes"));
+        let (_, v) = send(
+            "PUT",
+            "/$/ingest/slurp/settings",
+            Some(json!({"confirmTokens": 5, "keepText": null})),
+        )
+        .await;
+        assert_eq!(
+            v,
+            json!({"dataset": "slurp", "keepText": true, "confirmTokens": 5})
+        );
+        let (s, _) = send("DELETE", "/$/settings/slurp/ingest", None).await;
+        assert_eq!(s, StatusCode::OK);
+        let file: Value = serde_json::from_slice(
+            &std::fs::read(ds.store.root().unwrap().join("ingest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            file,
+            json!({"format": 1, "profiles": {"notes": {"language": "en"}}})
+        );
+    }
+
+    /// Item 435: `memory.review.pending` names the scratch branches that expire within the
+    /// dataset's `notifyBefore` and hold commits of their own, as a condition apart from the
+    /// review branches, on a server that expires scratch branches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expiring_scratch_branches_with_commits_notify() {
+        use chrono::{TimeDelta, Utc};
+        use clap::Parser;
+        use sparkles_runtime::notify::{Raised, events};
+
+        #[derive(Parser)]
+        struct Flags {
+            #[command(flatten)]
+            mcp: crate::mcp::http::ServeArgs,
+        }
+        crate::register_hooks();
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = AppState::new(
+            &dir.path().join("data"),
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        st.outbound.allow_private = true;
+        crate::settings::server::start(&mut st, None, &Default::default()).unwrap();
+        let args = ["serve", "--mcp", "--mcp-allow-update"];
+        let conf = Arc::new(Flags::parse_from(args).mcp.conf(&st).unwrap().unwrap());
+        crate::mcp::http::set_conf(&st, Some(conf));
+        let st = Arc::new(st);
+        st.set_phase(crate::obs::Phase::Ready);
+        let app = crate::router(st.clone());
+        let enable_req = Request::builder()
+            .method("PATCH")
+            .uri("/$/server/settings/notifications")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "enabled": true,
+                    "channels": {"hook": {"type": "webhook", "url": "http://127.0.0.1:1/hook"}},
+                    "routes": {"memory.review.pending": ["hook"]},
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let enable_resp = app.clone().oneshot(enable_req).await.unwrap();
+        assert_eq!(enable_resp.status(), StatusCode::OK);
+        let ds = st.attach("org", DbType::Mem, None).unwrap();
+        let mark = |name: &str, keep| {
+            ds.dataset.create_branch(name, &Default::default()).unwrap();
+            ds.store
+                .set_branch_scratch(
+                    name,
+                    Some(sparkles::branch::Scratch {
+                        creator: "user:agent-7".into(),
+                        keep,
+                        shared_with: Vec::new(),
+                        review_queue: None,
+                    }),
+                )
+                .unwrap();
+        };
+        mark("idle", false);
+        mark("busy", false);
+        mark("kept", true);
+        for b in ["busy", "kept"] {
+            ds.dataset
+                .branch(b)
+                .unwrap()
+                .update("INSERT DATA { <urn:a> <urn:p> 1 }")
+                .unwrap();
+        }
+        let now = Utc::now();
+        assert_eq!(events::scratch_expiring(&st, "org", now), None);
+        let req = Request::builder()
+            .method("PATCH")
+            .uri("/$/settings/org/memory")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"scratchBranches": {"ttl": "10h", "notifyBefore": "2h"}}).to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(events::scratch_expiring(&st, "org", now), None);
+        let t = now + TimeDelta::hours(9);
+        assert_eq!(
+            events::scratch_expiring(&st, "org", t),
+            Some(Raised::Queued(vec!["hook".into()]))
+        );
+        assert_eq!(
+            events::scratch_expiring(&st, "org", t + TimeDelta::minutes(10)),
+            Some(Raised::Suppressed)
+        );
+        ds.dataset.delete_branch("busy", true).unwrap();
+        assert_eq!(events::scratch_expiring(&st, "org", t), None);
+    }
+
+    #[tokio::test]
+    async fn read_only_server_refuses_ingest_settings_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = AppState::new(
+            &dir.path().join("data"),
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        st.read_only = true;
+        crate::settings::server::start(&mut st, None, &Default::default()).unwrap();
+        let st = Arc::new(st);
+        st.create("org", DbType::Persistent).unwrap();
+        let app = crate::router(st);
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/$/ingest/org/settings")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"keepText": false}).to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"], "server is read-only", "{v}");
+    }
+}

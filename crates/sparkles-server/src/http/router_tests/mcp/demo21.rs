@@ -4109,8 +4109,8 @@ async fn demo21_r3_p2_4_pinned_fingerprint_survives_interleaved_writer_and_histo
         change_log: false,
         ..Default::default()
     };
-    let mut st = AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap();
-    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let st = AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap();
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
     let state = Arc::new(st);
     let ds = state.attach("pin", DbType::Persistent, None).unwrap();
     sparkles::sparql::update::update(
@@ -4663,9 +4663,8 @@ fn demo21_r3_p3_2_recipient_schema_matches_runtime_validator() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn demo21_r4_p2_1_stored_ask_watch_uses_materialized_inference_overlay() {
     let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
     let state = Arc::new(st);
     let ds = state.attach("infwatch", DbType::Persistent, None).unwrap();
     let app = crate::http::router(state.clone());
@@ -4938,9 +4937,8 @@ fn demo21_r4_p3_1_long_role_queue_names_keep_12_hex_digits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn demo21_r5_p2_3_stored_query_watch_detects_reasoning_change_at_same_head() {
     let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
     let state = Arc::new(st);
     let ds = state.attach("r5cfg", DbType::Persistent, None).unwrap();
     let app = crate::http::router(state.clone());
@@ -5497,9 +5495,8 @@ async fn demo21_r6_p1_1_stored_query_poll_does_not_deadlock_concurrent_reasoning
     use std::sync::mpsc;
 
     let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
     let state = Arc::new(st);
     let ds = state.attach("r6deadlock", DbType::Memory, None).unwrap();
     let app = crate::http::router(state.clone());
@@ -5624,9 +5621,9 @@ async fn demo21_r6_p2_1_stored_query_watch_rejects_aba_config_race() {
     // post-query verification.
     {
         let dir = tempfile::tempdir().unwrap();
-        let mut st =
+        let st =
             AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-        st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
         let state = Arc::new(st);
         let ds = state.attach("r6aba_agg", DbType::Memory, None).unwrap();
         let app = crate::http::router(state.clone());
@@ -5725,9 +5722,9 @@ async fn demo21_r6_p2_1_stored_query_watch_rejects_aba_config_race() {
     // sample sees A again).
     {
         let dir = tempfile::tempdir().unwrap();
-        let mut st =
+        let st =
             AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-        st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+        crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
         let state = Arc::new(st);
         let ds = state.attach("r6aba_dem", DbType::Memory, None).unwrap();
         let app = crate::http::router(state.clone());
@@ -5847,9 +5844,8 @@ async fn demo21_r7_p2_1_stored_query_watch_detects_double_rdfs_replacement_at_sa
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    crate::mcp::http::set_conf(&st, Some(conf(&st, &["--mcp-allow-update"])));
     let state = Arc::new(st);
     let ds = state.attach("r7rdfs", DbType::Memory, None).unwrap();
     let app = crate::http::router(state.clone());

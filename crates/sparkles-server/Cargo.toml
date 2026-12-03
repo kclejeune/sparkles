@@ -17,6 +17,10 @@ test = false
 
 [dependencies]
 sparkles = { workspace = true, features = ["zstd", "brotli"] }
+sparkles-runtime.workspace = true
+sparkles-openapi.workspace = true
+sparkles-lsp = { workspace = true, optional = true }
+sparkles-mcp = { workspace = true, optional = true }
 sparkles-reasoner = { workspace = true, optional = true }
 sparkles-shacl = { workspace = true, optional = true }
 sparkles-shex = { workspace = true, optional = true }
@@ -44,12 +48,9 @@ tracing-subscriber.workspace = true
 parking_lot.workspace = true
 tempfile.workspace = true
 percent-encoding.workspace = true
-# parsing SERVICE IRIs that name this server (http::self_service)
 url = "2.5"
 flate2.workspace = true
 regex.workspace = true
-# finding every re-anchored quote in a text in one pass
-aho-corasick.workspace = true
 mime_guess = "2"
 form_urlencoded = "1"
 futures-util = { version = "0.3", default-features = false }
@@ -60,7 +61,6 @@ rayon.workspace = true
 ipnet.workspace = true
 arc-swap.workspace = true
 chrono.workspace = true
-quick_cache.workspace = true
 http-body = "1"
 http-body-util = "0.1"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs"], optional = true }
@@ -70,168 +70,126 @@ opentelemetry-appender-tracing = { version = "0.33", default-features = false, o
 tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
 sha1.workspace = true
 uuid.workspace = true
-# the UI's Content Security Policy (hashes of inline scripts); API token hashes
 sha2.workspace = true
 quick-xml.workspace = true
-# native TLS (feature `tls`) and the email channel of notifications: rustls with the
-# aws-lc-rs provider, already in the tree through reqwest, and the platform verifier
-# that reqwest's rustls client uses
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 tokio-rustls = { version = "0.26", default-features = false, optional = true }
-# authentication (feature `auth`)
-subtle = { version = "2.6", optional = true }
-getrandom = { version = "0.4", optional = true }
-argon2 = { version = "0.6", optional = true }
 toml = { workspace = true, optional = true }
 zeroize = { version = "1", optional = true }
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"], optional = true }
 reqwest = { workspace = true, optional = true }
-# `sparkles memory`: the harness adapters, and tower's `oneshot` for `--loc`; the MCP
-# server uses their redaction patterns for the `secret-detected` check of `register_source`
-sparkles-memory-import = { workspace = true, optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 rpassword = { version = "7", optional = true }
-# the credentials file of `sparkles auth login`, shared with the Rust client
 sparkles-client = { workspace = true, optional = true }
-# MCP server (`sparkles mcp` on stdio, `serve --mcp` at `/$/mcp`): the official Rust SDK,
-# without its tool macros
-rmcp = { version = "~3.5", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"], optional = true }
-# shuts down the SSE streams of `/$/mcp` with the server (already in the tree through rmcp)
-tokio-util = { version = "0.7", default-features = false, optional = true }
-# backup repositories (feature `backup`)
 sparkles-backup = { workspace = true, optional = true }
-# the formatter (feature `fmt`): `sparkles fmt` walks directories with gitignore rules and
-# prints unified diffs
 sparkles-fmt = { workspace = true, optional = true }
-ignore = { workspace = true, optional = true }
-similar = { workspace = true, optional = true }
-# the GraphQL endpoint (feature `graphql`): `/{ds}/graphql`, `sparkles graphql`
 sparkles-graphql = { workspace = true, optional = true }
-# `sparkles lsp` (feature `fmt`): formatting and syntax diagnostics for editors over stdio
-lsp-server = { workspace = true, optional = true }
-lsp-types = { workspace = true, optional = true }
-# PDF conversion for ingestion (feature `pdf`, spec C18 §7.1.1): an exact pin, because a
-# new version can change the Markdown and with it the offsets of stored renditions
-pdf-inspector = { version = "=1.25.2", default-features = false, optional = true }
-# Office documents for ingestion (feature `office`, spec C18 §7.1): DOCX, PPTX, XLSX and
-# OpenDocument files, read from their XML parts
-sparkles-office = { workspace = true, optional = true }
-# the model store (spec F12): `sparkles models` and `serve --models-dir`; local embedding
-# models with Candle under the feature `embed-local`
 sparkles-modelstore.workspace = true
 sparkles-embed = { workspace = true, optional = true }
 
-# malloc_trim (glibc), and statvfs for the free-space guard of spooled request bodies
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
-# Advance only application-body timers in lifecycle tests; query compute clocks stay real.
 tokio = { workspace = true, features = ["test-util"] }
 sparkles = { workspace = true, features = ["failpoints"] }
+sparkles-runtime = { workspace = true, features = ["test-hooks"] }
+sparkles-mcp = { workspace = true, features = ["test-hooks"] }
+argon2 = "0.6"
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 tower = { version = "0.5", features = ["util"] }
-# HTTPS clients of the native TLS tests (HTTP/1.1 and HTTP/2)
 reqwest = { workspace = true, features = ["http2"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "testing"] }
-# signs the ID tokens of the mock OIDC provider in tests (already in the tree via rustls)
 aws-lc-rs = "1"
-# the formatter's test-only fault switch (`SPARKLES_FMT_FAULT`), so the tests can show that
-# `sparkles fmt` and `POST /$/format` refuse output that fails the safety checks
 sparkles-fmt = { workspace = true, features = ["fault-injection"] }
-# small documents of every Office format for the ingestion tests
 sparkles-office = { workspace = true, features = ["fixtures"] }
-# the Rust client, tested against this crate's binary (tests/rust_client.rs)
 sparkles-client = { workspace = true, features = ["blocking"] }
 
 [features]
 default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "memory", "backup", "backup-encryption", "fmt", "tls", "graphql", "pdf", "pdf-ocr", "office", "embed-local", "mapping-sqlite", "mapping-parquet"]
 # SQLite connections of R2RML and RML mappings (`sparkles map`, `--connection`, the
 # `connections` settings kind); bundles SQLite's C sources
-mapping-sqlite = ["sparkles/mapping-sqlite"]
+mapping-sqlite = ["sparkles/mapping-sqlite", "sparkles-runtime/mapping-sqlite"]
 # Parquet files as sources of RML and YARRRML mappings
-mapping-parquet = ["sparkles/mapping-parquet"]
+mapping-parquet = ["sparkles/mapping-parquet", "sparkles-runtime/mapping-parquet"]
 # RDFS / OWL RL / Jena-rules materialization (`/$/reason`, `sparkles infer`)
-reasoning = ["dep:sparkles-reasoner", "sparkles/reasoning"]
+reasoning = ["dep:sparkles-reasoner", "sparkles/reasoning", "sparkles-runtime/reasoning", "sparkles-mcp?/reasoning"]
 # the OWL 2 ontology of a dataset (`/$/ontology`, `sparkles ontology`, spec F21)
-ontology = ["reasoning", "sparkles/ontology"]
+ontology = ["reasoning", "sparkles/ontology", "sparkles-runtime/ontology", "sparkles-mcp?/ontology"]
 # SHACL validation (`/{ds}/shacl`, `sparkles shacl`)
-shacl = ["dep:sparkles-shacl", "sparkles/shacl"]
+shacl = ["dep:sparkles-shacl", "sparkles/shacl", "sparkles-runtime/shacl", "sparkles-mcp?/shacl"]
 # ShEx validation (`/{ds}/shex`, `sparkles shex`)
-shex = ["dep:sparkles-shex", "sparkles/shex"]
+shex = ["dep:sparkles-shex", "sparkles/shex", "sparkles-runtime/shex", "sparkles-mcp?/shex"]
 # full-text search (`text:query`, `/$/text`, `sparkles text-index`)
-text = ["sparkles/text"]
+text = ["sparkles/text", "sparkles-runtime/text", "sparkles-mcp?/text"]
 # the ja-dict, zh-dict and ko-dict analyzers and `sparkles text-dict`, which installs their
 # dictionaries; the binary carries no dictionary
-text-cjk-dict = ["text", "sparkles/text-cjk-dict"]
+text-cjk-dict = ["text", "sparkles/text-cjk-dict", "sparkles-runtime/text-cjk-dict"]
 # GeoSPARQL (`geof:` functions, `spatial:` property functions, `/$/geo`, `sparkles geo-index`),
 # with projected CRSs an operator defines by proj4 strings (`--geo-crs`)
-geo = ["sparkles/geo", "sparkles/geo-proj4"]
+geo = ["sparkles/geo", "sparkles/geo-proj4", "sparkles-runtime/geo", "sparkles-mcp?/geo"]
 # GeoSPARQL: resolve EPSG codes through the EPSG-derived proj4 table of crs-definitions.
 # On by default; the binary then carries EPSG-derived data under the EPSG terms of use
 # (see THIRD_PARTY_LICENSES.md)
-geo-epsg = ["geo", "sparkles/geo-epsg"]
+geo-epsg = ["geo", "sparkles/geo-epsg", "sparkles-runtime/geo-epsg"]
 # authentication and dataset-level authorization (`serve --auth-config`, `sparkles auth`)
 auth = [
-    "dep:subtle",
-    "dep:getrandom",
-    "dep:argon2",
+    "sparkles-runtime/auth",
+    "sparkles-lsp?/auth",
+    "sparkles-mcp?/auth",
     "dep:toml",
     "dep:zeroize",
     "dep:rpassword",
-    "dep:jsonwebtoken",
     "dep:reqwest",
     "dep:sparkles-client",
 ]
 # native TLS: `serve --tls-cert FILE --tls-key FILE`
-tls = ["dep:tokio-rustls"]
+tls = ["dep:tokio-rustls", "sparkles-runtime/tls"]
 # Model Context Protocol server for LLM agents (`sparkles mcp` on stdio, `serve --mcp`)
-mcp = ["dep:rmcp", "dep:tokio-util", "dep:sparkles-memory-import"]
+mcp = ["dep:sparkles-mcp", "sparkles-runtime/mcp"]
 # `sparkles memory`: import coding agents' memory and instruction files, sync them, and
 # print the brief (C18 §10.1); `--loc` serves the database in the process
-memory = ["mcp", "auth", "dep:sparkles-memory-import", "dep:tower"]
+memory = ["mcp", "auth", "sparkles-mcp/memory", "dep:tower"]
 # PDF conversion in ingestion (`POST /$/ingest/{ds}`, `sparkles ingest`) with pdf-inspector;
 # without it a PDF is refused with `unsupported-format` (spec C18 §7.1.1)
-pdf = ["mcp", "dep:pdf-inspector"]
+pdf = ["mcp", "sparkles-mcp/pdf"]
 # Office documents in ingestion (DOCX, PPTX, XLSX, ODT, ODP, ODS): the converter of
 # sparkles-office; without it these formats are refused with `unsupported-format`
-office = ["mcp", "dep:sparkles-office"]
+office = ["mcp", "sparkles-mcp/office"]
 # OCR of scanned PDF pages: PDFium and ONNX Runtime loaded at run time from paths the
 # operator gives, with the PP-OCR models from a directory (`serve --pdf-ocr-models`); never
 # downloads a model. Included by default; runtime libraries and models are supplied
-# separately by the operator. pdf-inspector's OCR
-# fusion compiles only under its `ocr` feature, which also builds its model downloader;
-# conversion sets the offline policy, so the downloader is never used
-pdf-ocr = ["pdf", "pdf-inspector/ocr"]
+# separately by the operator.
+pdf-ocr = ["pdf", "sparkles-mcp/pdf-ocr"]
 # local embedding models run in the process with Candle (spec F12): the `local` provider
 # kind of the model configuration. Included by default; no model is loaded without
 # a configured local provider. Custom builds can omit the runtime.
-embed-local = ["dep:sparkles-embed"]
+embed-local = ["dep:sparkles-embed", "sparkles-runtime/embed-local"]
 # backup repositories on a filesystem or S3: `/$/repositories`, `/$/backups/{ds}`,
 # `/$/backup-policies`, `sparkles repo …`, `sparkles backup create|list|restore|…`
-backup = ["dep:sparkles-backup", "dep:toml", "dep:zeroize", "sparkles/backup"]
-backup-encryption = ["backup", "sparkles/backup-encryption", "sparkles-backup/encryption"]
+backup = ["dep:sparkles-backup", "dep:toml", "dep:zeroize", "sparkles/backup", "sparkles-runtime/backup", "sparkles-mcp?/backup"]
+backup-encryption = ["backup", "sparkles/backup-encryption", "sparkles-backup/encryption", "sparkles-runtime/backup-encryption"]
 # the formatter: `sparkles fmt`, `sparkles lsp` and `POST /$/format`
 fmt = [
     "sparkles/fmt",
     "dep:sparkles-fmt",
-    "dep:ignore",
-    "dep:similar",
-    "dep:toml",
-    "dep:lsp-server",
-    "dep:lsp-types",
+    "dep:sparkles-lsp",
+    "sparkles-runtime/fmt",
+    "sparkles-mcp?/fmt",
 ]
 # the read-only GraphQL adapter: `/{ds}/graphql`, `/$/graphql/{ds}`, `sparkles graphql`
-graphql = ["dep:sparkles-graphql", "sparkles/graphql"]
+graphql = ["dep:sparkles-graphql", "sparkles/graphql", "sparkles-runtime/graphql", "sparkles-mcp?/graphql"]
 # mimalloc as the global allocator (faster joins than glibc malloc under concurrency);
 # without it, glibc's malloc_trim releases idle heap memory instead
-mimalloc = ["dep:sparkles-alloc"]
+mimalloc = ["dep:sparkles-alloc", "sparkles-runtime/mimalloc"]
 # OpenTelemetry: OTLP traces, metrics and logs (`serve --otel`, `OTEL_*`; off at run time
 # unless enabled)
 otel = [
-  "dep:opentelemetry",
-  "dep:opentelemetry_sdk",
-  "dep:opentelemetry-otlp",
-  "dep:opentelemetry-appender-tracing",
-  "dep:tracing-opentelemetry",
+    "sparkles-runtime/otel",
+    "sparkles-mcp?/otel",
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry-appender-tracing",
+    "dep:tracing-opentelemetry",
 ]

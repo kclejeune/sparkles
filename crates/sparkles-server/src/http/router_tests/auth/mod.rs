@@ -255,9 +255,12 @@ fn open_state(
         }
         use clap::Parser;
         let args = ["serve", "--mcp"].into_iter().chain(flags.iter().copied());
-        st.mcp = Some(Arc::new(
-            Flags::parse_from(args).mcp.conf(&st).unwrap().unwrap(),
-        ));
+        crate::mcp::http::set_conf(
+            &st,
+            Some(Arc::new(
+                Flags::parse_from(args).mcp.conf(&st).unwrap().unwrap(),
+            )),
+        );
     }
     let st = Arc::new(st);
     for name in ["wiki", "team-a", "secret", "public"] {
@@ -1701,15 +1704,16 @@ async fn whoami_reports_permissions() {
 fn route_coverage() {
     // the routers: `http::router` up to its layers, and the auth routes
     let routers = [
-        include_str!("../../../http.rs"),
-        include_str!("../../../http/format.rs"),
-        include_str!("../../../http/fuseki.rs"),
-        include_str!("../../../geo.rs"),
-        include_str!("../../../auth/api.rs"),
-        include_str!("../../../auth/handlers.rs"),
-        include_str!("../../../backup/http.rs"),
-        include_str!("../../../backup/policies.rs"),
-        include_str!("../../../linked_data/http.rs"),
+        include_str!("../../../../../sparkles-runtime/src/http.rs"),
+        include_str!("../../../ui.rs"),
+        include_str!("../../../../../sparkles-runtime/src/http/format.rs"),
+        include_str!("../../../../../sparkles-runtime/src/http/fuseki.rs"),
+        include_str!("../../../../../sparkles-runtime/src/geo.rs"),
+        include_str!("../../../../../sparkles-runtime/src/auth/api.rs"),
+        include_str!("../../../../../sparkles-runtime/src/auth/handlers.rs"),
+        include_str!("../../../../../sparkles-runtime/src/backup/http.rs"),
+        include_str!("../../../../../sparkles-runtime/src/backup/policies.rs"),
+        include_str!("../../../../../sparkles-runtime/src/linked_data/http.rs"),
     ];
     let mut body = String::new();
     for src in routers {

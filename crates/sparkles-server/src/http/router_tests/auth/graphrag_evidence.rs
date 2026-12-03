@@ -177,7 +177,7 @@ fn env(activate: bool) -> Env {
             .unwrap();
         evidence::configure(&ds.dataset, &evidence_settings(1), &Control::none()).unwrap();
     }
-    let mut org = crate::graphrag::build::tests::data(4);
+    let mut org = super::graphrag::build_helpers::data(4);
     org.push_str(&format!(
         "<{ORG}> {{ <http://ex/y0> <http://ex/owns> <http://ex/y1> . }}\n"
     ));
@@ -191,7 +191,7 @@ fn env(activate: bool) -> Env {
     let mock = MockModel::start(|r, _| (200, mock::openai(&answer_all(r))));
     s.state
         .models
-        .store(Some(Arc::new(crate::graphrag::build::tests::models_for(
+        .store(Some(Arc::new(super::graphrag::build_helpers::models_for(
             &mock.url(),
             &serde_json::json!({ "provider": "p", "model": "m" }),
         ))));
@@ -1345,7 +1345,7 @@ async fn pooled_server_evidence_build_succeeds_and_returns_pool_credit() {
         .unwrap();
     drop(p);
     evidence::configure(&ds.dataset, &evidence_settings(1), &Control::none()).unwrap();
-    let mut org = crate::graphrag::build::tests::data(4);
+    let mut org = super::graphrag::build_helpers::data(4);
     org.push_str(&format!(
         "<{ORG}> {{ <http://ex/y0> <http://ex/owns> <http://ex/y1> . }}\n"
     ));
@@ -1360,7 +1360,7 @@ async fn pooled_server_evidence_build_succeeds_and_returns_pool_credit() {
     decide(&ds.dataset, &a, Disposition::Accepted, 1);
     let mock = MockModel::start(|r, _| (200, mock::openai(&answer_all(r))));
     st.models
-        .store(Some(Arc::new(crate::graphrag::build::tests::models_for(
+        .store(Some(Arc::new(super::graphrag::build_helpers::models_for(
             &mock.url(),
             &serde_json::json!({ "provider": "p", "model": "m" }),
         ))));
@@ -1787,7 +1787,7 @@ graphs = ["{ORG}", "{CLAIMS}", "{DECISIONS}", "{SUPPORTS}", "{ACCEPTED}"]
         .activate_memory_configuration_history(&p)
         .unwrap();
     evidence::configure(&ds.dataset, &evidence_settings(1), &Control::none()).unwrap();
-    let org = crate::graphrag::build::tests::data(4);
+    let org = super::graphrag::build_helpers::data(4);
     ds.store
         .load(&[Source::from_bytes(
             org.into_bytes(),
@@ -1798,7 +1798,7 @@ graphs = ["{ORG}", "{CLAIMS}", "{DECISIONS}", "{SUPPORTS}", "{ACCEPTED}"]
     let mock = MockModel::start(|r, _| (200, mock::openai(&answer_all(r))));
     s.state
         .models
-        .store(Some(Arc::new(crate::graphrag::build::tests::models_for(
+        .store(Some(Arc::new(super::graphrag::build_helpers::models_for(
             &mock.url(),
             &serde_json::json!({ "provider": "p", "model": "m" }),
         ))));

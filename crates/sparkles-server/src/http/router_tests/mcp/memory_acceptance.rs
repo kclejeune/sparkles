@@ -54,7 +54,7 @@ graphs = ["https://example.org/memory/corpus/public/*"]
     let mut state =
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
     state.auth = Some(Arc::new(Auth::open(&config, dir.path()).unwrap().0));
-    state.mcp = Some(conf(&state, &["--mcp-allow-update"]));
+    crate::mcp::http::set_conf(&state, Some(conf(&state, &["--mcp-allow-update"])));
     let state = Arc::new(state);
     let dataset = state.attach("mem", DbType::Mem, None).unwrap();
     dataset
