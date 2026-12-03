@@ -373,31 +373,30 @@ pub(super) fn record(
     }
 
     // Backward reachability over CSR reverse edges + in-place `st.back` (zero allocations).
-    while let Some(e) = stack.pop() {
-        let ei = e as usize;
-        let start = offsets[ei] as usize;
-        let end = offsets[ei + 1] as usize;
-        for &p in &rev_edges[start..end] {
-            if bad_bits.insert(p as usize) {
-                stack.push(p);
+    let propagate_backward = |stack: &mut Vec<Ex>, bad_bits: &mut BitSet| {
+        while let Some(e) = stack.pop() {
+            let ei = e as usize;
+            let start = offsets[ei] as usize;
+            let end = offsets[ei + 1] as usize;
+            for &p in &rev_edges[start..end] {
+                if bad_bits.insert(p as usize) {
+                    stack.push(p);
+                }
             }
-        }
-        if let Some(c) = get(e) {
-            let st = c.st.lock();
-            for (_, srcs) in &st.back {
-                for &p in &srcs.list {
-                    let pi = p as usize;
-                    if pi < total && bad_bits.insert(pi) {
-                        stack.push(p);
+            if let Some(c) = get(e) {
+                let st = c.st.lock();
+                for (_, srcs) in &st.back {
+                    for &p in &srcs.list {
+                        let pi = p as usize;
+                        if pi < total && bad_bits.insert(pi) {
+                            stack.push(p);
+                        }
                     }
                 }
             }
         }
-    }
-
-    drop(rev_edges);
-    drop(offsets);
-    drop(stack);
+    };
+    propagate_backward(&mut stack, &mut bad_bits);
 
     // Consistency check over mandatory contexts.
     let mandatory_open = match &kind {
@@ -422,14 +421,22 @@ pub(super) fn record(
         return all_open();
     }
 
-    // For non-rooted Tier D, mark roots with pending candidates directly in `bad_bits`
-    // while keeping `bad_bits` live in the admission budget.
+    // For non-rooted Tier D, check pending Phase 3 candidates — including `TOP` — before
+    // dropping `rev_edges`, so any newly opened root propagates backward across forward edges.
+    // An untested candidate on `TOP` (or reaching `TOP`) leaves the ontology consistent but
+    // can still entail `owl:Thing ⊑ A` and top-lift into every class, so every class stays open.
     if let RecordKind::Disj { refuted, .. } = &kind {
         let mut cand_admit = |cand_scratch: usize| {
-            bits_bytes
+            step2_bytes
                 .checked_add(cand_scratch)
                 .is_some_and(&mut *admit)
         };
+        if (TOP as usize) < total
+            && dl_rules::has_pending_candidate(ix, ctx, TOP, refuted, &mut cand_admit)
+        {
+            drop((rev_edges, offsets, stack, bad_bits));
+            return (OpenClasses::All, Consistency::Consistent);
+        }
         for &r in roots {
             if r != TOP
                 && (r as usize) < total
@@ -437,9 +444,21 @@ pub(super) fn record(
                 && dl_rules::has_pending_candidate(ix, ctx, r, refuted, &mut cand_admit)
             {
                 bad_bits.insert(r as usize);
+                stack.push(r);
+            }
+        }
+        if !stack.is_empty() {
+            propagate_backward(&mut stack, &mut bad_bits);
+            if bad_bits.contains(TOP as usize) {
+                drop((rev_edges, offsets, stack, bad_bits));
+                return (OpenClasses::All, Consistency::Consistent);
             }
         }
     }
+
+    drop(rev_edges);
+    drop(offsets);
+    drop(stack);
 
     // Ontology is proved consistent; pre-admit the output `Vec<Ex>` while `bad_bits` is
     // still live, then drop `bad_bits` before returning.
