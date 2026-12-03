@@ -84,8 +84,10 @@ struct SameHeadEpochGuard<'a> {
 }
 
 impl<'a> SameHeadEpochGuard<'a> {
-    fn enter(replication: &'a Mutex<ReplicationRuntime>) -> Self {
-        let mut rep = replication.lock();
+    fn enter_locked(
+        replication: &'a Mutex<ReplicationRuntime>,
+        rep: &mut ReplicationRuntime,
+    ) -> Self {
         rep.same_head_in_progress = true;
         rep.history_epoch = rep.history_epoch.wrapping_add(1);
         Self {
@@ -2262,9 +2264,11 @@ impl Store {
         };
 
         // Persist `pending_adoption` intent BEFORE touching live catalog/annotations or
-        // switching `CURRENT` (P1-1, P1-2).
+        // switching `CURRENT` (P1-1, P1-2). Enter the same-head epoch guard atomically
+        // with durable intent persistence so any subsequent fault (including `after-intent`)
+        // fails closed until reopen (P3-1).
         let cut_pos = cut_stream_pos.unwrap_or(adopted_head.seq);
-        {
+        let mut same_head_guard = {
             let mut rep = self.replication.lock();
             rep.file.pending_adoption = Some(PendingGenerationAdoption {
                 target_generation: local_gen_name.clone(),
@@ -2285,10 +2289,14 @@ impl Store {
                 let _ = std::fs::remove_dir_all(&local_gen_dir);
                 return Err(e);
             }
-        }
+            is_same_head.then(|| SameHeadEpochGuard::enter_locked(&self.replication, &mut rep))
+        };
         #[cfg(any(test, feature = "failpoints"))]
         if take_adopt_crash_point("after-intent") {
             w.poisoned = true;
+            if same_head_guard.is_none() {
+                self.poison_history_epoch();
+            }
             return Err(Error::Invalid("injected crash after-intent".into()));
         }
 
@@ -2363,11 +2371,6 @@ impl Store {
                     }
                 }
             };
-
-        // Fence concurrent cascade readers and canonical hash cache writers before mutating
-        // catalog, annotations, or CURRENT during a same-head replacement.
-        let mut same_head_guard =
-            is_same_head.then(|| SameHeadEpochGuard::enter(&self.replication));
 
         // Update catalog records with local generation remapping (0 for commits never held
         // locally, `local_gen_no` for commits held by this generation; §4.1).
@@ -3213,6 +3216,10 @@ mod tests {
                 .adopt_generation_with_cut(&stage, Some(1), Some(new_hash))
                 .expect_err("injected crash must abort adopt_generation_with_cut");
             assert!(matches!(err, Error::Invalid(_)));
+            assert!(
+                !replica.history_epoch().is_stable(),
+                "injected crash at {point} must leave cascade history epoch fenced until reopen"
+            );
             drop(replica);
 
             let recovered = Store::open(&r_dir, opts.clone()).unwrap();
