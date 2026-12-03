@@ -292,11 +292,12 @@ non-engine crates compile their libraries and test harnesses without optimizatio
 overhead. Ten compute-heavy engine crates (`sparkles-core`, `sparkles-owl`,
 `sparkles-reasoner`, `sparkles-shacl`, `sparkles-shex`, `sparkles-incremental`,
 `sparkles-graph`, `sparkles-text`, `sparkles-geometry` and `sparkles-ontology`)
-override `profile.dev` to optimization level 1, so their cached library artifacts keep
-OWL, SPARQL, SHACL, ShEx and reasoner tests fast. Line tables, debug assertions and
-overflow checks remain enabled, and complete test profiles, seeds, samples and proof
-checks stay within the ten-minute case limit. [Item 190](ROADMAP.md) tracks the
-remaining reasoning development-build and runtime costs.
+override `profile.dev` to optimization level 1 across all of their targets, including
+their test harnesses. That optimization reduces execution time in compute-heavy OWL,
+SPARQL, SHACL, ShEx and reasoner suites, while Boxington's cache reuses their compiled
+library artifacts across builds. Line tables, debug assertions and overflow checks remain
+enabled, and nextest enforces a ten-minute per-test timeout. [Item 190](ROADMAP.md) tracks
+the remaining reasoning development-build and runtime costs.
 
 For debugging an engine crate with unoptimized code and full variable information while
 non-workspace dependencies remain at optimization level 2 without debug info, override

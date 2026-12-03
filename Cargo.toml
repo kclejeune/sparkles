@@ -167,10 +167,11 @@ overflow-checks = true
 opt-level = 2
 debug = false
 
-# Hot engine crates stay at opt-level = 1 so compute-heavy OWL, SPARQL, SHACL, ShEx and
-# reasoner tests run ~4-6x faster. Their `.rlib` artifacts are cached by mbx across pushes;
-# note that Cargo's per-package override applies to all targets of these crates, while every
-# other workspace crate and its test binaries stay at `[profile.dev]` (`opt-level = 0`).
+# Ten compute-heavy engine crates stay at opt-level = 1 so their libraries and test targets
+# execute with basic optimization while keeping debug assertions and overflow checks. Cargo's
+# per-package override applies to all targets of these crates, including their test harnesses;
+# mbx caches their `.rlib` artifacts across builds, while every other workspace crate and its
+# test binaries stay at `[profile.dev]` (`opt-level = 0`).
 [profile.dev.package.sparkles-core]
 opt-level = 1
 
