@@ -841,7 +841,7 @@ fn memory_budget_sweep_and_pool_admission_preserve_el_and_horn_tiers() {
             assert!(refused > 0, "{name} threads={threads}: no memory refusal");
 
             // Cumulative memory pool (`charge`) without `max_memory`.
-            let pool_cap = peak * 3 / 5;
+            let pool_cap = peak / 2;
             let accepted = Arc::new(AtomicUsize::new(0));
             let denied = Arc::new(AtomicUsize::new(0));
             let (g, r) = (accepted.clone(), denied.clone());
