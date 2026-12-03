@@ -779,9 +779,9 @@ pub struct Dictionary {
     data: Arc<DictData>,
     mode: JapaneseMode,
     user: Option<Arc<UserDictionary>>,
-    /// When true, unknown runs cut before a surrogate pair that would cross `MAX_UNKNOWN`
-    /// (matching pre-upgrade v1 immutable snapshot pins).
-    legacy_surrogate_cut: bool,
+    /// When true, reproduce pre-upgrade v1 scalar-aligned unknown runs and scalar-category
+    /// search-mode penalties (matching pre-upgrade v1 immutable snapshot pins).
+    legacy_morph_v1: bool,
     /// the SHA-256 of the compiled `.sdict` file bytes, hex
     pub sha256: String,
 }
@@ -882,7 +882,7 @@ impl Dictionary {
                 data,
                 mode: JapaneseMode::Search,
                 user: None,
-                legacy_surrogate_cut: false,
+                legacy_morph_v1: false,
                 sha256,
             });
         }
@@ -1006,7 +1006,7 @@ impl Dictionary {
             data,
             mode: JapaneseMode::Search,
             user: None,
-            legacy_surrogate_cut: false,
+            legacy_morph_v1: false,
             sha256: raw_sha256,
         })
     }
@@ -1020,7 +1020,7 @@ impl Dictionary {
     /// Unlike [`Self::sha256`] (the raw `.sdict` file digest), this changes whenever
     /// indexed token streams change.
     pub fn fingerprint(&self) -> String {
-        if self.legacy_surrogate_cut {
+        if self.legacy_morph_v1 {
             return self.data.sha256.clone();
         }
         effective_fingerprint(
@@ -1041,14 +1041,15 @@ impl Dictionary {
     }
 
     /// Returns a lightweight handle sharing the same compiled tables configured with
-    /// pre-upgrade v1 surrogate-pair cut boundaries and no user dictionary, matching
-    /// immutable snapshot text pins created before the UTF-16 lattice revision.
+    /// pre-upgrade v1 scalar-aligned unknown runs, scalar-category search-mode penalties,
+    /// and no user dictionary, matching immutable snapshot text pins created before the
+    /// UTF-16 lattice revision.
     pub fn with_legacy_morph_v1(&self) -> Dictionary {
         Dictionary {
             data: self.data.clone(),
             mode: JapaneseMode::Search,
             user: None,
-            legacy_surrogate_cut: true,
+            legacy_morph_v1: true,
             sha256: self.data.sha256.clone(),
         }
     }
@@ -1066,7 +1067,7 @@ impl Dictionary {
             data: self.data.clone(),
             mode,
             user: self.user.clone(),
-            legacy_surrogate_cut: false,
+            legacy_morph_v1: false,
             sha256: self.data.sha256.clone(),
         }
     }
@@ -1093,7 +1094,7 @@ impl Dictionary {
             data: self.data.clone(),
             mode: self.mode,
             user,
-            legacy_surrogate_cut: false,
+            legacy_morph_v1: false,
             sha256: self.data.sha256.clone(),
         })
     }
@@ -1342,6 +1343,7 @@ struct CachedDict {
     path: PathBuf,
     stamp: FileStamp,
     user_stamp: Option<FileStamp>,
+    base_only: bool,
     dict: Arc<Dictionary>,
     wrapper: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -1466,10 +1468,11 @@ fn load_sidecar_user_dict(
     Ok((Some(stamp), parsed.map(Arc::new)))
 }
 
-fn load_entry<T, F>(name: &str, extract: F) -> Result<T>
+fn load_entry<T, F>(name: &str, include_sidecar: bool, extract: F) -> Result<T>
 where
     F: FnOnce(&CachedDict) -> T,
 {
+    let base_only = !include_sidecar;
     let path = path_of(name);
     let stamp = file_stamp(&path).map_err(|_| {
         bad(format!(
@@ -1478,22 +1481,27 @@ where
         ))
     })?;
     let expected_layout = Layout::of(base_dict_name(name));
-    let user_stamp_probe = if matches!(expected_layout, Some(Layout::Ipadic | Layout::KoDic)) {
-        file_stamp(&user_dict_path_of(name)).ok()
-    } else {
-        None
-    };
+    let user_stamp_probe =
+        if include_sidecar && matches!(expected_layout, Some(Layout::Ipadic | Layout::KoDic)) {
+            file_stamp(&user_dict_path_of(name)).ok()
+        } else {
+            None
+        };
     let key = cache_key(&path);
     let mut detached = Vec::new();
     let result = {
         let mut loaded = LOADED.lock().unwrap();
         if let Some(entry) = loaded.iter().find(|e| {
-            e.name == name && e.path == key && e.stamp == stamp && e.user_stamp == user_stamp_probe
+            e.name == name
+                && e.path == key
+                && e.stamp == stamp
+                && e.base_only == base_only
+                && e.user_stamp == user_stamp_probe
         }) {
             return Ok(extract(entry));
         }
         // Reuse already-parsed compiled tables when another mode variant (e.g.
-        // `ja-dict-normal`) shares the same `.sdict` stamp.
+        // `ja-dict-normal`) or a base-only pin load shares the same `.sdict` stamp.
         let reused_data = loaded
             .iter()
             .find(|e| e.path == key && e.stamp == stamp)
@@ -1513,6 +1521,7 @@ where
                     e.name == name
                         && e.path == key
                         && e.stamp == actual_stamp
+                        && e.base_only == base_only
                         && e.user_stamp == user_stamp_probe
                 })
             {
@@ -1530,20 +1539,24 @@ where
                 path.display()
             )));
         }
-        let (actual_user_stamp, user) = load_sidecar_user_dict(name, data.layout)?;
+        let (actual_user_stamp, user) = if include_sidecar {
+            load_sidecar_user_dict(name, data.layout)?
+        } else {
+            (None, None)
+        };
         let mode = JapaneseMode::of_name(name);
         let sha256 = data.sha256.clone();
         let dict = Arc::new(Dictionary {
             data,
             mode,
             user,
-            legacy_surrogate_cut: false,
+            legacy_morph_v1: false,
             sha256,
         });
         detach_matching(
             &mut loaded,
             &key,
-            |e| e.name == name || e.stamp != actual_stamp,
+            |e| (e.name == name && e.base_only == base_only) || e.stamp != actual_stamp,
             &mut detached,
         );
         loaded.push(CachedDict {
@@ -1551,6 +1564,7 @@ where
             path: key,
             stamp: actual_stamp,
             user_stamp: actual_user_stamp,
+            base_only,
             dict,
             wrapper: None,
         });
@@ -1562,7 +1576,14 @@ where
 
 /// The installed dictionary of an analyzer (`ja-dict`, …), read once per file version.
 pub fn load(name: &str) -> Result<Arc<Dictionary>> {
-    load_entry(name, |entry| entry.dict.clone())
+    load_entry(name, true, |entry| entry.dict.clone())
+}
+
+/// Loads only the installed compiled `.sdict` for `name` without reading any sidecar user
+/// dictionary. Used so a malformed sidecar does not prevent opening an immutable
+/// pre-upgrade v1 snapshot pin whose recorded digest matches the base `.sdict`.
+pub fn load_base(name: &str) -> Result<Arc<Dictionary>> {
+    load_entry(name, false, |entry| entry.dict.clone())
 }
 
 enum WrapperLookup<T> {
@@ -1577,7 +1598,7 @@ pub fn load_with_wrapper<T: Send + Sync + 'static>(
     name: &str,
     wrap: impl FnOnce(Arc<Dictionary>) -> Arc<T>,
 ) -> Result<Arc<T>> {
-    let lookup = load_entry(name, |entry| {
+    let lookup = load_entry(name, true, |entry| {
         if let Some(existing) = entry.wrapper.as_ref()
             && existing.as_ref().is::<T>()
             && let Ok(typed) = Arc::downcast::<T>(existing.clone())
@@ -1595,10 +1616,9 @@ pub fn load_with_wrapper<T: Send + Sync + 'static>(
     let mut unused: Option<Arc<dyn Any + Send + Sync>> = None;
     let result = {
         let mut loaded = LOADED.lock().unwrap();
-        if let Some(entry) = loaded
-            .iter_mut()
-            .find(|e| e.name == name && e.path == key && Arc::ptr_eq(&e.dict, &dict))
-        {
+        if let Some(entry) = loaded.iter_mut().find(|e| {
+            e.name == name && !e.base_only && e.path == key && Arc::ptr_eq(&e.dict, &dict)
+        }) {
             if let Some(existing) = entry.wrapper.as_ref()
                 && existing.as_ref().is::<T>()
                 && let Ok(typed) = Arc::downcast::<T>(existing.clone())
@@ -2107,6 +2127,46 @@ pub(crate) mod tests {
         assert_eq!(ko_legacy_toks.len(), 2);
         assert_eq!(ko_legacy_toks[0].text.encode_utf16().count(), 1023);
         assert_eq!(ko_legacy_toks[1].text, "\u{20000}");
+
+        // Legacy v1 Kuromoji search-mode penalty counted UTF-16 length while checking only
+        // each scalar's high-surrogate category. When 0xD840 is classified as KANJI and low
+        // surrogates stay DEFAULT, pre-upgrade v1 applies the 6,000 compound penalty to
+        // `𠀀𠀀` (splitting it into `["𠀀", "𠀀"]`), whereas UTF-16 v2 applies no penalty
+        // (keeping `["𠀀𠀀"]`).
+        let astral_ja_dir = tmp.path().join("ja-astral-kanji");
+        std::fs::create_dir(&astral_ja_dir).unwrap();
+        std::fs::write(
+            astral_ja_dir.join("char.def"),
+            "DEFAULT 0 1 0\nKANJI 0 0 2\n0xD840 KANJI\n",
+        )
+        .unwrap();
+        std::fs::write(
+            astral_ja_dir.join("matrix.def"),
+            "2 2\n0 0 0\n0 1 0\n1 0 0\n1 1 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            astral_ja_dir.join("lex.csv"),
+            "\u{20000},1,1,1000,名詞,一般,*,*,*,*,*,*,*\n\
+             \u{20000}\u{20000},1,1,0,名詞,一般,*,*,*,*,*,*,*\n",
+        )
+        .unwrap();
+        std::fs::write(
+            astral_ja_dir.join("unk.def"),
+            "DEFAULT,1,1,9000,名詞,一般,*,*,*,*,*\n\
+             KANJI,1,1,9000,名詞,一般,*,*,*,*,*\n",
+        )
+        .unwrap();
+        let astral_ja =
+            Dictionary::from_bytes(&compile(&astral_ja_dir, Layout::Ipadic).unwrap()).unwrap();
+        assert_eq!(
+            texts(&astral_ja, "\u{20000}\u{20000}"),
+            ["\u{20000}\u{20000}"]
+        );
+        assert_eq!(
+            texts(&astral_ja.with_legacy_morph_v1(), "\u{20000}\u{20000}"),
+            ["\u{20000}", "\u{20000}"]
+        );
     }
 
     #[test]
@@ -2169,7 +2229,8 @@ pub(crate) mod tests {
         assert_ne!(d_with_user.fingerprint(), d_search.fingerprint());
         assert_eq!(texts(&d_with_user, "東京都庁"), ["東京", "都", "庁"]);
 
-        // Invalid UTF-8 sidecar bytes (e.g. EUC-JP `A4 A2 0A`) must fail cleanly.
+        // Invalid UTF-8 sidecar bytes (e.g. EUC-JP `A4 A2 0A`) must fail cleanly on normal
+        // `load`, while `load_base` still opens the underlying `.sdict` for raw-digest pins.
         let ko_src = tmp.path().join("ko");
         std::fs::create_dir(&ko_src).unwrap();
         write_kodic(&ko_src);
@@ -2182,6 +2243,10 @@ pub(crate) mod tests {
         assert!(ko_loaded.matches_legacy_morph_v1(Some(&ko_raw_sha)));
         std::fs::write(user_dict_path_of("ko-dict"), [0xA4, 0xA2, 0x0A]).unwrap();
         assert!(load("ko-dict").is_err());
+        let ko_base = load_base("ko-dict").unwrap();
+        assert_eq!(ko_base.sha256, ko_raw_sha);
+        assert!(ko_base.user_dict().is_none());
+        assert!(ko_base.matches_legacy_morph_v1(Some(&ko_raw_sha)));
 
         // Legacy `Layout::Frequency` keeps `fingerprint() == sha256 == raw_file_sha`.
         let freq_file = tmp.path().join("freq.txt");
