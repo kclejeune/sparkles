@@ -770,6 +770,8 @@ impl Store {
     /// the administrative transition kind (`"promote"`, `"demote"`, `"follow"`).
     pub fn set_role_with_transition(&self, role: Role, transition: Option<&str>) -> Result<()> {
         let _w = self.writer.lock();
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
         let mut rep = self.replication.lock();
         rep.file.set_role(&role);
         if let Some(t) = transition {
@@ -977,6 +979,8 @@ impl Store {
                 "apply_replicated_prefixes requires a replica dataset".into(),
             ));
         }
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
         // Acquire `removed_prefixes` before `prefixes` (matching `set_prefix` lock order).
         let mut cur_removed = self.removed_prefixes.lock();
         let mut cur_prefixes = self.prefixes.lock();
@@ -1346,6 +1350,7 @@ impl Store {
                 .expect("uncancellable family entry"),
         );
         let mut w = self.writer.lock();
+        self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
         }
@@ -2616,6 +2621,7 @@ impl Store {
                 .expect("uncancellable family entry"),
         );
         let mut w = self.writer.lock();
+        self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
         }
@@ -2747,6 +2753,7 @@ impl Store {
                 .expect("uncancellable family entry"),
         );
         let mut w = self.writer.lock();
+        self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
         }
@@ -3704,6 +3711,96 @@ mod tests {
             assert_eq!(
                 actual, expected,
                 "F06 digest mismatch on replica at commit {seq}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_identity_restore_preserves_origin_dataset_id_and_lagging_follower_replay() {
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("src");
+        let restored_dir = dir.path().join("restored");
+        let follower_dir = dir.path().join("follower");
+        let opts = StoreOptions {
+            commit_digests: true,
+            ..StoreOptions::default()
+        };
+
+        let src = Store::open(&src_dir, opts.clone()).unwrap();
+        let id_a = src.dataset_id();
+        materialize_test_capture(&src, &follower_dir);
+        let follower = Store::open(&follower_dir, opts.clone()).unwrap();
+        follower
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+
+        insert_test_quad(&src, &make_quad("s1", "p", "v1"), Some("c1"));
+        insert_test_quad(&src, &make_quad("s2", "p", "v2"), Some("c2"));
+
+        let build_envelope =
+            |store: &Store, seq: u64, parent_hash: [u8; 32]| -> ReplicationEnvelope {
+                let c = store.commit(seq).unwrap();
+                let diff = store
+                    .diff(
+                        &At::Commit(seq - 1),
+                        &At::Commit(seq),
+                        &DiffOptions::default(),
+                    )
+                    .unwrap();
+                let ann = store.annotation(seq);
+                ReplicationEnvelope::data_commit(
+                    store.origin_dataset_id(seq),
+                    seq,
+                    parent_hash,
+                    ReplicatedCommit {
+                        commit: c,
+                        next_bnode: store.commit_next_bnode(seq).unwrap(),
+                        message: ann.as_ref().and_then(|a| a.message.clone()),
+                        digest: ann.as_ref().and_then(|a| a.digest),
+                        changes: diff.iter().collect(),
+                    },
+                )
+            };
+
+        // Follower applies commit 1 only, lagging behind the restore cut at seq 2.
+        let env1 = build_envelope(&src, 1, [0u8; 32]);
+        assert_eq!(
+            follower
+                .apply_replicated_envelopes(std::slice::from_ref(&env1))
+                .unwrap(),
+            1
+        );
+
+        // Capture source at seq 2 and run legacy new-identity restore (`commit::reidentify`).
+        materialize_test_capture(&src, &restored_dir);
+        drop(src);
+        let id_b = uuid::Uuid::new_v4();
+        commit::reidentify(&restored_dir, id_b, ForkedFrom { id: id_a, seq: 2 }).unwrap();
+
+        let restored = Store::open(&restored_dir, opts).unwrap();
+        assert_eq!(restored.dataset_id(), id_b);
+        assert_eq!(restored.origin_dataset_id(1), id_a);
+        assert_eq!(restored.origin_dataset_id(2), id_a);
+        insert_test_quad(&restored, &make_quad("s3", "p", "v3"), Some("c3"));
+        assert_eq!(restored.origin_dataset_id(3), id_b);
+
+        // Lagging follower adopts the restored lineage and replays pre-restore seq 2 and post-restore seq 3.
+        follower.adopt_lineage(id_b, &restored.lineage()).unwrap();
+        let env2 = build_envelope(&restored, 2, env1.record_hash);
+        assert_eq!(env2.dataset_id, id_a);
+        let env3 = build_envelope(&restored, 3, env2.record_hash);
+        assert_eq!(env3.dataset_id, id_b);
+        assert_eq!(
+            follower.apply_replicated_envelopes(&[env2, env3]).unwrap(),
+            3
+        );
+        for seq in 1..=3u64 {
+            assert_eq!(
+                follower.annotation(seq).and_then(|a| a.digest),
+                restored.annotation(seq).and_then(|a| a.digest),
+                "F06 digest mismatch after restore replay at commit {seq}"
             );
         }
     }

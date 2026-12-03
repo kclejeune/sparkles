@@ -945,7 +945,12 @@ pub struct RestoredFrom {
 ///
 /// Used by restores whose identity rule mints a new id; the directory must not be open.
 pub fn reidentify(root: &Path, new_id: uuid::Uuid, forked_from: ForkedFrom) -> Result<()> {
-    reidentify_with_origin(root, new_id, forked_from, "restore", None)
+    let lineage_entry = (new_id != forked_from.id).then(|| crate::replication::LineageEntry {
+        id: forked_from.id,
+        end: forked_from.seq,
+        promoted_ms: now_ms(),
+    });
+    reidentify_with_origin(root, new_id, forked_from, "restore", lineage_entry)
 }
 
 /// Reidentify a database directory with an explicit `origin` (`"restore"`, `"promote"`,

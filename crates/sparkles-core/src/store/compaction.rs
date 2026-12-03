@@ -601,10 +601,22 @@ pub struct CompactReport {
     pub total_ms: f64,
 }
 
+thread_local! {
+    static ACTIVE_COMPACTIONS: std::cell::RefCell<Vec<uuid::Uuid>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the current thread is actively executing a compaction on `store`.
+pub(super) fn owns_compaction(store: &Store) -> bool {
+    let id = store.dataset_id();
+    ACTIVE_COMPACTIONS.with(|active| active.borrow().contains(&id))
+}
+
 /// Undoes what an unfinished compaction set up: the tap, the reserved number, the
 /// quota's exclusion and the new generation's directory.
 struct Run<'a> {
     store: &'a Store,
+    id: uuid::Uuid,
     dir: Option<PathBuf>,
     published: bool,
     started: bool,
@@ -632,6 +644,12 @@ impl Drop for Run<'_> {
         if self.dir.is_some() {
             s.quota.exclude(s.dataset_id(), None);
         }
+        ACTIVE_COMPACTIONS.with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(pos) = active.iter().rposition(|id| *id == self.id) {
+                active.remove(pos);
+            }
+        });
         s.compaction.running.store(false, Ordering::Release);
     }
 }
@@ -881,6 +899,8 @@ impl Store {
     pub fn set_compaction_settings(&self, s: Option<CompactionSettings>) -> Result<()> {
         let s = s.unwrap_or_default();
         s.validate()?;
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
         let mut cur = self.compaction.settings.lock();
         if let Some(root) = &self.root {
             let path = root.join(COMPACTION_FILE);
@@ -1088,8 +1108,11 @@ impl Store {
                 "a compaction of this dataset is already running".into(),
             ));
         }
+        let id = self.dataset_id();
+        ACTIVE_COMPACTIONS.with(|active| active.borrow_mut().push(id));
         let mut run = Run {
             store: self,
+            id,
             dir: None,
             published: false,
             started: false,
@@ -1380,6 +1403,9 @@ impl Store {
             sync_dir(&dir)?;
             sync_dir(root)?;
             self.failpoint("compact-before-current");
+            if let Some(why) = superseded(&w) {
+                return Ok(abandoned(why));
+            }
             if let Some((main, source)) = &relink {
                 main.add_relink_hold(self.dataset_id(), &source.segment)?;
                 self.failpoint("relink-held");
@@ -1387,6 +1413,23 @@ impl Store {
                     return Err(Error::Cancelled);
                 }
             }
+        }
+        // Serialize the final liveness check and the entire durable (`CURRENT`) + in-memory
+        // snapshot switch against branch deletion/retirement under `metadata_publish_gate`
+        // (global lock order: `writer -> holds.publishing -> holds.state ->
+        // metadata_publish_gate -> table`). Release before `vectors_switched` and history
+        // collection below so neither acquires table or hold locks under the gate.
+        let switch_gate = if self.branching.ident.is_some() {
+            self.branching
+                .set()
+                .map(|s| s.metadata_publish_gate.read_arc())
+        } else {
+            None
+        };
+        if let Some(why) = superseded(&w) {
+            return Ok(abandoned(why));
+        }
+        if let Some(root) = &self.root {
             if let Err(f) = self.switch_generation(&mut w, root, &name) {
                 if f.maybe_switched {
                     w.tap = None;
@@ -1419,7 +1462,7 @@ impl Store {
         }
         w.tap = None;
         run.published = true;
-        if let Err(e) = self.add_prefixes(meta.prefixes.clone()) {
+        if let Err(e) = self.add_prefixes_already_fenced(meta.prefixes.clone()) {
             w.poisoned = true;
             return Err(e);
         }
@@ -1447,6 +1490,7 @@ impl Store {
         });
         // the switch is published: the writer that `switch_generation` armed is usable
         self.disarm_switch(&mut w);
+        drop(switch_gate);
         self.vectors_switched(&view);
         self.compaction.rebased(base.seq, cu.oldest_ms);
         self.compaction

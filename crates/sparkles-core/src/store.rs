@@ -6689,10 +6689,10 @@ impl Store {
     /// Run `opts.before_publish` under the scoped lock hierarchy:
     /// 1. Ordinary hooks (`PublishHook::new`) run before `metadata_publish_gate`, so
     ///    hold-taking hooks (jobs, evidence) never invert lock order with branch deletion.
-    /// 2. When a branch-metadata phase (`PublishHook::branch_metadata`) is present, or
-    ///    when publishing on a non-main branch (so deletion/retirement linearizes against
-    ///    branch commits), `BranchSet::metadata_publish_gate.read_arc()` is acquired and
-    ///    returned to be held across publication.
+    /// 2. Only when a branch-metadata phase (`PublishHook::branch_metadata`) is present is
+    ///    `BranchSet::metadata_publish_gate.read_arc()` acquired and returned to be held
+    ///    across publication, keeping ordinary `CommitGuard::committed` and preview
+    ///    callbacks outside the family-wide metadata gate.
     pub(crate) fn check_publish_gated(
         &self,
         opts: &crate::guard::WriteOptions,
@@ -6706,7 +6706,8 @@ impl Store {
             .before_publish
             .as_ref()
             .is_some_and(|h| h.has_branch_metadata());
-        if !has_branch_metadata && self.branching.ident.is_none() {
+        if !has_branch_metadata {
+            self.check_branch_writable()?;
             return Ok(None);
         }
         let gate = self
@@ -6714,9 +6715,7 @@ impl Store {
             .set()
             .map(|s| s.metadata_publish_gate.read_arc());
         self.check_branch_writable()?;
-        if let Some(hook) = &opts.before_publish
-            && has_branch_metadata
-        {
+        if let Some(hook) = &opts.before_publish {
             hook.run_branch_metadata()?;
         }
         opts.check()?;
@@ -6742,6 +6741,35 @@ impl Store {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         self.check_branch_writable()?;
         if p.is_empty() {
+            let _fence = self.branching.sidecar_fence.read();
+            self.check_branch_writable()?;
+            if self.prefixes_poisoned.load(Ordering::Acquire) {
+                return Err(Error::Poisoned);
+            }
+            return Ok(());
+        }
+        // Run user-supplied filter callbacks before taking `sidecar_fence` so a pausing
+        // filter cannot block branch deletion/retirement and any concurrent retirement is
+        // observed immediately under the fence below.
+        let filter = self.prefix_filter.lock().clone();
+        let filtered = match filter {
+            Some(f) => p.into_iter().filter(|(k, _)| f(k)).collect(),
+            None => p,
+        };
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
+        self.add_prefixes_inner(filtered, false)
+    }
+
+    /// Internal counterpart for compaction's generation switch, where liveness is already
+    /// held under `metadata_publish_gate` and `writer`.
+    pub(super) fn add_prefixes_already_fenced(&self, p: BTreeMap<String, String>) -> Result<()> {
+        crate::sparql::extensions::check_family(self.owner_dataset_id())?;
+        self.add_prefixes_inner(p, true)
+    }
+
+    fn add_prefixes_inner(&self, p: BTreeMap<String, String>, apply_filter: bool) -> Result<()> {
+        if p.is_empty() {
             if self.prefixes_poisoned.load(Ordering::Acquire) {
                 return Err(Error::Poisoned);
             }
@@ -6753,7 +6781,7 @@ impl Store {
             mut cur,
             next,
             skipped,
-        } = self.prepare_added_prefixes(&p)?;
+        } = self.prepare_added_prefixes_with_filter(&p, &BTreeSet::new(), apply_filter)?;
         if let Some(next) = next {
             self.save_prefixes(&next)?;
             *cur = next;
@@ -6777,7 +6805,20 @@ impl Store {
         p: &BTreeMap<String, String>,
         required: &BTreeSet<String>,
     ) -> Result<PreparedPrefixes<'_>> {
-        let filter = self.prefix_filter.lock().clone();
+        self.prepare_added_prefixes_with_filter(p, required, true)
+    }
+
+    fn prepare_added_prefixes_with_filter(
+        &self,
+        p: &BTreeMap<String, String>,
+        required: &BTreeSet<String>,
+        apply_filter: bool,
+    ) -> Result<PreparedPrefixes<'_>> {
+        let filter = if apply_filter {
+            self.prefix_filter.lock().clone()
+        } else {
+            None
+        };
         // Acquire `removed_prefixes` before `prefixes` (matching `set_prefix` and
         // `set_prefix_layer`) and retain both guards through admission and publication.
         let removed = self.removed_prefixes.lock();
@@ -6930,6 +6971,8 @@ impl Store {
         self.check_writable_role()?;
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         check_prefix(prefix, iri)?;
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
         let mut removed = self.removed_prefixes.lock();
         let mut cur = self.prefixes.lock();
         if self.prefixes_poisoned.load(Ordering::Acquire) {
@@ -6964,6 +7007,8 @@ impl Store {
     pub fn remove_prefix(&self, prefix: &str) -> Result<bool> {
         self.check_writable_role()?;
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
         let mut cur = self.prefixes.lock();
         if self.prefixes_poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
@@ -7015,6 +7060,8 @@ impl Store {
                 self.opts.max_prefixes
             )));
         }
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
         let mut cur_removed = self.removed_prefixes.lock();
         let mut cur = self.prefixes.lock();
         if self.prefixes_poisoned.load(Ordering::Acquire) {

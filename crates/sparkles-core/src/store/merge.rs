@@ -829,7 +829,8 @@ impl Store {
         // the refusal that the commit would meet.
         tgt.admit_managed_keys(plan.changes.keys().map(|k| &*k[0]))?;
         if preview {
-            let _publish_gate = tgt.check_publish_gated(&o.write)?;
+            let publish_gate = tgt.check_publish_gated(&o.write)?;
+            drop(publish_gate);
             o.progress.report(1.0, "previewed");
             return Ok(Step::Done(MergeOutcome::Merged(report)));
         }
