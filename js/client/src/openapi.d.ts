@@ -1757,6 +1757,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/health/primary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Role-aware readiness for primary datasets
+         * @description Answers `200` when at least one open dataset has role `primary`, else `503`.
+         */
+        get: operations["healthPrimary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/health/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Role-aware readiness for readable datasets
+         * @description Answers `200` when at least one primary or ready replica dataset can serve reads, else `503`.
+         */
+        get: operations["healthRead"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/health/replica": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Role-aware readiness for ready replica datasets
+         * @description Answers `200` when at least one replica dataset is ready within its lag and contact bounds, else `503`.
+         */
+        get: operations["healthReplica"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/history/{ds}": {
         parameters: {
             query?: never;
@@ -3669,6 +3729,238 @@ export interface paths {
         post?: never;
         /** Remove the dataset's query-time reasoning setting */
         delete: operations["clearQueryReasoning"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get replication status for a dataset
+         * @description Returns replication role, lineage, known followers or lag state for the dataset.
+         */
+        get: operations["getReplicationStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}/captures": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a consistent replication capture
+         * @description Creates a bounded snapshot capture lease for replica bootstrap or catch-up. Answers `429` with `Retry-After` when active captures reach the per-dataset limit.
+         */
+        post: operations["createReplicationCapture"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}/captures/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect an open replication capture */
+        get: operations["getReplicationCapture"];
+        put?: never;
+        post?: never;
+        /** Release a replication capture lease */
+        delete: operations["deleteReplicationCapture"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}/captures/{id}/files/{path}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download one piece of a captured file
+         * @description Downloads one piece of a file listed in the capture manifest, accompanied by an RFC 9530 `Content-Digest` SHA-256 header.
+         */
+        get: operations["downloadReplicationCapturePiece"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}/commits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Long-poll replication commit stream
+         * @description Streams RDF Patch replication envelopes after `after`. Long-polls up to `wait` seconds when caught up. Answers `409` on lineage mismatch or cursor ahead of head, and `410` when history is no longer retained.
+         */
+        get: operations["streamReplicationCommits"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}/demote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Demote a dataset so it refuses writes
+         * @description Stops any follower and sets the dataset's durable role to `demoted`.
+         */
+        post: operations["demoteDataset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}/follow": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Point a replica or demoted dataset at an upstream primary
+         * @description Configures or retargets a follower against an upstream primary URL. Refuses writable primaries with `409` and enforces the server's outbound URL policy with `403`.
+         */
+        post: operations["followPrimary"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Pause a replica follower */
+        post: operations["pauseReplica"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Promote a replica to a writable primary
+         * @description Stops and drains the follower, appends the previous identity to `lineage`, assigns a new dataset UUID and switches the role to `primary`.
+         */
+        post: operations["promoteReplica"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}/reseed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reseed a replica from a fresh verified capture
+         * @description Downloads a verified capture from the primary, replaces the dataset in place while preserving `.kept-*`, clears `diverged` and resumes following.
+         */
+        post: operations["reseedReplica"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resume a paused replica follower */
+        post: operations["resumeReplica"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/replication/{ds}/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get followed dataset settings snapshot
+         * @description Returns the primary's followed settings on `main` and their SHA-256 tag.
+         */
+        get: operations["getReplicationSettings"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -7279,6 +7571,50 @@ export interface components {
             cleared: number;
             serviceBytes?: number;
             serviceCleared?: number;
+        };
+        /** @description Commit metadata at the cut of a replication capture. */
+        CaptureCommitInfo: {
+            bulk: boolean;
+            deleted: number;
+            exact: boolean;
+            inserted: number;
+            kind: string;
+            quads: number;
+            seq: number;
+            timestamp: string;
+            unvalidated: boolean;
+        };
+        /** @description Dataset identity inside a replication capture manifest. */
+        CaptureDatasetInfo: {
+            id: string;
+            /** @enum {string} */
+            kind: "persistent" | "memory";
+            name: string;
+        };
+        /** @description One file listed in a replication capture manifest. */
+        CaptureFileEntry: {
+            /** @enum {string} */
+            kind: "immutable" | "append" | "meta";
+            path: string;
+            size: number;
+        };
+        /** @description Consistent snapshot capture manifest returned by `/$/replication/{ds}/captures`. */
+        CaptureManifest: {
+            captureKind: string;
+            commit: components["schemas"]["CaptureCommitInfo"];
+            cutRecordHash?: string | null;
+            cutStreamPos: number;
+            dataset: components["schemas"]["CaptureDatasetInfo"];
+            expires: string;
+            files: components["schemas"]["CaptureFileEntry"][];
+            format: number;
+            generation: string;
+            id: string;
+            indexFeatures?: string[];
+            indexFormat: number;
+            minimumReader: number;
+            pieceBytes: number;
+            requires?: string[];
         };
         /** @description The commits after `after`, oldest first, with their changes, and `next`. */
         ChangeFeed: {
@@ -14018,6 +14354,141 @@ export interface components {
             quads: number;
             totalMs?: number;
         };
+        /** @description Summary of an open capture lease on a primary dataset. */
+        ReplicationCaptureSummary: {
+            commit: number;
+            expires: string;
+            files: number;
+            id: string;
+        };
+        /** @description Result of demoting a dataset so it refuses writes. */
+        ReplicationDemoteResponse: {
+            dataset: string;
+            datasetId: string;
+            /** @enum {string} */
+            role: "demoted";
+        };
+        /** @description Upstream primary target and follower options for `POST /$/replication/{ds}/follow`. */
+        ReplicationFollowRequest: {
+            advertise?: boolean;
+            allowHttp?: boolean;
+            /** @enum {string} */
+            bulk?: "copy" | "stream";
+            dataset?: string;
+            maxContactAgeSeconds?: number;
+            maxLagCommits?: number;
+            maxLagSeconds?: number;
+            primary: string;
+            tlsCa?: string;
+            tlsCert?: string;
+            tlsKey?: string;
+            tokenFile?: string;
+        };
+        /** @description Result of pointing a dataset at an upstream primary. */
+        ReplicationFollowResponse: {
+            dataset: string;
+            primary: components["schemas"]["ReplicationPrimaryRef"];
+            /** @enum {string} */
+            role: "replica";
+        };
+        /** @description One known follower reported by a primary dataset. */
+        ReplicationFollowerInfo: {
+            address?: string | null;
+            applied: number;
+            appliedStreamPos: number;
+            lagCommits: number;
+            lastRecordHash?: string | null;
+            lastSeen: string;
+            name: string;
+        };
+        /** @description Previous dataset UUID and fork commit recorded on promotion. */
+        ReplicationForkedFrom: {
+            id: string;
+            seq: number;
+        };
+        /** @description Head commit summary in a replication status payload. */
+        ReplicationHeadInfo: {
+            kind: string;
+            quads: number;
+            seq: number;
+            timestamp: string;
+        };
+        /** @description One ancestor identity recorded when a replica is promoted to primary. */
+        ReplicationLineageEntry: {
+            end: number;
+            id: string;
+            promoted: string;
+        };
+        /** @description Reference to a replica's upstream primary server URL and dataset name. */
+        ReplicationPrimaryRef: {
+            dataset: string;
+            url: string;
+        };
+        /** @description Optional body for `POST /$/replication/{ds}/promote`. */
+        ReplicationPromoteRequest: {
+            /** @description Seconds to wait for the follower to catch up before promoting. */
+            catchUpSeconds?: number;
+        };
+        /** @description Result of promoting a replica to a writable primary. */
+        ReplicationPromoteResponse: {
+            dataset: string;
+            datasetId: string;
+            forkedFrom: components["schemas"]["ReplicationForkedFrom"];
+            lineage: components["schemas"]["ReplicationLineageEntry"][];
+            /** @enum {string} */
+            role: "primary";
+        };
+        /** @description Result of reseeding a replica from a fresh verified capture. */
+        ReplicationReseedResponse: {
+            dataset: string;
+            head: number;
+            /** @enum {string} */
+            state: "following";
+        };
+        /** @description Followed dataset settings snapshot and its SHA-256 tag. */
+        ReplicationSettingsPayload: {
+            files: {
+                [key: string]: string;
+            };
+            format: number;
+            prefixes: {
+                [key: string]: string;
+            };
+            removedPrefixes?: string[];
+            tag: string;
+        };
+        /** @description Result of pausing or resuming a replica follower. */
+        ReplicationStateResponse: {
+            dataset: string;
+            /** @enum {string} */
+            state: "paused" | "catching-up";
+        };
+        /** @description Replication role, lineage, follower or lag status for one dataset. */
+        ReplicationStatus: {
+            applied?: number;
+            authPolicyDigest?: string;
+            captures?: components["schemas"]["ReplicationCaptureSummary"][];
+            dataset: string;
+            datasetId?: string;
+            followers?: components["schemas"]["ReplicationFollowerInfo"][];
+            head?: components["schemas"]["ReplicationHeadInfo"];
+            holds?: string[];
+            lagCommits?: number | null;
+            lagMs?: number | null;
+            lastContactAgeMs?: number | null;
+            lastError?: string | null;
+            lineage?: components["schemas"]["ReplicationLineageEntry"][];
+            maxContactAgeMs?: number | null;
+            maxLagCommits?: number | null;
+            maxLagSeconds?: number | null;
+            primary?: components["schemas"]["ReplicationPrimaryRef"];
+            primaryHead?: number | null;
+            /** @enum {string} */
+            role: "primary" | "replica" | "demoted";
+            settingsTag?: string | null;
+            /** @enum {string} */
+            state?: "bootstrapping" | "catching-up" | "following" | "paused" | "disconnected" | "stalled" | "diverged";
+        };
         /** @description A backup repository with its settings, status and totals. */
         Repository: {
             allowHttp?: boolean;
@@ -14414,6 +14885,14 @@ export interface components {
         };
         Revoked: {
             revoked: number;
+        };
+        /** @description Role-aware readiness response for `/$/health/primary`, `/$/health/replica` and `/$/health/read`. */
+        RoleHealthResponse: {
+            datasets?: string[];
+            primaries?: string[];
+            replicas?: string[];
+            /** @enum {string} */
+            status: "ok" | "unavailable";
         };
         /** @description The next runs of a schedule. */
         SchedulePreview: {
@@ -16624,12 +17103,18 @@ export interface components {
         maxRowsProduced: number;
         /** @description A lower memory budget, in MiB. */
         memoryMb: number;
+        /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+        minCommit: number;
+        /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+        minCommitWait: number;
         /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
         name: string;
         /** @description The named graphs (SPARQL Protocol). */
         namedGraphUri: string[];
         /** @description Bypass the query result cache. */
         nocache: boolean;
+        /** @description The relative file path inside a replication capture, which may contain slashes. */
+        path: string;
         /** @description The backup policy. */
         policy: string;
         /** @description A hosted vocabulary namespace prefix. */
@@ -16654,6 +17139,12 @@ export interface components {
         repo: string;
         /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
         send: number;
+        /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+        sparklesDatasetId: string;
+        /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+        sparklesMinCommit: number;
+        /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+        sparklesMinCommitWait: number;
         /** @description A lower budget of the disk this query's spill files may reserve, in MiB. */
         spillMb: number;
         /** @description The id of the ingestion task. */
@@ -20933,6 +21424,96 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    healthPrimary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description At least one primary dataset is open. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleHealthResponse"];
+                };
+            };
+            /** @description No primary dataset is open. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleHealthResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    healthRead: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description At least one readable dataset is ready. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleHealthResponse"];
+                };
+            };
+            /** @description No readable dataset is ready. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleHealthResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    healthReplica: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description At least one replica dataset is ready. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleHealthResponse"];
+                };
+            };
+            /** @description No replica dataset is ready. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleHealthResponse"];
+                };
+            };
             default: components["responses"]["Error"];
         };
     };
@@ -27044,6 +27625,427 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getReplicationStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Replication status. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplicationStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createReplicationCapture: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Capture manifest. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CaptureManifest"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getReplicationCapture: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Capture manifest. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CaptureManifest"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteReplicationCapture: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Capture lease released. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    downloadReplicationCapturePiece: {
+        parameters: {
+            query?: {
+                /** @description Zero-based piece index. */
+                piece?: number;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description The relative file path inside a replication capture, which may contain slashes. */
+                path: components["parameters"]["path"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Raw bytes of the requested piece. */
+            200: {
+                headers: {
+                    /** @description RFC 9530 SHA-256 digest of the piece bytes. */
+                    "Content-Digest"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    streamReplicationCommits: {
+        parameters: {
+            query?: {
+                /** @description Last commit sequence applied by the follower. */
+                after?: number;
+                /** @description Long-poll wait in seconds (0 to 60). */
+                wait?: number;
+                /** @description Soft response byte budget. */
+                maxBytes?: number;
+                /** @description Stream bulk commit net changes instead of emitting BulkCopy. */
+                bulkChanges?: boolean;
+                /** @description Follower name recorded for bounded history holds. */
+                follower?: string;
+            };
+            header?: {
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
+                /** @description Follower's previous recordHash for observability. */
+                "Sparkles-Replication-Prev-Hash"?: string;
+            };
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description RDF Patch stream of replication envelopes (empty body when caught up). */
+            200: {
+                headers: {
+                    /** @description Primary dataset UUID. */
+                    "Sparkles-Dataset-Id"?: string;
+                    /** @description Primary head commit sequence. */
+                    "Sparkles-Head"?: number;
+                    /** @description Last stream position included in this response. */
+                    "Sparkles-Replication-Next"?: number;
+                    /** @description SHA-256 tag of followed settings. */
+                    "Sparkles-Settings-Tag"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/rdf-patch": string;
+                    "application/rdf-patch+binary": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            410: components["responses"]["Gone"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    demoteDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Demoted dataset status. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplicationDemoteResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    followPrimary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReplicationFollowRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated follower target. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplicationFollowResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    pauseReplica: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Follower paused. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplicationStateResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    promoteReplica: {
+        parameters: {
+            query?: {
+                /** @description Seconds to wait for replica catch-up before promoting (0 to 60). */
+                catchUp?: number;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ReplicationPromoteRequest"];
+            };
+        };
+        responses: {
+            /** @description Promoted dataset identity and lineage. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplicationPromoteResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    reseedReplica: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Reseeded head commit. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplicationReseedResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    resumeReplica: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Follower resumed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplicationStateResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getReplicationSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Followed settings payload. */
+            200: {
+                headers: {
+                    /** @description SHA-256 tag of followed settings. */
+                    "Sparkles-Settings-Tag"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplicationSettingsPayload"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     listRepositories: {
         parameters: {
             query?: never;
@@ -31371,6 +32373,10 @@ export interface operations {
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
                 /** @description Label the response `text/plain` so a browser shows it. */
                 "force-accept"?: string;
                 /** @description The graph IRI. `default` and `union` name the default graph and the union of the named graphs. */
@@ -31379,6 +32385,12 @@ export interface operations {
                 default?: components["parameters"]["gspDefault"];
             };
             header?: {
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
                 /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
                 "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
@@ -31573,6 +32585,10 @@ export interface operations {
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
                 /** @description Label the response `text/plain` so a browser shows it. */
                 "force-accept"?: string;
             };
@@ -31581,6 +32597,12 @@ export interface operations {
                 "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
                 /** @description `true` runs the write as a preview. */
                 "Sparkles-Dry-Run"?: components["parameters"]["dryRunHeader"];
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
             };
             path: {
                 /** @description The dataset name. */
@@ -32161,6 +33183,10 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -32169,6 +33195,12 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
                 /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
                 "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
@@ -32501,6 +33533,10 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -32509,6 +33545,12 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
                 /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
                 "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
@@ -32760,6 +33802,10 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -32768,6 +33814,12 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
                 /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
                 "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
@@ -32812,6 +33864,10 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -32820,6 +33876,12 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
                 /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
                 "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
@@ -33933,10 +34995,21 @@ export interface operations {
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
                 /** @description Label the response `text/plain` so a browser shows it. */
                 "force-accept"?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -34010,10 +35083,21 @@ export interface operations {
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
                 /** @description Label the response `text/plain` so a browser shows it. */
                 "force-accept"?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -34328,10 +35412,21 @@ export interface operations {
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
                 /** @description Label the response `text/plain` so a browser shows it. */
                 "force-accept"?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -34405,10 +35500,21 @@ export interface operations {
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
                 /** @description Label the response `text/plain` so a browser shows it. */
                 "force-accept"?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -34859,6 +35965,10 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -34867,6 +35977,12 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
                 /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
                 "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
@@ -35191,6 +36307,10 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
+                minCommit?: components["parameters"]["minCommit"];
+                /** @description Maximum seconds to wait for `minCommit` before returning 503. */
+                minCommitWait?: components["parameters"]["minCommitWait"];
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -35199,6 +36319,12 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
+                "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
+                /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
+                "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
+                /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
+                "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
                 /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
                 "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
