@@ -315,7 +315,7 @@ impl Model {
 /// The typing of the head: every pair the validations of its shape map discovered,
 /// with its value. It is exact for the head, and closed: the pairs any of its pairs
 /// reads are in it. Kept for schemas whose references follow arcs, so a write can
-/// propagate only the typings it changes ([`ShexGuard::propagated`]).
+/// propagate only the typings it changes ([`ShexEngine::propagated`]).
 struct HeadTyping {
     commit: u64,
     /// the generation whose ids it uses (a compaction renumbers terms)

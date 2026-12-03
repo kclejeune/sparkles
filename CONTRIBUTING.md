@@ -23,11 +23,14 @@ Because the workspace is large and Boxington manages the top-level `target` syml
 repository checks in conservative `rust-analyzer` defaults in
 [.vscode/settings.json](.vscode/settings.json) and [.zed/settings.json](.zed/settings.json):
 
-- `cargo.targetDir = true` keeps editor check artifacts out of the CLI build target.
 - `check.workspace = false` and `check.allTargets = false` restrict check-on-save to the
   active crate instead of running a full-workspace test-target check on every edit.
 - `files.excludeDirs` skips `.artifacts`, `target`, `vendor`, `ui/node_modules`,
   `js/node_modules` and `jvm/.gradle`.
+
+Leave `rust-analyzer.cargo.targetDir` unset rather than passing an explicit `--target-dir`
+inside Boxington's managed target, and route editor Cargo invocations through the matching
+Boxington shim when sharing compiler artifacts with terminal builds.
 
 The Python, FFI and Node binding crates (`crates/sparkles-py`, `crates/sparkles-ffi`,
 `crates/sparkles-node`) are separate Cargo workspaces; add their `Cargo.toml` paths to

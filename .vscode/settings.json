@@ -1,5 +1,4 @@
 {
-  "rust-analyzer.cargo.targetDir": true,
   "rust-analyzer.check.workspace": false,
   "rust-analyzer.check.allTargets": false,
   "rust-analyzer.files.excludeDirs": [

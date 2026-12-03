@@ -662,12 +662,12 @@ where
 }
 
 /// Read `<root>/validation.json` bytes, returning `Ok(None)` when absent.
-pub fn read_config_bytes(root: &Path) -> Result<Option<Vec<u8>>> {
+pub fn read_config_bytes(root: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let path = root.join(CONFIG_FILE);
     match std::fs::read(&path) {
         Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(e),
     }
 }
 

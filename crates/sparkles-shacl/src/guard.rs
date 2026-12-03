@@ -2295,4 +2295,15 @@ mod pending_tests {
         assert!(guard.inner.exact().is_none());
         assert_eq!(guard.inner.baseline().as_ref().unwrap().conforms, None);
     }
+
+    #[test]
+    fn read_config_preserves_io_error_type() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(CONFIG_FILE)).unwrap();
+        let err = read_config(dir.path()).unwrap_err();
+        let io = err
+            .downcast_ref::<std::io::Error>()
+            .expect("unreadable validation.json should preserve std::io::Error");
+        assert_ne!(io.kind(), std::io::ErrorKind::NotFound);
+    }
 }

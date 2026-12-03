@@ -2250,3 +2250,14 @@ fn composed_schema_file_is_bounded_before_parsing() {
     assert!(error.to_string().contains("schema text exceeds"));
     assert!(store.guard().is_none());
 }
+
+#[test]
+fn read_config_preserves_io_error_type() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(CONFIG_FILE)).unwrap();
+    let err = read_config(dir.path()).unwrap_err();
+    let io = err
+        .downcast_ref::<std::io::Error>()
+        .expect("unreadable validation.json should preserve std::io::Error");
+    assert_ne!(io.kind(), std::io::ErrorKind::NotFound);
+}
