@@ -762,6 +762,10 @@ pub(crate) struct Branching {
     pub retired: AtomicBool,
     /// the branch was deleted and its storage is being removed (no further sidecar writes)
     pub deleted: AtomicBool,
+    /// Serializes durable commit/switch points on this branch against branch deletion or
+    /// retirement's `branches.json` commit point. No user callback (`CommitGuard::committed`,
+    /// `CommitGuard::rekey`, `prefix_filter`, `PublishHook`, `progress`) may run while held.
+    pub publish_fence: Arc<parking_lot::RwLock<()>>,
     /// serializes derived sidecar publication against branch deletion or retirement
     pub sidecar_fence: parking_lot::RwLock<()>,
     pub set: SetRef,
@@ -4554,6 +4558,27 @@ impl Store {
         for id in &pruned {
             self.check_branch_writer(&set, *id)?;
         }
+        // Acquire the per-branch publish fence for the target branch and any pruned
+        // retired branches (in deterministic UUID order) so no durable commit or
+        // compaction CURRENT switch can interleave with the `branches.json` commit
+        // point. No user callback ever runs under `publish_fence`, so acquiring it
+        // under `holds.state` cannot invert lock order.
+        let mut fence_ids: Vec<uuid::Uuid> = Vec::with_capacity(1 + pruned.len());
+        fence_ids.push(e.id);
+        fence_ids.extend_from_slice(&pruned);
+        fence_ids.sort_unstable();
+        fence_ids.dedup();
+        let stores_to_fence: Vec<Arc<Store>> = {
+            let stores = set.stores.lock();
+            fence_ids
+                .iter()
+                .filter_map(|id| stores.get(id).cloned())
+                .collect()
+        };
+        let publish_fences: Vec<_> = stores_to_fence
+            .iter()
+            .map(|s| s.branching.publish_fence.write())
+            .collect();
         set.save(&next)?;
         *t = next;
         {
@@ -4563,9 +4588,10 @@ impl Store {
                 epochs.remove(id);
             }
         }
-        // Mark any open handles retired or deleted BEFORE releasing `metadata_publish_gate`
-        // and `set.table`, so any concurrent branch commit that acquires
-        // `metadata_publish_gate` after this commit point refuses publication immediately.
+        // Mark any open handles retired or deleted BEFORE releasing `publish_fence`,
+        // `metadata_publish_gate`, and `set.table`, so any concurrent branch commit or
+        // compaction switch that acquires `publish_fence` after this commit point
+        // refuses publication immediately.
         {
             let stores = set.stores.lock();
             if retire {
@@ -4590,6 +4616,7 @@ impl Store {
             writer.poisoned = true;
             writer.tap = None;
         }
+        drop(publish_fences);
         drop(t);
         drop(_publish_gate);
         drop(holds);
@@ -5853,8 +5880,12 @@ mod source_tests {
                 assert!(!branch_dir.exists());
             }
 
-            // (c) Persistent group-commit already enqueued in-flight: deletion waits for
-            // the enqueued fence to drain before removing storage, then rejects later writes.
+            // (c) Persistent group-commit racing with forced deletion:
+            // - (c1) An enqueued commit that has not yet reached `write_prefix` when the
+            //   tombstone commits must refuse cleanly (`no-such-branch`) without writing
+            //   after deletion's commit point.
+            // - (c2) A commit that has already synced its WAL (`group-synced`) must drain
+            //   and finish publication before dir removal, after which later writes fail.
             if persistent {
                 let info3 = main
                     .create_branch("grouped", &BranchOptions::default())
@@ -5867,7 +5898,7 @@ mod source_tests {
                     "group-enqueued-writer-held",
                     Some(Arc::new(move |_| {
                         let _ = enq_tx.send(());
-                        let _ = go_rx.lock().recv_timeout(Duration::from_secs(5));
+                        let _ = go_rx.lock().recv_timeout(Duration::from_secs(30));
                     })),
                 );
                 let g_writer = grouped.clone();
@@ -5879,19 +5910,32 @@ mod source_tests {
                     )
                 });
                 enq_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("grouped commit should pause after enqueue");
 
+                let (del_committed_tx, del_committed_rx) = mpsc::channel();
+                main.set_failpoint(
+                    "branch-delete-committed",
+                    Some(Arc::new(move |_| {
+                        let _ = del_committed_tx.send(());
+                    })),
+                );
                 let main_del3 = main.clone();
                 let del_thread3 =
                     std::thread::spawn(move || main_del3.delete_branch("grouped", true));
-                std::thread::sleep(Duration::from_millis(30));
+                del_committed_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("deletion should commit tombstone before unsynced group writes");
+                main.set_failpoint("branch-delete-committed", None);
                 go_tx.send(()).unwrap();
 
                 let g_res = g_thread.join().unwrap();
                 del_thread3.join().unwrap().unwrap();
                 grouped.set_failpoint("group-enqueued-writer-held", None);
-                g_res.expect("already-enqueued grouped commit must finish before dir removal");
+                let g_err = g_res.expect_err(
+                    "unsynced grouped commit resuming after tombstone must not publish",
+                );
+                assert_eq!(g_err.code(), "no-such-branch", "{g_err:?}");
                 let after_err = crate::sparql::update::update(
                     &grouped,
                     "INSERT DATA { <urn:after-group> <urn:p> \"nope\" }",
@@ -5905,6 +5949,50 @@ mod source_tests {
                     .join(BRANCHES_DIR)
                     .join(info3.id.to_string());
                 assert!(!branch_dir.exists());
+
+                // (c2) Already-synced grouped commit drains before dir removal.
+                let info4 = main
+                    .create_branch("grouped-synced", &BranchOptions::default())
+                    .unwrap();
+                let grouped4 = main.branch("grouped-synced").unwrap().shared().unwrap();
+                let (sync_tx, sync_rx) = mpsc::channel();
+                let (sgo_tx, sgo_rx) = mpsc::channel();
+                let sgo_rx = Mutex::new(sgo_rx);
+                grouped4.set_failpoint(
+                    "group-synced",
+                    Some(Arc::new(move |_| {
+                        let _ = sync_tx.send(());
+                        let _ = sgo_rx.lock().recv_timeout(Duration::from_secs(30));
+                    })),
+                );
+                let g4_writer = grouped4.clone();
+                let g4_thread = std::thread::spawn(move || {
+                    crate::sparql::update::update(
+                        &g4_writer,
+                        "INSERT DATA { <urn:grouped-synced> <urn:p> \"ok\" }",
+                        &Default::default(),
+                    )
+                });
+                sync_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("grouped commit should pause right after WAL sync");
+
+                let main_del4 = main.clone();
+                let del_thread4 =
+                    std::thread::spawn(move || main_del4.delete_branch("grouped-synced", true));
+                std::thread::sleep(Duration::from_millis(30));
+                sgo_tx.send(()).unwrap();
+
+                let g4_res = g4_thread.join().unwrap();
+                del_thread4.join().unwrap().unwrap();
+                grouped4.set_failpoint("group-synced", None);
+                g4_res.expect("already-synced grouped commit must finish before dir removal");
+                let branch_dir4 = dir
+                    .path()
+                    .join("db")
+                    .join(BRANCHES_DIR)
+                    .join(info4.id.to_string());
+                assert!(!branch_dir4.exists());
             }
         }
     }
@@ -6527,6 +6615,476 @@ mod source_tests {
             .expect_err("add_prefixes resuming after retirement must fail");
         assert_eq!(err.code(), "no-such-branch", "{err:?}");
         assert_eq!(std::fs::read(&prefixes2_path).unwrap(), prefixes2_before);
+    }
+
+    #[test]
+    fn txn_with_staged_prefix_filter_racing_with_force_delete_and_retire_never_publishes_after_commit_point()
+     {
+        use std::collections::BTreeMap;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let main = Arc::new(Store::open(&root, StoreOptions::default()).unwrap());
+        crate::sparql::update::update(
+            &main,
+            "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        // Case 1: forced deletion without children while WriteTxn with INSERT + staged prefix
+        // is blocked inside `prefix_filter`.
+        main.create_branch("dev", &BranchOptions::default())
+            .unwrap();
+        let dev = main.branch("dev").unwrap().shared().unwrap();
+        let (filter_entered_tx, filter_entered_rx) = mpsc::channel();
+        let (filter_go_tx, filter_go_rx) = mpsc::channel();
+        let filter_go_rx = Mutex::new(filter_go_rx);
+        dev.set_prefix_filter(Some(Arc::new(move |_| {
+            let _ = filter_entered_tx.send(());
+            let _ = filter_go_rx.lock().recv_timeout(Duration::from_secs(30));
+            true
+        })));
+
+        let dev_tx = dev.clone();
+        let writer_handle = std::thread::spawn(move || {
+            let mut txn = dev_tx
+                .try_write_with(crate::commit::CommitKind::Transaction, Default::default())
+                .unwrap();
+            let q = oxttl::NQuadsParser::new()
+                .for_slice(b"<urn:late> <urn:p> \"should-not-commit\" .")
+                .next()
+                .unwrap()
+                .unwrap();
+            let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+            txn.insert(ids).unwrap();
+            txn.stage_prefixes(BTreeMap::from([("late".into(), "urn:late:".into())]));
+            txn.commit()
+        });
+        filter_entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("staged-prefix filter should pause before publish");
+
+        let (del_committed_tx, del_committed_rx) = mpsc::channel();
+        main.set_failpoint(
+            "branch-delete-committed",
+            Some(Arc::new(move |_| {
+                let _ = del_committed_tx.send(());
+            })),
+        );
+        let main_del = main.clone();
+        let deleter = std::thread::spawn(move || main_del.delete_branch("dev", true));
+        del_committed_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("force-delete should commit tombstone while filter is paused");
+        main.set_failpoint("branch-delete-committed", None);
+
+        filter_go_tx.send(()).unwrap();
+        let tx_err = writer_handle
+            .join()
+            .unwrap()
+            .expect_err("transaction resuming after branch-delete-committed must not publish");
+        assert_eq!(tx_err.code(), "no-such-branch", "{tx_err:?}");
+        deleter.join().unwrap().unwrap();
+        assert!(main.branch("dev").is_err());
+
+        // Case 2: forced retirement with child (`reparent: true`) while WriteTxn is paused
+        // inside `prefix_filter`.
+        main.create_branch("parent", &BranchOptions::default())
+            .unwrap();
+        let parent = main.branch("parent").unwrap().shared().unwrap();
+        main.create_branch(
+            "child",
+            &BranchOptions {
+                from: "parent".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let head_before_retire = parent.head_commit().seq;
+
+        let (p_entered_tx, p_entered_rx) = mpsc::channel();
+        let (p_go_tx, p_go_rx) = mpsc::channel();
+        let p_go_rx = Mutex::new(p_go_rx);
+        parent.set_prefix_filter(Some(Arc::new(move |_| {
+            let _ = p_entered_tx.send(());
+            let _ = p_go_rx.lock().recv_timeout(Duration::from_secs(30));
+            true
+        })));
+
+        let parent_tx = parent.clone();
+        let parent_writer = std::thread::spawn(move || {
+            let mut txn = parent_tx
+                .try_write_with(crate::commit::CommitKind::Transaction, Default::default())
+                .unwrap();
+            let q = oxttl::NQuadsParser::new()
+                .for_slice(b"<urn:retired-late> <urn:p> \"nope\" .")
+                .next()
+                .unwrap()
+                .unwrap();
+            let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+            txn.insert(ids).unwrap();
+            txn.stage_prefixes(BTreeMap::from([("rlate".into(), "urn:rlate:".into())]));
+            txn.commit()
+        });
+        p_entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("parent staged-prefix filter should pause before publish");
+
+        let (ret_committed_tx, ret_committed_rx) = mpsc::channel();
+        main.set_failpoint(
+            "branch-delete-committed",
+            Some(Arc::new(move |_| {
+                let _ = ret_committed_tx.send(());
+            })),
+        );
+        let main_ret = main.clone();
+        let retirer = std::thread::spawn(move || {
+            main_ret.delete_branch_with(
+                "parent",
+                &branch::DeleteOptions {
+                    force: true,
+                    reparent: true,
+                    release_holds: false,
+                },
+            )
+        });
+        ret_committed_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("force-retire should commit table while filter is paused");
+        main.set_failpoint("branch-delete-committed", None);
+
+        p_go_tx.send(()).unwrap();
+        let ret_tx_err = parent_writer
+            .join()
+            .unwrap()
+            .expect_err("transaction resuming after forced retirement must not publish");
+        assert_eq!(ret_tx_err.code(), "no-such-branch", "{ret_tx_err:?}");
+        retirer.join().unwrap().unwrap();
+        assert_eq!(
+            parent.head_commit().seq,
+            head_before_retire,
+            "retired parent history must not advance after table transition"
+        );
+
+        // Case 3: `preview_merge` with an explicit `PublishHook::branch_metadata` hook
+        // must release `metadata_publish_gate` before invoking `progress`.
+        main.create_branch("src", &BranchOptions::default())
+            .unwrap();
+        main.create_branch("sib", &BranchOptions::default())
+            .unwrap();
+        let src = main.branch("src").unwrap().shared().unwrap();
+        crate::sparql::update::update(
+            &src,
+            "INSERT DATA { <urn:src> <urn:p> \"v\" }",
+            &Default::default(),
+        )
+        .unwrap();
+        let main_cb = main.clone();
+        let deleted = Arc::new(AtomicBool::new(false));
+        let deleted_cb = deleted.clone();
+        let mo = crate::branch::MergeOptions {
+            write: crate::guard::WriteOptions {
+                before_publish: Some(crate::guard::PublishHook::branch_metadata(|| Ok(()))),
+                ..Default::default()
+            },
+            progress: crate::task::Progress::new(move |_, msg| {
+                if msg == "previewed" && !deleted_cb.swap(true, Ordering::SeqCst) {
+                    main_cb.delete_branch("sib", true).unwrap();
+                }
+            }),
+            ..Default::default()
+        };
+        main.preview_merge("src", "main", &mo).unwrap();
+        assert!(deleted.load(Ordering::SeqCst));
+        assert!(main.branch("sib").is_err());
+    }
+
+    #[test]
+    fn compaction_rekey_callback_reading_source_holds_does_not_deadlock_with_sibling_delete() {
+        use crate::guard::{
+            Candidate, CommitGuard, GuardMode, GuardStatus, Severity, ValidationSummary,
+        };
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct RekeyHoldsGuard {
+            main: Arc<Store>,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            go_rx: Mutex<mpsc::Receiver<()>>,
+        }
+        impl CommitGuard for RekeyHoldsGuard {
+            fn check(&self, _: &Candidate<'_>) -> Result<ValidationSummary> {
+                Ok(ValidationSummary::empty(
+                    GuardStatus::Passed,
+                    GuardMode::Reject,
+                    Severity::Violation,
+                ))
+            }
+            fn rekey(&self, _: &Snapshot, _: &Snapshot) {
+                if let Some(tx) = self.entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.go_rx.lock().recv_timeout(Duration::from_secs(30));
+                let _ = self.main.source_holds().unwrap();
+            }
+            fn describe(&self) -> String {
+                "rekey-holds-guard".into()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = Arc::new(Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap());
+        crate::sparql::update::update(
+            &main,
+            "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+            &Default::default(),
+        )
+        .unwrap();
+        main.create_branch("dev", &BranchOptions::default())
+            .unwrap();
+        main.create_branch("sib", &BranchOptions::default())
+            .unwrap();
+        let dev = main.branch("dev").unwrap().shared().unwrap();
+        crate::sparql::update::update(
+            &dev,
+            "INSERT DATA { <urn:dev> <urn:p> \"v1\" }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        dev.set_guard(Some(Arc::new(RekeyHoldsGuard {
+            main: main.clone(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            go_rx: Mutex::new(go_rx),
+        })));
+
+        let dev_compact = dev.clone();
+        let compactor = std::thread::spawn(move || dev_compact.compact());
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("compaction should reach CommitGuard::rekey");
+
+        // Hold `metadata_publish_gate` briefly so we can prove `delete_branch("sib", true)`
+        // owns `holds.state` and is queued on `metadata_publish_gate.write()`, then release
+        // only our helper read guard while `rekey` calls `main.source_holds()`.
+        let set = main.owned_set().unwrap();
+        let helper_gate = set.metadata_publish_gate.read_arc();
+        let main_del = main.clone();
+        let deleter = std::thread::spawn(move || main_del.delete_branch("sib", true));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while main.family.holds.state.try_lock().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "deleter should acquire holds.state and queue on metadata_publish_gate"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Let `rekey` call `main.source_holds()` while `deleter` holds `holds.state` and
+        // is queued on `metadata_publish_gate.write()`, then drop our helper read guard.
+        // If `rekey` still held `metadata_publish_gate` or `sib`'s fence, both threads
+        // would deadlock here.
+        go_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        drop(helper_gate);
+
+        let (c_tx, c_rx) = mpsc::channel();
+        let (d_tx, d_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = c_tx.send(compactor.join());
+        });
+        std::thread::spawn(move || {
+            let _ = d_tx.send(deleter.join());
+        });
+
+        d_rx.recv_timeout(Duration::from_secs(30))
+            .expect("sibling deletion must not deadlock with compaction rekey")
+            .unwrap()
+            .unwrap();
+        c_rx.recv_timeout(Duration::from_secs(30))
+            .expect("compaction rekey must not deadlock with sibling deletion")
+            .unwrap()
+            .unwrap();
+        assert!(main.branch("sib").is_err());
+        assert!(main.branch("dev").is_ok());
+    }
+
+    #[test]
+    fn compaction_rayon_worker_progress_callback_force_delete_refuses_without_deadlock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = Arc::new(Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap());
+        crate::sparql::update::update(
+            &main,
+            "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+            &Default::default(),
+        )
+        .unwrap();
+        main.create_branch("dev", &BranchOptions::default())
+            .unwrap();
+        let dev = main.branch("dev").unwrap().shared().unwrap();
+        crate::sparql::update::update(
+            &dev,
+            "INSERT DATA { <urn:dev1> <urn:p> \"v1\" . <urn:dev2> <urn:p> \"v2\" . }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let main_cb = main.clone();
+        let delete_result: Arc<Mutex<Option<Result<()>>>> = Arc::new(Mutex::new(None));
+        let delete_result_cb = delete_result.clone();
+        let opts = super::compaction::CompactOptions {
+            threads: Some(1),
+            progress: Some(Arc::new(move |_| {
+                let mut slot = delete_result_cb.lock();
+                if slot.is_none() {
+                    *slot = Some(main_cb.delete_branch("dev", true));
+                }
+            })),
+            ..Default::default()
+        };
+
+        let dev_compact = dev.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(dev_compact.compact_with(&opts));
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("compaction with Rayon worker progress callback must not deadlock")
+            .unwrap();
+
+        let err = delete_result
+            .lock()
+            .take()
+            .expect("Rayon worker progress callback should have invoked delete_branch")
+            .expect_err("forced delete from compaction Rayon worker must return Conflict");
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+        assert!(main.branch("dev").is_ok());
+    }
+
+    #[test]
+    fn retired_branch_refuses_all_durable_replication_writes_and_generation_adoption() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let main = Arc::new(Store::open(&root, StoreOptions::default()).unwrap());
+        crate::sparql::update::update(
+            &main,
+            "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let p_info = main
+            .create_branch("parent", &BranchOptions::default())
+            .unwrap();
+        let parent = main.branch("parent").unwrap().shared().unwrap();
+        crate::sparql::update::update(
+            &parent,
+            "INSERT DATA { <urn:p1> <urn:p> \"v1\" }",
+            &Default::default(),
+        )
+        .unwrap();
+        // Compact so `parent` owns its own standalone generation for `replication_capture`.
+        parent.compact().unwrap();
+        parent
+            .set_role(crate::replication::Role::Replica {
+                primary: crate::replication::PrimaryRef {
+                    url: "http://127.0.0.1:3030".into(),
+                    dataset: "ds".into(),
+                },
+            })
+            .unwrap();
+        main.create_branch(
+            "child",
+            &BranchOptions {
+                from: "parent".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Build a valid staged capture copy for `parent`'s UUID before retirement.
+        let staged = tempfile::tempdir().unwrap();
+        let cap = parent.replication_capture("retire-cap").unwrap();
+        for f in &cap.files {
+            let out = staged.path().join(&f.path);
+            if let Some(p) = out.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            let mut buf = vec![0u8; f.len as usize];
+            if !buf.is_empty() {
+                let mut off = 0usize;
+                while off < buf.len() {
+                    let n = f.read_at(off as u64, &mut buf[off..]).unwrap();
+                    assert!(n > 0);
+                    off += n;
+                }
+            }
+            std::fs::write(&out, &buf).unwrap();
+        }
+        drop(cap);
+
+        let branch_dir = root.join(BRANCHES_DIR).join(p_info.id.to_string());
+        let rep_path = branch_dir.join("replication.json");
+        let current_path = branch_dir.join("CURRENT");
+
+        main.delete_branch_with(
+            "parent",
+            &branch::DeleteOptions {
+                force: true,
+                reparent: true,
+                release_holds: false,
+            },
+        )
+        .unwrap();
+
+        let rep_before = std::fs::read(&rep_path).unwrap();
+        let current_before = std::fs::read(&current_path).unwrap();
+
+        assert_eq!(
+            parent
+                .set_replication_settings_tag(Some("late".into()))
+                .unwrap_err()
+                .code(),
+            "no-such-branch"
+        );
+        assert_eq!(
+            parent
+                .note_canonical_record_hash(1, [7u8; 32], true)
+                .unwrap_err()
+                .code(),
+            "no-such-branch"
+        );
+        assert_eq!(
+            parent
+                .note_canonical_record_hash_for_epoch(1, [8u8; 32], true, parent.history_epoch())
+                .unwrap_err()
+                .code(),
+            "no-such-branch"
+        );
+        assert_eq!(
+            parent
+                .record_follower("f1", 1, 1, None, None, 60_000)
+                .unwrap_err()
+                .code(),
+            "no-such-branch"
+        );
+        assert_eq!(
+            parent.adopt_generation(staged.path()).unwrap_err().code(),
+            "no-such-branch"
+        );
+
+        assert_eq!(std::fs::read(&rep_path).unwrap(), rep_before);
+        assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
     }
 }
 

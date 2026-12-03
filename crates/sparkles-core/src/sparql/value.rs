@@ -1330,7 +1330,10 @@ fn order_lit_rank(v: &Value) -> u8 {
 /// Value-space strict weak preorder for `ORDER BY` without lexical/datatype tie-breaking
 /// on value-equal terms (e.g. `1` vs `1.0`, `"a"@EN` vs `"a"@en`, equal temporal instants,
 /// or equal durations). Used both by [`order_cmp`] and by composite literal (`cdt:List`,
-/// `cdt:Map`) element comparison so `ORDER BY` never reverses FILTER `<`.
+/// `cdt:Map`) element comparison so `ORDER BY` avoids premature lexical tie-breaking and
+/// agrees with FILTER `<` on compatible exact-value comparisons, while intentionally using
+/// exact numeric value order (rather than lossy IEEE-754 promotion) so `ORDER BY` remains
+/// a strict weak order even where mixed integer/double FILTER `<` comparisons cycle.
 pub(crate) fn order_value_cmp(a: Option<&Value>, b: Option<&Value>) -> Ordering {
     let (a, b) = match (a, b) {
         (None, None) => return Ordering::Equal,
@@ -2007,6 +2010,38 @@ mod tests {
                             xz, yz,
                             "equivalence substitution failed for {x:?}, {y:?}, {z:?}"
                         );
+                    }
+                }
+            }
+        }
+
+        // Mixed large-integer / double composite lists: FILTER `<` cycles due to IEEE-754
+        // promotion rounding 9007199254740993 to 9007199254740992e0 (A < B < C < A),
+        // whereas ORDER BY intentionally preserves exact mathematical numeric ordering
+        // (C < A < B) so sorting remains a strict weak order.
+        let a = lit("[9007199254740992, 3]", list_dt);
+        let b = lit("[9007199254740993, 1]", list_dt);
+        let c = lit("[9007199254740992e0, 2]", list_dt);
+        assert_eq!(compare(&a, &b), Ok(Some(Ordering::Less)));
+        assert_eq!(compare(&b, &c), Ok(Some(Ordering::Less)));
+        assert_eq!(compare(&c, &a), Ok(Some(Ordering::Less)));
+
+        assert_eq!(order_cmp(Some(&c), Some(&a)), Ordering::Less);
+        assert_eq!(order_cmp(Some(&a), Some(&b)), Ordering::Less);
+        assert_eq!(order_cmp(Some(&c), Some(&b)), Ordering::Less);
+        let mixed = [Some(a), Some(b), Some(c)];
+        for x in &mixed {
+            let kx = super::super::sortkey::SortKey::new(x.clone());
+            for y in &mixed {
+                let ky = super::super::sortkey::SortKey::new(y.clone());
+                let xy = order_cmp(x.as_ref(), y.as_ref());
+                assert_eq!(kx.cmp(&ky), xy);
+                assert_eq!(xy, order_cmp(y.as_ref(), x.as_ref()).reverse());
+                for z in &mixed {
+                    let yz = order_cmp(y.as_ref(), z.as_ref());
+                    let xz = order_cmp(x.as_ref(), z.as_ref());
+                    if xy == Ordering::Less && yz != Ordering::Greater {
+                        assert_eq!(xz, Ordering::Less);
                     }
                 }
             }

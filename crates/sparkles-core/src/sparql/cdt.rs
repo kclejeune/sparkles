@@ -4048,7 +4048,9 @@ fn elem_cmp(a: &Elem, b: &Elem) -> EvalResult<Ordering> {
 }
 
 /// Value-space element comparison for `ORDER BY` (nulls first, value-space order without
-/// per-element lexical tie-breaking so composite `ORDER BY` agrees with FILTER `<`).
+/// per-element lexical tie-breaking so composite `ORDER BY` agrees with FILTER `<` on
+/// compatible exact-value comparisons, while intentionally using exact numeric ordering
+/// rather than lossy IEEE-754 promotion so `ORDER BY` remains a strict weak order).
 fn elem_value_cmp(a: &Elem, b: &Elem) -> Ordering {
     match (a, b) {
         (Elem::Term(x), Elem::Term(y)) => {

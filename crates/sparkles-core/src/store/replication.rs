@@ -899,6 +899,8 @@ impl Store {
         hash: [u8; 32],
         persist: bool,
     ) -> Result<()> {
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
         let mut rep = self.replication.lock();
         rep.file.record_hashes.insert(seq, hex_encode(&hash));
         while rep.file.record_hashes.len() > crate::replication::MAX_RETAINED_RECORD_HASHES {
@@ -925,6 +927,8 @@ impl Store {
         persist: bool,
         expected: HistoryEpoch,
     ) -> Result<bool> {
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
         if !expected.is_stable() {
             return Ok(false);
         }
@@ -952,6 +956,8 @@ impl Store {
 
     /// Record the last applied followed settings tag in `replication.json`.
     pub fn set_replication_settings_tag(&self, tag: Option<String>) -> Result<()> {
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
         let mut rep = self.replication.lock();
         rep.file.settings_tag = tag;
         if let Some(root) = &self.root {
@@ -1020,6 +1026,8 @@ impl Store {
         address: Option<String>,
         hold_ttl_ms: u64,
     ) -> Result<()> {
+        let _fence = self.branching.sidecar_fence.read();
+        self.check_branch_writable()?;
         let now = self.now_ms();
         let expire_window = if hold_ttl_ms > 0 {
             hold_ttl_ms.min(i64::MAX as u64) as i64
@@ -1100,6 +1108,10 @@ impl Store {
     /// Initialize persisted follower holds on open with a configured hold TTL, evicting
     /// expired followers and enforcing [`MAX_FOLLOWER_RECORDS`] before history GC runs.
     pub fn refresh_follower_holds(&self, hold_ttl_ms: u64) {
+        let _fence = self.branching.sidecar_fence.read();
+        if self.check_branch_writable().is_err() {
+            return;
+        }
         let now = self.now_ms();
         let expire_window = if hold_ttl_ms > 0 {
             hold_ttl_ms.min(i64::MAX as u64) as i64
@@ -1741,6 +1753,7 @@ impl Store {
             }
         }
 
+        let publish_fence = self.lock_branch_publish_fence()?;
         if prepared.is_empty() {
             if !settings_updates.is_empty() {
                 let mut rep = self.replication.lock();
@@ -1870,6 +1883,7 @@ impl Store {
                     changes: Some(&p.ops),
                     change,
                     validated: false,
+                    release_fence: None,
                 }));
             }
             if let Err(e) = self.catalog.lock().sync() {
@@ -1921,9 +1935,11 @@ impl Store {
                     changes: Some(&p.ops),
                     change,
                     validated: false,
+                    release_fence: None,
                 }));
             }
         }
+        drop(publish_fence);
 
         // Update history's current generation end.
         if let Some(hist) = &self.history {
@@ -1951,6 +1967,7 @@ impl Store {
         cut_stream_pos: Option<u64>,
         cut_record_hash: Option<[u8; 32]>,
     ) -> Result<CommitInfo> {
+        self.check_branch_writable()?;
         let Some(root) = &self.root else {
             return Err(Error::unsupported(
                 "adopt_generation requires a persistent replica store",
@@ -2023,6 +2040,7 @@ impl Store {
                 .expect("uncancellable family entry"),
         );
         let mut w = self.writer.lock();
+        self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
         }
@@ -2068,6 +2086,11 @@ impl Store {
         let local_gen_no = max_gen + 1;
         let local_gen_name = commit::generation_name(local_gen_no);
         let local_gen_dir = root.join(&local_gen_name);
+
+        // Hold this branch's publish fence across directory installation and `CURRENT`
+        // switching so forced deletion/retirement linearizes atomically with the switch
+        // (and drop it before `self.history.lock()` and `collect_history` below).
+        let publish_fence = self.lock_branch_publish_fence()?;
 
         // Move staged generation directory into `<root>/gen-NNNN` and remap `commit.json`
         // to the local generation name (spec F10 §4.1, §4.3).
@@ -2507,6 +2530,7 @@ impl Store {
             },
         );
         self.disarm_switch(&mut w);
+        drop(publish_fence);
 
         w.head = adopted_head;
         w.next_bnode = w.next_bnode.max(replayed_next_bnode);
@@ -2627,6 +2651,7 @@ impl Store {
         }
         self.drain_group(&mut w, None)?;
         let _family = family;
+        let _publish_fence = self.lock_branch_publish_fence()?;
 
         if !self.role().is_replica() {
             return Err(Error::Conflict(format!(
@@ -2759,6 +2784,7 @@ impl Store {
         }
         self.drain_group(&mut w, None)?;
         let _family = family;
+        let _publish_fence = self.lock_branch_publish_fence()?;
 
         if !self.role().is_replica() {
             return Err(Error::Conflict(

@@ -6731,6 +6731,34 @@ impl Store {
     pub fn prefixes(&self) -> BTreeMap<String, String> {
         self.prefixes.lock().clone()
     }
+}
+
+pub(super) type BranchPublishFence = parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>;
+
+impl Store {
+    /// Acquire this branch's per-branch publish fence (a no-op `None` on `main` /
+    /// standalone stores) and verify the branch is still writable.
+    pub(super) fn lock_branch_publish_fence(&self) -> Result<Option<BranchPublishFence>> {
+        if self.branching.ident.is_none() {
+            return Ok(None);
+        }
+        let guard = self.branching.publish_fence.read_arc();
+        self.check_branch_writable()?;
+        Ok(Some(guard))
+    }
+
+    /// Evaluate `self.prefix_filter` for every candidate prefix key in `p` without
+    /// holding any store/branch locks, returning the set of rejected keys.
+    pub(super) fn evaluate_prefix_filter(&self, p: &BTreeMap<String, String>) -> BTreeSet<String> {
+        if p.is_empty() {
+            return BTreeSet::new();
+        }
+        let filter = self.prefix_filter.lock().clone();
+        match filter {
+            Some(f) => p.keys().filter(|k| !f(k)).cloned().collect(),
+            None => BTreeSet::new(),
+        }
+    }
 
     /// Add the prefixes of loaded data, keeping the ones already defined. A name that the
     /// runtime layer removes, or that the [prefix filter](Self::set_prefix_filter) keeps
@@ -6751,24 +6779,28 @@ impl Store {
         // Run user-supplied filter callbacks before taking `sidecar_fence` so a pausing
         // filter cannot block branch deletion/retirement and any concurrent retirement is
         // observed immediately under the fence below.
-        let filter = self.prefix_filter.lock().clone();
-        let filtered = match filter {
-            Some(f) => p.into_iter().filter(|(k, _)| f(k)).collect(),
-            None => p,
-        };
+        let rejected = self.evaluate_prefix_filter(&p);
         let _fence = self.branching.sidecar_fence.read();
         self.check_branch_writable()?;
-        self.add_prefixes_inner(filtered, false)
+        self.add_prefixes_inner(&p, &rejected)
     }
 
     /// Internal counterpart for compaction's generation switch, where liveness is already
-    /// held under `metadata_publish_gate` and `writer`.
-    pub(super) fn add_prefixes_already_fenced(&self, p: BTreeMap<String, String>) -> Result<()> {
+    /// held under `publish_fence` and `writer` and `prefix_filter` has been pre-evaluated.
+    pub(super) fn add_prefixes_already_fenced(
+        &self,
+        p: &BTreeMap<String, String>,
+        filter_rejected: &BTreeSet<String>,
+    ) -> Result<()> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
-        self.add_prefixes_inner(p, true)
+        self.add_prefixes_inner(p, filter_rejected)
     }
 
-    fn add_prefixes_inner(&self, p: BTreeMap<String, String>, apply_filter: bool) -> Result<()> {
+    fn add_prefixes_inner(
+        &self,
+        p: &BTreeMap<String, String>,
+        filter_rejected: &BTreeSet<String>,
+    ) -> Result<()> {
         if p.is_empty() {
             if self.prefixes_poisoned.load(Ordering::Acquire) {
                 return Err(Error::Poisoned);
@@ -6781,7 +6813,7 @@ impl Store {
             mut cur,
             next,
             skipped,
-        } = self.prepare_added_prefixes_with_filter(&p, &BTreeSet::new(), apply_filter)?;
+        } = self.prepare_added_prefixes_with_rejected(p, &BTreeSet::new(), filter_rejected)?;
         if let Some(next) = next {
             self.save_prefixes(&next)?;
             *cur = next;
@@ -6793,34 +6825,15 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn prepare_added_prefixes(
-        &self,
-        p: &BTreeMap<String, String>,
-    ) -> Result<PreparedPrefixes<'_>> {
-        self.prepare_added_prefixes_strict(p, &BTreeSet::new())
-    }
-
-    fn prepare_added_prefixes_strict(
+    pub(super) fn prepare_added_prefixes_with_rejected(
         &self,
         p: &BTreeMap<String, String>,
         required: &BTreeSet<String>,
+        filter_rejected: &BTreeSet<String>,
     ) -> Result<PreparedPrefixes<'_>> {
-        self.prepare_added_prefixes_with_filter(p, required, true)
-    }
-
-    fn prepare_added_prefixes_with_filter(
-        &self,
-        p: &BTreeMap<String, String>,
-        required: &BTreeSet<String>,
-        apply_filter: bool,
-    ) -> Result<PreparedPrefixes<'_>> {
-        let filter = if apply_filter {
-            self.prefix_filter.lock().clone()
-        } else {
-            None
-        };
         // Acquire `removed_prefixes` before `prefixes` (matching `set_prefix` and
         // `set_prefix_layer`) and retain both guards through admission and publication.
+        // User-supplied `prefix_filter` callbacks were evaluated outside all locks.
         let removed = self.removed_prefixes.lock();
         let cur = self.prefixes.lock();
         if self.prefixes_poisoned.load(Ordering::Acquire) {
@@ -6840,7 +6853,7 @@ impl Store {
                 }
                 continue;
             }
-            if removed.contains(k) || filter.as_ref().is_some_and(|f| !f(k)) {
+            if removed.contains(k) || filter_rejected.contains(k) {
                 if required {
                     return Err(Error::NotPermitted(format!(
                         "prefix {k} is removed or controlled by settings"
@@ -8540,10 +8553,16 @@ impl Store {
                 preview.map_err(SparqlLoadError::Store)?,
             ))));
         }
+        // Evaluate user-supplied `prefix_filter` before acquiring `metadata_publish_gate`
+        // or `publish_fence` so a blocking filter cannot stall branch deletion/retirement.
+        let mut combined_prefixes = meta.prefixes.clone();
+        combined_prefixes.extend(bulk.staged_prefixes);
+        let filter_rejected = self.evaluate_prefix_filter(&combined_prefixes);
         // the last check of the bulk commit, before anything of it becomes durable.
         // Hold the branch-metadata publish gate (when required by a branch-metadata hook)
-        // across `check_publish_gated` and generation publication so concurrent scratch
-        // revocations or renames linearize strictly before or after this commit.
+        // and the per-branch publish fence across generation publication so concurrent
+        // branch deletion, retirement, scratch revocations, or renames linearize strictly
+        // before or after this commit's durable switch point.
         self.failpoint("before-publish-gate");
         let publish_gate = match self.check_publish_gated(o) {
             Ok(gate) => gate,
@@ -8555,15 +8574,30 @@ impl Store {
                 return Err(SparqlLoadError::Store(e));
             }
         };
+        let liveness_fence = match self.lock_branch_publish_fence() {
+            Ok(fence) => fence,
+            Err(e) => {
+                drop(publish_gate);
+                drop(gen_);
+                if self.root.is_some() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                return Err(SparqlLoadError::Store(e));
+            }
+        };
         // Prepare any prefixes contributed by sources or `WriteTxn::stage_prefixes` ONLY
         // after generation build, validation guard, dry-run, quota, and `check_publish`
         // have succeeded, and stage them durably before `switch_generation`.
-        let mut combined_prefixes = meta.prefixes.clone();
-        combined_prefixes.extend(bulk.staged_prefixes);
         let mut prepared_prefixes = if !combined_prefixes.is_empty() {
-            match self.prepare_added_prefixes_strict(&combined_prefixes, &bulk.required_prefixes) {
+            match self.prepare_added_prefixes_with_rejected(
+                &combined_prefixes,
+                &bulk.required_prefixes,
+                &filter_rejected,
+            ) {
                 Ok(p) => Some(p),
                 Err(e) => {
+                    drop(liveness_fence);
+                    drop(publish_gate);
                     drop(gen_);
                     if self.root.is_some() {
                         let _ = std::fs::remove_dir_all(&dir);
@@ -8775,6 +8809,7 @@ impl Store {
             changes: None,
             change,
             validated: validation.is_some(),
+            release_fence: liveness_fence,
         }));
         // Release the branch-metadata publish gate before history collection or link
         // release so neither can acquire holds or table locks under `metadata_publish_gate`.
@@ -10367,6 +10402,11 @@ impl WriteTxn<'_> {
                 }
                 other => other?,
             };
+            let staged_prefixes = std::mem::take(&mut self.staged_prefixes);
+            // Evaluate user-supplied `prefix_filter` before acquiring `metadata_publish_gate`
+            // or `publish_fence` so a blocking filter cannot stall branch deletion/retirement
+            // and any concurrent deletion is observed immediately under the fence.
+            let filter_rejected = self.store.evaluate_prefix_filter(&staged_prefixes);
             // the last check, after the validation, right before publication. Hold the
             // branch-metadata publish gate (only when a branch-metadata hook is present)
             // across publication so a concurrent scratch revocation or rename linearizes
@@ -10374,17 +10414,26 @@ impl WriteTxn<'_> {
             // writer -> holds.publishing -> holds.state -> metadata_publish_gate -> table).
             self.store.failpoint("before-publish-gate");
             let _publish_gate = self.store.check_publish_gated(&self.opts)?;
-            let staged_prefixes = std::mem::take(&mut self.staged_prefixes);
             if staged_prefixes.is_empty() {
                 if self.guard.wal.is_none() {
-                    return self.publish_memory(validation, hook);
+                    let liveness_fence = self.store.lock_branch_publish_fence()?;
+                    return self.publish_memory(validation, hook, liveness_fence);
                 }
-                return self.publish_grouped(validation, grouped, sync, hook);
+                let liveness_fence = if !grouped {
+                    self.store.lock_branch_publish_fence()?
+                } else {
+                    None
+                };
+                return self.publish_grouped(validation, grouped, sync, hook, liveness_fence);
             }
             let store = self.store;
             let target_seq = self.guard.head.seq + 1;
-            let mut prep =
-                store.prepare_added_prefixes_strict(&staged_prefixes, &required_prefixes)?;
+            let liveness_fence = store.lock_branch_publish_fence()?;
+            let mut prep = store.prepare_added_prefixes_with_rejected(
+                &staged_prefixes,
+                &required_prefixes,
+                &filter_rejected,
+            )?;
             if let Some(next) = prep.next.take() {
                 prep.arm_staged_fence(store);
                 if let Err(e) = store.stage_prefixes_for_commit(target_seq, None, &next) {
@@ -10396,9 +10445,9 @@ impl WriteTxn<'_> {
                     return Err(e);
                 }
                 let res = if self.guard.wal.is_none() {
-                    self.publish_memory(validation, hook)
+                    self.publish_memory(validation, hook, liveness_fence)
                 } else {
-                    self.publish_grouped(validation, grouped, sync, hook)
+                    self.publish_grouped(validation, grouped, sync, hook, liveness_fence)
                 };
                 match res {
                     Ok(receipt) => {
@@ -10430,9 +10479,9 @@ impl WriteTxn<'_> {
             drop(prep);
             store.warn_skipped_prefixes(skipped);
             if self.guard.wal.is_none() {
-                return self.publish_memory(validation, hook);
+                return self.publish_memory(validation, hook, liveness_fence);
             }
-            return self.publish_grouped(validation, grouped, sync, hook);
+            return self.publish_grouped(validation, grouped, sync, hook, liveness_fence);
         }
         // Build the new generation from this transaction's view (base + uncommitted delta)
         // plus the bulk quads; switching CURRENT is the atomic commit point, so the
@@ -10522,6 +10571,7 @@ impl WriteTxn<'_> {
         &mut self,
         validation: Option<Arc<crate::guard::ValidationSummary>>,
         hook: Option<crate::guard::CommitHook<'_>>,
+        liveness_fence: Option<BranchPublishFence>,
     ) -> Result<(Receipt, Arc<Snapshot>)> {
         let gen_ = &self.base.generation;
         let message = match &self.opts.message {
@@ -10593,6 +10643,7 @@ impl WriteTxn<'_> {
             changes: Some(&self.log),
             change,
             validated: validation.is_some(),
+            release_fence: liveness_fence,
         }));
         if let Some((_, state)) = control {
             self.store.control.store(Some(Arc::new(state)));

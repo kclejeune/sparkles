@@ -704,8 +704,17 @@ impl WriteTxn<'_> {
             && state.get(control::ORIGIN_KEY).is_none();
         let staged_prefixes = std::mem::take(&mut self.staged_prefixes);
         let store = self.store;
+        // Evaluate user-supplied `prefix_filter` before acquiring `publish_fence` so a
+        // blocking filter cannot stall branch deletion and any concurrent deletion is
+        // observed immediately under the fence.
+        let filter_rejected = store.evaluate_prefix_filter(&staged_prefixes);
+        let _liveness = store.lock_branch_publish_fence()?;
         let mut prep = if !staged_prefixes.is_empty() {
-            Some(store.prepare_added_prefixes(&staged_prefixes)?)
+            Some(store.prepare_added_prefixes_with_rejected(
+                &staged_prefixes,
+                &BTreeSet::new(),
+                &filter_rejected,
+            )?)
         } else {
             None
         };

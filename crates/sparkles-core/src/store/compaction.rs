@@ -606,6 +606,29 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// RAII registration of an active compaction on the current thread so same-thread or
+/// worker-thread callbacks (including Rayon build workers) cannot self-deadlock by
+/// force-deleting the branch being compacted.
+struct ActiveCompactionGuard(uuid::Uuid);
+
+impl ActiveCompactionGuard {
+    fn enter(id: uuid::Uuid) -> Self {
+        ACTIVE_COMPACTIONS.with(|active| active.borrow_mut().push(id));
+        Self(id)
+    }
+}
+
+impl Drop for ActiveCompactionGuard {
+    fn drop(&mut self) {
+        ACTIVE_COMPACTIONS.with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(pos) = active.iter().rposition(|id| *id == self.0) {
+                active.remove(pos);
+            }
+        });
+    }
+}
+
 /// Whether the current thread is actively executing a compaction on `store`.
 pub(super) fn owns_compaction(store: &Store) -> bool {
     let id = store.dataset_id();
@@ -616,7 +639,7 @@ pub(super) fn owns_compaction(store: &Store) -> bool {
 /// quota's exclusion and the new generation's directory.
 struct Run<'a> {
     store: &'a Store,
-    id: uuid::Uuid,
+    _caller_guard: ActiveCompactionGuard,
     dir: Option<PathBuf>,
     published: bool,
     started: bool,
@@ -644,12 +667,6 @@ impl Drop for Run<'_> {
         if self.dir.is_some() {
             s.quota.exclude(s.dataset_id(), None);
         }
-        ACTIVE_COMPACTIONS.with(|active| {
-            let mut active = active.borrow_mut();
-            if let Some(pos) = active.iter().rposition(|id| *id == self.id) {
-                active.remove(pos);
-            }
-        });
         s.compaction.running.store(false, Ordering::Release);
     }
 }
@@ -1109,15 +1126,26 @@ impl Store {
             ));
         }
         let id = self.dataset_id();
-        ACTIVE_COMPACTIONS.with(|active| active.borrow_mut().push(id));
         let mut run = Run {
             store: self,
-            id,
+            _caller_guard: ActiveCompactionGuard::enter(id),
             dir: None,
             published: false,
             started: false,
             active: Arc::new(AtomicBool::new(true)),
         };
+        // Wrap any user progress callback so invocations from Rayon build-pool workers
+        // or helper threads also carry the active-compaction registration.
+        let wrapped_opts = o.progress.as_ref().map(|p| {
+            let p = p.clone();
+            let mut cloned = o.clone();
+            cloned.progress = Some(Arc::new(move |msg: &str| {
+                let _guard = ActiveCompactionGuard::enter(id);
+                p(msg);
+            }));
+            cloned
+        });
+        let o = wrapped_opts.as_ref().unwrap_or(o);
         let cancelled = || o.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
         // start: the snapshot to build, with the tap on from its commit
         let (snap0, base, base_configuration, next_bnode, name, dir, tmp) = {
@@ -1414,15 +1442,16 @@ impl Store {
                 }
             }
         }
-        // Serialize the final liveness check and the entire durable (`CURRENT`) + in-memory
-        // snapshot switch against branch deletion/retirement under `metadata_publish_gate`
-        // (global lock order: `writer -> holds.publishing -> holds.state ->
-        // metadata_publish_gate -> table`). Release before `vectors_switched` and history
-        // collection below so neither acquires table or hold locks under the gate.
-        let switch_gate = if self.branching.ident.is_some() {
-            self.branching
-                .set()
-                .map(|s| s.metadata_publish_gate.read_arc())
+        // Evaluate user-supplied `prefix_filter` before acquiring `publish_fence` so no
+        // user callback ever executes under the switch fence.
+        let prefix_rejected = self.evaluate_prefix_filter(&meta.prefixes);
+        // Serialize the final liveness check and the durable (`CURRENT`) + in-memory
+        // snapshot switch against branch deletion/retirement under this branch's
+        // per-branch `publish_fence`. `Publication::Switch` releases the fence right
+        // after `self.current.store` and before `CommitGuard::rekey`, `vectors_switched`,
+        // and history collection so neither callbacks nor hold/table locks run under it.
+        let switch_fence = if self.branching.ident.is_some() {
+            Some(self.branching.publish_fence.read_arc())
         } else {
             None
         };
@@ -1462,7 +1491,7 @@ impl Store {
         }
         w.tap = None;
         run.published = true;
-        if let Err(e) = self.add_prefixes_already_fenced(meta.prefixes.clone()) {
+        if let Err(e) = self.add_prefixes_already_fenced(&meta.prefixes, &prefix_rejected) {
             w.poisoned = true;
             return Err(e);
         }
@@ -1487,10 +1516,10 @@ impl Store {
         self.publish_committed(Publication::Switch {
             previous: &view,
             snapshot: Arc::new(new_snap),
+            release_fence: switch_fence,
         });
         // the switch is published: the writer that `switch_generation` armed is usable
         self.disarm_switch(&mut w);
-        drop(switch_gate);
         self.vectors_switched(&view);
         self.compaction.rebased(base.seq, cu.oldest_ms);
         self.compaction

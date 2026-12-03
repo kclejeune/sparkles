@@ -347,7 +347,10 @@ impl Coordinator {
         loop {
             match ticket.0.load(Ordering::Acquire) {
                 1 => return Ok(()),
-                2 => return Err(Error::Poisoned),
+                2 => {
+                    store.check_branch_writable()?;
+                    return Err(Error::Poisoned);
+                }
                 _ => {}
             }
             store.failpoint("group-wait-observed");
@@ -501,7 +504,7 @@ impl Coordinator {
             });
             batch
         };
-        self.drive_sealed(store, batch, None)
+        self.drive_sealed(store, batch, None, None)
     }
 
     /// Write, synchronize and publish an already-sealed prefix (`s.syncing`).
@@ -515,6 +518,7 @@ impl Coordinator {
         store: &Store,
         mut batch: Vec<Pending>,
         solo_sync: Option<&mut Option<(SyncPath, Duration)>>,
+        mut solo_liveness: Option<BranchPublishFence>,
     ) -> Result<bool> {
         let grouped = batch[0].grouped;
         let has_control = batch.iter().any(|p| p.control.is_some());
@@ -536,7 +540,12 @@ impl Coordinator {
         let synced = if injected {
             Err(std::io::Error::from_raw_os_error(5).into())
         } else {
-            store.write_prefix(&batch, &mut self.vocab.lock(), solo_sync)
+            store.write_prefix(
+                &batch,
+                &mut self.vocab.lock(),
+                solo_sync,
+                solo_liveness.is_some(),
+            )
         };
         if grouped {
             store
@@ -565,6 +574,11 @@ impl Coordinator {
             // ticket before parking is woken, and an old waiter never leads an unrelated
             // prefix.
             Ok(_) => {
+                // Every commit in this batch is now durable on disk. Release any solo
+                // per-branch publish fence BEFORE waiting on an earlier publishing
+                // prefix or invoking `CommitGuard::committed` so callbacks acquiring
+                // family hold locks cannot invert against branch deletion.
+                drop(solo_liveness.take());
                 if has_control {
                     store.failpoint("control-commit-synced");
                 }
@@ -636,6 +650,7 @@ impl Coordinator {
                 leader.complete = true;
                 self.changed.notify_all();
                 if grouped {
+                    store.check_branch_writable()?;
                     Err(Error::Poisoned)
                 } else {
                     Err(e)
@@ -703,8 +718,19 @@ impl Store {
         batch: &[Pending],
         worker: &mut crate::vocab::LazySync,
         mut solo_sync: Option<&mut Option<(SyncPath, Duration)>>,
+        already_fenced: bool,
     ) -> Result<bool> {
         let (first, last) = (&batch[0], batch.last().expect("nonempty sealed prefix"));
+        // Grouped commits do not hold `publish_fence` while queued (which could cycle
+        // through `s.publishing -> CommitGuard::committed -> holds.state`). Acquire the
+        // per-branch publish fence once here around the durable WAL/vocab/annotation
+        // write so deletion/retirement linearizes atomically with durability, while solo
+        // commits already carry their fence in `drive_sealed`.
+        let _liveness = if !already_fenced {
+            self.lock_branch_publish_fence()?
+        } else {
+            None
+        };
         // the annotation records of the prefix's commits, in commit order
         let anns: Vec<&crate::annotations::Queued> =
             batch.iter().filter_map(|p| p.ann.as_ref()).collect();
@@ -899,6 +925,7 @@ impl Store {
             changes: Some(&p.changes),
             change,
             validated: p.validation.is_some(),
+            release_fence: None,
         }));
         // The control state becomes visible strictly after the snapshot (spec C26 §7.1).
         if let Some(state) = p.control.take() {
@@ -923,6 +950,7 @@ impl WriteTxn<'_> {
         grouped: bool,
         sync: &mut Option<(SyncPath, Duration)>,
         hook: Option<crate::guard::CommitHook<'_>>,
+        liveness_fence: Option<BranchPublishFence>,
     ) -> Result<(Receipt, Arc<Snapshot>)> {
         let store = self.store;
         let group = store
@@ -1177,7 +1205,7 @@ impl WriteTxn<'_> {
                 w,
                 committed: c,
             };
-            group.drive_sealed(store, batch, Some(sync))?;
+            group.drive_sealed(store, batch, Some(sync), liveness_fence)?;
             drop(solo_head);
             debug_assert_eq!(w.head.seq, c.seq);
             if arm_control {
@@ -1199,7 +1227,7 @@ impl WriteTxn<'_> {
             };
             drop(self.guard.0.take());
             let queued = std::time::Instant::now();
-            group.drive_sealed(store, batch, None)?;
+            group.drive_sealed(store, batch, None, liveness_fence)?;
             store.commit_stats.waited(queued.elapsed());
         } else {
             w.head = c;
@@ -5172,7 +5200,7 @@ mod tests {
             txn.insert(ids).unwrap();
             let mut sync = None;
             let err = txn
-                .publish_grouped(None, group_commit, &mut sync, None)
+                .publish_grouped(None, group_commit, &mut sync, None, None)
                 .map(|(r, _)| r);
             drop(txn);
             assert!(
