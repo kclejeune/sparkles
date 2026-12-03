@@ -1042,9 +1042,38 @@ fn hex(b: &[u8]) -> String {
 
 // ------------------------------------------------------------------- installed files
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            modified: meta.modified()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        })
+    }
+}
+
+fn file_stamp(path: &Path) -> std::io::Result<FileStamp> {
+    FileStamp::from_metadata(&std::fs::metadata(path)?)
+}
+
 struct CachedDict {
     path: PathBuf,
-    modified: std::time::SystemTime,
+    stamp: FileStamp,
     dict: Arc<Dictionary>,
     wrapper: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -1086,10 +1115,15 @@ fn cache_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn detach_path(loaded: &mut Vec<CachedDict>, key: &Path, detached: &mut Vec<CachedDict>) {
+fn detach_matching(
+    loaded: &mut Vec<CachedDict>,
+    key: &Path,
+    mut should_detach: impl FnMut(&CachedDict) -> bool,
+    detached: &mut Vec<CachedDict>,
+) {
     let mut i = 0;
     while i < loaded.len() {
-        if loaded[i].path == key {
+        if loaded[i].path == key && should_detach(&loaded[i]) {
             detached.reserve(1);
             detached.push(loaded.swap_remove(i));
         } else {
@@ -1098,30 +1132,75 @@ fn detach_path(loaded: &mut Vec<CachedDict>, key: &Path, detached: &mut Vec<Cach
     }
 }
 
+fn is_superseded_by_install(
+    entry: &CachedDict,
+    installed_sha256: &str,
+    installed_stamp: Option<FileStamp>,
+    disk_stamp: Option<FileStamp>,
+) -> bool {
+    match (installed_stamp, disk_stamp) {
+        (Some(installed), Some(disk)) if disk == installed => {
+            entry.stamp != installed || entry.dict.sha256 != installed_sha256
+        }
+        (_, Some(disk)) => entry.stamp != disk,
+        _ => true,
+    }
+}
+
+fn retire_superseded_after_install(
+    path: &Path,
+    installed_sha256: &str,
+    installed_stamp: Option<FileStamp>,
+) {
+    let key = cache_key(path);
+    let mut detached = Vec::new();
+    {
+        let mut loaded = LOADED.lock().unwrap();
+        let disk_stamp = file_stamp(path).ok();
+        detach_matching(
+            &mut loaded,
+            &key,
+            |entry| is_superseded_by_install(entry, installed_sha256, installed_stamp, disk_stamp),
+            &mut detached,
+        );
+    }
+    drop(detached);
+}
+
 fn load_entry<T, F>(name: &str, extract: F) -> Result<T>
 where
-    F: FnOnce(&mut CachedDict) -> T,
+    F: FnOnce(&CachedDict) -> T,
 {
     let path = path_of(name);
-    let modified = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .map_err(|_| {
-            bad(format!(
-                "{name} needs its dictionary at {}; install it with `sparkles text-dict`",
-                path.display()
-            ))
-        })?;
+    let stamp = file_stamp(&path).map_err(|_| {
+        bad(format!(
+            "{name} needs its dictionary at {}; install it with `sparkles text-dict`",
+            path.display()
+        ))
+    })?;
     let key = cache_key(&path);
     let mut detached = Vec::new();
     let result = {
         let mut loaded = LOADED.lock().unwrap();
-        if let Some(entry) = loaded
-            .iter_mut()
-            .find(|e| e.path == key && e.modified == modified)
+        if let Some(entry) = loaded.iter().find(|e| e.path == key && e.stamp == stamp) {
+            return Ok(extract(entry));
+        }
+        let mut file =
+            std::fs::File::open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+        let actual_stamp = file
+            .metadata()
+            .and_then(|m| FileStamp::from_metadata(&m))
+            .map_err(|e| bad(format!("{}: {e}", path.display())))?;
+        if actual_stamp != stamp
+            && let Some(entry) = loaded
+                .iter()
+                .find(|e| e.path == key && e.stamp == actual_stamp)
         {
             return Ok(extract(entry));
         }
-        let bytes = std::fs::read(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)
+            .map_err(|e| bad(format!("{}: {e}", path.display())))?;
         let dict = Arc::new(Dictionary::from_bytes(&bytes)?);
         if Some(dict.layout) != Layout::of(name) {
             return Err(bad(format!(
@@ -1129,14 +1208,14 @@ where
                 path.display()
             )));
         }
-        detach_path(&mut loaded, &key, &mut detached);
+        detach_matching(&mut loaded, &key, |_| true, &mut detached);
         loaded.push(CachedDict {
             path: key,
-            modified,
+            stamp: actual_stamp,
             dict,
             wrapper: None,
         });
-        extract(loaded.last_mut().expect("just pushed"))
+        extract(loaded.last().expect("just pushed"))
     };
     drop(detached);
     Ok(result)
@@ -1147,6 +1226,11 @@ pub fn load(name: &str) -> Result<Arc<Dictionary>> {
     load_entry(name, |entry| entry.dict.clone())
 }
 
+enum WrapperLookup<T> {
+    Hit(Arc<T>),
+    Build(PathBuf, Arc<Dictionary>),
+}
+
 /// Loads the installed dictionary and caches a caller-provided wrapper on the same
 /// per-path cache entry so replacing the dictionary detaches both together.
 #[doc(hidden)]
@@ -1154,20 +1238,44 @@ pub fn load_with_wrapper<T: Send + Sync + 'static>(
     name: &str,
     wrap: impl FnOnce(Arc<Dictionary>) -> Arc<T>,
 ) -> Result<Arc<T>> {
-    let mut replaced_wrapper: Option<Arc<dyn Any + Send + Sync>> = None;
-    let result = load_entry(name, |entry| {
+    let lookup = load_entry(name, |entry| {
         if let Some(existing) = entry.wrapper.as_ref()
             && existing.as_ref().is::<T>()
             && let Ok(typed) = Arc::downcast::<T>(existing.clone())
         {
-            return typed;
+            WrapperLookup::Hit(typed)
+        } else {
+            WrapperLookup::Build(entry.path.clone(), entry.dict.clone())
         }
-        let wrapped = wrap(entry.dict.clone());
-        replaced_wrapper = entry.wrapper.replace(wrapped.clone());
-        wrapped
-    });
-    drop(replaced_wrapper);
-    result
+    })?;
+    let (key, dict) = match lookup {
+        WrapperLookup::Hit(typed) => return Ok(typed),
+        WrapperLookup::Build(key, dict) => (key, dict),
+    };
+    let wrapped = wrap(dict.clone());
+    let mut unused: Option<Arc<dyn Any + Send + Sync>> = None;
+    let result = {
+        let mut loaded = LOADED.lock().unwrap();
+        if let Some(entry) = loaded
+            .iter_mut()
+            .find(|e| e.path == key && Arc::ptr_eq(&e.dict, &dict))
+        {
+            if let Some(existing) = entry.wrapper.as_ref()
+                && existing.as_ref().is::<T>()
+                && let Ok(typed) = Arc::downcast::<T>(existing.clone())
+            {
+                unused = Some(wrapped);
+                typed
+            } else {
+                unused = entry.wrapper.replace(wrapped.clone());
+                wrapped
+            }
+        } else {
+            wrapped
+        }
+    };
+    drop(unused);
+    Ok(result)
 }
 
 /// Writes a compiled dictionary as an analyzer's installed one, replacing any, and
@@ -1194,15 +1302,14 @@ pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
     let mut tmp = builder.tempfile_in(parent)?;
     std::io::Write::write_all(&mut tmp, bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(&path).map_err(|e| Error::from(e.error))?;
+    let persisted = tmp.persist(&path).map_err(|e| Error::from(e.error))?;
+    let installed_stamp = persisted
+        .metadata()
+        .and_then(|m| FileStamp::from_metadata(&m))
+        .ok();
+    drop(persisted);
     sync_dir(parent)?;
-    let key = cache_key(&path);
-    let mut detached = Vec::new();
-    {
-        let mut loaded = LOADED.lock().unwrap();
-        detach_path(&mut loaded, &key, &mut detached);
-    }
-    drop(detached);
+    retire_superseded_after_install(&path, &d.sha256, installed_stamp);
     Ok(d.sha256)
 }
 
@@ -1571,5 +1678,218 @@ pub(crate) mod tests {
         let loaded = load("zh-dict").unwrap();
         assert_eq!(loaded.sha256, sha);
         assert_eq!(loaded.words(), 5);
+    }
+
+    static TEST_DIR_LOCK: Mutex<()> = Mutex::new(());
+
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            set_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn wrapper_constructor_runs_outside_cache_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _turn = TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = DirGuard(dir());
+        let tmp = tempfile::tempdir().unwrap();
+        set_dir(tmp.path().join("dicts"));
+
+        let src = tmp.path().join("dict.txt");
+        std::fs::write(&src, "研究 100\n生命 100\n").unwrap();
+        let v1 = compile(&src, Layout::Frequency).unwrap();
+        std::fs::write(&src, "研究 200\n起源 100\n").unwrap();
+        let v2 = compile(&src, Layout::Frequency).unwrap();
+        let sha_v1 = install("zh-dict", &v1).unwrap();
+
+        // A panic in the wrapper constructor must not poison LOADED.
+        let panicked = std::panic::catch_unwind(|| {
+            load_with_wrapper::<()>("zh-dict", |_| panic!("test wrapper constructor"))
+        });
+        assert!(panicked.is_err());
+
+        let plain = load("zh-dict").unwrap();
+        assert_eq!(plain.sha256, sha_v1);
+
+        // Re-entering load_with_wrapper from inside the constructor must not deadlock,
+        // must reuse the winning wrapper, and must drop the unused wrapper outside LOADED.
+        struct ReentrantWrapper {
+            inner: Arc<Dictionary>,
+            drop_reentered: Option<Arc<AtomicBool>>,
+        }
+        impl Drop for ReentrantWrapper {
+            fn drop(&mut self) {
+                if let Some(flag) = &self.drop_reentered {
+                    let loaded = load("zh-dict").unwrap();
+                    assert!(!loaded.sha256.is_empty());
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let loser_dropped_outside_lock = Arc::new(AtomicBool::new(false));
+        let loser_flag = loser_dropped_outside_lock.clone();
+        let mut inner_winner: Option<Arc<ReentrantWrapper>> = None;
+        let outer = load_with_wrapper::<ReentrantWrapper>("zh-dict", |inner| {
+            let winner = load_with_wrapper::<ReentrantWrapper>("zh-dict", |d| {
+                Arc::new(ReentrantWrapper {
+                    inner: d,
+                    drop_reentered: None,
+                })
+            })
+            .unwrap();
+            inner_winner = Some(winner);
+            Arc::new(ReentrantWrapper {
+                inner,
+                drop_reentered: Some(loser_flag),
+            })
+        })
+        .unwrap();
+        let winner = inner_winner.expect("inner load_with_wrapper ran");
+        assert!(Arc::ptr_eq(&outer, &winner));
+        assert!(Arc::ptr_eq(&outer.inner, &plain));
+        assert!(loser_dropped_outside_lock.load(Ordering::SeqCst));
+
+        let hit = load_with_wrapper::<ReentrantWrapper>("zh-dict", |_| {
+            panic!("cached wrapper should be reused")
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&outer, &hit));
+
+        // Replacing the dictionary while a wrapper constructor is in flight must not let
+        // the stale constructor overwrite the newer version's cached wrapper.
+        let sha_v2_cell = std::cell::RefCell::new(String::new());
+        let stale = load_with_wrapper::<usize>("zh-dict", |_| {
+            let sha_v2 = install("zh-dict", &v2).unwrap();
+            *sha_v2_cell.borrow_mut() = sha_v2;
+            let installed_v2 = load_with_wrapper::<usize>("zh-dict", |_| Arc::new(2)).unwrap();
+            assert_eq!(*installed_v2, 2);
+            Arc::new(1)
+        })
+        .unwrap();
+        assert_eq!(*stale, 1);
+        let current =
+            load_with_wrapper::<usize>("zh-dict", |_| panic!("v2 wrapper should still be cached"))
+                .unwrap();
+        assert_eq!(*current, 2);
+        assert_eq!(load("zh-dict").unwrap().sha256, *sha_v2_cell.borrow());
+    }
+
+    #[test]
+    fn install_retires_only_superseded_cache_entry() {
+        use std::fs::{File, FileTimes};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let _turn = TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = DirGuard(dir());
+        let tmp = tempfile::tempdir().unwrap();
+        set_dir(tmp.path().join("dicts"));
+
+        let src = tmp.path().join("dict.txt");
+        std::fs::write(&src, "研究 100\n生命 100\n").unwrap();
+        let v1 = compile(&src, Layout::Frequency).unwrap();
+        std::fs::write(&src, "研究 200\n起源 100\n").unwrap();
+        let v2 = compile(&src, Layout::Frequency).unwrap();
+        std::fs::write(&src, "研究 300\n生命 150\n起源 90\n").unwrap();
+        let v3 = compile(&src, Layout::Frequency).unwrap();
+
+        struct TestWrapper {
+            inner: Arc<Dictionary>,
+            on_drop_reenter: Option<Arc<AtomicBool>>,
+        }
+        impl Drop for TestWrapper {
+            fn drop(&mut self) {
+                if let Some(flag) = &self.on_drop_reenter {
+                    let loaded = load("zh-dict").unwrap();
+                    assert!(!loaded.sha256.is_empty());
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        // 1. Install v1, cache it with a wrapper, then overwrite the file on disk with v2
+        // without reloading first. Retirement must evict the superseded v1 entry and drop
+        // it outside LOADED.lock().
+        let sha_v1 = install("zh-dict", &v1).unwrap();
+        let path = path_of("zh-dict");
+        File::open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
+            .unwrap();
+        let dropped_outside_lock = Arc::new(AtomicBool::new(false));
+        let drop_flag = dropped_outside_lock.clone();
+        let w1 = load_with_wrapper::<TestWrapper>("zh-dict", |inner| {
+            Arc::new(TestWrapper {
+                inner,
+                on_drop_reenter: Some(drop_flag),
+            })
+        })
+        .unwrap();
+        assert_eq!(w1.inner.sha256, sha_v1);
+        let weak_w1 = Arc::downgrade(&w1);
+        drop(w1);
+
+        let sha_v2 = Dictionary::from_bytes(&v2).unwrap().sha256;
+        std::fs::write(&path, &v2).unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(2)))
+            .unwrap();
+        let v2_stamp = file_stamp(&path).ok();
+        retire_superseded_after_install(&path, &sha_v2, v2_stamp);
+        assert!(weak_w1.upgrade().is_none());
+        assert!(dropped_outside_lock.load(Ordering::SeqCst));
+
+        // 2. If a concurrent reader already loaded and cached v2 before install acquires
+        // LOADED.lock(), retirement must leave that v2 entry untouched (Arc::ptr_eq).
+        let w2_first = load_with_wrapper::<TestWrapper>("zh-dict", |inner| {
+            Arc::new(TestWrapper {
+                inner,
+                on_drop_reenter: None,
+            })
+        })
+        .unwrap();
+        assert_eq!(w2_first.inner.sha256, sha_v2);
+        let w2_second =
+            load_with_wrapper::<TestWrapper>("zh-dict", |_| panic!("v2 wrapper should be cached"))
+                .unwrap();
+        assert!(Arc::ptr_eq(&w2_first, &w2_second));
+
+        retire_superseded_after_install(&path, &sha_v2, v2_stamp);
+
+        let w2_third = load_with_wrapper::<TestWrapper>("zh-dict", |_| {
+            panic!("install retirement must not evict an already-cached v2")
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&w2_first, &w2_third));
+        assert!(Arc::ptr_eq(&w2_first.inner, &w2_third.inner));
+
+        // 3. Even if a file stamp collides, a mismatched sha256 still retires the entry.
+        let weak_w2 = Arc::downgrade(&w2_first);
+        drop((w2_first, w2_second, w2_third));
+        retire_superseded_after_install(&path, &sha_v1, v2_stamp);
+        assert!(weak_w2.upgrade().is_none());
+
+        // 4. If a newer v3 already replaced v2 on disk and was cached, a lagging v2
+        // retirement must not evict the cached v3 entry.
+        let sha_v3 = install("zh-dict", &v3).unwrap();
+        let w3_first = load_with_wrapper::<TestWrapper>("zh-dict", |inner| {
+            Arc::new(TestWrapper {
+                inner,
+                on_drop_reenter: None,
+            })
+        })
+        .unwrap();
+        assert_eq!(w3_first.inner.sha256, sha_v3);
+        retire_superseded_after_install(&path, &sha_v2, v2_stamp);
+        let w3_second = load_with_wrapper::<TestWrapper>("zh-dict", |_| {
+            panic!("lagging v2 retirement must not evict cached v3")
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&w3_first, &w3_second));
     }
 }
