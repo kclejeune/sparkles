@@ -1083,16 +1083,15 @@ async fn catch_up_via_capture(
 
 /// Perform an operator-requested reseed: download and verify a fresh capture BEFORE stopping
 /// the existing follower, swap the dataset in place with `keep = true` (leaving
-/// `.replaced-<ds>-<time>`), clear `Diverged`, and always keep a live follower running
-/// even if the swap fails (spec F10 §2.7; P1-1, P2-1, P2-6).
+/// `.replaced-<ds>-<time>`), clear `Diverged`, preserve any acknowledged pause across both
+/// success and failure, and always keep a live follower registered even if the swap fails
+/// (spec F10 §2.7; P1-1, P2-1, P2-6).
 pub async fn reseed_dataset(
     st: &Arc<AppState>,
     local_ds: &str,
     fh: &Arc<FollowerHandle>,
 ) -> Result<u64> {
     let spec = fh.spec.read().clone();
-    let prev_state = fh.state.read().clone();
-    let prev_paused = *fh.paused.lock();
     let client = build_client(&spec, Some(&st.outbound))?;
 
     // Download and verify the capture BEFORE stopping the active follower (P2-6).
@@ -1100,6 +1099,13 @@ pub async fn reseed_dataset(
 
     // Stop and drain the active follower so it releases `Arc<Dataset>` before swapping.
     stop_follower_and_drain(st, local_ds).await;
+    // Sample the drained handle's final pause/state under `stopped` so concurrent
+    // `pause`/`resume` operations have a single linearized order with reseed cutover.
+    let (was_paused, prev_state) = {
+        let mut stopped = fh.stopped.lock();
+        *stopped = true;
+        (*fh.paused.lock(), fh.state.read().clone())
+    };
 
     let st_clone = Arc::clone(st);
     let ds_name = local_ds.to_string();
@@ -1126,12 +1132,21 @@ pub async fn reseed_dataset(
     let ds = match swap_res {
         Ok(ds) => ds,
         Err(e) => {
-            // Restore follower so a failed reseed never leaves the replica permanently dead.
-            let restored = spawn_or_replace(Arc::clone(st), local_ds.to_string(), spec);
-            if prev_paused {
-                *restored.paused.lock() = true;
-            }
-            restored.set_state(prev_state);
+            // Restore follower so a failed reseed never leaves the replica permanently dead,
+            // installing the intended state and pause flag before spawning its worker.
+            let restored_state = if was_paused {
+                FollowerState::Paused
+            } else {
+                prev_state
+            };
+            spawn_or_replace_with_state(
+                Arc::clone(st),
+                local_ds.to_string(),
+                spec,
+                restored_state,
+                was_paused,
+                None,
+            );
             return Err(e);
         }
     };
@@ -1152,15 +1167,41 @@ pub async fn reseed_dataset(
             m.reseeds.fetch_add(1, Ordering::Relaxed);
         });
     let head_seq = ds.store.head_commit().seq;
-    // Respawn the follower cleanly against the newly swapped dataset.
-    let new_fh = spawn_or_replace(Arc::clone(st), local_ds.to_string(), spec);
-    new_fh.note_contact(ds.store.dataset_id(), head_seq, manifest.commit.seq);
-    new_fh.set_state(FollowerState::Following);
+    // Respawn the follower cleanly against the newly swapped dataset with its intended
+    // state, pause flag, and initial contact installed before the worker starts.
+    let next_state = if was_paused {
+        FollowerState::Paused
+    } else {
+        FollowerState::Following
+    };
+    spawn_or_replace_with_state(
+        Arc::clone(st),
+        local_ds.to_string(),
+        spec,
+        next_state,
+        was_paused,
+        Some((ds.store.dataset_id(), head_seq, manifest.commit.seq)),
+    );
     Ok(head_seq)
 }
 
 /// Spawn (or replace) the background follower task for dataset `ds`.
 pub fn spawn_or_replace(st: Arc<AppState>, ds: String, spec: ReplicaSpec) -> Arc<FollowerHandle> {
+    let initial_state = match st.lookup(&ds) {
+        Lookup::Open(_) => FollowerState::CatchingUp,
+        _ => FollowerState::Bootstrapping,
+    };
+    spawn_or_replace_with_state(st, ds, spec, initial_state, false, None)
+}
+
+fn spawn_or_replace_with_state(
+    st: Arc<AppState>,
+    ds: String,
+    spec: ReplicaSpec,
+    initial_state: FollowerState,
+    paused: bool,
+    initial_contact: Option<(uuid::Uuid, u64, u64)>,
+) -> Arc<FollowerHandle> {
     // Stop any previous follower task for this dataset cleanly.
     if let Some(prev) = st.replication.followers.write().remove(&ds) {
         *prev.stopped.lock() = true;
@@ -1170,14 +1211,16 @@ pub fn spawn_or_replace(st: Arc<AppState>, ds: String, spec: ReplicaSpec) -> Arc
         }
     }
 
-    let initial_state = match st.lookup(&ds) {
-        Lookup::Open(_) => FollowerState::CatchingUp,
-        _ => FollowerState::Bootstrapping,
-    };
     if crate::state::valid_name(&ds) {
         let _ = st.metrics.dataset_label(Some(&ds));
     }
     let handle = FollowerHandle::new(ds.clone(), spec, initial_state);
+    if paused {
+        *handle.paused.lock() = true;
+    }
+    if let Some((dataset_id, applied, primary_head)) = initial_contact {
+        handle.note_contact(dataset_id, applied, primary_head);
+    }
     st.replication
         .followers
         .write()

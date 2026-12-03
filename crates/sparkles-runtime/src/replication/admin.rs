@@ -327,8 +327,16 @@ pub async fn pause(
             "no active replication follower for /{ds}"
         )));
     };
-    *fh.paused.lock() = true;
-    fh.set_state(FollowerState::Paused);
+    {
+        let stopped = fh.stopped.lock();
+        if *stopped {
+            return Err(ApiError::not_found(&format!(
+                "no active replication follower for /{ds}"
+            )));
+        }
+        *fh.paused.lock() = true;
+        fh.set_state(FollowerState::Paused);
+    }
     fh.wake.notify_one();
     // Wait for any in-flight blocking apply to finish so pause is immediately quiescent.
     let _work = fh.work_lock.lock().await;
@@ -349,17 +357,25 @@ pub async fn resume(
             "no active replication follower for /{ds}"
         )));
     };
-    if fh.state.read().is_diverged() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            json!({
-                "error": format!("replica /{ds} is diverged; reseed before resuming"),
-                "code": "diverged",
-            }),
-        ));
+    {
+        let stopped = fh.stopped.lock();
+        if *stopped {
+            return Err(ApiError::not_found(&format!(
+                "no active replication follower for /{ds}"
+            )));
+        }
+        if fh.state.read().is_diverged() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!("replica /{ds} is diverged; reseed before resuming"),
+                    "code": "diverged",
+                }),
+            ));
+        }
+        *fh.paused.lock() = false;
+        fh.set_state(FollowerState::CatchingUp);
     }
-    *fh.paused.lock() = false;
-    fh.set_state(FollowerState::CatchingUp);
     fh.wake.notify_one();
     Ok((
         StatusCode::OK,
@@ -382,9 +398,15 @@ pub async fn reseed(
     };
     let st_task = Arc::clone(&st);
     let ds_task = ds.clone();
-    let head = tokio::spawn(async move {
+    let (head, state) = tokio::spawn(async move {
         let _role_guard = role_guard;
-        follower::reseed_dataset(&st_task, &ds_task, &fh).await
+        let head = follower::reseed_dataset(&st_task, &ds_task, &fh).await?;
+        let state = st_task
+            .replication
+            .follower(&ds_task)
+            .map(|f| f.state.read().as_str())
+            .unwrap_or("following");
+        Ok::<_, anyhow::Error>((head, state))
     })
     .await
     .map_err(|e| ApiError::internal(&format!("reseed transition task failed: {e}")))?
@@ -393,7 +415,7 @@ pub async fn reseed(
         StatusCode::OK,
         Json(json!({
             "dataset": ds,
-            "state": "following",
+            "state": state,
             "head": head,
         })),
     )

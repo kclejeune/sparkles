@@ -8734,3 +8734,344 @@ async fn inflight_memory_commit_stream_after_delete_does_not_resurrect_label_or_
         "beta replication counters must appear under beta, not $other:\n{after_beta}"
     );
 }
+
+/// Helper: forwarding proxy in front of `upstream_url` that pauses one `POST .../captures`
+/// request behind a `Notify` barrier when armed, so tests can deterministically inject
+/// concurrent admin calls while `reseed_dataset` is inside `download_capture_to_dir`.
+async fn start_capture_gating_proxy(
+    upstream_url: String,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::Method;
+    use axum::response::Response;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let forward_client = http_client();
+
+    let armed_c = Arc::clone(&armed);
+    let entered_c = Arc::clone(&entered);
+    let release_c = Arc::clone(&release);
+    let app = Router::new().fallback(move |req: Request| {
+        let upstream = upstream_url.clone();
+        let client = forward_client.clone();
+        let armed = Arc::clone(&armed_c);
+        let entered = Arc::clone(&entered_c);
+        let release = Arc::clone(&release_c);
+        async move {
+            let method = req.method().clone();
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            if method == Method::POST
+                && path_and_query.ends_with("/captures")
+                && armed.swap(false, Ordering::SeqCst)
+            {
+                entered.notify_one();
+                release.notified().await;
+            }
+            let headers = req.headers().clone();
+            let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let mut rb = client.request(method, format!("{upstream}{path_and_query}"));
+            for (k, v) in &headers {
+                if k != axum::http::header::HOST && k != axum::http::header::CONTENT_LENGTH {
+                    rb = rb.header(k, v);
+                }
+            }
+            if !body_bytes.is_empty() {
+                rb = rb.body(body_bytes);
+            }
+            let resp = rb.send().await.expect("proxy upstream request failed");
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+            let resp_bytes = resp.bytes().await.expect("proxy upstream body failed");
+            let mut builder = Response::builder().status(status);
+            for (k, v) in &resp_headers {
+                if k != axum::http::header::TRANSFER_ENCODING
+                    && k != axum::http::header::CONTENT_LENGTH
+                {
+                    builder = builder.header(k, v);
+                }
+            }
+            builder.body(Body::from(resp_bytes)).unwrap()
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), armed, entered, release, handle)
+}
+
+/// B5: A follower pause acknowledged before or during a reseed capture download must remain
+/// paused after a successful reseed instead of silently resuming and applying new commits.
+#[tokio::test]
+async fn reseed_preserves_acknowledged_pause_on_success() {
+    use std::sync::atomic::Ordering;
+
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/b5/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    let (proxy_url, gate_armed, gate_entered, gate_release, proxy_jh) =
+        start_capture_gating_proxy(primary.url.clone()).await;
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &proxy_url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // Arm the capture barrier and start reseed; once reseed is inside `download_capture_to_dir`,
+    // issue `POST /$/replication/ds/pause` and verify it is acknowledged.
+    gate_armed.store(true, Ordering::SeqCst);
+    let reseed_client = client.clone();
+    let reseed_url = format!("{}/$/replication/ds/reseed", replica.url);
+    let reseed_task = tokio::spawn(async move { reseed_client.post(reseed_url).send().await });
+
+    tokio::time::timeout(Duration::from_secs(10), gate_entered.notified())
+        .await
+        .expect("reseed did not reach capture download");
+
+    let pause_resp = client
+        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), 200);
+    let pause_body = resp_json(pause_resp).await;
+    assert_eq!(pause_body["state"], "paused");
+
+    // Release capture download so reseed completes successfully.
+    gate_release.notify_one();
+    let reseed_resp = tokio::time::timeout(Duration::from_secs(15), reseed_task)
+        .await
+        .expect("reseed task timed out")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reseed_resp.status(), 200);
+    let reseed_body = resp_json(reseed_resp).await;
+    assert_eq!(reseed_body["head"], 1);
+    assert_eq!(
+        reseed_body["state"], "paused",
+        "successful reseed must report preserved paused state: {reseed_body}"
+    );
+
+    let fh = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower must remain registered after successful reseed");
+    assert!(
+        *fh.paused.lock(),
+        "acknowledged pause must be preserved on replacement follower handle"
+    );
+    assert_eq!(*fh.state.read(), FollowerState::Paused);
+
+    // Commit 2 on primary must NOT be applied while the replica remains paused, while the
+    // paused status probe still observes primaryHead == 2.
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/b5/c2> <http://example.org/p> \"2\" }",
+    )
+    .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = resp_json(
+            client
+                .get(format!("{}/$/replication/ds", replica.url))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st["state"], "paused",
+            "follower must stay paused after reseed: {st}"
+        );
+        assert_eq!(
+            st["applied"], 1,
+            "paused follower must not apply commit 2 after reseed: {st}"
+        );
+        if st["primaryHead"] == 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "paused follower did not observe primaryHead=2: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Explicit resume must catch up to commit 2 cleanly.
+    let resume_resp = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), 200);
+    let resumed = wait_for_replica_seq(&client, &replica.url, "ds", 2).await;
+    assert_eq!(resumed["applied"], 2);
+
+    proxy_jh.abort();
+}
+
+/// B5: A follower pause acknowledged during a reseed capture download must also remain
+/// paused when cutover fails and restores the follower.
+#[tokio::test]
+async fn reseed_cutover_failure_preserves_concurrent_pause() {
+    use std::sync::atomic::Ordering;
+
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/b5f/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    let (proxy_url, gate_armed, gate_entered, gate_release, proxy_jh) =
+        start_capture_gating_proxy(primary.url.clone()).await;
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &proxy_url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    gate_armed.store(true, Ordering::SeqCst);
+    let reseed_client = client.clone();
+    let reseed_url = format!("{}/$/replication/ds/reseed", replica.url);
+    let reseed_task = tokio::spawn(async move { reseed_client.post(reseed_url).send().await });
+
+    tokio::time::timeout(Duration::from_secs(10), gate_entered.notified())
+        .await
+        .expect("reseed did not reach capture download");
+
+    let pause_resp = client
+        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), 200);
+
+    // Hold a restore reservation so cutover fails AFTER download completes.
+    let blocker = replica
+        .st
+        .reserve_restore("ds", "test-b5-cutover-blocker")
+        .unwrap();
+
+    gate_release.notify_one();
+    let reseed_resp = tokio::time::timeout(Duration::from_secs(15), reseed_task)
+        .await
+        .expect("reseed task timed out")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reseed_resp.status(), 500);
+    drop(blocker);
+
+    let fh = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower must be restored after failed cutover");
+    assert!(
+        *fh.paused.lock(),
+        "concurrent pause acknowledged during download must survive failed reseed cutover"
+    );
+    assert_eq!(*fh.state.read(), FollowerState::Paused);
+
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/b5f/c2> <http://example.org/p> \"2\" }",
+    )
+    .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = resp_json(
+            client
+                .get(format!("{}/$/replication/ds", replica.url))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st["state"], "paused");
+        assert_eq!(st["applied"], 1);
+        if st["primaryHead"] == 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restored paused follower did not observe primaryHead=2: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let resume_resp = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), 200);
+    let resumed = wait_for_replica_seq(&client, &replica.url, "ds", 2).await;
+    assert_eq!(resumed["applied"], 2);
+
+    proxy_jh.abort();
+}
