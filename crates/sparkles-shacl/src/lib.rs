@@ -40,6 +40,7 @@ pub mod form;
 pub mod guard;
 pub mod incremental;
 mod localize;
+mod memo;
 mod nodeeval;
 pub mod nodeexpr;
 pub mod path;

@@ -1,6 +1,7 @@
 //! The validation engine (SHACL §3–4).
 
 use crate::data::DataGraph;
+use crate::memo::{CachedConform, ConformsMemo, ShapeStratification};
 use crate::nodeeval::Scope;
 use crate::path::{CPath, PropertyPath};
 use crate::report::{ValidationReport, ValidationResult};
@@ -175,6 +176,9 @@ fn validate_impl(
     )?;
     let mut engine = Engine::new_checked(shapes, &data, ids, opts, controls)?;
     engine.query_limits = query.cloned();
+    if let Some(q) = query {
+        engine.conforms_memo.tighten_budget(q.max_memory_bytes);
+    }
     engine.report_bytes = max_report_bytes.map(sparkles_core::validation::ReportBytes::new);
     engine.check_limits()?;
     engine.run(None)
@@ -399,12 +403,23 @@ impl Out {
 #[derive(Default)]
 pub(crate) struct Cx {
     stack: Vec<(ShapeId, Id)>,
+    /// peak `stack.len()` reached during the current `conforms` evaluation
+    peak_stack_len: usize,
     /// nesting of node expression evaluations
     pub depth: usize,
     /// units of work of the top-level evaluation in progress, counted against the budget
     pub expr_work: u64,
     /// nodes that its evaluations produced, which set how often the deadline is checked
     pub expr_seen: u64,
+}
+
+impl Cx {
+    #[inline]
+    fn note_peak_depth(&mut self, depth: usize) {
+        if depth > self.peak_stack_len {
+            self.peak_stack_len = depth;
+        }
+    }
 }
 
 pub(crate) struct Engine<'a> {
@@ -415,6 +430,8 @@ pub(crate) struct Engine<'a> {
     paths: Vec<Option<CPath>>,
     /// the compiled path of each `shnex:pathValues` expression
     pub expr_paths: Vec<Option<CPath>>,
+    strat: ShapeStratification,
+    conforms_memo: ConformsMemo,
     parallel: bool,
     pool: Option<Arc<rayon::ThreadPool>>,
     pub controls: ValidationControls,
@@ -506,6 +523,8 @@ impl<'a> Engine<'a> {
                 s.path.as_ref().map(&mut compile).transpose()
             })
             .collect::<sparkles_core::Result<Vec<_>>>()?;
+        let strat = ShapeStratification::build(shapes, &check)?;
+        let conforms_memo = ConformsMemo::new(opts.query_memory);
         check()?;
         Ok(Engine {
             shapes,
@@ -513,6 +532,8 @@ impl<'a> Engine<'a> {
             ids,
             paths,
             expr_paths,
+            strat,
+            conforms_memo,
             parallel: opts.parallel,
             pool: opts.pool.clone(),
             controls,
@@ -561,6 +582,16 @@ impl<'a> Engine<'a> {
             Some(t) => Ok(t),
             None => bail!("cannot decode id {id:?}"),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_all_for_test(&self) -> Result<ValidationReport> {
+        self.run(None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memo_hits(&self) -> usize {
+        self.conforms_memo.hits()
     }
 
     fn run(&self, only: Option<Id>) -> Result<ValidationReport> {
@@ -819,15 +850,45 @@ impl<'a> Engine<'a> {
                 self.shapes.shapes[si].node
             );
         }
+        let memo_eligible = self.strat.is_memo_eligible(si, &cx.stack);
+        #[cfg(test)]
+        let skip_memo_read = control_tests::conformance_probe_armed();
+        #[cfg(not(test))]
+        let skip_memo_read = false;
+
+        if memo_eligible
+            && !skip_memo_read
+            && let Some(cached) = self.conforms_memo.get(si, v)
+            && cx.stack.len() + cached.subdepth() <= 512
+        {
+            cx.note_peak_depth(cx.stack.len() + cached.subdepth());
+            return Ok(cached.conforms());
+        }
+
+        let base_depth = cx.stack.len();
+        let prev_peak = cx.peak_stack_len;
+        cx.peak_stack_len = base_depth + 1;
         cx.stack.push((si, v));
         let mut out = Out::probe();
         #[cfg(test)]
         control_tests::observe_conformance_probe();
         let r = self.validate_focus(si, v, &mut out, cx);
         cx.stack.pop();
+        let sub_peak = cx.peak_stack_len;
+        cx.peak_stack_len = prev_peak.max(sub_peak);
         r?;
         self.check_limits()?;
-        Ok(!out.failed)
+        let ok = !out.failed;
+        if memo_eligible {
+            let subdepth = if !self.strat.reaches_cycle(si) {
+                self.strat.max_depth(si)
+            } else {
+                sub_peak.saturating_sub(base_depth)
+            };
+            self.conforms_memo
+                .insert(si, v, CachedConform::new(ok, subdepth));
+        }
+        Ok(ok)
     }
 
     /// Record a result (ids are decoded only when results are collected).
@@ -1332,6 +1393,7 @@ impl<'a> Engine<'a> {
                         continue;
                     }
                     cx.stack.push((*ps, v));
+                    cx.note_peak_depth(cx.stack.len());
                     let r = self.validate_focus(*ps, v, out, cx);
                     cx.stack.pop();
                     r?;
@@ -1471,6 +1533,7 @@ impl<'a> Engine<'a> {
                     for m in failing {
                         let mut sub = Out::collect();
                         cx.stack.push((*s, m));
+                        cx.note_peak_depth(cx.stack.len());
                         let r = self.validate_focus(*s, m, &mut sub, cx);
                         cx.stack.pop();
                         r?;
@@ -1674,6 +1737,10 @@ mod control_tests {
 
     thread_local! {
         static EXPIRE_IN_CONFORMANCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn conformance_probe_armed() -> bool {
+        EXPIRE_IN_CONFORMANCE.get()
     }
 
     pub(super) fn observe_conformance_probe() {
