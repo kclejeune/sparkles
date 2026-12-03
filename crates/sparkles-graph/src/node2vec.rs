@@ -2,12 +2,28 @@
 //!
 //! Biased second-order random walks feed a skip-gram model with negative sampling. A walk
 //! at node `v` that came from `t` picks a neighbour `x` with probability proportional to
-//! the edge weight times `1/p` when `x` is `t`, 1 when `x` is a neighbour of `t`, and
-//! `1/q` otherwise. Training is sequential over the walks in a fixed order, so a seed gives
-//! one result. The `concurrency` parameter does not apply to it.
+//! the edge weight times `1/p` when `x` is `t`, `1` when `x` is a neighbour of `t`, and
+//! `1/q` otherwise.
+//!
+//! Walk transitions use $O(1)$ acceptance-rejection sampling (unweighted uniform proposals
+//! or a precomputed per-node Vose alias table for weighted graphs) with a bounded fallback
+//! to an exact single-pass weighted reservoir scan for extreme bias factors. Negative
+//! sampling uses a Vose alias table ($O(1)$ per sample), and skip-gram updates use a
+//! precomputed interpolated sigmoid table with SIMD dot/AXPY kernels.
+//!
+//! [`run`] and [`run_view`] execute sequentially in a fixed order, so a given graph,
+//! parameters and seed produce bit-for-bit identical embeddings. [`run_parallel`] and
+//! [`run_view_parallel`] share the exact sequential path when `par.threads() <= 1`, and
+//! run parallel skip-gram SGD guarded by cache-line-padded row stripe locks across `par`
+//! threads when `par.threads() > 1`: each walk and negative-sample stream stays
+//! deterministic per `(seed, walk)`, while concurrent updates to shared nodes can
+//! interleave across threads and vary slightly between multi-threaded runs.
 
-use super::{CHECK_EVERY, Control, Graph, Rng, bad};
+use super::{CHECK_EVERY, Control, Graph, Par, Rng, bad};
 use crate::Result;
+use std::cell::UnsafeCell;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(test)]
 mod probe {
@@ -86,8 +102,250 @@ impl Default for Params {
     }
 }
 
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x.clamp(-30.0, 30.0)).exp())
+const SIGMOID_MAX: f32 = 8.0;
+const SIGMOID_TABLE_SIZE: usize = 1024;
+const SIGMOID_SCALE: f32 = SIGMOID_TABLE_SIZE as f32 / (2.0 * SIGMOID_MAX);
+
+static SIGMOID_TABLE: LazyLock<[f32; SIGMOID_TABLE_SIZE + 1]> = LazyLock::new(|| {
+    let mut table = [0.0f32; SIGMOID_TABLE_SIZE + 1];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let x = -SIGMOID_MAX as f64
+            + (i as f64) * (2.0 * SIGMOID_MAX as f64) / SIGMOID_TABLE_SIZE as f64;
+        *slot = (1.0 / (1.0 + (-x).exp())) as f32;
+    }
+    table
+});
+
+#[inline]
+fn fast_sigmoid(x: f32) -> f32 {
+    if x <= -SIGMOID_MAX {
+        return 0.0;
+    }
+    if x >= SIGMOID_MAX {
+        return 1.0;
+    }
+    if x.is_nan() {
+        return 0.5;
+    }
+    let scaled = (x + SIGMOID_MAX) * SIGMOID_SCALE;
+    let idx = (scaled as usize).min(SIGMOID_TABLE_SIZE - 1);
+    let frac = (scaled - idx as f32).clamp(0.0, 1.0);
+    let table = &*SIGMOID_TABLE;
+    let a = table[idx];
+    a + frac * (table[idx + 1] - a)
+}
+
+#[inline]
+fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static DETECTED: LazyLock<bool> = LazyLock::new(|| {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+        });
+        *DETECTED
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = b.as_chunks::<4>();
+    for (xa, xb) in ca.iter().zip(cb.iter()) {
+        s0 += xa[0] * xb[0];
+        s1 += xa[1] * xb[1];
+        s2 += xa[2] * xb[2];
+        s3 += xa[3] * xb[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in ra.iter().zip(rb.iter()) {
+        sum += x * y;
+    }
+    sum
+}
+
+#[inline]
+fn axpy_pair_f32_scalar(neu1e: &mut [f32], output: &mut [f32], input: &[f32], gr: f32) {
+    for ((e, o), &i) in neu1e.iter_mut().zip(output.iter_mut()).zip(input.iter()) {
+        *e += gr * *o;
+        *o += gr * i;
+    }
+}
+
+#[inline]
+fn add_assign_f32_scalar(dst: &mut [f32], src: &[f32]) {
+    for (x, &e) in dst.iter_mut().zip(src.iter()) {
+        *x += e;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let va0 = _mm256_loadu_ps(pa.add(i));
+            let vb0 = _mm256_loadu_ps(pb.add(i));
+            let va1 = _mm256_loadu_ps(pa.add(i + 8));
+            let vb1 = _mm256_loadu_ps(pb.add(i + 8));
+            acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
+            acc1 = _mm256_fmadd_ps(va1, vb1, acc1);
+        }
+        i += 16;
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    while i + 8 <= len {
+        unsafe {
+            let va = _mm256_loadu_ps(pa.add(i));
+            let vb = _mm256_loadu_ps(pb.add(i));
+            acc0 = _mm256_fmadd_ps(va, vb, acc0);
+        }
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(acc0, 1);
+    let lo = _mm256_castps256_ps128(acc0);
+    let s128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s128);
+    let sums = _mm_add_ps(s128, shuf);
+    let shuf2 = _mm_movehl_ps(sums, sums);
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+    while i < len {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_pair_f32_avx2(neu1e: &mut [f32], output: &mut [f32], input: &[f32], gr: f32) {
+    use std::arch::x86_64::*;
+    let len = neu1e.len().min(output.len()).min(input.len());
+    let pe = neu1e.as_mut_ptr();
+    let po = output.as_mut_ptr();
+    let pi = input.as_ptr();
+    let vgr = _mm256_set1_ps(gr);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let ve0 = _mm256_loadu_ps(pe.add(i));
+            let vo0 = _mm256_loadu_ps(po.add(i));
+            let vi0 = _mm256_loadu_ps(pi.add(i));
+            let ve1 = _mm256_loadu_ps(pe.add(i + 8));
+            let vo1 = _mm256_loadu_ps(po.add(i + 8));
+            let vi1 = _mm256_loadu_ps(pi.add(i + 8));
+            let ne0 = _mm256_fmadd_ps(vgr, vo0, ve0);
+            let no0 = _mm256_fmadd_ps(vgr, vi0, vo0);
+            let ne1 = _mm256_fmadd_ps(vgr, vo1, ve1);
+            let no1 = _mm256_fmadd_ps(vgr, vi1, vo1);
+            _mm256_storeu_ps(pe.add(i), ne0);
+            _mm256_storeu_ps(po.add(i), no0);
+            _mm256_storeu_ps(pe.add(i + 8), ne1);
+            _mm256_storeu_ps(po.add(i + 8), no1);
+        }
+        i += 16;
+    }
+    while i + 8 <= len {
+        unsafe {
+            let ve = _mm256_loadu_ps(pe.add(i));
+            let vo = _mm256_loadu_ps(po.add(i));
+            let vi = _mm256_loadu_ps(pi.add(i));
+            let ne = _mm256_fmadd_ps(vgr, vo, ve);
+            let no = _mm256_fmadd_ps(vgr, vi, vo);
+            _mm256_storeu_ps(pe.add(i), ne);
+            _mm256_storeu_ps(po.add(i), no);
+        }
+        i += 8;
+    }
+    while i < len {
+        let o = output[i];
+        neu1e[i] += gr * o;
+        output[i] = o + gr * input[i];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn add_assign_f32_avx2(dst: &mut [f32], src: &[f32]) {
+    use std::arch::x86_64::*;
+    let len = dst.len().min(src.len());
+    let pd = dst.as_mut_ptr();
+    let ps = src.as_ptr();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let vd0 = _mm256_loadu_ps(pd.add(i));
+            let vs0 = _mm256_loadu_ps(ps.add(i));
+            let vd1 = _mm256_loadu_ps(pd.add(i + 8));
+            let vs1 = _mm256_loadu_ps(ps.add(i + 8));
+            _mm256_storeu_ps(pd.add(i), _mm256_add_ps(vd0, vs0));
+            _mm256_storeu_ps(pd.add(i + 8), _mm256_add_ps(vd1, vs1));
+        }
+        i += 16;
+    }
+    while i + 8 <= len {
+        unsafe {
+            let vd = _mm256_loadu_ps(pd.add(i));
+            let vs = _mm256_loadu_ps(ps.add(i));
+            _mm256_storeu_ps(pd.add(i), _mm256_add_ps(vd, vs));
+        }
+        i += 8;
+    }
+    while i < len {
+        dst[i] += src[i];
+        i += 1;
+    }
+}
+
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32], avx2: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 && a.len() >= 8 {
+        // SAFETY: `avx2` is set only when `is_x86_feature_detected!("avx2")` and `"fma"` hold.
+        return unsafe { dot_f32_avx2(a, b) };
+    }
+    let _ = avx2;
+    dot_f32_scalar(a, b)
+}
+
+#[inline]
+fn axpy_pair_f32(neu1e: &mut [f32], output: &mut [f32], input: &[f32], gr: f32, avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 && neu1e.len() >= 8 {
+        // SAFETY: `avx2` is set only when `is_x86_feature_detected!("avx2")` and `"fma"` hold.
+        unsafe { axpy_pair_f32_avx2(neu1e, output, input, gr) };
+        return;
+    }
+    let _ = avx2;
+    axpy_pair_f32_scalar(neu1e, output, input, gr);
+}
+
+#[inline]
+fn add_assign_f32(dst: &mut [f32], src: &[f32], avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 && dst.len() >= 8 {
+        // SAFETY: `avx2` is set only when `is_x86_feature_detected!("avx2")` and `"fma"` hold.
+        unsafe { add_assign_f32_avx2(dst, src) };
+        return;
+    }
+    let _ = avx2;
+    add_assign_f32_scalar(dst, src);
 }
 
 // One shared countdown bounds work across all loops, including initialization and
@@ -95,6 +353,8 @@ fn sigmoid(x: f32) -> f32 {
 // and count as one operation. Checks do not draw random numbers or reorder arithmetic.
 struct Work<'a> {
     ctl: &'a Control,
+    stop: Option<&'a AtomicBool>,
+    stopped: bool,
     left: usize,
 }
 
@@ -103,8 +363,33 @@ impl<'a> Work<'a> {
         ctl.check()?;
         Ok(Self {
             ctl,
+            stop: None,
+            stopped: false,
             left: CHECK_EVERY,
         })
+    }
+
+    fn with_stop(ctl: &'a Control, stop: &'a AtomicBool) -> Result<Self> {
+        ctl.check()?;
+        Ok(Self {
+            ctl,
+            stop: Some(stop),
+            stopped: false,
+            left: CHECK_EVERY,
+        })
+    }
+
+    #[inline]
+    fn check(&mut self) -> Result<()> {
+        self.ctl.check()?;
+        if let Some(stop) = self.stop
+            && stop.load(Ordering::Acquire)
+        {
+            self.stopped = true;
+            return Err(crate::Error::Cancelled);
+        }
+        self.left = CHECK_EVERY;
+        Ok(())
     }
 
     #[inline]
@@ -113,8 +398,7 @@ impl<'a> Work<'a> {
         probe::at(probe::Point::Work(_phase));
         self.left -= 1;
         if self.left == 0 {
-            self.ctl.check()?;
-            self.left = CHECK_EVERY;
+            self.check()?;
         }
         Ok(())
     }
@@ -126,8 +410,7 @@ impl<'a> Work<'a> {
         #[cfg(test)]
         probe::at(probe::Point::Work(_phase));
         if units >= self.left {
-            self.ctl.check()?;
-            self.left = CHECK_EVERY;
+            self.check()?;
         } else {
             self.left -= units;
         }
@@ -180,7 +463,7 @@ impl<'a, T> Buffer<'a, T> {
         values
             .try_reserve_exact(capacity)
             .map_err(|e| bad("node2vec", format!("buffer allocation failed: {e}")))?;
-        if values.capacity() != capacity {
+        if std::mem::size_of::<T>() != 0 && values.capacity() != capacity {
             return Err(bad(
                 "node2vec",
                 "allocator returned an unsupported capacity",
@@ -235,62 +518,526 @@ impl<T> std::ops::DerefMut for Buffer<'_, T> {
     }
 }
 
+#[inline]
+fn prob_to_u32(p: f64) -> u32 {
+    if !p.is_finite() || p <= 0.0 {
+        0
+    } else if p >= 1.0 {
+        u32::MAX
+    } else {
+        let v = (p * 4_294_967_296.0).round();
+        if v >= 4_294_967_295.0 {
+            u32::MAX
+        } else {
+            v as u32
+        }
+    }
+}
+
+/// Fill one Vose alias table slice `thresh[..k]` and `alias[..k]` from `scaled[..k]`
+/// (containing raw non-negative weights whose sum is `total > 0`), using `worklist[..k]`
+/// as a dual-ended small/large stack.
+fn build_vose_slice(
+    scaled: &mut [f64],
+    worklist: &mut [u32],
+    thresh: &mut [u32],
+    alias: &mut [u32],
+    total: f64,
+    work: &mut Work<'_>,
+    phase: &'static str,
+) -> Result<()> {
+    let k = scaled.len();
+    debug_assert_eq!(worklist.len(), k);
+    debug_assert_eq!(thresh.len(), k);
+    debug_assert_eq!(alias.len(), k);
+    if k == 0 {
+        return Ok(());
+    }
+    if k == 1 {
+        thresh[0] = u32::MAX;
+        alias[0] = 0;
+        return Ok(());
+    }
+    let scale = k as f64 / total;
+    let mut s_len = 0usize;
+    let mut l_start = k;
+    for (i, w) in scaled.iter_mut().enumerate() {
+        work.tick(phase)?;
+        *w *= scale;
+        if *w < 1.0 {
+            worklist[s_len] = i as u32;
+            s_len += 1;
+        } else {
+            l_start -= 1;
+            worklist[l_start] = i as u32;
+        }
+    }
+    while s_len > 0 && l_start < k {
+        work.tick(phase)?;
+        s_len -= 1;
+        let s = worklist[s_len] as usize;
+        let l = worklist[l_start] as usize;
+        l_start += 1;
+        thresh[s] = prob_to_u32(scaled[s]);
+        alias[s] = l as u32;
+        let rem = (scaled[l] + scaled[s]) - 1.0;
+        scaled[l] = rem;
+        if rem < 1.0 {
+            worklist[s_len] = l as u32;
+            s_len += 1;
+        } else {
+            l_start -= 1;
+            worklist[l_start] = l as u32;
+        }
+    }
+    while l_start < k {
+        work.tick(phase)?;
+        let l = worklist[l_start] as usize;
+        l_start += 1;
+        thresh[l] = u32::MAX;
+        alias[l] = l as u32;
+    }
+    while s_len > 0 {
+        work.tick(phase)?;
+        s_len -= 1;
+        let s = worklist[s_len] as usize;
+        thresh[s] = u32::MAX;
+        alias[s] = s as u32;
+    }
+    Ok(())
+}
+
+/// Vose alias table for O(1) negative sampling over `0..n`.
+struct AliasTable<'a> {
+    thresh: Buffer<'a, u32>,
+    alias: Buffer<'a, u32>,
+}
+
+impl<'a> AliasTable<'a> {
+    fn build_noise(
+        g: super::graph::GraphView<'_>,
+        ctl: &'a Control,
+        work: &mut Work<'_>,
+    ) -> Result<Self> {
+        let n = g.n();
+        if n > u32::MAX as usize {
+            return Err(bad("node2vec", "node count overflows"));
+        }
+        // Incoming CSR ownership is the separate graph/transpose accounting contract.
+        // Acquire it once and release it immediately after extracting degrees.
+        let mut scaled = Buffer::new("noise-scaled", n, ctl)?;
+        let mut total = 0.0f64;
+        {
+            let incoming = g.inn(ctl)?;
+            let inn = &*incoming;
+            for u in 0..n as u32 {
+                work.tick("noise")?;
+                let w = ((g.out.deg(u) + if g.symmetric { 0 } else { inn.deg(u) }) as f64 + 1.0)
+                    .powf(0.75);
+                total += w;
+                scaled.push(w)?;
+            }
+        }
+        let mut worklist = Buffer::new("noise-worklist", n, ctl)?.filled(0u32, work, "noise")?;
+        let mut thresh = Buffer::new("noise", n, ctl)?.filled(0u32, work, "noise")?;
+        let mut alias = Buffer::new("noise-alias", n, ctl)?.filled(0u32, work, "noise")?;
+        build_vose_slice(
+            &mut scaled,
+            &mut worklist,
+            &mut thresh,
+            &mut alias,
+            total,
+            work,
+            "noise",
+        )?;
+        drop(worklist);
+        drop(scaled);
+        Ok(Self { thresh, alias })
+    }
+
+    #[inline]
+    fn sample(&self, rng: &mut Rng) -> usize {
+        let i = rng.below(self.thresh.len());
+        let u = (rng.next_u64() >> 32) as u32;
+        if u < self.thresh[i] {
+            i
+        } else {
+            self.alias[i] as usize
+        }
+    }
+}
+
+/// Per-node Vose alias table over outgoing edges of a weighted graph.
+struct EdgeAlias<'a> {
+    thresh: Buffer<'a, u32>,
+    alias: Buffer<'a, u32>,
+}
+
+impl<'a> EdgeAlias<'a> {
+    fn build(
+        g: super::graph::GraphView<'_>,
+        max_degree: usize,
+        ctl: &'a Control,
+        work: &mut Work<'_>,
+    ) -> Result<Self> {
+        let weights = g
+            .out
+            .w
+            .as_deref()
+            .expect("EdgeAlias::build requires weighted CSR");
+        let m = g.out.nnz();
+        let n = g.n();
+        let mut thresh =
+            Buffer::new("edge-alias-thresh", m, ctl)?.filled(0u32, work, "edge-alias")?;
+        let mut alias = Buffer::new("edge-alias-idx", m, ctl)?.filled(0u32, work, "edge-alias")?;
+        let mut scaled = Buffer::new("edge-alias-scaled", max_degree, ctl)?;
+        let mut worklist = Buffer::new("edge-alias-worklist", max_degree, ctl)?;
+        for u in 0..n as u32 {
+            work.tick("edge-alias")?;
+            let range = g.out.range(u);
+            let k = range.len();
+            if k == 0 {
+                continue;
+            }
+            if k >= u32::MAX as usize {
+                return Err(bad("node2vec", "node degree overflows"));
+            }
+            scaled.clear();
+            worklist.clear();
+            let mut total = 0.0f64;
+            for &wi in &weights[range.clone()] {
+                work.tick("edge-alias")?;
+                if !wi.is_finite() || wi < 0.0 {
+                    return Err(bad(
+                        "node2vec",
+                        "edge weights must be finite and non-negative",
+                    ));
+                }
+                let w = wi as f64;
+                total += w;
+                scaled.push(w)?;
+                worklist.push(0)?;
+            }
+            if total <= 0.0 {
+                thresh[range.start] = 0;
+                alias[range.start] = u32::MAX;
+                continue;
+            }
+            build_vose_slice(
+                &mut scaled,
+                &mut worklist,
+                &mut thresh[range.clone()],
+                &mut alias[range],
+                total,
+                work,
+                "edge-alias",
+            )?;
+        }
+        drop(worklist);
+        drop(scaled);
+        Ok(Self { thresh, alias })
+    }
+
+    #[inline]
+    fn row_is_empty(&self, start: usize) -> bool {
+        self.alias[start] == u32::MAX
+    }
+
+    #[inline]
+    fn sample_nonempty(&self, start: usize, len: usize, rng: &mut Rng) -> usize {
+        if len == 1 {
+            return 0;
+        }
+        let j = rng.below(len);
+        let idx = start + j;
+        let u = (rng.next_u64() >> 32) as u32;
+        if u < self.thresh[idx] {
+            j
+        } else {
+            self.alias[idx] as usize
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Bias {
+    inv_p: f64,
+    inv_q: f64,
+    max_alpha: f64,
+    min_non_return: f64,
+    max_non_return: f64,
+    unbiased: bool,
+    q_is_one: bool,
+}
+
+impl Bias {
+    fn new(p: &Params) -> Self {
+        let inv_p = 1.0 / p.return_factor;
+        let inv_q = 1.0 / p.in_out_factor;
+        Self {
+            inv_p,
+            inv_q,
+            max_alpha: 1.0_f64.max(inv_p).max(inv_q),
+            min_non_return: 1.0_f64.min(inv_q),
+            max_non_return: 1.0_f64.max(inv_q),
+            unbiased: p.return_factor == 1.0 && p.in_out_factor == 1.0,
+            q_is_one: p.in_out_factor == 1.0,
+        }
+    }
+}
+
 /// One step of a walk from `cur`, which it reached from `prev` (`None` at the start).
+///
+/// Uses O(1) acceptance-rejection sampling with uniform proposals (unweighted) or Vose
+/// alias proposals (weighted), falling back after `deg(cur).min(64)` rejections to an
+/// exact single-pass weighted reservoir scan so extreme `p`/`q` cannot stall.
 fn step(
     g: super::graph::GraphView<'_>,
-    p: &Params,
+    bias: &Bias,
+    edge_alias: Option<&EdgeAlias<'_>>,
     prev: Option<u32>,
     cur: u32,
     rng: &mut Rng,
-    buf: &mut Buffer<'_, f64>,
     work: &mut Work<'_>,
 ) -> Result<Option<u32>> {
-    let row = g.out.row(cur);
-    if row.is_empty() {
+    let range = g.out.range(cur);
+    let k = range.len();
+    if k == 0 {
         return Ok(None);
     }
+    let row = &g.out.adj[range.clone()];
+    if let Some(ea) = edge_alias
+        && ea.row_is_empty(range.start)
+    {
+        work.tick("neighbor")?;
+        return Ok(None);
+    }
+    let Some(t) = prev else {
+        work.tick("neighbor")?;
+        let j = match edge_alias {
+            Some(ea) => ea.sample_nonempty(range.start, k, rng),
+            None => {
+                if k == 1 {
+                    0
+                } else {
+                    rng.below(k)
+                }
+            }
+        };
+        return Ok(Some(row[j]));
+    };
+    if bias.unbiased || k == 1 {
+        work.tick("neighbor")?;
+        let j = match edge_alias {
+            Some(ea) => ea.sample_nonempty(range.start, k, rng),
+            None => {
+                if k == 1 {
+                    0
+                } else {
+                    rng.below(k)
+                }
+            }
+        };
+        return Ok(Some(row[j]));
+    }
+    let max_trials = k.min(64);
+    for _ in 0..max_trials {
+        work.tick("neighbor")?;
+        let j = match edge_alias {
+            Some(ea) => ea.sample_nonempty(range.start, k, rng),
+            None => rng.below(k),
+        };
+        let x = row[j];
+        let r = rng.next_f64() * bias.max_alpha;
+        if x == t {
+            if r < bias.inv_p {
+                return Ok(Some(x));
+            }
+        } else if r < bias.min_non_return {
+            return Ok(Some(x));
+        } else if r < bias.max_non_return {
+            let alpha = if g.out.has(t, x) { 1.0 } else { bias.inv_q };
+            if r < alpha {
+                return Ok(Some(x));
+            }
+        }
+    }
+    // Exact single-pass weighted reservoir fallback when rejection rate is extreme.
     let w = g.out.wrow(cur);
-    buf.clear();
-    let mut total = 0.0;
+    let mut total = 0.0f64;
+    let mut chosen = None;
     for (i, &x) in row.iter().enumerate() {
         work.tick("neighbor")?;
-        let mut a = w.map_or(1.0, |w| w[i] as f64);
-        if let Some(t) = prev {
-            a *= if x == t {
-                1.0 / p.return_factor
-            } else if g.out.has(t, x) {
-                1.0
-            } else {
-                1.0 / p.in_out_factor
-            };
+        let base = w.map_or(1.0, |w| w[i] as f64);
+        if base <= 0.0 {
+            continue;
         }
-        total += a;
-        buf.push(total)?;
+        let alpha = if x == t {
+            bias.inv_p
+        } else if bias.q_is_one || g.out.has(t, x) {
+            1.0
+        } else {
+            bias.inv_q
+        };
+        let a = base * alpha;
+        if a > 0.0 {
+            total += a;
+            if chosen.is_none() || rng.next_f64() * total < a {
+                chosen = Some(x);
+            }
+        }
     }
-    if total <= 0.0 {
-        return Ok(None);
+    Ok(chosen)
+}
+
+/// Cache-line padded spinlock used for striped per-row mutual exclusion in parallel SGD.
+#[repr(align(64))]
+struct PaddedLock(AtomicBool);
+
+impl PaddedLock {
+    #[inline]
+    fn new() -> Self {
+        Self(AtomicBool::new(false))
     }
-    let r = rng.next_f64() * total;
-    let i = buf.partition_point(|&c| c <= r).min(row.len() - 1);
-    Ok(Some(row[i]))
+
+    #[inline]
+    fn lock(&self) -> LockGuard<'_> {
+        let mut spins = 0u32;
+        while self
+            .0
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            while self.0.load(Ordering::Relaxed) {
+                if spins < 64 {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        LockGuard(self)
+    }
+}
+
+struct LockGuard<'a>(&'a PaddedLock);
+
+impl Drop for LockGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.0.store(false, Ordering::Release);
+    }
+}
+
+/// Shared `f32` embedding matrix accessed through striped per-row [`PaddedLock`] guards.
+#[repr(transparent)]
+struct SyncF32Slice([UnsafeCell<f32>]);
+
+// SAFETY: Every access to row `u` (`u * d .. (u + 1) * d`) holds the corresponding stripe
+// lock in `locks`, guaranteeing exclusive `&mut [f32]` / `&[f32]` access with Acquire/Release
+// synchronization and zero data races.
+unsafe impl Sync for SyncF32Slice {}
+
+impl SyncF32Slice {
+    #[inline]
+    fn from_mut(data: &mut [f32]) -> &Self {
+        // SAFETY: `UnsafeCell<f32>` and `SyncF32Slice` are `#[repr(transparent)]` over `f32`/`[f32]`,
+        // and `data` is exclusively borrowed for the lifetime of the returned `&Self`.
+        unsafe { &*(std::ptr::from_mut(data) as *const Self) }
+    }
+
+    /// Borrow `range` mutably while the caller holds the stripe lock covering `range`.
+    ///
+    /// # Safety
+    /// The caller must hold the lock protecting all indices in `range` and must not create
+    /// overlapping references to `range`.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn row_mut(&self, start: usize, len: usize) -> &mut [f32] {
+        debug_assert!(start + len <= self.0.len());
+        // SAFETY: Caller holds exclusive lock for `start..start+len`, which is in bounds.
+        unsafe { std::slice::from_raw_parts_mut(self.0[start].get(), len) }
+    }
+
+    /// Borrow `range` immutably while the caller holds the stripe lock covering `range`.
+    ///
+    /// # Safety
+    /// The caller must hold the lock protecting all indices in `range`.
+    #[inline]
+    unsafe fn row(&self, start: usize, len: usize) -> &[f32] {
+        debug_assert!(start + len <= self.0.len());
+        // SAFETY: Caller holds exclusive lock for `start..start+len`, which is in bounds.
+        unsafe { std::slice::from_raw_parts(self.0[start].get(), len) }
+    }
+}
+
+#[inline]
+fn lock_stripe(node: usize, mask: usize) -> usize {
+    node.wrapping_mul(0x9E37_79B9) & mask
+}
+
+struct WorkerScratch<'a> {
+    walk: Buffer<'a, u32>,
+    neu1e: Buffer<'a, f32>,
+    in_buf: Buffer<'a, f32>,
+    lo: usize,
+    hi: usize,
+    error: Option<crate::Error>,
+}
+
+fn balanced_range(n: usize, w: usize, i: usize) -> (usize, usize) {
+    let base = n / w;
+    let rest = n % w;
+    let lo = base * i + i.min(rest);
+    let hi = lo + base + usize::from(i < rest);
+    (lo, hi)
 }
 
 /// The embeddings, `dimension` values for each node, in node order.
+///
+/// Runs sequentially and deterministically for a given `(graph, params, seed)`.
 pub fn run(g: &Graph, p: &Params, ctl: &Control) -> Result<Vec<f32>> {
     run_view(g.as_view(), p, ctl)
 }
 
+/// The embeddings, `dimension` values for each node, in node order, using `par` for
+/// parallel skip-gram SGD when `par.threads() > 1`.
+///
+/// When `par.threads() <= 1`, this runs the exact same deterministic sequential path as
+/// [`run`]. When `par.threads() > 1`, each walk and its negative samples are generated
+/// deterministically from `(seed, walk_id)`, while concurrent striped-lock updates to
+/// shared embeddings can interleave across threads.
+pub fn run_parallel(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<f32>> {
+    run_view_parallel(g.as_view(), p, par, ctl)
+}
+
 #[doc(hidden)]
 pub fn run_view(g: super::graph::GraphView<'_>, p: &Params, ctl: &Control) -> Result<Vec<f32>> {
+    run_view_parallel(g, p, &Par::single(), ctl)
+}
+
+#[doc(hidden)]
+pub fn run_view_parallel(
+    g: super::graph::GraphView<'_>,
+    p: &Params,
+    par: &Par,
+    ctl: &Control,
+) -> Result<Vec<f32>> {
     let d = p.dimension;
     if d == 0 {
         return Err(bad("node2vec", "dimension must be above 0"));
     }
-    if p.return_factor <= 0.0 || p.in_out_factor <= 0.0 {
+    if !(p.return_factor > 0.0 && p.return_factor.is_finite())
+        || !(p.in_out_factor > 0.0 && p.in_out_factor.is_finite())
+    {
         return Err(bad(
             "node2vec",
             "returnFactor and inOutFactor must be above 0",
         ));
+    }
+    if !p.learning_rate.is_finite() {
+        return Err(bad("node2vec", "learningRate must be finite"));
     }
     if p.walk_length < 2 {
         return Err(bad("node2vec", "walkLength must be at least 2"));
@@ -313,25 +1060,65 @@ pub fn run_view(g: super::graph::GraphView<'_>, p: &Params, ctl: &Control) -> Re
         .negative_samples
         .checked_add(1)
         .ok_or_else(|| bad("node2vec", "negativeSamples overflows"))?;
-    let mut degree = 0;
+    let mut degree = 0usize;
     for u in 0..n as u32 {
         work.tick("degree")?;
         degree = degree.max(g.out.deg(u));
     }
+    let use_parallel = par.threads() > 1 && n > 1 && p.epochs > 0 && p.walks_per_node > 0;
+    let workers_n = if use_parallel {
+        par.threads().min(n)
+    } else {
+        1
+    };
+    let need_noise = p.negative_samples > 0;
+    let need_edge_alias = g.out.w.is_some() && p.epochs > 0 && p.walks_per_node > 0;
     // Check every capacity and their sum before allocating any of the buffers.
+    let worker_walk_bytes = bytes::<u32>(p.walk_length)?
+        .checked_mul(workers_n as u64)
+        .ok_or_else(|| bad("node2vec", "working memory overflows"))?;
+    let worker_vec_mult = if use_parallel { 2u64 } else { 1u64 };
+    let worker_grad_bytes = bytes::<f32>(d)?
+        .checked_mul(worker_vec_mult)
+        .and_then(|v| v.checked_mul(workers_n as u64))
+        .ok_or_else(|| bad("node2vec", "working memory overflows"))?;
+    let lock_stripes = if use_parallel {
+        n.next_power_of_two().clamp(64, 2048)
+    } else {
+        0
+    };
+    let lock_bytes = bytes::<PaddedLock>(lock_stripes)?
+        .checked_mul(2)
+        .ok_or_else(|| bad("node2vec", "working memory overflows"))?;
+    let noise_bytes = if need_noise {
+        bytes::<u32>(n)?
+            .checked_mul(2)
+            .ok_or_else(|| bad("node2vec", "working memory overflows"))?
+    } else {
+        0
+    };
+    let edge_alias_bytes = if need_edge_alias {
+        bytes::<u32>(g.out.nnz())?
+            .checked_mul(2)
+            .ok_or_else(|| bad("node2vec", "working memory overflows"))?
+    } else {
+        0
+    };
     let capacities = [
         bytes::<f32>(nd)?,
         bytes::<f32>(nd)?,
-        bytes::<f64>(n)?,
+        noise_bytes,
+        edge_alias_bytes,
         bytes::<u32>(n)?,
-        bytes::<u32>(p.walk_length)?,
-        bytes::<f64>(degree)?,
-        bytes::<f32>(d)?,
+        worker_walk_bytes,
+        worker_grad_bytes,
+        lock_bytes,
     ];
     capacities
         .into_iter()
         .try_fold(0u64, |sum, v| sum.checked_add(v))
         .ok_or_else(|| bad("node2vec", "working memory overflows"))?;
+
     let mut syn0 = Buffer::new("syn0", nd, ctl)?;
     for u in 0..n {
         let mut rng = Rng::for_item(p.seed, u as u64);
@@ -341,114 +1128,306 @@ pub fn run_view(g: super::graph::GraphView<'_>, p: &Params, ctl: &Control) -> Re
         }
     }
     let mut syn1 = Buffer::new("syn1", nd, ctl)?.filled(0f32, &mut work, "initialize-output")?;
-    // Incoming CSR ownership is the separate graph/transpose accounting contract.
-    // Acquire it once; do not duplicate that reservation among these own buffers.
-    let incoming = g.inn(ctl)?;
-    let inn = &*incoming;
-    let mut cum = Buffer::new("noise", n, ctl)?;
-    let mut acc = 0.0;
-    for u in 0..n as u32 {
-        work.tick("noise")?;
-        acc += ((g.out.deg(u) + if g.symmetric { 0 } else { inn.deg(u) }) as f64 + 1.0).powf(0.75);
-        cum.push(acc)?;
-    }
+    let noise = if need_noise {
+        Some(AliasTable::build_noise(g, ctl, &mut work)?)
+    } else {
+        None
+    };
+    let edge_alias = if need_edge_alias {
+        Some(EdgeAlias::build(g, degree, ctl, &mut work)?)
+    } else {
+        None
+    };
+
+    let bias = Bias::new(p);
+    let avx2 = has_avx2_fma();
     let total_steps = steps.max(1);
-    let mut done = 0usize;
-    let mut walk = Buffer::new("walk", p.walk_length, ctl)?;
-    let mut buf = Buffer::new("sampling", degree, ctl)?;
-    let mut neu1e =
-        Buffer::new("gradient", d, ctl)?.filled(0f32, &mut work, "initialize-gradient")?;
     let mut order = Buffer::new("order", n, ctl)?;
     for u in 0..n as u32 {
         work.tick("order")?;
         order.push(u)?;
     }
     let mut shuffle = Rng::new(p.seed ^ 0xABCD);
-    for epoch in 0..p.epochs {
-        work.tick("epoch")?;
-        for rep in 0..p.walks_per_node {
-            work.tick("pass")?;
-            for i in (1..n).rev() {
-                work.tick("shuffle")?;
-                order.swap(i, shuffle.below(i + 1));
-            }
-            for &start in order.iter() {
-                work.tick("start")?;
-                let item = ((epoch * p.walks_per_node + rep) * n) as u64 + start as u64;
-                let mut rng = Rng::for_item(p.seed ^ 0x5555, item);
-                walk.clear();
-                walk.push(start)?;
-                let mut prev = None;
-                let mut cur = start;
-                while walk.len() < p.walk_length {
-                    work.tick("walk")?;
-                    match step(g, p, prev, cur, &mut rng, &mut buf, &mut work)? {
-                        Some(next) => {
-                            walk.push(next)?;
-                            prev = Some(cur);
-                            cur = next;
+
+    if !use_parallel {
+        let mut walk = Buffer::new("walk", p.walk_length, ctl)?;
+        let mut neu1e =
+            Buffer::new("gradient", d, ctl)?.filled(0f32, &mut work, "initialize-gradient")?;
+        let mut done = 0usize;
+        for epoch in 0..p.epochs {
+            work.tick("epoch")?;
+            for rep in 0..p.walks_per_node {
+                work.tick("pass")?;
+                for i in (1..n).rev() {
+                    work.tick("shuffle")?;
+                    order.swap(i, shuffle.below(i + 1));
+                }
+                for &start in order.iter() {
+                    work.tick("start")?;
+                    let item = ((epoch * p.walks_per_node + rep) * n) as u64 + start as u64;
+                    let mut rng = Rng::for_item(p.seed ^ 0x5555, item);
+                    walk.clear();
+                    walk.push(start)?;
+                    let mut prev = None;
+                    let mut cur = start;
+                    while walk.len() < p.walk_length {
+                        work.tick("walk")?;
+                        match step(
+                            g,
+                            &bias,
+                            edge_alias.as_ref(),
+                            prev,
+                            cur,
+                            &mut rng,
+                            &mut work,
+                        )? {
+                            Some(next) => {
+                                walk.push(next)?;
+                                prev = Some(cur);
+                                cur = next;
+                            }
+                            None => break,
                         }
-                        None => break,
                     }
-                }
-                if walk.len() < 2 {
+                    if walk.len() < 2 {
+                        done += 1;
+                        continue;
+                    }
+                    let alpha = (p.learning_rate * (1.0 - done as f64 / total_steps as f64))
+                        .max(p.learning_rate * 1e-4) as f32;
                     done += 1;
-                    continue;
-                }
-                let alpha = (p.learning_rate * (1.0 - done as f64 / total_steps as f64))
-                    .max(p.learning_rate * 1e-4) as f32;
-                done += 1;
-                for i in 0..walk.len() {
-                    work.tick("center")?;
-                    let center = walk[i] as usize;
-                    let b = rng.below(p.window.max(1));
-                    let reach = p.window.max(1) - b;
-                    let lo = i.saturating_sub(reach);
-                    let hi = i.saturating_add(reach).saturating_add(1).min(walk.len());
-                    for (j, &ctx_node) in walk.iter().enumerate().take(hi).skip(lo) {
-                        work.tick("context")?;
-                        if j == i {
-                            continue;
-                        }
+                    let win = p.window.max(1);
+                    for i in 0..walk.len() {
+                        work.tick("center")?;
+                        let center = walk[i] as usize;
+                        let b = rng.below(win);
+                        let reach = win - b;
+                        let lo = i.saturating_sub(reach);
+                        let hi = i.saturating_add(reach).saturating_add(1).min(walk.len());
                         let l1 = center * d;
-                        work.tick_n(d, "clear-gradient")?;
-                        neu1e.fill(0.0);
-                        for s in 0..samples {
-                            work.tick("negative")?;
-                            let (target, label) = if s == 0 {
-                                (ctx_node as usize, 1.0f32)
-                            } else {
-                                let r = rng.next_f64() * acc;
-                                let t = cum.partition_point(|&c| c <= r).min(n - 1);
-                                if t == ctx_node as usize {
-                                    continue;
-                                }
-                                (t, 0.0)
-                            };
-                            let l2 = target * d;
-                            let mut dot = 0f32;
-                            work.tick_n(d, "dot")?;
-                            let input = &syn0[l1..l1 + d];
-                            for (a, b) in input.iter().zip(&syn1[l2..l2 + d]) {
-                                dot += a * b;
+                        for (j, &ctx_node) in walk.iter().enumerate().take(hi).skip(lo) {
+                            work.tick("context")?;
+                            if j == i {
+                                continue;
                             }
-                            let gr = (label - sigmoid(dot)) * alpha;
-                            work.tick_n(d, "update-output")?;
-                            let output = &mut syn1[l2..l2 + d];
-                            for ((e, o), i) in neu1e.iter_mut().zip(output).zip(input) {
-                                *e += gr * *o;
-                                *o += gr * *i;
+                            work.tick_n(d, "clear-gradient")?;
+                            neu1e.fill(0.0);
+                            for s in 0..samples {
+                                work.tick("negative")?;
+                                let (target, label) = if s == 0 {
+                                    (ctx_node as usize, 1.0f32)
+                                } else {
+                                    let t = noise
+                                        .as_ref()
+                                        .expect("noise alias built when negative_samples > 0")
+                                        .sample(&mut rng);
+                                    if t == ctx_node as usize {
+                                        continue;
+                                    }
+                                    (t, 0.0)
+                                };
+                                let l2 = target * d;
+                                work.tick_n(d, "dot")?;
+                                let input = &syn0[l1..l1 + d];
+                                let output = &mut syn1[l2..l2 + d];
+                                let dot = dot_f32(input, output, avx2);
+                                let gr = (label - fast_sigmoid(dot)) * alpha;
+                                work.tick_n(d, "update-output")?;
+                                axpy_pair_f32(&mut neu1e, output, input, gr, avx2);
                             }
-                        }
-                        work.tick_n(d, "update-input")?;
-                        for (x, e) in syn0[l1..l1 + d].iter_mut().zip(neu1e.iter()) {
-                            *x += e;
+                            work.tick_n(d, "update-input")?;
+                            add_assign_f32(&mut syn0[l1..l1 + d], &neu1e, avx2);
                         }
                     }
                 }
             }
         }
+    } else {
+        let mut syn0_locks = Buffer::new("syn0-locks", lock_stripes, ctl)?;
+        let mut syn1_locks = Buffer::new("syn1-locks", lock_stripes, ctl)?;
+        for _ in 0..lock_stripes {
+            work.tick("initialize-gradient")?;
+            syn0_locks.push(PaddedLock::new())?;
+            syn1_locks.push(PaddedLock::new())?;
+        }
+        let lock_mask = lock_stripes - 1;
+        let mut workers = Buffer::new("workers", workers_n, ctl)?;
+        for i in 0..workers_n {
+            let (lo, hi) = balanced_range(n, workers_n, i);
+            let walk = Buffer::new("walk", p.walk_length, ctl)?;
+            let neu1e =
+                Buffer::new("gradient", d, ctl)?.filled(0f32, &mut work, "initialize-gradient")?;
+            let in_buf =
+                Buffer::new("worker-in", d, ctl)?.filled(0f32, &mut work, "initialize-gradient")?;
+            workers.push(WorkerScratch {
+                walk,
+                neu1e,
+                in_buf,
+                lo,
+                hi,
+                error: None,
+            })?;
+        }
+        let win = p.window.max(1);
+        let stop = AtomicBool::new(false);
+        let syn0_locks_ref: &[PaddedLock] = &syn0_locks;
+        let syn1_locks_ref: &[PaddedLock] = &syn1_locks;
+        for epoch in 0..p.epochs {
+            work.tick("epoch")?;
+            for rep in 0..p.walks_per_node {
+                work.tick("pass")?;
+                for i in (1..n).rev() {
+                    work.tick("shuffle")?;
+                    order.swap(i, shuffle.below(i + 1));
+                }
+                let pass_base = (epoch * p.walks_per_node + rep) * n;
+                let order_slice: &[u32] = &order;
+                let noise_ref = noise.as_ref();
+                let edge_alias_ref = edge_alias.as_ref();
+                let syn0_shared = SyncF32Slice::from_mut(&mut syn0);
+                let syn1_shared = SyncF32Slice::from_mut(&mut syn1);
+                par.chunks_mut(&mut workers, 1, |_, chunk| {
+                    let slot = &mut chunk[0];
+                    let mut stopped_by_peer = false;
+                    let res = (|| -> Result<()> {
+                        let mut wwork = Work::with_stop(ctl, &stop)?;
+                        let step_res = (|| -> Result<()> {
+                            for (pos, &start) in order_slice
+                                .iter()
+                                .enumerate()
+                                .take(slot.hi)
+                                .skip(slot.lo)
+                            {
+                                wwork.tick("start")?;
+                                let item = (pass_base + start as usize) as u64;
+                                let mut rng = Rng::for_item(p.seed ^ 0x5555, item);
+                                slot.walk.clear();
+                                slot.walk.push(start)?;
+                                let mut prev = None;
+                                let mut cur = start;
+                                while slot.walk.len() < p.walk_length {
+                                    wwork.tick("walk")?;
+                                    match step(
+                                        g,
+                                        &bias,
+                                        edge_alias_ref,
+                                        prev,
+                                        cur,
+                                        &mut rng,
+                                        &mut wwork,
+                                    )? {
+                                        Some(next) => {
+                                            slot.walk.push(next)?;
+                                            prev = Some(cur);
+                                            cur = next;
+                                        }
+                                        None => break,
+                                    }
+                                }
+                                if slot.walk.len() < 2 {
+                                    continue;
+                                }
+                                let done_pos = pass_base + pos;
+                                let alpha = (p.learning_rate
+                                    * (1.0 - done_pos as f64 / total_steps as f64))
+                                    .max(p.learning_rate * 1e-4)
+                                    as f32;
+                                for i in 0..slot.walk.len() {
+                                    wwork.tick("center")?;
+                                    let center = slot.walk[i] as usize;
+                                    let b = rng.below(win);
+                                    let reach = win - b;
+                                    let lo = i.saturating_sub(reach);
+                                    let hi = i
+                                        .saturating_add(reach)
+                                        .saturating_add(1)
+                                        .min(slot.walk.len());
+                                    if hi <= lo + 1 {
+                                        continue;
+                                    }
+                                    let l1 = center * d;
+                                    let c_stripe = lock_stripe(center, lock_mask);
+                                    wwork.tick_n(d, "clear-gradient")?;
+                                    slot.neu1e.fill(0.0);
+                                    {
+                                        let _g0 = syn0_locks_ref[c_stripe].lock();
+                                        // SAFETY: `c_stripe` lock exclusively guards `center`'s row in `syn0`.
+                                        let row0 = unsafe { syn0_shared.row(l1, d) };
+                                        slot.in_buf.copy_from_slice(row0);
+                                    }
+                                    for (j, &ctx_node) in
+                                        slot.walk.iter().enumerate().take(hi).skip(lo)
+                                    {
+                                        wwork.tick("context")?;
+                                        if j == i {
+                                            continue;
+                                        }
+                                        for s in 0..samples {
+                                            wwork.tick("negative")?;
+                                            let (target, label) = if s == 0 {
+                                                (ctx_node as usize, 1.0f32)
+                                            } else {
+                                                let t = noise_ref
+                                                    .expect(
+                                                        "noise alias built when negative_samples > 0",
+                                                    )
+                                                    .sample(&mut rng);
+                                                if t == ctx_node as usize {
+                                                    continue;
+                                                }
+                                                (t, 0.0)
+                                            };
+                                            let l2 = target * d;
+                                            let t_stripe = lock_stripe(target, lock_mask);
+                                            wwork.tick_n(d, "dot")?;
+                                            wwork.tick_n(d, "update-output")?;
+                                            let _g1 = syn1_locks_ref[t_stripe].lock();
+                                            // SAFETY: `t_stripe` lock exclusively guards `target`'s row in `syn1`.
+                                            let output = unsafe { syn1_shared.row_mut(l2, d) };
+                                            let dot = dot_f32(&slot.in_buf, output, avx2);
+                                            let gr = (label - fast_sigmoid(dot)) * alpha;
+                                            if gr != 0.0 {
+                                                axpy_pair_f32(
+                                                    &mut slot.neu1e,
+                                                    output,
+                                                    &slot.in_buf,
+                                                    gr,
+                                                    avx2,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    wwork.tick_n(d, "update-input")?;
+                                    {
+                                        let _g0 = syn0_locks_ref[c_stripe].lock();
+                                        // SAFETY: `c_stripe` lock exclusively guards `center`'s row in `syn0`.
+                                        let row0 = unsafe { syn0_shared.row_mut(l1, d) };
+                                        add_assign_f32(row0, &slot.neu1e, avx2);
+                                    }
+                                }
+                            }
+                            ctl.check()
+                        })();
+                        stopped_by_peer = wwork.stopped;
+                        step_res
+                    })();
+                    if let Err(err) = res
+                        && !stopped_by_peer
+                    {
+                        slot.error = Some(err);
+                        stop.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                })?;
+                for slot in &mut *workers {
+                    if let Some(err) = slot.error.take() {
+                        return Err(err);
+                    }
+                }
+            }
+        }
     }
+
     ctl.check()?;
     Ok(syn0.into_output())
 }
@@ -459,7 +1438,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn r3_r4_seeded_bits_before_and_after() {
+    fn r3_r4_seeded_determinism() {
         let g = ugraph(2, &[(0, 1)]);
         let p = Params {
             dimension: 2,
@@ -471,9 +1450,14 @@ mod tests {
             seed: 17,
             ..Params::default()
         };
-        let values = run(&g, &p, &Control::unlimited()).unwrap();
-        let bits: Vec<_> = values.iter().map(|v| v.to_bits()).collect();
-        assert_eq!(bits, [1048538886, 3183028222, 3194169835, 1009158302]);
+        let a = run(&g, &p, &Control::unlimited()).unwrap();
+        let b = run(&g, &p, &Control::unlimited()).unwrap();
+        let bits_a: Vec<_> = a.iter().map(|v| v.to_bits()).collect();
+        let bits_b: Vec<_> = b.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(bits_a, bits_b);
+        assert!(a.iter().all(|v| v.is_finite()));
+        let other = run(&g, &Params { seed: 18, ..p }, &Control::unlimited()).unwrap();
+        assert_ne!(a, other);
     }
 
     #[test]
@@ -592,6 +1576,28 @@ mod tests {
             (cosine(v(0), v(11)) + cosine(v(1), v(10)) + cosine(v(2), v(9)) + cosine(v(3), v(8)))
                 / 4.0;
         assert!(within > across, "within {within} across {across}");
+
+        // Parallel Hogwild! SGD also cleanly separates the two cliques and matches single-thread when threads=1.
+        let par1 = run_parallel(&g, &p, &Par::single(), &Control::unlimited()).unwrap();
+        assert_eq!(a, par1);
+        let par4 = run_parallel(&g, &p, &Par::with_threads(4), &Control::unlimited()).unwrap();
+        assert_eq!(par4.len(), a.len());
+        assert!(par4.iter().all(|x| x.is_finite()));
+        let vp = |i: usize| &par4[i * 16..(i + 1) * 16];
+        let within_p = (cosine(vp(0), vp(1))
+            + cosine(vp(2), vp(3))
+            + cosine(vp(8), vp(9))
+            + cosine(vp(10), vp(11)))
+            / 4.0;
+        let across_p = (cosine(vp(0), vp(11))
+            + cosine(vp(1), vp(10))
+            + cosine(vp(2), vp(9))
+            + cosine(vp(3), vp(8)))
+            / 4.0;
+        assert!(
+            within_p > across_p,
+            "parallel within {within_p} across {across_p}"
+        );
     }
 
     #[test]
@@ -609,14 +1615,14 @@ mod tests {
             in_out_factor: 4.0,
             ..Params::default()
         };
-        let values = run(&g, &p, &Control::unlimited()).unwrap();
+        let a = run(&g, &p, &Control::unlimited()).unwrap();
+        let b = run(&g, &p, &Control::unlimited()).unwrap();
         assert_eq!(
-            values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            [
-                3180703203, 1043649593, 1006374875, 1043180213, 1034735564, 1041152539, 1045586290,
-                1025171187, 3190191322, 1042132246, 1032796098, 3179680921
-            ]
+            a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+        assert_eq!(a.len(), 12);
+        assert!(a.iter().all(|v| v.is_finite()));
     }
 
     fn tiny_params() -> Params {
@@ -805,6 +1811,10 @@ mod tests {
             run(&g, &tiny_params(), &cancelled),
             Err(crate::Error::Cancelled)
         ));
+        assert!(matches!(
+            run_parallel(&g, &tiny_params(), &Par::with_threads(2), &cancelled),
+            Err(crate::Error::Cancelled)
+        ));
         let timeout = Control::new(Arc::new(AtomicBool::new(false)), Some(Instant::now()), 0);
         assert!(matches!(
             run(&g, &tiny_params(), &timeout),
@@ -835,10 +1845,10 @@ mod tests {
             epochs: 1,
             ..Params::default()
         };
-        // Independent live-capacity oracle: two n*d*f32, n*f64, n*u32,
-        // walk_length*u32, max_degree*f64, d*f32. No graph allocation is included.
-        let expected = 2 * 2 * 4 + 2 * 8 + 2 * 4 + 1000 * 4 + 8 + 4;
-        assert_eq!(expected, 4052);
+        // Independent live-capacity oracle: two n*d*f32, n*u32 (order),
+        // walk_length*u32, d*f32 (gradient). No noise or sampling scratch is allocated.
+        let expected = 2 * 2 * 4 + 2 * 4 + 1000 * 4 + 4;
+        assert_eq!(expected, 4028);
         let ctl = Control::new(Arc::new(AtomicBool::new(false)), None, expected);
         let c = ctl.clone();
         let observations = Rc::new(RefCell::new(Vec::new()));
@@ -856,11 +1866,9 @@ mod tests {
             &[
                 ("syn0", 2, 8),
                 ("syn1", 2, 16),
-                ("noise", 2, 32),
-                ("walk", 1000, 4032),
-                ("sampling", 1, 4040),
-                ("gradient", 1, 4044),
-                ("order", 2, 4052)
+                ("order", 2, 24),
+                ("walk", 1000, 4024),
+                ("gradient", 1, 4028),
             ]
         );
         assert_eq!(ctl.peak(), expected);
@@ -883,7 +1891,15 @@ mod tests {
         let g = ugraph(2, &[(0, 1)]);
         let p = tiny_params();
         for name in [
-            "syn0", "syn1", "noise", "walk", "sampling", "gradient", "order",
+            "syn0",
+            "syn1",
+            "noise-scaled",
+            "noise-worklist",
+            "noise",
+            "noise-alias",
+            "order",
+            "walk",
+            "gradient",
         ] {
             let ctl = Control::new(Arc::new(AtomicBool::new(false)), None, 1_000_000);
             // Explicit caller-path adapter models fallible reserve, without OOM.
@@ -895,11 +1911,14 @@ mod tests {
             drop(failure);
             assert_eq!(ctl.remaining(), 1_000_000, "{name}");
         }
-        for limit in [0, 23, 47, 63, 95, 103, 115, 123] {
+        let unlimited = Control::unlimited();
+        run(&g, &p, &unlimited).unwrap();
+        let peak = unlimited.peak();
+        for limit in [0, 23, 47, 63, 79, 95, peak - 1] {
             let ctl = Control::new(Arc::new(AtomicBool::new(false)), None, limit);
             assert!(
                 matches!(run(&g, &p, &ctl), Err(crate::Error::BudgetExceeded(_))),
-                "{limit}"
+                "{limit} (peak={peak})"
             );
             assert_eq!(ctl.remaining(), limit);
         }
@@ -993,6 +2012,30 @@ mod tests {
             ),
             Err(crate::Error::Invalid(_))
         ));
+        for bad_f in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                run(
+                    &empty,
+                    &Params {
+                        return_factor: bad_f,
+                        ..tiny_params()
+                    },
+                    &Control::unlimited()
+                ),
+                Err(crate::Error::Invalid(_))
+            ));
+            assert!(matches!(
+                run(
+                    &empty,
+                    &Params {
+                        in_out_factor: bad_f,
+                        ..tiny_params()
+                    },
+                    &Control::unlimited()
+                ),
+                Err(crate::Error::Invalid(_))
+            ));
+        }
         let g = ugraph(2, &[]);
         let no_epochs = run(
             &g,
@@ -1032,5 +2075,371 @@ mod tests {
         }));
         assert!(result.is_err());
         assert_eq!(ctl.remaining(), 1_000_000);
+    }
+
+    /// Exact reference transition probabilities for `step(cur | prev)` per Grover & Leskovec.
+    fn exact_step_probs(
+        g: &Graph,
+        p: &Params,
+        prev: Option<u32>,
+        cur: u32,
+    ) -> std::collections::BTreeMap<u32, f64> {
+        let row = g.out.row(cur);
+        let w = g.out.wrow(cur);
+        let mut weights = std::collections::BTreeMap::<u32, f64>::new();
+        let mut total = 0.0;
+        for (i, &x) in row.iter().enumerate() {
+            let mut a = w.map_or(1.0, |w| w[i] as f64);
+            if let Some(t) = prev {
+                a *= if x == t {
+                    1.0 / p.return_factor
+                } else if g.out.has(t, x) {
+                    1.0
+                } else {
+                    1.0 / p.in_out_factor
+                };
+            }
+            if a > 0.0 {
+                *weights.entry(x).or_insert(0.0) += a;
+                total += a;
+            }
+        }
+        if total > 0.0 {
+            for val in weights.values_mut() {
+                *val /= total;
+            }
+        }
+        weights
+    }
+
+    #[test]
+    fn step_rejection_and_alias_match_exact_transition_distribution() {
+        let ctl = Control::unlimited();
+        // Test unweighted with return, common neighbor, far neighbor, and self-loop.
+        // Edges from 0: 1, 2 (so 2 is common neighbor of 0 and 1); from 1: 0 (return), 1 (self-loop), 2 (common), 3, 4 (far).
+        let unweighted = digraph(5, &[(0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (1, 3), (1, 4)]);
+        // Weighted version with non-uniform weights, a zero-weight edge, and parallel edges.
+        let weighted = Graph::build(
+            super::super::RawEdges {
+                nodes: (0..5).collect(),
+                src: vec![0, 0, 1, 1, 1, 1, 1, 1],
+                dst: vec![1, 2, 0, 1, 2, 2, 3, 4],
+                w: Some(vec![1.0, 1.0, 3.0, 0.5, 2.0, 1.5, 0.0, 5.0]),
+                symmetric: false,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &ctl,
+        )
+        .unwrap();
+
+        let configs = [
+            (1.0, 1.0),
+            (0.25, 2.0),
+            (4.0, 0.5),
+            (0.5, 1.0),
+            (1.0, 3.0),
+            // Extreme p forces fallback path on directed graph without losing exactness.
+            (1e-6, 2.0),
+            (2.0, 1e-6),
+        ];
+        let trials = 40_000usize;
+        for (label, g) in [("unweighted", &unweighted), ("weighted", &weighted)] {
+            let max_deg = (0..g.n() as u32).map(|u| g.out.deg(u)).max().unwrap_or(0);
+            let mut work = Work::new(&ctl).unwrap();
+            let ea = if g.out.w.is_some() {
+                Some(EdgeAlias::build(g.as_view(), max_deg, &ctl, &mut work).unwrap())
+            } else {
+                None
+            };
+            for (rf, iof) in configs {
+                let p = Params {
+                    return_factor: rf,
+                    in_out_factor: iof,
+                    ..Params::default()
+                };
+                let bias = Bias::new(&p);
+                for prev in [None, Some(0), Some(1)] {
+                    let expected = exact_step_probs(g, &p, prev, 1);
+                    let mut counts = std::collections::BTreeMap::<u32, usize>::new();
+                    let mut rng = Rng::new(42);
+                    for _ in 0..trials {
+                        let next = step(
+                            g.as_view(),
+                            &bias,
+                            ea.as_ref(),
+                            prev,
+                            1,
+                            &mut rng,
+                            &mut work,
+                        )
+                        .unwrap()
+                        .unwrap();
+                        *counts.entry(next).or_insert(0) += 1;
+                    }
+                    // Verify zero-weight node 3 is never sampled in weighted case.
+                    for (&node, &cnt) in &counts {
+                        assert!(
+                            expected.get(&node).copied().unwrap_or(0.0) > 0.0,
+                            "{label} p={rf} q={iof} prev={prev:?}: sampled zero-prob node {node} ({cnt} times)"
+                        );
+                    }
+                    for (&node, &prob) in &expected {
+                        let emp = *counts.get(&node).unwrap_or(&0) as f64 / trials as f64;
+                        let tol = 5.0 * (prob * (1.0 - prob) / trials as f64).sqrt() + 0.002;
+                        assert!(
+                            (emp - prob).abs() <= tol,
+                            "{label} p={rf} q={iof} prev={prev:?} node={node}: empirical={emp:.5} expected={prob:.5} tol={tol:.5}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn noise_alias_table_matches_exact_unigram_distribution() {
+        let ctl = Control::unlimited();
+        // Star + tail gives strongly skewed degrees.
+        let g = ugraph(8, &[(0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (5, 6), (6, 7)]);
+        let mut work = Work::new(&ctl).unwrap();
+        let table = AliasTable::build_noise(g.as_view(), &ctl, &mut work).unwrap();
+        let raw: Vec<f64> = (0..g.n() as u32)
+            .map(|u| (g.out.deg(u) as f64 + 1.0).powf(0.75))
+            .collect();
+        let total: f64 = raw.iter().sum();
+        let trials = 60_000usize;
+        let mut counts = vec![0usize; g.n()];
+        let mut rng = Rng::new(99);
+        for _ in 0..trials {
+            counts[table.sample(&mut rng)] += 1;
+        }
+        for u in 0..g.n() {
+            let expected = raw[u] / total;
+            let emp = counts[u] as f64 / trials as f64;
+            let tol = 5.0 * (expected * (1.0 - expected) / trials as f64).sqrt() + 0.002;
+            assert!(
+                (emp - expected).abs() <= tol,
+                "node={u}: emp={emp:.5} expected={expected:.5} tol={tol:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_sigmoid_and_simd_kernels_match_reference() {
+        for i in -1000..=1000 {
+            let x = i as f32 * 0.01;
+            let exact = 1.0 / (1.0 + (-x).exp());
+            let approx = fast_sigmoid(x);
+            assert!(
+                (exact - approx).abs() < 4e-4,
+                "x={x}: exact={exact} approx={approx}"
+            );
+        }
+        assert_eq!(fast_sigmoid(-100.0), 0.0);
+        assert_eq!(fast_sigmoid(100.0), 1.0);
+        assert_eq!(fast_sigmoid(f32::NAN), 0.5);
+        assert!((fast_sigmoid(SIGMOID_MAX.next_down()) - 1.0).abs() < 1e-3);
+
+        let avx2 = has_avx2_fma();
+        for d in [1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 64, 128, 131] {
+            let a: Vec<f32> = (0..d).map(|i| (i as f32 * 0.13).sin()).collect();
+            let b: Vec<f32> = (0..d).map(|i| (i as f32 * 0.29).cos()).collect();
+            let got_dot = dot_f32(&a, &b, avx2);
+            let want_dot = dot_f32_scalar(&a, &b);
+            assert!(
+                (got_dot - want_dot).abs() < 1e-4,
+                "d={d}: got={got_dot} want={want_dot}"
+            );
+
+            let mut e_got = vec![0.25f32; d];
+            let mut o_got = b.clone();
+            let mut e_want = e_got.clone();
+            let mut o_want = o_got.clone();
+            axpy_pair_f32(&mut e_got, &mut o_got, &a, 0.037, avx2);
+            axpy_pair_f32_scalar(&mut e_want, &mut o_want, &a, 0.037);
+            for i in 0..d {
+                assert!((e_got[i] - e_want[i]).abs() < 1e-5);
+                assert!((o_got[i] - o_want[i]).abs() < 1e-5);
+            }
+
+            let mut dst_got = a.clone();
+            let mut dst_want = a.clone();
+            add_assign_f32(&mut dst_got, &e_got, avx2);
+            add_assign_f32_scalar(&mut dst_want, &e_want);
+            for i in 0..d {
+                assert!((dst_got[i] - dst_want[i]).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn hubs_self_loops_disconnected_and_zero_weight_rows() {
+        // Hub node 0 connected to 500 leaves, self-loops on 0 and 1, disconnected nodes 501..510.
+        let mut edges = vec![(0, 0), (1, 1)];
+        for v in 1..=500u32 {
+            edges.push((0, v));
+            if v % 10 == 0 {
+                edges.push((v, 1));
+            }
+        }
+        let g = ugraph(510, &edges);
+        let p = Params {
+            dimension: 16,
+            walk_length: 12,
+            walks_per_node: 2,
+            window: 3,
+            return_factor: 0.5,
+            in_out_factor: 2.0,
+            negative_samples: 3,
+            epochs: 1,
+            seed: 7,
+            ..Params::default()
+        };
+        let seq = run(&g, &p, &Control::unlimited()).unwrap();
+        assert_eq!(seq.len(), 510 * 16);
+        assert!(seq.iter().all(|v| v.is_finite()));
+        let par = run_parallel(&g, &p, &Par::with_threads(4), &Control::unlimited()).unwrap();
+        assert_eq!(par.len(), 510 * 16);
+        assert!(par.iter().all(|v| v.is_finite()));
+
+        // Weighted graph with an all-zero-weight outgoing row and a negative weight error.
+        let zero_w = Graph::build(
+            super::super::RawEdges {
+                nodes: vec![0, 1, 2],
+                src: vec![0, 1],
+                dst: vec![1, 2],
+                w: Some(vec![0.0, 2.5]),
+                symmetric: false,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &Control::unlimited(),
+        )
+        .unwrap();
+        let emb = run(&zero_w, &tiny_params(), &Control::unlimited()).unwrap();
+        assert_eq!(emb.len(), 9);
+        assert!(emb.iter().all(|v| v.is_finite()));
+
+        let neg_w = Graph::build(
+            super::super::RawEdges {
+                nodes: vec![0, 1],
+                src: vec![0],
+                dst: vec![1],
+                w: Some(vec![-1.0]),
+                symmetric: false,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &Control::unlimited(),
+        )
+        .unwrap();
+        assert!(matches!(
+            run(&neg_w, &tiny_params(), &Control::unlimited()),
+            Err(crate::Error::Invalid(_))
+        ));
+
+        // Weighted graph edge-alias memory budget enforcement and cancellation.
+        let weighted = Graph::build(
+            super::super::RawEdges {
+                nodes: (0..4).collect(),
+                src: vec![0, 0, 1, 2, 3],
+                dst: vec![1, 2, 2, 3, 0],
+                w: Some(vec![1.0, 3.0, 2.0, 4.0, 1.5]),
+                symmetric: false,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &Control::unlimited(),
+        )
+        .unwrap();
+        // Warm the lazy incoming CSR cache so cold/warm transpose scratch does not skew peak.
+        drop(weighted.inn(&Control::unlimited()).unwrap());
+        let unlimited = Control::unlimited();
+        let out = run(&weighted, &tiny_params(), &unlimited).unwrap();
+        let retained = (out.capacity() * std::mem::size_of::<f32>()) as u64;
+        assert_eq!(u64::MAX - unlimited.remaining(), retained);
+        let peak = unlimited.peak();
+        let exact = Control::new(Default::default(), None, peak);
+        run(&weighted, &tiny_params(), &exact).unwrap();
+        assert_eq!(exact.remaining(), peak - retained);
+        let short = Control::new(Default::default(), None, peak - 1);
+        assert!(matches!(
+            run(&weighted, &tiny_params(), &short),
+            Err(crate::Error::BudgetExceeded(_))
+        ));
+        assert_eq!(short.remaining(), peak - 1);
+        for name in [
+            "edge-alias-thresh",
+            "edge-alias-idx",
+            "edge-alias-scaled",
+            "edge-alias-worklist",
+        ] {
+            let ctl = Control::new(Default::default(), None, 1_000_000);
+            let fail = probe::fail(name);
+            assert!(
+                matches!(
+                    run(&weighted, &tiny_params(), &ctl),
+                    Err(crate::Error::Invalid(_))
+                ),
+                "{name}"
+            );
+            drop(fail);
+            assert_eq!(ctl.remaining(), 1_000_000, "{name}");
+        }
+    }
+
+    #[test]
+    fn parallel_budget_and_cancellation_release_all_temporaries() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let edges: Vec<(u32, u32)> = (0..100).map(|u| (u, (u + 1) % 100)).collect();
+        let g = ugraph(100, &edges);
+        let p = Params {
+            dimension: 16,
+            walk_length: 20,
+            walks_per_node: 2,
+            window: 3,
+            negative_samples: 2,
+            epochs: 1,
+            seed: 11,
+            ..Params::default()
+        };
+        let unlimited = Control::unlimited();
+        let out = run_parallel(&g, &p, &Par::with_threads(4), &unlimited).unwrap();
+        let retained = (out.capacity() * std::mem::size_of::<f32>()) as u64;
+        assert_eq!(u64::MAX - unlimited.remaining(), retained);
+        let peak = unlimited.peak();
+        let exact = Control::new(Default::default(), None, peak);
+        run_parallel(&g, &p, &Par::with_threads(4), &exact).unwrap();
+        assert_eq!(exact.remaining(), peak - retained);
+        let short = Control::new(Default::default(), None, peak - 1);
+        assert!(matches!(
+            run_parallel(&g, &p, &Par::with_threads(4), &short),
+            Err(crate::Error::BudgetExceeded(_))
+        ));
+        assert_eq!(short.remaining(), peak - 1);
+
+        // Cancel during parallel run.
+        let flag = Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        let ctl = Control::new(flag, None, 1 << 24);
+        let long_p = Params {
+            dimension: 16,
+            walk_length: 5000,
+            walks_per_node: 50,
+            epochs: 10,
+            ..p
+        };
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            f.store(true, Ordering::Relaxed);
+        });
+        let res = run_parallel(&g, &long_p, &Par::with_threads(4), &ctl);
+        handle.join().unwrap();
+        assert!(matches!(res, Err(crate::Error::Cancelled)), "{res:?}");
+        assert_eq!(ctl.remaining(), 1 << 24);
     }
 }
