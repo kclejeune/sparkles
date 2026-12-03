@@ -1832,169 +1832,41 @@ mod tests {
         }
     }
 
-    macro_rules! abort_case {
-        ($name:ident, $check:ident, $fail:expr, $no_wait:expr, $dry:expr) => {
-            #[test]
-            fn $name() {
-                patch_abort_case(AbortCheck::$check, $fail, $no_wait, $dry);
-            }
+    macro_rules! abort_cases {
+        ($($name:ident => ($check:ident, $fail:expr, $no_wait:expr, $dry:expr);)+) => {
+            $(
+                #[test]
+                fn $name() {
+                    patch_abort_case(AbortCheck::$check, $fail, $no_wait, $dry);
+                }
+            )+
         };
     }
-    abort_case!(
-        plain_patch_abort_reports_published_success,
-        Plain,
-        false,
-        false,
-        false
-    );
-    abort_case!(
-        plain_patch_abort_reports_published_failure,
-        Plain,
-        true,
-        false,
-        false
-    );
-    abort_case!(plain_patch_abort_no_wait_is_busy, Plain, false, true, false);
-    abort_case!(
-        plain_patch_abort_no_wait_is_busy_before_a_failed_fence,
-        Plain,
-        true,
-        true,
-        false
-    );
-    abort_case!(
-        discarded_patch_abort_reports_published_success,
-        Discarded,
-        false,
-        false,
-        false
-    );
-    abort_case!(
-        discarded_patch_abort_reports_published_failure,
-        Discarded,
-        true,
-        false,
-        false
-    );
-    abort_case!(
-        ignored_prev_patch_abort_reports_published,
-        Ignored,
-        true,
-        false,
-        false
-    );
-    abort_case!(
-        foreign_prev_patch_abort_reports_published,
-        Foreign,
-        true,
-        false,
-        false
-    );
-    abort_case!(
-        leading_prev_patch_abort_waits_for_success,
-        Leading,
-        false,
-        false,
-        false
-    );
-    abort_case!(
-        leading_prev_patch_abort_propagates_failure,
-        Leading,
-        true,
-        false,
-        false
-    );
-    abort_case!(
-        leading_prev_patch_abort_no_wait_is_busy,
-        Leading,
-        false,
-        true,
-        false
-    );
-    abort_case!(
-        late_prev_patch_abort_waits_for_success,
-        Late,
-        false,
-        false,
-        false
-    );
-    abort_case!(
-        late_prev_patch_abort_propagates_failure,
-        Late,
-        true,
-        false,
-        false
-    );
-    abort_case!(
-        late_prev_patch_abort_no_wait_is_busy,
-        Late,
-        false,
-        true,
-        false
-    );
-    abort_case!(
-        precondition_patch_abort_waits_for_success,
-        Core,
-        false,
-        false,
-        false
-    );
-    abort_case!(
-        precondition_patch_abort_propagates_failure,
-        Core,
-        true,
-        false,
-        false
-    );
-    abort_case!(
-        precondition_patch_abort_no_wait_is_busy,
-        Core,
-        false,
-        true,
-        false
-    );
-    abort_case!(
-        leading_dry_patch_abort_reports_unchecked_after_admission,
-        Leading,
-        false,
-        false,
-        true
-    );
-    abort_case!(
-        late_dry_patch_abort_reports_checked_after_admission,
-        Late,
-        false,
-        false,
-        true
-    );
-    abort_case!(
-        leading_dry_patch_abort_admission_propagates_failure,
-        Leading,
-        true,
-        false,
-        true
-    );
-    abort_case!(
-        late_dry_patch_abort_admission_propagates_failure,
-        Late,
-        true,
-        false,
-        true
-    );
-    abort_case!(
-        leading_dry_patch_abort_admission_no_wait_is_busy,
-        Leading,
-        false,
-        true,
-        true
-    );
-    abort_case!(
-        late_dry_patch_abort_admission_no_wait_is_busy,
-        Late,
-        false,
-        true,
-        true
-    );
+    abort_cases! {
+        plain_patch_abort_reports_published_success => (Plain, false, false, false);
+        plain_patch_abort_reports_published_failure => (Plain, true, false, false);
+        plain_patch_abort_no_wait_is_busy => (Plain, false, true, false);
+        plain_patch_abort_no_wait_is_busy_before_a_failed_fence => (Plain, true, true, false);
+        discarded_patch_abort_reports_published_success => (Discarded, false, false, false);
+        discarded_patch_abort_reports_published_failure => (Discarded, true, false, false);
+        ignored_prev_patch_abort_reports_published => (Ignored, true, false, false);
+        foreign_prev_patch_abort_reports_published => (Foreign, true, false, false);
+        leading_prev_patch_abort_waits_for_success => (Leading, false, false, false);
+        leading_prev_patch_abort_propagates_failure => (Leading, true, false, false);
+        leading_prev_patch_abort_no_wait_is_busy => (Leading, false, true, false);
+        late_prev_patch_abort_waits_for_success => (Late, false, false, false);
+        late_prev_patch_abort_propagates_failure => (Late, true, false, false);
+        late_prev_patch_abort_no_wait_is_busy => (Late, false, true, false);
+        precondition_patch_abort_waits_for_success => (Core, false, false, false);
+        precondition_patch_abort_propagates_failure => (Core, true, false, false);
+        precondition_patch_abort_no_wait_is_busy => (Core, false, true, false);
+        leading_dry_patch_abort_reports_unchecked_after_admission => (Leading, false, false, true);
+        late_dry_patch_abort_reports_checked_after_admission => (Late, false, false, true);
+        leading_dry_patch_abort_admission_propagates_failure => (Leading, true, false, true);
+        late_dry_patch_abort_admission_propagates_failure => (Late, true, false, true);
+        leading_dry_patch_abort_admission_no_wait_is_busy => (Leading, false, true, true);
+        late_dry_patch_abort_admission_no_wait_is_busy => (Late, false, true, true);
+    }
 
     fn fresh_prefix_case(fail: bool) {
         let dir = tempfile::tempdir().unwrap();

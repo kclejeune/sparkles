@@ -5,10 +5,11 @@
 //! whole within its bounds. The ignored sweep writes the state of every fixture that has a
 //! HermiT reference, for the lane's comparison with the base.
 
+use super::reference_with_consistency as reference;
 use sparkles_owl::classify::{Classifier, Consistency, Expansion, Limits};
 use sparkles_owl::model::*;
 use sparkles_owl::ofn_read;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 const THING: &str = "http://www.w3.org/2002/07/owl#Thing";
@@ -16,55 +17,6 @@ const NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
-fn iris(line: &str) -> Vec<String> {
-    line.split('<')
-        .skip(1)
-        .filter_map(|p| p.split_once('>').map(|(iri, _)| iri.to_string()))
-        .collect()
-}
-
-/// The subsumptions between `classes` that a reference taxonomy entails, and whether the
-/// reference is inconsistent.
-fn reference(text: &str, classes: &BTreeSet<String>) -> (BTreeSet<(String, String)>, bool) {
-    let mut up: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for line in text.lines() {
-        let ns = iris(line);
-        if line.starts_with("SubClassOf(") && ns.len() == 2 {
-            up.entry(ns[0].clone()).or_default().insert(ns[1].clone());
-        } else if line.starts_with("EquivalentClasses(") {
-            for a in &ns {
-                for b in &ns {
-                    up.entry(a.clone()).or_default().insert(b.clone());
-                }
-            }
-        }
-    }
-    let above = |c: &str| -> BTreeSet<String> {
-        let mut seen = BTreeSet::from([c.to_string(), THING.to_string()]);
-        let mut stack = vec![c.to_string()];
-        while let Some(x) = stack.pop() {
-            for y in up.get(&x).into_iter().flatten() {
-                if seen.insert(y.clone()) {
-                    stack.push(y.clone());
-                }
-            }
-        }
-        seen
-    };
-    let inconsistent = above(THING).contains(NOTHING);
-    let mut out = BTreeSet::new();
-    for a in classes {
-        let s = above(a);
-        let unsat = inconsistent || s.contains(NOTHING);
-        for b in classes {
-            if unsat || s.contains(b) || b == THING || a == NOTHING {
-                out.insert((a.clone(), b.clone()));
-            }
-        }
-    }
-    (out, inconsistent)
 }
 
 /// One run's state on a fixture: declined, passed a bound, taken whole, complete, the

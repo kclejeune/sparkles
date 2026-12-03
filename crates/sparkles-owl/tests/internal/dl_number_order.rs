@@ -614,53 +614,7 @@ fn a_stopped_run_leaves_the_class_of_a_waiting_minimum_open() {
 const THING: &str = "http://www.w3.org/2002/07/owl#Thing";
 const NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
 
-/// The subsumptions between `classes` that a reference taxonomy in functional-style
-/// syntax entails, as `tests/dl_fixtures.rs` reads it.
-fn reference(text: &str, classes: &BTreeSet<String>) -> BTreeSet<(String, String)> {
-    let iris = |line: &str| -> Vec<String> {
-        line.split('<')
-            .skip(1)
-            .filter_map(|p| p.split_once('>').map(|(iri, _)| iri.to_string()))
-            .collect()
-    };
-    let mut up: std::collections::BTreeMap<String, BTreeSet<String>> = Default::default();
-    for line in text.lines() {
-        let ns = iris(line);
-        if line.starts_with("SubClassOf(") && ns.len() == 2 {
-            up.entry(ns[0].clone()).or_default().insert(ns[1].clone());
-        } else if line.starts_with("EquivalentClasses(") {
-            for a in &ns {
-                for b in &ns {
-                    up.entry(a.clone()).or_default().insert(b.clone());
-                }
-            }
-        }
-    }
-    let above = |c: &str| -> BTreeSet<String> {
-        let mut seen = BTreeSet::from([c.to_string(), THING.to_string()]);
-        let mut stack = vec![c.to_string()];
-        while let Some(x) = stack.pop() {
-            for y in up.get(&x).into_iter().flatten() {
-                if seen.insert(y.clone()) {
-                    stack.push(y.clone());
-                }
-            }
-        }
-        seen
-    };
-    let inconsistent = above(THING).contains(NOTHING);
-    let mut out = BTreeSet::new();
-    for a in classes {
-        let s = above(a);
-        let unsat = inconsistent || s.contains(NOTHING);
-        for b in classes {
-            if unsat || s.contains(b) || b == THING || a == NOTHING {
-                out.insert((a.clone(), b.clone()));
-            }
-        }
-    }
-    out
-}
+use super::reference;
 
 /// The fixtures of roadmap item 603 with a minimum or exact cardinality of two or more,
 /// classified with counting and the order on one thread and on four with the eager

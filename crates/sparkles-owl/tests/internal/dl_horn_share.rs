@@ -8,10 +8,11 @@
 //! rooted run leaves out no axiom that the default run takes, apart from data axioms and
 //! two cases whose default run takes the disjunctive rules without the root.
 
+use super::reference_with_consistency as reference;
 use sparkles_owl::classify::{Classification, Classifier, Consistency, Error, Expansion, Limits};
 use sparkles_owl::model::*;
 use sparkles_owl::ofn_read;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -51,55 +52,6 @@ const DATA_ATTEMPT: [&str; 4] = ["data-004", "data-040", "data-046", "data-047"]
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl603")
-}
-
-fn iris(line: &str) -> Vec<String> {
-    line.split('<')
-        .skip(1)
-        .filter_map(|p| p.split_once('>').map(|(iri, _)| iri.to_string()))
-        .collect()
-}
-
-/// The subsumptions between `classes` that HermiT's taxonomy entails, and whether it says
-/// the ontology is inconsistent.
-fn reference(text: &str, classes: &BTreeSet<String>) -> (BTreeSet<(String, String)>, bool) {
-    let mut up: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for line in text.lines() {
-        let ns = iris(line);
-        if line.starts_with("SubClassOf(") && ns.len() == 2 {
-            up.entry(ns[0].clone()).or_default().insert(ns[1].clone());
-        } else if line.starts_with("EquivalentClasses(") {
-            for a in &ns {
-                for b in &ns {
-                    up.entry(a.clone()).or_default().insert(b.clone());
-                }
-            }
-        }
-    }
-    let above = |c: &str| -> BTreeSet<String> {
-        let mut seen = BTreeSet::from([c.to_string(), THING.to_string()]);
-        let mut stack = vec![c.to_string()];
-        while let Some(x) = stack.pop() {
-            for y in up.get(&x).into_iter().flatten() {
-                if seen.insert(y.clone()) {
-                    stack.push(y.clone());
-                }
-            }
-        }
-        seen
-    };
-    let inconsistent = above(THING).contains(NOTHING);
-    let mut out = BTreeSet::new();
-    for a in classes {
-        let s = above(a);
-        let unsat = inconsistent || s.contains(NOTHING);
-        for b in classes {
-            if unsat || s.contains(b) || b == THING || a == NOTHING {
-                out.insert((a.clone(), b.clone()));
-            }
-        }
-    }
-    (out, inconsistent)
 }
 
 struct Case {
