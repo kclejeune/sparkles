@@ -1704,6 +1704,38 @@ fn read_config_hashed(root: &Path) -> Result<Option<(ShexValidationConfig, Strin
     Ok(Some((cfg, sha256_hex(&bytes))))
 }
 
+/// Validate a staged ShEx configuration, its copied schema, and its shape map from `dir`
+/// without mutating any live store, constructing the candidate [`ShexGuard`] before live
+/// settings files are replaced (spec F10 §4.6; P1-4).
+pub fn validate_staged(dir: &Path, snap: &Arc<Snapshot>) -> Result<Option<Arc<ShexGuard>>> {
+    let Some((cfg, hash)) = read_config_hashed(dir)? else {
+        return Ok(None);
+    };
+    if cfg.mode == GuardMode::Off {
+        return Ok(None);
+    }
+    let legacy_copy = cfg.schema.graphs.is_none() && cfg.schema.copy_sha256.is_none();
+    let source = cfg
+        .schema
+        .file
+        .as_ref()
+        .map(|_| load_copy(&cfg, dir))
+        .transpose()?;
+    let loaded = load(&cfg, snap, source)?;
+    let map = parse_map(&cfg.shape_map, &loaded.compiled)?;
+    let g = Arc::new(ShexGuard::new(
+        cfg,
+        loaded,
+        map,
+        Some((dir.to_path_buf(), hash)),
+    ));
+    if legacy_copy {
+        let model = g.model();
+        let _ = g.validate_state(&model, snap, Before::Establish, &WriteOptions::default())?;
+    }
+    Ok(Some(g))
+}
+
 /// Install the guard of a persistent store from its ShEx `validation.json` (after
 /// [`Store::open`]): the schema is read from its copy in the database, without
 /// resolving anything. Without a configuration nothing happens. A configuration that

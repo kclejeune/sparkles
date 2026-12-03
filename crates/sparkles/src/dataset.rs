@@ -1188,8 +1188,8 @@ impl Dataset {
         if let Some(rec) = crate::reasoning::try_read_record(dir)? {
             let _ = RecordedReasoning::admit(Some(rec), self.inner.pool.as_ref())?;
         }
-        // Write-time validation (`validation.json` + shapes/schema files).
-        crate::write_guard::validate_dir(dir)?;
+        // Write-time validation (`validation.json` + shapes/schema files + candidate guard).
+        crate::write_guard::validate_dir(dir, &self.inner.store)?;
         // Auxiliary index configs (`text.json`, `geo.json`, `vector.json`).
         if let Ok(bytes) = std::fs::read(dir.join("text.json")) {
             let _cfg: crate::text::TextConfig =
@@ -1225,6 +1225,10 @@ impl Dataset {
         *self.inner.reasoning.write() = Arc::new(record);
         match crate::write_guard::install(&self.inner.store) {
             Ok(g) => {
+                if g.is_none() {
+                    self.inner.store.set_guard(None);
+                    self.inner.store.set_guard_required(false);
+                }
                 *self.inner.validation.write() = g;
                 *self.inner.guard_error.write() = None;
                 self.inner.store.set_guard_missing_reason(None);

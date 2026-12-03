@@ -1360,6 +1360,23 @@ pub fn configured_shapes(store: &Store) -> Result<Option<(ValidationConfig, Shap
     Ok(Some((cfg, shapes)))
 }
 
+/// Validate a staged SHACL configuration and its shapes from `dir` without mutating
+/// any live store, constructing the candidate [`ShaclGuard`] to verify parsing and
+/// compilation before live settings files are replaced (spec F10 §4.6; P1-4).
+pub fn validate_staged(dir: &Path, snap: &Snapshot) -> Result<Option<Arc<ShaclGuard>>> {
+    let Some((cfg, hash)) = read_config_hashed(dir)? else {
+        return Ok(None);
+    };
+    if cfg.mode == GuardMode::Off {
+        return Ok(None);
+    }
+    let (shapes, file_shapes) = load_shapes(&cfg, Some(dir), snap)?;
+    let loaded = Loaded::new(shapes);
+    let mut g = ShaclGuard::new(cfg, loaded, Some((dir.to_path_buf(), hash)));
+    g.file_shapes = file_shapes;
+    Ok(Some(Arc::new(g)))
+}
+
 /// Install the guard of a persistent store from its `validation.json` (after
 /// [`Store::open`]). Without a configuration nothing happens. A configuration that
 /// cannot be loaded is an error, and the store keeps refusing writes (fail closed). The

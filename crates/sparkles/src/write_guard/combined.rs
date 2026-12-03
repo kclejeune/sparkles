@@ -329,6 +329,13 @@ fn prepare(
     Ok((WriteGuard::Combined(Arc::new(guard)), summary))
 }
 
+pub(super) fn validate_dir(dir: &std::path::Path, snap: &Arc<Snapshot>) -> Result<WriteGuard> {
+    let bytes = std::fs::read(dir.join(CONFIG_FILE))?;
+    let configs = parse_configs(serde_json::from_slice(&bytes).map_err(invalid)?)?;
+    let (guard, _) = prepare(configs, snap, &sparkles_shex::NoImports, false)?;
+    Ok(guard)
+}
+
 pub(super) fn install(store: &Store) -> Result<WriteGuard> {
     let root = store.root().expect("persistent validation installation");
     let txn = store.write_as(CommitKind::Transaction);

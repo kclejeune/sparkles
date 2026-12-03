@@ -337,45 +337,33 @@ pub fn mode_name(m: crate::guard::GuardMode) -> &'static str {
     }
 }
 
-/// Validate `<dir>/validation.json` and any referenced local shape/schema files before
-/// touching live dataset settings (spec F10 §4.6; P1-5).
-pub(crate) fn validate_dir(dir: &std::path::Path) -> Result<()> {
+/// Validate `<dir>/validation.json`, parse and compile any referenced local shape/schema
+/// files, and construct the candidate guard before touching live dataset settings
+/// (spec F10 §4.6; P1-4).
+pub(crate) fn validate_dir(dir: &std::path::Path, store: &Store) -> Result<()> {
     let Some(language) = crate::guard::config::config_language(dir)? else {
         return Ok(());
     };
     #[cfg(any(feature = "shacl", feature = "shex"))]
     let failed = |e: anyhow::Error| Error::invalid(format!("{e:#}"));
+    #[cfg(any(feature = "shacl", feature = "shex"))]
+    let snap = store.snapshot();
+    #[cfg(not(any(feature = "shacl", feature = "shex")))]
+    let _ = store;
     match language {
         #[cfg(feature = "shacl")]
         GuardLanguage::Shacl => {
-            let Some(cfg) = sparkles_shacl::guard::read_config(dir).map_err(failed)? else {
-                return Ok(());
-            };
-            if cfg.mode != crate::guard::GuardMode::Off
-                && cfg.shapes.inline.is_none()
-                && cfg.shapes.graphs.is_none()
-            {
-                let shapes_path = dir.join(sparkles_shacl::guard::SHAPES_FILE);
-                if !shapes_path.is_file() {
-                    return Err(Error::invalid(format!(
-                        "validation.json references {} which is absent from the settings bundle",
-                        sparkles_shacl::guard::SHAPES_FILE
-                    )));
-                }
-            }
+            let _ = sparkles_shacl::guard::validate_staged(dir, &snap).map_err(failed)?;
             Ok(())
         }
         #[cfg(feature = "shex")]
         GuardLanguage::Shex => {
-            let _ = sparkles_shex::guard::read_config(dir).map_err(failed)?;
+            let _ = sparkles_shex::guard::validate_staged(dir, &snap).map_err(failed)?;
             Ok(())
         }
         #[cfg(all(feature = "shacl", feature = "shex"))]
         GuardLanguage::Combined => {
-            let bytes = std::fs::read(dir.join(crate::guard::config::CONFIG_FILE))?;
-            let raw: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|e| Error::invalid(format!("validation.json: {e}")))?;
-            let _ = combined::parse_configs(raw)?;
+            let _ = combined::validate_dir(dir, &snap)?;
             Ok(())
         }
         #[cfg(not(all(feature = "shacl", feature = "shex")))]
