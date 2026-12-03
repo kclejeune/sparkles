@@ -1313,7 +1313,7 @@ impl BranchSet {
             super::require_real_dir(&branches_dir, BRANCHES_DIR)?;
             require_family_branch_file(&root, self.dataset_id, &entry)?;
         }
-        store.branching.retired.store(retired, Ordering::Relaxed);
+        store.branching.retired.store(retired, Ordering::Release);
         self.register_opening(&store);
         self.stores.lock().insert(id, store.clone());
         Ok(store)
@@ -2143,9 +2143,20 @@ impl Store {
         f(root).map(Some)
     }
 
+    /// Refuse writes to a deleted or retired branch regardless of commit kind.
+    pub(crate) fn check_branch_writable(&self) -> Result<()> {
+        if self.branching.deleted.load(Ordering::Acquire)
+            || self.branching.retired.load(Ordering::Acquire)
+        {
+            return Err(branch::no_such_branch(&self.branch_name()));
+        }
+        Ok(())
+    }
+
     /// `BranchProtected` for a commit of `kind` on a protected branch: merges and the
-    /// embedding worker's commits pass.
+    /// embedding worker's commits pass, unless the branch has been deleted or retired.
     pub(crate) fn check_protected(&self, kind: CommitKind) -> Result<()> {
+        self.check_branch_writable()?;
         if self.branch_protected() && !matches!(kind, CommitKind::Merge | CommitKind::Embed) {
             return Err(branch::protected(&self.branch_name()));
         }
@@ -4502,6 +4513,9 @@ impl Store {
             });
         }
         let pruned = next.prune_retired();
+        for id in &pruned {
+            self.check_branch_writer(&set, *id)?;
+        }
         set.save(&next)?;
         *t = next;
         {
@@ -4511,24 +4525,61 @@ impl Store {
                 epochs.remove(id);
             }
         }
+        // Mark any open handles retired or deleted BEFORE releasing `metadata_publish_gate`
+        // and `set.table`, so any concurrent branch commit that acquires
+        // `metadata_publish_gate` after this commit point refuses publication immediately.
+        {
+            let stores = set.stores.lock();
+            if retire {
+                if let Some(s) = stores.get(&e.id) {
+                    s.branching.retired.store(true, Ordering::Release);
+                    s.branching.protected.store(true, Ordering::Release);
+                }
+            } else if let Some(s) = stores.get(&e.id) {
+                s.branching.deleted.store(true, Ordering::Release);
+            }
+            for id in &pruned {
+                if let Some(s) = stores.get(id) {
+                    s.branching.deleted.store(true, Ordering::Release);
+                }
+            }
+        }
         if let Some(writer) = writer.as_mut()
             && !retire
         {
             // A caller may still hold this store or be waiting on its writer.
             // Refuse writes after the branch's storage has been dropped from the table.
             writer.poisoned = true;
+            writer.tap = None;
         }
         drop(t);
         drop(_publish_gate);
         drop(holds);
         drop(publishing);
         self.failpoint("branch-delete-committed");
+        let already_locked_id = writer.as_ref().map(|_| e.id);
         if retire {
-            // its store stays for the branches created from it, read-only
-            if let Some(s) = set.stores.lock().get(&e.id).cloned() {
-                let _fence = s.branching.sidecar_fence.write();
-                s.branching.retired.store(true, Ordering::Release);
-                s.branching.protected.store(true, Ordering::Relaxed);
+            // Its store stays for the branches created from it, read-only. Wait for any
+            // concurrent open to install into `set.stores`, then serialize with any
+            // in-flight writer and drain active group commits without holding table,
+            // hold, or publish locks.
+            let retired_store = {
+                let _opening = set.opening.lock();
+                set.stores.lock().get(&e.id).cloned()
+            };
+            if let Some(s) = retired_store {
+                if already_locked_id != Some(e.id) {
+                    let mut w = s.writer.lock();
+                    let _ = s.drain_group(&mut w, None);
+                    w.tap = None;
+                    let _fence = s.branching.sidecar_fence.write();
+                    s.branching.retired.store(true, Ordering::Release);
+                    s.branching.protected.store(true, Ordering::Release);
+                } else {
+                    let _fence = s.branching.sidecar_fence.write();
+                    s.branching.retired.store(true, Ordering::Release);
+                    s.branching.protected.store(true, Ordering::Release);
+                }
             }
         }
         drop(writer);
@@ -4549,12 +4600,25 @@ impl Store {
             set.broken.lock().remove(id);
         }
         for store in &removed_stores {
-            // Fence against any in-flight derived sidecar publication on a retained handle
-            // before removing the branch directory.
-            let _fence = store.branching.sidecar_fence.write();
+            // Mark deleted immediately so any waiting writer or active compaction sees
+            // it right away, then lock the writer, drain active group commits, poison
+            // the writer, and fence derived sidecar publication before removing storage.
             store.branching.deleted.store(true, Ordering::Release);
-            if let Some(mem) = &store.mem_history {
-                mem.lock().branch_bases.clear();
+            {
+                let mut w = store.writer.lock();
+                let _ = store.drain_group(&mut w, None);
+                w.poisoned = true;
+                w.tap = None;
+                let _fence = store.branching.sidecar_fence.write();
+                store.branching.deleted.store(true, Ordering::Release);
+                if let Some(mem) = &store.mem_history {
+                    mem.lock().branch_bases.clear();
+                }
+            }
+            // Wait for any in-flight compaction on this branch to observe deletion/poison
+            // and finish cleaning up its build directory before removing the branch dir.
+            while store.compaction.running.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
         drop(removed_stores);
@@ -5578,6 +5642,345 @@ mod source_tests {
         let reopened = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
         drop(reopened);
         assert_eq!(std::fs::read(&merges_path).unwrap(), b"");
+    }
+
+    #[test]
+    fn force_delete_branch_rejects_retained_handle_writes_and_serializes_active_writer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for persistent in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let opts = StoreOptions {
+                group_commit: persistent,
+                ..StoreOptions::default()
+            };
+            let main = Arc::new(if persistent {
+                Store::open(&dir.path().join("db"), opts).unwrap()
+            } else {
+                Store::in_memory(opts)
+            });
+            crate::sparql::update::update(
+                &main,
+                "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+                &Default::default(),
+            )
+            .unwrap();
+
+            // (a) Retained handle writes after `delete_branch(..., force: true)` must fail cleanly.
+            let info = main
+                .create_branch("dev", &BranchOptions::default())
+                .unwrap();
+            let dev = main.branch("dev").unwrap();
+            let existing_quad = {
+                let mut tx = dev.write();
+                let s = tx
+                    .intern(&oxrdf::Term::NamedNode(
+                        oxrdf::NamedNode::new("urn:existing-s").unwrap(),
+                    ))
+                    .unwrap();
+                let p = tx
+                    .intern(&oxrdf::Term::NamedNode(
+                        oxrdf::NamedNode::new("urn:existing-p").unwrap(),
+                    ))
+                    .unwrap();
+                let o = tx
+                    .intern(&oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(
+                        "existing-o",
+                    )))
+                    .unwrap();
+                tx.insert([s, p, o, Id::DEFAULT_GRAPH]).unwrap();
+                tx.commit().unwrap();
+                [s, p, o, Id::DEFAULT_GRAPH]
+            };
+            let head_before = dev.head_commit().seq;
+
+            main.delete_branch("dev", true).unwrap();
+            assert!(dev.branching.deleted.load(Ordering::Acquire));
+            assert!(dev.writer.lock().poisoned);
+            if persistent {
+                let branch_dir = dir
+                    .path()
+                    .join("db")
+                    .join(BRANCHES_DIR)
+                    .join(info.id.to_string());
+                assert!(!branch_dir.exists(), "branch dir must be removed");
+                assert!(
+                    !branch_dir.with_extension("deleting").exists(),
+                    "doomed deleting dir must not linger"
+                );
+            }
+
+            for kind in [
+                CommitKind::Transaction,
+                CommitKind::Update,
+                CommitKind::Merge,
+                CommitKind::Embed,
+            ] {
+                let err = dev
+                    .try_write_with(kind, Default::default())
+                    .err()
+                    .expect("try_write_with on deleted branch must fail");
+                assert_eq!(err.code(), "no-such-branch", "{err:?}");
+
+                let mut tx = dev.write_as(kind);
+                let intern_err = tx
+                    .intern(&oxrdf::Term::NamedNode(
+                        oxrdf::NamedNode::new("urn:new-after-delete").unwrap(),
+                    ))
+                    .expect_err("intern on deleted branch must fail");
+                assert_eq!(intern_err.code(), "no-such-branch", "{intern_err:?}");
+                // Mutating with already-interned IDs and calling commit must also fail.
+                tx.delete(existing_quad).unwrap();
+                let commit_err = tx.commit().expect_err("commit on deleted branch must fail");
+                assert_eq!(commit_err.code(), "no-such-branch", "{commit_err:?}");
+            }
+            let upd_err = crate::sparql::update::update(
+                &dev,
+                "INSERT DATA { <urn:after> <urn:p> \"nope\" }",
+                &Default::default(),
+            )
+            .expect_err("SPARQL update on deleted branch must fail");
+            assert_eq!(upd_err.code(), "no-such-branch", "{upd_err:?}");
+            let compact_err = dev
+                .compact()
+                .expect_err("compact on deleted branch must fail");
+            assert_eq!(compact_err.code(), "no-such-branch", "{compact_err:?}");
+            assert_eq!(dev.head_commit().seq, head_before);
+
+            // (b) Already-admitted writer held across `delete_branch(..., force: true)`:
+            // deletion linearizes first, writer fails cleanly on commit, and directory is gone.
+            let info2 = main
+                .create_branch("active", &BranchOptions::default())
+                .unwrap();
+            let active = main.branch("active").unwrap().shared().unwrap();
+            let (locked_tx, locked_rx) = mpsc::channel();
+            let (commit_tx, commit_rx) = mpsc::channel();
+            let active_writer = active.clone();
+            let writer_thread = std::thread::spawn(move || {
+                let mut txn = active_writer
+                    .try_write_with(CommitKind::Update, Default::default())
+                    .unwrap();
+                let s = txn
+                    .intern(&oxrdf::Term::NamedNode(
+                        oxrdf::NamedNode::new("urn:raced-s").unwrap(),
+                    ))
+                    .unwrap();
+                let p = txn
+                    .intern(&oxrdf::Term::NamedNode(
+                        oxrdf::NamedNode::new("urn:raced-p").unwrap(),
+                    ))
+                    .unwrap();
+                let o = txn
+                    .intern(&oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(
+                        "raced-o",
+                    )))
+                    .unwrap();
+                txn.insert([s, p, o, Id::DEFAULT_GRAPH]).unwrap();
+                locked_tx.send(()).unwrap();
+                // Wait until delete_branch has committed the table and marked `deleted`.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !active_writer.branching.deleted.load(Ordering::Acquire) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "delete_branch should commit table without waiting on an uncommitted writer"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let res = txn.commit();
+                commit_tx.send(res).unwrap();
+            });
+
+            locked_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("writer thread should acquire writer lock");
+            let main_del = main.clone();
+            let del_thread = std::thread::spawn(move || main_del.delete_branch("active", true));
+
+            let commit_res = commit_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("writer commit should complete without deadlock");
+            writer_thread.join().unwrap();
+            del_thread.join().unwrap().unwrap();
+
+            let err = commit_res.expect_err("admitted writer must fail after forced deletion");
+            assert_eq!(err.code(), "no-such-branch", "{err:?}");
+            assert!(active.writer.lock().poisoned);
+            if persistent {
+                let branch_dir = dir
+                    .path()
+                    .join("db")
+                    .join(BRANCHES_DIR)
+                    .join(info2.id.to_string());
+                assert!(!branch_dir.exists());
+            }
+
+            // (c) Persistent group-commit already enqueued in-flight: deletion waits for
+            // the enqueued fence to drain before removing storage, then rejects later writes.
+            if persistent {
+                let info3 = main
+                    .create_branch("grouped", &BranchOptions::default())
+                    .unwrap();
+                let grouped = main.branch("grouped").unwrap().shared().unwrap();
+                let (enq_tx, enq_rx) = mpsc::channel();
+                let (go_tx, go_rx) = mpsc::channel();
+                let go_rx = Mutex::new(go_rx);
+                grouped.set_failpoint(
+                    "group-enqueued-writer-held",
+                    Some(Arc::new(move |_| {
+                        let _ = enq_tx.send(());
+                        let _ = go_rx.lock().recv_timeout(Duration::from_secs(5));
+                    })),
+                );
+                let g_writer = grouped.clone();
+                let g_thread = std::thread::spawn(move || {
+                    crate::sparql::update::update(
+                        &g_writer,
+                        "INSERT DATA { <urn:grouped> <urn:p> \"ok\" }",
+                        &Default::default(),
+                    )
+                });
+                enq_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("grouped commit should pause after enqueue");
+
+                let main_del3 = main.clone();
+                let del_thread3 =
+                    std::thread::spawn(move || main_del3.delete_branch("grouped", true));
+                std::thread::sleep(Duration::from_millis(30));
+                go_tx.send(()).unwrap();
+
+                let g_res = g_thread.join().unwrap();
+                del_thread3.join().unwrap().unwrap();
+                grouped.set_failpoint("group-enqueued-writer-held", None);
+                g_res.expect("already-enqueued grouped commit must finish before dir removal");
+                let after_err = crate::sparql::update::update(
+                    &grouped,
+                    "INSERT DATA { <urn:after-group> <urn:p> \"nope\" }",
+                    &Default::default(),
+                )
+                .expect_err("subsequent write after drained forced delete must fail");
+                assert_eq!(after_err.code(), "no-such-branch", "{after_err:?}");
+                let branch_dir = dir
+                    .path()
+                    .join("db")
+                    .join(BRANCHES_DIR)
+                    .join(info3.id.to_string());
+                assert!(!branch_dir.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn retired_branch_refuses_all_commit_kinds_including_merge_and_embed() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+        crate::sparql::update::update(
+            &main,
+            "INSERT DATA { <urn:s> <urn:p> \"root\" }",
+            &Default::default(),
+        )
+        .unwrap();
+        main.create_branch("parent", &BranchOptions::default())
+            .unwrap();
+        let parent = main.branch("parent").unwrap();
+        let existing_quad = {
+            let mut tx = parent.write();
+            let s = tx
+                .intern(&oxrdf::Term::NamedNode(
+                    oxrdf::NamedNode::new("urn:parent-s").unwrap(),
+                ))
+                .unwrap();
+            let p = tx
+                .intern(&oxrdf::Term::NamedNode(
+                    oxrdf::NamedNode::new("urn:parent-p").unwrap(),
+                ))
+                .unwrap();
+            let o = tx
+                .intern(&oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(
+                    "parent-o",
+                )))
+                .unwrap();
+            tx.insert([s, p, o, Id::DEFAULT_GRAPH]).unwrap();
+            tx.commit().unwrap();
+            [s, p, o, Id::DEFAULT_GRAPH]
+        };
+        main.create_branch(
+            "child",
+            &BranchOptions {
+                from: "parent".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let head_before = parent.head_commit().seq;
+
+        main.delete_branch_with(
+            "parent",
+            &branch::DeleteOptions {
+                force: true,
+                reparent: true,
+                release_holds: false,
+            },
+        )
+        .unwrap();
+        assert!(parent.branching.retired.load(Ordering::Acquire));
+
+        for kind in [
+            CommitKind::Transaction,
+            CommitKind::Update,
+            CommitKind::Merge,
+            CommitKind::Embed,
+        ] {
+            let cp_err = parent
+                .check_protected(kind)
+                .expect_err("check_protected must refuse every CommitKind on a retired branch");
+            assert_eq!(cp_err.code(), "no-such-branch", "{kind:?}: {cp_err:?}");
+
+            let tw_err = parent
+                .try_write_with(kind, Default::default())
+                .err()
+                .expect("try_write_with must refuse every CommitKind on a retired branch");
+            assert_eq!(tw_err.code(), "no-such-branch", "{kind:?}: {tw_err:?}");
+
+            let mut tx = parent.write_as(kind);
+            let tx_cp_err = tx
+                .check_protected()
+                .expect_err("WriteTxn::check_protected must refuse retired branch");
+            assert_eq!(
+                tx_cp_err.code(),
+                "no-such-branch",
+                "{kind:?}: {tx_cp_err:?}"
+            );
+            tx.delete(existing_quad).unwrap();
+            let commit_err = tx
+                .commit()
+                .expect_err("commit must refuse every CommitKind on a retired branch");
+            assert_eq!(
+                commit_err.code(),
+                "no-such-branch",
+                "{kind:?}: {commit_err:?}"
+            );
+        }
+
+        let compact_err = parent
+            .compact()
+            .expect_err("compact must refuse a retired branch");
+        assert_eq!(compact_err.code(), "no-such-branch", "{compact_err:?}");
+        assert_eq!(parent.head_commit().seq, head_before);
+
+        // Child branch remains readable and writable through the retired parent's storage.
+        let child = main.branch("child").unwrap();
+        crate::sparql::update::update(
+            &child,
+            "INSERT DATA { <urn:child-s> <urn:p> \"ok\" }",
+            &Default::default(),
+        )
+        .unwrap();
+        let mut nq = Vec::new();
+        child.dump_nquads(&mut nq).unwrap();
+        let dumped = String::from_utf8(nq).unwrap();
+        assert!(dumped.contains("parent-o") && dumped.contains("child-s"));
     }
 }
 

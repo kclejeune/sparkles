@@ -6689,27 +6689,36 @@ impl Store {
     /// Run `opts.before_publish` under the scoped lock hierarchy:
     /// 1. Ordinary hooks (`PublishHook::new`) run before `metadata_publish_gate`, so
     ///    hold-taking hooks (jobs, evidence) never invert lock order with branch deletion.
-    /// 2. Only when a branch-metadata phase (`PublishHook::branch_metadata`) is present is
-    ///    `BranchSet::metadata_publish_gate.read_arc()` acquired and returned to be held
-    ///    across publication.
+    /// 2. When a branch-metadata phase (`PublishHook::branch_metadata`) is present, or
+    ///    when publishing on a non-main branch (so deletion/retirement linearizes against
+    ///    branch commits), `BranchSet::metadata_publish_gate.read_arc()` is acquired and
+    ///    returned to be held across publication.
     pub(crate) fn check_publish_gated(
         &self,
         opts: &crate::guard::WriteOptions,
     ) -> Result<Option<parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>>> {
         opts.check()?;
-        let Some(hook) = &opts.before_publish else {
-            return Ok(None);
-        };
-        hook.run_ordinary()?;
-        opts.check()?;
-        if !hook.has_branch_metadata() {
+        if let Some(hook) = &opts.before_publish {
+            hook.run_ordinary()?;
+            opts.check()?;
+        }
+        let has_branch_metadata = opts
+            .before_publish
+            .as_ref()
+            .is_some_and(|h| h.has_branch_metadata());
+        if !has_branch_metadata && self.branching.ident.is_none() {
             return Ok(None);
         }
         let gate = self
             .branching
             .set()
             .map(|s| s.metadata_publish_gate.read_arc());
-        hook.run_branch_metadata()?;
+        self.check_branch_writable()?;
+        if let Some(hook) = &opts.before_publish
+            && has_branch_metadata
+        {
+            hook.run_branch_metadata()?;
+        }
         opts.check()?;
         Ok(gate)
     }
@@ -6731,6 +6740,7 @@ impl Store {
     /// over its prefixes).
     pub fn add_prefixes(&self, p: BTreeMap<String, String>) -> Result<()> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
+        self.check_branch_writable()?;
         if p.is_empty() {
             if self.prefixes_poisoned.load(Ordering::Acquire) {
                 return Err(Error::Poisoned);
@@ -7114,7 +7124,9 @@ impl Store {
         opts: crate::guard::WriteOptions,
     ) -> Result<WriteTxn<'_>> {
         self.check_writable_role()?;
+        self.check_branch_writable()?;
         let mut guard = self.raw_writer(&opts)?;
+        self.check_branch_writable()?;
         let idle_group = self.clear_idle_group(&mut guard);
         if idle_group {
             if self.group.is_some() {
@@ -7189,6 +7201,9 @@ impl Store {
                 }
             }
         };
+        if self.branching.deleted.load(Ordering::Acquire) {
+            return Err(crate::branch::no_such_branch(&self.branch_name()));
+        }
         Ok(WriterGuard { guard: w, family })
     }
 
@@ -8204,6 +8219,8 @@ impl Store {
         check: (crate::guard::Changes<'_>, &crate::guard::WriteOptions),
     ) -> std::result::Result<(u64, Receipt, Arc<Snapshot>), SparqlLoadError> {
         let (changes, o) = check;
+        self.check_branch_writable()
+            .map_err(SparqlLoadError::Store)?;
         // The graphs it drops are checked here, and its sources are checked quad by quad
         // while the build reads them. When `skip_if_unchanged` is set, branch protection
         // runs only once the built generation is known to change quads.
@@ -9523,6 +9540,7 @@ impl WriteTxn<'_> {
     /// Check that this transaction is permitted to commit on the branch (refusing
     /// protected branches unless this is a merge or a new-branch dry-run preview).
     pub fn check_protected(&self) -> Result<()> {
+        self.store.check_branch_writable()?;
         let as_new_branch = self.opts.preview_as_new_branch && self.opts.dry_run.is_some();
         if self.merge.is_none() && !as_new_branch {
             self.store.check_protected(self.kind)?;
@@ -9869,6 +9887,7 @@ impl WriteTxn<'_> {
     }
 
     pub fn intern_key(&mut self, key: &[u8]) -> Result<Id> {
+        self.store.check_branch_writable()?;
         if self.guard.poisoned {
             return Err(Error::Poisoned);
         }
@@ -10186,6 +10205,7 @@ impl WriteTxn<'_> {
         required_prefixes: BTreeSet<String>,
     ) -> Result<(Receipt, Arc<Snapshot>)> {
         self.store.check_writable_role()?;
+        self.store.check_branch_writable()?;
         self._callback_owner.check()?;
         if self.guard.poisoned
             || (!self.idle_group && self.store.group.as_ref().is_some_and(|g| g.failed()))

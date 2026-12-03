@@ -1082,6 +1082,7 @@ impl Store {
         relink: Option<(&Store, RelinkSource)>,
     ) -> Result<CompactReport> {
         let t0 = Instant::now();
+        self.check_branch_writable()?;
         if self.compaction.running.swap(true, Ordering::Acquire) {
             return Err(Error::Conflict(
                 "a compaction of this dataset is already running".into(),
@@ -1104,6 +1105,7 @@ impl Store {
             if w.poisoned {
                 return Err(Error::Poisoned);
             }
+            self.check_branch_writable()?;
             // the commits up to here are durable in the catalog, and the full-text index
             // at its position, before the old generation's log can go
             self.catalog.lock().sync()?;
@@ -1290,7 +1292,10 @@ impl Store {
                     .is_some_and(|tap| Arc::ptr_eq(&tap.active, &run.active))
             {
                 Some("a bulk commit rebuilt the dataset during the build".into())
-            } else if w.poisoned {
+            } else if w.poisoned
+                || self.branching.deleted.load(Ordering::Acquire)
+                || self.branching.retired.load(Ordering::Acquire)
+            {
                 Some("the store stopped taking writes".into())
             } else if persistent
                 && self.control_enabled()
