@@ -1,4 +1,5 @@
 //! Cold generation preparation preserves exact retained state and durable bytes.
+use super::caller_allocations::{measure_caller_and_outside as measure, serial};
 use sparkles_core::{
     Error,
     history::{At, HistoryOptions},
@@ -7,101 +8,10 @@ use sparkles_core::{
     store::{Store, StoreOptions},
 };
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
 };
-
-struct Counting;
-#[derive(Clone, Copy, Default)]
-struct Allocations {
-    active: bool,
-    largest: usize,
-    total: usize,
-}
-thread_local! {
-    static CALLER: std::cell::Cell<Allocations> = const {
-        std::cell::Cell::new(Allocations { active: false, largest: 0, total: 0 })
-    };
-}
-static WINDOW: AtomicBool = AtomicBool::new(false);
-static OUTSIDE: AtomicUsize = AtomicUsize::new(0);
-static MEASURE_LOCK: Mutex<()> = Mutex::new(());
-fn record(size: usize) {
-    let caller = CALLER
-        .try_with(|cell| {
-            let mut counts = cell.get();
-            if counts.active {
-                counts.largest = counts.largest.max(size);
-                counts.total = counts.total.saturating_add(size);
-                cell.set(counts);
-            }
-            counts.active
-        })
-        .unwrap_or(false);
-    if !caller && WINDOW.load(Ordering::SeqCst) {
-        OUTSIDE.fetch_add(size, Ordering::SeqCst);
-    }
-}
-// SAFETY: pointers, layouts and allocation behavior are delegated unchanged to
-// System. Const TLS counters observe only caller sizes, without tracing or allocation.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() {
-            record(layout.size());
-        }
-        pointer
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) };
-    }
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let pointer = unsafe { System.realloc(pointer, layout, size) };
-        if !pointer.is_null() {
-            record(size);
-        }
-        pointer
-    }
-}
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-fn measure<T>(operation: impl FnOnce() -> T) -> (T, Allocations, usize) {
-    let _serial = MEASURE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    struct Measuring;
-    impl Drop for Measuring {
-        fn drop(&mut self) {
-            WINDOW.store(false, Ordering::SeqCst);
-            let _ = CALLER.try_with(|cell| {
-                let mut counts = cell.get();
-                counts.active = false;
-                cell.set(counts);
-            });
-        }
-    }
-    CALLER.with(|cell| {
-        cell.set(Allocations {
-            active: true,
-            ..Default::default()
-        })
-    });
-    OUTSIDE.store(0, Ordering::SeqCst);
-    WINDOW.store(true, Ordering::SeqCst);
-    let measuring = Measuring;
-    let result = operation();
-    drop(measuring);
-    (
-        result,
-        CALLER.with(std::cell::Cell::get),
-        OUTSIDE.load(Ordering::SeqCst),
-    )
-}
 
 fn bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut result = BTreeMap::new();
@@ -167,6 +77,7 @@ fn cold_fixture() -> (tempfile::TempDir, Store, u64) {
 
 #[test]
 fn cold_generation_and_cached_backing_keep_exact_state_and_charge_owned_dictionary() {
+    let _serial = serial();
     let (root, store, target) = cold_fixture();
     let before = bytes(root.path());
     let options = HistoryOptions::default();
@@ -222,6 +133,7 @@ fn cold_generation_and_cached_backing_keep_exact_state_and_charge_owned_dictiona
 
 #[test]
 fn compatible_unlimited_cache_cannot_bypass_later_request_cap_or_cancellation() {
+    let _serial = serial();
     let (root, store, target) = cold_fixture();
     let options = HistoryOptions::default();
     store.snapshot_at(&At::Commit(target), &options).unwrap();
@@ -243,6 +155,7 @@ fn compatible_unlimited_cache_cannot_bypass_later_request_cap_or_cancellation() 
 
 #[test]
 fn cold_mapped_giant_base_key_is_not_reconstructed_during_preparation() {
+    let _serial = serial();
     let root = tempfile::tempdir().unwrap();
     let options = StoreOptions {
         build: sparkles_core::builder::BuildOptions {
@@ -299,6 +212,7 @@ fn cold_mapped_giant_base_key_is_not_reconstructed_during_preparation() {
 
 #[test]
 fn cold_replay_with_giant_base_triple_term_respects_allowance() {
+    let _serial = serial();
     let root = tempfile::tempdir().unwrap();
     let options = StoreOptions {
         build: sparkles_core::builder::BuildOptions {

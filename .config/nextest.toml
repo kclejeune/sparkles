@@ -53,7 +53,7 @@ threads-required = "num-cpus"
 # it the runner's test slots so concurrent heavy tests do not consume its server's
 # query deadline. Keep the production timeout and all assertions unchanged.
 [[profile.default.overrides]]
-filter = "binary(cli_memory) & test(memory_transcripts_review_and_export)"
+filter = "binary(integration) & test(cli_memory::memory_transcripts_review_and_export)"
 threads-required = "num-test-threads"
 
 # This test gives the producer 150 ms of active time while its slow reader takes
@@ -111,7 +111,7 @@ sparql::opt_tests::(range_filters_read_only_matching_id_ranges|numeric_compariso
 scan_block_budget::full_block_scan_answers_at_every_larger_budget|\
 a_heavy_key_joins_as_a_block_nested_loop|\
 distinct_(spilled|two_columns|numbered_duplicates)_fits_every_budget_it_fitted_before|\
-deep_exists_enforces_tight_memory_budget_and_cancellation|\
+exists_auto::deep_exists_enforces_tight_memory_budget_and_cancellation|\
 sparql::cursor::joinspill::tests::spilled_distinct_of_colliding_rows_is_not_amplified|\
 spilled_optional_and_minus_handle_unbound_keys_optional|\
 query::closure_tests::random_sessions_derive_what_the_joins_derive_part_[1-3]_of_3|\
@@ -140,10 +140,10 @@ filter = """test(/^(\
 sparql::opt_tests::(the_numeric_column_answers_as_decoding_does|transitive_paths_expand_large_frontiers_by_sweeps)|\
 sparql::results::encode::tests::(json|csv|tsv|xml)_(equals_sparesults|counts_the_rows_a_failed_writer_took)|\
 sparql::strfilter_tests::(counts_from_runs_match_the_generic_filter|id_ranges_match_reading_every_key)|\
-a_query_that_references_a_registration_gives_the_same_batches_with_the_switch_on_and_off|\
+merge_pair_extensions::a_query_that_references_a_registration_gives_the_same_batches_with_the_switch_on_and_off|\
 distinct_(numbered|segmented)_fits_every_budget_it_fitted_before|\
 prov_tests::annotations_match_a_brute_force_recomputation_part_[1-4]_of_4|\
-(nested_exists_streams_and_matches_eager|deep_exists_streams_and_matches_eager_and_per_key|streamed_exists_stays_within_its_memory_budget|order_keys_with_exists_stream_from_the_key_set|bind_exists_streams_from_the_key_set)|\
+exists_auto::(nested_exists_streams_and_matches_eager|deep_exists_streams_and_matches_eager_and_per_key|streamed_exists_stays_within_its_memory_budget|order_keys_with_exists_stream_from_the_key_set|bind_exists_streams_from_the_key_set)|\
 sparql::cursor::joinspill::tests::spilled_join_modes_match_eager_execution|\
 crash_images_during_background_full_text_checkpoints_(ordinary|grouped)|\
 crash_images_of_a_dataset_with_full_text_search_(grouped|ordinary)|\

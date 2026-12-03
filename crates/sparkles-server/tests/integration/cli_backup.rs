@@ -2,9 +2,7 @@
 //! next to the backup-repository subcommands, including both repository management
 //! spellings, run as the real binary against repositories in temporary directories.
 
-#![cfg(feature = "backup")]
-
-mod common;
+use super::common;
 
 use serde_json::Value as J;
 use std::io::{Read, Write};

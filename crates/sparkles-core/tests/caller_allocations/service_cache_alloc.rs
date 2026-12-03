@@ -2,56 +2,13 @@
 //! item 38). The test counts what the reading thread allocates, so it sees an entry
 //! decoded before the query refused it.
 
+use super::caller_allocations::thread_allocated_total as allocated;
 use oxrdf::Term;
 use sparkles_core::Error;
 use sparkles_core::sparql::svccache::{Parts, Rows, ServiceCache, Slice, key};
 use sparkles_core::sparql::svcdisk::DiskTier;
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
-
-struct Counting;
-
-thread_local! {
-    static ALLOCATED: Cell<u64> = const { Cell::new(0) };
-}
-
-fn count(n: usize) {
-    let _ = ALLOCATED.try_with(|c| c.set(c.get().saturating_add(n as u64)));
-}
-
-// SAFETY: every call is passed on to the system allocator unchanged.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count(layout.size());
-        // SAFETY: the caller's layout, as `GlobalAlloc::alloc` requires.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count(layout.size());
-        // SAFETY: as above.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count(new_size);
-        // SAFETY: the caller's pointer and layout, as `GlobalAlloc::realloc` requires.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: the caller's pointer and layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static COUNTING: Counting = Counting;
-
-fn allocated() -> u64 {
-    ALLOCATED.with(Cell::get)
-}
 
 /// Wide rows of unbound slots take a few bytes each in the file and many times that in
 /// memory. A query whose budget holds the file and not the decoded rows is refused

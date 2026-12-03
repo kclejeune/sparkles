@@ -1,7 +1,6 @@
 //! The dictionary analyzers (`zh-dict`, `ja-dict`, `ko-dict`) with an installed
 //! dictionary: enabling one, searching with it, and an index whose dictionary was
-//! replaced. Their own test binary, since the dictionary directory is process-wide.
-#![cfg(feature = "text-cjk-dict")]
+//! replaced. The dictionary directory is process-wide, so its tests serialize.
 
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::{QueryOptions, query};

@@ -11,7 +11,7 @@
 //! Each fixture's sweep is a test of its own, so that no one test runs long enough to
 //! reach nextest's limit on a slow runner.
 
-mod common;
+use super::common;
 
 use oxrdfio::RdfFormat;
 use sparkles_core::Error;

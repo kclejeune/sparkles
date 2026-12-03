@@ -1,6 +1,5 @@
 //! A text search with a constant query and no limit under the strict cursor policy holds
 //! its hits and decodes their rows a page at a time (item 829, text group).
-#![cfg(feature = "text")]
 
 use oxrdf::Term;
 use oxrdfio::RdfFormat;

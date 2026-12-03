@@ -1,6 +1,5 @@
 //! `sparkles infer` updates the previous materialization incrementally, run as the real
 //! binary: each run is a new process, so the closure comes from the database.
-#![cfg(feature = "reasoning")]
 
 use std::process::{Command, Output};
 

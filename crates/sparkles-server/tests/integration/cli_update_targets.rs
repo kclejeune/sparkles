@@ -1,7 +1,6 @@
 //! Update target preflight and ordinary update compatibility.
 
-#[path = "support/cli_update.rs"]
-mod support;
+use super::cli_update_support as support;
 
 use support::{HttpProbe, expect, run};
 

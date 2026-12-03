@@ -1026,11 +1026,11 @@ both the eager engine and the streaming cursor reader.
   eager weight lookups on a 5,000-reifier edge, eager frontier memory
   pre-admission and release across repeated pairs, single-visit `VIRT` pruning, and eager
   mid-relaxation cancellation.
-  `crates/sparkles-core/tests/cursor_pathsearch.rs` verifies eager and streaming parity,
+  `crates/sparkles-core/tests/integration/cursor_pathsearch.rs` verifies eager and streaming parity,
   counter equality across `maxLength` 0 and 1, cycles, unbound ends, `VALUES`, `kShortest`,
   and `allShortest`, visit-budget preservation on reverse wide-weight unique-route graphs,
   and memory release after bounded weighted admission failure, early close, and within-pull
   relaxation cancellation.
-  `crates/sparkles-core/tests/cursor_memory_audit.rs` audits bounded weighted `shortest` on
+  `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` audits bounded weighted `shortest` on
   bound, unbound, and reverse wide-weight fallback forms and `kShortest` at
   `Allowance::EXACT`, plus bounded scratch heap for eager high-reifier weight lookup.

@@ -1,9 +1,8 @@
 //! Child-process isolation tests that spawn the real `sparkles` binary.
-#![cfg(all(unix, feature = "mcp", feature = "office"))]
 
 #[cfg(feature = "pdf")]
 #[allow(dead_code)]
-#[path = "../../sparkles-mcp/src/ingest/fixtures.rs"]
+#[path = "../../../sparkles-mcp/src/ingest/fixtures.rs"]
 mod fixtures;
 
 use sparkles_mcp::ingest::PdfRuntime;

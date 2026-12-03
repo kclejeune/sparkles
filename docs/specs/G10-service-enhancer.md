@@ -561,7 +561,7 @@ an EXISTS refused when the query is planned, a guarded view whose exemptions cha
 a disk tier read back after the store is opened again, empty LATERAL groups that release
 their plan leases, a truncated bulk response that falls back to individual retries, and
 a stalled response tail that does not block a non-SILENT limited fill.
-`crates/sparkles-core/tests/service_cache_alloc.rs` counts the reading thread's
+`crates/sparkles-core/tests/caller_allocations/service_cache_alloc.rs` counts the reading thread's
 allocations to show that a disk entry is refused before it is decoded. Unit tests in `svccache.rs`, `svcdisk.rs`, `store/service_cache.rs`,
 `outbound.rs`, `enhancer.rs`, the server's `auth/api.rs` and the Fuseki converter cover
 slice service, expiry, scope isolation for scopes that are prefixes of one another or

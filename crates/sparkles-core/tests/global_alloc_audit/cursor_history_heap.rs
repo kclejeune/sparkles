@@ -6,46 +6,13 @@
 //! stays within the budget. The allocator counts every thread, so each test holds a lock
 //! for its whole body.
 
+use super::caller_allocations::{global_live, global_peak, reset_global_peak, serial};
 use sparkles_core::sparql::pool::QueryPool;
 use sparkles_core::sparql::update::update;
 use sparkles_core::sparql::{CursorOptions, FallbackPolicy, QueryOptions, select_cursor};
 use sparkles_core::store::{Store, StoreOptions};
 use sparkles_core::{BudgetKind, Error};
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-struct Counting;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let now = LIVE.fetch_add(l.size(), Ordering::Relaxed) + l.size();
-        PEAK.fetch_max(now, Ordering::Relaxed);
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        LIVE.fetch_sub(l.size(), Ordering::Relaxed);
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        // The old and the new block can be live together while the bytes move.
-        let now = LIVE.fetch_add(new, Ordering::Relaxed) + new;
-        PEAK.fetch_max(now, Ordering::Relaxed);
-        let q = unsafe { System.realloc(p, l, new) };
-        LIVE.fetch_sub(if q.is_null() { new } else { l.size() }, Ordering::Relaxed);
-        q
-    }
-}
-
-#[global_allocator]
-static A: Counting = Counting;
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 const P: &str = "PREFIX hist: <urn:x-sparkles:history#> ";
 const ALL: &str = "SELECT ?s ?p ?o ?op ?c ?m { SERVICE hist:changes { << ?s ?p ?o >> hist:op ?op ; hist:commit ?c ; hist:message ?m } }";
@@ -118,13 +85,13 @@ fn audit(store: &Store, q: &str, budget: u64, rows: usize) -> (usize, i64) {
     let pool = QueryPool::new(1 << 40);
     let grant = Arc::new(pool.try_grant(0).unwrap());
     let opts = options(budget, Some(grant.clone()));
-    let base = LIVE.load(Ordering::Relaxed) as i64;
+    let base = global_live() as i64;
     let mut c = select_cursor(store.snapshot(), &format!("{P}{q}"), &opts, &strict(rows)).unwrap();
     let (mut n, mut worst) = (0, i64::MIN);
     while let Some(b) = c.next_batch().unwrap() {
         n += b.len();
         drop(b);
-        let heap = LIVE.load(Ordering::Relaxed) as i64 - base;
+        let heap = global_live() as i64 - base;
         worst = worst.max(heap - grant.used() as i64);
     }
     (n, worst)
@@ -175,10 +142,9 @@ fn refused(store: &Store, q: &str, budget: u64) -> (Error, u64) {
     };
     // one run warms what the store and the allocator keep between queries
     let _ = run();
-    let base = LIVE.load(Ordering::Relaxed);
-    PEAK.store(base, Ordering::Relaxed);
+    let base = reset_global_peak();
     let e = run().expect_err("refused");
-    (e, (PEAK.load(Ordering::Relaxed) - base) as u64)
+    (e, (global_peak() - base).max(0) as u64)
 }
 
 /// Each part of a record's decoded form is admitted before it is allocated: a compact

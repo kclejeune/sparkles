@@ -2,7 +2,7 @@
 //! count over a large input whose EXISTS patterns have cursor plans streams, and its
 //! answers match eager execution exactly.
 
-include!("support/retained_rows_eq.rs");
+include!("../support/retained_rows_eq.rs");
 
 use oxrdf::Term;
 use oxrdfio::RdfFormat;

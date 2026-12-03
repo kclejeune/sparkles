@@ -2,6 +2,7 @@
 //! This isolated integration-test binary measures actual allocations, following the
 //! counting allocator used by projection_memory rather than inferring copies from errors.
 
+use super::caller_allocations::{measure_global as measure, serial};
 use oxrdf::{Literal, NamedNode, Triple, vocab::xsd};
 use sparkles_core::{
     Budget, BudgetKind, Error,
@@ -12,73 +13,7 @@ use sparkles_core::{
     },
     task::Control,
 };
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    collections::BTreeMap,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-};
-
-struct Counting;
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static LARGEST: AtomicUsize = AtomicUsize::new(0);
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-static MEASURE_LOCK: Mutex<()> = Mutex::new(());
-
-// SAFETY: every allocation, reallocation and deallocation is delegated unchanged
-// to System. The counters only observe sizes and never inspect or change a pointer.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() {
-            let live = LIVE.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
-            if ENABLED.load(Ordering::SeqCst) {
-                LARGEST.fetch_max(layout.size(), Ordering::SeqCst);
-                PEAK.fetch_max(live, Ordering::SeqCst);
-            }
-        }
-        pointer
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
-    }
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let pointer = unsafe { System.realloc(pointer, layout, size) };
-        if !pointer.is_null() {
-            let live = if size >= layout.size() {
-                LIVE.fetch_add(size - layout.size(), Ordering::SeqCst) + size - layout.size()
-            } else {
-                LIVE.fetch_sub(layout.size() - size, Ordering::SeqCst) - (layout.size() - size)
-            };
-            if ENABLED.load(Ordering::SeqCst) {
-                LARGEST.fetch_max(size, Ordering::SeqCst);
-                PEAK.fetch_max(live, Ordering::SeqCst);
-            }
-        }
-        pointer
-    }
-}
-
-fn measure<T>(operation: impl FnOnce() -> T) -> (T, usize, usize) {
-    let base = LIVE.load(Ordering::SeqCst);
-    LARGEST.store(0, Ordering::SeqCst);
-    PEAK.store(base, Ordering::SeqCst);
-    ENABLED.store(true, Ordering::SeqCst);
-    let result = operation();
-    ENABLED.store(false, Ordering::SeqCst);
-    (
-        result,
-        LARGEST.load(Ordering::SeqCst),
-        PEAK.load(Ordering::SeqCst).saturating_sub(base),
-    )
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
+use std::collections::BTreeMap;
 
 fn node(value: &str) -> NamedNode {
     NamedNode::new(value).unwrap()
@@ -167,7 +102,7 @@ fn input(kind: &str) -> EvidenceInput {
 
 #[test]
 fn oversized_native_literal_fields_are_refused_without_copying_the_payload() {
-    let _measure = MEASURE_LOCK.lock().unwrap();
+    let _measure = serial();
     let mut observations = Vec::new();
     for kind in [
         "publishedAt",
@@ -198,7 +133,7 @@ fn oversized_native_literal_fields_are_refused_without_copying_the_payload() {
 
 #[test]
 fn sparse_pointer_refuses_before_actual_working_memory_exceeds_64_mib() {
-    let _measure = MEASURE_LOCK.lock().unwrap();
+    let _measure = serial();
     let pointer = "/".repeat(180_000);
     let control = Control::none();
     let (result, largest, peak) =
@@ -217,7 +152,7 @@ fn sparse_pointer_refuses_before_actual_working_memory_exceeds_64_mib() {
 
 #[test]
 fn complete_literal_components_are_budgeted_before_owned_or_decimal_validation() {
-    let _measure = MEASURE_LOCK.lock().unwrap();
+    let _measure = serial();
     let mut observations = Vec::new();
     for component in [
         "value",
@@ -273,7 +208,7 @@ fn complete_literal_components_are_budgeted_before_owned_or_decimal_validation()
 
 #[test]
 fn oversized_escaped_settings_iris_and_field_names_refuse_before_serde_scratch_copies() {
-    let _measure = MEASURE_LOCK.lock().unwrap();
+    let _measure = serial();
     let mut observations = Vec::new();
     for target in ["sourceRecords", "proposals", "fieldName"] {
         let large = format!(r"urn:\u0061{}", "a".repeat(12 * 1024 * 1024));

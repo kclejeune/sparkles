@@ -337,7 +337,7 @@ and a session start hook prints a brief of what the graph knows about the projec
   `export --sources`, `inbox`, `review`, `promote` and `reject` are left to 3m-b and
   Phase 3.
 
-**Tests.** `crates/sparkles-server/tests/cli_memory.rs` runs the binary against a server
+**Tests.** `crates/sparkles-server/tests/integration/cli_memory.rs` runs the binary against a server
 with authentication on fixture directories. It covers A59 to A65, A68, A69, A72, A73,
 A74, the sync and assert parts of A76, and A77, and `memory_loc` covers `--loc` and the
 `locked` error. `mcp/import_tests.rs` covers the facts route, the import settings, A68,
@@ -583,7 +583,7 @@ back. Every test runs on fixture directories against a local server, with no mod
 `a62_a64_a66_sources_routes`: the secret check with a built-in and a custom pattern,
 redacted text passing, a graph outside the base not checked, `original` with its digest
 and a bad original, `needsExtraction` before and after an extraction, re-anchoring,
-`reanchorFrom`, and the grants of a reader. `crates/sparkles-server/tests/cli_memory.rs`
+`reanchorFrom`, and the grants of a reader. `crates/sparkles-server/tests/integration/cli_memory.rs`
 covers A62, A63 and A64 with prose facts asserted through `assert --file`, re-anchored
 on an edit, carried by a rename and gone with the file, and
 `memory_transcripts_review_and_export` covers A66, A67, A75 and A76 with the double
@@ -914,7 +914,7 @@ a missing setting, the kept and deleted graphs, a dry run, a scheduled pass and 
 `after`, and the server half of A81 in `extraction_of_a_registered_source`, with
 `memory` mode, `not-agent-memory`, `branch` mode on any source, `unknown-source` and the
 argument checks. `mcp/c18_tests.rs` covers A79 in `recall_recency`, and
-`crates/sparkles-server/tests/cli_memory.rs` covers the sync half of A81 in
+`crates/sparkles-server/tests/integration/cli_memory.rs` covers the sync half of A81 in
 `memory_loc`, where an edited memory file starts one extraction that fails with
 `no-model` because the fixture has no provider.
 

@@ -3,8 +3,6 @@
 //! nonconformant associations on stderr), `--status` and `sparkles stats`, and the
 //! flags of the other language.
 
-#![cfg(feature = "shex")]
-
 use std::path::Path;
 use std::process::{Command, Output};
 

@@ -2,8 +2,6 @@
 //! file.shaclc`, `sparkles validation --shapes file.shaclc` (stored as Turtle) and
 //! `sparkles schema --draft-shapes --format shaclc`.
 
-#![cfg(feature = "shacl")]
-
 use std::path::Path;
 use std::process::{Command, Output};
 

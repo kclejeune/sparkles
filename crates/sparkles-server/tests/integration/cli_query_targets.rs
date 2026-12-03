@@ -1,7 +1,6 @@
 //! Exercise target selection through the query process, including its HTTP routes.
 
-#[path = "support/cli_update.rs"]
-mod support;
+use super::cli_update_support as support;
 
 use serde_json::Value;
 use support::{HttpProbe, expect, run};

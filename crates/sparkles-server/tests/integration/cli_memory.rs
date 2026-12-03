@@ -1,9 +1,8 @@
 //! `sparkles memory` as the real binary against a real server with authentication, on
 //! fixture harness directories: the acceptance examples A59 to A77 that the import, the
 //! transcripts, the brief, the review commands and the export cover.
-#![cfg(feature = "memory")]
 
-mod common;
+use super::common;
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};

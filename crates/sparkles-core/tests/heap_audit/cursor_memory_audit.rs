@@ -10,9 +10,7 @@
 //! whose finding is known and owned by a roadmap item names the item beside its
 //! allowance. `AUDIT_PRINT=1` prints every reading.
 
-mod common;
-
-use common::heap::{self, Allowance, Audit};
+use super::common::heap::{self, Allowance, Audit};
 use oxrdfio::RdfFormat;
 use sparkles_core::io::Source;
 use sparkles_core::sparql::pool::QueryPool;
@@ -23,9 +21,6 @@ use sparkles_core::store::{Store, StoreOptions};
 use std::alloc::Layout;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-
-#[global_allocator]
-static A: heap::Counting = heap::Counting;
 
 const XSD_INT: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
@@ -960,14 +955,14 @@ fn meter_race(site: usize) -> bool {
             1 => {
                 let layout = Layout::from_size_align(16 * MIB, 8).unwrap();
                 heap::HOOK.store(1, Ordering::SeqCst);
-                let p = std::alloc::alloc(layout);
+                let p = std::hint::black_box(std::alloc::alloc(layout));
                 assert!(!p.is_null());
                 std::alloc::dealloc(p, layout);
                 false
             }
             2 => {
                 let layout = Layout::from_size_align(24 * MIB, 8).unwrap();
-                let p = std::alloc::alloc(layout);
+                let p = std::hint::black_box(std::alloc::alloc(layout));
                 assert!(!p.is_null());
                 heap::HOOK.store(2, Ordering::SeqCst);
                 std::alloc::dealloc(p, layout);
@@ -975,10 +970,10 @@ fn meter_race(site: usize) -> bool {
             }
             _ => {
                 let layout = Layout::from_size_align(4 * MIB, 8).unwrap();
-                let p = std::alloc::alloc(layout);
+                let p = std::hint::black_box(std::alloc::alloc(layout));
                 assert!(!p.is_null());
                 heap::HOOK.store(3, Ordering::SeqCst);
-                let q = std::alloc::realloc(p, layout, 16 * MIB);
+                let q = std::hint::black_box(std::alloc::realloc(p, layout, 16 * MIB));
                 assert!(!q.is_null());
                 std::alloc::dealloc(q, Layout::from_size_align(16 * MIB, 8).unwrap());
                 q != p

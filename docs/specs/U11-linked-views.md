@@ -773,7 +773,7 @@ binary answer against the JSON one, staleness after a commit, the neighbour task
 determinism, the cap of four projections with `/metrics`, the request checks, a branch's
 projection, a replaced index, an index created before its vectors, and the memory pool's
 refusals and grants, including the PCA workspace of one vector of 16,384 dimensions.
-`crates/sparkles-core/tests/projection_memory.rs` measures the PCA's peak memory with a
+`crates/sparkles-core/tests/global_alloc_audit/projection_memory.rs` measures the PCA's peak memory with a
 counting allocator on 16 threads against the bound it is admitted with, and a unit test
 checks that the layout's edges include the live nodes the snapshot holds.
 `router_tests::auth::tasks` checks that a reader may cancel a projection task.

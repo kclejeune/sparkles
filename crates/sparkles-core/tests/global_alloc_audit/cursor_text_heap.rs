@@ -2,44 +2,15 @@
 //! counting allocator measures the peak heap of a streamed text search without a limit
 //! above what was live before the query. A budget too small for the hit list refuses the
 //! search while the list grows, so the peak stays near the budget rather than reaching
-//! the whole list. The allocator counts every thread, so this file holds one test.
-#![cfg(feature = "text")]
+//! the whole list.
 
+use super::caller_allocations::{global_peak, reset_global_peak, serial};
 use oxrdfio::RdfFormat;
 use sparkles_core::io::Source;
 use sparkles_core::sparql::{CursorOptions, FallbackPolicy, QueryOptions, select_cursor};
 use sparkles_core::store::{Store, StoreOptions};
 use sparkles_core::text::TextConfig;
 use sparkles_core::{BudgetKind, Error};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-struct Counting;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let now = LIVE.fetch_add(l.size(), Ordering::Relaxed) + l.size();
-        PEAK.fetch_max(now, Ordering::Relaxed);
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        LIVE.fetch_sub(l.size(), Ordering::Relaxed);
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        // The old and the new block can be live together while the bytes move.
-        let now = LIVE.fetch_add(new, Ordering::Relaxed) + new;
-        PEAK.fetch_max(now, Ordering::Relaxed);
-        let q = unsafe { System.realloc(p, l, new) };
-        LIVE.fetch_sub(if q.is_null() { new } else { l.size() }, Ordering::Relaxed);
-        q
-    }
-}
-
-#[global_allocator]
-static A: Counting = Counting;
 
 /// What a query may hold outside its ledger: the parsed query and plan, the cursor, and
 /// Tantivy's scorer scratch (item 1191), of which the registry of the automaton built for
@@ -51,6 +22,7 @@ const ALLOWANCE: usize = (1 << 20) + (256 << 10);
 /// allowance, which an uncharged list of every hit, 1.5 MiB, would exceed.
 #[test]
 fn a_refused_hit_list_stops_growing() {
+    let _serial = serial();
     let s = Store::in_memory(StoreOptions::default());
     let mut data = String::new();
     for i in 0..100_000 {
@@ -85,13 +57,12 @@ fn a_refused_hit_list_stops_growing() {
         Ok::<(), Error>(())
     };
     let _ = warm(&o);
-    let base = LIVE.load(Ordering::Relaxed);
-    PEAK.store(base, Ordering::Relaxed);
+    let base = reset_global_peak();
     match warm(&o) {
         Err(Error::BudgetExceeded(b)) => assert_eq!(b.kind, BudgetKind::Memory),
         other => panic!("{other:?}"),
     }
-    let peak = PEAK.load(Ordering::Relaxed) - base;
+    let peak = (global_peak() - base).max(0) as usize;
     assert!(
         peak <= budget + ALLOWANCE,
         "peak {peak} over {budget} + {ALLOWANCE}"

@@ -1,47 +1,17 @@
 //! Opt-in cost diagnostic for controlled permission preparation (roadmap item 398).
 //! It reports latency, caller-thread allocation and the smallest memory cap that
 //! admits each preparation, for stores whose data sits in an uncompacted delta and
-//! for compacted stores. Run it in a release build with `--ignored --nocapture`, with
-//! `--test-threads=1` left implicit since it is the only test in this binary.
+//! for compacted stores. Run it in a release build with `--ignored --nocapture`.
+use super::caller_allocations::{global_allocated_total as allocated, serial};
 use sparkles_core::access::{
     Caller, GraphAccess, Graphs, Limits, Preparation, Protection, Rule, TripleRules,
 };
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::store::{Snapshot, Store, StoreOptions};
 use sparkles_core::task::Control;
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-
-struct Counting;
-// Every thread counts, since preparation writes permutations on worker threads. The
-// diagnostic runs alone, so the other threads of the process stay idle.
-static ALLOCATED: AtomicU64 = AtomicU64::new(0);
-
-// SAFETY: every call forwards to System with the caller's layout and only counts
-// the bytes requested.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATED.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        ALLOCATED.fetch_add(size as u64, Ordering::Relaxed);
-        unsafe { System.realloc(pointer, layout, size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
-
-fn allocated() -> u64 {
-    ALLOCATED.load(Ordering::Relaxed)
-}
 
 fn policy(name: &str, predicate: &str) -> GraphAccess {
     GraphAccess::with_triples(
@@ -127,6 +97,7 @@ fn median(mut values: Vec<u128>) -> u128 {
 #[test]
 #[ignore = "local controlled preparation cost diagnostic"]
 fn controlled_preparation_cost_diagnostic() {
+    let _serial = serial();
     let rounds = 7;
     let mut probe = 0usize;
     for (rows, compact) in [(20_000, false), (100_000, false), (100_000, true)] {

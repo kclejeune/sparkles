@@ -1,7 +1,7 @@
 //! Licence checks at the CLI entry points.
 
 #[cfg(feature = "auth")]
-mod common;
+use super::common;
 
 use serde_json::json;
 use std::path::{Path, PathBuf};

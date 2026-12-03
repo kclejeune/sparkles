@@ -1,4 +1,6 @@
-//! Consolidated caller-thread allocation integration tests.
+//! Consolidated caller-thread allocation integration test harness.
+//!
+//! Every test in this binary reads only per-thread caller counters and runs in parallel.
 
 #[path = "../support/caller_allocations.rs"]
 mod caller_allocations;
@@ -9,3 +11,4 @@ mod cold_dictionary_allocations;
 mod cold_origin_metadata_allocations;
 mod history_unopened_origins;
 mod pattern_diagnostic_allocations;
+mod service_cache_alloc;

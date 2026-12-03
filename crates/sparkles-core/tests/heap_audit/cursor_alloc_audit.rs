@@ -7,9 +7,7 @@
 //! the check that does not read the formula. The merges run with
 //! `merge_pair_conditions` on and off, in memory and with a run that spools.
 
-mod common;
-
-use common::heap::{self, Allowance, Audit};
+use super::common::heap::{self, Allowance, Audit};
 use oxrdfio::RdfFormat;
 use sparkles_core::io::Source;
 use sparkles_core::sparql::{
@@ -18,9 +16,6 @@ use sparkles_core::sparql::{
 use sparkles_core::spill::{Spill, SpillOptions};
 use sparkles_core::store::{Store, StoreOptions};
 use std::sync::Arc;
-
-#[global_allocator]
-static A: heap::Counting = heap::Counting;
 
 fn store(subjects: usize) -> Store {
     let s = Store::in_memory(StoreOptions::default());

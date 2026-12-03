@@ -1,140 +1,21 @@
 //! A bounded read must refuse large transactions before their buffer allocation.
+use super::caller_allocations::{measure_caller_moving_realloc, serial};
 use sparkles_core::{
     Error,
     history::{At, HistoryOptions},
     sparql::{QueryOptions, update::update},
     store::{Store, StoreOptions},
 };
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-};
-
-struct Counting;
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static LARGEST: AtomicUsize = AtomicUsize::new(0);
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-static MEASURE_LOCK: Mutex<()> = Mutex::new(());
-
-// The measured replay/decoder path is synchronous and owns no worker-thread
-// allocations. Shared background work remains visible in global telemetry. A
-// future offload must propagate this scope before these assertions remain valid.
-// Cumulative allocation never subtracts frees, including cross-thread/pre-window
-// storage, and therefore conservatively bounds newly owned caller storage.
-#[derive(Clone, Copy)]
-struct CallerCounts {
-    active: bool,
-    largest: usize,
-    allocated: usize,
-}
-thread_local! {
-    static CALLER: std::cell::Cell<CallerCounts> = const {
-        std::cell::Cell::new(CallerCounts { active: false, largest: 0, allocated: 0 })
-    };
-}
-fn caller_allocated(bytes: usize) {
-    let _ = CALLER.try_with(|cell| {
-        let mut counts = cell.get();
-        if counts.active {
-            counts.largest = counts.largest.max(bytes);
-            counts.allocated = counts.allocated.saturating_add(bytes);
-            cell.set(counts);
-        }
-    });
-}
-
-// SAFETY: allocation/deallocation use System with the caller's layout. Reallocation
-// deliberately moves: allocate with the original alignment, copy the allocation
-// prefix, then free the old block. Failure preserves the original allocation. This
-// isolated test allocator observes both blocks before releasing the old one.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() {
-            caller_allocated(layout.size());
-            let live = LIVE.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
-            if ENABLED.load(Ordering::SeqCst) {
-                LARGEST.fetch_max(layout.size(), Ordering::SeqCst);
-                PEAK.fetch_max(live, Ordering::SeqCst);
-            }
-        }
-        pointer
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
-    }
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let Ok(replacement) = Layout::from_size_align(size, layout.align()) else {
-            return std::ptr::null_mut();
-        };
-        let moved = unsafe { System.alloc(replacement) };
-        if !moved.is_null() {
-            caller_allocated(size);
-            let live = LIVE.fetch_add(size, Ordering::SeqCst) + size;
-            if ENABLED.load(Ordering::SeqCst) {
-                LARGEST.fetch_max(size, Ordering::SeqCst);
-                PEAK.fetch_max(live, Ordering::SeqCst);
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(pointer, moved, layout.size().min(size));
-                System.dealloc(pointer, layout);
-            }
-            LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
-        }
-        moved
-    }
-}
 
 fn measure<T>(operation: impl FnOnce() -> T) -> (T, usize, usize) {
-    CALLER.with(|cell| {
-        cell.set(CallerCounts {
-            active: true,
-            largest: 0,
-            allocated: 0,
-        })
-    });
-    let base = LIVE.load(Ordering::SeqCst);
-    LARGEST.store(0, Ordering::SeqCst);
-    PEAK.store(base, Ordering::SeqCst);
-    struct Measuring;
-    impl Drop for Measuring {
-        fn drop(&mut self) {
-            ENABLED.store(false, Ordering::SeqCst);
-            let _ = CALLER.try_with(|cell| {
-                let mut counts = cell.get();
-                counts.active = false;
-                cell.set(counts);
-            });
-        }
-    }
-    ENABLED.store(true, Ordering::SeqCst);
-    let measuring = Measuring;
-    let result = operation();
-    drop(measuring);
-    let caller = CALLER.with(std::cell::Cell::get);
-    eprintln!(
-        "allocation attribution: global_largest={}, global_peak={}, caller_largest={}, caller_total={}",
-        LARGEST.load(Ordering::SeqCst),
-        PEAK.load(Ordering::SeqCst).saturating_sub(base),
-        caller.largest,
-        caller.allocated
-    );
-    (result, caller.largest, caller.allocated)
+    let (result, w) = measure_caller_moving_realloc(operation);
+    (result, w.caller_largest, w.caller_allocated)
 }
 
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
 #[test]
 fn measurement_excludes_explicit_background_allocation_from_caller_bound() {
     use std::sync::{Arc, Barrier};
-    let _lock = MEASURE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = serial();
     let barrier = Arc::new(Barrier::new(2));
     let other = barrier.clone();
     let worker = std::thread::spawn(move || {
@@ -145,7 +26,7 @@ fn measurement_excludes_explicit_background_allocation_from_caller_bound() {
         other.wait();
         drop(allocation);
     });
-    let (allocation, largest, bound) = measure(|| {
+    let (allocation, w) = measure_caller_moving_realloc(|| {
         barrier.wait();
         barrier.wait();
         let allocation = vec![2u8; 128];
@@ -154,24 +35,17 @@ fn measurement_excludes_explicit_background_allocation_from_caller_bound() {
     });
     barrier.wait();
     worker.join().unwrap();
-    let caller = CALLER.with(std::cell::Cell::get);
     assert!(
-        LARGEST.load(Ordering::SeqCst) >= 700_000,
+        w.global_largest >= 700_000,
         "outside allocation did not occur in the measured window"
     );
-    assert!(caller.largest < 8192 && caller.allocated < 8192);
-    assert!(
-        largest < 8192 && bound < 8192,
-        "background allocation contaminated caller admission"
-    );
+    assert!(w.caller_largest < 8192 && w.caller_allocated < 8192);
     assert_eq!(allocation.len(), 128);
 }
 
 #[test]
 fn measurement_preexisting_frees_cannot_hide_new_caller_storage() {
-    let _lock = MEASURE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = serial();
     for cross_thread in [false, true] {
         let previous = if cross_thread {
             std::thread::spawn(|| vec![1u8; 1 << 20]).join().unwrap()
@@ -185,8 +59,6 @@ fn measurement_preexisting_frees_cannot_hide_new_caller_storage() {
             std::hint::black_box(&allocations);
             allocations
         });
-        let caller = CALLER.with(std::cell::Cell::get);
-        assert!(caller.allocated >= 140_000);
         assert!(bound >= 140_000, "a pre-window free hid new caller storage");
         assert_eq!(allocations.0.len() + allocations.1.len(), 140_000);
     }
@@ -194,9 +66,7 @@ fn measurement_preexisting_frees_cannot_hide_new_caller_storage() {
 
 #[test]
 fn cold_replay_refuses_transaction_growth_before_allocating_the_transaction() {
-    let _lock = MEASURE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = serial();
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path(), StoreOptions::default()).unwrap();
     let data = (0..12_000)
@@ -237,9 +107,7 @@ fn cold_replay_refuses_transaction_growth_before_allocating_the_transaction() {
 
 #[test]
 fn selector_metadata_is_refused_before_clone() {
-    let _lock = MEASURE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = serial();
     let store = Store::in_memory(StoreOptions::default());
     let name = "a".repeat(64);
     store.create_snapshot(&name, &At::Head, None).unwrap();
@@ -259,9 +127,7 @@ fn selector_metadata_is_refused_before_clone() {
 
 #[test]
 fn moving_transaction_growth_counts_old_and_replacement_together() {
-    let _lock = MEASURE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = serial();
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path(), StoreOptions::default()).unwrap();
     let data = (0..12_000)
@@ -301,7 +167,7 @@ fn controlled_permissions_refuse_before_oversized_scan_and_mask_allocations() {
     use sparkles_core::io::{RdfFormat, Source};
     use sparkles_core::task::Control;
     use std::sync::Arc;
-    let _serial = MEASURE_LOCK.lock().unwrap();
+    let _serial = serial();
     let store = Store::in_memory(StoreOptions::default());
     let mut data = String::new();
     for row in 0..6000 {
@@ -373,9 +239,7 @@ fn controlled_permission_preparation_cost_diagnostic() {
     use sparkles_core::io::{RdfFormat, Source};
     use sparkles_core::task::Control;
     use std::{collections::BTreeMap, sync::Arc, time::Instant};
-    let _lock = MEASURE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = serial();
     let view = GraphAccess::with_triples(
         Graphs::All,
         Graphs::none(),

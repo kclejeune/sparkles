@@ -1727,7 +1727,7 @@ author. The author lives only in the change log, so commits recovered from the
 write-ahead log after a crash have none.
 
 **Measurements.** A release build ran `commit_latency_with_and_without_the_change_log`
-in `crates/sparkles-core/tests/history_log.rs` on a real disk while other builds were using
+in `crates/sparkles-core/tests/integration/history_log.rs` on a real disk while other builds were using
 the machine. Each run made 2,000 single-triple commits per store, six rounds per
 setting, alternating which setting went first, on top of a 10,000-quad base.
 
@@ -1758,7 +1758,7 @@ against 18 ms for the next open. Listing the 4 changes of one subject in a log o
 commits took 2.4 ms. Most of that was decoding the 10,000-quad record of the bulk load
 that also names the subject. Listing all 16,000 changes took 19 ms.
 
-**Tests.** `crates/sparkles-core/tests/history_log.rs` checks every commit's recorded changes
+**Tests.** `crates/sparkles-core/tests/integration/history_log.rs` checks every commit's recorded changes
 against the difference of the states around it, as WAL replay materializes them, for
 300 random commits with compactions, bulk loads, deletes of base quads, changes undone
 in a transaction and blank nodes, in persistent and in-memory stores and after a
@@ -1884,7 +1884,7 @@ dropped graphs' quads and the transaction's changes, with duplicates. A replace 
 rewrites a graph of 60 quads with one changed is a summary under a limit of 100. Counting
 only the net change is possible later work. The test
 `small_bulk_commits_into_large_datasets_are_recorded` in
-`crates/sparkles-core/tests/history_log.rs` covers A-B1 to A-B3 on persistent and
+`crates/sparkles-core/tests/integration/history_log.rs` covers A-B1 to A-B3 on persistent and
 in-memory stores, with blank nodes, inline numbers, language tags and triple terms in the
 loaded data.
 

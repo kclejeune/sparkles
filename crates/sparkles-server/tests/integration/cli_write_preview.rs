@@ -1,7 +1,6 @@
 //! Local update preview against settled, branched and recovering datasets.
 
-#[path = "support/cli_update.rs"]
-mod support;
+use super::cli_update_support as support;
 
 use serde_json::{Value, json};
 use sparkles::store::{Store, StoreOptions};

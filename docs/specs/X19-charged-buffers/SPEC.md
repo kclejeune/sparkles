@@ -127,7 +127,7 @@ at which the run without a change fits, the run with the change must fit within 
 stated slack and give the same answer. A sweep that crosses no threshold fails, since
 it checks nothing.
 
-`crates/sparkles-core/tests/cursor_memory_audit.rs` runs one fixture for each cursor
+`crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` runs one fixture for each cursor
 operator, under the query's own account and a pool grant, with batches of 256 and 4,096
 rows, and a spilled fixture for the sort, DISTINCT, the hashed grouping and the hash
 join. Each fixture names the plan operator it exercises, and the run fails when the
@@ -215,7 +215,7 @@ passes its rows on in ranges whose scratch fits. A range whose scratch is refuse
 any of its rows are written is halved, so the rows of each partition keep their order,
 and a refusal of the scratch of one row is the query's.
 
-`crates/sparkles-core/tests/charged_parity.rs` sweeps seven DISTINCT fixtures, single
+`crates/sparkles-core/tests/integration/charged_parity.rs` sweeps seven DISTINCT fixtures, single
 and wider rows, segmented, two numbered below an ORDER BY and two spilled ones, over a range
 of budgets in steps of 4 KiB or 32 KiB. Each fixture pins the budgets of its sweep that
 it fitted before the move, read at commit 74f229b9, and the budgets it fits now and did

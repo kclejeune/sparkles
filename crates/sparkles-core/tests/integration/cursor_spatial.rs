@@ -8,7 +8,6 @@
 //! - Both spatial-index-ready and index-off (predicate-scan fallback) paths
 //! - Empty results, `LIMIT`/`OFFSET`, `GRAPH ?g`, joins, and residual filters
 //! - Memory budget, row budget, cancellation, and deadline enforcement.
-#![cfg(feature = "geo")]
 
 use oxrdf::Term;
 use oxrdfio::RdfFormat;
