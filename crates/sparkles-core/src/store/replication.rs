@@ -35,6 +35,25 @@ pub const MAX_FOLLOWER_RECORDS: usize = 128;
 /// Idle expiry window (in ms) for follower registry records when holds are disabled (`hold_ttl == 0`).
 const FOLLOWER_IDLE_EXPIRE_MS: i64 = 3_600_000;
 
+/// Monotonic fencing token identifying a store's live history generation lineage.
+/// Changes whenever a same-head adoption starts or finishes (or a role/identity
+/// transition alters dataset lineage), preventing stale cascade workers from
+/// caching hashes computed against superseded history or returning stale envelopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryEpoch {
+    epoch: u64,
+    min_history_generation: u32,
+    dataset_id: uuid::Uuid,
+    in_progress: bool,
+}
+
+impl HistoryEpoch {
+    /// Whether no same-head replacement was mutating metadata when sampled.
+    pub fn is_stable(self) -> bool {
+        !self.in_progress
+    }
+}
+
 /// In-memory replication state synchronized with `<root>/replication.json`.
 #[derive(Default)]
 pub(super) struct ReplicationRuntime {
@@ -43,6 +62,49 @@ pub(super) struct ReplicationRuntime {
     pub hold_ttls: BTreeMap<String, i64>,
     /// Per-commit `next_bnode` history for in-memory stores (persistent stores read WAL / gen meta).
     pub mem_commit_bnodes: BTreeMap<u64, u64>,
+    /// Monotonic counter bumped on same-head replacement start/end and identity changes.
+    pub history_epoch: u64,
+    /// True while a same-head replacement is mutating catalog, annotations, or `CURRENT`.
+    pub same_head_in_progress: bool,
+}
+
+/// RAII guard marking a same-head adoption window in `ReplicationRuntime` so concurrent
+/// cascade workers cannot cache hashes or return envelopes built across the cutover.
+struct SameHeadEpochGuard<'a> {
+    replication: &'a Mutex<ReplicationRuntime>,
+    active: bool,
+}
+
+impl<'a> SameHeadEpochGuard<'a> {
+    fn enter(replication: &'a Mutex<ReplicationRuntime>) -> Self {
+        let mut rep = replication.lock();
+        rep.same_head_in_progress = true;
+        rep.history_epoch = rep.history_epoch.wrapping_add(1);
+        Self {
+            replication,
+            active: true,
+        }
+    }
+
+    /// Complete the window while the caller already holds `self.replication.lock()`.
+    fn finish_locked(&mut self, rep: &mut ReplicationRuntime) {
+        if self.active {
+            rep.same_head_in_progress = false;
+            rep.history_epoch = rep.history_epoch.wrapping_add(1);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for SameHeadEpochGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut rep = self.replication.lock();
+            rep.same_head_in_progress = false;
+            rep.history_epoch = rep.history_epoch.wrapping_add(1);
+            self.active = false;
+        }
+    }
 }
 
 /// Remove incomplete `.seed-*` staging directories left behind by a crash during download
@@ -158,6 +220,73 @@ fn take_adopt_crash_point(expected: &'static str) -> bool {
             false
         }
     })
+}
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "failpoints"))]
+pub type ReplicationApplyHook = Arc<dyn Fn(&str, u64, u64) + Send + Sync>;
+
+#[cfg(any(test, feature = "failpoints"))]
+static REPLICATION_APPLY_HOOK: Mutex<Option<ReplicationApplyHook>> = Mutex::new(None);
+
+/// Install a process-wide test/failpoint hook invoked inside `apply_replicated_envelopes`
+/// at durable mid-apply boundaries (`"after-pending-batch"` and `"after-wal-sync"`).
+#[doc(hidden)]
+#[cfg(any(test, feature = "failpoints"))]
+pub fn set_replication_apply_hook(hook: Option<ReplicationApplyHook>) {
+    *REPLICATION_APPLY_HOOK.lock() = hook;
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+fn run_replication_apply_hook(stage: &str, base_seq: u64, end_seq: u64) {
+    let hook = REPLICATION_APPLY_HOOK.lock().clone();
+    if let Some(h) = hook {
+        h(stage, base_seq, end_seq);
+    }
+}
+
+/// Read-only inspection of the highest durably committed WAL sequence number in `CURRENT`'s
+/// `wal.log` (falling back to the current generation's `commit.json` base seq), without
+/// opening or mutating the store. Used by crash-recovery tests to verify on-disk WAL state
+/// before restarting after `SIGKILL`.
+#[doc(hidden)]
+#[cfg(any(test, feature = "failpoints"))]
+pub fn inspect_wal_committed_head(root: &Path) -> Result<u64> {
+    let gen_name = std::fs::read_to_string(root.join("CURRENT"))?
+        .trim()
+        .to_string();
+    let gen_dir = root.join(&gen_name);
+    let base_seq = commit::read_gen_commit(&gen_dir)?.map_or(0, |(_, c, _)| c.seq);
+    let wal_path = gen_dir.join("wal.log");
+    let bytes = match std::fs::read(&wal_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(base_seq),
+        Err(e) => return Err(e.into()),
+    };
+    if (bytes.len() as u64) < wal::HEADER_BYTES {
+        return Ok(base_seq);
+    }
+    let mut head = base_seq;
+    let mut pos = wal::HEADER_BYTES as usize;
+    let mut txn_start = pos;
+    while pos + WAL_REC <= bytes.len() {
+        let rec: &[u8; WAL_REC] = bytes[pos..pos + WAL_REC].try_into().unwrap();
+        let rec_start = pos;
+        pos += WAL_REC;
+        match rec[0] {
+            WAL_INSERT | WAL_DELETE | WAL_CONFIGURATION | WAL_CONTROL => {}
+            WAL_COMMIT => {
+                let data_slice = &bytes[txn_start..rec_start];
+                let Some(Ok((seq, _, _, _))) = commit::open_wal_commit(rec, data_slice) else {
+                    break;
+                };
+                head = seq;
+                txn_start = pos;
+            }
+            _ => break,
+        }
+    }
+    Ok(head)
 }
 
 fn cleanup_adopt_rollback_files(root: &Path, commits_file: Option<&str>, anns_file: Option<&str>) {
@@ -690,6 +819,31 @@ impl Store {
         self.replication.lock().file.hash_at(seq)
     }
 
+    /// Snapshot the current monotonic history epoch token used to fence cascade response
+    /// construction and canonical hash cache publication against same-head replacement.
+    pub fn history_epoch(&self) -> HistoryEpoch {
+        let rep = self.replication.lock();
+        HistoryEpoch {
+            epoch: rep.history_epoch,
+            min_history_generation: rep.file.min_history_generation.unwrap_or(0),
+            dataset_id: self.dataset_id(),
+            in_progress: rep.same_head_in_progress,
+        }
+    }
+
+    /// Return true iff `expected` is a stable epoch that still matches this store's live
+    /// history lineage and no same-head replacement is in progress.
+    pub fn check_history_epoch(&self, expected: HistoryEpoch) -> bool {
+        if !expected.is_stable() {
+            return false;
+        }
+        let rep = self.replication.lock();
+        !rep.same_head_in_progress
+            && rep.history_epoch == expected.epoch
+            && rep.file.min_history_generation.unwrap_or(0) == expected.min_history_generation
+            && self.dataset_id() == expected.dataset_id
+    }
+
     /// Cache (and optionally persist to `replication.json`) the canonical `recordHash` for
     /// commit `seq` on a primary without altering `applied_stream_pos` or `followers`.
     pub fn note_canonical_record_hash(
@@ -710,6 +864,42 @@ impl Store {
             sync_dir(root)?;
         }
         Ok(())
+    }
+
+    /// Epoch-fenced version of [`Store::note_canonical_record_hash`].
+    ///
+    /// Returns `Ok(false)` without mutating `record_hashes` or writing `replication.json`
+    /// if a same-head replacement is in progress or superseded history since `expected` was
+    /// sampled.
+    pub fn note_canonical_record_hash_for_epoch(
+        &self,
+        seq: u64,
+        hash: [u8; 32],
+        persist: bool,
+        expected: HistoryEpoch,
+    ) -> Result<bool> {
+        if !expected.is_stable() {
+            return Ok(false);
+        }
+        let mut rep = self.replication.lock();
+        if rep.same_head_in_progress
+            || rep.history_epoch != expected.epoch
+            || rep.file.min_history_generation.unwrap_or(0) != expected.min_history_generation
+            || self.dataset_id() != expected.dataset_id
+        {
+            return Ok(false);
+        }
+        rep.file.record_hashes.insert(seq, hex_encode(&hash));
+        while rep.file.record_hashes.len() > crate::replication::MAX_RETAINED_RECORD_HASHES {
+            if let Some(&oldest) = rep.file.record_hashes.keys().next() {
+                rep.file.record_hashes.remove(&oldest);
+            }
+        }
+        if persist && let Some(root) = &self.root {
+            write_replication_file(root, &rep.file)?;
+            sync_dir(root)?;
+        }
+        Ok(true)
     }
 
     /// Record the last applied followed settings tag in `replication.json`.
@@ -1541,15 +1731,19 @@ impl Store {
                 .collect();
 
             // 1. Write durable pending_batch intent before touching annotations or WAL.
+            let batch_base_seq = w.head.seq;
+            let batch_end_seq = working_head.seq;
             {
                 let mut rep = self.replication.lock();
                 rep.file.pending_batch = Some(PendingBatch {
-                    base_seq: w.head.seq,
+                    base_seq: batch_base_seq,
                     entries: pending_entries,
                 });
                 write_replication_file(root, &rep.file)?;
                 sync_dir(root)?;
             }
+            #[cfg(any(test, feature = "failpoints"))]
+            run_replication_apply_hook("after-pending-batch", batch_base_seq, batch_end_seq);
 
             // 2. Flush & sync delta vocabulary once for the batch.
             let vocab_len = gen_.dvocab.len();
@@ -1597,6 +1791,8 @@ impl Store {
                 }
                 w.wal_len = cursor;
             }
+            #[cfg(any(test, feature = "failpoints"))]
+            run_replication_apply_hook("after-wal-sync", batch_base_seq, batch_end_seq);
 
             // 5. Record canonical hashes in memory, publish each commit in order, and fsync
             //    `commits.bin` BEFORE clearing `pending_batch` on disk (P1-4).
@@ -2116,6 +2312,11 @@ impl Store {
                 }
             };
 
+        // Fence concurrent cascade readers and canonical hash cache writers before mutating
+        // catalog, annotations, or CURRENT during a same-head replacement.
+        let mut same_head_guard =
+            is_same_head.then(|| SameHeadEpochGuard::enter(&self.replication));
+
         // Update catalog records with local generation remapping (0 for commits never held
         // locally, `local_gen_no` for commits held by this generation; §4.1).
         let cat_res: Result<()> = if is_same_head {
@@ -2218,12 +2419,13 @@ impl Store {
         w.next_bnode = w.next_bnode.max(replayed_next_bnode);
         w.tap = None;
 
-        // Register adopted generation in history. On a same-head replacement, remove every
-        // superseded generation from memory AND record its directory to retire from disk
-        // once `replication.json` durably records `min_history_generation` (P1-2).
+        // Register adopted generation in history. On a same-head replacement, move every
+        // superseded generation out of `h.gens` into `h.superseded_gens` so it is immediately
+        // ineligible for main history reads and cascade reconstruction while `collect_history`
+        // (after `replication.json` durably records `min_history_generation`) retires only
+        // unheld directories and preserves files still needed by linked branches or leases.
         let old_snap = self.current.load_full();
         let old_gen_no = commit::generation_number(&old_snap.generation.name);
-        let mut displaced_dirs: Vec<PathBuf> = Vec::new();
         if let Some(hist) = &self.history {
             let mut h = hist.lock();
             if is_same_head {
@@ -2237,7 +2439,7 @@ impl Store {
                     h.gens.remove(&no);
                     h.open.retain(|(n, _)| *n != no);
                     h.cache.retain(|c| c.generation != no);
-                    displaced_dirs.push(dir);
+                    h.superseded_gens.insert(no, dir);
                 }
             } else if let Some(old_entry) = h.gens.get_mut(&old_gen_no) {
                 old_entry.end = old_head.seq;
@@ -2291,6 +2493,9 @@ impl Store {
                 w.poisoned = true;
                 return Err(e);
             }
+            if let Some(guard) = same_head_guard.as_mut() {
+                guard.finish_locked(&mut rep);
+            }
         }
         cleanup_adopt_rollback_files(
             root,
@@ -2298,26 +2503,8 @@ impl Store {
             rollback_annotations_file.as_deref(),
         );
 
-        // Retire superseded same-head generation directories on disk now that
-        // `min_history_generation` is durable in `replication.json` (P1-2).
-        for dir in displaced_dirs {
-            match crate::history::retire_generation(root, &dir) {
-                Ok(Some(doomed)) => {
-                    let _ = std::fs::remove_dir_all(doomed);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        target: "sparkles::replication",
-                        dir = %dir.display(),
-                        error = %e,
-                        "could not retire superseded same-head generation"
-                    );
-                }
-            }
-        }
-
-        // Run history GC so unneeded old generations are cleaned up cleanly.
+        // Run history GC (which refreshes branch holds and retires unheld superseded
+        // generations while preserving directories held by linked branches or active leases).
         self.collect_history(local_gen_no, adopted_head.seq);
         self.quota.invalidate();
 
@@ -2430,6 +2617,7 @@ impl Store {
                 rep.file.set_role(&Role::Primary);
                 rep.file.last_transition = Some("promote".into());
                 rep.file.promoting = None;
+                rep.history_epoch = rep.history_epoch.wrapping_add(1);
                 let res = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root));
                 if let Err(e) = res {
                     w.poisoned = true;
@@ -2441,6 +2629,7 @@ impl Store {
             rep.file.set_role(&Role::Primary);
             rep.file.last_transition = Some("promote".into());
             rep.file.promoting = None;
+            rep.history_epoch = rep.history_epoch.wrapping_add(1);
         }
 
         // 6. All fallible disk writes succeeded; expose new identity, lineage, and Primary role.
@@ -2568,6 +2757,10 @@ impl Store {
 
         self.dataset_id.store(Arc::new(new_id));
         *self.lineage.write() = new_lineage.to_vec();
+        {
+            let mut rep = self.replication.lock();
+            rep.history_epoch = rep.history_epoch.wrapping_add(1);
+        }
         self.quota.invalidate();
         Ok(())
     }
@@ -3179,6 +3372,89 @@ mod tests {
         assert_eq!(
             recovered.replication_file().last_hash_bytes().unwrap(),
             Some(env1.record_hash)
+        );
+    }
+
+    #[test]
+    fn same_head_adoption_after_switch_crash_preserves_linked_branch() {
+        let dir = TempDir::new().unwrap();
+        let p_dir = dir.path().join("primary");
+        let r_dir = dir.path().join("replica");
+        let stage_dir = dir.path().join("stage");
+        let opts = StoreOptions {
+            history_max_generations: 6,
+            ..StoreOptions::default()
+        };
+
+        let primary = Store::open(&p_dir, opts.clone()).unwrap();
+        materialize_test_capture(&primary, &r_dir);
+        let replica = Store::open(&r_dir, opts.clone()).unwrap();
+
+        // Primary commits 1 & 2, compacts (capture base = 2), then commits 3.
+        insert_test_quad(&primary, &make_quad("s1", "p", "primary-1"), Some("p1"));
+        insert_test_quad(&primary, &make_quad("s2", "p", "primary-2"), Some("p2"));
+        primary.compact().unwrap();
+        insert_test_quad(&primary, &make_quad("s3", "p", "primary-3"), Some("p3"));
+
+        // Existing primary-turned-replica has commits 1..=3 and a linked branch referencing gen-0001.
+        insert_test_quad(&replica, &make_quad("s1", "p", "local-1"), Some("l1"));
+        replica
+            .create_branch("feature", &crate::branch::BranchOptions::default())
+            .unwrap();
+        {
+            let b = replica.branch("feature").unwrap();
+            insert_test_quad(&b, &make_quad("sb", "p", "branch-only"), Some("b1"));
+        }
+        insert_test_quad(&replica, &make_quad("s2", "p", "local-2"), Some("l2"));
+        insert_test_quad(&replica, &make_quad("s3", "p", "local-3"), Some("l3"));
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+
+        materialize_test_capture(&primary, &stage_dir);
+
+        // Inject a crash right after `CURRENT` switches to `gen-0002`, before finalizing
+        // `replication.json` or running `collect_history`.
+        set_adopt_crash_point(Some("after-switch"));
+        let err = replica
+            .adopt_generation_with_cut(&stage_dir, Some(3), Some([0xBBu8; 32]))
+            .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+        drop(replica);
+
+        // Reopen must finalize same-head adoption, keep superseded `gen-0001` excluded from
+        // main history reads, AND preserve `gen-0001` on disk so linked branch `feature` opens!
+        let recovered = Store::open(&r_dir, opts).unwrap();
+        assert_eq!(recovered.head_commit().seq, 3);
+        assert_eq!(recovered.replication_file().min_history_generation, Some(2));
+        assert_eq!(
+            recovered.replication_file().last_hash_bytes().unwrap(),
+            Some([0xBBu8; 32])
+        );
+        assert!(
+            r_dir.join("gen-0001").is_dir(),
+            "superseded gen-0001 must remain on disk while held by linked branch"
+        );
+        assert!(matches!(
+            recovered.snapshot_at(&At::Commit(1), &Default::default()),
+            Err(Error::HistoryGone(_))
+        ));
+        assert!(matches!(
+            recovered.commit_next_bnode(1),
+            Err(Error::HistoryGone(_))
+        ));
+
+        let branch = recovered
+            .branch("feature")
+            .expect("linked branch must still open cleanly after post-switch crash recovery");
+        let mut buf = Vec::new();
+        branch.dump_nquads(&mut buf).unwrap();
+        let dumped = String::from_utf8(buf).unwrap();
+        assert!(
+            dumped.contains("local-1") && dumped.contains("branch-only"),
+            "linked branch data must remain intact: {dumped}"
         );
     }
 }

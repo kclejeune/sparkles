@@ -1711,3 +1711,183 @@ fn same_head_replacement_excludes_superseded_history_and_pins_across_restart() {
         .unwrap();
     assert_eq!(dump_snap(&r_snap3), dump_snap(&p_snap3));
 }
+
+#[test]
+fn same_head_adoption_preserves_linked_branch_live_reopen_and_retires_after_delete() {
+    let dir = TempDir::new().unwrap();
+    let p_dir = dir.path().join("primary");
+    let r_dir = dir.path().join("replica");
+    let stage_dir = dir.path().join("stage");
+    let opts = StoreOptions {
+        history_max_generations: 6,
+        ..StoreOptions::default()
+    };
+
+    let primary = Store::open(&p_dir, opts.clone()).unwrap();
+    materialize_capture(&primary, &r_dir);
+    let replica = Store::open(&r_dir, opts.clone()).unwrap();
+
+    // Primary writes commits 1 & 2, compacts at commit 2 (base = 2), then writes commit 3.
+    insert_quad(&primary, &quad("s1", "p", "primary-1"), Some("p1"));
+    let env1 = build_envelope_from_primary(&primary, 1, [0u8; 32]);
+    insert_quad(&primary, &quad("s2", "p", "primary-2"), Some("p2"));
+    let env2 = build_envelope_from_primary(&primary, 2, env1.record_hash);
+    primary.compact().unwrap();
+    insert_quad(&primary, &quad("s3", "p", "primary-3"), Some("p3"));
+    let env3 = build_envelope_from_primary(&primary, 3, env2.record_hash);
+
+    // Existing primary-turned-replica has a linked branch holding `gen-0001` via `link.json`.
+    insert_quad(&replica, &quad("s1", "p", "divergent-1"), Some("r1"));
+    replica
+        .create_branch(
+            "linked-b1",
+            &sparkles_core::branch::BranchOptions::default(),
+        )
+        .unwrap();
+    {
+        let b = replica.branch("linked-b1").unwrap();
+        insert_quad(&b, &quad("sb", "p", "branch-quad"), Some("b1"));
+    }
+    insert_quad(&replica, &quad("s2", "p", "divergent-2"), Some("r2"));
+    insert_quad(&replica, &quad("s3", "p", "divergent-3"), Some("r3"));
+    replica
+        .set_role(Role::Replica {
+            primary: PrimaryRef {
+                url: "http://127.0.0.1:3030".into(),
+                dataset: "ds".into(),
+            },
+        })
+        .unwrap();
+
+    // Live same-head adoption: main switches to gen-0002, excludes gen-0001 from main
+    // history reads, and preserves gen-0001 on disk for `linked-b1`.
+    materialize_capture(&primary, &stage_dir);
+    let adopted = replica
+        .adopt_generation_with_cut(&stage_dir, Some(3), Some(env3.record_hash))
+        .unwrap();
+    assert_eq!(adopted.seq, 3);
+    assert_eq!(dump_quads(&replica), dump_quads(&primary));
+    assert!(
+        r_dir.join("gen-0001").is_dir(),
+        "live same-head adoption must keep superseded gen-0001 on disk while linked branch holds it"
+    );
+    let hist_opts = Default::default();
+    assert!(matches!(
+        replica.snapshot_at(&sparkles_core::history::At::Commit(1), &hist_opts),
+        Err(Error::HistoryGone(_))
+    ));
+    assert!(matches!(
+        replica.commit_next_bnode(1),
+        Err(Error::HistoryGone(_))
+    ));
+    {
+        let b = replica
+            .branch("linked-b1")
+            .expect("linked branch must open live after same-head adoption");
+        let b_quads = dump_quads(&b);
+        assert!(b_quads.iter().any(|q| q.contains("divergent-1")));
+        assert!(b_quads.iter().any(|q| q.contains("branch-quad")));
+    }
+    drop(replica);
+
+    // Reopen must keep gen-0001 on disk for `linked-b1` while still excluding it from main history.
+    let reopened = Store::open(&r_dir, opts.clone()).unwrap();
+    assert_eq!(reopened.head_commit().seq, 3);
+    assert_eq!(dump_quads(&reopened), dump_quads(&primary));
+    assert!(
+        r_dir.join("gen-0001").is_dir(),
+        "reopen must preserve superseded gen-0001 on disk while linked branch holds it"
+    );
+    assert!(matches!(
+        reopened.snapshot_at(&sparkles_core::history::At::Commit(1), &hist_opts),
+        Err(Error::HistoryGone(_))
+    ));
+    assert!(matches!(
+        reopened.commit_next_bnode(1),
+        Err(Error::HistoryGone(_))
+    ));
+    {
+        let b = reopened
+            .branch("linked-b1")
+            .expect("linked branch must open cleanly after reopen");
+        let b_quads = dump_quads(&b);
+        assert!(b_quads.iter().any(|q| q.contains("divergent-1")));
+        assert!(b_quads.iter().any(|q| q.contains("branch-quad")));
+    }
+
+    // Once the linked branch is deleted, `collect_history` must retire superseded gen-0001.
+    reopened.delete_branch("linked-b1", true).unwrap();
+    assert!(
+        !r_dir.join("gen-0001").exists(),
+        "superseded gen-0001 must be retired once the linked branch hold is released"
+    );
+}
+
+#[test]
+fn same_head_adoption_fences_stale_epoch_hash_cache_writes() {
+    let dir = TempDir::new().unwrap();
+    let p_dir = dir.path().join("primary");
+    let r_dir = dir.path().join("replica");
+    let stage_dir = dir.path().join("stage");
+    let opts = StoreOptions::default();
+
+    let primary = Store::open(&p_dir, opts.clone()).unwrap();
+    materialize_capture(&primary, &r_dir);
+    let replica = Store::open(&r_dir, opts.clone()).unwrap();
+
+    insert_quad(&primary, &quad("s1", "p", "primary-1"), Some("p1"));
+    let env1 = build_envelope_from_primary(&primary, 1, [0u8; 32]);
+    insert_quad(&primary, &quad("s2", "p", "primary-2"), Some("p2"));
+    let env2 = build_envelope_from_primary(&primary, 2, env1.record_hash);
+
+    insert_quad(&replica, &quad("s1", "p", "old-1"), Some("r1"));
+    insert_quad(&replica, &quad("s2", "p", "old-2"), Some("r2"));
+    replica
+        .set_role(Role::Replica {
+            primary: PrimaryRef {
+                url: "http://127.0.0.1:3030".into(),
+                dataset: "ds".into(),
+            },
+        })
+        .unwrap();
+
+    // Sample epoch BEFORE same-head replacement (like an in-flight cascade worker).
+    let old_epoch = replica.history_epoch();
+    assert!(old_epoch.is_stable());
+    assert!(replica.check_history_epoch(old_epoch));
+
+    materialize_capture(&primary, &stage_dir);
+    replica
+        .adopt_generation_with_cut(&stage_dir, Some(2), Some(env2.record_hash))
+        .unwrap();
+
+    assert!(!replica.check_history_epoch(old_epoch));
+    let new_epoch = replica.history_epoch();
+    assert!(new_epoch.is_stable());
+    assert_ne!(new_epoch, old_epoch);
+
+    // Late cache write with the stale epoch MUST be refused and must NOT overwrite the cut hash.
+    let stale_hash = [0xDEu8; 32];
+    assert!(
+        !replica
+            .note_canonical_record_hash_for_epoch(2, stale_hash, true, old_epoch)
+            .unwrap(),
+        "stale epoch hash write must be rejected after same-head adoption"
+    );
+    assert_eq!(
+        replica.canonical_record_hash(2).unwrap(),
+        Some(env2.record_hash)
+    );
+    drop(replica);
+
+    // Persisted replication.json must retain the verified cut hash across restart.
+    let reopened = Store::open(&r_dir, opts).unwrap();
+    assert_eq!(
+        reopened.canonical_record_hash(2).unwrap(),
+        Some(env2.record_hash)
+    );
+    assert_eq!(
+        reopened.replication_file().last_hash_bytes().unwrap(),
+        Some(env2.record_hash)
+    );
+}

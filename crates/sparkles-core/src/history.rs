@@ -988,6 +988,11 @@ pub(crate) struct HistoryState {
     pub next_lease: u64,
     /// by generation number, the current one included
     pub gens: BTreeMap<u32, GenEntry>,
+    /// generations superseded by a same-head replication replacement (below
+    /// `min_history_generation`). Ineligible for main history reads, diffs, and
+    /// cascade reconstruction, but kept on disk while held by a linked branch or
+    /// active lease and retired once all holds clear.
+    pub superseded_gens: BTreeMap<u32, PathBuf>,
     /// sealed generations open for reading, most recent first
     pub open: Vec<(u32, Arc<Generation>)>,
     /// materialized past states, most recent first
@@ -1029,6 +1034,7 @@ impl HistoryState {
             leases: BTreeMap::new(),
             next_lease: 1,
             gens: BTreeMap::new(),
+            superseded_gens: BTreeMap::new(),
             open: Vec::new(),
             cache: Vec::new(),
             hits: 0,

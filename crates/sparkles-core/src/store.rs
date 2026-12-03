@@ -113,7 +113,9 @@ pub(crate) mod replay_contract;
 pub use replay_contract::{ControlReplayPage, PublicationBaseline, ReplayFence, ReplayPage};
 mod replication;
 pub(crate) use changelog::reidentify_changelog_dir;
-pub use replication::{DEFAULT_APPLY_BATCH, MAX_APPLY_BATCH_BYTES};
+pub use replication::{DEFAULT_APPLY_BATCH, HistoryEpoch, MAX_APPLY_BATCH_BYTES};
+#[cfg(any(test, feature = "failpoints"))]
+pub use replication::{inspect_wal_committed_head, set_replication_apply_hook};
 mod schedule;
 mod simulation;
 mod snapshot;
@@ -4148,6 +4150,8 @@ impl Store {
                 file: rep_file,
                 hold_ttls: BTreeMap::new(),
                 mem_commit_bnodes: BTreeMap::new(),
+                history_epoch: 0,
+                same_head_in_progress: false,
             }),
             replica_holds: Arc::new(ArcSwap::from_pointee(Vec::new())),
             forked_mem: None,
@@ -10921,6 +10925,31 @@ fn collect_generations(
             }
         }
     }
+    // Retire generations superseded by same-head replication replacement once no linked
+    // branch or active lease still depends on their files on disk.
+    let doomed_superseded: Vec<(u32, PathBuf)> = h
+        .superseded_gens
+        .iter()
+        .filter(|(no, _)| **no != current && h.lease_holds(**no).next().is_none())
+        .map(|(no, dir)| (*no, dir.clone()))
+        .collect();
+    for (no, dir) in doomed_superseded {
+        h.open.retain(|(n, _)| *n != no);
+        h.cache.retain(|c| c.generation != no);
+        match crate::history::retire_generation(root, &dir) {
+            Ok(d) => {
+                h.superseded_gens.remove(&no);
+                retired.extend(d);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "sparkles::store",
+                    "could not remove superseded generation {}: {e}",
+                    dir.display()
+                )
+            }
+        }
+    }
     retired
 }
 
@@ -11089,21 +11118,12 @@ fn open_history(
         if no > current {
             continue;
         }
-        // Exclude and retire any generation superseded by a same-head replacement (P1-2).
+        // Exclude any generation superseded by a same-head replacement from main history
+        // reads, diffs, and cascade reconstruction. Defer physical retirement to
+        // `collect_history` (after `BranchSet::load` / `install_branch_holds`) so linked
+        // branches referencing `dir` in `link.json` keep their backing files intact.
         if no < min_history_gen && no != current {
-            match history::retire_generation(root, &dir) {
-                Ok(Some(doomed)) => {
-                    let _ = std::fs::remove_dir_all(doomed);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        target: "sparkles::store",
-                        "could not retire superseded generation {}: {e}",
-                        dir.display()
-                    );
-                }
-            }
+            h.superseded_gens.insert(no, dir);
             continue;
         }
         let end = if no == current {
