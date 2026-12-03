@@ -1335,9 +1335,10 @@ mod on {
         let key_text = first_key.display(ctx);
         let dist_key = dist_expr.cache_key(ctx);
         // Recognizes either the bound/ordered distance expression (in `metres_per_unit`)
-        // or an explicit `geof:metricDistance` / `geof:distance` call on the same pair and
-        // orientation (so e.g. QLever's metre-based `maxDistance` stays exact without
-        // dividing and multiplying through a kilometre binding unit).
+        // or an explicit `geof:metricDistance` call on the same pair and orientation (so
+        // QLever's metre-based `maxDistance` stays exact without dividing and multiplying
+        // through a kilometre binding unit, while non-metre separate `geof:distance`
+        // filters keep exact comparison in their own unit).
         let dist_ref_factor = |x: &Expr| -> Result<Option<f64>> {
             if bind_dist_var.is_some_and(|dv| matches!(x, Expr::Var(v) if *v == dv))
                 || x.cache_key(ctx) == dist_key
@@ -1347,25 +1348,9 @@ mod on {
             let Some((fname, args)) = geof_call(x) else {
                 return Ok(None);
             };
-            let factor = match fname {
-                "metricDistance" if args.len() == 2 => 1.0,
-                "distance" if args.len() == 3 => {
-                    let Some(val) = fold_const_checked(&args[2], ctx)? else {
-                        return Ok(None);
-                    };
-                    let Some(iri) = unit_iri(&val) else {
-                        return Ok(None);
-                    };
-                    let Some(u) = units::unit(&iri) else {
-                        return Ok(None);
-                    };
-                    if u.kind != UnitKind::Length {
-                        return Ok(None);
-                    }
-                    u.factor
-                }
-                _ => return Ok(None),
-            };
+            if fname != "metricDistance" || args.len() != 2 {
+                return Ok(None);
+            }
             let (Some(a0), Some(a1)) = (var(&args[0]), var(&args[1])) else {
                 return Ok(None);
             };
@@ -1374,7 +1359,7 @@ mod on {
             } else {
                 (right_geom_var, left_geom_var)
             };
-            Ok(((a0, a1) == expected).then_some(factor))
+            Ok(((a0, a1) == expected).then_some(1.0))
         };
         let mut drop_errors = false;
         let mut max_metres: Option<(f64, bool)> = None;

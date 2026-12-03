@@ -2002,11 +2002,24 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
             // the result keeps a language tag (and base direction) only if every
             // argument has the same one
             let mut out = String::new();
+            let scratch = ctx.charge(0).map_err(|error| {
+                ctx.fail_memory(&error);
+                TypeError
+            })?;
             type Tag = Option<(Arc<str>, Option<oxrdf::BaseDirection>)>;
             let mut tag: Option<Tag> = None;
             for i in 0..args.len() {
                 let v = arg(args, i, row, ctx)?;
                 let (st, ld) = v.string_arg_dir()?;
+                let next_len = out.len().saturating_add(st.len());
+                if next_len > out.capacity() {
+                    let next_cap = next_len.max(out.capacity().saturating_mul(2));
+                    scratch.cover(next_cap as u64, 4096).map_err(|error| {
+                        ctx.fail_memory(&error);
+                        TypeError
+                    })?;
+                    out.reserve_exact(next_cap - out.len());
+                }
                 out.push_str(st);
                 let t: Tag = ld.map(|(l, d)| (l.into(), d));
                 tag = match tag {
@@ -2014,6 +2027,16 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
                     Some(prev) if prev == t => Some(prev),
                     Some(_) => Some(None),
                 };
+            }
+            if !out.is_empty() {
+                // `Arc<str>::from(String)` copies `out.len()` bytes while `out` is live.
+                let arc_bytes = (out.len() as u64).saturating_add(16);
+                scratch
+                    .cover((out.capacity() as u64).saturating_add(arc_bytes), 0)
+                    .map_err(|error| {
+                        ctx.fail_memory(&error);
+                        TypeError
+                    })?;
             }
             match tag {
                 Some(Some((l, Some(d)))) => Val::V(Value::LangDir(out.into(), l, d)),

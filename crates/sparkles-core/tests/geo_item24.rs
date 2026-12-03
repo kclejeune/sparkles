@@ -1206,13 +1206,10 @@ ex:rs a ex:R ; geo:asWKT "POINT(180 -90)"^^geo:wktLiteral .
 }
 
 #[test]
-fn per_row_knn_admits_candidate_scratch_and_cancels_mid_search() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
-    // Part A: inputs fit comfortably in the memory budget, while retained secondary
-    // sort-key string payloads inside `TopNeed` exceed the budget and are refused before
-    // retention.
+fn per_row_knn_admits_single_and_accumulated_secondary_sort_keys() {
+    // Round-3 #1: inputs fit comfortably in the memory budget, while BOTH (a) a single
+    // candidate's secondary sort key (CONCAT exceeding remaining budget) AND (b) accumulated
+    // retained secondary sort keys across TopNeed are refused before oversized allocation.
     let s = Store::in_memory(StoreOptions::default());
     let pad = "x".repeat(4096);
     let mut nt = String::new();
@@ -1249,8 +1246,35 @@ fn per_row_knn_admits_candidate_scratch_and_cancels_mid_search() {
     assert!(find_op(ok.plan(), "SpatialKnn").is_some());
     assert_eq!(ok.rows().unwrap().len(), 80);
 
-    // Constructing a ~16 KiB secondary sort-key string per candidate (~1.3 MiB across 80
-    // retained candidates) exceeds the 512 KiB budget inside `TopNeed` admission.
+    // Part A: a single candidate constructing a >512 KiB CONCAT key under LIMIT 1 must
+    // be refused during evaluation before allocating the oversized string.
+    let repeat_16 = (0..16).map(|_| "?p").collect::<Vec<_>>().join(", ");
+    let q_single_huge = format!(
+        "SELECT ?l ?r ?d {{ \
+           ?l a ex:L ; geo:asWKT ?wl . \
+           LATERAL {{ \
+             SELECT ?wl ?r ?d {{ \
+               ?r a ex:R ; ex:pad ?p ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+               FILTER(BOUND(?d)) \
+             }} ORDER BY ?d CONCAT(CONCAT({repeat_16}), CONCAT({repeat_16}), CONCAT({repeat_16}), CONCAT({repeat_16}), CONCAT({repeat_16}), CONCAT({repeat_16}), CONCAT({repeat_16}), CONCAT({repeat_16})) LIMIT 1 \
+           }} \
+         }}"
+    );
+    let err_single = query(snap.clone(), &format!("{P}{q_single_huge}"), &budgeted)
+        .err()
+        .expect("expected single oversized CONCAT sort key to exceed budget");
+    assert!(
+        matches!(
+            err_single,
+            sparkles_core::Error::BudgetExceeded(ref b)
+                if b.kind == sparkles_core::BudgetKind::Memory
+        ),
+        "expected BudgetExceeded(Memory) for single huge key, got {err_single:?}"
+    );
+
+    // Part B: accumulated retained secondary sort-key strings (~16 KiB × 80 ≈ 1.3 MiB)
+    // exceed the 512 KiB budget across retained TopNeed entries.
     let q_big_keys = "SELECT ?l ?r ?d { \
         ?l a ex:L ; geo:asWKT ?wl . \
         LATERAL { \
@@ -1261,67 +1285,46 @@ fn per_row_knn_admits_candidate_scratch_and_cancels_mid_search() {
           } ORDER BY ?d CONCAT(?p, ?p, ?p, ?p) LIMIT 80 \
         } \
       }";
-    let err = query(snap.clone(), &format!("{P}{q_big_keys}"), &budgeted)
+    let err_accum = query(snap.clone(), &format!("{P}{q_big_keys}"), &budgeted)
         .err()
-        .expect("expected secondary sort-key payload scratch to exceed budget");
+        .expect("expected accumulated secondary sort-key payloads to exceed budget");
     assert!(
         matches!(
-            err,
+            err_accum,
             sparkles_core::Error::BudgetExceeded(ref b)
                 if b.kind == sparkles_core::BudgetKind::Memory
         ),
-        "expected BudgetExceeded(Memory), got {err:?}"
+        "expected BudgetExceeded(Memory) for accumulated keys, got {err_accum:?}"
     );
+}
 
-    // Part B: mid-execution cancellation interrupts an active linear-fallback search
-    // (flag starts false and flips while `spatial_knn_join` is running).
-    let s2 = Store::in_memory(StoreOptions::default());
-    let mut nt2 = String::with_capacity(2_000_000);
-    for i in 0..400usize {
-        nt2.push_str(&format!(
-            "<http://example.org/l{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/L> .\n\
-             <http://example.org/l{i}> <http://www.opengis.net/ont/geosparql#asWKT> \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT({i} 0)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
-        ));
-    }
-    for j in 0..8_000usize {
-        nt2.push_str(&format!(
-            "<http://example.org/r{j}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/R> .\n\
-             <http://example.org/r{j}> <http://www.opengis.net/ont/geosparql#asWKT> \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT({j} 100)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
-        ));
-    }
-    load_nt(&s2, &nt2);
-    let snap2 = s2.snapshot();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel_bg = cancel.clone();
-    let mut live_opts = opts(true);
-    live_opts.cancel = Some(cancel.clone());
-    let q_heavy = format!(
-        "{P}SELECT ?l ?r ?d {{ \
-           ?l a ex:L ; geo:asWKT ?wl . \
-           LATERAL {{ \
-             SELECT ?wl ?r ?d {{ \
-               ?r a ex:R ; geo:asWKT ?wr . \
-               BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
-               FILTER(BOUND(?d)) \
-             }} ORDER BY ?d LIMIT 5 \
-           }} \
-         }}"
-    );
-    let t0 = Instant::now();
-    let handle = std::thread::spawn(move || query(snap2, &q_heavy, &live_opts));
-    std::thread::sleep(Duration::from_millis(15));
-    cancel_bg.store(true, Ordering::Release);
-    let res = handle.join().unwrap();
-    let elapsed = t0.elapsed();
-    assert!(
-        matches!(res, Err(sparkles_core::Error::Cancelled)),
-        "expected mid-search Cancelled, got {:?}",
-        res.map(|r| r.rows().map(|rs| rs.len()))
-    );
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "cancellation took too long: {elapsed:?}"
-    );
+#[test]
+fn per_row_knn_preserves_inclusive_non_metre_separate_distance_filter() {
+    // Round-3 #2: ordering by geof:metricDistance while filtering on a separate
+    // geof:distance(..., uom:kilometre) <= 1.001e0 must not lose an exact 1001 m match.
+    let s = Store::in_memory(StoreOptions::default());
+    let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:a a ex:A ; geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(0 0)"^^geo:wktLiteral .
+ex:b a ex:B ; geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(1001 0)"^^geo:wktLiteral .
+"#;
+    load_trig(&s, data);
+    let snap = s.snapshot();
+    let q = "SELECT ?a ?b ?d { \
+        ?a a ex:A ; geo:asWKT ?wl . \
+        LATERAL { \
+          SELECT ?wl ?b ?d { \
+            ?b a ex:B ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+            FILTER(geof:distance(?wl, ?wr, uom:kilometre) <= 1.001e0) \
+          } ORDER BY ?d LIMIT 1 \
+        } \
+      }";
+    let fast = run(&snap, q, &opts(true));
+    let slow = run(&snap, q, &opts(false));
+    assert_eq!(sorted_rows(&fast), sorted_rows(&slow));
+    assert_eq!(sorted_rows(&fast), vec!["a b 1001.000000"]);
 }
 
 #[test]

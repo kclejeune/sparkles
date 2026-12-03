@@ -654,16 +654,19 @@ fn passes_post_filters(
     Ok(true)
 }
 
-fn eval_rest_order(
+fn eval_rest_order<'ctx>(
     spec: &SpatialKnnJoinSpec,
     right: &Table,
     ri: usize,
     dist_units: Option<f64>,
-    ctx: &Ctx,
-) -> Result<Vec<Option<Value>>> {
+    ctx: &'ctx Ctx,
+) -> Result<(Vec<Option<Value>>, Option<Charge<'ctx>>)> {
     if spec.rest_order.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
+    let slots_bytes =
+        (spec.rest_order.len() as u64).saturating_mul(std::mem::size_of::<Option<Value>>() as u64);
+    let cand_charge = ctx.charge(slots_bytes)?;
     let (t, map) = build_eval_row(right, ri, spec.bind_dist_var, dist_units, ctx);
     let row = Row {
         table: &t,
@@ -691,9 +694,34 @@ fn eval_rest_order(
                 None
             }
         };
+        if let Some(ref v) = val {
+            cand_charge.add(value_heap_bytes(v))?;
+        }
         vals.push(val);
     }
-    Ok(vals)
+    Ok((vals, Some(cand_charge)))
+}
+
+fn term_heap_bytes(t: &oxrdf::Term) -> u64 {
+    match t {
+        oxrdf::Term::NamedNode(n) => (n.as_str().len() as u64).saturating_add(24),
+        oxrdf::Term::BlankNode(b) => (b.as_str().len() as u64).saturating_add(24),
+        oxrdf::Term::Literal(l) => (l.value().len() as u64)
+            .saturating_add(l.datatype().as_str().len() as u64)
+            .saturating_add(l.language().map_or(0, |s| s.len() as u64))
+            .saturating_add(48),
+        oxrdf::Term::Triple(tr) => triple_heap_bytes(tr),
+    }
+}
+
+fn triple_heap_bytes(t: &oxrdf::Triple) -> u64 {
+    let s = match &t.subject {
+        oxrdf::NamedOrBlankNode::NamedNode(n) => (n.as_str().len() as u64).saturating_add(24),
+        oxrdf::NamedOrBlankNode::BlankNode(b) => (b.as_str().len() as u64).saturating_add(24),
+    };
+    let p = (t.predicate.as_str().len() as u64).saturating_add(24);
+    let o = term_heap_bytes(&t.object);
+    s.saturating_add(p).saturating_add(o).saturating_add(64)
 }
 
 fn value_heap_bytes(v: &Value) -> u64 {
@@ -703,9 +731,9 @@ fn value_heap_bytes(v: &Value) -> u64 {
             ((s.len() + l.len()) as u64).saturating_add(32)
         }
         Value::Other { lex, dt } => ((lex.len() + dt.len()) as u64).saturating_add(32),
-        Value::Triple(t) => (t.to_string().len() as u64).saturating_add(64),
-        Value::BigInteger(n) => (n.to_string().len() as u64).saturating_add(32),
-        Value::BigDecimal(n) => (n.to_string().len() as u64).saturating_add(32),
+        Value::Triple(t) => triple_heap_bytes(t),
+        Value::BigInteger(n) => n.heap_bytes().saturating_add(32),
+        Value::BigDecimal(n) => n.heap_bytes().saturating_add(32),
         Value::Bool(_)
         | Value::Integer(_)
         | Value::Decimal(_)
@@ -720,22 +748,14 @@ fn value_heap_bytes(v: &Value) -> u64 {
     }
 }
 
-fn rest_payload_bytes(rest: &[Option<Value>]) -> u64 {
-    let slots = (rest.len() as u64).saturating_mul(std::mem::size_of::<Option<Value>>() as u64);
-    let payloads: u64 = rest
-        .iter()
-        .flatten()
-        .map(value_heap_bytes)
-        .fold(0u64, u64::saturating_add);
-    slots.saturating_add(payloads)
-}
-
 type KnnWinner = (Option<f64>, usize);
 
-struct TopEntry {
+struct TopEntry<'ctx> {
     dist: Option<f64>,
     rest: Vec<Option<Value>>,
-    payload_bytes: u64,
+    /// Live memory credit for `rest` slots and its `Value` heap payloads, held from
+    /// before evaluation until this entry is evicted or consumed.
+    _charge: Option<Charge<'ctx>>,
     ri: usize,
 }
 
@@ -749,7 +769,11 @@ enum Cutoff {
     Finite(f64),
 }
 
-fn cmp_top_entry(a: &TopEntry, b: &TopEntry, rest_order: &[(Expr, bool)]) -> std::cmp::Ordering {
+fn cmp_top_entry(
+    a: &TopEntry<'_>,
+    b: &TopEntry<'_>,
+    rest_order: &[(Expr, bool)],
+) -> std::cmp::Ordering {
     let primary = match (a.dist, b.dist) {
         (None, None) => std::cmp::Ordering::Equal,
         (None, Some(_)) => std::cmp::Ordering::Less,
@@ -769,22 +793,21 @@ fn cmp_top_entry(a: &TopEntry, b: &TopEntry, rest_order: &[(Expr, bool)]) -> std
 }
 
 /// Strictly bounded top-`need` accumulator (max-heap where `heap[0]` is the worst
-/// retained candidate). Admits capacity growth and secondary sort-key payloads before
-/// allocating or retaining them, keeping memory O(`need`) even on ties.
-struct TopNeed<'a> {
+/// retained candidate). Admits heap capacity growth on `wcharge` before growing `heap`,
+/// while each `TopEntry` carries its own pre-admitted secondary sort-key `Charge` across
+/// evaluation, retention, and eviction.
+struct TopNeed<'a, 'ctx> {
     need: usize,
     rest_order: &'a [(Expr, bool)],
-    heap: Vec<TopEntry>,
-    payload_bytes: u64,
+    heap: Vec<TopEntry<'ctx>>,
 }
 
-impl<'a> TopNeed<'a> {
+impl<'a, 'ctx> TopNeed<'a, 'ctx> {
     fn new(need: usize, rest_order: &'a [(Expr, bool)]) -> Self {
         Self {
             need,
             rest_order,
             heap: Vec::new(),
-            payload_bytes: 0,
         }
     }
 
@@ -821,19 +844,24 @@ impl<'a> TopNeed<'a> {
     }
 
     #[inline]
-    fn bytes_for(&self, cap: usize, payload_bytes: u64) -> u64 {
-        (cap as u64)
-            .saturating_mul(std::mem::size_of::<TopEntry>() as u64)
-            .saturating_add(payload_bytes)
+    fn bytes_for(&self, cap: usize) -> u64 {
+        (cap as u64).saturating_mul(std::mem::size_of::<TopEntry<'ctx>>() as u64)
     }
 
     #[inline]
     fn bytes_estimate(&self) -> u64 {
-        self.bytes_for(self.heap.capacity(), self.payload_bytes)
+        self.bytes_for(self.heap.capacity())
     }
 
-    /// Admit growth and payload bytes on `wcharge` before mutating or growing the heap.
-    fn push(&mut self, entry: TopEntry, wcharge: &Charge<'_>, extra_bytes: u64) -> Result<bool> {
+    /// Admit heap capacity growth on `wcharge` before pushing. Each entry's own `_charge`
+    /// already covers its `rest` key storage and `Value` heap payloads, so simultaneous
+    /// old + new payloads during eviction are continuously covered with zero gap.
+    fn push(
+        &mut self,
+        entry: TopEntry<'ctx>,
+        wcharge: &Charge<'_>,
+        extra_bytes: u64,
+    ) -> Result<bool> {
         if self.need == 0 {
             return Ok(false);
         }
@@ -848,31 +876,18 @@ impl<'a> TopNeed<'a> {
             } else {
                 cur_cap
             };
-            let next_payload = self.payload_bytes.saturating_add(entry.payload_bytes);
-            let need_bytes = self
-                .bytes_for(next_cap, next_payload)
-                .saturating_add(extra_bytes);
+            let need_bytes = self.bytes_for(next_cap).saturating_add(extra_bytes);
             wcharge.cover(need_bytes, 4096)?;
             if next_cap > cur_cap {
                 self.heap.reserve_exact(next_cap - self.heap.len());
             }
-            self.payload_bytes = next_payload;
             self.heap.push(entry);
             self.sift_up(self.heap.len() - 1);
             Ok(true)
         } else if cmp_top_entry(&entry, &self.heap[0], self.rest_order) == std::cmp::Ordering::Less
         {
-            let next_payload = self
-                .payload_bytes
-                .saturating_sub(self.heap[0].payload_bytes)
-                .saturating_add(entry.payload_bytes);
-            if next_payload > self.payload_bytes {
-                let need_bytes = self
-                    .bytes_for(self.heap.capacity(), next_payload)
-                    .saturating_add(extra_bytes);
-                wcharge.cover(need_bytes, 4096)?;
-            }
-            self.payload_bytes = next_payload;
+            // Both `self.heap[0]._charge` and `entry._charge` are live during replacement;
+            // replacing drops the evicted entry and releases its charge cleanly.
             self.heap[0] = entry;
             self.sift_down(0);
             Ok(true)
@@ -924,7 +939,7 @@ impl<'a> TopNeed<'a> {
 
     /// Sort in place (O(1) extra space) and pre-admit the retained winners vector before
     /// allocating it so the caller can drop its transient worker charge with no uncharged gap.
-    fn into_winners_charged<'ctx>(
+    fn into_winners_charged(
         mut self,
         offset: usize,
         ctx: &'ctx Ctx,
@@ -934,8 +949,8 @@ impl<'a> TopNeed<'a> {
             .sort_unstable_by(|a, b| cmp_top_entry(a, b, rest_order));
         let win_len = self.heap.len().saturating_sub(offset);
         let wbytes = (win_len as u64)
-            .saturating_mul(std::mem::size_of::<(Option<f64>, usize)>() as u64)
-            .saturating_add(std::mem::size_of::<Vec<(Option<f64>, usize)>>() as u64);
+            .saturating_mul(std::mem::size_of::<KnnWinner>() as u64)
+            .saturating_add(std::mem::size_of::<Vec<KnnWinner>>() as u64);
         let rcharge = ctx.charge(wbytes)?;
         let mut winners = Vec::with_capacity(win_len);
         for e in self.heap.into_iter().skip(offset) {
@@ -969,13 +984,13 @@ fn push_pq(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn consider_row(
-    top: &mut TopNeed<'_>,
+fn consider_row<'ctx>(
+    top: &mut TopNeed<'_, 'ctx>,
     spec: &SpatialKnnJoinSpec,
     right: &Table,
     ri: usize,
     dist_units: Option<f64>,
-    ctx: &Ctx,
+    ctx: &'ctx Ctx,
     wcharge: &Charge<'_>,
     extra_bytes: u64,
 ) -> Result<bool> {
@@ -987,13 +1002,12 @@ fn consider_row(
     if !passes_post_filters(spec, right, ri, dist_units, ctx)? {
         return Ok(false);
     }
-    let rest = eval_rest_order(spec, right, ri, dist_units, ctx)?;
-    let payload_bytes = rest_payload_bytes(&rest);
+    let (rest, cand_charge) = eval_rest_order(spec, right, ri, dist_units, ctx)?;
     top.push(
         TopEntry {
             dist: dist_units,
             rest,
-            payload_bytes,
+            _charge: cand_charge,
             ri,
         },
         wcharge,
@@ -1009,6 +1023,17 @@ pub fn spatial_knn_join(
     left: &Table,
     right: &Table,
     vars: &[VarId],
+) -> Result<(Table, Counters)> {
+    spatial_knn_join_inner(ctx, spec, left, right, vars, |_, _| {})
+}
+
+fn spatial_knn_join_inner(
+    ctx: &Ctx,
+    spec: &SpatialKnnJoinSpec,
+    left: &Table,
+    right: &Table,
+    vars: &[VarId],
+    on_poll: impl Fn(&'static str, usize) + Sync,
 ) -> Result<(Table, Counters)> {
     let mut c = Counters::new();
     if left.is_empty() || right.is_empty() || spec.limit == 0 {
@@ -1204,6 +1229,7 @@ pub fn spatial_knn_join(
                             for &ri in &it.rows {
                                 steps += 1;
                                 if steps.is_multiple_of(256) {
+                                    on_poll("unplaced", steps);
                                     ctx.check()?;
                                 }
                                 consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
@@ -1219,6 +1245,7 @@ pub fn spatial_knn_join(
                         'oversized: for it in &placed {
                             steps += 1;
                             if steps.is_multiple_of(256) {
+                                on_poll("oversized", steps);
                                 ctx.check()?;
                             }
                             if u64::from(q.vertices) + u64::from(it.geom.vertices) > op_vertices {
@@ -1253,6 +1280,7 @@ pub fn spatial_knn_join(
                     while let Some(Reverse((Key(lb_m), pos))) = pq.pop() {
                         steps += 1;
                         if steps.is_multiple_of(256) {
+                            on_poll("tree", steps);
                             ctx.check()?;
                         }
                         if let Some((lim, incl)) = spec.max_metres
@@ -1293,6 +1321,7 @@ pub fn spatial_knn_join(
                             for &ri in &it.rows {
                                 steps += 1;
                                 if steps.is_multiple_of(256) {
+                                    on_poll("tree", steps);
                                     ctx.check()?;
                                 }
                                 consider_row(
@@ -1355,6 +1384,7 @@ pub fn spatial_knn_join(
                     'linear: for it in placed.iter().chain(unplaced.iter()) {
                         steps += 1;
                         if steps.is_multiple_of(256) {
+                            on_poll("linear", steps);
                             ctx.check()?;
                         }
                         local_cands += 1;
@@ -1373,6 +1403,7 @@ pub fn spatial_knn_join(
                                 for &ri in &it.rows {
                                     steps += 1;
                                     if steps.is_multiple_of(256) {
+                                        on_poll("linear", steps);
                                         ctx.check()?;
                                     }
                                     consider_row(
@@ -1604,4 +1635,129 @@ fn fallback_knn_keeps_geometry_credit_during_measurement() {
     assert_eq!(observations.get(), 1);
     assert!(rows.is_empty() && skipped.is_empty());
     assert_eq!(ctx.live_bytes_for_tests(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn spatial_knn_join_cancels_deterministically_at_active_poll_sites() {
+    use crate::io::{RdfFormat, Source};
+    use crate::store::{Store, StoreOptions};
+    use oxrdf::{Literal, NamedNode, Term};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let wkt_dt = NamedNode::new_unchecked(super::WKT_LITERAL);
+    let make_id = |ctx: &Ctx, wkt: &str| {
+        ctx.snap
+            .lookup_term(&Term::Literal(Literal::new_typed_literal(
+                wkt,
+                wkt_dt.clone(),
+            )))
+            .unwrap()
+    };
+
+    // Build one store with:
+    // - 1 CRS84 left point + 600 distinct CRS84 right points (for tree & oversized scan)
+    // - 1 oversized 6-vertex CRS84 right linestring (triggers oversized scan when max_op_vertices = 5)
+    // - 1 EPSG:3857 left point + 600 distinct EPSG:3857 right points (for linear fallback)
+    let store = Store::in_memory(StoreOptions::default());
+    let mut nt = String::new();
+    nt.push_str(&format!(
+        "<urn:l_geo> <urn:g> \"POINT(0 0)\"^^<{}> .\n",
+        super::WKT_LITERAL
+    ));
+    nt.push_str(&format!(
+        "<urn:l_proj> <urn:g> \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(0 0)\"^^<{}> .\n",
+        super::WKT_LITERAL
+    ));
+    nt.push_str(&format!(
+        "<urn:r_big> <urn:g> \"LINESTRING(0 0, 1 0, 2 0, 3 0, 4 0, 5 0)\"^^<{}> .\n",
+        super::WKT_LITERAL
+    ));
+    for i in 0..600usize {
+        let lon = (i as f64) * 0.01 + 0.01;
+        nt.push_str(&format!(
+            "<urn:rg{i}> <urn:g> \"POINT({lon:.4} 0)\"^^<{}> .\n",
+            super::WKT_LITERAL
+        ));
+        nt.push_str(&format!(
+            "<urn:rp{i}> <urn:g> \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT({i} 10)\"^^<{}> .\n",
+            super::WKT_LITERAL
+        ));
+    }
+    store
+        .load(&[Source::from_bytes(
+            nt.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+
+    // Helper to run `spatial_knn_join_inner` directly on materialized tables (no planning
+    // or input scans) and flip `ctx.cancel` deterministically on the first poll of `phase`.
+    let run_case =
+        |phase: &'static str, left_wkt: &str, right_wkts: &[String], drop_errors: bool| {
+            let mut ctx = Ctx::new(snap.clone());
+            ctx.geo.set_op_vertices(5);
+            let cancel = Arc::new(AtomicBool::new(false));
+            ctx.cancel = cancel.clone();
+            let mut left = Table::new(vec![0]);
+            left.push_row(&[make_id(&ctx, left_wkt)]);
+            let mut right = Table::new(vec![1]);
+            for w in right_wkts {
+                right.push_row(&[make_id(&ctx, w)]);
+            }
+            let spec = SpatialKnnJoinSpec {
+                left_geom_var: 0,
+                right_geom_var: 1,
+                left_first: true,
+                metres_per_unit: 1.0,
+                bind_dist_var: Some(2),
+                max_metres: None,
+                drop_errors,
+                post_filters: Vec::new(),
+                rest_order: Vec::new(),
+                offset: 0,
+                limit: 600,
+                right_project: None,
+                key: 0,
+            };
+            let polls_seen = AtomicUsize::new(0);
+            let cancel_hook = cancel.clone();
+            let res = spatial_knn_join_inner(&ctx, &spec, &left, &right, &[0, 1, 2], |p, _| {
+                if p == phase && polls_seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                    cancel_hook.store(true, Ordering::Release);
+                }
+            });
+            assert!(
+                matches!(res, Err(Error::Cancelled)),
+                "phase {phase}: expected Cancelled, got {res:?}"
+            );
+            assert_eq!(
+                polls_seen.load(Ordering::Relaxed),
+                1,
+                "phase {phase}: cancellation must trigger inside target poll site"
+            );
+        };
+
+    let mut geo_right: Vec<String> = (0..600)
+        .map(|i| format!("POINT({:.4} 0)", (i as f64) * 0.01 + 0.01))
+        .collect();
+    geo_right.push("LINESTRING(0 0, 1 0, 2 0, 3 0, 4 0, 5 0)".to_string());
+    let proj_right: Vec<String> = (0..600)
+        .map(|i| format!("<http://www.opengis.net/def/crs/EPSG/0/3857> POINT({i} 10)"))
+        .collect();
+
+    // 1. Oversized-item scan (drop_errors = false, max_op_vertices = 5).
+    run_case("oversized", "POINT(0 0)", &geo_right, false);
+    // 2. Active R-tree best-first search loop (drop_errors = true).
+    run_case("tree", "POINT(0 0)", &geo_right, true);
+    // 3. Active linear fallback loop (projected EPSG:3857).
+    run_case(
+        "linear",
+        "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(0 0)",
+        &proj_right,
+        true,
+    );
 }
