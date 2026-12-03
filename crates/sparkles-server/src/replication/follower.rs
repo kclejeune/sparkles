@@ -1582,6 +1582,12 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         let prev_id = ds_c.store.dataset_id();
                         ds_c.store.adopt_lineage(nid, &lineage)?;
                         let changed = ds_c.store.dataset_id() != prev_id;
+                        #[cfg(test)]
+                        fh_b.run_blocking_hook("after-adopt-lineage");
+                        if changed {
+                            fh_b.reset_observations();
+                            fh_b.set_state(FollowerState::CatchingUp);
+                        }
                         if let Err(e) = st_save.catalog.save() {
                             tracing::warn!(
                                 target: "sparkles::replication",
@@ -1594,11 +1600,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     })
                     .await;
                     match adopt_res {
-                        Ok(Ok(changed)) => {
-                            if changed {
-                                fh.reset_observations();
-                                fh.set_state(FollowerState::CatchingUp);
-                            }
+                        Ok(Ok(_changed)) => {
                             tracing::info!(
                                 target: "sparkles::replication",
                                 dataset = %ds,

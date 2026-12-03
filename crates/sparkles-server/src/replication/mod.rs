@@ -300,14 +300,39 @@ impl FollowerHandle {
         }
     }
 
-    pub fn snapshot(&self, applied: u64, settings_tag: Option<String>) -> FollowerSnapshot {
+    pub fn snapshot(
+        &self,
+        dataset_id: Option<uuid::Uuid>,
+        applied: u64,
+        settings_tag: Option<String>,
+    ) -> FollowerSnapshot {
         let spec = self.spec.read().clone();
         let now_boot = boottime_ms();
-        let last_contact = *self.last_contact_boottime_ms.lock();
+        let mut state = self.state.read().clone();
+        // Acquire all four observation locks in canonical order so readers never see a
+        // torn mix of prior- and replacement-lineage evidence, and scope observations to
+        // the store's current dataset UUID (P2-2).
+        let (obs_id, stored_primary_head, stored_last_contact, stored_lag_since) = {
+            let obs_id = self.observed_dataset_id.lock();
+            let head = self.primary_head.lock();
+            let last_contact = self.last_contact_boottime_ms.lock();
+            let lag_since = self.lag_since_boottime_ms.lock();
+            (*obs_id, *head, *last_contact, *lag_since)
+        };
+        let lineage_matches = match dataset_id {
+            Some(id) => obs_id == Some(id),
+            None => true,
+        };
+        let (mut primary_head, last_contact, lag_since) = if lineage_matches {
+            (stored_primary_head, stored_last_contact, stored_lag_since)
+        } else {
+            if matches!(state, FollowerState::Following) {
+                state = FollowerState::CatchingUp;
+            }
+            (None, None, None)
+        };
         let last_contact_age_ms = last_contact.map(|t| now_boot.saturating_sub(t));
         let max_contact_age_ms = spec.effective_max_contact_age_ms();
-        let mut state = self.state.read().clone();
-        let mut primary_head = *self.primary_head.lock();
 
         // Spec F10 §13.3 / R16: once lastContactAgeMs exceeds max_contact_age_ms,
         // the replica is Disconnected and primaryHead is unknown (`null`).
@@ -327,8 +352,7 @@ impl FollowerHandle {
         } else if lag_commits == Some(0) {
             Some(0)
         } else {
-            let since = *self.lag_since_boottime_ms.lock();
-            Some(since.map_or(0, |t0| now_boot.saturating_sub(t0)))
+            Some(lag_since.map_or(0, |t0| now_boot.saturating_sub(t0)))
         };
 
         let last_error = state
@@ -355,8 +379,7 @@ impl FollowerHandle {
         }
     }
 
-    pub fn is_ready(&self, applied: u64) -> (bool, Option<String>) {
-        let snap = self.snapshot(applied, None);
+    pub fn ready_from_snapshot(snap: &FollowerSnapshot) -> (bool, Option<String>) {
         match snap.state.as_str() {
             "following" | "catching-up" => {}
             other => {
@@ -389,6 +412,11 @@ impl FollowerHandle {
             );
         }
         (true, None)
+    }
+
+    pub fn is_ready(&self, dataset_id: Option<uuid::Uuid>, applied: u64) -> (bool, Option<String>) {
+        let snap = self.snapshot(dataset_id, applied, None);
+        Self::ready_from_snapshot(&snap)
     }
 }
 
@@ -515,7 +543,7 @@ pub fn cleanup_server_seed_dirs(data_dir: &Path) {
 #[derive(Default)]
 pub struct ReplicationMetrics {
     /// Per-dataset counters keyed by dataset name.
-    pub per_dataset: RwLock<BTreeMap<String, DatasetMetrics>>,
+    pub per_dataset: RwLock<BTreeMap<String, Arc<DatasetMetrics>>>,
 }
 
 #[derive(Default)]
@@ -541,6 +569,16 @@ impl ReplicationMetrics {
     pub fn dataset(&self, ds: &str) -> Arc<DatasetMetricsSnapshot> {
         let _ = ds;
         Arc::new(DatasetMetricsSnapshot)
+    }
+
+    /// Resolve (or insert) the per-dataset atomic metrics handle so callers can update
+    /// counters later without acquiring `per_dataset` locks across epoch fences.
+    pub fn dataset_handle(&self, ds: &str) -> Arc<DatasetMetrics> {
+        if let Some(m) = self.per_dataset.read().get(ds) {
+            return Arc::clone(m);
+        }
+        let mut map = self.per_dataset.write();
+        Arc::clone(map.entry(ds.to_string()).or_default())
     }
 
     pub fn with_dataset<F: FnOnce(&DatasetMetrics)>(&self, ds: &str, f: F) {
@@ -606,6 +644,8 @@ pub struct ReplicationManager {
     pub(crate) commits_before_publish_hook: Mutex<Option<CommitsBeforeCacheHook>>,
     #[cfg(test)]
     pub(crate) commits_before_hash_reconstruct_hook: Mutex<Option<CommitsBeforeCacheHook>>,
+    #[cfg(test)]
+    pub(crate) commits_before_history_gone_hook: Mutex<Option<CommitsBeforeCacheHook>>,
 }
 
 impl ReplicationManager {
@@ -632,6 +672,8 @@ impl ReplicationManager {
             commits_before_publish_hook: Mutex::new(None),
             #[cfg(test)]
             commits_before_hash_reconstruct_hook: Mutex::new(None),
+            #[cfg(test)]
+            commits_before_history_gone_hook: Mutex::new(None),
         })
     }
 
@@ -670,6 +712,14 @@ impl ReplicationManager {
     #[cfg(test)]
     pub(crate) fn run_commits_before_hash_reconstruct_hook(&self, ds: &str, seq: u64) {
         let hook = self.commits_before_hash_reconstruct_hook.lock().clone();
+        if let Some(h) = hook {
+            h(ds, seq);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_commits_before_history_gone_hook(&self, ds: &str, seq: u64) {
+        let hook = self.commits_before_history_gone_hook.lock().clone();
         if let Some(h) = hook {
             h(ds, seq);
         }
@@ -836,10 +886,11 @@ impl ReplicationManager {
                 last_contact_age_ms: None,
             },
             Role::Replica { .. } => {
+                let dataset_id = store.dataset_id();
                 let applied = store.head_commit().seq;
                 if let Some(fh) = self.follower(ds) {
-                    let snap = fh.snapshot(applied, None);
-                    let (ready, reason) = fh.is_ready(applied);
+                    let snap = fh.snapshot(Some(dataset_id), applied, None);
+                    let (ready, reason) = FollowerHandle::ready_from_snapshot(&snap);
                     DatasetReplicationReadiness {
                         role: "replica".into(),
                         ready,
@@ -1041,9 +1092,11 @@ impl ReplicationManager {
             Vec::new();
         for (name, ds) in st.open_datasets() {
             let role = ds.store.role();
+            let dataset_id = ds.store.dataset_id();
             let applied = ds.store.head_commit().seq;
             let snap = if role.is_replica() {
-                self.follower(&name).map(|f| f.snapshot(applied, None))
+                self.follower(&name)
+                    .map(|f| f.snapshot(Some(dataset_id), applied, None))
             } else {
                 None
             };
@@ -1053,7 +1106,13 @@ impl ReplicationManager {
         // Also include bootstrapping replicas not yet opened in AppState.
         for (name, fh) in self.followers.read().iter() {
             if !roles.iter().any(|(n, _, _, _, _)| n == name) {
-                roles.push((name.clone(), "replica", 0, Some(fh.snapshot(0, None)), 0));
+                roles.push((
+                    name.clone(),
+                    "replica",
+                    0,
+                    Some(fh.snapshot(None, 0, None)),
+                    0,
+                ));
             }
         }
 

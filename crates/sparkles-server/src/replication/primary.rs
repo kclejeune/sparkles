@@ -368,7 +368,7 @@ pub async fn status(
             // If this replica is still bootstrapping before being opened in AppState,
             // report its follower status rather than 404.
             if let Some(fh) = st.replication.follower(&ds) {
-                let snap = fh.snapshot(0, None);
+                let snap = fh.snapshot(None, 0, None);
                 return Ok((
                     StatusCode::OK,
                     Json(json!({
@@ -448,14 +448,15 @@ pub async fn status(
             "authPolicyDigest": st.replication.auth_policy_digest(),
         }),
         Role::Replica { primary } => {
+            let dataset_id = store.dataset_id();
             let snap = st
                 .replication
                 .follower(&ds)
-                .map(|fh| fh.snapshot(head.seq, rep_file.settings_tag.clone()));
+                .map(|fh| fh.snapshot(Some(dataset_id), head.seq, rep_file.settings_tag.clone()));
             json!({
                 "dataset": ds,
                 "role": "replica",
-                "datasetId": store.dataset_id().to_string(),
+                "datasetId": dataset_id.to_string(),
                 "lineage": lineage,
                 "head": head_json,
                 "primary": {
@@ -513,6 +514,29 @@ fn history_gone_error(store: &sparkles::store::Store, head: u64, seq: u64) -> Ap
         "oldestReconstructable": hist.oldest_reconstructable(),
     });
     ApiError::new(StatusCode::GONE, body)
+}
+
+/// Build `410 history-gone` only if the store's history epoch remains valid AFTER reading
+/// retention metadata under the history lock; otherwise return `503 history-superseded` (P2-1).
+fn history_gone_or_superseded(
+    store: &sparkles::store::Store,
+    start_epoch: sparkles::store::HistoryEpoch,
+    head: u64,
+    seq: u64,
+    #[cfg(test)] hook: Option<(&super::ReplicationManager, &str)>,
+) -> ApiError {
+    if !store.check_history_epoch(start_epoch) {
+        return history_superseded_error();
+    }
+    #[cfg(test)]
+    if let Some((mgr, ds)) = hook {
+        mgr.run_commits_before_history_gone_hook(ds, seq);
+    }
+    let err = history_gone_error(store, head, seq);
+    if !store.check_history_epoch(start_epoch) {
+        return history_superseded_error();
+    }
+    err
 }
 
 fn validate_follower_name(raw: Option<&str>) -> Result<Option<&str>, ApiError> {
@@ -641,13 +665,20 @@ pub async fn commits(
         .clamp(1, HARD_MAX_BYTES);
     let bulk_changes = q.bulk_changes;
     let ds_handle = Arc::clone(&dataset);
-    #[cfg(test)]
-    let rep_mgr_hook = Arc::clone(&st.replication);
-    #[cfg(test)]
-    let ds_hook_name = ds.clone();
+    let rep_mgr_metrics = Arc::clone(&st.replication);
+    let ds_metrics_name = ds.clone();
 
-    let result = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<u8>, u64, u64, String, sparkles::store::HistoryEpoch), ApiError> {
+    struct PreparedCommitsResponse {
+        body: Vec<u8>,
+        current_head: u64,
+        last_seq: u64,
+        settings_tag: String,
+        start_epoch: sparkles::store::HistoryEpoch,
+        ds_metrics: Arc<super::DatasetMetrics>,
+    }
+
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<PreparedCommitsResponse, ApiError> {
             let store = &ds_handle.store;
             let start_epoch = store.history_epoch();
             if !start_epoch.is_stable() {
@@ -664,17 +695,21 @@ pub async fn commits(
                     q.after,
                     start_epoch,
                     #[cfg(test)]
-                    Some((&rep_mgr_hook, &ds_hook_name)),
+                    Some((&rep_mgr_metrics, &ds_metrics_name)),
                 ) {
                     Ok(h) => h,
                     Err(Error::Conflict(_)) => {
                         return Err(history_superseded_error());
                     }
                     Err(Error::HistoryGone(_)) => {
-                        if !store.check_history_epoch(start_epoch) {
-                            return Err(history_superseded_error());
-                        }
-                        return Err(history_gone_error(store, head, q.after));
+                        return Err(history_gone_or_superseded(
+                            store,
+                            start_epoch,
+                            head,
+                            q.after,
+                            #[cfg(test)]
+                            Some((&rep_mgr_metrics, &ds_metrics_name)),
+                        ));
                     }
                     Err(e) => {
                         if !store.check_history_epoch(start_epoch) {
@@ -694,7 +729,14 @@ pub async fn commits(
                         return Err(history_superseded_error());
                     }
                     if emitted == 0 {
-                        return Err(history_gone_error(store, head, seq));
+                        return Err(history_gone_or_superseded(
+                            store,
+                            start_epoch,
+                            head,
+                            seq,
+                            #[cfg(test)]
+                            Some((&rep_mgr_metrics, &ds_metrics_name)),
+                        ));
                     }
                     break;
                 };
@@ -705,7 +747,14 @@ pub async fn commits(
                             return Err(history_superseded_error());
                         }
                         if emitted == 0 {
-                            return Err(history_gone_error(store, head, seq));
+                            return Err(history_gone_or_superseded(
+                                store,
+                                start_epoch,
+                                head,
+                                seq,
+                                #[cfg(test)]
+                                Some((&rep_mgr_metrics, &ds_metrics_name)),
+                            ));
                         }
                         break;
                     }
@@ -740,7 +789,7 @@ pub async fn commits(
                     body.extend_from_slice(&tmp);
                     parent_hash = env.record_hash;
                     #[cfg(test)]
-                    rep_mgr_hook.run_commits_before_cache_hook(&ds_hook_name, seq);
+                    rep_mgr_metrics.run_commits_before_cache_hook(&ds_metrics_name, seq);
                     if !store.note_canonical_record_hash_for_epoch(
                         seq,
                         parent_hash,
@@ -766,7 +815,14 @@ pub async fn commits(
                             return Err(history_superseded_error());
                         }
                         if emitted == 0 {
-                            return Err(history_gone_error(store, head, seq));
+                            return Err(history_gone_or_superseded(
+                                store,
+                                start_epoch,
+                                head,
+                                seq,
+                                #[cfg(test)]
+                                Some((&rep_mgr_metrics, &ds_metrics_name)),
+                            ));
                         }
                         break;
                     }
@@ -798,7 +854,7 @@ pub async fn commits(
                 body.extend_from_slice(&tmp);
                 parent_hash = env.record_hash;
                 #[cfg(test)]
-                rep_mgr_hook.run_commits_before_cache_hook(&ds_hook_name, seq);
+                rep_mgr_metrics.run_commits_before_cache_hook(&ds_metrics_name, seq);
                 if !store.note_canonical_record_hash_for_epoch(
                     seq,
                     parent_hash,
@@ -825,32 +881,34 @@ pub async fn commits(
             }
 
             let settings = collect_followed_settings(store, store.root());
+            // Resolve the metrics handle inside the blocking worker BEFORE the final epoch
+            // fence so contention on `metrics.per_dataset` neither blocks an async worker nor
+            // delays past the fence and lets a superseded HTTP 200 escape (P1-1).
+            let ds_metrics = rep_mgr_metrics.metrics.dataset_handle(&ds_metrics_name);
             if !store.check_history_epoch(start_epoch) {
                 return Err(history_superseded_error());
             }
-            Ok((body, head, last_seq, settings.tag, start_epoch))
-        },
-    )
-    .await
-    .map_err(|e| ApiError::internal(&format!("replication stream task failed: {e}")))??;
-
-    let (body, current_head, last_seq, settings_tag, start_epoch) = result;
-    #[cfg(test)]
-    {
-        let mgr = Arc::clone(&st.replication);
-        let ds_h = ds.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            mgr.run_commits_before_publish_hook(&ds_h, last_seq);
+            Ok(PreparedCommitsResponse {
+                body,
+                current_head: head,
+                last_seq,
+                settings_tag: settings.tag,
+                start_epoch,
+                ds_metrics,
+            })
         })
-        .await;
-    }
-    if !dataset.store.check_history_epoch(start_epoch) {
-        return Err(history_superseded_error());
-    }
-    st.replication.metrics.with_dataset(&ds, |m| {
-        m.bytes_sent.fetch_add(body.len() as u64, Ordering::Relaxed);
-    });
+        .await
+        .map_err(|e| ApiError::internal(&format!("replication stream task failed: {e}")))??;
 
+    let PreparedCommitsResponse {
+        body,
+        current_head,
+        last_seq,
+        settings_tag,
+        start_epoch,
+        ds_metrics,
+    } = result;
+    let body_len = body.len() as u64;
     let ct = if binary {
         "application/rdf-patch+binary"
     } else {
@@ -871,6 +929,20 @@ pub async fn commits(
     if let Ok(v) = HeaderValue::from_str(&settings_tag) {
         h.insert(SPARKLES_SETTINGS_TAG, v);
     }
+
+    #[cfg(test)]
+    {
+        let mgr = Arc::clone(&st.replication);
+        let ds_h = ds.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            mgr.run_commits_before_publish_hook(&ds_h, last_seq);
+        })
+        .await;
+    }
+    if !dataset.store.check_history_epoch(start_epoch) {
+        return Err(history_superseded_error());
+    }
+    ds_metrics.bytes_sent.fetch_add(body_len, Ordering::Relaxed);
     Ok(resp)
 }
 

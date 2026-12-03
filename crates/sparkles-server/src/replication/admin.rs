@@ -72,7 +72,11 @@ pub async fn promote(
     {
         let deadline = Instant::now() + Duration::from_secs(catch_up_secs);
         while Instant::now() < deadline {
-            let snap = fh.snapshot(dataset.store.head_commit().seq, None);
+            let snap = fh.snapshot(
+                Some(dataset.store.dataset_id()),
+                dataset.store.head_commit().seq,
+                None,
+            );
             if snap.lag_commits == Some(0) {
                 break;
             }
@@ -911,9 +915,10 @@ pub async fn replication_middleware(
 
     // 3. Attach RFC 9651 `Sparkles-Replication` response header on replica datasets.
     if role.is_replica() {
+        let dataset_id = store.dataset_id();
         let applied = store.head_commit().seq;
         let hdr = if let Some(fh) = st.replication.follower(&ds_name) {
-            let snap = fh.snapshot(applied, None);
+            let snap = fh.snapshot(Some(dataset_id), applied, None);
             let mut parts = vec![
                 "role=\"replica\"".to_string(),
                 format!("state=\"{}\"", snap.state),

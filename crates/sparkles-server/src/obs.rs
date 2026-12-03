@@ -3150,7 +3150,7 @@ fn ready_for(st: &AppState, p: &crate::auth::Principal) -> (bool, J) {
         if !seen_names.contains(name) {
             ok = false;
             if all || p.can(name, crate::auth::Level::Read) {
-                let snap = fh.snapshot(0, None);
+                let snap = fh.snapshot(None, 0, None);
                 datasets.push((
                     name.clone(),
                     json!({
@@ -3239,7 +3239,7 @@ pub async fn ready_dataset(
             }
             _ => {
                 if let Some(fh) = st.replication.follower(&name) {
-                    let snap = fh.snapshot(0, None);
+                    let snap = fh.snapshot(None, 0, None);
                     (
                         false,
                         json!({
