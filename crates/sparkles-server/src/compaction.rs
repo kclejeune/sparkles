@@ -111,6 +111,14 @@ enum Decision {
 }
 
 impl AutoCompact {
+    #[cfg(test)]
+    pub(crate) fn seed_test_published(&self, name: &str) {
+        let mut states = self.states.lock();
+        let s = states.entry(name.to_string()).or_default();
+        s.published += 1;
+        *s.outcomes.entry(("auto", "done")).or_default() += 1;
+    }
+
     /// Carry what the scheduler knows of a renamed dataset and its branches (keys
     /// `from` and `from@branch`) over to the new name.
     pub fn rename(&self, from: &str, to: &str) {
@@ -583,13 +591,16 @@ pub fn metrics(st: &AppState, out: &mut String) {
         let m = d.dataset.settings().compaction().measures();
         let on = st.compaction.enabled && p.enabled && !st.read_only;
         let a = all
-            .entry(st.metrics.dataset_label(Some(&d.name)))
+            .entry(st.metrics.existing_dataset_label(&d.name))
             .or_default();
         a.due += u64::from(on && p.verdict(&m).is_some());
         a.running += u64::from(m.compacting);
     }
     for (name, s) in st.compaction.states.lock().iter() {
-        let a = all.entry(st.metrics.dataset_label(Some(name))).or_default();
+        let ds_name = name.split_once('@').map_or(name.as_str(), |(ds, _)| ds);
+        let a = all
+            .entry(st.metrics.existing_dataset_label(ds_name))
+            .or_default();
         for (k, n) in &s.outcomes {
             *a.outcomes.entry(*k).or_default() += n;
         }

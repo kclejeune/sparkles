@@ -363,7 +363,7 @@ pub fn series(st: &AppState) -> std::collections::BTreeMap<String, GeoSeries> {
             continue;
         };
         let e = out
-            .entry(st.metrics.dataset_label(Some(&ds.name)))
+            .entry(st.metrics.existing_dataset_label(&ds.name))
             .or_default();
         e.enabled = true;
         for (x, n) in e

@@ -1147,7 +1147,7 @@ pub async fn reseed_dataset(
 
     st.replication
         .metrics
-        .with_dataset(&st.metrics, local_ds, |m| {
+        .with_dataset_for_opening(st, local_ds, ds.open_id, |m| {
             m.reseeds.fetch_add(1, Ordering::Relaxed);
         });
     let head_seq = ds.store.head_commit().seq;

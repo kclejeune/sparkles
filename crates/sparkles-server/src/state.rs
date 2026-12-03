@@ -1348,6 +1348,17 @@ impl AppState {
         out
     }
 
+    /// Whether `(name, open_id)` is still the live catalog opening and not currently
+    /// leaving (being deleted or renamed).
+    pub(crate) fn is_live_opening(&self, name: &str, open_id: u64) -> bool {
+        if self.leaving.lock().sources.contains(name) {
+            return false;
+        }
+        self.catalog
+            .get(name)
+            .is_some_and(|ds| ds.state().open_id == open_id)
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<Dataset>> {
         if self.leaving.lock().sources.contains(name) {
             return None;
@@ -1692,7 +1703,7 @@ impl AppState {
         &self,
         name: &str,
     ) -> Result<(bool, Option<uuid::Uuid>)> {
-        let _role_guard = self.replication.lock_role_blocking(name);
+        let _role_guard = self.replication.try_lock_role(name)?;
         if self.replication.follower(name).is_some() {
             return Err(sparkles::Error::Conflict(format!(
                 "dataset /{name} has a registered replication follower; promote or demote it before deleting"
@@ -1756,9 +1767,10 @@ impl AppState {
         match deleted {
             Ok(deleted) => {
                 if deleted {
-                    self.replication.metrics.commit_delete(name);
+                    self.replication.metrics.commit_delete_with(name, || {
+                        self.metrics.commit_delete(name, leaving.open_id);
+                    });
                     self.replication.clear_startup_fence(name);
-                    self.metrics.commit_delete(name, leaving.open_id);
                     leaving.disarm_metrics();
                     drop(leaving);
                     #[cfg(all(test, feature = "mcp"))]
@@ -1819,7 +1831,7 @@ impl AppState {
             ))
             .into());
         }
-        let role_guards = self.replication.lock_roles_blocking(from, to);
+        let role_guards = self.replication.try_lock_roles(from, to)?;
         if self.replication.follower(from).is_some() {
             return Err(sparkles::Error::Conflict(format!(
                 "dataset /{from} has a registered replication follower; promote or demote it before renaming"
@@ -1877,17 +1889,19 @@ impl AppState {
         let result = self.catalog.rename_observed(from, to, |event| match event {
             RenameEvent::Closed(id, store) => leaving.observe_close(id, store),
             RenameEvent::Publishing(id) => {
-                self.metrics
-                    .move_rename_series(from, to, leaving.open_id, id);
-                self.replication.metrics.rename(from, to);
+                self.replication.metrics.rename_with(from, to, || {
+                    self.metrics
+                        .move_rename_series(from, to, leaving.open_id, id);
+                });
                 self.replication.rename_startup_fence(from, to);
                 published = Some(id);
             }
             RenameEvent::DestinationDetached => {
                 // The source alias is reusable and the destination has no live opening.
-                self.replication.metrics.commit_delete(from);
+                self.replication.metrics.commit_delete_with(from, || {
+                    self.metrics.commit_delete(from, leaving.open_id);
+                });
                 self.replication.clear_startup_fence(from);
-                self.metrics.commit_delete(from, leaving.open_id);
                 leaving.disarm_metrics();
             }
         });

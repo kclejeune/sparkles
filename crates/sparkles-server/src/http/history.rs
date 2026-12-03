@@ -766,7 +766,7 @@ pub(crate) fn metrics(st: &AppState, out: &mut String) {
     for ds in datasets {
         let h = ds.dataset.history().status();
         let e = all
-            .entry(st.metrics.dataset_label(Some(&ds.name)))
+            .entry(st.metrics.existing_dataset_label(&ds.name))
             .or_default();
         let v = [
             h.bytes as f64,

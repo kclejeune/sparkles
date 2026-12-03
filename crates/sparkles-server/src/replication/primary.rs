@@ -622,7 +622,10 @@ pub async fn commits(
     // Long-poll when caught up.
     let wait_secs = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
     let head = if q.after == head_now && wait_secs > 0 {
-        let stream_metrics = st.replication.metrics.dataset_handle(&st.metrics, &ds);
+        let stream_metrics =
+            st.replication
+                .metrics
+                .dataset_handle_for_opening(&st, &ds, dataset.open_id);
         stream_metrics
             .active_streams
             .fetch_add(1, Ordering::Relaxed);
@@ -917,12 +920,18 @@ pub async fn commits(
             }
 
             let settings = collect_followed_settings(store, store.root());
+            #[cfg(test)]
+            rep_mgr_metrics.run_commits_before_metrics_hook(&ds_metrics_name, last_seq);
             // Resolve the metrics handle inside the blocking worker BEFORE the final epoch
             // fence so contention on `metrics.per_dataset` neither blocks an async worker nor
-            // delays past the fence and lets a superseded HTTP 200 escape (P1-1).
-            let ds_metrics = rep_mgr_metrics
-                .metrics
-                .dataset_handle(&st_metrics.metrics, &ds_metrics_name);
+            // delays past the fence and lets a superseded HTTP 200 escape (P1-1). Bind it to
+            // `ds_handle.open_id` so a concurrently deleted memory dataset falls back to `$other`
+            // without resurrecting its named label.
+            let ds_metrics = rep_mgr_metrics.metrics.dataset_handle_for_opening(
+                &st_metrics,
+                &ds_metrics_name,
+                ds_handle.open_id,
+            );
             if !store.check_history_epoch(start_epoch) {
                 return Err(history_superseded_error());
             }
@@ -1254,7 +1263,7 @@ pub async fn download_piece(
     Path((ds, id, rel_path)): Path<(String, String, String)>,
     Query(q): Query<PieceQuery>,
 ) -> Result<Response, ApiError> {
-    let _ = open_dataset(&st, &ds)?;
+    let dataset = open_dataset(&st, &ds)?;
     validate_capture_rel_path(&rel_path)
         .map_err(|e| ApiError::bad_request(&format!("invalid capture file path: {e}")))?;
     let Some(cap) = st.replication.get_capture(&ds, &id) else {
@@ -1309,10 +1318,12 @@ pub async fn download_piece(
         .await
         .map_err(|e| ApiError::internal(&format!("capture piece read failed: {e}")))??;
 
-    st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
-        m.bytes_sent
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-    });
+    st.replication
+        .metrics
+        .with_dataset_for_opening(&st, &ds, dataset.open_id, |m| {
+            m.bytes_sent
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        });
 
     let mut resp = (StatusCode::OK, bytes).into_response();
     let h = resp.headers_mut();

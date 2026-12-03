@@ -335,7 +335,7 @@ pub fn metrics(st: &crate::state::AppState, out: &mut String) {
         BTreeMap::new();
     for d in &datasets {
         for m in d.store.embedding_metrics() {
-            let key = (st.metrics.dataset_label(Some(&d.name)), m.index.clone());
+            let key = (st.metrics.existing_dataset_label(&d.name), m.index.clone());
             let a = all.entry(key).or_default();
             a.requests += m.requests;
             a.inputs += m.inputs;

@@ -574,12 +574,18 @@ impl ReplicationMetrics {
     /// Resolve (or insert) the per-label atomic metrics handle at recording time so
     /// counters are bucketed into the active label (named slot or `$other`) without
     /// acquiring `per_dataset` locks across epoch fences.
+    ///
+    /// Resolves the `Metrics` label while holding `per_dataset.write()` so a concurrent
+    /// `commit_delete_with` or `rename_with` cannot remove the shared label between
+    /// label resolution and `per_dataset` insertion.
     pub fn dataset_handle(&self, metrics: &crate::obs::Metrics, ds: &str) -> Arc<DatasetMetrics> {
-        let label = metrics.dataset_label(Some(ds));
-        if let Some(m) = self.per_dataset.read().get(&label) {
+        if !ds.starts_with('$')
+            && let Some(m) = self.per_dataset.read().get(ds)
+        {
             return Arc::clone(m);
         }
         let mut map = self.per_dataset.write();
+        let label = metrics.dataset_label(Some(ds));
         Arc::clone(map.entry(label).or_default())
     }
 
@@ -589,32 +595,79 @@ impl ReplicationMetrics {
         ds: &str,
         f: F,
     ) {
-        let label = metrics.dataset_label(Some(ds));
-        if let Some(m) = self.per_dataset.read().get(&label) {
-            f(m);
-            return;
-        }
-        let mut map = self.per_dataset.write();
-        let entry = map.entry(label).or_default();
-        f(entry);
+        let handle = self.dataset_handle(metrics, ds);
+        f(&handle);
     }
 
-    /// Drop a deleted dataset's named counter series while preserving `$other`.
-    pub(crate) fn commit_delete(&self, ds: &str) {
+    /// Resolve (or insert) the per-label atomic metrics handle bound to a specific dataset
+    /// opening `(ds, open_id)`, synchronized with dataset deletion and rename.
+    ///
+    /// If `(ds, open_id)` is no longer the live catalog opening (for example, an in-flight
+    /// commit stream on a catalog memory dataset whose deletion finished without draining),
+    /// this returns the shared `$other` counter handle without allocating a named label for
+    /// `ds` in `Metrics` or inserting a stale `ds` key into `per_dataset`.
+    pub fn dataset_handle_for_opening(
+        &self,
+        st: &crate::state::AppState,
+        ds: &str,
+        open_id: u64,
+    ) -> Arc<DatasetMetrics> {
+        {
+            let per = self.per_dataset.read();
+            if st.is_live_opening(ds, open_id) {
+                if !ds.starts_with('$')
+                    && let Some(m) = per.get(ds)
+                {
+                    return Arc::clone(m);
+                }
+            } else if let Some(m) = per.get(crate::obs::OTHER) {
+                return Arc::clone(m);
+            }
+        }
+        let mut map = self.per_dataset.write();
+        let label = if st.is_live_opening(ds, open_id) {
+            st.metrics.dataset_label(Some(ds))
+        } else {
+            crate::obs::OTHER.to_string()
+        };
+        Arc::clone(map.entry(label).or_default())
+    }
+
+    pub fn with_dataset_for_opening<F: FnOnce(&DatasetMetrics)>(
+        &self,
+        st: &crate::state::AppState,
+        ds: &str,
+        open_id: u64,
+        f: F,
+    ) {
+        let handle = self.dataset_handle_for_opening(st, ds, open_id);
+        f(&handle);
+    }
+
+    /// Drop a deleted dataset's named counter series while preserving `$other`, running
+    /// `f` (typically `Metrics::commit_delete`) under the same `per_dataset` write lock
+    /// so concurrent writers cannot observe a stale label and re-insert `ds` after delete.
+    pub(crate) fn commit_delete_with(&self, ds: &str, f: impl FnOnce()) {
+        let mut map = self.per_dataset.write();
         if !ds.starts_with('$') {
-            self.per_dataset.write().remove(ds);
+            map.remove(ds);
         }
+        f();
     }
 
-    /// Move a renamed dataset's named counter series to `to` while preserving `$other`.
-    pub(crate) fn rename(&self, from: &str, to: &str) {
-        if from == to || from.starts_with('$') || to.starts_with('$') {
-            return;
-        }
+    /// Move a renamed dataset's named counter series to `to` while preserving `$other`,
+    /// running `f` (typically `Metrics::move_rename_series`) under the same `per_dataset`
+    /// write lock so concurrent writers cannot split `Metrics` and `ReplicationMetrics`.
+    pub(crate) fn rename_with(&self, from: &str, to: &str, f: impl FnOnce()) {
         let mut map = self.per_dataset.write();
-        if let Some(entry) = map.remove(from) {
+        if from != to
+            && !from.starts_with('$')
+            && !to.starts_with('$')
+            && let Some(entry) = map.remove(from)
+        {
             map.insert(to.to_string(), entry);
         }
+        f();
     }
 }
 
@@ -674,6 +727,8 @@ pub struct ReplicationManager {
     pub(crate) commits_before_history_gone_hook: Mutex<Option<CommitsBeforeCacheHook>>,
     #[cfg(test)]
     pub(crate) commits_before_history_gone_publish_hook: Mutex<Option<CommitsBeforeCacheHook>>,
+    #[cfg(test)]
+    pub(crate) commits_before_metrics_hook: Mutex<Option<CommitsBeforeCacheHook>>,
 }
 
 impl ReplicationManager {
@@ -704,6 +759,8 @@ impl ReplicationManager {
             commits_before_history_gone_hook: Mutex::new(None),
             #[cfg(test)]
             commits_before_history_gone_publish_hook: Mutex::new(None),
+            #[cfg(test)]
+            commits_before_metrics_hook: Mutex::new(None),
         })
     }
 
@@ -763,6 +820,14 @@ impl ReplicationManager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn run_commits_before_metrics_hook(&self, ds: &str, seq: u64) {
+        let hook = self.commits_before_metrics_hook.lock().clone();
+        if let Some(h) = hook {
+            h(ds, seq);
+        }
+    }
+
     pub fn disabled() -> Arc<Self> {
         Self::new(ReplicationConfig::default(), PeerRoster::empty())
     }
@@ -786,42 +851,46 @@ impl ReplicationManager {
             .clone()
     }
 
-    /// Acquire the per-dataset role lock from synchronous catalog operations (`delete`,
-    /// `rename`), avoiding runtime panics when called uncontended or from multi-thread
-    /// Tokio workers.
-    pub fn lock_role_blocking(&self, ds: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    /// Try to acquire the per-dataset role lock without blocking a Tokio blocking thread.
+    ///
+    /// Returns `sparkles::Error::Conflict` immediately when a replication role transition
+    /// is already in progress on `ds`, preventing synchronous catalog operations (`delete`,
+    /// `rename`) from occupying blocking threads while a transition itself needs the pool.
+    pub fn try_lock_role(
+        &self,
+        ds: &str,
+    ) -> std::result::Result<tokio::sync::OwnedMutexGuard<()>, sparkles::Error> {
         let lock = self.role_lock(ds);
-        if let Ok(guard) = lock.clone().try_lock_owned() {
-            return guard;
-        }
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| lock.blocking_lock_owned())
-            }
-            _ => lock.blocking_lock_owned(),
-        }
+        Arc::clone(&lock).try_lock_owned().map_err(|_| {
+            sparkles::Error::Conflict(format!(
+                "dataset /{ds} has a replication role transition in progress; retry"
+            ))
+        })
     }
 
-    /// Acquire per-dataset role locks for `a` and `b` in deterministic sorted order to
-    /// prevent AB-BA deadlocks across concurrent renames or role transitions.
-    pub fn lock_roles_blocking(
+    /// Try to acquire per-dataset role locks for `a` and `b` in deterministic sorted order
+    /// without blocking, returning `sparkles::Error::Conflict` immediately on contention.
+    pub fn try_lock_roles(
         &self,
         a: &str,
         b: &str,
-    ) -> (
-        tokio::sync::OwnedMutexGuard<()>,
-        Option<tokio::sync::OwnedMutexGuard<()>>,
-    ) {
+    ) -> std::result::Result<
+        (
+            tokio::sync::OwnedMutexGuard<()>,
+            Option<tokio::sync::OwnedMutexGuard<()>>,
+        ),
+        sparkles::Error,
+    > {
         if a == b {
-            (self.lock_role_blocking(a), None)
+            Ok((self.try_lock_role(a)?, None))
         } else if a < b {
-            let first = self.lock_role_blocking(a);
-            let second = self.lock_role_blocking(b);
-            (first, Some(second))
+            let first = self.try_lock_role(a)?;
+            let second = self.try_lock_role(b)?;
+            Ok((first, Some(second)))
         } else {
-            let first = self.lock_role_blocking(b);
-            let second = self.lock_role_blocking(a);
-            (first, Some(second))
+            let first = self.try_lock_role(b)?;
+            let second = self.try_lock_role(a)?;
+            Ok((first, Some(second)))
         }
     }
 

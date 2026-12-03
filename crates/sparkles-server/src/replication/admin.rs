@@ -795,7 +795,10 @@ pub(crate) async fn enforce_min_commit_wait(
 
     if store.head_commit().seq < target_commit {
         let t0 = Instant::now();
-        let rep_metrics = st.replication.metrics.dataset_handle(&st.metrics, ds_name);
+        let rep_metrics =
+            st.replication
+                .metrics
+                .dataset_handle_for_opening(st, ds_name, dataset.open_id);
         rep_metrics.min_commit_waits.fetch_add(1, Ordering::Relaxed);
         let after = wait_for_commit(store, target_commit, wait_dur).await;
         let waited_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;

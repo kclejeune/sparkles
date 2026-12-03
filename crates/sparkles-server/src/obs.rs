@@ -1108,17 +1108,30 @@ impl Metrics {
 
     /// Look up the active metric label for `dataset` without allocating a named slot.
     ///
-    /// Returns `dataset` if it already holds a named slot, or `$other` otherwise
-    /// (including for any `$`-prefixed name).
+    /// Returns `dataset` if it already holds a named slot (or when metrics are disabled
+    /// and `dataset` is not `$`-prefixed), or `$other` otherwise.
     pub fn existing_dataset_label(&self, dataset: &str) -> String {
         if dataset.starts_with('$') {
             return OTHER.to_string();
+        }
+        if !self.enabled {
+            return dataset.to_string();
         }
         if self.datasets.read().contains_key(dataset) {
             dataset.to_string()
         } else {
             OTHER.to_string()
         }
+    }
+
+    /// Number of currently allocated named dataset slots (excluding `$none` and `$other`).
+    #[cfg(test)]
+    pub(crate) fn named_dataset_count(&self) -> usize {
+        self.datasets
+            .read()
+            .keys()
+            .filter(|k| !k.starts_with('$'))
+            .count()
     }
 
     /// `--metrics-max-datasets` (other capped labels, like backup repositories, share it).
@@ -1566,11 +1579,7 @@ fn validation_totals(st: &AppState) -> BTreeMap<(String, &'static str), Validati
                 continue;
             }
             let m = &vm.by_language[language.index()];
-            let label = if st.metrics.enabled {
-                st.metrics.series(Some(&d.name)).0
-            } else {
-                d.name.clone()
-            };
+            let label = st.metrics.existing_dataset_label(&d.name);
             add_totals(out.entry((label, language.name())).or_default(), m);
         }
     }
@@ -1990,7 +1999,7 @@ fn start_time_seconds(st: &AppState) -> f64 {
 
 /// The metrics of incremental views and live queries (spec F13 §8.2), read from each
 /// open dataset's runtime.
-fn views_metrics(st: &AppState, o: &mut String) {
+pub(crate) fn views_metrics(st: &AppState, o: &mut String) {
     let family = |o: &mut String, name: &str, kind: &str, help: &str| {
         let _ = writeln!(o, "# HELP {name} {help}");
         let _ = writeln!(o, "# TYPE {name} {kind}");
@@ -2008,7 +2017,7 @@ fn views_metrics(st: &AppState, o: &mut String) {
     let mut per_view: std::collections::BTreeMap<(String, String), (u64, u64)> = Default::default();
     let mut live: std::collections::BTreeMap<String, usize> = Default::default();
     for (n, s) in &stats {
-        let label = st.metrics.dataset_label(Some(n));
+        let label = st.metrics.existing_dataset_label(n);
         *live.entry(label.clone()).or_default() += s.live_queries;
         for v in &s.views {
             let e = per_view.entry((label.clone(), v.name.clone())).or_default();

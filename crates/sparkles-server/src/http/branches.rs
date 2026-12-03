@@ -70,7 +70,7 @@ pub(crate) fn metrics(st: &AppState, out: &mut String) {
             .iter()
             .filter(|b| b.snapshot().generation.linked().is_some())
             .count() as u64;
-        let ds = st.metrics.dataset_label(Some(&d.name));
+        let ds = st.metrics.existing_dataset_label(&d.name);
         let g = gauges.entry(ds.clone()).or_default();
         g.0 += d.store.branch_count() as u64;
         g.1 += linked;

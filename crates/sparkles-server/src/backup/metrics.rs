@@ -372,7 +372,7 @@ pub fn render(st: &AppState, out: &mut String) {
         let _ = writeln!(
             o,
             "sparkles_backup_last_success_timestamp_seconds{{dataset=\"{}\",repository=\"{}\"}} {t:.3}",
-            esc(&st.metrics.dataset_label(Some(ds))),
+            esc(&st.metrics.existing_dataset_label(ds)),
             esc(r)
         );
     }

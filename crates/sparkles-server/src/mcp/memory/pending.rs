@@ -670,7 +670,7 @@ pub fn series(st: &AppState) -> Vec<Series> {
     let now = now_ms();
     let mut agg: BTreeMap<(String, &'static str), KindCount> = BTreeMap::new();
     for (name, c) in st.ingest.review.all() {
-        let label = st.metrics.dataset_label(Some(&name));
+        let label = st.metrics.existing_dataset_label(&name);
         let kinds = c.kinds(|_| true);
         for kind in KINDS {
             let k = kinds.get(kind).copied().unwrap_or_default();

@@ -7924,6 +7924,10 @@ async fn deleted_dataset_replication_metrics_do_not_reappear_or_consume_slot_on_
         "expected named replication counter for alpha before delete:\n{before}"
     );
 
+    // Seed retained compaction state for `alpha` (as exists until the next scheduler tick)
+    // to verify `/$/metrics` scrapes never re-allocate a deleted name from compaction state.
+    srv.st.compaction.seed_test_published("alpha");
+
     // Delete `alpha`, then scrape `/$/metrics`.
     assert_eq!(
         client
@@ -7945,6 +7949,16 @@ async fn deleted_dataset_replication_metrics_do_not_reappear_or_consume_slot_on_
     assert!(
         !after_delete.contains("dataset=\"alpha\""),
         "scrape must not resurrect deleted dataset label alpha:\n{after_delete}"
+    );
+    assert_eq!(
+        srv.st.metrics.named_dataset_count(),
+        0,
+        "freed named slot must remain free immediately after scrape before further traffic"
+    );
+    assert_eq!(
+        srv.st.metrics.existing_dataset_label("alpha"),
+        crate::obs::OTHER,
+        "deleted dataset alpha must not hold a named slot after scrape"
     );
 
     // Create a new dataset `beta` and record replication traffic; with cap=1 it must get
@@ -8061,7 +8075,7 @@ async fn freeing_named_slot_keeps_other_replication_counters_monotonic() {
         "expected $other bytes_sent == 300 before delete:\n{scrape_before}"
     );
 
-    // Delete `named` so one of the overflow datasets (`over1`) can acquire the freed slot on scrape.
+    // Delete `named` to free the single named slot.
     assert_eq!(
         client
             .delete(format!("{}/$/datasets/named", srv.url))
@@ -8071,42 +8085,59 @@ async fn freeing_named_slot_keeps_other_replication_counters_monotonic() {
             .status(),
         200
     );
+    assert_eq!(
+        srv.st.metrics.named_dataset_count(),
+        0,
+        "deleting named must immediately free the single named slot"
+    );
 
-    let scrape_after = client
-        .get(format!("{}/$/metrics", srv.url))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    // Read-only scrape paths (`render_metrics`, `compaction::metrics`, `views_metrics`)
+    // must keep the freed slot free immediately after scrape, BEFORE recording any further
+    // traffic, while keeping `$other` counters monotonic.
+    srv.st.compaction.seed_test_published("named");
+    let mut rep_scrape = String::new();
+    srv.st.replication.render_metrics(&srv.st, &mut rep_scrape);
+    let mut comp_scrape = String::new();
+    crate::compaction::metrics(&srv.st, &mut comp_scrape);
+    let mut views_scrape = String::new();
+    crate::obs::views_metrics(&srv.st, &mut views_scrape);
     assert!(
-        !scrape_after.contains("dataset=\"named\""),
-        "deleted dataset named must disappear:\n{scrape_after}"
+        !rep_scrape.contains("dataset=\"named\""),
+        "deleted dataset named must disappear from replication metrics:\n{rep_scrape}"
     );
     assert!(
-        scrape_after.contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 30"),
-        "$other commits_applied must stay >= 30 after freeing named slot:\n{scrape_after}"
+        !comp_scrape.contains("dataset=\"named\""),
+        "deleted dataset named must not reappear in compaction metrics:\n{comp_scrape}"
     );
     assert!(
-        scrape_after
+        rep_scrape.contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 30"),
+        "$other commits_applied must stay >= 30 after freeing named slot:\n{rep_scrape}"
+    );
+    assert!(
+        rep_scrape
             .contains("sparkles_replication_bytes_total{dataset=\"$other\",direction=\"out\"} 300"),
-        "$other bytes_sent must stay >= 300 after freeing named slot:\n{scrape_after}"
+        "$other bytes_sent must stay >= 300 after freeing named slot:\n{rep_scrape}"
+    );
+    assert_eq!(
+        srv.st.metrics.named_dataset_count(),
+        0,
+        "freed named slot must remain free immediately after read-only scrape paths before recording further traffic"
     );
 
-    // Subsequent traffic on the newly named dataset goes to its own slot while `$other`
-    // only increases from remaining overflow traffic.
-    srv.st
-        .replication
-        .metrics
-        .with_dataset(&srv.st.metrics, "over1", |m| {
-            m.commits_applied.fetch_add(4, Ordering::Relaxed);
-        });
+    // Recording traffic on `over2` FIRST proves recording-time admission claims the freed
+    // slot (rather than a scrape having pre-assigned it to lexicographically-first `over1`),
+    // while `over1` remains in `$other` and `$other` grows monotonically.
     srv.st
         .replication
         .metrics
         .with_dataset(&srv.st.metrics, "over2", |m| {
             m.commits_applied.fetch_add(7, Ordering::Relaxed);
+        });
+    srv.st
+        .replication
+        .metrics
+        .with_dataset(&srv.st.metrics, "over1", |m| {
+            m.commits_applied.fetch_add(4, Ordering::Relaxed);
         });
 
     let scrape_final = client
@@ -8118,12 +8149,53 @@ async fn freeing_named_slot_keeps_other_replication_counters_monotonic() {
         .await
         .unwrap();
     assert!(
-        scrape_final.contains("sparkles_replication_commits_applied_total{dataset=\"over1\"} 4"),
-        "expected over1 named counter == 4:\n{scrape_final}"
+        !scrape_final.contains("dataset=\"named\""),
+        "deleted dataset named must stay absent:\n{scrape_final}"
     );
     assert!(
-        scrape_final.contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 37"),
-        "expected $other commits_applied == 37 (monotonic):\n{scrape_final}"
+        scrape_final.contains("sparkles_replication_commits_applied_total{dataset=\"over2\"} 7"),
+        "expected over2 named counter == 7:\n{scrape_final}"
+    );
+    assert!(
+        scrape_final.contains("sparkles_replication_commits_applied_total{dataset=\"$other\"} 34"),
+        "expected $other commits_applied == 34 (monotonic):\n{scrape_final}"
+    );
+    assert!(
+        scrape_final
+            .contains("sparkles_replication_bytes_total{dataset=\"$other\",direction=\"out\"} 300"),
+        "expected $other bytes_sent == 300 (monotonic):\n{scrape_final}"
+    );
+
+    // Deleting the remaining live datasets (even with retained compaction state) and scraping
+    // the full `/$/metrics` endpoint must leave the freed named slot unoccupied.
+    srv.st.compaction.seed_test_published("over2");
+    for ds in ["over2", "over1"] {
+        assert_eq!(
+            client
+                .delete(format!("{}/$/datasets/{ds}", srv.url))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let scrape_empty = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !scrape_empty.contains("dataset=\"over2\"") && !scrape_empty.contains("dataset=\"over1\""),
+        "deleted datasets must stay absent after full /$/metrics scrape:\n{scrape_empty}"
+    );
+    assert_eq!(
+        srv.st.metrics.named_dataset_count(),
+        0,
+        "freed named slot must remain free immediately after full /$/metrics scrape with no live datasets"
     );
 }
 
@@ -8265,5 +8337,362 @@ async fn follow_rejects_invalid_and_dollar_prefixed_aliases_before_registering()
     assert!(
         m_boot.contains("sparkles_replication_role{dataset=\"$other\",role=\"replica\"} 1"),
         "second bootstrapping alias must appear under $other:\n{m_boot}"
+    );
+}
+
+/// P1 regression: with a 1-thread Tokio blocking pool, concurrent `DELETE /$/datasets/{ds}`
+/// and `POST /$/datasets/{ds}/rename` requests arriving while a replication role transition
+/// (`promote` with catch-up wait) holds the dataset's role lock and still needs to dispatch
+/// blocking work must return `409 Conflict` immediately rather than exhausting the blocking
+/// pool and deadlocking the role transition. Direct contended calls on a `current_thread`
+/// async runtime must also return `Conflict` without panicking.
+#[test]
+fn catalog_delete_and_rename_do_not_exhaust_blocking_pool_during_role_transition() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let p_dir = TempDir::new().unwrap();
+        let r_dir = TempDir::new().unwrap();
+        let client = http_client();
+
+        let primary = TestServer::start(
+            p_dir.path(),
+            StoreOptions::default(),
+            ReplicationManager::disabled(),
+        )
+        .await;
+        primary.st.create("ds", DbType::Persistent).unwrap();
+        sparql_update(
+            &client,
+            &primary.url,
+            "ds",
+            "INSERT DATA { <http://example.org/s> <http://example.org/p> \"v1\" }",
+        )
+        .await;
+
+        let mut r_cfg = ReplicationConfig::default();
+        r_cfg.replicas.push(replica_spec("ds", &primary.url));
+        let replica = TestServer::start(
+            r_dir.path(),
+            StoreOptions::default(),
+            ReplicationManager::new(r_cfg, PeerRoster::empty()),
+        )
+        .await;
+        replica.st.create("other", DbType::Persistent).unwrap();
+        replica.st.replication.start_background(replica.st.clone());
+        wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+        // Pause the follower, advance the primary by one commit, and record lag=1 so
+        // `promote?catchUp=1` holds `role_lock("ds")` across its catch-up loop before
+        // dispatching `store.promote()` onto the single-thread blocking pool.
+        assert_eq!(
+            client
+                .post(format!("{}/$/replication/ds/pause", replica.url))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        sparql_update(
+            &client,
+            &primary.url,
+            "ds",
+            "INSERT DATA { <http://example.org/s> <http://example.org/p> \"v2\" }",
+        )
+        .await;
+        let ds_id = replica.st.get("ds").expect("ds open").store.dataset_id();
+        replica
+            .st
+            .replication
+            .follower("ds")
+            .expect("follower registered")
+            .note_contact(ds_id, 1, 2);
+
+        let promote_client = client.clone();
+        let promote_url = format!("{}/$/replication/ds/promote?catchUp=1", replica.url);
+        let promote_task = tokio::spawn(async move {
+            promote_client
+                .post(&promote_url)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        });
+
+        // Wait until `promote` owns `role_lock("ds")`.
+        let lock = replica.st.replication.role_lock("ds");
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while lock.try_lock().is_ok() {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "timed out waiting for promote to acquire role_lock"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Fire concurrent DELETE and rename requests (both source and target = `ds`) while
+        // `promote` holds the role lock and still needs the single blocking thread.
+        let del_fut = client
+            .delete(format!("{}/$/datasets/ds", replica.url))
+            .send();
+        let ren_src_fut = client
+            .post(format!("{}/$/datasets/ds/rename", replica.url))
+            .header("content-type", "application/json")
+            .body(json!({ "name": "ds_renamed" }).to_string())
+            .send();
+        let ren_dst_fut = client
+            .post(format!("{}/$/datasets/other/rename", replica.url))
+            .header("content-type", "application/json")
+            .body(json!({ "name": "ds" }).to_string())
+            .send();
+
+        let (del_resp, ren_src_resp, ren_dst_resp) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(del_fut, ren_src_fut, ren_dst_fut)
+            })
+            .await
+            .expect("catalog requests must fail fast with 409 instead of blocking the pool");
+
+        for (label, resp) in [
+            ("DELETE /$/datasets/ds", del_resp.unwrap()),
+            ("POST /$/datasets/ds/rename", ren_src_resp.unwrap()),
+            ("POST /$/datasets/other/rename -> ds", ren_dst_resp.unwrap()),
+        ] {
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            assert_eq!(
+                status, 409,
+                "{label} must immediately return 409 Conflict during role transition; body: {body}"
+            );
+            assert!(
+                body.contains("replication role transition in progress"),
+                "{label} should return retryable role-transition conflict message; body: {body}"
+            );
+        }
+
+        // All three catalog requests must have failed fast while `promote` is still
+        // holding the role lock and before its blocking promotion step completes.
+        assert!(
+            !promote_task.is_finished(),
+            "promote should still be in its catch-up wait when catalog requests fail fast"
+        );
+
+        // The role transition must acquire the single blocking thread and finish cleanly.
+        let promote_status = tokio::time::timeout(Duration::from_secs(10), promote_task)
+            .await
+            .expect("promote deadlocked or timed out waiting for the blocking pool")
+            .unwrap();
+        assert_eq!(promote_status, 200);
+        assert!(replica.st.replication.follower("ds").is_none());
+        let ds = replica.st.get("ds").expect("ds still open after promote");
+        assert!(ds.store.role().is_primary());
+    });
+
+    // Also verify direct contended catalog calls on a current-thread Tokio runtime return
+    // `Conflict` immediately without panicking.
+    let ct_rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    ct_rt.block_on(async {
+        let dir = TempDir::new().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+        );
+        st.create("ds", DbType::Memory).unwrap();
+        st.create("other", DbType::Memory).unwrap();
+        let _held = st.replication.role_lock("ds").lock_owned().await;
+
+        let del_err = st.delete("ds").unwrap_err();
+        assert!(
+            matches!(
+                del_err.downcast_ref::<sparkles::Error>(),
+                Some(sparkles::Error::Conflict(_))
+            ),
+            "expected Conflict on contended current-thread delete, got: {del_err:?}"
+        );
+        let ren_err = st.rename("ds", "ds_new").unwrap_err();
+        assert!(
+            matches!(
+                ren_err.downcast_ref::<sparkles::Error>(),
+                Some(sparkles::Error::Conflict(_))
+            ),
+            "expected Conflict on contended current-thread rename, got: {ren_err:?}"
+        );
+        let ren_target_err = st.rename("other", "ds").unwrap_err();
+        assert!(
+            matches!(
+                ren_target_err.downcast_ref::<sparkles::Error>(),
+                Some(sparkles::Error::Conflict(_))
+            ),
+            "expected Conflict on contended current-thread rename onto target, got: {ren_target_err:?}"
+        );
+    });
+}
+
+/// P2 regression: an in-flight commit-stream request on a catalog-created memory dataset
+/// (whose `DELETE` completes without draining live handles) parked right before counter-handle
+/// resolution must not resurrect the deleted dataset's named label or consume the freed named
+/// slot at `cap = 1`; instead it records into `$other` so the next dataset claims the slot.
+#[tokio::test]
+async fn inflight_memory_commit_stream_after_delete_does_not_resurrect_label_or_consume_slot() {
+    let dir = TempDir::new().unwrap();
+    let client = http_client();
+    let srv = TestServer::start_configured(
+        dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+        false,
+        Some(1),
+    )
+    .await;
+
+    srv.st.create("alpha", DbType::Memory).unwrap();
+    sparql_update(
+        &client,
+        &srv.url,
+        "alpha",
+        "INSERT DATA { <http://example.org/s> <http://example.org/p> \"v1\" }",
+    )
+    .await;
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    let release_rx = std::sync::Mutex::new(Some(release_rx));
+    *srv.st.replication.commits_before_metrics_hook.lock() =
+        Some(Arc::new(move |ds: &str, _seq: u64| {
+            if ds == "alpha"
+                && let Some(tx) = entered_tx.lock().unwrap().take()
+                && let Some(rx) = release_rx.lock().unwrap().take()
+            {
+                let _ = tx.send(());
+                let _ = rx.recv();
+            }
+        }));
+
+    let stream_client = client.clone();
+    let stream_url = format!("{}/$/replication/alpha/commits?after=0", srv.url);
+    let stream_task = tokio::spawn(async move {
+        let resp = stream_client.get(&stream_url).send().await.unwrap();
+        let status = resp.status();
+        let body = resp.bytes().await.unwrap();
+        (status, body)
+    });
+
+    // Wait until the commit-stream worker has captured `alpha`'s handle and is parked right
+    // before counter-handle resolution.
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("commit stream did not reach commits_before_metrics_hook");
+    })
+    .await
+    .unwrap();
+
+    // Delete memory dataset `alpha` while the commit stream is parked in flight.
+    assert_eq!(
+        client
+            .delete(format!("{}/$/datasets/alpha", srv.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        srv.st.metrics.named_dataset_count(),
+        0,
+        "delete of alpha must free the single named slot"
+    );
+
+    // Release the parked commit stream and wait for it to finish recording and responding.
+    release_tx.send(()).unwrap();
+    let (stream_status, stream_body) = stream_task.await.unwrap();
+    assert_eq!(stream_status, 200);
+    assert!(
+        !stream_body.is_empty(),
+        "expected non-empty commit stream payload"
+    );
+    *srv.st.replication.commits_before_metrics_hook.lock() = None;
+
+    // Scrape `/$/metrics` immediately before creating any next dataset.
+    let after_delete = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !after_delete.contains("dataset=\"alpha\""),
+        "in-flight commit stream must not resurrect deleted dataset alpha:\n{after_delete}"
+    );
+    assert_eq!(
+        srv.st.metrics.named_dataset_count(),
+        0,
+        "freed named slot at cap=1 must remain free after in-flight stream finishes and scrape runs"
+    );
+    let other_out_bytes: u64 = after_delete
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(
+                "sparkles_replication_bytes_total{dataset=\"$other\",direction=\"out\"} ",
+            )
+            .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    assert!(
+        other_out_bytes >= stream_body.len() as u64,
+        "expected in-flight deleted stream bytes ({}) to be recorded in $other, got {other_out_bytes}:\n{after_delete}",
+        stream_body.len()
+    );
+
+    // Create `beta` and record replication traffic; with cap=1 it must claim the freed slot.
+    srv.st.create("beta", DbType::Memory).unwrap();
+    sparql_update(
+        &client,
+        &srv.url,
+        "beta",
+        "INSERT DATA { <http://example.org/s> <http://example.org/p> \"v2\" }",
+    )
+    .await;
+    assert_eq!(
+        client
+            .get(format!("{}/$/replication/beta/commits?after=0", srv.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let after_beta = client
+        .get(format!("{}/$/metrics", srv.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !after_beta.contains("dataset=\"alpha\""),
+        "deleted dataset alpha must stay absent:\n{after_beta}"
+    );
+    assert!(
+        after_beta.contains("sparkles_replication_role{dataset=\"beta\",role=\"primary\"} 1"),
+        "beta must claim the freed named slot:\n{after_beta}"
+    );
+    assert!(
+        after_beta.contains("sparkles_replication_bytes_total{dataset=\"beta\",direction=\"out\"}"),
+        "beta replication counters must appear under beta, not $other:\n{after_beta}"
     );
 }
