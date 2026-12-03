@@ -3,10 +3,10 @@
 
 use super::*;
 use crate::parser::parse_rules;
-use sparkles_core::incr::DeltaSet;
-use sparkles_core::incr::fixpoint::FixedPoint;
 use sparkles_core::sparql::{QueryOptions, update::update};
 use sparkles_core::store::{Store, StoreOptions};
+use sparkles_incremental::DeltaSet;
+use sparkles_incremental::fixpoint::FixedPoint;
 use std::collections::{BTreeMap, BTreeSet};
 
 const RULES: &str = r#"

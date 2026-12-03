@@ -99,6 +99,8 @@ binding-deps = [
   "crates/sparkles/resources/**",
   "crates/sparkles-alloc/*.toml",
   "crates/sparkles-alloc/src/**",
+  "crates/sparkles-graph/*.toml",
+  "crates/sparkles-graph/src/**",
   "crates/sparkles-budget/*.toml",
   "crates/sparkles-budget/src/**",
   "crates/sparkles-backup/*.toml",
@@ -107,21 +109,33 @@ binding-deps = [
   "crates/sparkles-core/src/**",
   "crates/sparkles-fmt/*.toml",
   "crates/sparkles-fmt/src/**",
+  "crates/sparkles-geometry/*.toml",
+  "crates/sparkles-geometry/src/**",
   "crates/sparkles-graphql/*.toml",
   "crates/sparkles-graphql/src/**",
+  "crates/sparkles-incremental/*.toml",
+  "crates/sparkles-incremental/src/**",
+  "crates/sparkles-mapping/*.toml",
+  "crates/sparkles-mapping/src/**",
   "crates/sparkles-owl/*.toml",
   "crates/sparkles-owl/src/**",
+  "crates/sparkles-ontology/*.toml",
+  "crates/sparkles-ontology/src/**",
   "crates/sparkles-reasoner/*.toml",
   "crates/sparkles-reasoner/src/**",
   "crates/sparkles-reasoner/diagnostics/**",
   "crates/sparkles-reasoner/rules/**",
   "crates/sparkles-reasoner/vocab/**",
+  "crates/sparkles-schema/*.toml",
+  "crates/sparkles-schema/src/**",
   "crates/sparkles-shacl/*.toml",
   "crates/sparkles-shacl/src/**",
   "crates/sparkles-shaclc/*.toml",
   "crates/sparkles-shaclc/src/**",
   "crates/sparkles-shex/*.toml",
   "crates/sparkles-shex/src/**",
+  "crates/sparkles-text/*.toml",
+  "crates/sparkles-text/src/**",
 ]
 # Each binding's own Cargo workspace.
 py = [
@@ -560,7 +574,7 @@ run = "export $(scripts/fetch-test-suites.sh | grep '^SPARKLES_OWL2_TESTS=') && 
 
 [tasks."test:csvw"]
 description = "W3C CSV on the Web conformance: the RDF tests of the CSVW test suite under testsuite/csvw, in minimal and standard mode"
-run = "mbx test -p sparkles-core --test csvw_conformance -- --nocapture"
+run = "mbx test -p sparkles-mapping --test csvw_conformance -- --nocapture"
 
 [tasks."test:bench-scripts"]
 description = "Unit tests of the benchmark record builder and the record comparison (scripts/bench-record.py, bench-regressions.py compare), and the crash harness's own tests (scripts/crash-harness.rs)"
@@ -1536,7 +1550,7 @@ SPARKLES_TASK
 '''
 
 [tasks."bench:incr"]
-description = "Incremental view maintenance (item 471): every test of crates/sparkles-core/tests/incr_bench.rs in release mode, alone, in several processes, into a gate record"
+description = "Incremental view maintenance (item 471): every test of crates/sparkles-incremental/tests/incr_bench.rs in release mode, alone, in several processes, into a gate record"
 usage = '''
 flag "--people <n>" default="200000" help="people in the generated data (about 6 quads each)"
 flag "--processes <n>" default="5" help="processes, whose values give each measurement's range"
@@ -1553,7 +1567,7 @@ mkdir -p "$out"
 # the one whose compilers the record names.
 OUT=$out mbx sparkles-task -- bash -euo pipefail <<'SPARKLES_TASK'
 started=$(date -u +%FT%TZ)
-bin=$(mbx test --release -p sparkles-core --test incr_bench --no-run 2>&1 | tee /dev/stderr \
+bin=$(mbx test --release -p sparkles-incremental --test incr_bench --no-run 2>&1 | tee /dev/stderr \
   | sed -n 's/.*Executable tests\/incr_bench.rs (\(.*\))$/\1/p')
 [ -x "$bin" ] || { echo "no incr_bench binary" >&2; exit 1; }
 files=()
@@ -1566,8 +1580,8 @@ python3 scripts/bench-gate.py metrics "${files[@]}" --gate incr --suite incremen
   --scale "$usage_people people" --threshold 0.10 --out "$OUT/record.json" --binary "$bin" \
   --manifest commit="$(git rev-parse HEAD)" --manifest dirty_files="$(git status --porcelain | grep -c . || true)" \
   --manifest started="$started" --manifest ended="$(date -u +%FT%TZ)" --manifest rustc="$(rustc -V)" \
-  --manifest build_config="$(python3 scripts/bench-gate.py build-config --cargo 'test --release -p sparkles-core --test incr_bench')" \
-  --setting people="$usage_people" --setting threads="$usage_threads" --setting harness="crates/sparkles-core/tests/incr_bench.rs" \
+  --manifest build_config="$(python3 scripts/bench-gate.py build-config --cargo 'test --release -p sparkles-incremental --test incr_bench')" \
+  --setting people="$usage_people" --setting threads="$usage_threads" --setting harness="crates/sparkles-incremental/tests/incr_bench.rs" \
   --setting load="$(cut -d' ' -f1-3 /proc/loadavg)"
 SPARKLES_TASK
 '''

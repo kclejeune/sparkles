@@ -909,7 +909,8 @@ impl GraphAccess {
     /// [`read_contains`](Self::read_contains) for a view whose guards were closed,
     /// with `binds` telling whether the view they were closed from
     /// [`binds_guards`](Self::binds_guards).
-    pub(crate) fn read_contains_binding(
+    #[doc(hidden)]
+    pub fn read_contains_binding(
         self: &Arc<Self>,
         other: &Arc<GraphAccess>,
         binds: bool,
@@ -1223,7 +1224,8 @@ impl GraphAccess {
 
 /// The term naming graph `g` other than the default graph (`None` for ids that name no
 /// term).
-pub(crate) fn graph_term(snap: &Snapshot, g: Id) -> Option<Term> {
+#[doc(hidden)]
+pub fn graph_term(snap: &Snapshot, g: Id) -> Option<Term> {
     match g.tag() {
         Tag::BNode => Some(Term::BlankNode(crate::store::bnode_for(g))),
         Tag::Undef | Tag::Special => None,

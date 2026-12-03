@@ -142,7 +142,7 @@ sparql::results::encode::tests::(json|csv|tsv|xml)_(equals_sparesults|counts_the
 sparql::strfilter_tests::(counts_from_runs_match_the_generic_filter|id_ranges_match_reading_every_key)|\
 a_query_that_references_a_registration_gives_the_same_batches_with_the_switch_on_and_off|\
 distinct_(numbered|segmented)_fits_every_budget_it_fitted_before|\
-incr::prov_tests::annotations_match_a_brute_force_recomputation_part_[1-4]_of_4|\
+prov_tests::annotations_match_a_brute_force_recomputation_part_[1-4]_of_4|\
 (nested_exists_streams_and_matches_eager|deep_exists_streams_and_matches_eager_and_per_key|streamed_exists_stays_within_its_memory_budget|order_keys_with_exists_stream_from_the_key_set|bind_exists_streams_from_the_key_set)|\
 sparql::cursor::joinspill::tests::spilled_join_modes_match_eager_execution|\
 crash_images_during_background_full_text_checkpoints_(ordinary|grouped)|\

@@ -19,7 +19,7 @@ use super::{GeomRef, memo, write};
 use crate::id::Id;
 use crate::sparql::ctx::Ctx;
 use crate::sparql::value::Value;
-use georust::{Geometry, GeometryCollection};
+use sparkles_geometry::georust::{Geometry, GeometryCollection};
 
 /// The value of the aggregate `geof:<local>` over one group's evaluated values (after
 /// DISTINCT; `Err` for a row whose expression was an error); `None` when `local` is not

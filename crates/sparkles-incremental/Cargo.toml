@@ -1,0 +1,31 @@
+[package]
+name = "sparkles-incremental"
+description = "Incremental view maintenance, DBSP circuits, and live queries for Sparkles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sparkles-core.workspace = true
+sparkles-budget.workspace = true
+oxrdf.workspace = true
+oxiri.workspace = true
+oxsdatatypes.workspace = true
+spargebra.workspace = true
+hashbrown.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+sparkles-core = { workspace = true, features = ["failpoints"] }
+sparkles-alloc.workspace = true
+oxrdfio.workspace = true
+rand.workspace = true
+rayon.workspace = true
+tempfile.workspace = true

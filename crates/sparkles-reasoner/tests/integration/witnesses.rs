@@ -3,8 +3,8 @@
 //! does not ask keeps none.
 
 use oxrdf::{GraphName, NamedNode, Quad, Term, Triple};
-use sparkles_core::incr::{Atom, FactKey, Witness};
 use sparkles_core::store::{Store, StoreOptions};
+use sparkles_incremental::{Atom, FactKey, Witness};
 use sparkles_reasoner::{
     Cache, Extras, GraphRef, Incremental, Inputs, Method, Profile, ReasonOptions, ReasonReport,
     materialize_incremental,

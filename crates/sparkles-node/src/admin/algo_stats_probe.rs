@@ -92,12 +92,12 @@ impl Probe {
             let pool_checks = AtomicUsize::new(0);
             let expected_deadline = ctl.deadline;
             set_check_observer(Some(Arc::new(move |file, line, outcome, deadline| {
-                let node = file.ends_with("/algo/node2vec.rs");
+                let node = file.ends_with("sparkles-graph/src/node2vec.rs");
                 if node && outcome == CheckOutcome::Passed {
                     entered.store(true, Ordering::SeqCst);
                 }
                 let boundary = if slot {
-                    file.ends_with("/algo/pool.rs")
+                    file.ends_with("sparkles-graph/src/pool.rs")
                         && outcome == CheckOutcome::Before
                         && pool_checks.fetch_add(1, Ordering::SeqCst) == 2
                 } else {

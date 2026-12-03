@@ -582,7 +582,8 @@ impl Preparation {
 
     /// Prepare a child operation (such as incremental circuit masking) under `control`,
     /// bounded by `memory_bytes` and charging its parent [`ParentHandle`] directly.
-    pub(crate) fn with_parent(
+    #[doc(hidden)]
+    pub fn with_parent(
         control: Control,
         memory_bytes: u64,
         parent: ParentHandle,
@@ -631,7 +632,8 @@ impl Preparation {
             .and_then(|upstream| upstream.pause.clone())
     }
 
-    pub(crate) fn with_query_controls(
+    #[doc(hidden)]
+    pub fn with_query_controls(
         &self,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
         cancellation: Option<crate::task::Cancellation>,
@@ -2723,7 +2725,8 @@ impl PreparedView {
     }
 
     /// Cloned `Arc` handle to the physical masked snapshot.
-    pub(crate) fn snapshot_arc(&self) -> Arc<Snapshot> {
+    #[doc(hidden)]
+    pub fn snapshot_arc(&self) -> Arc<Snapshot> {
         self.inner.snapshot.clone()
     }
 

@@ -85,7 +85,8 @@ struct Buffered {
     _charge: Option<RetainedCharge>,
 }
 
-pub(crate) struct Deferred {
+#[doc(hidden)]
+pub struct Deferred {
     input: Option<Writer>,
     pending: Vec<Run>,
     buffered: Option<Buffered>,

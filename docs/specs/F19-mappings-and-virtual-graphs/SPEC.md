@@ -732,7 +732,7 @@ it, the estimate, and with `analyze` the rows and the time spent in the database
 | `mapping/functions.rs` | §7.3's function table. |
 | `mapping/vsql/` (Phase 2) | `Rel`, the unfolder, filter translation, dialect printers and the DataFusion bridge. |
 | `crates/sparkles-core/src/sparql/plan.rs`, `exec.rs` | `Kind::VirtualScan` and its executor, next to `Kind::Service`. |
-| `crates/sparkles-core/src/tabular/` | Standard mode and key checks in `csvw.rs`, Tarql functions and lookups in `template.rs`. |
+| `crates/sparkles-mapping/src/tabular/` | Standard mode and key checks in `csvw.rs`, Tarql functions and lookups in `template.rs`. |
 | `crates/sparkles-core/src/stored_mappings.rs` | `mappings.json`, in the manner of `stored.rs`. |
 | `crates/sparkles-server/src/map_cmd.rs` | `sparkles map`, and the `--mapping` additions in `csv_cmd`. |
 | `crates/sparkles-server/src/http/mappings.rs`, `http/tabular.rs` | Stored mapping routes, runs, uploads with RML parts, Graph Store CSV. |

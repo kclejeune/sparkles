@@ -365,17 +365,44 @@ fn every_plan_form_has_a_native_operator_or_a_named_refusal() {
     let s = base();
     let snap = s.snapshot();
     let remote = base();
-    use sparkles_core::incr::{OpenHost, Runtime, RuntimeOptions, ViewDef};
-    let views = Runtime::open(None, s.dataset_id(), RuntimeOptions::default());
-    views.set_host(Arc::new(OpenHost));
-    views
-        .put(
-            &s,
-            "ints",
-            ViewDef::table("SELECT ?x { VALUES ?x { 0 1 2 3 4 } }"),
-        )
-        .unwrap();
-    views.round(&s);
+    #[derive(Debug)]
+    struct StaticIntsView(u64);
+    impl sparkles_core::sparql::viewsvc::ViewSource for StaticIntsView {
+        fn read_view(
+            &self,
+            r: &sparkles_core::sparql::viewsvc::ViewRead<'_>,
+        ) -> sparkles_core::Result<sparkles_core::sparql::viewsvc::ViewRows> {
+            assert_eq!(r.name, "ints");
+            Ok(sparkles_core::sparql::viewsvc::ViewRows {
+                columns: vec!["x".to_string()],
+                rows: (0..5i64)
+                    .map(|i| (vec![Some(oxrdf::Term::Literal(i.into()))], 1))
+                    .collect(),
+                commit: self.0,
+                evaluated_under: None,
+                lease: None,
+            })
+        }
+
+        fn streams_views(&self) -> bool {
+            true
+        }
+
+        fn open_view(
+            &self,
+            open: &sparkles_core::sparql::viewsvc::ViewOpen<'_>,
+            _check: &dyn Fn() -> sparkles_core::Result<()>,
+            admit: &mut dyn FnMut(u64) -> sparkles_core::Result<()>,
+        ) -> sparkles_core::Result<sparkles_core::sparql::viewsvc::OpenedView> {
+            let rows = self.read_view(&open.read)?;
+            admit(sparkles_core::sparql::viewsvc::view_rows_retained_bytes(
+                &rows,
+            ))?;
+            Ok(sparkles_core::sparql::viewsvc::OpenedView::Rows(rows))
+        }
+    }
+    let views: Arc<dyn sparkles_core::sparql::viewsvc::ViewSource> =
+        Arc::new(StaticIntsView(snap.commit));
     let opts = QueryOptions {
         no_cache: true,
         allow_service: true,

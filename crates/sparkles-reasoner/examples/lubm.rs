@@ -587,9 +587,9 @@ fn main() {
             }
         }
         "plugin" => {
-            use sparkles_core::incr::DeltaSet;
-            use sparkles_core::incr::fixpoint::FixedPoint;
             use sparkles_core::task::Control;
+            use sparkles_incremental::DeltaSet;
+            use sparkles_incremental::fixpoint::FixedPoint;
             use sparkles_reasoner::fixpoint::{RuleCx, RuleProgram};
             let db = PathBuf::from(&args[2]);
             let k: usize = args[3].parse().expect("triples");

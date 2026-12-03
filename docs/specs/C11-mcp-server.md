@@ -1429,7 +1429,7 @@ If day 2 slips, `explain_query` warnings beyond `unknown-term` move to Phase 2.
 - **W3C SPARQL 1.1 Query Language and Protocol:** query forms, algebra (`Slice`), term
   syntax, `SERVICE`, `LOAD`. Cited from working knowledge.
 - **Sparkles repository** (the only implementation source):
-  - `crates/sparkles-core/src/schema.rs`: `discover`, `SchemaOptions`, `SchemaError`,
+  - `crates/sparkles-schema/src/lib.rs`: `discover`, `SchemaOptions`, `SchemaError`,
     `GraphSelection`, `page_after`;
   - `crates/sparkles-core/src/sparql/mod.rs`: `QueryOptions`, `query`, `execute_query`,
     `explain`, `QueryResult`, DESCRIBE;

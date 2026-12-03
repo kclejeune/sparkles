@@ -515,7 +515,10 @@ mod on {
             }
         };
         let point = |lat: f64, lon: f64| {
-            Geom::from_geometry(CrsRef::Known(CRS84), georust::Point::new(lon, lat).into())
+            Geom::from_geometry(
+                CrsRef::Known(CRS84),
+                sparkles_geometry::georust::Point::new(lon, lat).into(),
+            )
         };
         let limit = |i: usize| -> Result<Option<usize>> {
             let Some(v) = vals.get(i) else {
@@ -1066,7 +1069,7 @@ mod on {
 
     /// area(q) / area(envelope(q)), for points within a polygon.
     fn area_ratio(q: &Geom) -> f64 {
-        use georust::Area;
+        use sparkles_geometry::georust::Area;
         let Some(b) = q.bbox84() else {
             return 0.5;
         };

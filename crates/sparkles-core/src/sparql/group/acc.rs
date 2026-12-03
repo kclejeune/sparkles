@@ -39,7 +39,7 @@ const MAX_ALLOC_BYTES: usize = isize::MAX as usize;
 
 /// Where an aggregate's argument comes from in a batch.
 #[derive(Clone, Copy)]
-pub(crate) enum Arg<'a> {
+pub enum Arg<'a> {
     /// `COUNT(*)`, which counts rows
     Star,
     /// A variable that the input does not bind, unbound in every row
@@ -50,7 +50,7 @@ pub(crate) enum Arg<'a> {
 
 /// A batch of rows for an accumulator to fold, and the whole table it comes from for the
 /// aggregates that read other columns of a row.
-pub(crate) struct Batch<'a> {
+pub struct Batch<'a> {
     pub table: &'a Table,
     pub arg: Arg<'a>,
     /// The rows of each slot, when the batch holds every row of each of its groups
@@ -64,7 +64,7 @@ pub(crate) struct Batch<'a> {
 
 /// The rows of each slot of a batch, in row order: slot `g`'s rows are
 /// `rows[start[g]..start[g + 1]]`.
-pub(crate) struct RowIndex {
+pub struct RowIndex {
     start: Vec<u32>,
     rows: Vec<u32>,
 }
@@ -223,10 +223,7 @@ fn hbmap_insert_growth_with_group(
 }
 
 #[inline]
-pub(crate) fn hbmap_insert_growth<K: Eq + std::hash::Hash, V>(
-    map: &HbMap<K, V>,
-    key_extra: u64,
-) -> u64 {
+pub fn hbmap_insert_growth<K: Eq + std::hash::Hash, V>(map: &HbMap<K, V>, key_extra: u64) -> u64 {
     hbmap_insert_growth_with_group(
         map.len(),
         map.capacity(),
@@ -325,7 +322,7 @@ pub(crate) fn vec_growth<T>(v: &Vec<T>, add: usize) -> u64 {
 }
 
 #[inline]
-pub(crate) fn vec_insert_growth<T>(v: &Vec<T>) -> u64 {
+pub fn vec_insert_growth<T>(v: &Vec<T>) -> u64 {
     vec_growth(v, 1)
 }
 
@@ -431,7 +428,7 @@ pub(crate) fn finish_concat(
 }
 
 #[derive(Default)]
-pub(crate) struct FinishMemory {
+pub struct FinishMemory {
     pub retained: u64,
     pub scratch: u64,
 }
@@ -447,7 +444,7 @@ impl FinishMemory {
 /// How one aggregate folds the rows of its groups. `merge` serves item 1066's parallel
 /// grouping split, and `retract` serves the incremental view operator in
 /// `incr/ops/group.rs`.
-pub(crate) trait Accumulator: Send {
+pub trait Accumulator: Send {
     /// Add `groups` groups with empty state, after those held.
     fn init(&mut self, groups: usize);
 
@@ -587,7 +584,7 @@ pub(crate) trait Accumulator: Send {
 }
 
 /// Construct a retractable accumulator for an incremental view aggregate.
-pub(crate) fn retractable(agg: &Agg, row_width: usize) -> Result<Box<dyn Accumulator>> {
+pub fn retractable(agg: &Agg, row_width: usize) -> Result<Box<dyn Accumulator>> {
     match &agg.func {
         AggregateFunction::Count => {
             if agg.distinct {

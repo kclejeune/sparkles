@@ -108,6 +108,7 @@ impl SortKey {
 
     /// The order of [`order_cmp`] on the two values (ascending).
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn cmp(&self, other: &SortKey) -> Ordering {
         if self.class != other.class {
             return self.class.cmp(&other.class);

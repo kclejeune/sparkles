@@ -11,11 +11,9 @@
 //! geographic CRSs, whatever the literal's own axis order.
 
 pub mod config;
-pub mod crs;
-pub mod types;
-pub mod units;
 mod validate;
-pub mod vocab;
+
+pub use sparkles_geometry::{Fnv, crs, types, units, vocab};
 
 #[cfg(feature = "geo")]
 pub mod aggregates;
@@ -30,8 +28,6 @@ pub mod exec;
 #[cfg(feature = "geo")]
 pub mod functions;
 #[cfg(feature = "geo")]
-pub mod geom;
-#[cfg(feature = "geo")]
 pub mod index;
 #[cfg(feature = "geo")]
 pub mod join;
@@ -41,10 +37,6 @@ pub mod knn;
 pub mod map;
 #[cfg(feature = "geo")]
 pub mod memo;
-#[cfg(feature = "geo")]
-pub mod ops;
-#[cfg(feature = "geo")]
-pub mod parse;
 #[cfg(feature = "geo")]
 pub mod persist;
 #[cfg(feature = "geo")]
@@ -56,16 +48,10 @@ pub mod search;
 #[cfg(feature = "geo")]
 pub mod spatialf;
 #[cfg(feature = "geo")]
-pub(crate) mod tree;
-#[cfg(feature = "geo")]
 pub mod wgs84;
-#[cfg(feature = "geo")]
-pub mod write;
-#[cfg(feature = "geo")]
-pub mod xml;
 
-#[cfg(all(test, feature = "geo"))]
-mod smoke_tests;
+#[cfg(feature = "geo")]
+pub use sparkles_geometry::{geom, georust, ops, parse, tree, write, xml};
 
 /// The per-query geometry memo (nothing to remember without the feature).
 #[cfg(not(feature = "geo"))]
@@ -90,7 +76,7 @@ pub use geom::{Geom, GeomError, GeomType, Layout};
 #[cfg(feature = "geo")]
 pub use index::{GenerationGeo, GeoIndex, GeoView};
 #[cfg(feature = "geo")]
-pub use parse::{parse, parse_limited};
+pub use parse::parse_limited;
 #[cfg(feature = "geo")]
 pub use write::{literal, to_geojson, to_wkt};
 
@@ -123,37 +109,6 @@ pub fn read_config(root: &Path) -> crate::error::Result<Option<GeoConfig>> {
             .map_err(|e| Error::Corrupt(format!("{CONFIG_FILE}: {e}"))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
-    }
-}
-
-/// 64-bit FNV-1a, for configuration hashes and result-cache keys (stable across runs
-/// and builds, unlike `std`'s hasher).
-#[derive(Clone, Copy, Debug)]
-pub struct Fnv(u64);
-
-impl Fnv {
-    pub fn new() -> Fnv {
-        Fnv(0xcbf2_9ce4_8422_2325)
-    }
-    pub fn bytes(&mut self, b: &[u8]) {
-        for &x in b {
-            self.0 ^= u64::from(x);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    /// A length-prefixed field, so `("ab", "c")` and `("a", "bc")` differ.
-    pub fn field(&mut self, b: &[u8]) {
-        self.bytes(&(b.len() as u64).to_le_bytes());
-        self.bytes(b);
-    }
-    pub fn finish(self) -> u64 {
-        self.0
-    }
-}
-
-impl Default for Fnv {
-    fn default() -> Self {
-        Fnv::new()
     }
 }
 

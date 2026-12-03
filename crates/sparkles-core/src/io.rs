@@ -1027,7 +1027,10 @@ const TRIPLES_MIN_CHUNK: usize = if cfg!(test) { 512 } else { PARALLEL_MIN_CHUNK
 /// The functional-style document of a source, read on up to `threads` threads, with the
 /// errors the loader reports for it, and whether its text has `_:`, which every anonymous
 /// individual is written with.
-pub fn read_ofn(src: &Source, threads: usize) -> Result<(sparkles_owl::ofn_read::Document, bool)> {
+pub fn read_ofn(
+    src: &Source,
+    threads: usize,
+) -> Result<(sparkles_ontology::ofn_read::Document, bool)> {
     let bytes = load_bytes(src)?;
     let text = std::str::from_utf8(bytes.as_ref()).map_err(|e| {
         Error::RdfParse(format!(
@@ -1036,7 +1039,7 @@ pub fn read_ofn(src: &Source, threads: usize) -> Result<(sparkles_owl::ofn_read:
         ))
     })?;
     let blank = memchr::memmem::find(text.as_bytes(), b"_:").is_some();
-    let doc = sparkles_owl::ofn_read::parse_parallel(text, threads)
+    let doc = sparkles_ontology::ofn_read::parse_parallel(text, threads)
         .map_err(|e| Error::RdfParse(format!("{}: OWL functional-style syntax, {e}", src.name)))?;
     Ok((doc, blank))
 }
@@ -1162,10 +1165,10 @@ fn parse_ofn(
             src.name
         ))
     })?;
-    let failed = |e: sparkles_owl::ofn_read::ParseError| {
+    let failed = |e: sparkles_ontology::ofn_read::ParseError| {
         Error::RdfParse(format!("{}: OWL functional-style syntax, {e}", src.name))
     };
-    let mut reader = sparkles_owl::ofn_read::Reader::new(text).map_err(failed)?;
+    let mut reader = sparkles_ontology::ofn_read::Reader::new(text).map_err(failed)?;
     let graph = match &src.graph {
         Some(g) => GraphName::NamedNode(g.clone()),
         None => GraphName::DefaultGraph,
@@ -1204,7 +1207,7 @@ fn parse_ofn(
         expansion.add(size)?;
         sink(q, size)
     };
-    let mut w = sparkles_owl::write::Writer::new(&mut fresh);
+    let mut w = sparkles_ontology::write::Writer::new(&mut fresh);
     let header = reader.header().clone();
     let node: NamedOrBlankNode = match &header.iri {
         Some(i) => i.clone().into(),

@@ -23,23 +23,7 @@ fn tick<B: ScratchBudget>(steps: &mut usize, budget: &B) -> Result<(), Error> {
     Ok(())
 }
 
-thread_local! {
-    static SET_INSERT_COMPARISON: Cell<*const ()> = const { Cell::new(std::ptr::null()) };
-}
-
-struct SetInsertScope(*const ());
-
-impl SetInsertScope {
-    fn replace(next: *const ()) -> Self {
-        Self(SET_INSERT_COMPARISON.replace(next))
-    }
-}
-
-impl Drop for SetInsertScope {
-    fn drop(&mut self) {
-        SET_INSERT_COMPARISON.set(self.0);
-    }
-}
+use crate::model::set_insert_hook;
 
 struct SetInsertComparison<'a> {
     budget: ComparisonPoll<'a>,
@@ -103,14 +87,15 @@ copy_set_keys! {
     ObjectPropertyExpression => cmp_ope_polled,
 }
 
-#[inline]
-pub(crate) fn compare_during_set_insert<T: CopySetKey>(a: &T, b: &T) -> Option<Ordering> {
-    let pointer = SET_INSERT_COMPARISON.get();
-    if pointer.is_null() {
-        return None;
-    }
-    Some(compare_set_key(pointer, a, b))
-}
+static SET_INSERT_VTABLE: set_insert_hook::Vtable = set_insert_hook::Vtable {
+    cmp_ce: compare_set_key::<ClassExpression>,
+    cmp_dr: compare_set_key::<DataRange>,
+    cmp_dp: compare_set_key::<DataProperty>,
+    cmp_facet: compare_set_key::<FacetRestriction>,
+    cmp_ind: compare_set_key::<Individual>,
+    cmp_lit: compare_set_key::<Literal>,
+    cmp_ope: compare_set_key::<ObjectPropertyExpression>,
+};
 
 #[cold]
 fn compare_set_key<T: CopySetKey>(pointer: *const (), a: &T, b: &T) -> Ordering {
@@ -148,18 +133,26 @@ pub(super) fn insert_checked<T: CopySetKey, E>(
         budget: ComparisonPoll(&|| {
             // User code may order OWL values during a poll. Suspend this
             // insertion's controller so that ordering uses the normal comparator.
-            let _suspended = SetInsertScope::replace(std::ptr::null());
-            (poll.borrow_mut())().map_err(|err| {
-                error.replace(Some(err));
-                Error::Cancelled
+            set_insert_hook::suspend(|| {
+                (poll.borrow_mut())().map_err(|err| {
+                    error.replace(Some(err));
+                    Error::Cancelled
+                })
             })
         }),
         steps: Cell::new(*steps),
         stopped: Cell::new(false),
     };
-    {
-        let _scope = SetInsertScope::replace(std::ptr::from_ref(&compare).cast());
-        set.insert(value);
+    let entry = set_insert_hook::Entry {
+        ctx: std::ptr::from_ref(&compare).cast(),
+        vtable: &SET_INSERT_VTABLE,
+    };
+    // SAFETY: `compare` outlives `with_entry` and is only accessed on this thread
+    // while `set.insert(value)` runs.
+    unsafe {
+        set_insert_hook::with_entry(&entry, || {
+            set.insert(value);
+        });
     }
     *steps = compare.steps.get();
     error.into_inner().map_or(Ok(()), Err)
@@ -184,8 +177,82 @@ fn checked_set_insert_suspends_polling_for_reentrant_ordering_and_restores_scope
 
     assert!(result.is_err());
     assert!(reentered);
-    assert!(SET_INSERT_COMPARISON.get().is_null());
+    assert!(!set_insert_hook::is_active());
     assert!(set.insert(second));
+    assert_eq!(set.len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn checked_set_insert_restores_outer_hook_after_nested_installation_and_unwind() {
+    let prefix = String::from("urn:") + &"x".repeat(256 * 1024);
+    let first = DataProperty::new(format!("{prefix}a"));
+    let second = DataProperty::new(format!("{prefix}b"));
+    let inner_first = DataProperty::new(format!("{prefix}c"));
+    let inner_second = DataProperty::new(format!("{prefix}d"));
+    let inner_third = DataProperty::new(format!("{prefix}e"));
+    let mut set = BTreeSet::from([first.clone()]);
+    let mut outer_polls = 0usize;
+    let mut inner_normal_polls = 0usize;
+    let mut inner_unwind_polls = 0usize;
+
+    let outcome = insert_checked(&mut set, second.clone(), &mut 0, || -> Result<(), ()> {
+        outer_polls += 1;
+        assert!(
+            !set_insert_hook::is_active(),
+            "outer hook must be suspended inside poll"
+        );
+        if outer_polls == 1 {
+            // Nested checked insertion installs and tears down its own hook cleanly.
+            let mut inner_set = BTreeSet::from([inner_first.clone()]);
+            insert_checked(
+                &mut inner_set,
+                inner_second.clone(),
+                &mut 0,
+                || -> Result<(), ()> {
+                    inner_normal_polls += 1;
+                    assert!(!set_insert_hook::is_active());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(inner_set.len(), 2);
+            assert!(
+                !set_insert_hook::is_active(),
+                "outer suspension must stay intact after nested return"
+            );
+
+            // Nested unwinding checked insertion also restores suspension, letting the
+            // outer hook resume after this poll returns.
+            let mut unwind_set = BTreeSet::from([inner_first.clone()]);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                insert_checked(
+                    &mut unwind_set,
+                    inner_third.clone(),
+                    &mut 0,
+                    || -> Result<(), ()> {
+                        inner_unwind_polls += 1;
+                        panic!("inner poll unwind");
+                    },
+                )
+            }));
+            assert!(unwound.is_err());
+            assert!(
+                !set_insert_hook::is_active(),
+                "outer suspension must stay intact after nested unwind"
+            );
+        }
+        Ok(())
+    });
+
+    assert!(outcome.is_ok());
+    assert!(
+        outer_polls >= 2,
+        "outer hook must resume after nested installation; got {outer_polls} polls"
+    );
+    assert!(inner_normal_polls >= 1);
+    assert_eq!(inner_unwind_polls, 1);
+    assert!(!set_insert_hook::is_active());
     assert_eq!(set.len(), 2);
 }
 

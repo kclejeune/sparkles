@@ -168,7 +168,8 @@ const VALUE_CACHE_BYTES: u64 = 64 << 20;
 /// [`VALUE_CACHE_BYTES`] or an eighth of the memory budget, whichever is smaller, and a
 /// shard that reaches its share of that is cleared and freed. The reservation is kept
 /// until the context drops.
-pub(crate) struct ValueCache {
+#[doc(hidden)]
+pub struct ValueCache {
     /// Made on the first value cached or looked up. Most short queries decode nothing
     /// through the cache and skip the 64 shards' allocation, setup and drop.
     shards: std::sync::OnceLock<Box<[RwLock<ValueShard>]>>,
@@ -204,7 +205,8 @@ impl Default for ValueCache {
 impl ValueCache {
     /// The estimated bytes one cached entry keeps: its slot, counted twice since a map
     /// grows by doubling, and the heap storage of its text.
-    pub(crate) fn entry_bytes(v: &Value) -> u64 {
+    #[doc(hidden)]
+    pub fn entry_bytes(v: &Value) -> u64 {
         fn text(s: &str) -> u64 {
             s.len() as u64 + 16
         }
@@ -1660,10 +1662,15 @@ impl DecodeEnvelope {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 thread_local! {
     /// [`Ctx::check`] calls on this thread (for tests of per-query overhead)
-    pub(crate) static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[doc(hidden)]
+    pub static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// growths of a fast account's grant contribution on this thread
     static FAST_GROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1707,10 +1714,8 @@ impl Ctx {
 
     /// Attach a seed subcontext to its outer query before any charge. It retains
     /// its own ledger/data lifetime and never reuses the outer primary owner id.
-    pub(crate) fn set_memory_parent(
-        &mut self,
-        parent: sparkles_budget::ParentHandle,
-    ) -> Result<()> {
+    #[doc(hidden)]
+    pub fn set_memory_parent(&mut self, parent: sparkles_budget::ParentHandle) -> Result<()> {
         if self.memory.get().is_some()
             || self.fast.live.load(Ordering::Relaxed) != 0
             || self.fast.eager.load(Ordering::Relaxed) != 0
@@ -1749,7 +1754,8 @@ impl Ctx {
 
     /// Set the grant before any charge. The fast account borrows this same reference
     /// on each charge and returns its contribution before dropping it.
-    pub(crate) fn set_grant(&mut self, grant: Option<Arc<PoolGrant>>) {
+    #[doc(hidden)]
+    pub fn set_grant(&mut self, grant: Option<Arc<PoolGrant>>) {
         debug_assert!(
             self.memory.get().is_none()
                 && self.fast.live.load(Ordering::Relaxed) == 0
@@ -2271,7 +2277,7 @@ impl Ctx {
 
     #[inline]
     pub fn check(&self) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         CHECKS.with(|n| n.set(n.get() + 1));
         self.check_memory_failure()?;
         if let Some(preparation) = self
@@ -2579,7 +2585,8 @@ impl Ctx {
     /// Catching and short-circuiting expressions give up when it is true, so a refused
     /// optional evaluation takes no arm that the ordinary evaluation would skip.
     #[inline]
-    pub(crate) fn has_memory_failure(&self) -> bool {
+    #[doc(hidden)]
+    pub fn has_memory_failure(&self) -> bool {
         let failure = &self.memory_failure;
         failure.failed.load(Ordering::Relaxed)
             || (failure.refused_scopes.load(Ordering::Relaxed) != 0 && self.optional_refused())
@@ -4043,7 +4050,8 @@ impl Ctx {
     /// Decode an id into an RDF term, checking live request controls and charging the
     /// owned decoded bytes onto `credit` so output credit stays alive with its owner.
     /// Vocabulary reconstruction scratch is charged separately while the key is rebuilt.
-    pub(crate) fn term_checked_into(&self, id: Id, credit: &Charge<'_>) -> Result<Option<Term>> {
+    #[doc(hidden)]
+    pub fn term_checked_into(&self, id: Id, credit: &Charge<'_>) -> Result<Option<Term>> {
         assert!(
             credit.belongs_to(self),
             "decode credit belongs to its query"
@@ -5578,7 +5586,8 @@ impl Ctx {
     /// Back this context's query-local vocabulary directly with an incremental circuit's
     /// [`Terms`](crate::incr::terms::Terms) so `Tag::Local` ids resolve and intern on
     /// demand without copying historical keys.
-    pub(crate) fn swap_circuit_terms(
+    #[doc(hidden)]
+    pub fn swap_circuit_terms(
         &self,
         terms: crate::incr::terms::Terms,
     ) -> crate::incr::terms::Terms {
@@ -5594,7 +5603,8 @@ impl Ctx {
 
     /// Take back the [`Terms`](crate::incr::terms::Terms) previously attached with
     /// [`Ctx::swap_circuit_terms`], restoring an empty owned vocabulary.
-    pub(crate) fn take_circuit_terms(&self) -> crate::incr::terms::Terms {
+    #[doc(hidden)]
+    pub fn take_circuit_terms(&self) -> crate::incr::terms::Terms {
         let mut guard = self.local.write();
         let prev = match std::mem::take(&mut *guard) {
             LocalVocab::Circuit(terms) => terms,
@@ -5604,8 +5614,9 @@ impl Ctx {
         prev
     }
 
-    #[cfg(test)]
-    pub(crate) fn circuit_terms_backing_ptrs(&self) -> Option<(usize, Option<usize>)> {
+    #[cfg(any(test, feature = "failpoints"))]
+    #[doc(hidden)]
+    pub fn circuit_terms_backing_ptrs(&self) -> Option<(usize, Option<usize>)> {
         match &*self.local.read() {
             LocalVocab::Circuit(terms) => Some(terms.backing_ptrs()),
             LocalVocab::Owned(_) => None,
@@ -8506,7 +8517,7 @@ mod charge_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 thread_local! {
     /// The clock of the queries that start on this thread, for tests that evaluate one
     /// snapshot at two times.
@@ -8515,8 +8526,9 @@ thread_local! {
 }
 
 /// Run `f` with the queries that start on this thread reading `now` as their clock.
-#[cfg(test)]
-pub(crate) fn at_test_clock<R>(now: oxsdatatypes::DateTime, f: impl FnOnce() -> R) -> R {
+#[cfg(any(test, feature = "failpoints"))]
+#[doc(hidden)]
+pub fn at_test_clock<R>(now: oxsdatatypes::DateTime, f: impl FnOnce() -> R) -> R {
     let before = TEST_NOW.with(|c| c.replace(Some(now)));
     let out = f();
     TEST_NOW.with(|c| c.set(before));
@@ -8526,7 +8538,7 @@ pub(crate) fn at_test_clock<R>(now: oxsdatatypes::DateTime, f: impl FnOnce() -> 
 /// A query's clock before its first `NOW()`: unset, except under [`at_test_clock`].
 fn initial_now() -> std::sync::OnceLock<oxsdatatypes::DateTime> {
     let now = std::sync::OnceLock::new();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     if let Some(t) = TEST_NOW.with(std::cell::Cell::get) {
         let _ = now.set(t);
     }

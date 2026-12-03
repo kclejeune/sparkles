@@ -50,7 +50,7 @@ use crate::graph::Triple;
 use crate::terms::Terms;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::Id;
-use sparkles_core::incr::footprint::Resolved as FootprintResolved;
+use sparkles_incremental::footprint::Resolved as FootprintResolved;
 use std::collections::VecDeque;
 use std::sync::{
     Arc,

@@ -293,7 +293,7 @@ mod betweenness_weight_domain {
             },
         );
         assert!(
-            matches!(&result,Err(Error::Invalid(message)) if message.contains(DOMAIN)),
+            matches!(&result,Err(sparkles_core::Error::Invalid(message)) if message.contains(DOMAIN)),
             "SERVICE must refuse without score rows; error={:?}",
             result.err()
         );
@@ -363,9 +363,9 @@ mod betweenness_weight_domain {
             },
         );
         let expected = match value {
-            "1e100" => matches!(&result, Err(Error::Invalid(message))
+            "1e100" => matches!(&result, Err(sparkles_core::Error::Invalid(message))
                 if message == "algo: an edge weight is not finite as f32"),
-            "1e-100" => matches!(&result, Err(Error::Invalid(message))
+            "1e-100" => matches!(&result, Err(sparkles_core::Error::Invalid(message))
                 if message.contains(DOMAIN)),
             _ => panic!("unexpected storage-refusal fixture: {value}"),
         };
@@ -729,7 +729,7 @@ mod betweenness_weight_domain {
                 for _ in 0..2 {
                     let result = query(s.snapshot(), &q, &Default::default());
                     assert!(
-                        matches!(&result,Err(Error::Invalid(m)) if m.contains(NUMERICAL)),
+                        matches!(&result,Err(sparkles_core::Error::Invalid(m)) if m.contains(NUMERICAL)),
                         "no rows/stats success: {:?}",
                         result.err()
                     );
@@ -747,7 +747,7 @@ mod betweenness_weight_domain {
                 );
                 let result = query(data.snapshot(), &q, &Default::default());
                 assert!(
-                    matches!(&result,Err(Error::Invalid(m)) if m.contains(NUMERICAL)),
+                    matches!(&result,Err(sparkles_core::Error::Invalid(m)) if m.contains(NUMERICAL)),
                     "{:?}",
                     result.err()
                 );
@@ -778,7 +778,7 @@ mod betweenness_weight_domain {
             for _ in 0..2 {
                 let result = query(s.snapshot(), &q, &Default::default());
                 assert!(
-                    matches!(&result,Err(Error::Invalid(m)) if m.contains(NUMERICAL)),
+                    matches!(&result,Err(sparkles_core::Error::Invalid(m)) if m.contains(NUMERICAL)),
                     "{:?}",
                     result.err()
                 );
@@ -818,7 +818,7 @@ mod betweenness_weight_domain {
                 &sparkles_core::task::Control::none(),
             );
             assert!(
-                matches!(&result,Err(Error::Invalid(m)) if m.contains(NUMERICAL)),
+                matches!(&result,Err(sparkles_core::Error::Invalid(m)) if m.contains(NUMERICAL)),
                 "{result:?}"
             );
             assert_eq!(s.head_commit().seq, before);

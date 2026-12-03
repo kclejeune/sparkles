@@ -5,7 +5,7 @@
 //! This module defines one typed surface covering:
 //! - **Derivation state and epoch identity** ([`DerivationEpoch`], [`ProgramIdentity`],
 //!   [`DerivationStateId`], [`DerivationFreshness`]) backed by F13's shared
-//!   [`Footprint`](sparkles_core::incr::footprint::Footprint).
+//!   [`Footprint`](sparkles_incremental::footprint::Footprint).
 //! - **Delta and edit input** ([`DeltaSource`], [`TermTripleDelta`], [`IdTripleDelta`],
 //!   [`DeltaSummary`], and signed Z-set emission).
 //! - **Incremental maintenance vs. bounded full-recomputation fallback**
@@ -34,13 +34,13 @@ use crate::{
 };
 use oxrdf::{BlankNode, GraphName, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
 use sparkles_core::id::{Id, Tag};
-use sparkles_core::incr::DeltaSet;
-use sparkles_core::incr::fixpoint::{FactStore, FixedPoint};
-use sparkles_core::incr::footprint::{Entry as FootprintEntry, FGraph, Footprint};
-use sparkles_core::incr::prov::Provenance;
 use sparkles_core::index::Perm;
 use sparkles_core::store::{Chunk, Snapshot, Store, StoreOptions, TermKind, WriteTxn};
 use sparkles_core::task::Control;
+use sparkles_incremental::DeltaSet;
+use sparkles_incremental::fixpoint::{FactStore, FixedPoint};
+use sparkles_incremental::footprint::{Entry as FootprintEntry, FGraph, Footprint};
+use sparkles_incremental::prov::Provenance;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::mem::size_of;

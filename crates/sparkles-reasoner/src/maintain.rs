@@ -64,7 +64,7 @@ pub struct FactWitnesses {
     pub commit: u64,
     /// the minimal kept witnesses, smallest first, and whether others may exist
     /// (`truncated`). `count` is the number of kept witnesses.
-    pub annotation: sparkles_core::incr::Annotation,
+    pub annotation: sparkles_incremental::Annotation,
 }
 
 impl Default for Cache {
@@ -183,7 +183,7 @@ impl Cache {
     /// RDF triples, are left out.
     pub fn witness_dependents(
         &self,
-        key: &sparkles_core::incr::FactKey,
+        key: &sparkles_incremental::FactKey,
     ) -> Option<(u64, Vec<oxrdf::Triple>)> {
         let slot = self.kept.lock();
         let k = slot.kept.as_ref()?;

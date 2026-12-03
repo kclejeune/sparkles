@@ -1,4 +1,4 @@
-//! The constraints layer of a schema report ([`sparkles_core::schema::constraints`]) from
+//! The constraints layer of a schema report ([`sparkles_schema::constraints`]) from
 //! the schema of a ShEx write-time guard.
 //!
 //! A class gets the shapes that the guard's shape map selects with `{FOCUS rdf:type C}`.
@@ -19,7 +19,7 @@ use crate::ir::{Dir, Ir, PairKind, Se, SeId, ShapeId, ShapeIr, Te, TeId};
 use oxrdf::{Literal, NamedNode, Term};
 use rustc_hash::FxHashSet;
 use sparkles_core::guard::GuardMode;
-use sparkles_core::schema::constraints::{
+use sparkles_schema::constraints::{
     ClassConstraints, ConstraintSource, Enforcement, PropertyConstraint, SourceKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
