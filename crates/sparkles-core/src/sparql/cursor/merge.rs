@@ -897,17 +897,17 @@ impl Merge {
                     // interleaved keys make the outcome unpredictable. MINUS / anti-join
                     // writes the 1-byte mask directly without an intermediate lower-bound
                     // buffer.
-                    let (keep, next_ri) = if keep_matched {
-                        let _scratch = ctx.charge((end - li) as u64 * 5 + 64)?;
+                    let (keep, next_ri, _scratch) = if keep_matched {
+                        let scratch = ctx.charge((end - li) as u64 * 5 + 64)?;
                         let first = kernel::bounds(ctx, &lk[li..end], &rk[ri..])?;
                         let keep = kernel::filter(&lk[li..end], &rk[ri..], &first, true);
                         let next_ri = first[first.len() - 1] as usize;
-                        (keep, next_ri)
+                        (keep, next_ri, scratch)
                     } else {
-                        let _scratch = ctx.charge((end - li) as u64 + 64)?;
+                        let scratch = ctx.charge((end - li) as u64 + 64)?;
                         let keep = kernel::anti_keep(ctx, &lk[li..end], &rk[ri..])?;
                         let next_ri = rk[ri..].partition_point(|k| *k < lk[end - 1]);
-                        (keep, next_ri)
+                        (keep, next_ri, scratch)
                     };
                     let n = keep.iter().filter(|&&k| k).count();
                     if let Some(out) = out.as_deref_mut() {
@@ -4606,5 +4606,38 @@ mod tests {
         let node = values(vec![0, 1], &[vec![2, 0], vec![1, 0]]);
         let mut op = Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
         let _ = op.next(&ctx, &CursorOptions::default(), 4096);
+    }
+
+    #[test]
+    fn streaming_merge_filter_holds_scratch_charge_through_compaction() {
+        let left_rows: Vec<Vec<i64>> = (0..2048i64).map(|k| vec![k, k * 10]).collect();
+        let right_rows: Vec<Vec<i64>> = (0..2048i64).step_by(2).map(|k| vec![k]).collect();
+        for (kind, min_scratch) in [
+            (Kind::HalfJoin { anti: false }, 2048u64 * 5 + 64),
+            (Kind::Minus, 2048u64 + 64),
+        ] {
+            let ctx = context(1 << 20);
+            let mut node = join(values(vec![0, 1], &left_rows), values(vec![0], &right_rows));
+            node.kind = kind;
+            let mut op =
+                Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+            assert!(matches!(op.state, super::super::State::Merge(_)));
+            let opts = CursorOptions {
+                batch_rows: 2048,
+                ..Default::default()
+            };
+            let batch = op.next(&ctx, &opts, 2048).unwrap().unwrap();
+            assert_eq!(batch.table.len, 1024);
+            // Peak memory during next() must include both the output batch charge and the
+            // filter scratch charge held across compaction, and drop below peak once freed.
+            assert!(
+                ctx.mem_peak() >= batch.charge.bytes() + min_scratch,
+                "peak {} < output {} + scratch {min_scratch}",
+                ctx.mem_peak(),
+                batch.charge.bytes()
+            );
+            drop(batch);
+            drop(op);
+        }
     }
 }

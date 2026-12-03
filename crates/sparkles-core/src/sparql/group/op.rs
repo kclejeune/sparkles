@@ -962,6 +962,7 @@ fn whole_inner(
                 ))?,
             };
             for col in &mut out.cols {
+                col.reserve_exact(1);
                 col.push(count);
             }
         }

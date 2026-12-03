@@ -8701,10 +8701,22 @@ fn order_by_rows(
     // Fast path for a single inline-integer variable key (such as grouped counts): sort
     // directly on unpacked 60-bit signed integers without allocating `Option<Value>` keys
     // or invoking Rayon on small tables.
-    if let [(Expr::Var(v), asc)] = keys
+    let single_inline_int = if let [(Expr::Var(v), asc)] = keys
         && let Some(c) = t.vars.iter().rposition(|var| var == v)
-        && t.cols[c].iter().all(|id| id.tag() == crate::id::Tag::Int)
     {
+        let mut all_int = true;
+        for chunk in t.cols[c].chunks(4096) {
+            ctx.check()?;
+            if !chunk.iter().all(|id| id.tag() == crate::id::Tag::Int) {
+                all_int = false;
+                break;
+            }
+        }
+        all_int.then_some((c, *asc))
+    } else {
+        None
+    };
+    if let Some((c, asc)) = single_inline_int {
         ctx.check()?;
         if matches!(limit, Some(0)) {
             return Ok(Table::new(t.vars));
@@ -8719,7 +8731,6 @@ fn order_by_rows(
                 .saturating_add(256),
         )?;
         let col = &t.cols[c];
-        let asc = *asc;
         let cmp = |&a: &usize, &b: &usize| {
             let o = col[a].as_i64().cmp(&col[b].as_i64());
             let o = if asc { o } else { o.reverse() };
@@ -19359,5 +19370,65 @@ mod map_batch_tests {
         let asc_undef = order_by_rows(&ctx, t, &[(Expr::Var(c), true)], None, &mut report).unwrap();
         assert!(asc_undef.cols[1][0].is_undef());
         assert_eq!(asc_undef.cols[1][1].as_i64(), -100);
+    }
+
+    #[test]
+    fn order_by_rows_inline_int_probe_polls_cancellation() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let c = ctx.var("c");
+        let mut t = Table::new(vec![c]);
+        for i in 0..10_000i64 {
+            t.push_row(&[Id::from_i64(i).unwrap()]);
+        }
+        ctx.cancel.store(true, Ordering::Relaxed);
+        let mut report = ExprReport::default();
+        let res = order_by_rows(&ctx, t.clone(), &[(Expr::Var(c), true)], None, &mut report);
+        assert!(matches!(res, Err(crate::Error::Cancelled)));
+
+        // Also check cancellation when a non-integer appears after a large integer prefix.
+        t.push_row(&[Id::UNDEF]);
+        let res = order_by_rows(&ctx, t, &[(Expr::Var(c), true)], None, &mut report);
+        assert!(matches!(res, Err(crate::Error::Cancelled)));
+    }
+
+    #[test]
+    fn ungrouped_count_star_bypass_reserves_exact_capacity_one() {
+        use crate::sparql::plan::Agg;
+        use spargebra::algebra::AggregateFunction;
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let x = ctx.var("x");
+        let mut t = Table::new(vec![x]);
+        for i in 0..5i64 {
+            t.push_row(&[Id::from_i64(i).unwrap()]);
+        }
+        let aggs: Vec<(VarId, Agg)> = (0..8)
+            .map(|i| {
+                (
+                    ctx.var(&format!("c{i}")),
+                    Agg {
+                        func: AggregateFunction::Count,
+                        expr: None,
+                        distinct: false,
+                        fold: None,
+                        registered: None,
+                    },
+                )
+            })
+            .collect();
+        let mut report = ExprReport::default();
+        let out = crate::sparql::group::op::whole(&ctx, &t, &[], &aggs, false, true, &mut report)
+            .unwrap();
+        assert_eq!(out.len, 1);
+        assert_eq!(out.cols.len(), 8);
+        for col in &out.cols {
+            assert_eq!(
+                col.capacity(),
+                1,
+                "expected exact capacity 1 per COUNT(*) column"
+            );
+            assert_eq!(col[0].as_i64(), 5);
+        }
     }
 }
