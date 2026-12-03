@@ -213,16 +213,16 @@ def judge_consistency(out, report, ref):
         out["outcome"] = "sound" if incomplete else "equal"
 
 
-def judge_realization(out, report, ref, real_path, strict=False):
+def judge_realization(out, report, ref, real_path, strict=False, ref_report=None):
     dl = _load_dl_oracle()
     try:
-        want_c, want_inds, want_types = dl.read_realization(ref)
+        want_c, want_inds, want_types = dl.read_realization(ref, report=ref_report)
     except (OSError, ValueError) as exc:
         out["outcome"] = "no-reference"
         out["why"] = f"invalid reference realization: {exc}"
         return
     try:
-        have_c, have_inds, have_types = dl.read_realization(real_path)
+        have_c, have_inds, have_types = dl.read_realization(real_path, report=report)
     except (OSError, ValueError) as exc:
         out["outcome"] = "failed"
         out["why"] = f"invalid realization output: {exc}"
@@ -370,6 +370,7 @@ def main(argv=None):
         print(json.dumps(out))
         return 0
     out["reference"] = "hermit" if ref == a.hermit else "konclude"
+    ref_report = a.hermit_report if ref == a.hermit else a.konclude_report
     if a.task == "consistency":
         judge_consistency(out, report, ref)
     elif a.task == "realization":
@@ -381,7 +382,7 @@ def main(argv=None):
             out["outcome"] = "failed"
             out["why"] = "empty realization output requires explicit consistent=true and individuals=0 in report"
         else:
-            judge_realization(out, report, ref, real_path, strict=a.strict)
+            judge_realization(out, report, ref, real_path, strict=a.strict, ref_report=ref_report)
     else:
         tax_path = a.taxonomy or a.output
         want = Closure(reference(ref))

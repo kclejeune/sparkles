@@ -2,7 +2,7 @@
 """Compare OWL 2 DL consistency and realization answers between two reasoners (item 792).
 
     dl-oracle.py consistency REFERENCE OTHER
-    dl-oracle.py realization [--strict] REFERENCE OTHER
+    dl-oracle.py realization [--strict] [--ref-report FILE] [--other-report FILE] REFERENCE OTHER
 
 For `consistency`, each input may be a JSON report carrying `"consistency"` or
 `"consistent"`, a plain text file containing `consistent`/`inconsistent`/`true`/`false`,
@@ -14,14 +14,18 @@ For `realization`, each input may be a canonical functional-style reference file
 file (`INCONSISTENT`, `IND <I>`, `TYPE <I> <C>`). Both are reduced to their consistency
 verdict, named individual set, and `(individual, class)` type closure (with `owl:Thing`
 always implied for every named individual in a consistent ontology). Comparisons check
-common named individuals, and `--strict` requires identical named individual sets.
+common named individuals, and `--strict` requires identical named individual sets. Blank or
+0-byte realization inputs require matching `--ref-report` / `--other-report` producer JSON
+reports confirming `"consistent": true` and integer `"individuals": 0`.
 
 The answer is one JSON object on standard output, and the exit status is 0 when the two
 answers agree and 1 when they differ.
 """
 
 import argparse
+import ipaddress
 import json
+import os
 import re
 import sys
 
@@ -42,13 +46,71 @@ DECL_KINDS = (
     "AnnotationProperty",
     "Datatype",
 )
-FULL_IRI_RE = re.compile(r"^<([^<>\s]+)>$")
-TERM_RE = re.compile(r"^(?:<([^<>\s]+)>|([A-Za-z][\w.-]*)?:([\w.-]*))$")
-PREFIX_BODY_RE = re.compile(r"^([\w.-]*):=<([^<>\s]+)>$")
+ASCII_WS = " \t\r\n"
+ASCII_WS_RE = re.compile(r"[ \t\r\n]+")
+FULL_IRI_RE = re.compile(r"^<([^<>\x00-\x20]+)>$")
+TERM_RE = re.compile(r"^(?:<([^<>\x00-\x20]+)>|([A-Za-z][\w.-]*)?:([\w.-]*))$")
+PREFIX_BODY_RE = re.compile(r"^([\w.-]*):=<([^<>\x00-\x20]+)>$")
 SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
-IP_LITERAL_HOSTPORT_RE = re.compile(r"^\[([A-Za-z0-9:._~!$&'()*+,;=-]+)\](?::([0-9]*))?$")
+IPV_FUTURE_RE = re.compile(r"^[vV][0-9A-Fa-f]+\.[A-Za-z0-9._~!$&'()*+,;=:-]+$")
 HEX_DIGITS = set("0123456789abcdefABCDEF")
 FORBIDDEN_IRI_ASCII = set('<>"{}|\\^`')
+
+
+def _is_ascii_digits(text):
+    return all("0" <= ch <= "9" for ch in text)
+
+
+def _is_valid_ip_literal(literal):
+    """Validate the body inside `[...]` against RFC 3987 §2.2 (IPv6address / IPvFuture)."""
+    if not literal or not literal.isascii():
+        return False
+    if IPV_FUTURE_RE.fullmatch(literal):
+        return True
+    if "%" in literal:
+        return False
+    try:
+        ipaddress.IPv6Address(literal)
+        return True
+    except ValueError:
+        return False
+
+
+def _split_ascii_ws(text):
+    return [tok for tok in ASCII_WS_RE.split(text) if tok]
+
+
+def _scan_terms(body):
+    """Split functional-syntax terms on ASCII whitespace outside `<...>` IRIs."""
+    tokens = []
+    i = 0
+    n = len(body)
+    while i < n:
+        while i < n and body[i] in ASCII_WS:
+            i += 1
+        if i >= n:
+            break
+        if body[i] == "<":
+            start = i
+            i += 1
+            while i < n and body[i] != ">":
+                if body[i] == "<":
+                    raise ValueError(f"nested '<' in IRI term in {body!r}")
+                i += 1
+            if i >= n:
+                raise ValueError(f"unterminated '<' in IRI term in {body!r}")
+            i += 1
+            if i < n and body[i] not in ASCII_WS:
+                raise ValueError(f"unexpected characters after '>' in {body!r}")
+            tokens.append(body[start:i])
+        else:
+            start = i
+            while i < n and body[i] not in ASCII_WS:
+                if body[i] in "<>":
+                    raise ValueError(f"unexpected {body[i]!r} in term in {body!r}")
+                i += 1
+            tokens.append(body[start:i])
+    return tokens
 
 
 def _is_ucschar(cp):
@@ -134,12 +196,23 @@ def validate_iri(iri):
         else:
             hostport = authority
         if hostport.startswith("["):
-            if not IP_LITERAL_HOSTPORT_RE.fullmatch(hostport):
+            close = hostport.find("]")
+            if close < 0:
+                raise ValueError(f"invalid IP-literal host in IRI {iri!r}")
+            ip_literal = hostport[1:close]
+            tail = hostport[close + 1 :]
+            if tail:
+                if not tail.startswith(":"):
+                    raise ValueError(f"invalid IP-literal host/port in IRI {iri!r}")
+                port = tail[1:]
+                if not _is_ascii_digits(port):
+                    raise ValueError(f"invalid port in IRI {iri!r}")
+            if not _is_valid_ip_literal(ip_literal):
                 raise ValueError(f"invalid IP-literal host in IRI {iri!r}")
         else:
             if ":" in hostport:
                 host, port = hostport.rsplit(":", 1)
-                if ":" in host or (port and not port.isdigit()):
+                if ":" in host or not _is_ascii_digits(port):
                     raise ValueError(f"invalid host/port in IRI {iri!r}")
             else:
                 host = hostport
@@ -160,7 +233,7 @@ def _parse_prefix(line):
     inner = _parse_wrapped(line, "Prefix")
     if inner is None:
         return None
-    m = PREFIX_BODY_RE.fullmatch(inner.strip())
+    m = PREFIX_BODY_RE.fullmatch(inner.strip(ASCII_WS))
     if not m:
         return None
     return m.group(1), m.group(2)
@@ -176,10 +249,13 @@ def _bind_prefix(prefixes, name, iri, path):
 def _parse_ontology_open(line):
     if not line.startswith("Ontology("):
         return None
-    rest = line[len("Ontology(") :].strip()
+    rest = line[len("Ontology(") :].strip(ASCII_WS)
     if not rest:
         return []
-    tokens = rest.split()
+    try:
+        tokens = _scan_terms(rest)
+    except ValueError:
+        return None
     if len(tokens) > 2:
         return None
     iris = []
@@ -195,7 +271,7 @@ def _parse_declaration(line):
     inner = _parse_wrapped(line, "Declaration")
     if inner is None:
         return None
-    inner = inner.strip()
+    inner = inner.strip(ASCII_WS)
     for kind in DECL_KINDS:
         body = _parse_wrapped(inner, kind)
         if body is not None:
@@ -204,7 +280,7 @@ def _parse_declaration(line):
 
 
 def expand_terms(body, prefixes):
-    tokens = body.split()
+    tokens = _scan_terms(body)
     if not tokens:
         raise ValueError(f"empty IRI term list in {body!r}")
     out = []
@@ -225,9 +301,11 @@ def expand_terms(body, prefixes):
 def read_consistency(path):
     """Read a consistency verdict ('consistent', 'inconsistent', or 'unknown') from path."""
     with open(path, encoding="utf-8", errors="replace") as f:
-        text = f.read().strip()
-    if not text:
+        raw_lines = [ln.strip(ASCII_WS) for ln in f]
+    nonempty_lines = [ln for ln in raw_lines if ln]
+    if not nonempty_lines:
         raise ValueError(f"empty consistency file: {path}")
+    text = "\n".join(nonempty_lines)
     low = text.lower()
     if low in ("true", "consistent"):
         return "consistent"
@@ -235,9 +313,9 @@ def read_consistency(path):
         return "inconsistent"
     if low == "unknown":
         return "unknown"
-    if text.startswith("{"):
+    if nonempty_lines[0].startswith("{"):
         # Support JSON or JSONL (taking the last JSON line, like el_classify/konclude logs)
-        last = [ln.strip() for ln in text.splitlines() if ln.strip()][-1]
+        last = nonempty_lines[-1]
         obj = json.loads(last)
         if "consistency" in obj and obj["consistency"] in ("consistent", "inconsistent", "unknown"):
             return obj["consistency"]
@@ -249,10 +327,7 @@ def read_consistency(path):
     recognized = 0
     inconsistent = False
     open_ontology = False
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
+    for line in nonempty_lines:
         if line == "INCONSISTENT":
             inconsistent = True
             recognized += 1
@@ -310,26 +385,26 @@ def read_consistency(path):
             recognized += 1
             continue
         if line.startswith("EQ "):
-            ts = set(line.split()[1:])
+            ts = set(_split_ascii_ws(line)[1:])
             if not ts:
                 raise ValueError(f"malformed EQ line in {path}: {line!r}")
             if THING in ts and NOTHING in ts:
                 inconsistent = True
             recognized += 1
         elif line.startswith("SUB "):
-            parts = line.split()
+            parts = _split_ascii_ws(line)
             if len(parts) != 3:
                 raise ValueError(f"malformed SUB line in {path}: {line!r}")
             if parts[1] == THING and parts[2] == NOTHING:
                 inconsistent = True
             recognized += 1
         elif line.startswith("IND "):
-            parts = line.split()
+            parts = _split_ascii_ws(line)
             if len(parts) != 2:
                 raise ValueError(f"malformed IND line in {path}: {line!r}")
             recognized += 1
         elif line.startswith("TYPE "):
-            parts = line.split()
+            parts = _split_ascii_ws(line)
             if len(parts) != 3:
                 raise ValueError(f"malformed TYPE line in {path}: {line!r}")
             if parts[2] == NOTHING:
@@ -344,14 +419,61 @@ def read_consistency(path):
     return "inconsistent" if inconsistent else "consistent"
 
 
-def read_realization(path):
+def report_confirms_empty_realization(report):
+    """Return True iff `report` explicitly confirms `consistent is True` (without an
+    inconsistent/unknown consistency status) and integer `individuals == 0`."""
+    if not isinstance(report, dict):
+        return False
+    if report.get("consistent") is not True:
+        return False
+    if "consistency" in report and report.get("consistency") != "consistent":
+        return False
+    inds = report.get("individuals")
+    return type(inds) is int and inds == 0
+
+
+def _load_report(report):
+    if report is None:
+        return None
+    if isinstance(report, dict):
+        return report
+    if isinstance(report, (str, os.PathLike)):
+        path = os.fspath(report)
+        if not path:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+        if not lines:
+            return None
+        return json.loads(lines[-1])
+    return None
+
+
+def _require_empty_realization_evidence(path, report):
+    if report is None or (isinstance(report, (str, os.PathLike)) and not os.fspath(report)):
+        raise ValueError(
+            f"blank realization file {path} requires explicit producer report "
+            "confirming consistent=true and individuals=0"
+        )
+    rep_obj = _load_report(report)
+    if not report_confirms_empty_realization(rep_obj):
+        raise ValueError(
+            f"producer report does not confirm consistent=true and integer individuals=0 "
+            f"for blank realization file {path}"
+        )
+
+
+def read_realization(path, report=None):
     """Read a realization file (reference OFN or el_classify format).
 
     Returns `(consistent: bool, individuals: set[str], types: dict[str, set[str]])`.
+    Blank or 0-byte realization files require an explicit producer `report` (dict or
+    JSON/JSONL path) confirming `consistent is True` and exact integer `individuals == 0`.
     """
     with open(path, encoding="utf-8", errors="replace") as f:
-        lines = [ln.strip() for ln in f if ln.strip()]
+        lines = [ln.strip(ASCII_WS) for ln in f if ln.strip(ASCII_WS)]
     if not lines:
+        _require_empty_realization_evidence(path, report)
         return True, set(), {}
     if lines[0] == "INCONSISTENT" or lines[0].startswith(("IND ", "TYPE ")):
         return _read_ours_realization(lines, path)
@@ -366,7 +488,7 @@ def _read_ours_realization(lines, path="<realization>"):
         if line == "INCONSISTENT":
             consistent = False
             continue
-        parts = line.split()
+        parts = _split_ascii_ws(line)
         if parts[0] == "IND" and len(parts) == 2:
             inds.add(parts[1])
             types.setdefault(parts[1], set())
@@ -467,9 +589,9 @@ def compare_consistency(ref_path, other_path):
     }
 
 
-def compare_realization(ref_path, other_path, strict=False):
-    ref_c, ref_inds, ref_types = read_realization(ref_path)
-    our_c, our_inds, our_types = read_realization(other_path)
+def compare_realization(ref_path, other_path, strict=False, ref_report=None, other_report=None):
+    ref_c, ref_inds, ref_types = read_realization(ref_path, report=ref_report)
+    our_c, our_inds, our_types = read_realization(other_path, report=other_report)
     common = sorted(ref_inds & our_inds)
     only_ref = sorted(ref_inds - our_inds)
     only_ours = sorted(our_inds - ref_inds)
@@ -529,6 +651,14 @@ def build_parser():
     c.add_argument("other")
     r = sub.add_parser("realization")
     r.add_argument("--strict", action="store_true")
+    r.add_argument(
+        "--ref-report",
+        help="Producer JSON/JSONL report corroborating a blank reference realization",
+    )
+    r.add_argument(
+        "--other-report",
+        help="Producer JSON/JSONL report corroborating a blank other realization",
+    )
     r.add_argument("reference")
     r.add_argument("other")
     return ap
@@ -541,7 +671,13 @@ def main(argv=None):
         if args.task == "consistency":
             report = compare_consistency(args.reference, args.other)
         else:
-            report = compare_realization(args.reference, args.other, strict=args.strict)
+            report = compare_realization(
+                args.reference,
+                args.other,
+                strict=args.strict,
+                ref_report=args.ref_report,
+                other_report=args.other_report,
+            )
     except (OSError, ValueError) as exc:
         print(f"dl-oracle error: {exc}", file=sys.stderr)
         return 2

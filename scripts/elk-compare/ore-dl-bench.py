@@ -250,8 +250,8 @@ def _finalize_konclude_round(
         konclude_mod.check_konclude_log(log_text)
     except ValueError as exc:
         return _fail(f"Konclude failed to load ontology: {exc}")
-    if not raw_file or not os.path.isfile(raw_file) or os.path.getsize(raw_file) == 0:
-        return _fail(f"Konclude did not write a fresh raw output file: {raw_file}")
+    if not konclude_mod.is_non_blank_file(raw_file):
+        return _fail(f"Konclude did not write a fresh non-blank raw output file: {raw_file}")
 
     parse_ms = konclude_mod.log_ms(log_text, r"[Oo]ntology parsed in (\d+(?:\.\d+)?) ms")
     total_ms = konclude_mod.log_ms(log_text, r"Total processing time: (\d+(?:\.\d+)?) ms")
@@ -750,7 +750,13 @@ def judge_run(out_dir, task, hermit_dir=None, strict=False, out_path=None):
                 kj = {"outcome": "failed", "why": str(exc)}
         else:
             try:
-                kj = dl_oracle.compare_realization(h_ref, k_ref, strict=strict)
+                kj = dl_oracle.compare_realization(
+                    h_ref,
+                    k_ref,
+                    strict=strict,
+                    ref_report=h_json_path if (h_json_path and os.path.isfile(h_json_path)) else None,
+                    other_report=k_json_path if os.path.isfile(k_json_path) else None,
+                )
                 if kj["agree"]:
                     if kj.get("exactSignature"):
                         kj["signatureAgreement"] = "exact"

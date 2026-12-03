@@ -69,9 +69,16 @@ class CliParsingTests(unittest.TestCase):
         ap = DL_ORACLE.build_parser()
         c = ap.parse_args(["consistency", "ref.txt", "other.txt"])
         self.assertEqual(c.task, "consistency")
-        r = ap.parse_args(["realization", "--strict", "ref.ofn", "ours.real"])
+        r = ap.parse_args([
+            "realization", "--strict",
+            "--ref-report", "ref.json",
+            "--other-report", "other.json",
+            "ref.ofn", "ours.real",
+        ])
         self.assertEqual(r.task, "realization")
         self.assertTrue(r.strict)
+        self.assertEqual(r.ref_report, "ref.json")
+        self.assertEqual(r.other_report, "other.json")
 
     def test_ore_dl_bench_parser_and_command_builders(self):
         ap = BENCH.build_parser()
@@ -1860,6 +1867,258 @@ print(json.dumps({{"task": "consistency", "complete": True, "outside": 0, "rules
                 self.assertIsNone(by_name[name]["sparklesOutcome"])
             md = BENCH.format_markdown(rows, "consistency")
             self.assertIn("| `horn` | 1 | 2 | 0 | 0 | 0 | 0 | 0 | 2 | – | – | 0 | 0 |", md)
+
+    def test_dl_oracle_authority_ip_literal_port_and_unicode_ucschar_tokenization(self):
+        """R4 P2-1: Strictly validate IP-literal hosts and ASCII ports per RFC 3987 §2.2,
+        and preserve enclosed IRIs containing legal ucschar characters like U+00A0."""
+        with tempfile.TemporaryDirectory() as d:
+            # 1. Invalid authorities: malformed IP-literal and non-ASCII port digits
+            for idx, bad_iri in enumerate([
+                "http://[garbage]/C",
+                "http://[fe80::1%eth0]/C",
+                "http://[v1.]/C",
+                "http://[v.abc]/C",
+                "http://[vG.abc]/C",
+                "http://[]/C",
+                "http://[::1]extra/C",
+                "http://example.org:\u00b2/C",
+                "http://example.org:\u0660/C",
+                "http://[::1]:\u00b2/C",
+            ]):
+                bad_file = Path(d) / f"bad_auth_{idx}.ofn"
+                bad_file.write_text(f"ClassAssertion(<{bad_iri}> <urn:i>)\n", encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"{bad_iri!r} must fail read_consistency"):
+                    DL_ORACLE.read_consistency(str(bad_file))
+                with self.assertRaises(ValueError, msg=f"{bad_iri!r} must fail read_realization"):
+                    DL_ORACLE.read_realization(str(bad_file))
+
+            # 2. Valid IPv6, IPvFuture, ASCII port, and legal ucschar U+00A0 inside enclosed IRIs
+            good_file = Path(d) / "valid_auth_and_nbsp.ofn"
+            nbsp_cls = "urn:foo\u00a0bar"
+            nbsp_ind = "urn:ind\u00a01"
+            ipv6_cls = "http://[2001:db8::1]:8080/C"
+            ipvfut_cls = "http://[v1.fe80::1+en0]/D"
+            good_file.write_text(
+                f"Ontology(<urn:ont\u00a01>\n"
+                f"Prefix(ex:=<urn:pfx\u00a01:>)\n"
+                f"Declaration(NamedIndividual(<{nbsp_ind}>))\n"
+                f"ClassAssertion(<{nbsp_cls}> <{nbsp_ind}>)\n"
+                f"ClassAssertion(<{ipv6_cls}> <{nbsp_ind}>)\n"
+                f"ClassAssertion(<{ipvfut_cls}> <{nbsp_ind}>)\n"
+                f"ClassAssertion(ex:E <{nbsp_ind}>)\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(DL_ORACLE.read_consistency(str(good_file)), "consistent")
+            c_ok, inds_ok, types_ok = DL_ORACLE.read_realization(str(good_file))
+            self.assertTrue(c_ok)
+            self.assertEqual(inds_ok, {nbsp_ind})
+            self.assertEqual(
+                types_ok[nbsp_ind],
+                {THING, nbsp_cls, ipv6_cls, ipvfut_cls, "urn:pfx\u00a01:E"},
+            )
+
+            # Matching el_classify realization file with U+00A0 in IRIs must also agree
+            ours_nbsp = Path(d) / "ours_nbsp.real"
+            ours_nbsp.write_text(
+                f"IND {nbsp_ind}\n"
+                f"TYPE {nbsp_ind} {nbsp_cls}\n"
+                f"TYPE {nbsp_ind} {ipv6_cls}\n"
+                f"TYPE {nbsp_ind} {ipvfut_cls}\n"
+                f"TYPE {nbsp_ind} urn:pfx\u00a01:E\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(DL_ORACLE.read_consistency(str(ours_nbsp)), "consistent")
+            cmp_res = DL_ORACLE.compare_realization(str(good_file), str(ours_nbsp), strict=True)
+            self.assertTrue(cmp_res["agree"], cmp_res)
+            self.assertTrue(cmp_res["exactSignature"])
+
+            # ASCII space inside angle-bracketed IRI must still be rejected
+            ascii_sp = Path(d) / "ascii_space.ofn"
+            ascii_sp.write_text("ClassAssertion(<urn:foo bar> <urn:i>)\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                DL_ORACLE.read_consistency(str(ascii_sp))
+            with self.assertRaises(ValueError):
+                DL_ORACLE.read_realization(str(ascii_sp))
+
+    def test_dl_oracle_realization_cli_requires_producer_reports_for_blank_files(self):
+        """R4 P2-2: Standalone `dl-oracle.py realization --strict` must reject blank/0-byte
+        realization files unless each blank input is corroborated by a producer report
+        confirming `consistent is True` and exact integer `individuals == 0`."""
+        with tempfile.TemporaryDirectory() as d:
+            blank_ref = Path(d) / "blank_ref.ofn"
+            blank_ref.write_text(" \n\t")
+            zero_other = Path(d) / "zero_other.real"
+            zero_other.write_text("")
+            nonblank_ref = Path(d) / "nonblank_ref.ofn"
+            nonblank_ref.write_text(
+                f"Declaration(NamedIndividual(<{EX}i1>))\nClassAssertion(<{EX}A> <{EX}i1>)\n"
+            )
+
+            ok_rep = Path(d) / "ok_rep.json"
+            ok_rep.write_text(json.dumps({
+                "task": "realization", "consistency": "consistent", "consistent": True, "individuals": 0,
+            }))
+
+            def run_cli(*args):
+                return subprocess.run(
+                    [sys.executable, str(ELK_DIR / "dl-oracle.py"), "realization", "--strict", *args],
+                    capture_output=True, text=True,
+                )
+
+            # 1. Both blank with no reports -> exit 2, no certified JSON on stdout
+            p_none = run_cli(str(blank_ref), str(zero_other))
+            self.assertEqual(p_none.returncode, 2, p_none.stdout + p_none.stderr)
+            self.assertEqual(p_none.stdout.strip(), "")
+
+            # 2. Only one blank file backed -> exit 2
+            p_half = run_cli("--ref-report", str(ok_rep), str(blank_ref), str(zero_other))
+            self.assertEqual(p_half.returncode, 2, p_half.stdout + p_half.stderr)
+            self.assertEqual(p_half.stdout.strip(), "")
+
+            # 3. Invalid / non-exact producer reports -> exit 2
+            for idx, bad_obj in enumerate([
+                {"complete": True},
+                {"consistent": True},
+                {"consistent": True, "individuals": None},
+                {"consistent": True, "individuals": False},
+                {"consistent": True, "individuals": 1},
+                {"consistency": "consistent", "individuals": 0},
+                {"consistent": True, "consistency": "unknown", "individuals": 0},
+                {"consistent": False, "individuals": 0},
+            ]):
+                bad_rep = Path(d) / f"bad_rep_{idx}.json"
+                bad_rep.write_text(json.dumps(bad_obj))
+                p_bad = run_cli(
+                    "--ref-report", str(bad_rep),
+                    "--other-report", str(ok_rep),
+                    str(blank_ref), str(zero_other),
+                )
+                self.assertEqual(p_bad.returncode, 2, f"expected exit 2 for {bad_obj}: {p_bad.stdout} {p_bad.stderr}")
+                self.assertEqual(p_bad.stdout.strip(), "")
+
+            # 4. Both blank files backed by valid producer reports -> exit 0, agree & exactSignature
+            p_ok = run_cli(
+                "--ref-report", str(ok_rep),
+                "--other-report", str(ok_rep),
+                str(blank_ref), str(zero_other),
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            rep_ok = json.loads(p_ok.stdout)
+            self.assertTrue(rep_ok["agree"])
+            self.assertTrue(rep_ok["exactSignature"])
+            self.assertTrue(rep_ok["referenceConsistent"])
+            self.assertTrue(rep_ok["otherConsistent"])
+            self.assertEqual(rep_ok["individuals"], 0)
+
+            # 5. Non-blank ref vs blank other: rejected without --other-report, differs with it
+            p_unbacked_other = run_cli(str(nonblank_ref), str(zero_other))
+            self.assertEqual(p_unbacked_other.returncode, 2)
+            p_backed_diff = run_cli("--other-report", str(ok_rep), str(nonblank_ref), str(zero_other))
+            self.assertEqual(p_backed_diff.returncode, 1, p_backed_diff.stderr)
+            rep_diff = json.loads(p_backed_diff.stdout)
+            self.assertFalse(rep_diff["agree"])
+            self.assertEqual(rep_diff["onlyReference"], 1)
+
+    def test_whitespace_only_konclude_raw_realization_rejected_in_wrapper_and_bench(self):
+        """R4 P2-3: A Konclude stub that exits 0, prints timing markers, and writes only
+        whitespace (' \\n\\t') to its raw output file must be rejected before conversion and
+        before recording successful timing rounds in both konclude.py and ore-dl-bench.py."""
+        with tempfile.TemporaryDirectory() as d:
+            inp = Path(d) / "empty_ont.owl"
+            inp.write_text("Ontology(\n)\n")
+
+            fake_blank_k = Path(d) / "fake_blank_konclude.py"
+            fake_blank_k.write_text(f"""#!{sys.executable}
+import sys
+out = sys.argv[sys.argv.index("-o") + 1]
+print("Ontology parsed in 1 ms.")
+open(out, "w", encoding="utf-8").write(" \\n\\t")
+print("Total processing time: 5 ms.")
+""")
+            os.chmod(fake_blank_k, os.stat(fake_blank_k).st_mode | stat.S_IXUSR)
+
+            # 1. Direct convert_realization must also reject whitespace-only raw files
+            blank_raw = Path(d) / "blank_raw.owx"
+            blank_raw.write_text(" \n\t")
+            with self.assertRaises(ValueError):
+                KONCLUDE.convert_realization(str(blank_raw), str(Path(d) / "conv_out.ofn"), str(inp))
+            self.assertFalse((Path(d) / "conv_out.ofn").exists())
+
+            # 2. konclude.py run wrapper must fail, emit no JSON, and write no canonical output
+            wrap_out = Path(d) / "wrap.ofn"
+            p_wrap = subprocess.run(
+                [
+                    sys.executable, str(ELK_DIR / "konclude.py"), "run",
+                    "--konclude", str(fake_blank_k),
+                    "--task", "realization",
+                    "--threads", "1",
+                    "--realization", str(wrap_out),
+                    str(inp),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_wrap.returncode, 0, f"expected konclude.py failure, got stdout={p_wrap.stdout!r}")
+            self.assertEqual(p_wrap.stdout.strip(), "")
+            self.assertFalse(wrap_out.exists())
+            self.assertFalse(Path(str(wrap_out) + ".konclude.owx").exists())
+
+            # 3. Native ore-dl-bench.py run + judge + analyze with a verified empty Sparkles
+            #    must reject Konclude rounds, never emit equal, and never accept a timing ratio.
+            files_dir = Path(d) / "files"
+            files_dir.mkdir()
+            (files_dir / "empty_ont.owl").write_text("Ontology(\n)\n")
+
+            fake_empty_s = Path(d) / "fake_empty_sparkles.py"
+            fake_empty_s.write_text(f"""#!{sys.executable}
+import json, sys
+real = sys.argv[sys.argv.index("--realization") + 1]
+open(real, "w", encoding="utf-8").write("")
+print(json.dumps({{
+    "task": "realization", "complete": True, "outside": 0, "rules": 0, "partial": {{}},
+    "tier": "el", "consistency": "consistent", "consistent": True,
+    "readMs": 0.5, "classifyMs": [1.0], "classifyMedianMs": 1.0,
+    "realizeMs": [0.1], "realizeMedianMs": 0.1,
+    "totalReasonMs": [1.1], "totalReasonMedianMs": 1.1,
+    "individuals": 0, "classAssertions": 0,
+}}))
+""")
+            os.chmod(fake_empty_s, os.stat(fake_empty_s).st_mode | stat.S_IXUSR)
+
+            out_dir = Path(d) / "bench_out"
+            rc = BENCH.main([
+                "run", "--task", "realization",
+                "--sparkles", str(fake_empty_s),
+                "--konclude", str(fake_blank_k),
+                "--files-dir", str(files_dir),
+                "--out", str(out_dir),
+                "--threads", "1",
+                "--rounds", "2",
+                "--repeat", "1",
+                "--timeout", "0",
+                "--no-scope",
+                "empty_ont.owl",
+            ])
+            self.assertEqual(rc, 0)
+            meta = json.loads((out_dir / "run-meta.json").read_text())
+            statuses, _, _ = BENCH.parse_log_entries(str(out_dir / "log.txt"), run_id=meta["runId"])
+            self.assertEqual(statuses[("r1", "konclude", "empty_ont", 1)], 1)
+            self.assertEqual(statuses[("r2", "konclude", "empty_ont", 1)], 1)
+            self.assertFalse((out_dir / "r1" / "konclude" / "empty_ont.t1.ofn").exists())
+            self.assertFalse((out_dir / "r1" / "konclude" / "empty_ont.t1.json").exists())
+            self.assertFalse((out_dir / "r2" / "konclude" / "empty_ont.t1.json").exists())
+
+            judged = BENCH.judge_run(str(out_dir), "realization", strict=True)
+            self.assertEqual(len(judged), 1)
+            self.assertEqual(judged[0]["reference"], "none")
+            self.assertEqual(judged[0]["sparkles"]["outcome"], "no-reference")
+            self.assertEqual(judged[0]["konclude"]["outcome"], "failed")
+
+            rows = BENCH.analyze_run(str(out_dir), "realization")
+            self.assertEqual(len(rows), 1)
+            self.assertFalse(rows[0]["accepted"])
+            self.assertEqual(rows[0]["rejectReason"], "failed-round")
+            self.assertNotIn("wallRatio", rows[0])
 
 
 if __name__ == "__main__":

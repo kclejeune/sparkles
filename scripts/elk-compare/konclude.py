@@ -195,7 +195,23 @@ def read_ofn(path):
     return declared, subs, eqs
 
 
+def is_non_blank_file(path):
+    """Return True iff `path` is a regular file containing at least one non-whitespace character."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for chunk in iter(lambda: f.read(65536), ""):
+                if chunk.strip():
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def read_hierarchy(path):
+    if not is_non_blank_file(path):
+        raise ValueError(f"Konclude raw hierarchy file is blank or missing: {path}")
     with open(path, "rb") as f:
         head = f.read(512).lstrip()
     return read_owx(path) if head.startswith(b"<") else read_ofn(path)
@@ -325,6 +341,8 @@ def read_realization_ofn(path):
 
 
 def read_realization(path):
+    if not is_non_blank_file(path):
+        raise ValueError(f"Konclude raw realization file is blank or missing: {path}")
     with open(path, "rb") as f:
         head = f.read(512).lstrip()
     return read_realization_owx(path) if head.startswith(b"<") else read_realization_ofn(path)
@@ -675,9 +693,9 @@ def run(args):
             _remove_if_exists(raw)
             print(f"Konclude failed to load ontology: {exc}", file=sys.stderr)
             sys.exit(1)
-        if not raw or not os.path.isfile(raw) or os.path.getsize(raw) == 0:
+        if not is_non_blank_file(raw):
             _remove_if_exists(raw)
-            print(f"Konclude did not write a fresh raw output file: {raw}", file=sys.stderr)
+            print(f"Konclude did not write a fresh non-blank raw output file: {raw}", file=sys.stderr)
             sys.exit(1)
         last_log = log
         rss.append(usage.ru_maxrss)
