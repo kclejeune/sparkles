@@ -98,6 +98,11 @@ unsafe fn read_bytes(env: Env, array: jbyteArray) -> FfiResult<Vec<u8>> {
     }
 }
 
+/// OpenJDK/HotSpot's `ArraysSupport.SOFT_MAX_ARRAY_LENGTH` (`i32::MAX - 8`). Lengths
+/// above this are permanently refused by HotSpot with `Requested array size exceeds VM
+/// limit` regardless of heap size, so they are rejected before calling `NewByteArray`.
+const MAX_JVM_BYTE_ARRAY_LEN: usize = (i32::MAX - 8) as usize;
+
 fn checked_jni_len_with(len: usize, max: usize) -> FfiResult<jsize> {
     if len > max {
         return Err(FfiError::new(
@@ -128,10 +133,11 @@ unsafe fn new_bytes_with_limit(env: Env, bytes: &[u8], max_bytes: usize) -> FfiR
 }
 
 /// A new Java `byte[]` with these bytes, or `Ok(null)` with an `OutOfMemoryError` pending
-/// when the JVM allocation fails. Returns an error when `bytes.len() > i32::MAX` so the
-/// caller throws a Java exception instead of returning a silent `null`.
+/// when the JVM allocation fails. Returns an error when `bytes.len() > MAX_JVM_BYTE_ARRAY_LEN`
+/// so the caller throws a Java exception instead of returning a silent `null` or hitting
+/// HotSpot's VM array-size limit.
 unsafe fn new_bytes(env: Env, bytes: &[u8]) -> FfiResult<jbyteArray> {
-    unsafe { new_bytes_with_limit(env, bytes, i32::MAX as usize) }
+    unsafe { new_bytes_with_limit(env, bytes, MAX_JVM_BYTE_ARRAY_LEN) }
 }
 
 /// Validate `out` is a non-null `long[]` of length at least 1 before mutating cursor state.
@@ -462,7 +468,7 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     max_rows: jint,
     out: jlongArray,
 ) -> jbyteArray {
-    cursor_next_with_limit(env, cursor, max_rows, out, i32::MAX as usize)
+    cursor_next_with_limit(env, cursor, max_rows, out, MAX_JVM_BYTE_ARRAY_LEN)
 }
 
 #[unsafe(no_mangle)]
@@ -1086,12 +1092,22 @@ mod tests {
 
     #[test]
     fn oversized_byte_array_length_returns_error_instead_of_silent_null() {
-        let max = i32::MAX as usize;
+        let max = MAX_JVM_BYTE_ARRAY_LEN;
         assert_eq!(checked_jni_len_with(0, max).unwrap(), 0);
-        assert_eq!(checked_jni_len_with(max, max).unwrap(), i32::MAX);
-        let err = checked_jni_len_with(max + 1, max).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Other);
-        assert!(err.to_string().contains("maximum length"), "{err:?}");
+        assert_eq!(checked_jni_len_with(max, max).unwrap(), i32::MAX - 8);
+        for bad in [
+            max + 1,
+            i32::MAX as usize - 1,
+            i32::MAX as usize,
+            i32::MAX as usize + 1,
+        ] {
+            let err = checked_jni_len_with(bad, max).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Other, "len={bad}");
+            assert!(
+                err.to_string().contains("maximum length"),
+                "len={bad}: {err:?}"
+            );
+        }
     }
 
     #[test]

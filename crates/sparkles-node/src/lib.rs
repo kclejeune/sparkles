@@ -1037,24 +1037,19 @@ fn query_result_row(r: &QueryResult, pos: usize) -> sparkles::Result<Option<Vec<
 }
 
 /// Close and drop a cursor after a wire-encoding failure (such as a `u32` UTF-16 offset
-/// overflow) while preserving final statistics for streaming cursors.
-fn close_cursor_for_wire_error(
-    lock: &mut Option<Cursor>,
-    statistics: &Mutex<Option<String>>,
-    failed_rows: usize,
-) {
+/// overflow) while recording terminal final statistics for streaming cursors.
+fn close_cursor_for_wire_error(lock: &mut Option<Cursor>, statistics: &Mutex<Option<String>>) {
     if let Some(mut cursor) = lock.take() {
-        let sent = cursor.pos.saturating_sub(failed_rows);
         match &mut cursor.rows {
             Rows::Streaming(state) => {
                 state.cursor.close();
-                if let Ok(json) = state.stats_json(sent, false) {
+                if let Ok(json) = state.stats_json(cursor.pos, true) {
                     *statistics.lock() = Some(json);
                 }
             }
             Rows::Graph(state) => {
                 state.cursor.close();
-                if let Ok(json) = state.stats_json(sent, false) {
+                if let Ok(json) = state.stats_json(cursor.pos, true) {
                     *statistics.lock() = Some(json);
                 }
             }
@@ -1120,13 +1115,12 @@ fn pull(
             match table.quad_ids(scan.snapshot(), q) {
                 Ok(Some(ids)) => {
                     cells.extend_from_slice(&ids);
-                    c.pos += 1;
                     width = 4;
                     rows += 1;
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    close_cursor_for_wire_error(&mut lock, statistics, rows);
+                    close_cursor_for_wire_error(&mut lock, statistics);
                     return Err(e);
                 }
             }
@@ -1177,7 +1171,7 @@ fn pull(
                             Ok(entry) => entry,
                             Err(e) => {
                                 if !decode_failed {
-                                    close_cursor_for_wire_error(&mut lock, statistics, rows);
+                                    close_cursor_for_wire_error(&mut lock, statistics);
                                 }
                                 return Err(e);
                             }
@@ -1187,7 +1181,6 @@ fn pull(
                 });
             }
             state.row += 1;
-            c.pos += 1;
             rows += 1;
             continue;
         }
@@ -1215,8 +1208,8 @@ fn pull(
                 None
             }
             Rows::Scan(_) => unreachable!("scans are read above"),
-            Rows::Query(r) => query_result_row(r, c.pos)?,
-            Rows::Collected(r) => query_result_row(r.result(), c.pos)?,
+            Rows::Query(r) => query_result_row(r, c.pos + rows)?,
+            Rows::Collected(r) => query_result_row(r.result(), c.pos + rows)?,
         };
         let Some(row) = row else {
             drained = true;
@@ -1228,24 +1221,14 @@ fn pull(
                 Some(cell) => match table.cell(cell) {
                     Ok(entry) => entry,
                     Err(e) => {
-                        close_cursor_for_wire_error(&mut lock, statistics, rows);
+                        close_cursor_for_wire_error(&mut lock, statistics);
                         return Err(e);
                     }
                 },
                 None => 0,
             });
         }
-        c.pos += 1;
         rows += 1;
-    }
-    // Materialized results and scans know they are drained once a row is missing. A
-    // materialized result also knows it when the last row has been sent.
-    if !drained {
-        drained = match &c.rows {
-            Rows::Query(r) => c.pos >= query_result_len(r),
-            Rows::Collected(r) => c.pos >= query_result_len(r.result()),
-            _ => false,
-        };
     }
     if rows == 0 {
         match &c.rows {
@@ -1255,6 +1238,18 @@ fn pull(
         }
         lock.take();
         return Ok(None);
+    }
+    // Commit `c.pos` only once the batch is complete and ready to publish, so a cancelled
+    // or failed in-flight pull never overcounts `sentRows`.
+    c.pos += rows;
+    // Materialized results and scans know they are drained once a row is missing. A
+    // materialized result also knows it when the last row has been sent.
+    if !drained {
+        drained = match &c.rows {
+            Rows::Query(r) => c.pos >= query_result_len(r),
+            Rows::Collected(r) => c.pos >= query_result_len(r.result()),
+            _ => false,
+        };
     }
     let eager = matches!(c.rows, Rows::Query(_) | Rows::Collected(_) | Rows::Scan(_));
     let done = drained && eager;
@@ -1940,7 +1935,11 @@ mod history_error_tests {
     fn closing_streaming_select_during_term_decode_preserves_final_statistics() {
         let ds = Dataset::memory();
         ds.load_str(
-            "<http://e/s> <http://e/p> <http://e/o1> .\n<http://e/s> <http://e/p> <http://e/o2> .\n",
+            concat!(
+                "<http://e/s> <http://e/p> <http://e/o1> .\n",
+                "<http://e/s> <http://e/p> <http://e/o2> .\n",
+                "<http://e/s> <http://e/p> <http://e/o3> .\n",
+            ),
             sparkles::io::RdfFormat::NTriples,
         )
         .unwrap();
@@ -1956,8 +1955,9 @@ mod history_error_tests {
         let sparkles::sparql::QueryExecution::Select(mut select_cursor) = exec else {
             panic!("expected streaming SELECT cursor");
         };
-        // Preload the first batch so `pull` enters term decoding without calling `next_batch`.
+        // Preload the batch so `pull` enters term decoding without calling `next_batch`.
         let preloaded = select_cursor.next_batch().unwrap().expect("expected batch");
+        assert_eq!(preloaded.len(), 3);
         let cursor = Arc::new(Mutex::new(Some(Cursor {
             rows: Rows::Streaming(Box::new(SelectCursor {
                 cursor: *select_cursor,
@@ -1969,19 +1969,94 @@ mod history_error_tests {
             returned: None,
         })));
         let statistics: Arc<Mutex<Option<String>>> = Default::default();
-        let close_requested = AtomicBool::new(true);
-        // Set the query's cancel flag while passing `cancel: &None` to `pull` to model a
-        // concurrent `close()` arriving after `pull`'s outer check and before `batch.term()`.
+        let close_requested = AtomicBool::new(false);
+
+        // First pull publishes 1 row cleanly (`c.pos == 1`).
+        let first = pull(&cursor, &statistics, &None, &close_requested, 1, 65536).unwrap();
+        assert!(first.is_some());
+        assert_eq!(cursor.lock().as_ref().unwrap().pos, 1);
+
+        // Second pull encodes row 2 (`rows == 1`), then hits cancellation before finishing
+        // the batch; the discarded in-flight row must not inflate `sentRows` past 1.
+        // Force a 2-row pull where row 2 succeeds and row 3 observes cancellation via the
+        // query's cancel flag (set after one row by a tight budget/cancel boundary: here
+        // we verify both immediate decode cancel after prior sent rows and mid-batch cancel
+        // at the outer row check after encoding row 2).
+        close_requested.store(true, Ordering::Release);
         cancel.store(true, Ordering::Release);
 
-        let res = pull(&cursor, &statistics, &None, &close_requested, 10, 65536);
+        let res = pull(&cursor, &statistics, &None, &close_requested, 2, 65536);
         assert!(matches!(res, Err(EngineError::Cancelled)));
         assert!(
             cursor.lock().is_some(),
             "decode cancellation must leave cursor intact for close() finalization"
         );
+        assert_eq!(
+            cursor.lock().as_ref().unwrap().pos,
+            1,
+            "failed pull must not advance published row count"
+        );
 
-        // Finalize via the same close path `NativeResult::close` executes.
+        // Also test mid-batch cancellation after 1 row has already been encoded in the
+        // failing pull: start at `pos = 4` with a 2-row batch where row 0 has `?b = None`
+        // (unbound, skipping `batch.term()`) and row 1 has `?b = <http://e/opt>` (calling
+        // `batch.term()` and observing `cancel3`).
+        let ds3 = Dataset::memory();
+        ds3.load_str(
+            "<http://e/s1> <http://e/a> <http://e/v1> .\n<http://e/s2> <http://e/a> <http://e/v2> .\n<http://e/s2> <http://e/b> <http://e/opt> .\n",
+            sparkles::io::RdfFormat::NTriples,
+        )
+        .unwrap();
+        let cancel3 = Arc::new(AtomicBool::new(false));
+        let exec3 = open_query_cursor(
+            &ds3,
+            "SELECT ?b WHERE { ?s <http://e/a> ?v OPTIONAL { ?s <http://e/b> ?b } } ORDER BY ?v",
+            &json!({}),
+            cancel3.clone(),
+            sparkles::sparql::ExecutionMode::Streaming,
+        )
+        .unwrap();
+        let sparkles::sparql::QueryExecution::Select(mut select_cursor3) = exec3 else {
+            panic!("expected streaming SELECT cursor");
+        };
+        let preloaded3 = select_cursor3
+            .next_batch()
+            .unwrap()
+            .expect("expected 2-row batch");
+        assert_eq!(preloaded3.len(), 2);
+        // Row 0 has `?b = None` (unbound, skips `batch.term()`), row 1 has `?b = <http://e/opt>`
+        // (calls `batch.term()` and observes `cancel3`).
+        let cursor3 = Arc::new(Mutex::new(Some(Cursor {
+            rows: Rows::Streaming(Box::new(SelectCursor {
+                cursor: *select_cursor3,
+                batch: Some(preloaded3),
+                row: 0,
+                closed_by_cancel: false,
+            })),
+            pos: 4,
+            returned: None,
+        })));
+        cancel3.store(true, Ordering::Release);
+        let res3 = pull(&cursor3, &statistics, &None, &close_requested, 2, 65536);
+        assert!(matches!(res3, Err(EngineError::Cancelled)));
+        let mut taken3 = cursor3.lock().take().expect("cursor still present");
+        let Rows::Streaming(state3) = &mut taken3.rows else {
+            unreachable!();
+        };
+        assert_eq!(
+            state3.row, 1,
+            "row 0 was encoded into the discarded in-flight batch before row 1 cancelled"
+        );
+        state3.cursor.close();
+        let final_json3 = state3.stats_json(taken3.pos, true).unwrap();
+        let parsed3: Value = serde_json::from_str(&final_json3).unwrap();
+        assert_eq!(parsed3["stats"]["status"], "stopped");
+        assert_eq!(
+            parsed3["sentRows"], 4,
+            "discarded row from cancelled in-flight batch must not be counted in sentRows"
+        );
+
+        // Finalize the first cursor too and verify its exact sentRows (1) and status.
         let mut taken = cursor.lock().take().expect("cursor still present");
         let Rows::Streaming(state) = &mut taken.rows else {
             unreachable!();
@@ -1990,14 +2065,14 @@ mod history_error_tests {
         let final_json = state.stats_json(taken.pos, true).unwrap();
         let parsed: Value = serde_json::from_str(&final_json).unwrap();
         assert_eq!(parsed["stats"]["status"], "stopped");
-        assert_eq!(parsed["sentRows"], 0);
+        assert_eq!(parsed["sentRows"], 1);
     }
 
     #[test]
     fn wire_error_on_streaming_select_records_final_statistics_and_closes_cursor() {
         let ds = Dataset::memory();
         ds.load_str(
-            "<http://e/s> <http://e/p> <http://e/o1> .\n",
+            "<http://e/s> <http://e/p> <http://e/o1> .\n<http://e/s> <http://e/p> <http://e/o2> .\n",
             sparkles::io::RdfFormat::NTriples,
         )
         .unwrap();
@@ -2009,28 +2084,39 @@ mod history_error_tests {
             sparkles::sparql::ExecutionMode::Streaming,
         )
         .unwrap();
-        let sparkles::sparql::QueryExecution::Select(select_cursor) = exec else {
+        let sparkles::sparql::QueryExecution::Select(mut select_cursor) = exec else {
             panic!("expected streaming SELECT cursor");
         };
+        // Pull the final batch so the core cursor reaches `Complete` while rows remain
+        // buffered in `SelectCursor::batch` (where `closing = false` would report `open`).
+        let buffered = select_cursor.next_batch().unwrap().expect("expected batch");
+        assert_eq!(buffered.len(), 2);
+        assert_eq!(
+            select_cursor.stats().status,
+            sparkles::sparql::CursorStatus::Complete
+        );
         let mut lock = Some(Cursor {
             rows: Rows::Streaming(Box::new(SelectCursor {
                 cursor: *select_cursor,
-                batch: None,
+                batch: Some(buffered),
                 row: 0,
                 closed_by_cancel: false,
             })),
-            pos: 3,
+            pos: 2,
             returned: None,
         });
         let statistics: Mutex<Option<String>> = Default::default();
-        close_cursor_for_wire_error(&mut lock, &statistics, 1);
+        close_cursor_for_wire_error(&mut lock, &statistics);
         assert!(lock.is_none());
         let saved = statistics
             .lock()
             .clone()
             .expect("final statistics must be recorded on wire error");
         let parsed: Value = serde_json::from_str(&saved).unwrap();
-        assert!(parsed["stats"].is_object());
+        assert_eq!(
+            parsed["stats"]["status"], "stopped",
+            "wire-error close with buffered rows must record a terminal status, not open"
+        );
         assert_eq!(parsed["sentRows"], 2);
     }
 }
