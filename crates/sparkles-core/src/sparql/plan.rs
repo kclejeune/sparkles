@@ -734,6 +734,45 @@ impl Node {
         matches!(self.kind, Kind::Empty)
     }
 
+    /// Replace every injected input-table leaf created by [`Planner::plan_with_input_table`]
+    /// with `table`, allowing a plan compiled once to execute over subsequent bounded chunks.
+    pub fn replace_input_table(&mut self, table: Table) {
+        let mut count = 0usize;
+        self.count_input_tables(&mut count);
+        if count == 0 {
+            return;
+        }
+        let mut rem = count;
+        let mut slot = Some(table);
+        self.replace_input_table_inner(&mut slot, &mut rem);
+    }
+
+    fn count_input_tables(&self, count: &mut usize) {
+        if matches!(self.kind, Kind::Values(_)) && self.desc == INPUT_TABLE_DESC {
+            *count += 1;
+        }
+        for child in &self.children {
+            child.count_input_tables(count);
+        }
+    }
+
+    fn replace_input_table_inner(&mut self, slot: &mut Option<Table>, rem: &mut usize) {
+        if matches!(self.kind, Kind::Values(_)) && self.desc == INPUT_TABLE_DESC {
+            *rem -= 1;
+            let next = if *rem == 0 {
+                slot.take().expect("input table slot")
+            } else {
+                slot.as_ref().expect("input table slot").clone()
+            };
+            self.est = next.len() as f64;
+            self.sorted = next.sorted.clone();
+            self.kind = Kind::Values(next);
+        }
+        for child in &mut self.children {
+            child.replace_input_table_inner(slot, rem);
+        }
+    }
+
     pub(super) fn d(&self, v: VarId) -> f64 {
         self.dist
             .get(&v)
@@ -967,6 +1006,11 @@ struct PathItem {
 }
 
 pub(super) const FILTER_SELECTIVITY: f64 = 0.3;
+/// Marker description for a `Kind::Values` leaf injected via
+/// [`Planner::plan_with_input_table`], allowing the compiled plan to be reused across
+/// bounded chunks without re-planning and keeping `keyprobe` from specializing on chunk 0.
+pub(super) const INPUT_TABLE_DESC: &str = "shacl-input-table";
+
 /// A pattern with one variable estimated at this many rows or fewer is read at planning
 /// time, and bound to its value when it has one row (see `Planner::point_value`).
 const POINT_ROWS: f64 = 4.0;
@@ -979,6 +1023,9 @@ pub struct Planner<'a> {
     branch_payload: std::cell::RefCell<Option<Reservation>>,
     branch_shared_payload: std::cell::RefCell<Option<Reservation>>,
     pub subst: FxHashMap<VarId, Id>,
+    /// Optional raw-`Id` input table injected into base join groups by
+    /// [`Planner::plan_with_input_table`].
+    input_table: Option<Table>,
     /// The variables of `subst` that a sub-select hides unless it projects them: a
     /// `LATERAL`'s substitutions, where a variable a sub-select does not project is a
     /// different variable. Initial bindings and EXISTS substitute everywhere.
@@ -1060,6 +1107,7 @@ impl<'a> Planner<'a> {
             branch_payload: Default::default(),
             branch_shared_payload: Default::default(),
             subst: FxHashMap::default(),
+            input_table: None,
             scoped: FxHashSet::default(),
             property_inputs: FxHashSet::default(),
             bnode_scope: 0,
@@ -1550,6 +1598,30 @@ impl<'a> Planner<'a> {
 
     // ------------------------------------------------------------------ plan ------
 
+    /// Plan `gp` with a pre-built raw-`Id` [`Table`] injected as a `Values` leaf across
+    /// base join groups, left-join sides, and union branches.
+    pub fn plan_with_input_table(
+        &mut self,
+        gp: &GraphPattern,
+        g: &ActiveGraph,
+        input: Table,
+    ) -> Result<Node> {
+        let prev = self.input_table.replace(input);
+        let result = self.plan(gp, g, Vec::new());
+        self.input_table = prev;
+        result
+    }
+
+    fn input_table_leaf(&self) -> Option<Node> {
+        let t = self.input_table.as_ref()?;
+        let vars = t.vars.clone();
+        let est = t.len() as f64;
+        let mut n = Node::leaf(Kind::Values(t.clone()), vars, est, INPUT_TABLE_DESC.into());
+        n.sorted = t.sorted.clone();
+        n.cost = est * 0.25;
+        Some(n)
+    }
+
     pub fn plan(&mut self, gp: &GraphPattern, g: &ActiveGraph, filters: Vec<Expr>) -> Result<Node> {
         self.ctx.check()?;
         use GraphPattern as GP;
@@ -1617,6 +1689,7 @@ impl<'a> Planner<'a> {
                 // These rewrites clone algebra. View rebuilds plan the saved occurrences
                 // whose semantics the incremental compiler recorded.
                 if self.view_patterns.is_none()
+                    && self.input_table.is_none()
                     && let Some(pushed) = super::valuespush::rewrite(
                         gp,
                         &|patterns| calls(self.ctx, patterns),
@@ -1625,12 +1698,25 @@ impl<'a> Planner<'a> {
                 {
                     return self.plan(&pushed, g, filters);
                 }
-                let consider_union = self.view_patterns.is_none() && !self.ctx.calls_extensions
+                let consider_union = self.view_patterns.is_none()
+                    && self.input_table.is_none()
+                    && !self.ctx.calls_extensions
                     // Preserve outer filters' ordinary evaluation boundary, including
                     // extension aliases and dynamic calls that might be volatile.
                     && filters.is_empty();
                 let mut items = self.planning_vec()?;
                 self.collect(gp, g, &mut items)?;
+                if let Some(t) = &self.input_table {
+                    let already_covered = !items.is_empty()
+                        && items.iter().all(|it| matches!(it, Item::Node(_)))
+                        && items.iter().any(|it| match it {
+                            Item::Node(n) => t.vars.iter().all(|v| n.certain.contains(v)),
+                            _ => false,
+                        });
+                    if !already_covered && let Some(leaf) = self.input_table_leaf() {
+                        items.push(Item::Node(leaf))?;
+                    }
+                }
                 let original = self.plan_group(items, filters)?;
                 if consider_union
                     && super::unionpush::screen(gp, &original)
@@ -1723,7 +1809,10 @@ impl<'a> Planner<'a> {
                 right,
                 expression,
             } => {
-                let certain = certain_vars(left, self.ctx);
+                let mut certain = certain_vars(left, self.ctx);
+                if let Some(t) = &self.input_table {
+                    certain.extend(t.vars.iter().copied());
+                }
                 let (push, top, _push_list) =
                     self.split_filters(filters, |v| certain.contains(v))?;
                 let l = self.plan(left, g, push)?;
@@ -2141,6 +2230,7 @@ impl<'a> Planner<'a> {
                 } = &**inner
                     && variables.len() == 1
                     && self.subst.is_empty()
+                    && self.input_table.is_none()
                 {
                     self.bnode_scope += 1;
                     if let Some(n) = self.pattern_count(pinner, variables, &[], g)? {
@@ -2170,7 +2260,9 @@ impl<'a> Planner<'a> {
                 variables,
                 aggregates,
             } => {
-                if let Some(n) = self.pattern_count(inner, variables, aggregates, g)? {
+                if self.input_table.is_none()
+                    && let Some(n) = self.pattern_count(inner, variables, aggregates, g)?
+                {
                     return self.apply_filters(n, filters);
                 }
                 let child = self.plan(inner, g, Vec::new())?;

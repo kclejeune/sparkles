@@ -435,7 +435,7 @@ pub(crate) struct Engine<'a> {
     parallel: bool,
     pool: Option<Arc<rayon::ThreadPool>>,
     pub controls: ValidationControls,
-    max_results: Option<usize>,
+    pub(crate) max_results: Option<usize>,
     /// the most nodes one node expression evaluation may work through
     pub max_expr_nodes: u64,
     /// the memory budget of each query ([`ValidateOptions::query_memory`])
@@ -648,34 +648,206 @@ impl<'a> Engine<'a> {
                 }
             };
             run.focus = focus.len();
-            let chunk = |nodes: &[Id]| -> Result<Vec<ValidationResult>> {
-                let mut out = Out::collect();
-                let mut cx = Cx::default();
-                for (i, &f) in nodes.iter().enumerate() {
-                    if i % 256 == 0 {
-                        self.check_limits()?;
-                    }
-                    self.validate_focus(si, f, &mut out, &mut cx)?;
-                }
-                Ok(out.results)
-            };
-            if self.parallel && focus.len() >= 512 {
-                let run_par = || -> Vec<Result<Vec<ValidationResult>>> {
-                    focus.par_chunks(256).map(chunk).collect()
-                };
-                let parts = match &self.pool {
-                    Some(pool) => pool.install(run_par),
-                    None => run_par(),
-                };
-                for p in parts {
-                    run.results.extend(p?);
-                }
+            if focus.len() >= 2 && self.shape_has_batchable_sparql(si) {
+                let mut sorted_focus = focus;
+                sorted_focus.sort_unstable();
+                sorted_focus.dedup();
+                self.validate_shape_sparql_batch(si, &sorted_focus, false, &mut run.results)?;
             } else {
-                run.results = chunk(&focus)?;
+                run.results = self.run_focus_slice(si, &focus, None, false)?;
             }
             runs.push(run);
         }
         Ok(runs)
+    }
+
+    fn run_focus_slice(
+        &self,
+        si: ShapeId,
+        focus: &[Id],
+        only_constraints: Option<&[usize]>,
+        push_stack: bool,
+    ) -> Result<Vec<ValidationResult>> {
+        let chunk = |nodes: &[Id]| -> Result<Vec<ValidationResult>> {
+            let mut out = Out::collect();
+            let mut cx = Cx::default();
+            for (i, &f) in nodes.iter().enumerate() {
+                if i % 256 == 0 {
+                    self.check_limits()?;
+                }
+                if push_stack {
+                    cx.stack.push((si, f));
+                    cx.note_peak_depth(cx.stack.len());
+                }
+                let r = match only_constraints {
+                    None => self.validate_focus(si, f, &mut out, &mut cx),
+                    Some(indices) => self.validate_focus_subset(si, f, indices, &mut out, &mut cx),
+                };
+                if push_stack {
+                    cx.stack.pop();
+                }
+                r?;
+            }
+            Ok(out.results)
+        };
+        if self.parallel && focus.len() >= 512 {
+            let run_par = || -> Vec<Result<Vec<ValidationResult>>> {
+                focus.par_chunks(256).map(chunk).collect()
+            };
+            let parts = match &self.pool {
+                Some(pool) => pool.install(run_par),
+                None => run_par(),
+            };
+            let mut results = Vec::new();
+            for p in parts {
+                results.extend(p?);
+            }
+            Ok(results)
+        } else {
+            chunk(focus)
+        }
+    }
+
+    fn validate_focus_subset(
+        &self,
+        si: ShapeId,
+        focus: Id,
+        indices: &[usize],
+        out: &mut Out,
+        cx: &mut Cx,
+    ) -> Result<()> {
+        let shape = &self.shapes.shapes[si];
+        if self.deactivated_at(si, focus, cx)? {
+            return Ok(());
+        }
+        let mut values = self.value_nodes(si, focus)?;
+        if shape.path.is_some() && (shape.values.is_some() || shape.default_value.is_some()) {
+            values = self.extend_values(si, focus, values, cx)?;
+        }
+        for &idx in indices {
+            self.check(si, &shape.constraints[idx], focus, &values, out, cx)?;
+            if out.stop() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn shape_has_batchable_sparql(&self, si: ShapeId) -> bool {
+        let shape = &self.shapes.shapes[si];
+        if shape.deactivated || shape.deactivated_expr.is_some() {
+            return false;
+        }
+        if shape
+            .constraints
+            .iter()
+            .any(|c| matches!(c, Constraint::Sparql(_) | Constraint::Component(_)))
+        {
+            return true;
+        }
+        if shape.path.is_none() {
+            for c in &shape.constraints {
+                if let Constraint::Property(ps) = c
+                    && *ps != si
+                    && self.shape_has_batchable_sparql(*ps)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn validate_shape_sparql_batch(
+        &self,
+        si: ShapeId,
+        sorted_focus: &[Id],
+        push_stack: bool,
+        results: &mut Vec<ValidationResult>,
+    ) -> Result<()> {
+        let shape = &self.shapes.shapes[si];
+        if shape.deactivated || shape.deactivated_expr.is_some() {
+            results.extend(self.run_focus_slice(si, sorted_focus, None, push_stack)?);
+            return Ok(());
+        }
+        let mut remaining: Vec<usize> = Vec::new();
+        for (idx, c) in shape.constraints.iter().enumerate() {
+            self.check_limits()?;
+            match c {
+                Constraint::Sparql(sc) => {
+                    let mut out = Out::collect();
+                    if self.check_sparql_batch(si, sc, sorted_focus, &mut out)? {
+                        results.extend(out.results);
+                    } else {
+                        remaining.push(idx);
+                    }
+                }
+                Constraint::Component(cc) if !cc.ask => {
+                    let mut out = Out::collect();
+                    if self.check_component_select_batch(si, cc, sorted_focus, &mut out)? {
+                        results.extend(out.results);
+                    } else {
+                        remaining.push(idx);
+                    }
+                }
+                Constraint::Component(cc)
+                    if cc.ask
+                        && shape.values.is_none()
+                        && shape.default_value.is_none()
+                        && sorted_focus.len() >= 2 =>
+                {
+                    if let Some(mut session) = self.begin_ask_batch(si, cc)? {
+                        let mut out = Out::collect();
+                        let mut buf: Vec<(Id, Id)> = Vec::with_capacity(
+                            session.chunk_size.min(sorted_focus.len().saturating_mul(2)),
+                        );
+                        if shape.path.is_none() {
+                            for (i, &f) in sorted_focus.iter().enumerate() {
+                                if i.is_multiple_of(256) {
+                                    self.check_limits()?;
+                                }
+                                buf.push((f, f));
+                                if buf.len() >= session.chunk_size {
+                                    session.run_chunk(self, &buf, &mut out)?;
+                                    buf.clear();
+                                }
+                            }
+                        } else {
+                            for (i, &f) in sorted_focus.iter().enumerate() {
+                                if i.is_multiple_of(256) {
+                                    self.check_limits()?;
+                                }
+                                for v in self.value_nodes(si, f)? {
+                                    buf.push((f, v));
+                                    if buf.len() >= session.chunk_size {
+                                        session.run_chunk(self, &buf, &mut out)?;
+                                        buf.clear();
+                                    }
+                                }
+                            }
+                        }
+                        if !buf.is_empty() {
+                            session.run_chunk(self, &buf, &mut out)?;
+                        }
+                        results.extend(out.results);
+                    } else {
+                        remaining.push(idx);
+                    }
+                }
+                Constraint::Property(ps)
+                    if shape.path.is_none()
+                        && *ps != si
+                        && self.shape_has_batchable_sparql(*ps) =>
+                {
+                    self.validate_shape_sparql_batch(*ps, sorted_focus, true, results)?;
+                }
+                _ => remaining.push(idx),
+            }
+        }
+        if !remaining.is_empty() {
+            results.extend(self.run_focus_slice(si, sorted_focus, Some(&remaining), push_stack)?);
+        }
+        Ok(())
     }
 
     /// Focus nodes of a shape's targets (distinct, in target order).
