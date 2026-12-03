@@ -1817,17 +1817,21 @@ vendored `spargebra` stubbed, so it rebuilds only when a `Cargo.toml`, `Cargo.lo
 discovered target entrypoint changes. The second derivation (`sparkles-deps-foundation`,
 `passthru.depsFoundation`) overlays and compiles `vendor/spargebra` together with the
 upstream and independent workspace crates that do not depend on `sparkles-core`
-(`sparkles-budget`, `sparkles-alloc`, `sparkles-shaclc`, `sparkles-owl`, `sparkles-fmt`,
+(`sparkles-budget`, `sparkles-alloc`, `sparkles-shaclc`, `sparkles-ontology`,
+`sparkles-owl`, `sparkles-geometry`, `sparkles-text`, `sparkles-graph`, `sparkles-fmt`,
 `sparkles-modelstore`, `sparkles-embed`, `sparkles-office`, `sparkles-memory-import` and
 `sparkles-client`). The third derivation (`sparkles-deps-engine`, `passthru.depsEngine`)
-overlays and compiles `sparkles-core`, its satellite crates (`sparkles-backup`,
-`sparkles-graphql`, `sparkles-shacl`, `sparkles-shex`, `sparkles-reasoner`) and the
-`sparkles` facade while keeping `sparkles-server` stubbed. The fourth derivation
-(`sparkles-cli`) overlays `crates/sparkles-server`, compiles only `sparkles-server` and
-links the binary. Source-content edits inside `crates/sparkles-server` that preserve
-workspace metadata therefore reuse the first three layers, and source-content edits inside
-`sparkles-core` or a satellite reuse the third-party and foundation layers (including
-`sparkles-owl`).
+overlays and compiles `sparkles-core`, its satellite crates (`sparkles-mapping`,
+`sparkles-schema`, `sparkles-incremental`, `sparkles-backup`, `sparkles-graphql`,
+`sparkles-shacl`, `sparkles-shex`, `sparkles-reasoner`) and the `sparkles` facade while
+keeping `sparkles-server` stubbed. The fourth derivation (`sparkles-cli`) overlays
+`crates/sparkles-server`, compiles only `sparkles-server` and links the binary.
+Source-content edits inside `crates/sparkles-server` that preserve workspace metadata
+therefore reuse the first three layers, and source-content edits inside `sparkles-core`
+or a satellite reuse the third-party and foundation layers (including `sparkles-owl`).
+Adding a workspace crate or changing a local path dependency requires updating the
+matching crate lists in `nix/sources.nix`, where evaluation-time closure assertions fail
+before compilation if any dependency is omitted.
 
 `sparkles` and `sparkles-cli` share one binary and all intermediate layers. The Nix build
 embeds no UI in the binary, and `sparkles` is a small wrapper that sets `SPARKLES_UI_DIR`

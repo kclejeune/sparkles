@@ -10,6 +10,22 @@
 # - Each language binding (`sparkles-py`, `sparkles-ffi`, `sparkles-node`) receives only
 #   its transitive `binding-deps` crate closure (excluding `sparkles-server`,
 #   `sparkles-fmt-wasm`, unrelated server-only crates, and tests/examples).
+#
+# When adding a workspace crate or changing a local path dependency in any `Cargo.toml`,
+# update the matching crate list(s) below (and `binding-deps` in `mise.toml` when a
+# binding's closure changes):
+# - `foundationCrates`: workspace crates used by `sparkles-server` with no dependency on
+#   `sparkles-core`.
+# - `engineCrates`: `sparkles-core`, its satellites, and the `sparkles` facade.
+# - `serverCrates`: the server/CLI binary crate (`sparkles-server`).
+# - `unitTestCrates`: transitive default-feature and dev-dependency closure of
+#   `cargo test -p sparkles-core -p sparkles --lib` (`checks.sparkles-tests`).
+# - `bindingDepCrates`: transitive workspace closure shared by `sparkles-py`,
+#   `sparkles-ffi`, and `sparkles-node`.
+# - `fmtWasmCrates`: transitive workspace closure of `sparkles-fmt-wasm`.
+#
+# Evaluation-time closure assertions below verify every list against `crates/*/Cargo.toml`
+# so an omitted path dependency fails during `nix eval` before compilation starts.
 {
   lib,
   craneLib ? null,
@@ -100,12 +116,17 @@ let
   # Layer 1 (foundation): all upstream and independent crates used by `sparkles-server`
   # that do not depend on `sparkles-core`. Editing `sparkles-core`, satellites, `sparkles`,
   # or `sparkles-server` hits this layer in the cache and skips compiling `sparkles-owl`
-  # (`codegen-units = 1`), `sparkles-fmt`, `sparkles-embed`, `sparkles-office`, etc.
+  # (`codegen-units = 1`), `sparkles-ontology`, `sparkles-geometry`, `sparkles-text`,
+  # `sparkles-graph`, `sparkles-fmt`, `sparkles-embed`, `sparkles-office`, etc.
   foundationCrates = [
     "sparkles-budget"
     "sparkles-alloc"
     "sparkles-shaclc"
+    "sparkles-ontology"
     "sparkles-owl"
+    "sparkles-geometry"
+    "sparkles-text"
+    "sparkles-graph"
     "sparkles-fmt"
     "sparkles-modelstore"
     "sparkles-embed"
@@ -114,11 +135,15 @@ let
     "sparkles-client"
   ];
 
-  # Layer 2 (engine): `sparkles-core`, its satellite crates, and the `sparkles` facade.
+  # Layer 2 (engine): `sparkles-core`, its satellite crates (including `sparkles-mapping`,
+  # `sparkles-schema`, and `sparkles-incremental`), and the `sparkles` facade.
   # Editing `sparkles-server` hits Layers 0, 1, and 2 in the cache and recompiles only
   # `sparkles-server` plus final linking.
   engineCrates = [
     "sparkles-core"
+    "sparkles-mapping"
+    "sparkles-schema"
+    "sparkles-incremental"
     "sparkles-backup"
     "sparkles-graphql"
     "sparkles-shacl"
@@ -130,15 +155,38 @@ let
   # Layer 3 (server): the server and CLI binary crate.
   serverCrates = [ "sparkles-server" ];
 
+  # Transitive default-feature + dev-dependency closure of
+  # `cargo test --locked -p sparkles-core -p sparkles --lib` (`checks.sparkles-tests`).
+  unitTestCrates = [
+    "sparkles-alloc"
+    "sparkles-budget"
+    "sparkles-ontology"
+    "sparkles-geometry"
+    "sparkles-text"
+    "sparkles-graph"
+    "sparkles-core"
+    "sparkles-mapping"
+    "sparkles-schema"
+    "sparkles-incremental"
+    "sparkles"
+  ];
+
   # Transitive workspace dependency closure shared by the language bindings
   # (`sparkles-py`, `sparkles-ffi`, `sparkles-node`), mirroring `binding-deps` in mise.toml.
   bindingDepCrates = [
     "sparkles-alloc"
     "sparkles-budget"
     "sparkles-shaclc"
+    "sparkles-ontology"
     "sparkles-owl"
+    "sparkles-geometry"
+    "sparkles-text"
+    "sparkles-graph"
     "sparkles-fmt"
     "sparkles-core"
+    "sparkles-mapping"
+    "sparkles-schema"
+    "sparkles-incremental"
     "sparkles-backup"
     "sparkles-graphql"
     "sparkles-shacl"
@@ -146,6 +194,94 @@ let
     "sparkles-reasoner"
     "sparkles"
   ];
+
+  # Transitive workspace dependency closure of `sparkles-fmt-wasm` (`nix/fmt-wasm.nix`).
+  fmtWasmCrates = [
+    "sparkles-fmt"
+    "sparkles-fmt-wasm"
+    "sparkles-shaclc"
+  ];
+
+  # Local workspace crate dependencies declared in `crates/<name>/Cargo.toml`.
+  workspaceDepsOf =
+    {
+      includeOptional ? true,
+      includeDev ? false,
+    }:
+    name:
+    let
+      manifest = lib.importTOML (../crates + "/${name}/Cargo.toml");
+      extract =
+        attrs:
+        lib.pipe attrs [
+          (lib.mapAttrsToList (
+            depName: spec:
+            let
+              isAttr = builtins.isAttrs spec;
+              pkg = if isAttr && spec ? package then spec.package else depName;
+              isOptional = isAttr && (spec.optional or false);
+            in
+            if (includeOptional || !isOptional) && lib.elem pkg workspaceCrateNames then pkg else null
+          ))
+          (lib.filter (x: x != null))
+        ];
+    in
+    lib.unique (
+      extract (manifest.dependencies or { })
+      ++ extract (manifest.build-dependencies or { })
+      ++ lib.optionals includeDev (extract (manifest.dev-dependencies or { }))
+    );
+
+  missingDeps =
+    {
+      crates,
+      roots ? crates,
+      includeOptional ? true,
+      includeDev ? false,
+    }:
+    lib.unique (
+      lib.concatMap (
+        root:
+        lib.filter (dep: !(lib.elem dep crates)) (
+          workspaceDepsOf { inherit includeOptional includeDev; } root
+        )
+      ) roots
+    );
+
+  missingFoundation = missingDeps { crates = foundationCrates; };
+  missingEngine = missingDeps { crates = foundationCrates ++ engineCrates; };
+  missingServer = missingDeps { crates = foundationCrates ++ engineCrates ++ serverCrates; };
+  missingUnitTest = lib.unique (
+    lib.filter (c: !(lib.elem c unitTestCrates)) [
+      "sparkles-core"
+      "sparkles"
+    ]
+    ++ missingDeps {
+      crates = unitTestCrates;
+      roots = [
+        "sparkles-core"
+        "sparkles"
+      ];
+      includeOptional = false;
+      includeDev = true;
+    }
+    ++ missingDeps {
+      crates = unitTestCrates;
+      roots = unitTestCrates;
+      includeOptional = false;
+      includeDev = false;
+    }
+  );
+  missingBindingDeps = missingDeps {
+    crates = bindingDepCrates;
+    roots = excludedWorkspaceCrates ++ bindingDepCrates;
+  };
+  missingFmtWasm = missingDeps { crates = fmtWasmCrates; };
+  overlappingLayers = lib.unique (
+    lib.intersectLists foundationCrates engineCrates
+    ++ lib.intersectLists foundationCrates serverCrates
+    ++ lib.intersectLists engineCrates serverCrates
+  );
 
   # Overlay the real files of `crates` (and optionally `vendor/spargebra` plus extra
   # filesets) onto the shared root-workspace `mkDummySrc` base.
@@ -246,6 +382,23 @@ let
       );
     };
 in
+assert lib.assertMsg (overlappingLayers == [ ])
+  "nix/sources.nix: crates listed in multiple CLI build layers: ${lib.concatStringsSep ", " overlappingLayers}";
+assert lib.assertMsg (
+  !(lib.elem "sparkles-core" foundationCrates)
+) "nix/sources.nix: sparkles-core belongs in engineCrates, not foundationCrates";
+assert lib.assertMsg (missingFoundation == [ ])
+  "nix/sources.nix: foundationCrates is missing workspace dependencies: ${lib.concatStringsSep ", " missingFoundation}";
+assert lib.assertMsg (missingEngine == [ ])
+  "nix/sources.nix: foundationCrates ++ engineCrates is missing workspace dependencies: ${lib.concatStringsSep ", " missingEngine}";
+assert lib.assertMsg (missingServer == [ ])
+  "nix/sources.nix: CLI layers are missing workspace dependencies: ${lib.concatStringsSep ", " missingServer}";
+assert lib.assertMsg (missingUnitTest == [ ])
+  "nix/sources.nix: unitTestCrates is missing workspace dependencies: ${lib.concatStringsSep ", " missingUnitTest}";
+assert lib.assertMsg (missingBindingDeps == [ ])
+  "nix/sources.nix: bindingDepCrates is missing workspace dependencies: ${lib.concatStringsSep ", " missingBindingDeps}";
+assert lib.assertMsg (missingFmtWasm == [ ])
+  "nix/sources.nix: fmtWasmCrates is missing workspace dependencies: ${lib.concatStringsSep ", " missingFmtWasm}";
 {
   inherit
     excludedWorkspaceCrates
@@ -259,7 +412,9 @@ in
     foundationCrates
     engineCrates
     serverCrates
+    unitTestCrates
     bindingDepCrates
+    fmtWasmCrates
     mkWorkspaceLayerSrc
     mkBindingDummySrc
     mkBindingSrc

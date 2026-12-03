@@ -8,13 +8,15 @@
 #      alone, with every workspace crate and `vendor/spargebra` stubbed.
 #   1. `depsFoundation` (`sparkles-deps-foundation`): builds on `deps3p` and compiles
 #      `vendor/spargebra` plus all upstream and independent workspace crates that do not
-#      depend on `sparkles-core` (`sparkles-owl`, `sparkles-fmt`, `sparkles-embed`,
+#      depend on `sparkles-core` (`sparkles-ontology`, `sparkles-owl`, `sparkles-geometry`,
+#      `sparkles-text`, `sparkles-graph`, `sparkles-fmt`, `sparkles-embed`,
 #      `sparkles-office`, etc.). Editing `sparkles-core`, satellites, `sparkles`, or
 #      `sparkles-server` hits Layers 0 and 1 in the cache.
 #   2. `depsEngine` (`sparkles-deps-engine`): builds on `depsFoundation` and compiles
-#      `sparkles-core`, its satellites (`reasoner`, `shacl`, `shex`, `graphql`, `backup`),
-#      and the `sparkles` facade, keeping `sparkles-server` stubbed. Editing
-#      `sparkles-server` hits Layers 0, 1, and 2 in the cache.
+#      `sparkles-core`, its satellites (`mapping`, `schema`, `incremental`, `reasoner`,
+#      `shacl`, `shex`, `graphql`, `backup`), and the `sparkles` facade, keeping
+#      `sparkles-server` stubbed. Editing `sparkles-server` hits Layers 0, 1, and 2 in the
+#      cache.
 #   3. `sparkles-cli` (`bin`): builds on `depsEngine`, compiling only `sparkles-server`
 #      and linking the final binary.
 #
@@ -118,13 +120,7 @@ let
   );
 
   testSrc = sources.mkWorkspaceLayerSrc {
-    crates = [
-      "sparkles-alloc"
-      "sparkles-budget"
-      "sparkles-owl"
-      "sparkles-core"
-      "sparkles"
-    ];
+    crates = sources.unitTestCrates;
     extraFilesets = [
       ../crates/sparkles-core/tests
       ../testsuite/trix

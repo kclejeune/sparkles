@@ -58,11 +58,7 @@ let
   # The workspace with every crate stubbed except the formatter, its WebAssembly crate,
   # the SHACLC parser, and vendored spargebra (excluding tests and fuzz targets).
   src = sources.mkWorkspaceLayerSrc {
-    crates = [
-      "sparkles-fmt"
-      "sparkles-fmt-wasm"
-      "sparkles-shaclc"
-    ];
+    crates = sources.fmtWasmCrates;
     extraFilesets = [ ../scripts/build-fmt-wasm.sh ];
     extraCopyScript = real: ''
       mkdir -p "$out/scripts"
