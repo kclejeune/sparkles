@@ -80,8 +80,20 @@ pub mod dict {
             self.inner.words()
         }
 
+        pub fn fingerprint(&self) -> String {
+            self.inner.fingerprint()
+        }
+
+        pub(super) fn matches_legacy_morph_v1(&self, recorded: Option<&str>) -> bool {
+            self.inner.matches_legacy_morph_v1(recorded)
+        }
+
         pub(super) fn tokenizer(&self) -> sparkles_text::dict::DictTokenizer {
             sparkles_text::dict::DictTokenizer(self.inner.clone())
+        }
+
+        pub(super) fn legacy_morph_v1_tokenizer(&self) -> sparkles_text::dict::DictTokenizer {
+            sparkles_text::dict::DictTokenizer(Arc::new(self.inner.with_legacy_morph_v1()))
         }
     }
 
@@ -97,10 +109,42 @@ pub mod dict {
         })?)
     }
 
+    /// Loads only the installed base `.sdict` for `name` without reading any sidecar user
+    /// dictionary (used by pre-upgrade v1 immutable snapshot pins).
+    pub(super) fn load_base(name: &str) -> Result<Arc<Dictionary>> {
+        Ok(Arc::new(Dictionary::from_arc(
+            sparkles_text::dict::load_base(name)?,
+        )))
+    }
+
     /// Writes a compiled dictionary as an analyzer's installed one, replacing any, and
     /// returns its SHA-256.
     pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
         Ok(sparkles_text::dict::install(name, bytes)?)
+    }
+
+    #[cfg(test)]
+    pub(super) struct DirGuard {
+        prev: std::path::PathBuf,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(test)]
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            set_dir(&self.prev);
+        }
+    }
+
+    /// Serializes process-wide dictionary directory overrides across `sparkles-core` unit
+    /// tests and restores the previous directory before releasing the lock.
+    #[cfg(test)]
+    pub(super) fn override_dir(new_dir: &Path) -> DirGuard {
+        static TEST_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = dir();
+        set_dir(new_dir);
+        DirGuard { prev, _lock: lock }
     }
 
     #[cfg(test)]
@@ -109,19 +153,11 @@ pub mod dict {
         use std::fs::{File, FileTimes};
         use std::time::{Duration, UNIX_EPOCH};
 
-        struct DirGuard(std::path::PathBuf);
-        impl Drop for DirGuard {
-            fn drop(&mut self) {
-                set_dir(&self.0);
-            }
-        }
-
         #[test]
         fn reload_releases_wrapper_and_inner_when_pinned_tokenizer_drops() {
-            let _restore = DirGuard(dir());
             let tmp = tempfile::tempdir().unwrap();
             let dicts = tmp.path().join("dicts");
-            set_dir(&dicts);
+            let _restore = override_dir(&dicts);
 
             let source = tmp.path().join("dict.txt");
             std::fs::write(&source, "研究 100\n生命 100\n").unwrap();
@@ -288,7 +324,7 @@ impl TextConfig {
         #[cfg(feature = "text-cjk-dict")]
         let used = names
             .into_iter()
-            .map(|name| Ok((name.to_string(), dict::load(name)?.sha256.clone())))
+            .map(|name| Ok((name.to_string(), dict::load(name)?.fingerprint())))
             .collect::<Result<_>>()?;
         #[cfg(not(feature = "text-cjk-dict"))]
         let used = Default::default();
@@ -1061,7 +1097,11 @@ mod imp {
             .build()
     }
 
-    fn register_tokenizer(index: &Index, config: &TextConfig) -> Result<()> {
+    fn register_tokenizer(
+        index: &Index,
+        config: &TextConfig,
+        allow_legacy_morph_v1: bool,
+    ) -> Result<()> {
         index.tokenizers().register(TOKENIZER, standard_analyzer());
         for a in Analyzer::every().filter(|a| !a.needs_dictionary()) {
             index
@@ -1070,34 +1110,67 @@ mod imp {
         }
         for (_, a) in config.languages.resolve() {
             if a.needs_dictionary() {
-                index
-                    .tokenizers()
-                    .register(&tokenizer_name(a), dictionary_analyzer(a, config)?);
+                index.tokenizers().register(
+                    &tokenizer_name(a),
+                    dictionary_analyzer(a, config, allow_legacy_morph_v1)?,
+                );
             }
         }
         Ok(())
     }
 
-    /// A dictionary analyzer: the installed dictionary, which must be the one the
-    /// configuration recorded, then lowercasing.
+    /// A dictionary analyzer: the installed dictionary, which must match the analysis
+    /// fingerprint the configuration recorded (or, for immutable pre-upgrade snapshot
+    /// pins, the raw v1 `.sdict` SHA-256), then lowercasing.
     #[cfg(feature = "text-cjk-dict")]
-    fn dictionary_analyzer(a: Analyzer, config: &TextConfig) -> Result<TextAnalyzer> {
-        let d = super::dict::load(a.name())?;
-        if config.dictionaries.get(a.name()) != Some(&d.sha256) {
-            return Err(Error::Invalid(format!(
-                "full-text index: the installed {} dictionary is not the one this index was \
-                 configured with; the index adopts it when the store next opens, or when it is \
-                 configured again",
-                a.name()
-            )));
-        }
-        Ok(TextAnalyzer::builder(d.tokenizer())
+    fn dictionary_analyzer(
+        a: Analyzer,
+        config: &TextConfig,
+        allow_legacy_morph_v1: bool,
+    ) -> Result<TextAnalyzer> {
+        let recorded = config.dictionaries.get(a.name()).map(String::as_str);
+        let tokenizer = match super::dict::load(a.name()) {
+            Ok(d) => {
+                if recorded == Some(d.fingerprint().as_str()) {
+                    d.tokenizer()
+                } else if allow_legacy_morph_v1 && d.matches_legacy_morph_v1(recorded) {
+                    d.legacy_morph_v1_tokenizer()
+                } else {
+                    return Err(Error::Invalid(format!(
+                        "full-text index: the installed {} dictionary is not the one this index was \
+                         configured with; the index adopts it when the store next opens, or when it is \
+                         configured again",
+                        a.name()
+                    )));
+                }
+            }
+            Err(load_err) => {
+                // Pre-upgrade named snapshot pins recorded only the raw v1 `.sdict`
+                // SHA-256 without a sidecar user dictionary. Open the base `.sdict`
+                // directly so a malformed sidecar cannot prevent an unchanged historical
+                // pin from opening, while active and current-fingerprint opens still
+                // surface the sidecar validation error.
+                if allow_legacy_morph_v1
+                    && let Ok(base) = super::dict::load_base(a.name())
+                    && base.matches_legacy_morph_v1(recorded)
+                {
+                    base.legacy_morph_v1_tokenizer()
+                } else {
+                    return Err(load_err);
+                }
+            }
+        };
+        Ok(TextAnalyzer::builder(tokenizer)
             .filter(super::filters::MapFilter(super::filters::lowercase))
             .build())
     }
 
     #[cfg(not(feature = "text-cjk-dict"))]
-    fn dictionary_analyzer(a: Analyzer, _config: &TextConfig) -> Result<TextAnalyzer> {
+    fn dictionary_analyzer(
+        a: Analyzer,
+        _config: &TextConfig,
+        _allow_legacy_morph_v1: bool,
+    ) -> Result<TextAnalyzer> {
         Err(Error::Unsupported(format!(
             "the {} analyzer needs a build with the text-cjk-dict feature",
             a.name()
@@ -1526,7 +1599,7 @@ mod imp {
                 builder.create_in_dir(d).map_err(text_err)?
             }
         };
-        register_tokenizer(&index, config)?;
+        register_tokenizer(&index, config, false)?;
         Ok((index, fields))
     }
 
@@ -1537,9 +1610,17 @@ mod imp {
 
     /// Open the index in `<root>/text/` for maintenance without per-commit fsync.
     fn open_index(root: &Path, config: &TextConfig) -> Result<(Index, Fields, LazySyncDir)> {
+        open_index_with_mode(root, config, false)
+    }
+
+    fn open_index_with_mode(
+        root: &Path,
+        config: &TextConfig,
+        allow_legacy_morph_v1: bool,
+    ) -> Result<(Index, Fields, LazySyncDir)> {
         let dir = LazySyncDir::open(&root.join("text"), marker(root))?;
         let index = Index::open(dir.clone()).map_err(text_err)?;
-        register_tokenizer(&index, config)?;
+        register_tokenizer(&index, config, allow_legacy_morph_v1)?;
         let (expected, fields) = schema(config);
         if index.schema() != expected {
             return Err(text_err("unexpected index schema"));
@@ -2351,11 +2432,19 @@ mod imp {
         root: Option<&Path>,
         config: &TextConfig,
     ) -> std::result::Result<ExistingIndex, RecoveryReason> {
+        inspect_existing_with_mode(root, config, false)
+    }
+
+    fn inspect_existing_with_mode(
+        root: Option<&Path>,
+        config: &TextConfig,
+        allow_legacy_morph_v1: bool,
+    ) -> std::result::Result<ExistingIndex, RecoveryReason> {
         let root = root.ok_or(RecoveryReason::InMemory)?;
         if !root.join("text").exists() {
             return Err(RecoveryReason::Missing);
         }
-        let (index, fields, dir) = open_index(root, config)
+        let (index, fields, dir) = open_index_with_mode(root, config, allow_legacy_morph_v1)
             .inspect_err(|e| tracing::warn!(target: "sparkles::text::imp", "{e}; rebuilding"))
             .map_err(|_| RecoveryReason::Unreadable)?;
         if dir.is_marked() {
@@ -2982,7 +3071,7 @@ mod imp {
         }
 
         fn inspect_pin(root: &Path, config: &TextConfig, seq: u64) -> Result<ExistingIndex> {
-            let existing = inspect_existing(Some(root), config)
+            let existing = inspect_existing_with_mode(Some(root), config, true)
                 .map_err(|reason| text_err(format!("snapshot text index: {reason:?}")))?;
             if existing.payload.format != FORMAT
                 || existing.payload.seq != seq
@@ -4923,9 +5012,9 @@ mod imp {
                 let mut config = TextConfig::default();
                 config.dictionaries.insert(
                     a.name().to_string(),
-                    super::super::dict::load(a.name()).unwrap().sha256.clone(),
+                    super::super::dict::load(a.name()).unwrap().fingerprint(),
                 );
-                dictionary_analyzer(a, &config).unwrap()
+                dictionary_analyzer(a, &config, false).unwrap()
             } else {
                 language_analyzer(a)
             };
@@ -5018,6 +5107,219 @@ mod imp {
                 failures.len(),
                 failures.join("\n")
             );
+        }
+
+        /// Pre-upgrade active indexes and named snapshot text pins saved the raw v1 `.sdict`
+        /// SHA-256 in `TextConfig.dictionaries`. After the UTF-16 lattice revision, active
+        /// `with_dictionaries()` refreshes to `Dictionary::fingerprint()` (forcing active
+        /// rebuild), while immutable pre-upgrade pins open via `legacy_morph_v1` and remain
+        /// searchable against their v1 postings (even with a malformed sidecar user dictionary)
+        /// until explicitly rebuilt.
+        #[cfg(feature = "text-cjk-dict")]
+        #[test]
+        fn morph_v1_upgrade_rebuilds_active_and_keeps_pins_searchable() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dicts = tmp.path().join("dicts");
+            let _restore = super::super::dict::override_dir(&dicts);
+
+            // Compile and install an IPADIC dictionary whose `char.def` classifies `0xD840`
+            // (the high surrogate of U+20000) as KANJI while low surrogates stay DEFAULT,
+            // with `𠀀` at cost 1000 and `𠀀𠀀` at cost 0. Pre-upgrade v1 applies a 6,000
+            // search-mode compound penalty and indexes `𠀀𠀀` as two `𠀀` tokens, whereas
+            // UTF-16 v2 applies no penalty and emits one `𠀀𠀀` token.
+            let src = tmp.path().join("ja");
+            std::fs::create_dir(&src).unwrap();
+            std::fs::write(
+                src.join("char.def"),
+                "DEFAULT 0 1 0\nKANJI 0 0 2\n0x4E00..0x9FFF KANJI\n0xD840 KANJI\n",
+            )
+            .unwrap();
+            std::fs::write(src.join("matrix.def"), "2 2\n0 0 0\n0 1 0\n1 0 0\n1 1 0\n").unwrap();
+            std::fs::write(
+                src.join("lex.csv"),
+                "東京,1,1,100,名詞,固有名詞,地域,一般,*,*,東京,トウキョウ,トーキョー\n\
+                 \u{20000},1,1,1000,名詞,一般,*,*,*,*,*,*,*\n\
+                 \u{20000}\u{20000},1,1,0,名詞,一般,*,*,*,*,*,*,*\n",
+            )
+            .unwrap();
+            std::fs::write(
+                src.join("unk.def"),
+                "DEFAULT,1,1,9000,名詞,一般,*,*,*,*,*\n\
+                 KANJI,1,1,9000,名詞,一般,*,*,*,*,*\n",
+            )
+            .unwrap();
+            let bytes =
+                super::super::dict::compile(&src, super::super::dict::Layout::Ipadic).unwrap();
+            let raw_sha = super::super::dict::install("ja-dict", &bytes).unwrap();
+            let loaded = super::super::dict::load("ja-dict").unwrap();
+            assert_eq!(loaded.sha256, raw_sha);
+            assert_ne!(loaded.fingerprint(), raw_sha);
+
+            // Build a pre-upgrade TextConfig whose `dictionaries["ja-dict"]` holds the raw
+            // v1 `.sdict` SHA-256 (what `3fa5d1103` wrote into `text.json` and pin metadata).
+            let mut legacy_cfg = TextConfig {
+                languages: Languages::from_args(&["ja=ja-dict"]).unwrap(),
+                ..TextConfig::default()
+            };
+            legacy_cfg
+                .dictionaries
+                .insert("ja-dict".to_string(), raw_sha.clone());
+
+            // 1. Active index refresh sees `refreshed != legacy_cfg` (triggers rebuild on open)
+            //    and strict active `dictionary_analyzer(..., false)` refuses the stale raw digest.
+            let refreshed = legacy_cfg.clone().with_dictionaries().unwrap();
+            assert_ne!(refreshed, legacy_cfg);
+            assert_eq!(
+                refreshed.dictionaries.get("ja-dict").map(String::as_str),
+                Some(loaded.fingerprint().as_str())
+            );
+            assert!(dictionary_analyzer(Analyzer::JaDict, &legacy_cfg, false).is_err());
+
+            // 2. Build an immutable pin directory containing explicit pre-upgrade v1 postings
+            //    oracles (using `PreTokenizedString` so queries are checked against the actual
+            //    pre-upgrade token sequences rather than circularly against the query analyzer):
+            //    - doc A: pre-upgrade v1 postings for `𠀀𠀀` => `["𠀀", "𠀀"]` at positions 0, 1
+            //    - doc B: pre-upgrade v1 postings for `U+0530 + 512 * U+20001` (where `0xD840`
+            //      is KANJI and `U+0530` is DEFAULT, or 512 * U+24000 whose high surrogate
+            //      `0xD850` is DEFAULT) => token 0 (1023 UTF-16 units) + token 1 (`"\u{24000}"`)
+            let mut boundary_prefix = String::from("\u{0530}");
+            for _ in 0..511 {
+                boundary_prefix.push('\u{24000}');
+            }
+            let boundary_full = format!("{boundary_prefix}\u{24000}");
+            let boundary_oracle = tantivy::tokenizer::PreTokenizedString {
+                text: boundary_full.clone(),
+                tokens: vec![
+                    tantivy::tokenizer::Token {
+                        offset_from: 0,
+                        offset_to: boundary_prefix.len(),
+                        position: 0,
+                        text: boundary_prefix.clone(),
+                        position_length: 1,
+                    },
+                    tantivy::tokenizer::Token {
+                        offset_from: boundary_prefix.len(),
+                        offset_to: boundary_full.len(),
+                        position: 1,
+                        text: "\u{24000}".to_string(),
+                        position_length: 1,
+                    },
+                ],
+            };
+            let compound_oracle = tantivy::tokenizer::PreTokenizedString {
+                text: "\u{20000}\u{20000}".to_string(),
+                tokens: vec![
+                    tantivy::tokenizer::Token {
+                        offset_from: 0,
+                        offset_to: 4,
+                        position: 0,
+                        text: "\u{20000}".to_string(),
+                        position_length: 1,
+                    },
+                    tantivy::tokenizer::Token {
+                        offset_from: 4,
+                        offset_to: 8,
+                        position: 1,
+                        text: "\u{20000}".to_string(),
+                        position_length: 1,
+                    },
+                ],
+            };
+            let pin_root = tmp.path().join("pin");
+            std::fs::create_dir_all(pin_root.join("text")).unwrap();
+            let (schema, fields) = schema(&legacy_cfg);
+            let idx = Index::create_in_dir(pin_root.join("text"), schema).unwrap();
+            register_tokenizer(&idx, &legacy_cfg, true).unwrap();
+            let (lang_field, _) = fields.text_for(Some("ja"));
+            let mut w = idx.writer_with_num_threads(1, 15_000_000).unwrap();
+            w.add_document(tantivy::doc!(lang_field => compound_oracle))
+                .unwrap();
+            w.add_document(tantivy::doc!(lang_field => boundary_oracle))
+                .unwrap();
+            let payload = serde_json::to_string(&Payload {
+                format: FORMAT,
+                config: config_hash(&legacy_cfg),
+                seq: 7,
+                epoch: 1,
+            })
+            .unwrap();
+            let mut prep = w.prepare_commit().unwrap();
+            prep.set_payload(&payload);
+            prep.commit().unwrap();
+            drop(w);
+            drop(idx);
+
+            let check_pin_queries = |view: &TextView| {
+                let resolved = view.resolved().unwrap();
+                let searcher = &resolved.searcher;
+                // Compound phrase query `"\u{20000}\u{20000}"` must analyze via legacy v1
+                // search-mode penalty into `["𠀀", "𠀀"]` and hit the pre-upgrade posting.
+                let q_compound = super::super::lucene::parse(
+                    "\"\u{20000}\u{20000}\"",
+                    searcher,
+                    lang_field,
+                    Some(Analyzer::JaDict),
+                )
+                .unwrap();
+                assert_eq!(
+                    searcher
+                        .search(&q_compound.query, &tantivy::collector::Count)
+                        .unwrap(),
+                    1
+                );
+                // Boundary query on the full 1025-unit literal must cut before the crossing
+                // surrogate pair and match the pre-upgrade posting.
+                let q_boundary = super::super::lucene::parse(
+                    &format!("\"{boundary_full}\""),
+                    searcher,
+                    lang_field,
+                    Some(Analyzer::JaDict),
+                )
+                .unwrap();
+                assert_eq!(
+                    searcher
+                        .search(&q_boundary.query, &tantivy::collector::Count)
+                        .unwrap(),
+                    1
+                );
+            };
+
+            // Opening the pre-upgrade pin succeeds with unchanged v1 `.sdict` bytes and
+            // matches both pre-upgrade postings oracles.
+            let view = TextIndex::open_pin(&pin_root, legacy_cfg.clone(), 7).unwrap();
+            check_pin_queries(&view);
+            drop(view);
+
+            // 3. A malformed sidecar (`ja-dict.user.txt` with invalid UTF-8) must NOT block
+            //    opening the matching pre-upgrade raw-digest pin, while active and
+            //    current-fingerprint opens still fail sidecar validation.
+            std::fs::write(
+                sparkles_text::dict::user_dict_path_of("ja-dict"),
+                [0xA4, 0xA2, 0x0A],
+            )
+            .unwrap();
+            assert!(legacy_cfg.clone().with_dictionaries().is_err());
+            assert!(dictionary_analyzer(Analyzer::JaDict, &refreshed, false).is_err());
+            assert!(dictionary_analyzer(Analyzer::JaDict, &refreshed, true).is_err());
+            let view_with_bad_sidecar =
+                TextIndex::open_pin(&pin_root, legacy_cfg.clone(), 7).unwrap();
+            check_pin_queries(&view_with_bad_sidecar);
+            drop(view_with_bad_sidecar);
+
+            // 4. Replacing `ja-dict.sdict` with a different dictionary still refuses the pin,
+            //    both with the malformed sidecar present and after removing it.
+            std::fs::write(
+                src.join("lex.csv"),
+                "東京,1,1,100,名詞,固有名詞,地域,一般,*,*,東京,トウキョウ,トーキョー\n\
+                 京都,1,1,100,名詞,固有名詞,地域,一般,*,*,京都,キョウト,キョート\n",
+            )
+            .unwrap();
+            let other_bytes =
+                super::super::dict::compile(&src, super::super::dict::Layout::Ipadic).unwrap();
+            super::super::dict::install("ja-dict", &other_bytes).unwrap();
+            assert!(TextIndex::open_pin(&pin_root, legacy_cfg.clone(), 7).is_err());
+            std::fs::remove_file(sparkles_text::dict::user_dict_path_of("ja-dict")).unwrap();
+            assert!(TextIndex::open_pin(&pin_root, legacy_cfg, 7).is_err());
         }
 
         /// `ja-dict` and `ko-dict` against the tokens Kuromoji and Nori 9.11 made of the

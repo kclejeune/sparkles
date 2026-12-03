@@ -46,9 +46,39 @@ use tantivy_fst::raw::Fst;
 #[rustfmt::skip]
 mod java_tables;
 mod morph;
+mod smartcn;
+mod user;
 
-/// The version of the compiled dictionary format.
-pub const FORMAT_VERSION: u32 = 1;
+pub use user::UserDictionary;
+
+/// Kuromoji's segmentation mode for `ja-dict`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum JapaneseMode {
+    /// Pure Viterbi segmentation without compound splitting or unknown-word unigrams.
+    Normal,
+    /// Search mode (Lucene's default): penalizes and splits long compounds.
+    #[default]
+    Search,
+    /// Extended mode: search mode plus unigram splitting of unknown words.
+    Extended,
+}
+
+impl JapaneseMode {
+    /// The Kuromoji mode implied by an analyzer name (`ja-dict`, `ja-dict-normal`,
+    /// `ja-dict-extended`).
+    pub fn of_name(name: &str) -> JapaneseMode {
+        match name {
+            "ja-dict-normal" => JapaneseMode::Normal,
+            "ja-dict-extended" => JapaneseMode::Extended,
+            _ => JapaneseMode::Search,
+        }
+    }
+}
+
+/// The current version of the compiled dictionary format. Readers accept format versions
+/// 1 (IPADIC, mecab-ko-dic, frequency word list) and 2 (adds SmartChineseAnalyzer) and
+/// refuse any other version.
+pub const FORMAT_VERSION: u32 = 2;
 const MAGIC: &[u8; 8] = b"SPKSDICT";
 /// A string id that stands for no string.
 const NONE: u32 = u32::MAX;
@@ -68,12 +98,16 @@ pub enum Layout {
     Ipadic = 1,
     /// mecab-ko-dic, for `ko-dict`
     KoDic = 2,
-    /// a word list with frequencies, for `zh-dict`
+    /// a word list with frequencies, for legacy `zh-dict`
     Frequency = 3,
+    /// Lucene's SmartChineseAnalyzer word + bigram dictionary, for `zh-dict`
+    SmartCn = 4,
 }
 
 impl Layout {
-    /// The layout of an analyzer's dictionary, by the analyzer's name.
+    /// The default layout of a canonical installable dictionary (`ja-dict`, `ko-dict`,
+    /// or `zh-dict`). Mode aliases such as `ja-dict-normal` and `ja-dict-extended` share
+    /// `ja-dict.sdict` and are accepted by [`Layout::matches_name`] and [`load`].
     pub fn of(name: &str) -> Option<Layout> {
         match name {
             "ja-dict" => Some(Layout::Ipadic),
@@ -83,13 +117,34 @@ impl Layout {
         }
     }
 
+    /// Whether a compiled dictionary with this layout can serve analyzer `name`.
+    /// `zh-dict` accepts both [`Layout::SmartCn`] and [`Layout::Frequency`].
+    pub fn matches_name(self, name: &str) -> bool {
+        match name {
+            "ja-dict" | "ja-dict-normal" | "ja-dict-extended" => self == Layout::Ipadic,
+            "ko-dict" => self == Layout::KoDic,
+            "zh-dict" => matches!(self, Layout::SmartCn | Layout::Frequency),
+            _ => false,
+        }
+    }
+
     fn from_u8(b: u8) -> Option<Layout> {
         match b {
             1 => Some(Layout::Ipadic),
             2 => Some(Layout::KoDic),
             3 => Some(Layout::Frequency),
+            4 => Some(Layout::SmartCn),
             _ => None,
         }
+    }
+}
+
+/// The installed `.sdict` stem shared by an analyzer name (`ja-dict-normal` and
+/// `ja-dict-extended` share `ja-dict.sdict`).
+fn base_dict_name(name: &str) -> &str {
+    match name {
+        "ja-dict-normal" | "ja-dict-extended" => "ja-dict",
+        other => other,
     }
 }
 
@@ -277,7 +332,7 @@ fn entry_of(
             };
             (strings.id(left_pos), base, parts)
         }
-        Layout::Frequency => (NONE, NONE, NONE),
+        Layout::Frequency | Layout::SmartCn => (NONE, NONE, NONE),
     };
     Ok(Entry {
         left: left as u16,
@@ -549,9 +604,22 @@ fn parse_frequency(file: &Path) -> Result<Parts> {
 }
 
 /// Compiles a dictionary from its source: a MeCab dictionary directory for
-/// [`Layout::Ipadic`] and [`Layout::KoDic`], a word list file for
-/// [`Layout::Frequency`]. Returns the compiled file's bytes.
+/// [`Layout::Ipadic`] and [`Layout::KoDic`], a word list file for [`Layout::Frequency`],
+/// or a SmartCN dictionary directory (`coredict.mem` + `bigramdict.mem`, or
+/// `coredict.txt` + `bigramdict.txt`) for [`Layout::SmartCn`]. Returns the compiled
+/// file's bytes.
 pub fn compile(source: &Path, layout: Layout) -> Result<Vec<u8>> {
+    if layout == Layout::SmartCn {
+        let data = smartcn::parse_source(source)?;
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.push(Layout::SmartCn as u8);
+        smartcn::encode_body(&data, &mut out);
+        let digest = sha2::Sha256::digest(&out);
+        out.extend_from_slice(&digest);
+        return Ok(out);
+    }
     let parts = match layout {
         Layout::Frequency => parse_frequency(source)?,
         _ => parse_mecab(source, layout)?,
@@ -655,8 +723,14 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
+    fn i32(&mut self) -> Result<i32> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
     fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn i64(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
     fn string(&mut self) -> Result<String> {
         let n = self.u32()? as usize;
@@ -672,13 +746,14 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// A compiled dictionary in memory.
-pub struct Dictionary {
+/// Immutable compiled dictionary tables shared across modes and user dictionaries.
+struct DictData {
     layout: Layout,
     strings: Vec<String>,
     entries: Vec<Entry>,
     word_ranges: Vec<(u32, u32)>,
     fst: Fst<Vec<u8>>,
+    size_r: usize,
     size_l: usize,
     costs: Vec<i16>,
     categories: Vec<Category>,
@@ -691,8 +766,63 @@ pub struct Dictionary {
     kanji: Vec<u8>,
     /// the `SYMBOL` category
     symbol: Option<u8>,
-    /// the SHA-256 of the compiled file, hex
+    /// SmartChineseAnalyzer tables when `layout == Layout::SmartCn`
+    smartcn: Option<smartcn::SmartCnData>,
+    /// SHA-256 of the compiled `.sdict` bytes, hex
+    sha256: String,
+}
+
+/// A compiled dictionary in memory, optionally paired with a Kuromoji mode and user
+/// dictionary.
+#[derive(Clone)]
+pub struct Dictionary {
+    data: Arc<DictData>,
+    mode: JapaneseMode,
+    user: Option<Arc<UserDictionary>>,
+    /// When true, reproduce pre-upgrade v1 scalar-aligned unknown runs and scalar-category
+    /// search-mode penalties (matching pre-upgrade v1 immutable snapshot pins).
+    legacy_morph_v1: bool,
+    /// the SHA-256 of the compiled `.sdict` file bytes, hex
     pub sha256: String,
+}
+
+/// Tokenizer revision folded into [`Dictionary::fingerprint`] for `Ipadic` and `KoDic`
+/// dictionaries after switching their lattices to UTF-16 code units, so active stores
+/// opened with unchanged v1 `.sdict` bytes detect the tokenizer change and rebuild.
+const MORPH_TOKENIZER_REV: &[u8] = b":rev:morph-utf16-v2";
+
+fn effective_fingerprint(
+    layout: Layout,
+    base_sha: &str,
+    mode: JapaneseMode,
+    user: Option<&UserDictionary>,
+) -> String {
+    let needs_rev = matches!(layout, Layout::Ipadic | Layout::KoDic);
+    let mode_tag: Option<&[u8]> = if layout == Layout::Ipadic {
+        match mode {
+            JapaneseMode::Search => None,
+            JapaneseMode::Normal => Some(b":mode:normal"),
+            JapaneseMode::Extended => Some(b":mode:extended"),
+        }
+    } else {
+        None
+    };
+    if !needs_rev && mode_tag.is_none() && user.is_none() {
+        return base_sha.to_string();
+    }
+    let mut h = sha2::Sha256::new();
+    h.update(base_sha.as_bytes());
+    if needs_rev {
+        h.update(MORPH_TOKENIZER_REV);
+    }
+    if let Some(m) = mode_tag {
+        h.update(m);
+    }
+    if let Some(u) = user {
+        h.update(b":user:");
+        h.update(u.sha256().as_bytes());
+    }
+    hex(&h.finalize())
 }
 
 impl Dictionary {
@@ -702,9 +832,9 @@ impl Dictionary {
             return Err(bad("not a compiled Sparkles dictionary"));
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if version != FORMAT_VERSION {
+        if version == 0 || version > FORMAT_VERSION {
             return Err(bad(format!(
-                "format version {version} is not one this build reads ({FORMAT_VERSION}); \
+                "format version {version} is not one this build reads (1..={FORMAT_VERSION}); \
                  compile the dictionary again with this build"
             )));
         }
@@ -715,6 +845,47 @@ impl Dictionary {
         }
         let mut r = Reader { b: body, at: 12 };
         let layout = Layout::from_u8(r.u8()?).ok_or_else(|| bad("unknown layout"))?;
+        if layout == Layout::SmartCn {
+            if version < 2 {
+                return Err(bad("SmartCN layout requires format version 2"));
+            }
+            let sc = smartcn::decode_body(&mut r)?;
+            if r.at != body.len() {
+                return Err(bad("unexpected bytes at the end"));
+            }
+            let sha256 = hex(&sha2::Sha256::digest(bytes));
+            let empty_fst = Fst::new(
+                tantivy_fst::MapBuilder::memory()
+                    .into_inner()
+                    .map_err(bad)?,
+            )
+            .map_err(bad)?;
+            let data = Arc::new(DictData {
+                layout,
+                strings: Vec::new(),
+                entries: Vec::new(),
+                word_ranges: Vec::new(),
+                fst: empty_fst,
+                size_r: 0,
+                size_l: 0,
+                costs: Vec::new(),
+                categories: Vec::new(),
+                bmp: Vec::new(),
+                astral: Vec::new(),
+                unknown: Vec::new(),
+                kanji: Vec::new(),
+                symbol: None,
+                smartcn: Some(sc),
+                sha256: sha256.clone(),
+            });
+            return Ok(Dictionary {
+                data,
+                mode: JapaneseMode::Search,
+                user: None,
+                legacy_morph_v1: false,
+                sha256,
+            });
+        }
         let n = r.count(4)?;
         let mut strings = Vec::with_capacity(n);
         for _ in 0..n {
@@ -812,7 +983,8 @@ impl Dictionary {
             .iter()
             .position(|c| c.name == "SYMBOL")
             .map(|i| i as u8);
-        Ok(Dictionary {
+        let raw_sha256 = hex(&sha2::Sha256::digest(bytes));
+        let data = Arc::new(DictData {
             symbol,
             kanji,
             layout,
@@ -820,70 +992,165 @@ impl Dictionary {
             entries,
             word_ranges,
             fst,
+            size_r,
             size_l,
             costs,
             categories,
             bmp,
             astral,
             unknown,
-            sha256: hex(&sha2::Sha256::digest(bytes)),
+            smartcn: None,
+            sha256: raw_sha256.clone(),
+        });
+        Ok(Dictionary {
+            data,
+            mode: JapaneseMode::Search,
+            user: None,
+            legacy_morph_v1: false,
+            sha256: raw_sha256,
         })
     }
 
     pub fn layout(&self) -> Layout {
-        self.layout
+        self.data.layout
+    }
+
+    /// Analysis compatibility fingerprint covering the compiled `.sdict` bytes, tokenizer
+    /// revision (for `Ipadic`/`KoDic`), Kuromoji mode, and any attached user dictionary.
+    /// Unlike [`Self::sha256`] (the raw `.sdict` file digest), this changes whenever
+    /// indexed token streams change.
+    pub fn fingerprint(&self) -> String {
+        if self.legacy_morph_v1 {
+            return self.data.sha256.clone();
+        }
+        effective_fingerprint(
+            self.data.layout,
+            &self.data.sha256,
+            self.mode,
+            self.user.as_deref(),
+        )
+    }
+
+    /// Whether `recorded` matches the pre-upgrade v1 index digest (raw `.sdict` SHA-256
+    /// with no user dictionary and Kuromoji search mode) for this `Ipadic` or `KoDic`
+    /// dictionary. Used to keep immutable pre-upgrade snapshot pins searchable.
+    pub fn matches_legacy_morph_v1(&self, recorded: Option<&str>) -> bool {
+        matches!(self.data.layout, Layout::Ipadic | Layout::KoDic)
+            && self.mode == JapaneseMode::Search
+            && recorded == Some(self.data.sha256.as_str())
+    }
+
+    /// Returns a lightweight handle sharing the same compiled tables configured with
+    /// pre-upgrade v1 scalar-aligned unknown runs, scalar-category search-mode penalties,
+    /// and no user dictionary, matching immutable snapshot text pins created before the
+    /// UTF-16 lattice revision.
+    pub fn with_legacy_morph_v1(&self) -> Dictionary {
+        Dictionary {
+            data: self.data.clone(),
+            mode: JapaneseMode::Search,
+            user: None,
+            legacy_morph_v1: true,
+            sha256: self.data.sha256.clone(),
+        }
+    }
+
+    /// The Kuromoji segmentation mode (`Search` by default; ignored for non-IPADIC
+    /// dictionaries).
+    pub fn mode(&self) -> JapaneseMode {
+        self.mode
+    }
+
+    /// Returns a lightweight handle sharing the same compiled tables with a different
+    /// Kuromoji [`JapaneseMode`].
+    pub fn with_mode(&self, mode: JapaneseMode) -> Dictionary {
+        Dictionary {
+            data: self.data.clone(),
+            mode,
+            user: self.user.clone(),
+            legacy_morph_v1: false,
+            sha256: self.data.sha256.clone(),
+        }
+    }
+
+    /// The attached user dictionary, if any.
+    pub fn user_dict(&self) -> Option<&Arc<UserDictionary>> {
+        self.user.as_ref()
+    }
+
+    /// Returns a lightweight handle sharing the same compiled tables with an attached
+    /// user dictionary (for `Ipadic` or `KoDic`). Updates [`Self::fingerprint`] to cover
+    /// both while keeping [`Self::sha256`] equal to the raw `.sdict` file digest.
+    pub fn with_user_dict(&self, user: Option<Arc<UserDictionary>>) -> Result<Dictionary> {
+        if let Some(u) = &user
+            && u.layout() != self.data.layout
+        {
+            return Err(bad(format!(
+                "user dictionary layout {:?} does not match dictionary layout {:?}",
+                u.layout(),
+                self.data.layout
+            )));
+        }
+        Ok(Dictionary {
+            data: self.data.clone(),
+            mode: self.mode,
+            user,
+            legacy_morph_v1: false,
+            sha256: self.data.sha256.clone(),
+        })
     }
 
     /// The number of words with entries.
     pub fn words(&self) -> usize {
-        self.word_ranges.len()
+        if let Some(sc) = &self.data.smartcn {
+            sc.words()
+        } else {
+            self.data.word_ranges.len()
+        }
     }
 
     fn category(&self, c: char) -> (u32, u8) {
         let u = c as u32;
         if u < 0x10000 {
-            return self.bmp[u as usize];
+            return self.data.bmp[u as usize];
         }
-        self.astral
+        self.data
+            .astral
             .iter()
             .rev()
             .find(|r| r.0 <= u && u <= r.1)
             .map(|r| (r.2, r.3))
-            .unwrap_or(self.bmp[0])
+            .unwrap_or(self.data.bmp[0])
     }
 
-    /// The category of `c` as Lucene's dictionary builder keeps it: the first category of
-    /// the last `char.def` line that names it, and above U+FFFF the category of its high
-    /// surrogate, since Lucene reads UTF-16 code units.
-    fn lucene_class(&self, c: char) -> u8 {
-        let u = c as u32;
-        let unit = if u > 0xFFFF {
-            0xD800 + ((u - 0x10000) >> 10)
-        } else {
-            u
-        };
+    /// The category of a UTF-16 code unit as Lucene's dictionary builder keeps it: the
+    /// first category of the last `char.def` line that names it.
+    fn lucene_class_u16(&self, unit: u16) -> u8 {
         // Lucene's builders make the Katakana middle dot a symbol
         if unit == 0x30FB
-            && let Some(symbol) = self.symbol
+            && let Some(symbol) = self.data.symbol
         {
             return symbol;
         }
-        self.bmp[unit as usize].1
+        self.data.bmp[unit as usize].1
     }
 
     /// A part of speech by its string id.
     fn tag(&self, id: u32) -> &str {
-        &self.strings[id as usize]
+        &self.data.strings[id as usize]
     }
 
     fn connect(&self, right: u16, left: u16) -> i32 {
-        self.costs[right as usize * self.size_l + left as usize] as i32
+        if (right as usize) < self.data.size_r && (left as usize) < self.data.size_l {
+            self.data.costs[right as usize * self.data.size_l + left as usize] as i32
+        } else {
+            0
+        }
     }
 
     /// The entries of the words that start at `text[from..]`: (end byte, entry index).
     fn lookup(&self, text: &str, from: usize, out: &mut Vec<(usize, u32)>) {
         let bytes = text.as_bytes();
-        let mut node = self.fst.root();
+        let mut node = self.data.fst.root();
         let mut acc = 0u64;
         for (i, &b) in bytes[from..].iter().enumerate() {
             let Some(t) = node.find_input(b) else {
@@ -891,11 +1158,11 @@ impl Dictionary {
             };
             let t = node.transition(t);
             acc += t.out.value();
-            node = self.fst.node(t.addr);
+            node = self.data.fst.node(t.addr);
             let end = from + i + 1;
             if node.is_final() && text.is_char_boundary(end) {
                 let w = (acc + node.final_output().value()) as usize;
-                let (s, n) = self.word_ranges[w];
+                let (s, n) = self.data.word_ranges[w];
                 out.extend((s..s + n).map(|e| (end, e)));
             }
         }
@@ -939,13 +1206,13 @@ impl Dictionary {
                 found.iter().map(|&(end, e)| (char_at[&end], e)).collect();
             self.unknown_words(&chars, i, !cands.is_empty(), &mut cands);
             for (end, e) in cands {
-                let entry = &self.entries[e as usize];
+                let entry = &self.data.entries[e as usize];
                 let mut best: Option<(i64, usize)> = None;
                 for (k, p) in nodes[i].iter().enumerate() {
                     let right = if p.entry == NONE {
                         0
                     } else {
-                        self.entries[p.entry as usize].right
+                        self.data.entries[p.entry as usize].right
                     };
                     let c = p.total + self.connect(right, entry.left) as i64;
                     if best.is_none_or(|b| c < b.0) {
@@ -964,7 +1231,7 @@ impl Dictionary {
         // EOS: the node at n with the lowest total including its connection to EOS
         let mut best: Option<(i64, usize)> = None;
         for (k, p) in nodes[n].iter().enumerate() {
-            let c = p.total + self.connect(self.entries[p.entry as usize].right, 0) as i64;
+            let c = p.total + self.connect(self.data.entries[p.entry as usize].right, 0) as i64;
             if best.is_none_or(|b| c < b.0) {
                 best = Some((c, k));
             }
@@ -995,11 +1262,11 @@ impl Dictionary {
         out: &mut Vec<(usize, u32)>,
     ) {
         let (mask, cat) = self.category(chars[i].1);
-        let c = &self.categories[cat as usize];
+        let c = &self.data.categories[cat as usize];
         if known && !c.invoke {
             return;
         }
-        let (s, n) = self.unknown[cat as usize];
+        let (s, n) = self.data.unknown[cat as usize];
         let add = |end: usize, out: &mut Vec<(usize, u32)>| {
             out.extend((s..s + n).map(|e| (end, e)));
         };
@@ -1072,8 +1339,11 @@ fn file_stamp(path: &Path) -> std::io::Result<FileStamp> {
 }
 
 struct CachedDict {
+    name: String,
     path: PathBuf,
     stamp: FileStamp,
+    user_stamp: Option<FileStamp>,
+    base_only: bool,
     dict: Arc<Dictionary>,
     wrapper: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -1099,7 +1369,15 @@ pub fn dir() -> PathBuf {
 
 /// The compiled file of an analyzer's dictionary in [`dir`].
 pub fn path_of(name: &str) -> PathBuf {
-    dir().join(format!("{name}.sdict"))
+    let base = base_dict_name(name);
+    dir().join(format!("{base}.sdict"))
+}
+
+/// Optional sidecar user dictionary file in [`dir`] for `ja-dict` (and its mode variants)
+/// or `ko-dict`: `<base>.user.txt`.
+pub fn user_dict_path_of(name: &str) -> PathBuf {
+    let base = base_dict_name(name);
+    dir().join(format!("{base}.user.txt"))
 }
 
 fn cache_key(path: &Path) -> PathBuf {
@@ -1140,7 +1418,7 @@ fn is_superseded_by_install(
 ) -> bool {
     match (installed_stamp, disk_stamp) {
         (Some(installed), Some(disk)) if disk == installed => {
-            entry.stamp != installed || entry.dict.sha256 != installed_sha256
+            entry.stamp != installed || entry.dict.data.sha256 != installed_sha256
         }
         (_, Some(disk)) => entry.stamp != disk,
         _ => true,
@@ -1167,10 +1445,34 @@ fn retire_superseded_after_install(
     drop(detached);
 }
 
-fn load_entry<T, F>(name: &str, extract: F) -> Result<T>
+fn load_sidecar_user_dict(
+    name: &str,
+    layout: Layout,
+) -> Result<(Option<FileStamp>, Option<Arc<UserDictionary>>)> {
+    if !matches!(layout, Layout::Ipadic | Layout::KoDic) {
+        return Ok((None, None));
+    }
+    let user_path = user_dict_path_of(name);
+    let stamp = match file_stamp(&user_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(e) => return Err(bad(format!("{}: {e}", user_path.display()))),
+    };
+    let text = std::fs::read_to_string(&user_path)
+        .map_err(|e| bad(format!("{}: {e}", user_path.display())))?;
+    let parsed = match layout {
+        Layout::Ipadic => UserDictionary::parse_japanese(&text)?,
+        Layout::KoDic => UserDictionary::parse_korean(&text)?,
+        Layout::Frequency | Layout::SmartCn => None,
+    };
+    Ok((Some(stamp), parsed.map(Arc::new)))
+}
+
+fn load_entry<T, F>(name: &str, include_sidecar: bool, extract: F) -> Result<T>
 where
     F: FnOnce(&CachedDict) -> T,
 {
+    let base_only = !include_sidecar;
     let path = path_of(name);
     let stamp = file_stamp(&path).map_err(|_| {
         bad(format!(
@@ -1178,40 +1480,91 @@ where
             path.display()
         ))
     })?;
+    let expected_layout = Layout::of(base_dict_name(name));
+    let user_stamp_probe =
+        if include_sidecar && matches!(expected_layout, Some(Layout::Ipadic | Layout::KoDic)) {
+            file_stamp(&user_dict_path_of(name)).ok()
+        } else {
+            None
+        };
     let key = cache_key(&path);
     let mut detached = Vec::new();
     let result = {
         let mut loaded = LOADED.lock().unwrap();
-        if let Some(entry) = loaded.iter().find(|e| e.path == key && e.stamp == stamp) {
+        if let Some(entry) = loaded.iter().find(|e| {
+            e.name == name
+                && e.path == key
+                && e.stamp == stamp
+                && e.base_only == base_only
+                && e.user_stamp == user_stamp_probe
+        }) {
             return Ok(extract(entry));
         }
-        let mut file =
-            std::fs::File::open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
-        let actual_stamp = file
-            .metadata()
-            .and_then(|m| FileStamp::from_metadata(&m))
-            .map_err(|e| bad(format!("{}: {e}", path.display())))?;
-        if actual_stamp != stamp
-            && let Some(entry) = loaded
-                .iter()
-                .find(|e| e.path == key && e.stamp == actual_stamp)
-        {
-            return Ok(extract(entry));
-        }
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes)
-            .map_err(|e| bad(format!("{}: {e}", path.display())))?;
-        let dict = Arc::new(Dictionary::from_bytes(&bytes)?);
-        if Some(dict.layout) != Layout::of(name) {
+        // Reuse already-parsed compiled tables when another mode variant (e.g.
+        // `ja-dict-normal`) or a base-only pin load shares the same `.sdict` stamp.
+        let reused_data = loaded
+            .iter()
+            .find(|e| e.path == key && e.stamp == stamp)
+            .map(|e| (e.stamp, e.dict.data.clone()));
+
+        let (actual_stamp, data) = if let Some((s, data)) = reused_data {
+            (s, data)
+        } else {
+            let mut file =
+                std::fs::File::open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+            let actual_stamp = file
+                .metadata()
+                .and_then(|m| FileStamp::from_metadata(&m))
+                .map_err(|e| bad(format!("{}: {e}", path.display())))?;
+            if actual_stamp != stamp
+                && let Some(entry) = loaded.iter().find(|e| {
+                    e.name == name
+                        && e.path == key
+                        && e.stamp == actual_stamp
+                        && e.base_only == base_only
+                        && e.user_stamp == user_stamp_probe
+                })
+            {
+                return Ok(extract(entry));
+            }
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut bytes)
+                .map_err(|e| bad(format!("{}: {e}", path.display())))?;
+            let parsed = Dictionary::from_bytes(&bytes)?;
+            (actual_stamp, parsed.data)
+        };
+        if !data.layout.matches_name(name) {
             return Err(bad(format!(
                 "{} is not a dictionary for {name}",
                 path.display()
             )));
         }
-        detach_matching(&mut loaded, &key, |_| true, &mut detached);
+        let (actual_user_stamp, user) = if include_sidecar {
+            load_sidecar_user_dict(name, data.layout)?
+        } else {
+            (None, None)
+        };
+        let mode = JapaneseMode::of_name(name);
+        let sha256 = data.sha256.clone();
+        let dict = Arc::new(Dictionary {
+            data,
+            mode,
+            user,
+            legacy_morph_v1: false,
+            sha256,
+        });
+        detach_matching(
+            &mut loaded,
+            &key,
+            |e| (e.name == name && e.base_only == base_only) || e.stamp != actual_stamp,
+            &mut detached,
+        );
         loaded.push(CachedDict {
+            name: name.to_string(),
             path: key,
             stamp: actual_stamp,
+            user_stamp: actual_user_stamp,
+            base_only,
             dict,
             wrapper: None,
         });
@@ -1223,7 +1576,14 @@ where
 
 /// The installed dictionary of an analyzer (`ja-dict`, …), read once per file version.
 pub fn load(name: &str) -> Result<Arc<Dictionary>> {
-    load_entry(name, |entry| entry.dict.clone())
+    load_entry(name, true, |entry| entry.dict.clone())
+}
+
+/// Loads only the installed compiled `.sdict` for `name` without reading any sidecar user
+/// dictionary. Used so a malformed sidecar does not prevent opening an immutable
+/// pre-upgrade v1 snapshot pin whose recorded digest matches the base `.sdict`.
+pub fn load_base(name: &str) -> Result<Arc<Dictionary>> {
+    load_entry(name, false, |entry| entry.dict.clone())
 }
 
 enum WrapperLookup<T> {
@@ -1238,7 +1598,7 @@ pub fn load_with_wrapper<T: Send + Sync + 'static>(
     name: &str,
     wrap: impl FnOnce(Arc<Dictionary>) -> Arc<T>,
 ) -> Result<Arc<T>> {
-    let lookup = load_entry(name, |entry| {
+    let lookup = load_entry(name, true, |entry| {
         if let Some(existing) = entry.wrapper.as_ref()
             && existing.as_ref().is::<T>()
             && let Ok(typed) = Arc::downcast::<T>(existing.clone())
@@ -1256,10 +1616,9 @@ pub fn load_with_wrapper<T: Send + Sync + 'static>(
     let mut unused: Option<Arc<dyn Any + Send + Sync>> = None;
     let result = {
         let mut loaded = LOADED.lock().unwrap();
-        if let Some(entry) = loaded
-            .iter_mut()
-            .find(|e| e.path == key && Arc::ptr_eq(&e.dict, &dict))
-        {
+        if let Some(entry) = loaded.iter_mut().find(|e| {
+            e.name == name && !e.base_only && e.path == key && Arc::ptr_eq(&e.dict, &dict)
+        }) {
             if let Some(existing) = entry.wrapper.as_ref()
                 && existing.as_ref().is::<T>()
                 && let Ok(typed) = Arc::downcast::<T>(existing.clone())
@@ -1278,11 +1637,17 @@ pub fn load_with_wrapper<T: Send + Sync + 'static>(
     Ok(result)
 }
 
-/// Writes a compiled dictionary as an analyzer's installed one, replacing any, and
-/// returns its SHA-256.
+/// Writes a compiled dictionary as a canonical analyzer's installed one (`ja-dict`,
+/// `ko-dict`, or `zh-dict`), replacing any existing file, and returns the raw `.sdict`
+/// SHA-256.
 pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
+    if Layout::of(name).is_none() {
+        return Err(bad(format!(
+            "{name:?} is not a canonical installable dictionary (use ja-dict, ko-dict, or zh-dict)"
+        )));
+    }
     let d = Dictionary::from_bytes(bytes)?;
-    if Some(d.layout) != Layout::of(name) {
+    if !d.layout().matches_name(name) {
         return Err(bad(format!("the dictionary's layout does not suit {name}")));
     }
     let path = path_of(name);
@@ -1309,7 +1674,7 @@ pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
         .ok();
     drop(persisted);
     sync_dir(parent)?;
-    retire_superseded_after_install(&path, &d.sha256, installed_stamp);
+    retire_superseded_after_install(&path, &d.data.sha256, installed_stamp);
     Ok(d.sha256)
 }
 
@@ -1334,6 +1699,13 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 #[derive(Clone)]
 pub struct DictTokenizer(pub Arc<Dictionary>);
 
+impl DictTokenizer {
+    /// Builds a tokenizer using `dict` in the requested Kuromoji [`JapaneseMode`].
+    pub fn with_mode(dict: &Dictionary, mode: JapaneseMode) -> Self {
+        Self(Arc::new(dict.with_mode(mode)))
+    }
+}
+
 impl Tokenizer for DictTokenizer {
     type TokenStream<'a> = super::cjk::CjkTokenStream;
 
@@ -1346,9 +1718,15 @@ impl Tokenizer for DictTokenizer {
 /// Lucene's tokenizer finds them, with each run of adjacent CJK words segmented by the
 /// list's frequencies.
 fn tokens(dict: &Dictionary, text: &str) -> Vec<Token> {
-    match dict.layout {
+    match dict.data.layout {
         Layout::Ipadic => return morph::japanese(dict, text),
         Layout::KoDic => return morph::korean(dict, text),
+        Layout::SmartCn => {
+            return smartcn::smart_chinese(
+                dict.data.smartcn.as_ref().expect("SmartCn data present"),
+                text,
+            );
+        }
         Layout::Frequency => {}
     }
     use super::standard::{Kind, typed_tokens};
@@ -1607,6 +1985,551 @@ pub(crate) mod tests {
         assert_eq!(d.words(), 5);
     }
 
+    #[test]
+    fn kuromoji_normal_search_and_extended_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let non_stop_dir = tmp.path().join("non_stop");
+        std::fs::create_dir(&non_stop_dir).unwrap();
+        write_ipadic(&non_stop_dir);
+        let bytes = compile(&non_stop_dir, Layout::Ipadic).unwrap();
+        let search = Dictionary::from_bytes(&bytes).unwrap();
+        let normal = search.with_mode(JapaneseMode::Normal);
+        let extended = search.with_mode(JapaneseMode::Extended);
+
+        // Search mode splits the 4-kanji compound; normal mode keeps it whole.
+        assert_eq!(texts(&search, "東京都庁"), ["東京", "都庁"]);
+        assert_eq!(texts(&normal, "東京都庁"), ["東京都庁"]);
+        assert_eq!(texts(&extended, "東京都庁"), ["東京", "都庁"]);
+
+        // Search and normal modes keep unknown runs grouped; extended mode splits unknown
+        // runs into unigrams assigned Lucene's dedicated `CharacterDefinition.NGRAM` POS
+        // (`記号-一般`, independent of `unk.def`'s DEFAULT row), which `JapaneseAnalyzer`'s
+        // default POS stop filter drops while preserving position gaps (1 per unigram /
+        // intact surrogate pair).
+        assert_eq!(texts(&search, "コンピューター"), ["コンピュータ"]);
+        assert_eq!(texts(&normal, "コンピューター"), ["コンピュータ"]);
+        assert!(texts(&extended, "ZZZ").is_empty());
+        assert!(texts(&extended, "コンピューター").is_empty());
+        let toks = tokens(&extended, "東京ZZZ東京");
+        assert_eq!(
+            toks.iter()
+                .map(|t| (t.position, t.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "東京"), (4, "東京")]
+        );
+        // Two astral unknown characters count as 2 unigrams (positions 1 and 2), not 4
+        // UTF-16 code units, matching Lucene 9.11.1 `JapaneseAnalyzer(Mode.EXTENDED)`.
+        let astral_toks = tokens(&extended, "東京𠀀𠀁東京");
+        assert_eq!(
+            astral_toks
+                .iter()
+                .map(|t| (t.position, t.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "東京"), (3, "東京")]
+        );
+    }
+
+    #[test]
+    fn kuromoji_and_nori_user_dictionaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Kuromoji user dictionary: custom segmentation + POS + comment/blank handling.
+        write_ipadic(tmp.path());
+        let ja_base =
+            Dictionary::from_bytes(&compile(tmp.path(), Layout::Ipadic).unwrap()).unwrap();
+        let ja_user = UserDictionary::parse_japanese(
+            "# custom Japanese words\n\n\
+             東京都庁,東京 都 庁,トウキョウ ト チョウ,カスタム名詞\n\
+             捨て語,捨て語,ステゴ,助詞\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ja_user.layout(), Layout::Ipadic);
+        assert_eq!(ja_user.words(), 2);
+        let ja = ja_base.with_user_dict(Some(Arc::new(ja_user))).unwrap();
+        assert_eq!(ja.sha256, ja_base.sha256);
+        assert_ne!(ja.fingerprint(), ja_base.fingerprint());
+        assert_eq!(texts(&ja, "東京都庁"), ["東京", "都", "庁"]);
+        // A user entry with a stop-tag POS is filtered and leaves a position gap.
+        let t = tokens(&ja, "東京捨て語京都");
+        assert_eq!(
+            t.iter()
+                .map(|tok| (tok.position, tok.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "東京"), (2, "京都")]
+        );
+        // Mismatched segmentation/reading counts are refused.
+        assert!(UserDictionary::parse_japanese("東京,東 京,トウキョウ,名詞\n").is_err());
+        assert!(UserDictionary::parse_japanese("東京,京都,キョウト,名詞\n").is_err());
+
+        // Nori user dictionary: custom noun + custom compound + comments.
+        let ko_dir = tmp.path().join("ko");
+        std::fs::create_dir(&ko_dir).unwrap();
+        write_kodic(&ko_dir);
+        let ko_base = Dictionary::from_bytes(&compile(&ko_dir, Layout::KoDic).unwrap()).unwrap();
+        let ko_user = UserDictionary::parse_korean(
+            "# custom Korean entries\n\
+             세종시 세종 시 # compound\n\
+             스파클즈\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ko_user.layout(), Layout::KoDic);
+        assert_eq!(ko_user.words(), 2);
+        let ko = ko_base.with_user_dict(Some(Arc::new(ko_user))).unwrap();
+        assert_eq!(ko.sha256, ko_base.sha256);
+        assert_ne!(ko.fingerprint(), ko_base.fingerprint());
+        assert_eq!(texts(&ko, "세종시 스파클즈"), ["세종", "시", "스파클즈"]);
+        // Cross-layout user dict is refused.
+        assert!(ja_base.with_user_dict(ko.user_dict().cloned()).is_err());
+    }
+
+    #[test]
+    fn ja_and_ko_cut_long_unknown_run_inside_surrogate_pair() {
+        // 1 BMP DEFAULT char + 512 astral chars (U+20000) = 1 + 1024 = 1025 UTF-16 units.
+        // At MAX_UNKNOWN = 1024, unit 1023 is the high surrogate and unit 1024 is the
+        // low surrogate, so Lucene emits U+FFFD at the end of token 0 and U+FFFD as token 1.
+        let mut s = String::from("\u{0530}");
+        for _ in 0..512 {
+            s.push('\u{20000}');
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ja_dir = tmp.path().join("ja");
+        std::fs::create_dir(&ja_dir).unwrap();
+        write_ipadic(&ja_dir);
+        let ja = Dictionary::from_bytes(&compile(&ja_dir, Layout::Ipadic).unwrap()).unwrap();
+        let ja_toks = tokens(&ja, &s);
+        assert_eq!(ja_toks.len(), 2);
+        assert_eq!(ja_toks[0].text.encode_utf16().count(), 1024);
+        assert!(ja_toks[0].text.ends_with('\u{FFFD}'));
+        assert_eq!(ja_toks[1].text, "\u{FFFD}");
+
+        let ko_dir = tmp.path().join("ko");
+        std::fs::create_dir(&ko_dir).unwrap();
+        write_kodic(&ko_dir);
+        let ko = Dictionary::from_bytes(&compile(&ko_dir, Layout::KoDic).unwrap()).unwrap();
+        let ko_toks = tokens(&ko, &s);
+        assert_eq!(ko_toks.len(), 2);
+        assert_eq!(ko_toks[0].text.encode_utf16().count(), 1024);
+        assert!(ko_toks[0].text.ends_with('\u{FFFD}'));
+        assert_eq!(ko_toks[1].text, "\u{FFFD}");
+
+        // Legacy v1 compatibility mode (used for immutable pre-upgrade snapshot pins)
+        // reproduces the earlier cut before the crossing surrogate pair.
+        let ja_legacy = ja.with_legacy_morph_v1();
+        let ja_legacy_toks = tokens(&ja_legacy, &s);
+        assert_eq!(ja_legacy_toks.len(), 2);
+        assert_eq!(ja_legacy_toks[0].text.encode_utf16().count(), 1023);
+        assert_eq!(ja_legacy_toks[1].text, "\u{20000}");
+
+        let ko_legacy = ko.with_legacy_morph_v1();
+        let ko_legacy_toks = tokens(&ko_legacy, &s);
+        assert_eq!(ko_legacy_toks.len(), 2);
+        assert_eq!(ko_legacy_toks[0].text.encode_utf16().count(), 1023);
+        assert_eq!(ko_legacy_toks[1].text, "\u{20000}");
+
+        // Legacy v1 Kuromoji search-mode penalty counted UTF-16 length while checking only
+        // each scalar's high-surrogate category. When 0xD840 is classified as KANJI and low
+        // surrogates stay DEFAULT, pre-upgrade v1 applies the 6,000 compound penalty to
+        // `𠀀𠀀` (splitting it into `["𠀀", "𠀀"]`), whereas UTF-16 v2 applies no penalty
+        // (keeping `["𠀀𠀀"]`).
+        let astral_ja_dir = tmp.path().join("ja-astral-kanji");
+        std::fs::create_dir(&astral_ja_dir).unwrap();
+        std::fs::write(
+            astral_ja_dir.join("char.def"),
+            "DEFAULT 0 1 0\nKANJI 0 0 2\n0xD840 KANJI\n",
+        )
+        .unwrap();
+        std::fs::write(
+            astral_ja_dir.join("matrix.def"),
+            "2 2\n0 0 0\n0 1 0\n1 0 0\n1 1 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            astral_ja_dir.join("lex.csv"),
+            "\u{20000},1,1,1000,名詞,一般,*,*,*,*,*,*,*\n\
+             \u{20000}\u{20000},1,1,0,名詞,一般,*,*,*,*,*,*,*\n",
+        )
+        .unwrap();
+        std::fs::write(
+            astral_ja_dir.join("unk.def"),
+            "DEFAULT,1,1,9000,名詞,一般,*,*,*,*,*\n\
+             KANJI,1,1,9000,名詞,一般,*,*,*,*,*\n",
+        )
+        .unwrap();
+        let astral_ja =
+            Dictionary::from_bytes(&compile(&astral_ja_dir, Layout::Ipadic).unwrap()).unwrap();
+        assert_eq!(
+            texts(&astral_ja, "\u{20000}\u{20000}"),
+            ["\u{20000}\u{20000}"]
+        );
+        assert_eq!(
+            texts(&astral_ja.with_legacy_morph_v1(), "\u{20000}\u{20000}"),
+            ["\u{20000}", "\u{20000}"]
+        );
+    }
+
+    #[test]
+    fn sidecar_user_dict_and_ja_mode_variants_load_from_dir() {
+        let _turn = TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = DirGuard(dir());
+        let tmp = tempfile::tempdir().unwrap();
+        let dicts = tmp.path().join("dicts");
+        set_dir(&dicts);
+
+        let src = tmp.path().join("ja");
+        std::fs::create_dir(&src).unwrap();
+        write_ipadic(&src);
+        let bytes = compile(&src, Layout::Ipadic).unwrap();
+        let base_sha = install("ja-dict", &bytes).unwrap();
+
+        // `Layout::of` and `install` accept only canonical installable dictionary names,
+        // while `Layout::matches_name` and `load` admit Kuromoji mode aliases.
+        assert_eq!(Layout::of("ja-dict"), Some(Layout::Ipadic));
+        assert_eq!(Layout::of("ja-dict-normal"), None);
+        assert_eq!(Layout::of("ja-dict-extended"), None);
+        assert!(install("ja-dict-normal", &bytes).is_err());
+        assert!(install("ja-dict-extended", &bytes).is_err());
+        assert!(Layout::Ipadic.matches_name("ja-dict-normal"));
+        assert!(Layout::Ipadic.matches_name("ja-dict-extended"));
+
+        let d_search = load("ja-dict").unwrap();
+        let d_normal = load("ja-dict-normal").unwrap();
+        let d_ext = load("ja-dict-extended").unwrap();
+        assert_eq!(d_search.mode(), JapaneseMode::Search);
+        assert_eq!(d_normal.mode(), JapaneseMode::Normal);
+        assert_eq!(d_ext.mode(), JapaneseMode::Extended);
+        assert!(Arc::ptr_eq(&d_search.data, &d_normal.data));
+        assert!(Arc::ptr_eq(&d_search.data, &d_ext.data));
+        // `Dictionary.sha256` and `install()` always match the raw `.sdict` file digest,
+        // while `fingerprint()` folds the tokenizer revision, mode, and user dictionary.
+        let raw_file_sha = hex(&sha2::Sha256::digest(&bytes));
+        assert_eq!(base_sha, raw_file_sha);
+        assert_eq!(d_search.sha256, raw_file_sha);
+        assert_eq!(d_normal.sha256, raw_file_sha);
+        assert_eq!(d_ext.sha256, raw_file_sha);
+        assert_ne!(d_search.fingerprint(), raw_file_sha);
+        assert_ne!(d_normal.fingerprint(), d_search.fingerprint());
+        assert_ne!(d_ext.fingerprint(), d_search.fingerprint());
+        assert_ne!(d_normal.fingerprint(), d_ext.fingerprint());
+        assert!(d_search.matches_legacy_morph_v1(Some(&raw_file_sha)));
+        assert!(!d_normal.matches_legacy_morph_v1(Some(&raw_file_sha)));
+        assert_eq!(texts(&d_normal, "東京都庁"), ["東京都庁"]);
+        assert_eq!(texts(&d_search, "東京都庁"), ["東京", "都庁"]);
+
+        // Installing a sidecar `ja-dict.user.txt` updates loaded tokens and `fingerprint()`,
+        // while keeping `sha256` equal to the raw `.sdict` digest.
+        std::fs::write(
+            user_dict_path_of("ja-dict"),
+            "東京都庁,東京 都 庁,トウキョウ ト チョウ,カスタム名詞\n",
+        )
+        .unwrap();
+        let d_with_user = load("ja-dict").unwrap();
+        assert_eq!(d_with_user.sha256, raw_file_sha);
+        assert_ne!(d_with_user.fingerprint(), d_search.fingerprint());
+        assert_eq!(texts(&d_with_user, "東京都庁"), ["東京", "都", "庁"]);
+
+        // Invalid UTF-8 sidecar bytes (e.g. EUC-JP `A4 A2 0A`) must fail cleanly on normal
+        // `load`, while `load_base` still opens the underlying `.sdict` for raw-digest pins.
+        let ko_src = tmp.path().join("ko");
+        std::fs::create_dir(&ko_src).unwrap();
+        write_kodic(&ko_src);
+        let ko_bytes = compile(&ko_src, Layout::KoDic).unwrap();
+        let ko_raw_sha = hex(&sha2::Sha256::digest(&ko_bytes));
+        let ko_sha = install("ko-dict", &ko_bytes).unwrap();
+        assert_eq!(ko_sha, ko_raw_sha);
+        let ko_loaded = load("ko-dict").unwrap();
+        assert_ne!(ko_loaded.fingerprint(), ko_raw_sha);
+        assert!(ko_loaded.matches_legacy_morph_v1(Some(&ko_raw_sha)));
+        std::fs::write(user_dict_path_of("ko-dict"), [0xA4, 0xA2, 0x0A]).unwrap();
+        assert!(load("ko-dict").is_err());
+        let ko_base = load_base("ko-dict").unwrap();
+        assert_eq!(ko_base.sha256, ko_raw_sha);
+        assert!(ko_base.user_dict().is_none());
+        assert!(ko_base.matches_legacy_morph_v1(Some(&ko_raw_sha)));
+
+        // Legacy `Layout::Frequency` keeps `fingerprint() == sha256 == raw_file_sha`.
+        let freq_file = tmp.path().join("freq.txt");
+        write_frequency(&freq_file);
+        let freq_bytes = compile(&freq_file, Layout::Frequency).unwrap();
+        let freq_raw_sha = hex(&sha2::Sha256::digest(&freq_bytes));
+        let freq_d = Dictionary::from_bytes(&freq_bytes).unwrap();
+        assert_eq!(freq_d.sha256, freq_raw_sha);
+        assert_eq!(freq_d.fingerprint(), freq_raw_sha);
+    }
+
+    #[test]
+    fn smartcn_segmentation_text_source_and_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sc_dir = tmp.path().join("smartcn");
+        std::fs::create_dir(&sc_dir).unwrap();
+        std::fs::write(
+            sc_dir.join("coredict.txt"),
+            "始##始 100000\n末##末 100000\n未##串 10000\n未##数 10000\n\
+             研究 5000\n生命 4000\n研究生 200\n的 20000\n起源 3000\n\
+             研 50\n究 50\n生 50\n命 50\n起 50\n源 50\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sc_dir.join("bigramdict.txt"),
+            "始##始@研究 1000\n研究@生命 800\n生命@的 600\n的@起源 500\n起源@末##末 500\n",
+        )
+        .unwrap();
+        let bytes = compile(&sc_dir, Layout::SmartCn).unwrap();
+        let d = Dictionary::from_bytes(&bytes).unwrap();
+        assert_eq!(d.layout(), Layout::SmartCn);
+        assert_eq!(d.words(), 15);
+        assert_eq!(texts(&d, "研究生命的起源"), ["研究", "生命", "的", "起源"]);
+        // Full-width folding, Basic Latin lowercasing, Porter stemming, and punctuation stop gaps.
+        let t = tokens(&d, "Ｈｅｌｌｏ，Running　１２３！");
+        assert_eq!(
+            t.iter()
+                .map(|tok| (tok.position, tok.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "hello"), (2, "run"), (3, "123")]
+        );
+        // Layout::SmartCn installs and loads cleanly under `zh-dict`.
+        let _turn = TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = DirGuard(dir());
+        set_dir(tmp.path().join("dicts"));
+        let sha = install("zh-dict", &bytes).unwrap();
+        let loaded = load("zh-dict").unwrap();
+        assert_eq!(loaded.sha256, sha);
+        assert_eq!(loaded.layout(), Layout::SmartCn);
+
+        // P2-4: ordinary newlines do not break SmartCN sentences, while U+2029 does.
+        assert_eq!(texts(&loaded, "研\n究"), ["研究"]);
+        assert_eq!(texts(&loaded, "研\r\n究"), ["研究"]);
+        assert_eq!(texts(&loaded, "研\n\n究"), ["研究"]);
+        let para = tokens(&loaded, "研\u{2029}究");
+        assert_eq!(
+            para.iter()
+                .map(|t| (t.position, t.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "研"), (2, "究")]
+        );
+
+        // P2-5: SmartCN normalizer preserves full-width characters (matching Lucene's
+        // `SmartChineseAnalyzer.normalize`), while legacy Frequency folds widths.
+        let norm_zh = |s: &str| {
+            let mut an = crate::normalizer(Some(crate::Analyzer::ZhDict));
+            let mut st = an.token_stream(s);
+            let mut out = String::new();
+            while st.advance() {
+                out.push_str(&st.token().text);
+            }
+            out
+        };
+        assert_eq!(norm_zh("ＦＯＯ"), "ｆｏｏ");
+        assert_eq!(norm_zh("FOO"), "foo");
+
+        let freq_file = tmp.path().join("legacy.txt");
+        write_frequency(&freq_file);
+        let freq_bytes = compile(&freq_file, Layout::Frequency).unwrap();
+        install("zh-dict", &freq_bytes).unwrap();
+        assert_eq!(norm_zh("ＦＯＯ"), "foo");
+
+        // Replacing `zh-dict` on disk beneath an already-open searcher must not change
+        // expanded wildcard/prefix normalization for that open index generation.
+        use tantivy::collector::Count;
+        use tantivy::schema::{IndexRecordOption, Schema, TextFieldIndexing, TextOptions};
+        use tantivy::{Index, doc, tokenizer::TextAnalyzer};
+
+        let make_searcher = |d: Arc<Dictionary>| {
+            let mut sb = Schema::builder();
+            let opts = TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer("zh-dict")
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            );
+            let field = sb.add_text_field("t", opts);
+            let idx = Index::create_in_ram(sb.build());
+            let tok = TextAnalyzer::builder(DictTokenizer(d))
+                .filter(crate::filters::MapFilter(crate::filters::lowercase))
+                .build();
+            idx.tokenizers().register("zh-dict", tok);
+            let mut w = idx.writer_with_num_threads(1, 15_000_000).unwrap();
+            w.add_document(doc!(field => "foobar")).unwrap();
+            w.commit().unwrap();
+            (idx.reader().unwrap().searcher(), field)
+        };
+
+        let (freq_searcher, freq_field) = make_searcher(load("zh-dict").unwrap());
+        let q1 = crate::lucene::parse(
+            "ＦＯＯ*",
+            &freq_searcher,
+            freq_field,
+            Some(crate::Analyzer::ZhDict),
+        )
+        .unwrap();
+        assert_eq!(freq_searcher.search(&q1.query, &Count).unwrap(), 1);
+
+        // Replace on-disk `zh-dict` with SmartCN while `freq_searcher` stays open.
+        install("zh-dict", &bytes).unwrap();
+        let q2 = crate::lucene::parse(
+            "ＦＯＯ*",
+            &freq_searcher,
+            freq_field,
+            Some(crate::Analyzer::ZhDict),
+        )
+        .unwrap();
+        assert_eq!(freq_searcher.search(&q2.query, &Count).unwrap(), 1);
+        let q2_adj = crate::lucene::parse_adjusted(
+            "ＦＯＯ*",
+            &freq_searcher,
+            freq_field,
+            Some(crate::Analyzer::ZhDict),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(freq_searcher.search(&q2_adj.query, &Count).unwrap(), 1);
+
+        // And conversely: an open SmartCN searcher keeps SmartCN normalization when the
+        // on-disk dictionary is swapped back to Frequency.
+        let (sc_searcher, sc_field) = make_searcher(load("zh-dict").unwrap());
+        install("zh-dict", &freq_bytes).unwrap();
+        let q3 = crate::lucene::parse(
+            "ＦＯＯ*",
+            &sc_searcher,
+            sc_field,
+            Some(crate::Analyzer::ZhDict),
+        )
+        .unwrap();
+        assert_eq!(sc_searcher.search(&q3.query, &Count).unwrap(), 0);
+        let q4 = crate::lucene::parse(
+            "foo*",
+            &sc_searcher,
+            sc_field,
+            Some(crate::Analyzer::ZhDict),
+        )
+        .unwrap();
+        assert_eq!(sc_searcher.search(&q4.query, &Count).unwrap(), 1);
+    }
+
+    #[test]
+    fn smartcn_validation_and_dense_prefix_graph() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // P2-6a: core frequency i32 overflow is rejected cleanly without panicking.
+        let d_ovf = tmp.path().join("ovf");
+        std::fs::create_dir(&d_ovf).unwrap();
+        std::fs::write(d_ovf.join("coredict.txt"), "北 2147483647\n北 1\n").unwrap();
+        std::fs::write(d_ovf.join("bigramdict.txt"), "").unwrap();
+        assert!(compile(&d_ovf, Layout::SmartCn).is_err());
+
+        // P2-6b: bigram frequency i32 overflow and non-positive frequencies are rejected.
+        let d_bovf = tmp.path().join("bovf");
+        std::fs::create_dir(&d_bovf).unwrap();
+        std::fs::write(d_bovf.join("coredict.txt"), "北 10\n京 10\n").unwrap();
+        std::fs::write(d_bovf.join("bigramdict.txt"), "北@京 2147483647\n北@京 1\n").unwrap();
+        assert!(compile(&d_bovf, Layout::SmartCn).is_err());
+
+        let d_neg = tmp.path().join("neg");
+        std::fs::create_dir(&d_neg).unwrap();
+        std::fs::write(d_neg.join("coredict.txt"), "北 -5\n").unwrap();
+        std::fs::write(d_neg.join("bigramdict.txt"), "").unwrap();
+        assert!(compile(&d_neg, Layout::SmartCn).is_err());
+
+        // P2-6c: word longer than u16::MAX + 1 UTF-16 code units is rejected before encoding.
+        let d_long = tmp.path().join("long");
+        std::fs::create_dir(&d_long).unwrap();
+        std::fs::write(
+            d_long.join("coredict.txt"),
+            format!("{} 1\n", "北".repeat(65_537)),
+        )
+        .unwrap();
+        std::fs::write(d_long.join("bigramdict.txt"), "").unwrap();
+        assert!(compile(&d_long, Layout::SmartCn).is_err());
+
+        // P2-7a: Java serialized array with a non-null superclass descriptor is rejected.
+        let d_super = tmp.path().join("super");
+        std::fs::create_dir(&d_super).unwrap();
+        let mut bad_super = vec![
+            0xAC, 0xED, 0x00, 0x05, // STREAM_MAGIC + STREAM_VERSION
+            0x75, // TC_ARRAY
+            0x72, 0x00, 0x02, b'[', b'S', // TC_CLASSDESC "[S"
+            0, 0, 0, 0, 0, 0, 0, 0,    // serialVersionUID
+            0x02, // SC_SERIALIZABLE
+            0x00, 0x00, // 0 fields
+            0x78, // TC_ENDBLOCKDATA
+            0x72, // non-null superclass TC_CLASSDESC (must be TC_NULL 0x70)
+        ];
+        std::fs::write(d_super.join("coredict.mem"), &bad_super).unwrap();
+        std::fs::write(d_super.join("bigramdict.mem"), [0xAC, 0xED, 0x00, 0x05]).unwrap();
+        assert!(compile(&d_super, Layout::SmartCn).is_err());
+
+        // P2-7b: Truncated serialized short[] with declared length i32::MAX fails before alloc.
+        bad_super.pop();
+        bad_super.push(0x70); // TC_NULL superclass
+        bad_super.extend_from_slice(&i32::MAX.to_be_bytes());
+        let d_trunc = tmp.path().join("trunc");
+        std::fs::create_dir(&d_trunc).unwrap();
+        std::fs::write(d_trunc.join("coredict.mem"), &bad_super).unwrap();
+        std::fs::write(d_trunc.join("bigramdict.mem"), [0xAC, 0xED, 0x00, 0x05]).unwrap();
+        assert!(compile(&d_trunc, Layout::SmartCn).is_err());
+
+        // P2-8: Pathological dense prefix chain does not materialize O(L^3) edges.
+        let d_dense = tmp.path().join("dense");
+        std::fs::create_dir(&d_dense).unwrap();
+        let mut core = String::from("始##始 100000\n末##末 100000\n");
+        for len in 1..=256 {
+            core.push_str(&"北".repeat(len));
+            core.push_str(" 10\n");
+        }
+        std::fs::write(d_dense.join("coredict.txt"), core).unwrap();
+        std::fs::write(d_dense.join("bigramdict.txt"), "").unwrap();
+        let dense = Dictionary::from_bytes(&compile(&d_dense, Layout::SmartCn).unwrap()).unwrap();
+        let out = texts(&dense, &"北".repeat(256));
+        assert!(!out.is_empty());
+    }
+
+    /// Compares `Layout::SmartCn` compiled from `$SPARKLES_SMARTCN_DIR` (`coredict.mem`
+    /// and `bigramdict.mem`) against Lucene 9.11.1 `SmartChineseAnalyzer` output in
+    /// `$SPARKLES_SMARTCN_IN` / `$SPARKLES_SMARTCN_OUT`.
+    #[test]
+    #[ignore]
+    fn smartcn_agrees_with_lucene() {
+        let dir = PathBuf::from(std::env::var("SPARKLES_SMARTCN_DIR").unwrap());
+        let bytes = compile(&dir, Layout::SmartCn).unwrap();
+        let d = Dictionary::from_bytes(&bytes).unwrap();
+        let input = std::fs::read_to_string(std::env::var("SPARKLES_SMARTCN_IN").unwrap()).unwrap();
+        let expected =
+            std::fs::read_to_string(std::env::var("SPARKLES_SMARTCN_OUT").unwrap()).unwrap();
+        let input_lines: Vec<&str> = input.lines().collect();
+        let expected_lines: Vec<&str> = expected.lines().collect();
+        assert!(!input_lines.is_empty(), "SPARKLES_SMARTCN_IN is empty");
+        assert_eq!(
+            input_lines.len(),
+            expected_lines.len(),
+            "SPARKLES_SMARTCN_IN ({}) and SPARKLES_SMARTCN_OUT ({}) line counts differ",
+            input_lines.len(),
+            expected_lines.len()
+        );
+        let mut diffs = Vec::new();
+        for (idx, (line, exp)) in input_lines.into_iter().zip(expected_lines).enumerate() {
+            let mut last: Option<usize> = None;
+            let mut words = Vec::new();
+            for tok in tokens(&d, line) {
+                let inc = match last {
+                    Some(l) => tok.position - l,
+                    None => tok.position + 1,
+                };
+                last = Some(tok.position);
+                words.push(if inc == 1 {
+                    tok.text
+                } else {
+                    format!("+{inc}:{}", tok.text)
+                });
+            }
+            let got = words.join(" ");
+            if got != exp {
+                diffs.push(format!("line {}: expected {exp:?}, got {got:?}", idx + 1));
+            }
+        }
+        assert!(diffs.is_empty(), "diffs:\n{}", diffs.join("\n"));
+    }
+
     /// Segments the lines of `$SPARKLES_SEGMENT_IN` with the installed dictionary
     /// `$SPARKLES_DICT` and writes them to `$SPARKLES_SEGMENT_OUT` (for checking a real
     /// dictionary by hand).
@@ -1630,9 +2553,17 @@ pub(crate) mod tests {
         write_frequency(&f);
         let bytes = compile(&f, Layout::Frequency).unwrap();
         let mut newer = bytes.clone();
-        newer[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let next_version = FORMAT_VERSION + 1;
+        newer[8..12].copy_from_slice(&next_version.to_le_bytes());
         let e = Dictionary::from_bytes(&newer).err().unwrap().to_string();
-        assert!(e.contains("format version 2"), "{e}");
+        assert!(e.contains(&format!("format version {next_version}")), "{e}");
+        // format version 1 files remain readable
+        let mut v1 = bytes.clone();
+        v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let n = v1.len();
+        let digest = sha2::Sha256::digest(&v1[..n - 32]);
+        v1[n - 32..].copy_from_slice(&digest);
+        assert_eq!(Dictionary::from_bytes(&v1).unwrap().words(), 5);
         let mut damaged = bytes.clone();
         let n = damaged.len();
         damaged[n / 2] ^= 1;

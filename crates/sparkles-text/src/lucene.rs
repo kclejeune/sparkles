@@ -138,18 +138,22 @@ pub fn parse_adjusted(
     if ast.clauses.is_empty() {
         return Err("empty query".into());
     }
+    let field_analyzer = searcher
+        .index()
+        .tokenizer_for_field(field)
+        .map_err(|e| e.to_string())?;
+    let zh_smartcn =
+        analyzer == Some(super::Analyzer::ZhDict) && is_smartcn_tokenizer(&field_analyzer);
     let b = Builder {
         searcher,
         overlay,
         check,
         field,
-        analyzer: searcher
-            .index()
-            .tokenizer_for_field(field)
-            .map_err(|e| e.to_string())?,
+        analyzer: field_analyzer,
         matchers: Default::default(),
         positive: std::cell::Cell::new(true),
         analyzer_of_field: analyzer,
+        zh_smartcn,
     };
     if !ast.clauses.iter().any(|(o, _)| *o != Occur::MustNot) {
         return Err("the query needs a word that is not excluded".into());
@@ -676,6 +680,8 @@ struct Builder<'a> {
     positive: std::cell::Cell<bool>,
     /// the language analyzer of the field (`None`: the standard text)
     analyzer_of_field: Option<super::Analyzer>,
+    /// whether this open index generation's `ZhDict` tokenizer uses `Layout::SmartCn`
+    zh_smartcn: bool,
 }
 
 impl Builder<'_> {
@@ -809,7 +815,11 @@ impl Builder<'_> {
                 let mut re = String::new();
                 let mut lit = String::new();
                 let flush = |lit: &mut String, re: &mut String| {
-                    re.push_str(&regex::escape(&normalize(lit, self.analyzer_of_field)));
+                    re.push_str(&regex::escape(&normalize_with(
+                        lit,
+                        self.analyzer_of_field,
+                        self.zh_smartcn,
+                    )));
                     lit.clear();
                 };
                 for &(c, escaped) in chars {
@@ -829,10 +839,13 @@ impl Builder<'_> {
                 self.mark_pattern(&re);
                 Some(self.regex(&re)?)
             }
-            Ast::Fuzzy(w, sim) => Some(self.fuzzy(&normalize(w, self.analyzer_of_field), *sim)?),
+            Ast::Fuzzy(w, sim) => Some(self.fuzzy(
+                &normalize_with(w, self.analyzer_of_field, self.zh_smartcn),
+                *sim,
+            )?),
             Ast::Regex(r) => {
                 lucene_regex(r)?;
-                let r = normalize(r, self.analyzer_of_field);
+                let r = normalize_with(r, self.analyzer_of_field, self.zh_smartcn);
                 let q = self.regex(&r)?;
                 self.mark_pattern(&r);
                 Some(q)
@@ -845,8 +858,12 @@ impl Builder<'_> {
             } => {
                 let bound = |b: &Option<String>, incl: bool| match b {
                     None => Bound::Unbounded,
-                    Some(b) if incl => Bound::Included(normalize(b, self.analyzer_of_field)),
-                    Some(b) => Bound::Excluded(normalize(b, self.analyzer_of_field)),
+                    Some(b) if incl => {
+                        Bound::Included(normalize_with(b, self.analyzer_of_field, self.zh_smartcn))
+                    }
+                    Some(b) => {
+                        Bound::Excluded(normalize_with(b, self.analyzer_of_field, self.zh_smartcn))
+                    }
                 };
                 let (lo, hi) = (bound(lo, *lo_incl), bound(hi, *hi_incl));
                 let term = |b: &Bound<String>| b.as_ref().map(|s| self.term(s));
@@ -941,12 +958,23 @@ impl Builder<'_> {
     }
 }
 
+/// Distinguishes a `ZhDict` tokenizer backed by `Layout::SmartCn` (which always applies
+/// Porter stemming to Basic Latin words such as `"running"` → `"run"`, independent of
+/// dictionary contents) from a legacy `Layout::Frequency` tokenizer (which never stems
+/// Latin words), using the index generation's own registered tokenizer without reading disk.
+fn is_smartcn_tokenizer(analyzer: &TextAnalyzer) -> bool {
+    let mut a = analyzer.clone();
+    let mut stream = a.token_stream("running");
+    matches!(stream.next(), Some(t) if t.text == "run") && stream.next().is_none()
+}
+
 /// Normalize a term that is not analyzed (a prefix, wildcard, fuzzy word, regular
 /// expression or range bound) like the indexed tokens of a field, without splitting:
-/// see [`crate::normalizer`]. German stems have no umlauts or ß, which the German
-/// stemmer replaces, so a German term is normalized as Lucene's German analyzer does.
-fn normalize(s: &str, analyzer: Option<super::Analyzer>) -> String {
-    let mut a = crate::normalizer(analyzer);
+/// see [`crate::normalizer_for_zh_smartcn`]. German stems have no umlauts or ß, which
+/// the German stemmer replaces, so a German term is normalized as Lucene's German
+/// analyzer does.
+fn normalize_with(s: &str, analyzer: Option<super::Analyzer>, zh_smartcn: bool) -> String {
+    let mut a = crate::normalizer_for_zh_smartcn(analyzer, zh_smartcn);
     let mut stream = a.token_stream(s);
     let mut out = String::new();
     while let Some(t) = stream.next() {
@@ -963,6 +991,11 @@ fn normalize(s: &str, analyzer: Option<super::Analyzer>) -> String {
             .replace('ß', "ss");
     }
     out
+}
+
+#[cfg(test)]
+fn normalize(s: &str, analyzer: Option<super::Analyzer>) -> String {
+    normalize_with(s, analyzer, false)
 }
 
 /// Refuse the operators of Lucene's regular expressions that Tantivy's lack or read

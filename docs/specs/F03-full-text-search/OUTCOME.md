@@ -464,6 +464,61 @@ default, so `cjk` stays the analyzer of CJK text unless an index selects them wi
   to open it, since the change is the operator's and the RDF data stays usable during
   the rebuild.
 
+**CJK analyzer extensions and 19 additional Lucene analyzers (2026-12-03).** The `sparkles-text`
+crate extends CJK dictionary segmentation and adds Lucene 9.11.1-matching analyzers for the
+remaining pure-algorithmic languages of `jena-text`, without adding any new crate dependency.
+
+- *SmartChineseAnalyzer (`zh-dict`).* `dict/smartcn.rs` ports Lucene 9.11.1's
+  `SmartChineseAnalyzer`: 1,024-UTF-16-unit chunking, UAX #29 sentence boundaries,
+  `HHMMSegmenter`, `BiSegGraph` Viterbi path selection with Lucene's smoothing weights,
+  fullwidth/ASCII folding, `PorterStemFilter` and `stopwords.txt` with position gaps. Dictionary
+  format version 2 adds `Layout::SmartCn` (readers accept versions 1 and 2 and refuse unknown
+  versions) and compiles either Lucene's serialized `coredict.mem` and `bigramdict.mem` via a
+  bounds-checked reader or plain UTF-8 `coredict.txt` and `bigramdict.txt`. Legacy
+  `Layout::Frequency` `zh-dict` files continue to load unchanged. Verified against Lucene 9.11.1's
+  `SmartChineseAnalyzer` with the official `.mem` tables on all 20 lines of a mixed Chinese,
+  English, fullwidth, punctuation, surrogate-pair and >1,024-code-unit corpus with zero
+  differences.
+- *Kuromoji modes, user dictionaries and UTF-16 unknown runs (`ja-dict`, `ko-dict`).*
+  `dict/morph.rs` indexes its lattice directly in UTF-16 code units, so 1,024-code-unit unknown
+  runs in both `ja-dict` and `ko-dict` cut inside surrogate pairs where Lucene does (emitting
+  U+FFFD for unpaired halves). `Dictionary::sha256` and `dict::install` retain the raw compiled
+  `.sdict` SHA-256, while `Dictionary::fingerprint` folds a tokenizer revision tag for `Ipadic`
+  and `KoDic`, the Kuromoji mode and any sidecar user dictionary so active stores opened with
+  unchanged v1 `.sdict` bytes rebuild automatically on open; immutable pre-upgrade named snapshot
+  pins match the raw v1 `.sdict` SHA-256 and open with legacy v1 surrogate-pair boundaries so
+  pinned indexes remain searchable without losing historical postings. `JapaneseMode` adds
+  `Normal`, `Search` (default) and `Extended` modes, exposed as `ja-dict-normal`, `ja-dict` and
+  `ja-dict-extended` sharing one compiled `ja-dict.sdict` and `Arc<DictData>` in memory;
+  `Extended` splits unknown words into unigrams (preserving intact surrogate pairs) and applies
+  `JapaneseAnalyzer`'s default POS filter to Lucene's dedicated `CharacterDefinition.NGRAM` POS
+  (`記号-一般`, independent of `char.def` and `unk.def`), matching Lucene 9.11.1's
+  `JapaneseAnalyzer(Mode.EXTENDED)` including position gaps.
+  `dict/user.rs` parses Kuromoji CSV (`surface,segmentation,readings,pos`) and Nori whitespace
+  (`surface [seg1 seg2 ...]`) user dictionaries; `dict::load` automatically loads an optional
+  UTF-8 `<base>.user.txt` sidecar beside the compiled dictionary and folds its SHA-256 into
+  `Dictionary::fingerprint` so changes trigger active index rebuilds.
+- *Nineteen additional Lucene language analyzers.* `lucene_lang.rs`, `lucene_stops.rs`,
+  `galician_rslp.rs` and `snowball.rs` add `arabic-lucene`, `armenian-lucene`, `basque-lucene`,
+  `bulgarian-lucene`, `catalan-lucene`, `czech-lucene`, `danish-lucene`, `finnish-lucene`,
+  `galician-lucene`, `greek-lucene`, `hindi-lucene`, `hungarian-lucene`, `indonesian-lucene`,
+  `irish-lucene`, `latvian-lucene`, `norwegian-lucene` (covering `no`, `nb` and `nn`),
+  `persian-lucene`, `romanian-lucene` and `turkish-lucene`, together with matching `normalizer()`
+  pipelines and `Analyzer::lucene_for_tag` entries. All ten Snowball 2.0.0 stemmers (Armenian,
+  Basque, Catalan, Danish, Finnish, Hungarian, Irish, Norwegian, Romanian and Turkish) and all
+  eight rule-based stemmers operate on UTF-16 code units to match Lucene 9.11.1 on Java 17
+  including supplementary characters; `IrishLowerCaseFilter` preserves supplementary capitals as
+  Java's `Character.toLowerCase(char)` does; Persian implements `PersianCharFilter` ZWNJ-to-space
+  with exact UTF-8 byte offsets; and Turkish implements `ApostropheFilter` and
+  `TurkishLowerCaseFilter` with Java 17's 327 Unicode `Mn` ranges. Verified against Lucene 9.11.1
+  (`fuseki-server.jar`) across 110 corpus/normalizer cases, 235 supplementary/BMP edge cases, and
+  a 17,576-word stress suite exercising every `Among` suffix and stemmer rule with 0 mismatches.
+- *Remaining server and Thai work.* Because `crates/sparkles-server` is modified separately,
+  `sparkles index dict` CLI support for fetching and locally installing SmartCN dictionaries and
+  installing user dictionaries stays under item 250, and dictionary-based Thai segmentation
+  (`ThaiAnalyzer`) plus `sparkles config import fuseki` / `sparkles serve --fuseki-config`
+  mapping for the 19 new language tags stay under item 251.
+
 ### Roadmap follow-ups (2026-10-12)
 
 **Full-text parity** (item 23, Tier 3, [ROADMAP](../../ROADMAP.md)). Each part below is
@@ -471,11 +526,17 @@ sized at about one to two weeks.
 
 * **Lucene analyzer parity** is built, as *Analyzers that follow Lucene's* above
   describes.
-* **CJK dictionary segmentation** is built, as *Dictionary analyzers* above describes.
-  Chinese segmentation after SmartChineseAnalyzer, Kuromoji's normal and extended modes
-  and user dictionaries for Kuromoji and Nori remain, as item 250.
-* **Analyzers for the other languages of jena-text,** such as Greek, Arabic, Persian and
-  Hindi, which use Snowball stemmers or none today. Item 251 records them.
+* **CJK dictionary segmentation** is built in `sparkles-text`, including SmartChineseAnalyzer
+  (`zh-dict`), Kuromoji normal and extended modes (`ja-dict-normal`, `ja-dict-extended`),
+  Kuromoji and Nori user dictionaries and UTF-16 surrogate-pair unknown-run cuts. Server CLI
+  wiring in `sparkles index dict` for fetching and locally installing SmartCN dictionaries and
+  installing user dictionaries remains under item 250.
+* **Analyzers for the other languages of jena-text** are built in `sparkles-text` for all 19
+  pure-algorithmic languages (Arabic, Armenian, Basque, Bulgarian, Catalan, Czech, Danish,
+  Finnish, Galician, Greek, Hindi, Hungarian, Indonesian, Irish, Latvian, Norwegian, Persian,
+  Romanian and Turkish). Thai dictionary segmentation (`ThaiAnalyzer`) and
+  `sparkles config import fuseki` / `sparkles serve --fuseki-config` mapping for those 19 tags
+  remain under item 251.
 * **Online enable and reconfigure.** The configuration builder uses the bounded recovery
   journal and a separate `text.configure` directory. Writes continue during the scan
   and update the active index while the journal records changes for the new one.
