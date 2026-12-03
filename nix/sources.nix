@@ -297,24 +297,46 @@ let
       isSpace = c: c == " " || c == "\t" || c == "\n" || c == "\r";
       isIdentStart = c: builtins.match "[A-Za-z_]" c != null;
       isIdentCont = c: builtins.match "[A-Za-z0-9_]" c != null;
-      scanIdent = i: if i < len && isIdentCont (charAt i) then scanIdent (i + 1) else i;
+      scanIdentEnd = i: if i < len && isIdentCont (charAt i) then scanIdentEnd (i + 1) else i;
+      scanIdent =
+        i:
+        let
+          isRaw = charAt i == "r" && i + 1 < len && charAt (i + 1) == "#";
+          start = if isRaw then i + 2 else i;
+        in
+        if start < len && isIdentStart (charAt start) then
+          let
+            end = scanIdentEnd (start + 1);
+          in
+          {
+            next = end;
+            value = builtins.substring start (end - start) str;
+            raw = isRaw;
+          }
+        else
+          null;
+      # Cargo's `cargo-platform` lexer treats every character inside `"..."` literally,
+      # including backslashes, up to the next `"`.
       scanStr =
-        i: buf:
-        if i >= len then
+        start:
+        let
+          findEnd =
+            i:
+            if i >= len then
+              null
+            else if charAt i == "\"" then
+              i
+            else
+              findEnd (i + 1);
+          end = findEnd start;
+        in
+        if end == null then
           null
         else
-          let
-            ch = charAt i;
-          in
-          if ch == "\"" then
-            {
-              next = i + 1;
-              value = buf;
-            }
-          else if ch == "\\" && i + 1 < len then
-            scanStr (i + 2) (buf + charAt (i + 1))
-          else
-            scanStr (i + 1) (buf + ch);
+          {
+            next = end + 1;
+            value = builtins.substring start (end - start) str;
+          };
       go =
         i: acc:
         if i >= len then
@@ -337,7 +359,7 @@ let
             )
           else if c == "\"" then
             let
-              res = scanStr (i + 1) "";
+              res = scanStr (i + 1);
             in
             if res == null then
               null
@@ -353,17 +375,20 @@ let
               )
           else if isIdentStart c then
             let
-              end = scanIdent (i + 1);
+              res = scanIdent i;
             in
-            go end (
-              acc
-              ++ [
-                {
-                  type = "ident";
-                  value = builtins.substring i (end - i) str;
-                }
-              ]
-            )
+            if res == null then
+              null
+            else
+              go res.next (
+                acc
+                ++ [
+                  {
+                    type = "ident";
+                    inherit (res) value raw;
+                  }
+                ]
+              )
           else
             null;
     in
@@ -399,7 +424,10 @@ let
         else
           { ok = false; }
       else if
-        rest != [ ] && (builtins.head rest).type == "punct" && (builtins.head rest).value == "("
+        !(tok.raw or false)
+        && rest != [ ]
+        && (builtins.head rest).type == "punct"
+        && (builtins.head rest).value == "("
       then
         let
           parseArgs =
@@ -476,6 +504,7 @@ let
           (builtins.elemAt toks 0) != {
             type = "ident";
             value = "cfg";
+            raw = false;
           }
         ||
           (builtins.elemAt toks 1) != {
@@ -773,6 +802,17 @@ let
     in
     lib.optional hasDefault "default";
 
+  # Match Cargo's proc-macro target classification (`[lib].proc-macro`, legacy
+  # `proc_macro`, or `"proc-macro"` in `[lib].crate-type` / `crate_type`).
+  isProcMacro =
+    crateName:
+    let
+      libTarget = crateManifests.${crateName}.lib or { };
+    in
+    (libTarget.proc-macro or false)
+    || (libTarget.proc_macro or false)
+    || builtins.elem "proc-macro" (libTarget.crate-type or libTarget.crate_type or [ ]);
+
   # Local workspace crate dependencies declared in `crates/<name>/Cargo.toml` for the
   # active target and host modes.
   crateDepsOf =
@@ -784,7 +824,6 @@ let
     crateName:
     let
       tables = matchingDepTablesOf { inherit mode buildMode includeDev; } crateName;
-      isProcMacro = target: crateManifests.${target}.lib.proc-macro or false;
       extractTable =
         {
           isDev ? false,
@@ -907,7 +946,6 @@ let
     let
       rootMode = if targetProfile == null then "any" else targetProfile;
       buildMode = if targetProfile == null then "any" else "host";
-      isProcMacro = crateName: crateManifests.${crateName}.lib.proc-macro or false;
       stateKey = mode: crateName: "${mode}:${crateName}";
 
       initialState = builtins.listToAttrs (
