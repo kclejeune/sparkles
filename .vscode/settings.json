@@ -1,0 +1,13 @@
+{
+  "rust-analyzer.cargo.targetDir": true,
+  "rust-analyzer.check.workspace": false,
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.files.excludeDirs": [
+    ".artifacts",
+    "ui/node_modules",
+    "js/node_modules",
+    "jvm/.gradle",
+    "target",
+    "vendor"
+  ]
+}
