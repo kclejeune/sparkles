@@ -4002,9 +4002,9 @@
       }
     },
     {
-      "run_id": "sha256-50f03c6a0871e86b984c45ad4d8d15d9d12c46b25a03357fd4ea1050e8ba32f6",
+      "run_id": "sha256-09114084a073fd2050968669a59eb0e96fd9ecc9ceaf29e578074b1882ef6914",
       "path": "runs/2026-12-03-sub300us-gate-atlas-fbe62c12/record.json",
-      "sha256": "50f03c6a0871e86b984c45ad4d8d15d9d12c46b25a03357fd4ea1050e8ba32f6",
+      "sha256": "09114084a073fd2050968669a59eb0e96fd9ecc9ceaf29e578074b1882ef6914",
       "format": "legacy-assessment",
       "context": {
         "suite": "synthetic",
@@ -4083,13 +4083,15 @@
             "sparkles-tip": "62611e12e4cce79e8937e25ad825861073c10398601be7137cceae4127a38d65"
           },
           "method": {
-            "x14_sub300us_intel_gate": "unmodified scripts/x08-gates/latency.sh --base --tip with paired build-config JSONs (no --force), 12 rounds of A,B,B,A x 200 timed requests per server process (3 warm-up), server CPU 2, client CPU 4, 1 Rayon thread, user-space spinners on, all 11 stage-4 sub-0.3 ms queries (including predicate-subjects), three sub-runs per mode (tip-second, tip-first, same), answers.py checking untimed TSV and every timed native JSON digest, and combine.py cancelling position bias; pass threshold: upper 95% CI <= 1.02 or median added time <= 0.5 us",
+            "x14_sub300us_intel_gate": "unmodified scripts/x08-gates/latency.sh --base --tip with paired build-config JSONs (no --force), 12 rounds of A,B,B,A x 200 timed requests per server process (3 warm-up), server CPU 2, client CPU 4, 1 Rayon thread, user-space spinners on, all 11 stage-4 sub-0.3 ms queries (including predicate-subjects), three sub-runs per mode (tip-second and tip-first with separate stores per binary per unmodified latency.sh --base --tip, and same with SHARE_STORE=1; this differs from docs/specs/X14-unified-executor/PLAN.md calling for both builds to share one store), answers.py checking untimed TSV and every timed native JSON digest, and combine.py cancelling position bias; pass threshold: upper 95% CI <= 1.02 or median added time <= 0.5 us",
             "multi_thread_spread_diagnostic": "seven controlled same-binary (sparkles-tip vs itself, SHARE_STORE=1) streaming runs on quiet atlas testing curl and persistent HTTP clients, no spinners, 6 P-core and 12-CPU SCHED_IDLE spinners, and a 6-thread non-SMT P-core control (CPUs 0,2,4,6,8,10), judged by nsc-bench-summary.py (spread <= 3%, process speed within 5%)",
             "eager_instruction_counts": "scripts/request-insn.py on atlas for eager path-plus, types-grouped and minus on the exact paired wally binaries (4 A,B,B,A rounds x 50 requests, 5 warm-up, server CPU 2, client CPU 4, 1 Rayon thread, spinners on, kernel instructions unavailable at perf_event_paranoid 2)"
           },
           "measurement": {
             "sub300us_gate": {
-              "all_modes_adherent": true,
+              "harness_adherent": true,
+              "x14_shared_store_satisfied": false,
+              "store_arrangement": "separate stores per binary in tip-second and tip-first; SHARE_STORE=1 only in same (per unmodified scripts/x08-gates/latency.sh --base --tip; differs from X14 PLAN.md shared-store requirement)",
               "all_modes_passed": false,
               "mode_verdicts": {
                 "streaming": "pass (11/11)",
@@ -4782,10 +4784,10 @@
               }
             },
             "validity_authority": "per-mode sub300us_gate.modes.<mode>.gate_passed and per-config diag_12t.configs.<cfg>.validity",
-            "valid_note": "All three adherent X14 sub-0.3 ms Intel gate runs (streaming, default, eager) satisfied every protocol requirement (paired build configs, matching compilers, 12 rounds x 200 reps, both orders via combine.py, same-binary control, 100% untimed and timed answer agreement, quiet preflights 99.70%-99.80% idle and 0.00% steal). Streaming (11/11) and default (11/11) passed; eager failed on path-plus (+0.59 us, upper 95% CI 1.0642) and types-grouped (+0.57 us, upper 95% CI 1.0833), while eager minus (+3.82 us, upper 95% CI 1.0136) passed X14's 1.02 threshold but records a real small cost under the repository's real-cost classification. All seven same-binary multi-thread diagnostic configurations on atlas failed the 3% same-binary spread bound (9.7% to 25.2%), including a 6-thread non-SMT P-core control (15.3%)."
+            "valid_note": "All three sub-0.3 ms Intel gate runs (streaming, default, eager) ran unmodified scripts/x08-gates/latency.sh --base --tip without --force (paired build configs, matching compilers, 12 rounds x 200 reps, both orders via combine.py, same-binary control, 100% untimed and timed answer agreement, quiet preflights 99.70%-99.80% idle and 0.00% steal), with one disclosed protocol difference against docs/specs/X14-unified-executor/PLAN.md: unmodified latency.sh --base --tip loads separate stores per binary in tip-second and tip-first and applies SHARE_STORE=1 only to same, whereas the X14 plan specifies both builds sharing one store. Streaming (11/11) and default (11/11) passed; eager failed on path-plus (+0.59 us, upper 95% CI 1.0642) and types-grouped (+0.57 us, upper 95% CI 1.0833), while eager minus (+3.82 us, upper 95% CI 1.0136) passed X14's 1.02 threshold but records a real small cost under the repository's real-cost classification. All seven tested same-binary multi-thread diagnostic configurations on atlas failed the 3% same-binary spread bound (9.7% to 25.2%), including a 6-thread non-SMT P-core control (15.3%); this conclusion is limited to those seven configurations and does not establish a root cause or rule out untested configurations."
           },
-          "kind": "adherent X14 sub-0.3 ms Intel gate with paired build configs and 12-thread spread diagnostic",
-          "scope": "roadmap item 534, adherent X14 sub-0.3 ms Intel gate and multi-thread spread diagnostic on atlas",
+          "kind": "X14 sub-0.3 ms Intel gate (unmodified latency.sh --base --tip, separate A/B stores) and 12-thread spread diagnostic",
+          "scope": "roadmap item 534, X14 sub-0.3 ms Intel gate (unmodified latency.sh --base --tip) and multi-thread spread diagnostic on atlas",
           "assessment_version": 1
         }
       }

@@ -1,6 +1,6 @@
-# Adherent X14 sub-0.3 ms Intel gate and 12-thread spread diagnostic on atlas
+# X14 sub-0.3 ms Intel gate and 12-thread spread diagnostic on atlas
 
-This manual record runs the adherent X14 sub-0.3 ms Intel gate for roadmap item 534 on
+This manual record runs the X14 sub-0.3 ms Intel gate harness for roadmap item 534 on
 atlas, an Intel Core i5-13500 (6 P-cores with SMT on CPUs 0 to 11, 8 E-cores on CPUs 12
 to 19) running Linux 7.3.3, together with a controlled multi-thread same-binary spread
 diagnostic. The base commit is `5369883f`, the first parent of `fbe62c12`, and the tip is
@@ -26,32 +26,38 @@ preflight check that passed on attempt 1 with 99.76% idle CPU before streaming, 
 before default and 99.80% before eager, 0.00% steal and no competing processes. Every one
 of the nine sub-runs recorded 0.00% steal during the timed window.
 
-The sub-0.3 ms gate ran unmodified `scripts/x08-gates/latency.sh` in its decisive
-`--base` / `--tip` form (without `--force`) across all three modes (`streaming`, `default`
-and `eager`) over all eleven queries under 0.3 ms in the stage-4 forge baseline
-(`count-all`, `distinct-obj`, `employee-docs`, `minus`, `path-plus`, `predicate-counts`,
-`predicate-subjects`, `star-lookup`, `subquery-agg`, `types-grouped` and `values-star`).
-Each mode ran twelve `A,B,B,A` rounds with 3 warm-up and 200 timed requests per query and
-server process (server pinned to CPU 2, client to CPU 4, one Rayon thread, user-space
-spinners on) in three sub-runs (`tip-second`, `tip-first` and `same`), verified untimed
-sorted TSV answers and all 316,800 timed native JSON answer digests per mode with
+The sub-0.3 ms gate ran unmodified `scripts/x08-gates/latency.sh` in its `--base` / `--tip`
+form (without `--force`) across all three modes (`streaming`, `default` and `eager`) over
+all eleven queries under 0.3 ms in the stage-4 forge baseline (`count-all`, `distinct-obj`,
+`employee-docs`, `minus`, `path-plus`, `predicate-counts`, `predicate-subjects`,
+`star-lookup`, `subquery-agg`, `types-grouped` and `values-star`). Each mode ran twelve
+`A,B,B,A` rounds with 3 warm-up and 200 timed requests per query and server process
+(server pinned to CPU 2, client to CPU 4, one Rayon thread, user-space spinners on) in
+three sub-runs (`tip-second`, `tip-first` and `same`), verified untimed sorted TSV answers
+and all 316,800 timed native JSON answer digests per mode with
 `scripts/x08-gates/answers.py`, and cancelled position bias with
-`scripts/x08-gates/combine.py --labels base,tip`. A query passes when the upper end of the
-95% bootstrap interval is at most 1.02 or median added time is at most 0.5 µs.
+`scripts/x08-gates/combine.py --labels base,tip`. One protocol difference from
+[X14's Intel rule](../../../../specs/X14-unified-executor/PLAN.md#the-intel-rule) applies:
+that plan specifies the two builds sharing one store, whereas unmodified
+`scripts/x08-gates/latency.sh --base --tip` loads a separate store per binary in
+`tip-second` and `tip-first` (confirmed by two loads in each arm's `results/load.tsv`) and
+sets `SHARE_STORE=1` only on `same`. The timings are retained with this store arrangement
+disclosed. A query passes when the upper end of the 95% bootstrap interval is at most 1.02
+or median added time is at most 0.5 µs.
 
 All three modes returned matching untimed and timed answers across all eleven queries (`the
 answers agree`). Streaming and default execution both passed all eleven queries, while
 eager execution passed nine and failed two:
 
 - `streaming` (`gate-streaming.txt`, exit 0): all 11 queries passed and ran faster at the
-  tip (`0.9045` to `0.9978`, upper 95% bounds `0.9257` to `1.0044`, −0.12 to −3.25 µs).
+  tip (`0.9045` to `0.9978`, upper 95% bounds `0.9257` to `1.0044`, −3.25 to −0.12 µs).
   `subquery-agg` read `0.9960` (`0.9921` to `1.0044`, −0.66 µs), resolving the earlier
   short-sample `1t-streaming` increase, and `predicate-subjects` read `0.9856` (`0.9763` to
   `0.9970`, −0.12 µs).
 - `default` (`gate-default.txt`, exit 0): all 11 queries passed. `minus` dropped to
   `0.8080` (`0.7448` to `0.9955`, −50.18 µs), `subquery-agg` read `0.9878` (`0.9840` to
   `0.9951`, −2.01 µs), `predicate-subjects` read `1.0025` (`0.9955` to `1.0139`, +0.02 µs),
-  and the sub-15 µs queries stayed within +0.05 to +0.24 µs against the 0.5 µs absolute
+  and the sub-15 µs queries stayed within +0.02 to +0.24 µs against the 0.5 µs absolute
   bound.
 - `eager` (`gate-eager.txt`, exit 1): nine queries passed and two failed. `path-plus` read
   `1.0501` (`1.0319` to `1.0642`, +0.59 µs; `tip-second` `1.0057`, `tip-first` `0.9120`,
@@ -73,17 +79,21 @@ To diagnose why earlier twelve-thread atlas passes failed `scripts/nsc-bench-sum
 3% same-binary spread check, seven controlled same-binary (`sparkles-tip` `fbe62c12`
 `2f2e6ad6` against itself with `SHARE_STORE=1`) streaming configurations ran on quiet atlas
 (`scaling_governor=powersave`, `energy_performance_preference=balance_performance`,
-`no_turbo=0`, client on CPU 12). Every configuration failed the 3% spread bound
+`no_turbo=0`, client on CPU 12). All seven tested configurations failed the 3% spread bound
 (`diag-12t-summary.txt`): baseline `curl` without spinners read 9.7% (`c1-curl-nospin`),
-persistent HTTP without spinners read 16.6% (`p1-12t-persist-nospin`), six P-core and
-twelve-CPU `SCHED_IDLE` spinners read 10.3% to 25.2% (`p2`, `p3`, `p4`, `p6`, with
-twelve-CPU syscall spinners slowing `order-by-full` from 9.3 to 48.7 ms), and a six-thread
-non-SMT P-core control pinned to CPUs `0,2,4,6,8,10` still read 15.3% (`p5`). Multi-thread
-`nsc-bench-remote.sh` passes on atlas are therefore structurally above the 3% same-binary
-spread bound under the host's current governor, turbo and scheduler settings.
+persistent HTTP without spinners read 16.6% (`p1-12t-persist-nospin`), six-P-core and
+twelve-CPU `SCHED_IDLE` spinners read 10.3% to 25.2% (`p2`, `p3`, `p4`, `p6`), and a
+six-thread non-SMT P-core control pinned to CPUs `0,2,4,6,8,10` still read 15.3% (`p5`).
+As a descriptive comparison between matched persistent-client invalid runs, `order-by-full`
+arm-A execution median rose from `11.589 ms` in `p1` (no spinners) to `48.679 ms` in `p3`
+(twelve-CPU syscall spinners). The diagnostic does not identify the underlying cause or
+prove that no untested configuration could pass on atlas; frequency scaling, idle-state
+transitions, dynamic turbo and scheduler interaction with `SCHED_IDLE` spinners remain
+hypotheses. The result establishes only that all seven tested multi-thread
+`nsc-bench-remote.sh` configurations on atlas exceeded the 3% same-binary spread bound.
 
 `atlas-run.tar.zst` retains every raw sample TSV, untimed answer TSV, timed native digest
 TSV, preflight JSON, server log, run manifest, build configuration, script and diagnostic
 summary, without server stores or binaries. `record.json` holds the machine-readable
 metadata and `SHA256SUMS` lists every file of the record. The results appear in the
-[synthetic results](../../RESULTS.md#adherent-sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12).
+[synthetic results](../../RESULTS.md#sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12).

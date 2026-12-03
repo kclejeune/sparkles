@@ -1673,9 +1673,9 @@ the 28 confirmed one-thread slower observations across 13 queries (`class-predic
 tracked per query alongside unresolved diagnostic and `5369883f..dcdf4726` observations in
 [item 1680's ledger](../../ROADMAP.md#query-costs-and-observations-in-item-1680).
 
-#### Adherent sub-0.3 ms Intel gate and 12-thread diagnostic for fbe62c12
+#### Sub-0.3 ms Intel gate and 12-thread diagnostic for fbe62c12
 
-A follow-up quiet atlas run executed the adherent X14 sub-0.3 ms Intel gate for `fbe62c12`
+A follow-up quiet atlas run executed the X14 sub-0.3 ms Intel gate harness for `fbe62c12`
 against `5369883f` and ran a controlled seven-configuration multi-thread spread diagnostic.
 Both binaries for the sub-0.3 ms gate were built on wally inside `nix develop` with
 `MBX_LEARNED_INCREMENTAL=false` using
@@ -1697,20 +1697,27 @@ same-binary control (`same`). `scripts/x08-gates/answers.py` verified identical 
 sorted TSV answers and all 316,800 timed native JSON answer digests per mode across every
 sub-run, and `scripts/x08-gates/combine.py --labels base,tip` estimated tip over base with
 position bias cancelled against X14's threshold (upper 95% confidence bound at most 1.02
-or median added time at most 0.5 µs).
+or median added time at most 0.5 µs). One protocol difference from
+[X14's Intel rule](../../specs/X14-unified-executor/PLAN.md#the-intel-rule) applies: that
+plan specifies the two builds sharing one store, whereas unmodified
+`scripts/x08-gates/latency.sh --base --tip` loads separate stores per binary in
+`tip-second` and `tip-first` and applies `SHARE_STORE=1` only to `same`. These timings are
+retained with that store arrangement disclosed pending reconciliation of the plan and
+harness.
 
 Streaming and default execution passed all eleven queries, while eager execution passed
 nine and failed two (`path-plus` at `+0.59 µs` and `types-grouped` at `+0.57 µs`). In
 streaming execution, every query ran faster at the tip (`0.9045` to `0.9978`, upper 95%
-bounds `0.9257` to `1.0044`), resolving the earlier short-sample `1t-streaming` increase on
-`subquery-agg` (`0.9960`, −0.66 µs) and passing `predicate-subjects` (`0.9856`, −0.12 µs).
-In default execution, `minus` dropped to `0.8080` (−50.18 µs), every query above 15 µs ran
-faster than the base, and the five sub-15 µs queries remained within +0.02 to +0.24 µs. In
-eager execution, `minus` (`0.3661` ms) passed the X14 gate at `1.0104` (upper bound
-`1.0136`, +3.82 µs) while meeting the repository's real-cost classification, whereas
-`path-plus` (`1.0501`, upper bound `1.0642`, +0.59 µs) and `types-grouped` (`1.0736`, upper
-bound `1.0833`, +0.57 µs) exceeded both bounds with strong order asymmetry between
-`tip-second` (`1.0057` and `1.0278`) and `tip-first` (`0.9120` and `0.8917`).
+bounds `0.9257` to `1.0044`, −3.25 to −0.12 µs), resolving the earlier short-sample
+`1t-streaming` increase on `subquery-agg` (`0.9960`, −0.66 µs) and passing
+`predicate-subjects` (`0.9856`, −0.12 µs). In default execution, `minus` dropped to
+`0.8080` (−50.18 µs), every query above 15 µs ran faster than the base, and the six
+sub-15 µs queries remained within +0.02 to +0.24 µs. In eager execution, `minus` (`0.3661` ms)
+passed the X14 gate at `1.0104` (upper bound `1.0136`, +3.82 µs) while meeting the
+repository's real-cost classification, whereas `path-plus` (`1.0501`, upper bound `1.0642`,
++0.59 µs) and `types-grouped` (`1.0736`, upper bound `1.0833`, +0.57 µs) exceeded both
+bounds with strong order asymmetry between `tip-second` (`1.0057` and `1.0278`) and
+`tip-first` (`0.9120` and `0.8917`).
 
 | query | streaming tip/base (95% CI, µs) | streaming | default tip/base (95% CI, µs) | default | eager tip/base (95% CI, µs) | eager |
 |---|---:|---|---:|---|---:|---|
@@ -1754,9 +1761,12 @@ CPUs `0,2,4,6,8,10`:
 | `p5-6t-persist-6pcore-sys` | 6 | `0,2,4,6,8,10` | persistent | 3 × 20 (10) | syscall (7 CPUs) | 15.3% | 0.971 to 1.023 | false |
 | `p6-12t-curl-6pcore-sys` | 12 | `0-11` | curl | 2 × 10 (10) | syscall (7 CPUs) | 15.5% | 0.910 to 1.091 | false |
 
-Without spinners, short parallel Rayon queries ramp from idle C-states and low P-states
-between requests (`9.7%` and `16.6%` spread), while `SCHED_IDLE` spinners across multiple
-P-cores contend with parallel Rayon worker wakeups under Linux 7.3's scheduler and dynamic
-turbo (`10.3%` to `25.2%` spread, with twelve-CPU syscall spinners slowing `order-by-full`
-from 9.3 to 48.7 ms). Multi-thread `nsc-bench-remote.sh` runs on atlas therefore remain
-structurally above the 3% same-binary spread bound under its current host configuration.
+Every one of the seven tested configurations exceeded the 3% same-binary spread bound
+(`9.7%` to `25.2%` spread). Comparing the matched persistent-client invalid runs
+descriptively, the `order-by-full` arm-A execution median rose from `11.589 ms` without
+spinners (`p1-12t-persist-nospin`) to `48.679 ms` with twelve-CPU syscall spinners
+(`p3-12t-persist-12cpu-sys`). These seven failed controls do not establish the underlying
+cause or prove that atlas cannot pass under an untested configuration; idle C-state and
+P-state transitions without spinners and scheduler or dynamic-turbo interaction with
+`SCHED_IDLE` spinners remain hypotheses. The diagnostic conclusion is limited to the seven
+tested multi-thread `nsc-bench-remote.sh` configurations on atlas.
