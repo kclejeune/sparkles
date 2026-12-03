@@ -531,6 +531,7 @@ pub(crate) struct ResourceRenderOpts {
     pub force_format: Option<Format>,
     pub omit_commit: bool,
     pub omit_elapsed_ms: bool,
+    pub omit_reasoning: bool,
 }
 
 /// The `reasoning` argument of `sparql_query` and `explain_query`: a boolean, as the other
@@ -1472,7 +1473,9 @@ impl Tools<'_> {
                     .map_err(|e| ctx.engine(e))
             })
             .transpose()?;
-        let derived = r.reasoning().and_then(|a| a.header());
+        let derived = (!render.omit_reasoning)
+            .then(|| r.reasoning().and_then(|a| a.header()))
+            .flatten();
         let budget = sparkles::sparql::output::NativeBudget::from_preparation(&controlled)
             .map_err(|e| ctx.engine(e))?;
         let commit = (!render.omit_commit).then_some(snap.commit);

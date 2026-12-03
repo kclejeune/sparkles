@@ -117,8 +117,83 @@ struct DataCursor {
     /// only when unavailable, never a fake `0` or stale baseline).
     /// For QueryResults: stored query version.
     extra: Option<u64>,
+    /// For QueryResults: hash of the dataset's semantic query configuration
+    /// (query-time reasoning setting, reasoning record, RDFS on read, prefixes,
+    /// aggregate error mode, DESCRIBE settings) sampled consistently with execution.
+    config: Option<u64>,
     revision: u64,
     state: u64,
+}
+
+/// Snapshot of a dataset's semantic query configuration sampled consistently with a
+/// stored-query watch evaluation (r4 P2.3).
+struct QueryConfigSample {
+    prefixes: BTreeMap<String, String>,
+    mode: sparkles::reasoning::ReasoningMode,
+    has_reasoning_record: bool,
+    has_rdfs: bool,
+    fingerprint: u64,
+}
+
+fn sample_query_config(ds: &crate::state::Dataset) -> QueryConfigSample {
+    let prefixes = super::tools::dataset_prefixes(ds);
+    let query_reasoning = ds.dataset.query_reasoning();
+    let mode = query_reasoning
+        .as_ref()
+        .and_then(|s| s.default_mode())
+        .unwrap_or_default();
+    let record = ds.read_reasoning();
+    let has_reasoning_record = record.is_some();
+    let rdfs_ptr = ds
+        .dataset
+        .query_options()
+        .rdfs
+        .as_ref()
+        .map_or(0usize, |r| Arc::as_ptr(r) as usize);
+    let has_rdfs = rdfs_ptr != 0;
+    let aggregate_errors = format!("{:?}", ds.store.aggregate_errors());
+    let describe = serde_json::to_string(&ds.store.describe_settings()).unwrap_or_default();
+    let query_setting_json = query_reasoning
+        .as_ref()
+        .and_then(|s| serde_json::to_string(s).ok());
+    let record_fp = record.as_ref().map(|r| {
+        hash(&(
+            (
+                &r.profile,
+                r.inferred,
+                r.commit,
+                &r.position_source,
+                &r.dataset_id,
+                &r.rules,
+            ),
+            (
+                &r.vocabularies,
+                r.geo_default_geometry,
+                r.inherited_stale,
+                r.inputs
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok()),
+                &r.input_graphs,
+                &r.watched_graphs,
+                &r.fetched_imports,
+            ),
+        ))
+    });
+    let fingerprint = hash(&(
+        &prefixes,
+        query_setting_json,
+        record_fp,
+        rdfs_ptr,
+        aggregate_errors,
+        describe,
+    ));
+    QueryConfigSample {
+        prefixes,
+        mode,
+        has_reasoning_record,
+        has_rdfs,
+        fingerprint,
+    }
 }
 
 /// Outcome of comparing caller-visible changes between two commits.
@@ -556,14 +631,18 @@ impl McpServer {
     /// Controlled, streaming hash of an eligible stored query pinned to `commit`, using
     /// the same dataset query defaults, reasoning mode (materialized inference overlay or
     /// demand derivation), bindings, and caller access policy as `resources/read` (r3 P2.1).
-    /// Never truncates unordered results at MCP page limits, never calls `rows()`, and
-    /// checks cancellation and deadline on every decoded chunk.
+    /// Hashes only cache-independent result state (r4 P2.4), never truncates unordered
+    /// results at MCP page limits, never calls `rows()`, checks cancellation and deadline on
+    /// every decoded chunk, and verifies that the dataset's semantic query configuration
+    /// stayed consistent with `config` across option construction and execution (r4 P2.3).
+    #[allow(clippy::too_many_arguments)]
     fn stored_query_fingerprint_at(
         &self,
         ds: &crate::state::Dataset,
         p: &Principal,
         tool: &super::stored::StoredTool,
         commit: u64,
+        config: &QueryConfigSample,
         deadline: Instant,
         cancel: &Arc<AtomicBool>,
     ) -> Option<u64> {
@@ -598,14 +677,14 @@ impl McpServer {
             server: self,
             call: &call,
         };
-        let prefix_map = super::tools::dataset_prefixes(ds);
+        let prefix_map = &config.prefixes;
         let bindings = tool
             .stored
             .definition
-            .bind(&BTreeMap::new(), &prefix_map)
+            .bind(&BTreeMap::new(), prefix_map)
             .ok()?;
-        let mode = super::tools::Tools::reasoning_mode(ds, None).ok()?;
-        let reasoning = mode.reads_inferences() && ds.read_reasoning().is_some();
+        let mode = config.mode.clone();
+        let reasoning = mode.reads_inferences() && config.has_reasoning_record;
         let pv: Vec<(String, String)> = prefix_map
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -618,7 +697,7 @@ impl McpServer {
         )
         .ok()?;
         let mut opts = tools
-            .query_options(&ds.name, Endpoint::Query, reasoning, deadline, &prefix_map)
+            .query_options(&ds.name, Endpoint::Query, reasoning, deadline, prefix_map)
             .ok()?;
         tools.apply_demand(ds, mode, None, None, &mut opts).ok()?;
         opts.initial_bindings = bindings.initial;
@@ -636,10 +715,15 @@ impl McpServer {
         let mut res =
             sparkles::sparql::execute_source(view.read_source(), &ds.store, &parsed, &opts, 0.0)
                 .ok()?;
-        let derived = res.reasoning().and_then(|a| a.header());
+        // Confirm semantic query configuration did not change mid-evaluation (e.g.
+        // concurrent `PUT /$/reason/{ds}/query` or materialization record install) so
+        // the caller never caches a cursor keyed by a mismatched configuration.
+        if sample_query_config(ds).fingerprint != config.fingerprint {
+            return None;
+        }
         let ordered = tool.has_top_level_order();
         match res.kind {
-            sparkles::sparql::QueryKind::Ask => Some(hash(&("ask", res.boolean, derived))),
+            sparkles::sparql::QueryKind::Ask => Some(hash(&("ask", res.boolean))),
             sparkles::sparql::QueryKind::Select => {
                 sparkles::sparql::select_star_order(&tool.stored.definition.query, &mut res)
                     .ok()?;
@@ -651,7 +735,6 @@ impl McpServer {
                     "select-ordered".hash(&mut h);
                     vars.hash(&mut h);
                     len.hash(&mut h);
-                    derived.hash(&mut h);
                     let mut start = 0usize;
                     while start < len {
                         if cancelled_or_expired(deadline, cancel) {
@@ -702,14 +785,7 @@ impl McpServer {
                         }
                         start = end;
                     }
-                    Some(hash(&(
-                        "select-unordered",
-                        vars,
-                        count,
-                        xor_acc,
-                        sum_acc,
-                        derived,
-                    )))
+                    Some(hash(&("select-unordered", vars, count, xor_acc, sum_acc)))
                 }
             }
             sparkles::sparql::QueryKind::Construct | sparkles::sparql::QueryKind::Describe => {
@@ -729,7 +805,7 @@ impl McpServer {
                     xor_acc ^= rh;
                     sum_acc = sum_acc.wrapping_add(rh.wrapping_mul(0x9e37_79b9_7f4a_7c15));
                 }
-                Some(hash(&("graph", count, xor_acc, sum_acc, derived)))
+                Some(hash(&("graph", count, xor_acc, sum_acc)))
             }
         }
     }
@@ -903,6 +979,7 @@ impl McpServer {
                     instance,
                     commit: head,
                     extra: next_fp,
+                    config: None,
                     revision: next_rev,
                     state,
                 });
@@ -984,6 +1061,7 @@ impl McpServer {
                     instance,
                     commit: head,
                     extra: next_fp,
+                    config: None,
                     revision: next_rev,
                     state,
                 });
@@ -1007,25 +1085,33 @@ impl McpServer {
                     return ResourcePoll::TransientError;
                 };
                 let ver = tool.stored.version.version;
+                let config = sample_query_config(&ds);
                 if let Some(c) = *cursor
                     && c.instance == instance
                     && c.commit == head
                     && c.extra == Some(ver)
+                    && c.config == Some(config.fingerprint)
                 {
                     return ResourcePoll::State(c.state);
                 }
-                // P1-4 & r2 P2.2: gate re-evaluation on caller-visible changes.
+                // P1-4, r2 P2.2, r4 P2.3: gate re-evaluation on caller-visible changes
+                // only when the semantic query configuration is unchanged and no
+                // reasoning overlay / demand derivation / RDFS-on-read applies.
                 // - `Unchanged`: advance cursor commit without re-evaluating.
                 // - `Failed`: preserve previous state and cursor without evaluating.
                 // - `Changed` or `HistoryUnavailable`: re-evaluate the deterministic,
                 //   untruncated query pinned to `head` over the caller's masked view; if
                 //   the full canonical fingerprint matches `c.state` (e.g. a hidden-only
-                //   commit before history loss), no notification is emitted.
+                //   commit before history loss or under demand reasoning), no notification
+                //   is emitted.
                 if let Some(c) = *cursor
                     && c.instance == instance
                     && c.extra == Some(ver)
+                    && c.config == Some(config.fingerprint)
                     && head > c.commit
-                    && ds.read_reasoning().is_none()
+                    && !config.has_reasoning_record
+                    && !config.has_rdfs
+                    && config.mode.demand().is_none()
                 {
                     match caller_visible_dataset_changed(
                         self, &ds, p, c.commit, head, deadline, cancel,
@@ -1038,8 +1124,8 @@ impl McpServer {
                         VisibilityDiff::Changed | VisibilityDiff::HistoryUnavailable => {}
                     }
                 }
-                let Some(fp) =
-                    self.stored_query_fingerprint_at(&ds, p, &tool, head, deadline, cancel)
+                let Some(fp) = self
+                    .stored_query_fingerprint_at(&ds, p, &tool, head, &config, deadline, cancel)
                 else {
                     return ResourcePoll::TransientError;
                 };
@@ -1048,6 +1134,7 @@ impl McpServer {
                     instance,
                     commit: head,
                     extra: Some(ver),
+                    config: Some(config.fingerprint),
                     revision: 0,
                     state,
                 });

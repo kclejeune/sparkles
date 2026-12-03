@@ -1464,7 +1464,13 @@ fn own_branches_with(
     let ttl = dataset_ttl(st, ds, default);
     let window = notify_window(st, ds);
     let me = p.id();
-    let infos = ds.store.branches_until(wo).ok()?;
+    let infos = ds
+        .store
+        .branches_matching_until(wo, |name, scratch| {
+            scratch.is_some_and(|s| s.allows_participant(&me))
+                && p.level(&on_branch(&ds.name, name)).is_some()
+        })
+        .ok()?;
     let mut out = Vec::new();
     for b in infos {
         wo.check().ok()?;

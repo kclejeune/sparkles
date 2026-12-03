@@ -33,7 +33,22 @@ const MAX_LINK_CHECKS: usize = 150;
 /// The most source text a branch review carries, in bytes.
 const MAX_REVIEW_TEXT: usize = 2 << 20;
 
-/// Branch name prefixes of review work.
+fn has_compact_queue_suffix(name: &str, suffix: &str) -> bool {
+    let Some(prefix) = name.strip_suffix(suffix) else {
+        return false;
+    };
+    let Some((_, hash)) = prefix.rsplit_once('.') else {
+        return false;
+    };
+    hash.len() == 12
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Branch name prefixes of review work. Prefer [`branch_review_kind`] whenever
+/// [`sparkles::branch::BranchInfo`] is available so verified queue metadata wins over
+/// name heuristics.
 pub(crate) fn review_kind(name: &str) -> Option<&'static str> {
     if name.starts_with("ingest.") || name.starts_with("ingest-") {
         Some("ingest")
@@ -43,8 +58,10 @@ pub(crate) fn review_kind(name: &str) -> Option<&'static str> {
         // a pass of the server's consolidation task (§8.3)
         Some("consolidation")
     } else if name.starts_with("proposals.") || name.starts_with("proposals-") {
-        if name.ends_with(".inbox") {
+        if name.ends_with(".inbox") || has_compact_queue_suffix(name, ".i") {
             Some("inbox")
+        } else if name.ends_with(".updates") || has_compact_queue_suffix(name, ".u") {
+            Some("proposal")
         } else if name.contains("consolidat") {
             Some("consolidation")
         } else {
@@ -53,6 +70,19 @@ pub(crate) fn review_kind(name: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Classify a review branch, preferring verified `Scratch.review_queue` metadata over
+/// branch-name heuristics (r4 P3.1).
+pub(crate) fn branch_review_kind(info: &sparkles::branch::BranchInfo) -> Option<&'static str> {
+    if let Some(q) = info.scratch.as_ref().and_then(|s| s.review_queue.as_ref()) {
+        match q.kind.as_str() {
+            "conversationFacts" => return Some("inbox"),
+            "sparqlUpdates" => return Some("proposal"),
+            _ => {}
+        }
+    }
+    review_kind(&info.name)
 }
 
 /// The guard's dry run: whether it found violations, and the (focus, path) pairs it
@@ -884,7 +914,7 @@ impl Tools<'_> {
             .into_iter()
             // a branch without commits of its own (merged, or not written yet) has
             // nothing to review
-            .filter(|b| review_kind(&b.name).is_some() && b.ahead > 0)
+            .filter(|b| branch_review_kind(b).is_some() && b.ahead > 0)
             .filter(|b| p.level(&on_branch(&ds.name, &b.name)).is_some())
             .collect();
         list.sort_by_key(|b| {
@@ -894,7 +924,7 @@ impl Tools<'_> {
         for b in list.into_iter().take(MAX_BRANCHES) {
             let mut j = json!({
                 "name": b.name,
-                "kind": review_kind(&b.name),
+                "kind": branch_review_kind(&b),
                 "ahead": b.ahead,
                 "behind": b.behind,
                 "created": sparkles::commit::rfc3339_ms(b.created_ms),
@@ -1205,10 +1235,14 @@ impl Tools<'_> {
             .branches()
             .ok()
             .and_then(|l| l.into_iter().find(|x| x.name == b));
+        let kind = info
+            .as_ref()
+            .and_then(branch_review_kind)
+            .or_else(|| review_kind(b));
         let mut out = json!({
             "dataset": ds.name,
             "branch": b,
-            "kind": review_kind(b),
+            "kind": kind,
             "base": main.commit(),
             "head": br.commit(),
             "facts": facts,

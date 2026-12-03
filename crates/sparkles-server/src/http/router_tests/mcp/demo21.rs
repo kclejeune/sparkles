@@ -4506,6 +4506,7 @@ async fn demo21_r3_p3_1_format_param_and_byte_exact_restricted_query_resource() 
                 force_format: Some(crate::mcp::tools::Format::Json),
                 omit_commit: true,
                 omit_elapsed_ms: true,
+                omit_reasoning: true,
             },
         )
         .await
@@ -4525,6 +4526,7 @@ async fn demo21_r3_p3_1_format_param_and_byte_exact_restricted_query_resource() 
                 force_format: Some(crate::mcp::tools::Format::Table),
                 omit_commit: true,
                 omit_elapsed_ms: true,
+                omit_reasoning: true,
             },
         )
         .await
@@ -4927,5 +4929,561 @@ fn demo21_r4_p3_1_long_role_queue_names_keep_12_hex_digits() {
     assert!(
         !sparkles::branch::valid_name(&too_long),
         "40-byte role must fail valid_name instead of truncating hash below 12 hex digits: {too_long:?}"
+    );
+}
+
+/// r4 P2.3: Stored-query cursors must include the dataset's semantic query configuration
+/// so switching reasoning mode via `PUT /$/reason/{ds}/query` or installing a
+/// `ReasoningRecord` at the same RDF head invalidates the cursor and emits an update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demo21_r5_p2_3_stored_query_watch_detects_reasoning_change_at_same_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let state = Arc::new(st);
+    let ds = state.attach("r5cfg", DbType::Persistent, None).unwrap();
+    let app = crate::http::router(state.clone());
+
+    sparkles::sparql::update::update(
+        &ds.store,
+        "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         INSERT DATA { <urn:Sub> rdfs:subClassOf <urn:Super> . <urn:x> a <urn:Sub> . }",
+        &Default::default(),
+    )
+    .unwrap();
+
+    // Enable query-time demand RDFS via `PUT /$/reason/{ds}/query` (no RDF commit).
+    let put_demand = send(
+        &app,
+        axum::http::Request::put("/$/reason/r5cfg/query")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                r#"{"default":"demand","profile":"rdfs"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(put_demand.status.is_success(), "{}", put_demand.text());
+
+    // Register a stored ASK query over the default graph checking the entailed type.
+    let put_q = send(
+        &app,
+        axum::http::Request::put("/$/queries/r5cfg/has_super")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "query": "ASK { <urn:x> a <urn:Super> }",
+                    "mcp": true
+                }))
+                .unwrap(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(put_q.status.is_success(), "{}", put_q.text());
+
+    let uri = "sparkles://r5cfg/queries/has_super/results".to_string();
+    let r_demand = modern(&app, "resources/read", json!({"uri": uri}), &[]).await;
+    let r_demand_json: J = serde_json::from_str(
+        r_demand.rpc()["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r_demand_json["boolean"], true, "{r_demand_json}");
+    assert!(
+        r_demand_json.get("reasoning").is_none(),
+        "results resource JSON must omit cache-dependent reasoning telemetry: {r_demand_json}"
+    );
+
+    let mcp = McpServer::new(
+        state.clone(),
+        McpConfig {
+            watch_interval: Duration::from_millis(25),
+            ..McpConfig::default()
+        },
+    );
+    let mut watcher = mcp.watcher(
+        Principal::local(),
+        &Watch {
+            tools: false,
+            resources: false,
+            uris: vec![uri.clone()],
+        },
+    );
+
+    // Part A: switch default reasoning mode from `demand` to `false` at the SAME RDF head.
+    let head_before = ds.store.head_commit().seq;
+    let put_off = send(
+        &app,
+        axum::http::Request::put("/$/reason/r5cfg/query")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"default":"false"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert!(put_off.status.is_success(), "{}", put_off.text());
+    assert_eq!(
+        ds.store.head_commit().seq,
+        head_before,
+        "PUT /$/reason/{{ds}}/query must not advance RDF head"
+    );
+
+    let evt = tokio::time::timeout(Duration::from_secs(3), watcher.next())
+        .await
+        .expect("watcher must detect reasoning mode change at the same RDF head");
+    assert_eq!(evt, Change::Updated(uri.clone()));
+
+    let r_off = modern(&app, "resources/read", json!({"uri": uri}), &[]).await;
+    let r_off_json: J = serde_json::from_str(
+        r_off.rpc()["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r_off_json["boolean"], false, "{r_off_json}");
+
+    // Part B: simulate the post-commit, pre-record poll window during initial materialization:
+    // clear query-time setting (back to default materialized mode), write the inferred triple
+    // into `urn:sparkles:inferred` while `ReasoningRecord` is still absent, start a watcher,
+    // and then install the `ReasoningRecord` at the SAME RDF head.
+    let del_q = send(
+        &app,
+        axum::http::Request::delete("/$/reason/r5cfg/query")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(del_q.status.is_success(), "{}", del_q.text());
+    sparkles::sparql::update::update(
+        &ds.store,
+        &format!(
+            "INSERT DATA {{ GRAPH <{}> {{ <urn:x> a <urn:Super> . }} }}",
+            sparkles::reasoning::INFERRED_GRAPH
+        ),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(ds.read_reasoning().is_none());
+
+    let head_mat = ds.store.head_commit().seq;
+    let mut watcher2 = mcp.watcher(
+        Principal::local(),
+        &Watch {
+            tools: false,
+            resources: false,
+            uris: vec![uri.clone()],
+        },
+    );
+    let r_pre_rec = modern(&app, "resources/read", json!({"uri": uri}), &[]).await;
+    let r_pre_rec_json: J = serde_json::from_str(
+        r_pre_rec.rpc()["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r_pre_rec_json["boolean"], false, "{r_pre_rec_json}");
+
+    ds.set_reasoning(Some(sparkles::reasoning::ReasoningRecord {
+        profile: "rdfs".into(),
+        inferred: 1,
+        commit: Some(head_mat),
+        ..Default::default()
+    }))
+    .unwrap();
+    assert_eq!(
+        ds.store.head_commit().seq,
+        head_mat,
+        "installing ReasoningRecord must not advance RDF head"
+    );
+
+    let evt2 = tokio::time::timeout(Duration::from_secs(3), watcher2.next())
+        .await
+        .expect("watcher must detect ReasoningRecord installation at the same RDF head");
+    assert_eq!(evt2, Change::Updated(uri.clone()));
+
+    let r_post_rec = modern(&app, "resources/read", json!({"uri": uri}), &[]).await;
+    let r_post_rec_json: J = serde_json::from_str(
+        r_post_rec.rpc()["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r_post_rec_json["boolean"], true, "{r_post_rec_json}");
+}
+
+/// r4 P2.4: Demand cache hit/miss telemetry must not leak hidden-only writes into
+/// stored-query resource JSON or watcher notifications.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demo21_r5_p2_4_demand_cache_telemetry_does_not_leak_hidden_write() {
+    let hash = |u: &str| hash_password_with(&format!("{u}-pw"), 8, 1, 1).unwrap();
+    let s = build(Fixture {
+        mcp: Some(vec!["--mcp-allow-update"]),
+        extra: format!(
+            r#"
+[[users]]
+name = "admin"
+password = "{admin}"
+datasets = {{ "r5leak" = "admin" }}
+
+[[users]]
+name = "defreader"
+password = "{defreader}"
+[[users.grants]]
+dataset = "r5leak"
+level = "read"
+graphs = ["default"]
+"#,
+            admin = hash("admin"),
+            defreader = hash("defreader"),
+        ),
+        ..Default::default()
+    });
+    let state = s.state.clone();
+    let ds = state.attach("r5leak", DbType::Persistent, None).unwrap();
+    let app = s.app.clone();
+    let admin_hdr = b("admin");
+    let reader_hdr = b("defreader");
+
+    sparkles::sparql::update::update(
+        &ds.store,
+        "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         INSERT DATA { <urn:Sub> rdfs:subClassOf <urn:Super> . <urn:x> a <urn:Sub> . }",
+        &Default::default(),
+    )
+    .unwrap();
+
+    // Materialize once so a `ReasoningRecord` is present (ensuring the watcher bypasses the
+    // visible-diff shortcut), then switch query-time default to `demand` RDFS.
+    let mat = send(
+        &app,
+        axum::http::Request::post("/$/reason/r5leak")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header("authorization", &admin_hdr)
+            .body(axum::body::Body::from(r#"{"profile":"rdfs"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert!(mat.status.is_success(), "{}", mat.text());
+    let task_id = mat.json()["id"].as_str().unwrap().to_string();
+    for _ in 0..400 {
+        if let Some(t) = state.tasks.lock().iter().find(|t| t.id == task_id).cloned()
+            && t.state != "running"
+            && t.state != "queued"
+        {
+            assert_eq!(t.state, "done", "{t:?}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let put_demand = send(
+        &app,
+        axum::http::Request::put("/$/reason/r5leak/query")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header("authorization", &admin_hdr)
+            .body(axum::body::Body::from(
+                r#"{"default":"demand","profile":"rdfs"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(put_demand.status.is_success(), "{}", put_demand.text());
+
+    let put_q = send(
+        &app,
+        axum::http::Request::put("/$/queries/r5leak/has_super")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header("authorization", &admin_hdr)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "query": "ASK { <urn:x> a <urn:Super> }",
+                    "mcp": true
+                }))
+                .unwrap(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(put_q.status.is_success(), "{}", put_q.text());
+
+    let uri = "sparkles://r5leak/queries/has_super/results".to_string();
+    // Read twice so the demand cache is warm before the watcher takes its baseline.
+    let _cold_prime = modern(
+        &app,
+        "resources/read",
+        json!({"uri": uri}),
+        &[("authorization", &reader_hdr)],
+    )
+    .await;
+    let warm = modern(
+        &app,
+        "resources/read",
+        json!({"uri": uri}),
+        &[("authorization", &reader_hdr)],
+    )
+    .await;
+    let warm_text = warm.rpc()["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let warm_json: J = serde_json::from_str(&warm_text).unwrap();
+    assert_eq!(warm_json["boolean"], true, "{warm_json}");
+    assert!(warm_json.get("reasoning").is_none(), "{warm_json}");
+    assert!(warm_json.get("commit").is_none(), "{warm_json}");
+    assert!(warm_json.get("elapsedMs").is_none(), "{warm_json}");
+
+    let mcp = McpServer::new(
+        state.clone(),
+        McpConfig {
+            watch_interval: Duration::from_millis(25),
+            ..McpConfig::default()
+        },
+    );
+    let reader_grants = state
+        .auth
+        .as_ref()
+        .unwrap()
+        .policy()
+        .identity_grants(&Identity {
+            kind: AuthKind::User,
+            name: "defreader".into(),
+            display_name: None,
+            groups: Vec::new(),
+        })
+        .unwrap();
+    let reader_principal = Principal::new(
+        AuthKind::User,
+        "defreader",
+        Scheme::Basic,
+        Access::of(reader_grants),
+    );
+    let mut watcher = mcp.watcher(
+        reader_principal,
+        &Watch {
+            tools: false,
+            resources: false,
+            uris: vec![uri.clone()],
+        },
+    );
+
+    // Commit ONLY to an unreadable named graph, invalidating demand cache tables so the
+    // next execution derives cold while the visible ASK answer remains `true`.
+    sparkles::sparql::update::update(
+        &ds.store,
+        "INSERT DATA { GRAPH <urn:hidden> { <urn:sec> <urn:p> \"secret\" . } }",
+        &Default::default(),
+    )
+    .unwrap();
+
+    let evt = tokio::time::timeout(Duration::from_millis(250), watcher.next()).await;
+    assert!(
+        evt.is_err(),
+        "hidden-only write under demand reasoning must not trigger a watch notification: {evt:?}"
+    );
+
+    let after = modern(
+        &app,
+        "resources/read",
+        json!({"uri": uri}),
+        &[("authorization", &reader_hdr)],
+    )
+    .await;
+    let after_text = after.rpc()["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        after_text, warm_text,
+        "restricted demand results resource must be byte-identical across warm and cold runs"
+    );
+}
+
+/// r4 P3.1: Compact conversation queues (`proposals.{39-byte-role}.{12-hex}.i`) must be
+/// classified as `kind == "inbox"` across inbox listing, single-branch review, and pending
+/// review output, even when the role name contains `"consolidat"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demo21_r5_p3_1_compact_conversation_queue_review_kind_is_inbox() {
+    let long_role = "consolidator-agent-role-0123456789abcde";
+    assert_eq!(long_role.len(), 39);
+    let branch_pattern = format!("proposals.{long_role}.*");
+    let hash = |u: &str| hash_password_with(&format!("{u}-pw"), 8, 1, 1).unwrap();
+    let s = build(Fixture {
+        mcp: Some(vec!["--mcp-allow-update", "--mcp-profile", "all"]),
+        extra: format!(
+            r#"
+[roles."{long_role}"]
+[[roles."{long_role}".grants]]
+dataset = "r5inbox"
+branches = ["main", "{branch_pattern}"]
+level = "write"
+
+[[users]]
+name = "reviewer"
+password = "{reviewer}"
+datasets = {{ "r5inbox" = "admin" }}
+
+[[users]]
+name = "longagent"
+password = "{agent}"
+roles = ["{long_role}"]
+"#,
+            reviewer = hash("reviewer"),
+            agent = hash("longagent"),
+        ),
+        ..Default::default()
+    });
+    let state = s.state.clone();
+    let ds = state.attach("r5inbox", DbType::Persistent, None).unwrap();
+    let app = s.app.clone();
+    let reviewer_hdr = b("reviewer");
+    let agent_hdr = b("longagent");
+
+    // Configure memory settings with `conversationFacts: "review"` for the 39-byte role.
+    let patch_mem = send(
+        &app,
+        axum::http::Request::patch("/$/settings/r5inbox/memory")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header("authorization", &reviewer_hdr)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "agents": {
+                        long_role: {
+                            "conversationFacts": "review"
+                        }
+                    }
+                }))
+                .unwrap(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(patch_mem.status.is_success(), "{}", patch_mem.text());
+
+    // Seed `rdfs:comment` so `assert_facts` accepts it as a known predicate.
+    sparkles::sparql::update::update(
+        &ds.store,
+        "INSERT DATA { <urn:init> <http://www.w3.org/2000/01/rdf-schema#comment> \"init\" }",
+        &Default::default(),
+    )
+    .unwrap();
+
+    // Submit conversation facts via `assert_facts` as the 39-byte-role agent.
+    let res = tool(
+        &app,
+        "assert_facts",
+        json!({
+            "dataset": "r5inbox",
+            "graph": "https://example.org/sessions/longagent",
+            "allowUnknownIris": true,
+            "facts": [{
+                "s": "<urn:e:compact>",
+                "p": "<http://www.w3.org/2000/01/rdf-schema#comment>",
+                "o": "\"held for review\""
+            }]
+        }),
+        &[("authorization", &agent_hdr)],
+    )
+    .await;
+    assert_eq!(res["isError"], false, "{res}");
+
+    let branches = ds.store.branches().unwrap();
+    let queue = branches
+        .iter()
+        .find(|b| b.name.starts_with(&format!("proposals.{long_role}.")))
+        .expect("compact queue branch must exist");
+    assert!(
+        queue.name.ends_with(".i") && queue.name.len() <= 64,
+        "expected compact .i queue branch <= 64 bytes, got {:?}",
+        queue.name
+    );
+    assert_eq!(
+        queue
+            .scratch
+            .as_ref()
+            .and_then(|s| s.review_queue.as_ref())
+            .map(|q| q.kind.as_str()),
+        Some("conversationFacts")
+    );
+
+    // 1. Inbox listing (`GET /$/memory/{ds}/inbox`) classifies the branch as `inbox`.
+    let inbox_r = send(
+        &app,
+        axum::http::Request::get("/$/memory/r5inbox/inbox")
+            .header("authorization", &reviewer_hdr)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(inbox_r.status, StatusCode::OK, "{}", inbox_r.text());
+    let inbox_branches = inbox_r.json()["branches"].as_array().unwrap().clone();
+    let inbox_entry = inbox_branches
+        .iter()
+        .find(|b| b["name"] == queue.name)
+        .unwrap_or_else(|| {
+            panic!(
+                "queue {} missing from inbox: {inbox_branches:?}",
+                queue.name
+            )
+        });
+    assert_eq!(
+        inbox_entry["kind"], "inbox",
+        "inbox listing misclassified compact queue: {inbox_entry}"
+    );
+
+    // 2. Single-branch review (`GET /$/memory/{ds}/review/{name}`) classifies the branch as `inbox`.
+    let branch_rev = send(
+        &app,
+        axum::http::Request::get(format!("/$/memory/r5inbox/review/{}", queue.name))
+            .header("authorization", &reviewer_hdr)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(branch_rev.status, StatusCode::OK, "{}", branch_rev.text());
+    let branch_rev_json = branch_rev.json();
+    assert_eq!(
+        branch_rev_json["kind"], "inbox",
+        "branch review misclassified compact queue: {branch_rev_json}"
+    );
+
+    // 3. Pending review resource (`sparkles://{ds}/memory/review`) classifies the branch as `inbox`.
+    let pending = modern(
+        &app,
+        "resources/read",
+        json!({"uri": "sparkles://r5inbox/memory/review"}),
+        &[("authorization", &reviewer_hdr)],
+    )
+    .await;
+    let pending_json: J = serde_json::from_str(
+        pending.rpc()["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        pending_json["kinds"].get("inbox").is_some(),
+        "pending review must count compact queue under `inbox`: {pending_json}"
+    );
+    assert!(
+        pending_json["kinds"].get("consolidation").is_none()
+            && pending_json["kinds"].get("proposal").is_none(),
+        "pending review must not misclassify compact inbox queue: {pending_json}"
+    );
+    let pending_branch = pending_json["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["name"] == queue.name)
+        .unwrap_or_else(|| {
+            panic!(
+                "queue {} missing from pending review: {pending_json}",
+                queue.name
+            )
+        });
+    assert_eq!(
+        pending_branch["kind"], "inbox",
+        "pending review branch entry misclassified compact queue: {pending_branch}"
     );
 }

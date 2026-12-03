@@ -385,6 +385,7 @@ impl McpServer {
                     force_format: Some(super::tools::Format::Json),
                     omit_commit: restricted,
                     omit_elapsed_ms: true,
+                    omit_reasoning: true,
                 };
                 // Bind the checked definition directly rather than re-resolving by tool name.
                 match self.run_stored_query_def(t, Map::new(), call, render).await {
