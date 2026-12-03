@@ -777,8 +777,12 @@ No query that runs under 0.3 ms is slower on an Intel host. Each phase measures 
 with the host to itself, through the harness of X08's latency gate. That harness,
 `scripts/x08-gates/latency.sh`, takes one binary and compares its query pool on and off,
 so the first phase that needs it gives it a second form that takes a base and a tip
-binary as A and B with the same `scripts/nsc-bench-remote.sh` settings, the two builds
-sharing one store, the server pinned to CPU 2 and the client to CPU 4 with one Rayon
+binary as A and B with the same `scripts/nsc-bench-remote.sh` settings. By default the
+base-and-tip form loads a separate store per binary in `tip-second` and `tip-first` so
+comparisons whose store formats differ still succeed, while `--share-store` sets
+`SHARE_STORE=1` across `tip-second`, `tip-first` and `same` so both builds share one
+store in every run. X14 phases keep the on-disk format unchanged and pass
+`--share-store`, with the server pinned to CPU 2 and the client to CPU 4 with one Rayon
 thread and idle spinners, rounds of A,B,B,A in both orders with 200 to 300 requests per
 round and at least twelve rounds, and `scripts/x08-gates/combine.py` combining the
 orders to cancel the position bias. A query passes when the upper end of the 95% interval

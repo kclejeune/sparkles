@@ -10,17 +10,21 @@
 # against itself. Then combine.py estimates the pool's effect with the position bias
 # cancelled and applies the gate.
 #
-# The second form is the Intel rule of an executor change. The base and the tip binary
-# each load their own store, since their formats may differ. One run has the base as A and
-# the tip as B, another the tip as A and the base as B, and a third the tip against itself
-# from one store. combine.py --labels base,tip then estimates the tip's time over the
-# base's with the position bias cancelled, and a query passes when the upper end of the
-# ratio's 95% interval is at most 1.02 or its median added time is at most 0.5 µs. Every
-# run checks each binary's untimed TSV answer and the digest of every timed native answer,
-# and answers.py fails the gate when the binaries or the timed answers disagree. The two
-# binaries must come from one compiler, and from one build configuration when both are
-# given, unless --force is given. Each run gets a clean environment, so that no inherited
-# setting changes which binary, store or mode a variant uses.
+# The second form is the Intel rule of an executor change. By default the base and the
+# tip binary each load their own store in `tip-second` and `tip-first`, since their
+# formats may differ, while `same` shares one store. Passing `--share-store` sets
+# `SHARE_STORE=1` on `tip-second` and `tip-first` as well, so both builds serve from one
+# shared store in every run when their store formats match (as X14's Intel rule specifies).
+# One run has the base as A and the tip as B, another the tip as A and the base as B, and
+# a third the tip against itself from one store. combine.py --labels base,tip then
+# estimates the tip's time over the base's with the position bias cancelled, and a query
+# passes when the upper end of the ratio's 95% interval is at most 1.02 or its median
+# added time is at most 0.5 µs. Every run checks each binary's untimed TSV answer and the
+# digest of every timed native answer, and answers.py fails the gate when the binaries or
+# the timed answers disagree. The two binaries must come from one compiler, and from one
+# build configuration when both are given, unless --force is given. Each run gets a clean
+# environment, so that no inherited setting changes which binary, store or mode a variant
+# uses.
 #
 #   --base-execution M, --tip-execution M   the execution field each binary's requests
 #                       send, such as eager or streaming (default none, the server's default)
@@ -29,6 +33,8 @@
 #   --rounds N          A,B,B,A rounds per run (default 20, at least 10)
 #   --reps N            timed requests per query and server process (default 300)
 #   --port P            the server port (default 4171)
+#   --share-store       serve both binaries from one shared store in tip-second, tip-first
+#                       and same (requires format-compatible binaries)
 #   --base-build-config J, --tip-build-config J   the output of `scripts/bench-gate.py
 #                       build-config` in each binary's build environment
 #   --force             a diagnostic run of binaries whose compilers or build
@@ -41,7 +47,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 USAGE="usage: latency.sh WORK BIN [ROUNDS] [REPS], or latency.sh --base BASE --tip TIP [options] WORK"
 QS="distinct-obj count-all predicate-counts types-grouped path-plus values-star employee-docs star-lookup subquery-agg minus"
-BASE="" TIP="" BASE_EXEC="" TIP_EXEC="" PORT=4171 ROUNDS=20 REPS=300 BASE_CONFIG="" TIP_CONFIG="" FORCE=""
+BASE="" TIP="" BASE_EXEC="" TIP_EXEC="" PORT=4171 ROUNDS=20 REPS=300 BASE_CONFIG="" TIP_CONFIG="" FORCE="" SHARE_STORE_OPT=""
 die() {
   echo "latency: $*" >&2
   exit 2
@@ -50,6 +56,11 @@ if [[ ${1:-} == --* ]]; then
   while [ $# -gt 1 ]; do
     if [ "$1" = --force ]; then
       FORCE=1
+      shift
+      continue
+    fi
+    if [ "$1" = --share-store ]; then
+      SHARE_STORE_OPT=1
       shift
       continue
     fi
@@ -174,14 +185,22 @@ else
     [ -z "$BASE_CONFIG" ] || echo "base build config: $BASE_CONFIG"
     [ -z "$TIP_CONFIG" ] || echo "tip build config: $TIP_CONFIG"
     echo "host: $(hostname), $ROUNDS rounds, $REPS timed requests, queries ${SOURCES[*]}"
+    if [ -n "$SHARE_STORE_OPT" ]; then
+      echo "store: shared (SHARE_STORE=1 in tip-second, tip-first and same)"
+    else
+      echo "store: separate per binary (SHARE_STORE=1 in same only)"
+    fi
     [ -z "$FORCE" ] || echo "diagnostic: --force, so the result decides nothing"
   } | tee "$W/runs-manifest.txt"
   digests="ORDER_DIGEST=\"python3 tools/bench-gate.py order-digest --data data.nt\"
 WARM_DIGEST=\"python3 tools/bench-gate.py native-digest --data data.nt\""
+  share_line=""
+  [ -z "$SHARE_STORE_OPT" ] || share_line="SHARE_STORE=1
+"
   run tip-second "$BASE" "$TIP" "EXECUTION=$BASE_EXEC,$TIP_EXEC
-$digests"
+${share_line}$digests"
   run tip-first "$TIP" "$BASE" "EXECUTION=$TIP_EXEC,$BASE_EXEC
-$digests"
+${share_line}$digests"
   run same "$TIP" "$TIP" "EXECUTION=$TIP_EXEC
 SHARE_STORE=1
 $digests"

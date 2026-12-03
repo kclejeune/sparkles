@@ -242,12 +242,35 @@ class LatencyTests(unittest.TestCase):
             self.assertEqual(seen["tip-first"], {("stores/A", "tip", "tip", "-"), ("stores/B", "base", "base", "eager")})
             self.assertEqual(seen["same"], {("stores/A", "tip", "tip", "-"), ("stores/B", "tip", "tip", "-")})
             self.assertIn("execution eager", (w / "runs-manifest.txt").read_text())
+            self.assertIn("store: separate per binary", (w / "runs-manifest.txt").read_text())
             self.assertIn("the answers agree", r.stdout)
             self.assertIn("diagnostic run (--force)", r.stdout)
             # each binary loaded its own store, and the run against itself one
             for run, stores in (("tip-second", ["A", "B"]), ("tip-first", ["A", "B"]), ("same", ["A"])):
                 loads = (w / "runs" / run / "results" / "load.tsv").read_text().splitlines()
                 self.assertEqual([l.split("\t")[0] for l in loads], stores)
+
+    def test_share_store_serves_both_binaries_from_one_store_in_every_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            w, bins = self.work(d)
+            r = subprocess.run(
+                ["bash", str(GATES / "latency.sh"), "--force", "--share-store", "--base", bins["base"], "--tip",
+                 bins["tip"], "--base-execution", "eager", "--tip-execution", "eager", "--queries", "count-all",
+                 "--rounds", "10", "--reps", "2", "--port", str(free_port()), w],
+                capture_output=True, text=True, timeout=600)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("store: shared", (w / "runs-manifest.txt").read_text())
+            seen = {}
+            for run in ("tip-second", "tip-first", "same"):
+                loads = (w / "runs" / run / "results" / "load.tsv").read_text().splitlines()
+                self.assertEqual([l.split("\t")[0] for l in loads], ["A"])
+                for line in (w / "runs" / run / "requests.tsv").read_text().splitlines():
+                    identity, owner, _store, mode, _ = line.split("\t")
+                    seen.setdefault(run, set()).add((identity, owner, mode))
+            # variant A loads the shared store in each run, so both binaries read that owner's store
+            self.assertEqual(seen["tip-second"], {("base", "base", "eager"), ("tip", "base", "eager")})
+            self.assertEqual(seen["tip-first"], {("tip", "tip", "eager"), ("base", "tip", "eager")})
+            self.assertEqual(seen["same"], {("tip", "tip", "eager")})
 
     def test_an_inherited_environment_cannot_change_the_arms(self):
         with tempfile.TemporaryDirectory() as d:
