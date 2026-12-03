@@ -622,12 +622,12 @@ fn lucene_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
         Analyzer::DanishLucene => std_builder()
             .filter_dynamic(MapFilter(f::lowercase))
             .filter_dynamic(stop_list(ls::DANISH))
-            .filter_dynamic(MapFilter(f::danish))
+            .filter_dynamic(MapFilter(snowball::danish))
             .build(),
         Analyzer::FinnishLucene => std_builder()
             .filter_dynamic(MapFilter(f::lowercase))
             .filter_dynamic(stop_list(ls::FINNISH))
-            .filter_dynamic(MapFilter(f::finnish))
+            .filter_dynamic(MapFilter(snowball::finnish))
             .build(),
         Analyzer::GalicianLucene => std_builder()
             .filter_dynamic(MapFilter(f::lowercase))
@@ -649,7 +649,7 @@ fn lucene_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
         Analyzer::HungarianLucene => std_builder()
             .filter_dynamic(MapFilter(f::lowercase))
             .filter_dynamic(stop_list(ls::HUNGARIAN))
-            .filter_dynamic(MapFilter(f::hungarian))
+            .filter_dynamic(MapFilter(snowball::hungarian))
             .build(),
         Analyzer::IndonesianLucene => std_builder()
             .filter_dynamic(MapFilter(f::lowercase))
@@ -671,7 +671,7 @@ fn lucene_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
         Analyzer::NorwegianLucene => std_builder()
             .filter_dynamic(MapFilter(f::lowercase))
             .filter_dynamic(stop_list(ls::NORWEGIAN))
-            .filter_dynamic(MapFilter(f::norwegian))
+            .filter_dynamic(MapFilter(snowball::norwegian))
             .build(),
         Analyzer::PersianLucene => TextAnalyzer::builder(ll::PersianStandardTokenizer)
             .dynamic()
@@ -684,13 +684,13 @@ fn lucene_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
         Analyzer::RomanianLucene => std_builder()
             .filter_dynamic(MapFilter(f::lowercase))
             .filter_dynamic(stop_list(ls::ROMANIAN))
-            .filter_dynamic(MapFilter(f::romanian))
+            .filter_dynamic(MapFilter(snowball::romanian))
             .build(),
         Analyzer::TurkishLucene => std_builder()
             .filter_dynamic(MapFilter(ll::turkish_apostrophe))
             .filter_dynamic(MapFilter(ll::turkish_lowercase))
             .filter_dynamic(stop_list(ls::TURKISH))
-            .filter_dynamic(MapFilter(f::turkish))
+            .filter_dynamic(MapFilter(snowball::turkish))
             .build(),
         _ => {
             type Map = fn(&str) -> Option<String>;
@@ -755,12 +755,26 @@ pub fn normalizer(analyzer: Option<Analyzer>) -> tantivy::tokenizer::TextAnalyze
             .build(),
         // Nori folds no widths
         Some(Analyzer::KoDict) => java().build(),
+        Some(Analyzer::ZhDict) => {
+            // Lucene's SmartChineseAnalyzer.normalize applies LowerCaseFilter only (no
+            // width folding), whereas legacy jieba Frequency dictionaries fold widths.
+            #[cfg(feature = "cjk-dict")]
+            if dict::load("zh-dict")
+                .ok()
+                .is_some_and(|d| d.layout() == dict::Layout::SmartCn)
+            {
+                return java().build();
+            }
+            raw()
+                .filter_dynamic(MapFilter(width))
+                .filter_dynamic(MapFilter(f::lowercase))
+                .build()
+        }
         Some(
             Analyzer::CjkLucene
             | Analyzer::JaDict
             | Analyzer::JaDictNormal
-            | Analyzer::JaDictExtended
-            | Analyzer::ZhDict,
+            | Analyzer::JaDictExtended,
         ) => raw()
             .filter_dynamic(MapFilter(width))
             .filter_dynamic(MapFilter(f::lowercase))

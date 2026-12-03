@@ -184,67 +184,9 @@ pub fn russian(word: &str) -> Option<String> {
 }
 
 pub fn swedish(word: &str) -> Option<String> {
-    snowball_stem(word, rust_stemmers::Algorithm::Swedish)
-}
-
-pub fn danish(word: &str) -> Option<String> {
-    snowball_stem(word, rust_stemmers::Algorithm::Danish)
-}
-
-pub fn finnish(word: &str) -> Option<String> {
-    snowball_stem(word, rust_stemmers::Algorithm::Finnish)
-}
-
-pub fn hungarian(word: &str) -> Option<String> {
-    snowball_stem(word, rust_stemmers::Algorithm::Hungarian)
-}
-
-pub fn norwegian(word: &str) -> Option<String> {
-    snowball_stem(word, rust_stemmers::Algorithm::Norwegian)
-}
-
-pub fn romanian(word: &str) -> Option<String> {
-    snowball_stem(word, rust_stemmers::Algorithm::Romanian)
-}
-
-pub fn turkish(word: &str) -> Option<String> {
-    snowball_stem(word, rust_stemmers::Algorithm::Turkish)
-}
-
-fn snowball_stem(word: &str, algo: rust_stemmers::Algorithm) -> Option<String> {
-    use rust_stemmers::{Algorithm as A, Stemmer};
-    use std::sync::OnceLock;
-    let s = match algo {
-        A::Danish => {
-            static S: OnceLock<Stemmer> = OnceLock::new();
-            S.get_or_init(|| Stemmer::create(A::Danish))
-        }
-        A::Finnish => {
-            static S: OnceLock<Stemmer> = OnceLock::new();
-            S.get_or_init(|| Stemmer::create(A::Finnish))
-        }
-        A::Hungarian => {
-            static S: OnceLock<Stemmer> = OnceLock::new();
-            S.get_or_init(|| Stemmer::create(A::Hungarian))
-        }
-        A::Norwegian => {
-            static S: OnceLock<Stemmer> = OnceLock::new();
-            S.get_or_init(|| Stemmer::create(A::Norwegian))
-        }
-        A::Romanian => {
-            static S: OnceLock<Stemmer> = OnceLock::new();
-            S.get_or_init(|| Stemmer::create(A::Romanian))
-        }
-        A::Swedish => {
-            static S: OnceLock<Stemmer> = OnceLock::new();
-            S.get_or_init(|| Stemmer::create(A::Swedish))
-        }
-        A::Turkish => {
-            static S: OnceLock<Stemmer> = OnceLock::new();
-            S.get_or_init(|| Stemmer::create(A::Turkish))
-        }
-        _ => unreachable!(),
-    };
+    static STEMMER: std::sync::OnceLock<rust_stemmers::Stemmer> = std::sync::OnceLock::new();
+    let s =
+        STEMMER.get_or_init(|| rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::Swedish));
     match s.stem(word) {
         std::borrow::Cow::Borrowed(_) => None,
         std::borrow::Cow::Owned(o) => Some(o),

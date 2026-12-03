@@ -1010,7 +1010,26 @@ pub(super) fn japanese(d: &Dictionary, text: &str) -> Vec<Token> {
                 }
                 surface(s, e)
             }
-            WordKind::ExtendedUnigram => surface(s, e),
+            WordKind::ExtendedUnigram => {
+                // Lucene's JapaneseTokenizer emits EXTENDED unigrams with wordId =
+                // CharacterDefinition.NGRAM (0), so JapanesePartOfSpeechStopFilter checks
+                // the POS of `unkDictionary` entry 0 (`記号-一般` in IPADIC).
+                let ngram_pos = d
+                    .data
+                    .unknown
+                    .first()
+                    .and_then(|&(start, count)| {
+                        (count > 0).then(|| d.data.entries[start as usize].pos)
+                    })
+                    .unwrap_or(NONE);
+                if ngram_pos != NONE
+                    && JA_STOP_TAGS.contains(&d.data.strings[ngram_pos as usize].as_str())
+                {
+                    out.drop_one();
+                    continue;
+                }
+                surface(s, e)
+            }
         };
         if JA_STOP_WORDS.contains(&term.as_str()) {
             out.drop_one();

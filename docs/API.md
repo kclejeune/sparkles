@@ -7766,8 +7766,10 @@ SELECT ?s ?score ?label WHERE {
     `ja-dict-extended` runs Kuromoji in extended mode splitting unknown words into
     unigrams; all three share one compiled `ja-dict.sdict`. `ko-dict` produces the tokens
     of Lucene's Nori `KoreanAnalyzer`, and `zh-dict` supports Lucene's
-    `SmartChineseAnalyzer` (compiled from `coredict.mem` and `bigramdict.mem` or plain
-    text) as well as legacy jieba word-frequency dictionaries. Optional sidecar user
+    `SmartChineseAnalyzer` (compiled via `sparkles_text::dict::compile` with
+    `Layout::SmartCn` from `coredict.mem` and `bigramdict.mem` or plain text; CLI
+    `sparkles index dict` fetch and install still default to legacy jieba word lists) as
+    well as legacy jieba word-frequency dictionaries. Optional UTF-8 sidecar user
     dictionaries (`ja-dict.user.txt` in Kuromoji CSV format and `ko-dict.user.txt` in
     Nori format) are loaded automatically from the dictionary directory and included in
     the recorded SHA-256 digest.

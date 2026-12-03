@@ -482,13 +482,16 @@ remaining pure-algorithmic languages of `jena-text`, without adding any new crat
 - *Kuromoji modes, user dictionaries and UTF-16 unknown runs (`ja-dict`, `ko-dict`).*
   `dict/morph.rs` indexes its lattice directly in UTF-16 code units, so 1,024-code-unit unknown
   runs in both `ja-dict` and `ko-dict` cut inside surrogate pairs where Lucene does (emitting
-  U+FFFD for unpaired halves). `JapaneseMode` adds `Normal`, `Search` (default) and `Extended`
-  modes, exposed as `ja-dict-normal`, `ja-dict` and `ja-dict-extended` sharing one compiled
-  `ja-dict.sdict` and `Arc<DictData>` in memory; `Extended` splits unknown words into unigrams
-  (keeping intact surrogate pairs and retaining unigrams through the analyzer filter).
+  U+FFFD for unpaired halves), and `Dictionary.sha256` folds a tokenizer revision tag for
+  `Ipadic` and `KoDic` so existing v1 stores rebuild automatically on open. `JapaneseMode` adds
+  `Normal`, `Search` (default) and `Extended` modes, exposed as `ja-dict-normal`, `ja-dict` and
+  `ja-dict-extended` sharing one compiled `ja-dict.sdict` and `Arc<DictData>` in memory;
+  `Extended` splits unknown words into unigrams (preserving intact surrogate pairs) and applies
+  `JapaneseAnalyzer`'s default POS filter to `unk[0]` (`CharacterDefinition.NGRAM`), matching
+  Lucene 9.11.1's `JapaneseAnalyzer(Mode.EXTENDED)` including position gaps.
   `dict/user.rs` parses Kuromoji CSV (`surface,segmentation,readings,pos`) and Nori whitespace
   (`surface [seg1 seg2 ...]`) user dictionaries; `dict::load` automatically loads an optional
-  `<base>.user.txt` sidecar beside the compiled dictionary and folds its SHA-256 into the
+  UTF-8 `<base>.user.txt` sidecar beside the compiled dictionary and folds its SHA-256 into the
   dictionary digest so changes trigger index rebuilds.
 - *Nineteen additional Lucene language analyzers.* `lucene_lang.rs`, `lucene_stops.rs`,
   `galician_rslp.rs` and `snowball.rs` add `arabic-lucene`, `armenian-lucene`, `basque-lucene`,
@@ -496,18 +499,20 @@ remaining pure-algorithmic languages of `jena-text`, without adding any new crat
   `galician-lucene`, `greek-lucene`, `hindi-lucene`, `hungarian-lucene`, `indonesian-lucene`,
   `irish-lucene`, `latvian-lucene`, `norwegian-lucene` (covering `no`, `nb` and `nn`),
   `persian-lucene`, `romanian-lucene` and `turkish-lucene`, together with matching `normalizer()`
-  pipelines and `Analyzer::lucene_for_tag` entries. Armenian, Basque, Catalan and Irish Snowball
-  2.0.0 stemmers are ported from Lucene 9.11.1; Danish, Finnish, Hungarian, Norwegian, Romanian
-  and Turkish reuse `rust-stemmers`; Arabic, Bulgarian, Czech, Galician (RSLP), Greek, Hindi/Indic,
-  Indonesian, Latvian, Persian (`PersianCharFilter` ZWNJ-to-space with exact UTF-8 byte offsets)
-  and Turkish (`ApostropheFilter` and `TurkishLowerCaseFilter` with Java 17's 327 Unicode `Mn`
-  ranges) are ported directly from Lucene 9.11.1. Verified against Lucene 9.11.1 (`fuseki-server.jar`)
-  across 110 corpus/normalizer test cases and a 17,576-word stress suite exercising every `Among`
-  suffix and stemmer rule with 0 mismatches.
+  pipelines and `Analyzer::lucene_for_tag` entries. All ten Snowball 2.0.0 stemmers (Armenian,
+  Basque, Catalan, Danish, Finnish, Hungarian, Irish, Norwegian, Romanian and Turkish) and all
+  eight rule-based stemmers operate on UTF-16 code units to match Lucene 9.11.1 on Java 17
+  including supplementary characters; `IrishLowerCaseFilter` preserves supplementary capitals as
+  Java's `Character.toLowerCase(char)` does; Persian implements `PersianCharFilter` ZWNJ-to-space
+  with exact UTF-8 byte offsets; and Turkish implements `ApostropheFilter` and
+  `TurkishLowerCaseFilter` with Java 17's 327 Unicode `Mn` ranges. Verified against Lucene 9.11.1
+  (`fuseki-server.jar`) across 110 corpus/normalizer cases, 235 supplementary/BMP edge cases, and
+  a 17,576-word stress suite exercising every `Among` suffix and stemmer rule with 0 mismatches.
 - *Remaining server and Thai work.* Because `crates/sparkles-server` is modified separately,
-  `sparkles text-dict` CLI support for fetching SmartCN `.mem` files and installing user
-  dictionaries stays under item 250, and dictionary-based Thai segmentation (`ThaiAnalyzer`) plus
-  `sparkles fuseki-config` mapping for the 19 new language tags stay under item 251.
+  `sparkles index dict` CLI support for fetching and locally installing SmartCN dictionaries and
+  installing user dictionaries stays under item 250, and dictionary-based Thai segmentation
+  (`ThaiAnalyzer`) plus `sparkles config import fuseki` / `sparkles serve --fuseki-config`
+  mapping for the 19 new language tags stay under item 251.
 
 ### Roadmap follow-ups (2026-10-12)
 
@@ -519,13 +524,14 @@ sized at about one to two weeks.
 * **CJK dictionary segmentation** is built in `sparkles-text`, including SmartChineseAnalyzer
   (`zh-dict`), Kuromoji normal and extended modes (`ja-dict-normal`, `ja-dict-extended`),
   Kuromoji and Nori user dictionaries and UTF-16 surrogate-pair unknown-run cuts. Server CLI
-  wiring in `sparkles text-dict` for fetching SmartCN dictionaries and installing user
-  dictionaries remains under item 250.
+  wiring in `sparkles index dict` for fetching and locally installing SmartCN dictionaries and
+  installing user dictionaries remains under item 250.
 * **Analyzers for the other languages of jena-text** are built in `sparkles-text` for all 19
   pure-algorithmic languages (Arabic, Armenian, Basque, Bulgarian, Catalan, Czech, Danish,
   Finnish, Galician, Greek, Hindi, Hungarian, Indonesian, Irish, Latvian, Norwegian, Persian,
-  Romanian and Turkish). Thai dictionary segmentation (`ThaiAnalyzer`) and `sparkles fuseki-config`
-  mapping for those 19 tags remain under item 251.
+  Romanian and Turkish). Thai dictionary segmentation (`ThaiAnalyzer`) and
+  `sparkles config import fuseki` / `sparkles serve --fuseki-config` mapping for those 19 tags
+  remain under item 251.
 * **Online enable and reconfigure.** The configuration builder uses the bounded recovery
   journal and a separate `text.configure` directory. Writes continue during the scan
   and update the active index while the journal records changes for the new one.

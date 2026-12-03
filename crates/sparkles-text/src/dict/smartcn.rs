@@ -236,14 +236,37 @@ fn parse_text_files(core_path: &Path, bi_path: &Path) -> Result<SmartCnData> {
                 n + 1
             ))
         })?;
+        if freq <= 0 {
+            return Err(bad(format!(
+                "{}:{}: frequency must be positive, got {freq}",
+                core_path.display(),
+                n + 1
+            )));
+        }
         let units: Vec<u16> = word.encode_utf16().collect();
         let Some((&first, rest)) = units.split_first() else {
             continue;
         };
-        *map.entry(first)
+        if rest.len() > u16::MAX as usize {
+            return Err(bad(format!(
+                "{}:{}: word exceeds {} UTF-16 code units",
+                core_path.display(),
+                n + 1,
+                u16::MAX as usize + 1
+            )));
+        }
+        let slot = map
+            .entry(first)
             .or_default()
             .entry(rest.to_vec())
-            .or_default() += freq;
+            .or_default();
+        *slot = slot.checked_add(freq).ok_or_else(|| {
+            bad(format!(
+                "{}:{}: cumulative frequency overflows i32",
+                core_path.display(),
+                n + 1
+            ))
+        })?;
     }
 
     let bi_text = super::read_text(bi_path)?;
@@ -268,10 +291,24 @@ fn parse_text_files(core_path: &Path, bi_path: &Path) -> Result<SmartCnData> {
                 n + 1
             ))
         })?;
+        if freq <= 0 {
+            return Err(bad(format!(
+                "{}:{}: frequency must be positive, got {freq}",
+                bi_path.display(),
+                n + 1
+            )));
+        }
         let units: Vec<u16> = pair.encode_utf16().collect();
         let h = hash1_slice(&units);
         if h != 0 {
-            *bi_map.entry(h).or_default() += freq;
+            let slot = bi_map.entry(h).or_default();
+            *slot = slot.checked_add(freq).ok_or_else(|| {
+                bad(format!(
+                    "{}:{}: cumulative bigram frequency overflows i32",
+                    bi_path.display(),
+                    n + 1
+                ))
+            })?;
         }
     }
 
@@ -351,6 +388,20 @@ impl<'a> JavaSerReader<'a> {
         Ok(i64::from_be_bytes(self.take(8)?.try_into().unwrap()))
     }
 
+    fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.at)
+    }
+
+    fn check_array_len(&self, len: usize, elem_min_bytes: usize) -> Result<()> {
+        if len
+            .checked_mul(elem_min_bytes)
+            .is_none_or(|need| need > self.remaining())
+        {
+            return Err(bad("array length runs past the end of Java stream"));
+        }
+        Ok(())
+    }
+
     fn read_class_desc(&mut self) -> Result<Option<String>> {
         match self.u8()? {
             0x70 => Ok(None), // TC_NULL
@@ -381,7 +432,12 @@ impl<'a> JavaSerReader<'a> {
                 if self.u8()? != 0x78 {
                     return Err(bad("expected TC_ENDBLOCKDATA in Java class descriptor"));
                 }
-                let _super = self.read_class_desc()?;
+                // Java array class descriptors always have a null superclass (TC_NULL).
+                if self.u8()? != 0x70 {
+                    return Err(bad(
+                        "unexpected non-null superclass in Java array descriptor",
+                    ));
+                }
                 Ok(Some(name))
             }
             tc => Err(bad(format!(
@@ -414,6 +470,7 @@ impl<'a> JavaSerReader<'a> {
         let len = self
             .read_array_header("[S")?
             .ok_or_else(|| bad("null short[] in coredict.mem"))?;
+        self.check_array_len(len, 2)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.i16_be()?);
@@ -425,6 +482,7 @@ impl<'a> JavaSerReader<'a> {
         let Some(len) = self.read_array_header("[C")? else {
             return Ok(None);
         };
+        self.check_array_len(len, 2)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.u16_be()?);
@@ -436,6 +494,7 @@ impl<'a> JavaSerReader<'a> {
         let Some(len) = self.read_array_header("[I")? else {
             return Ok(None);
         };
+        self.check_array_len(len, 4)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.i32_be()?);
@@ -447,6 +506,7 @@ impl<'a> JavaSerReader<'a> {
         let len = self
             .read_array_header("[J")?
             .ok_or_else(|| bad("null long[] in bigramdict.mem"))?;
+        self.check_array_len(len, 8)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.i64_be()?);
@@ -458,12 +518,14 @@ impl<'a> JavaSerReader<'a> {
         let outer = self
             .read_array_header("[[[C")?
             .ok_or_else(|| bad("null char[][][] in coredict.mem"))?;
+        self.check_array_len(outer, 1)?;
         let mut out = Vec::with_capacity(outer);
         for _ in 0..outer {
             let Some(mid) = self.read_array_header("[[C")? else {
                 out.push(None);
                 continue;
             };
+            self.check_array_len(mid, 1)?;
             let mut bucket = Vec::with_capacity(mid);
             for _ in 0..mid {
                 bucket.push(self.read_char_array_opt()?);
@@ -477,6 +539,7 @@ impl<'a> JavaSerReader<'a> {
         let outer = self
             .read_array_header("[[I")?
             .ok_or_else(|| bad("null int[][] in coredict.mem"))?;
+        self.check_array_len(outer, 1)?;
         let mut out = Vec::with_capacity(outer);
         for _ in 0..outer {
             out.push(self.read_i32_array_opt()?);
@@ -515,11 +578,17 @@ fn parse_mem_files(core_path: &Path, bi_path: &Path) -> Result<SmartCnData> {
                 "word and frequency bucket length mismatch in coredict.mem",
             ));
         }
-        let mut items: Vec<(Vec<u16>, i32)> = words
-            .iter()
-            .zip(freqs)
-            .map(|(w, &f)| (w.clone().unwrap_or_default(), f))
-            .collect();
+        let mut items: Vec<(Vec<u16>, i32)> = Vec::with_capacity(words.len());
+        for (w, &f) in words.iter().zip(freqs) {
+            if f < 0 {
+                return Err(bad("negative word frequency in coredict.mem"));
+            }
+            let suffix = w.clone().unwrap_or_default();
+            if suffix.len() > u16::MAX as usize {
+                return Err(bad("word exceeds u16 suffix limit in coredict.mem"));
+            }
+            items.push((suffix, f));
+        }
         items.sort_by(|a, b| a.0.cmp(&b.0));
         word_count += items.len();
         buckets.push((ch, items));
@@ -539,11 +608,16 @@ fn parse_mem_files(core_path: &Path, bi_path: &Path) -> Result<SmartCnData> {
     if hash_table.len() != bi_freqs.len() {
         return Err(bad("mismatched table lengths in bigramdict.mem"));
     }
-    let mut bigrams: Vec<(i64, i32)> = hash_table
-        .into_iter()
-        .zip(bi_freqs)
-        .filter(|&(h, _)| h != 0)
-        .collect();
+    let mut bigrams: Vec<(i64, i32)> = Vec::new();
+    for (h, f) in hash_table.into_iter().zip(bi_freqs) {
+        if h == 0 {
+            continue;
+        }
+        if f < 0 {
+            return Err(bad("negative bigram frequency in bigramdict.mem"));
+        }
+        bigrams.push((h, f));
+    }
     bigrams.sort_by_key(|&(h, _)| h);
 
     Ok(SmartCnData {
@@ -594,6 +668,9 @@ pub(super) fn decode_body(r: &mut Reader<'_>) -> Result<SmartCnData> {
                 suffix.push(u16::from_le_bytes(chunk));
             }
             let freq = r.i32()?;
+            if freq < 0 {
+                return Err(bad("negative word frequency in SmartCN dictionary"));
+            }
             items.push((suffix, freq));
         }
         word_count += items.len();
@@ -605,6 +682,9 @@ pub(super) fn decode_body(r: &mut Reader<'_>) -> Result<SmartCnData> {
     for _ in 0..n_bigrams {
         let h = r.i64()?;
         let f = r.i32()?;
+        if f < 0 {
+            return Err(bad("negative bigram frequency in SmartCN dictionary"));
+        }
         if prev_hash.is_some_and(|p| h <= p) {
             return Err(bad("SmartCN bigrams are not strictly sorted"));
         }
@@ -877,9 +957,13 @@ fn segment_sentence(dict: &SmartCnData, sentence: &[u16]) -> Vec<(usize, usize, 
         return Vec::new();
     }
 
-    // BiSegGraph: for each token t1, connect to all tokens at the first non-empty slot >= t1.end.
-    // incoming[to] = Vec<(from_index, edge_weight)>
-    let mut incoming: Vec<Vec<(usize, f64)>> = vec![Vec::new(); node_count];
+    // BiSegGraph + Viterbi shortest path from node 0 (SENTENCE_BEGIN) to node_count - 1
+    // (SENTENCE_END). Because slots are ordered by start index and every transition goes to
+    // `next_slot >= t1.end + 1 > slot`, nodes are already in topological order, so edges can
+    // be relaxed directly in O(nodes) memory without materializing the O(L^3) edge graph.
+    let mut dist = vec![f64::MAX; node_count];
+    let mut prev = vec![0usize; node_count];
+    dist[0] = 0.0;
     let mut id_buf: Vec<u16> = Vec::with_capacity(32);
 
     for slot in 0..slot_range.len() - 1 {
@@ -888,6 +972,10 @@ fn segment_sentence(dict: &SmartCnData, sentence: &[u16]) -> Vec<(usize, usize, 
             continue;
         }
         for t1_idx in a..b {
+            let base = dist[t1_idx];
+            if base == f64::MAX {
+                continue;
+            }
             let t1 = &ordered[t1_idx];
             let one_word_freq = t1.weight as f64;
             let mut next_slot = (t1.end + 1) as usize;
@@ -911,27 +999,13 @@ fn segment_sentence(dict: &SmartCnData, sentence: &[u16]) -> Vec<(usize, usize, 
                         * ((1.0 - TINY_DOUBLE) * word_pair_freq / (1.0 + one_word_freq)
                             + TINY_DOUBLE))
                     .ln();
-                incoming[t2_idx].push((t1_idx, weight));
+                let candidate = base + weight;
+                if candidate < dist[t2_idx] {
+                    dist[t2_idx] = candidate;
+                    prev[t2_idx] = t1_idx;
+                }
             }
         }
-    }
-
-    // Viterbi shortest path from node 0 (SENTENCE_BEGIN) to node_count - 1 (SENTENCE_END).
-    let mut dist = vec![f64::MAX; node_count];
-    let mut prev = vec![0usize; node_count];
-    dist[0] = 0.0;
-    for cur in 1..node_count {
-        let mut min_weight = f64::MAX;
-        let mut min_from = 0usize;
-        for &(from, edge_w) in &incoming[cur] {
-            let candidate = dist[from] + edge_w;
-            if candidate < min_weight {
-                min_weight = candidate;
-                min_from = from;
-            }
-        }
-        dist[cur] = min_weight;
-        prev[cur] = min_from;
     }
 
     // Reconstruct shortest path, dropping SENTENCE_BEGIN (0) and SENTENCE_END (node_count - 1).
@@ -1014,8 +1088,6 @@ fn split_buffers(units: &[u16]) -> Vec<(usize, usize)> {
 /// Simplified UAX #29 Sentence Break property matching `BreakIterator.getSentenceInstance(Locale.ROOT)`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sb {
-    Cr,
-    Lf,
     Sep,
     Extend,
     Sp,
@@ -1032,9 +1104,9 @@ enum Sb {
 
 fn sb_class(c: char) -> Sb {
     match c {
-        '\r' => Sb::Cr,
-        '\n' => Sb::Lf,
-        '\u{0085}' | '\u{2028}' | '\u{2029}' => Sb::Sep,
+        // Java 17's `BreakIterator.getSentenceInstance(Locale.ROOT)` treats `\r`, `\n`,
+        // U+0085, and U+2028 as whitespace (`Sp`), breaking sentences only on U+2029.
+        '\u{2029}' => Sb::Sep,
         '.' | '\u{2024}' | '\u{FE52}' | '\u{FF0E}' => Sb::ATerm,
         '!'
         | '?'
@@ -1097,12 +1169,16 @@ fn sb_class(c: char) -> Sb {
         | '\u{FF62}'
         | '\u{FF63}' => Sb::Close,
         '\u{0009}'
+        | '\u{000A}'
         | '\u{000B}'
         | '\u{000C}'
+        | '\u{000D}'
         | ' '
+        | '\u{0085}'
         | '\u{00A0}'
         | '\u{1680}'
         | '\u{2000}'..='\u{200A}'
+        | '\u{2028}'
         | '\u{202F}'
         | '\u{205F}'
         | '\u{3000}' => Sb::Sp,
@@ -1154,7 +1230,7 @@ fn split_sentences(chunk: &[u16]) -> Vec<(usize, usize)> {
             k -= 1;
         }
     };
-    let is_para_sep = |s: Sb| matches!(s, Sb::Cr | Sb::Lf | Sb::Sep);
+    let is_para_sep = |s: Sb| s == Sb::Sep;
     let is_sa_term = |s: Sb| matches!(s, Sb::ATerm | Sb::STerm);
 
     let mut sentences = Vec::new();
@@ -1164,10 +1240,6 @@ fn split_sentences(chunk: &[u16]) -> Vec<(usize, usize)> {
         let left = items[pos - 1].2;
         let right = items[pos].2;
 
-        // SB3: CR × LF
-        if left == Sb::Cr && right == Sb::Lf {
-            continue;
-        }
         // SB4: ParaSep ÷ Any
         if is_para_sep(left) {
             sentences.push((sent_start, items[pos].0));

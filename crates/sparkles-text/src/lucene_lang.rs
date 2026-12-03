@@ -116,28 +116,28 @@ pub fn arabic_normalize(word: &str) -> Option<String> {
 }
 
 pub fn arabic_stem(word: &str) -> Option<String> {
-    const PREFIXES: [&[char]; 7] = [
-        &['\u{0627}', '\u{0644}'],
-        &['\u{0648}', '\u{0627}', '\u{0644}'],
-        &['\u{0628}', '\u{0627}', '\u{0644}'],
-        &['\u{0643}', '\u{0627}', '\u{0644}'],
-        &['\u{0641}', '\u{0627}', '\u{0644}'],
-        &['\u{0644}', '\u{0644}'],
-        &['\u{0648}'],
+    const PREFIXES: [&[u16]; 7] = [
+        &[0x0627, 0x0644],
+        &[0x0648, 0x0627, 0x0644],
+        &[0x0628, 0x0627, 0x0644],
+        &[0x0643, 0x0627, 0x0644],
+        &[0x0641, 0x0627, 0x0644],
+        &[0x0644, 0x0644],
+        &[0x0648],
     ];
-    const SUFFIXES: [&[char]; 10] = [
-        &['\u{0647}', '\u{0627}'],
-        &['\u{0627}', '\u{0646}'],
-        &['\u{0627}', '\u{062A}'],
-        &['\u{0648}', '\u{0646}'],
-        &['\u{064A}', '\u{0646}'],
-        &['\u{064A}', '\u{0647}'],
-        &['\u{064A}', '\u{0629}'],
-        &['\u{0647}'],
-        &['\u{0629}'],
-        &['\u{064A}'],
+    const SUFFIXES: [&[u16]; 10] = [
+        &[0x0647, 0x0627],
+        &[0x0627, 0x0646],
+        &[0x0627, 0x062A],
+        &[0x0648, 0x0646],
+        &[0x064A, 0x0646],
+        &[0x064A, 0x0647],
+        &[0x064A, 0x0629],
+        &[0x0647],
+        &[0x0629],
+        &[0x064A],
     ];
-    let mut s: Vec<char> = word.chars().collect();
+    let mut s: Vec<u16> = word.encode_utf16().collect();
     // stemPrefix (at most one prefix)
     for p in PREFIXES {
         let min_len = if p.len() == 1 { 4 } else { p.len() + 2 };
@@ -152,7 +152,7 @@ pub fn arabic_stem(word: &str) -> Option<String> {
             s.truncate(s.len() - suf.len());
         }
     }
-    Some(s.into_iter().collect())
+    Some(String::from_utf16_lossy(&s))
 }
 
 pub fn persian_normalize_str(word: &str) -> String {
@@ -195,32 +195,44 @@ pub fn greek_lowercase(word: &str) -> Option<String> {
     Some(word.chars().map(greek_lower_char).collect())
 }
 
-fn ends_with(s: &[char], len: usize, suf: &str) -> bool {
-    let n = suf.chars().count();
+const fn u(c: char) -> u16 {
+    c as u16
+}
+
+fn ends_with(s: &[u16], len: usize, suf: &str) -> bool {
+    let n = suf.encode_utf16().count();
     if n > len {
         return false;
     }
-    s[len - n..len].iter().copied().eq(suf.chars())
+    s[len - n..len].iter().copied().eq(suf.encode_utf16())
 }
 
-fn eq_chars(s: &[char], len: usize, target: &str) -> bool {
-    s[..len].iter().copied().eq(target.chars())
+fn eq_chars(s: &[u16], len: usize, target: &str) -> bool {
+    s[..len].iter().copied().eq(target.encode_utf16())
 }
 
-fn in_set(s: &[char], len: usize, set: &[&str]) -> bool {
+fn in_set(s: &[u16], len: usize, set: &[&str]) -> bool {
     set.iter().any(|&w| eq_chars(s, len, w))
 }
 
-fn greek_ends_vowel(s: &[char], len: usize) -> bool {
-    len > 0 && matches!(s[len - 1], 'α' | 'ε' | 'η' | 'ι' | 'ο' | 'υ' | 'ω')
+fn greek_ends_vowel(s: &[u16], len: usize) -> bool {
+    len > 0
+        && matches!(
+            s[len - 1],
+            0x03B1 | 0x03B5 | 0x03B7 | 0x03B9 | 0x03BF | 0x03C5 | 0x03C9
+        )
 }
 
-fn greek_ends_vowel_no_y(s: &[char], len: usize) -> bool {
-    len > 0 && matches!(s[len - 1], 'α' | 'ε' | 'η' | 'ι' | 'ο' | 'ω')
+fn greek_ends_vowel_no_y(s: &[u16], len: usize) -> bool {
+    len > 0
+        && matches!(
+            s[len - 1],
+            0x03B1 | 0x03B5 | 0x03B7 | 0x03B9 | 0x03BF | 0x03C9
+        )
 }
 
 pub fn greek_stem(word: &str) -> Option<String> {
-    let mut s: Vec<char> = word.chars().collect();
+    let mut s: Vec<u16> = word.encode_utf16().collect();
     let orig_len = s.len();
     if orig_len < 4 {
         return None;
@@ -252,10 +264,10 @@ pub fn greek_stem(word: &str) -> Option<String> {
     }
     len = greek_rule22(&s, len);
     s.truncate(len);
-    Some(s.into_iter().collect())
+    Some(String::from_utf16_lossy(&s))
 }
 
-fn greek_rule0(s: &[char], len: usize) -> usize {
+fn greek_rule0(s: &[u16], len: usize) -> usize {
     if len > 9 && (ends_with(s, len, "καθεστωτοσ") || ends_with(s, len, "καθεστωτων"))
     {
         return len - 4;
@@ -334,7 +346,7 @@ fn greek_rule0(s: &[char], len: usize) -> usize {
     len
 }
 
-fn greek_rule1(s: &[char], mut len: usize) -> usize {
+fn greek_rule1(s: &[u16], mut len: usize) -> usize {
     if len > 4 && (ends_with(s, len, "αδεσ") || ends_with(s, len, "αδων")) {
         len -= 4;
         if !(ends_with(s, len, "οκ")
@@ -354,7 +366,7 @@ fn greek_rule1(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule2(s: &[char], mut len: usize) -> usize {
+fn greek_rule2(s: &[u16], mut len: usize) -> usize {
     if len > 4 && (ends_with(s, len, "εδεσ") || ends_with(s, len, "εδων")) {
         len -= 4;
         if ends_with(s, len, "οπ")
@@ -372,7 +384,7 @@ fn greek_rule2(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule3(s: &[char], mut len: usize) -> usize {
+fn greek_rule3(s: &[u16], mut len: usize) -> usize {
     if len > 5 && (ends_with(s, len, "ουδεσ") || ends_with(s, len, "ουδων")) {
         len -= 5;
         if ends_with(s, len, "αρκ")
@@ -397,7 +409,7 @@ fn greek_rule3(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule4(s: &[char], mut len: usize) -> usize {
+fn greek_rule4(s: &[u16], mut len: usize) -> usize {
     const EXC4: &[&str] = &["θ", "δ", "ελ", "γαλ", "ν", "π", "ιδ", "παρ"];
     if len > 3 && (ends_with(s, len, "εωσ") || ends_with(s, len, "εων")) {
         len -= 3;
@@ -408,7 +420,7 @@ fn greek_rule4(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule5(s: &[char], mut len: usize) -> usize {
+fn greek_rule5(s: &[u16], mut len: usize) -> usize {
     if len > 2 && ends_with(s, len, "ια") {
         len -= 2;
         if greek_ends_vowel(s, len) {
@@ -423,7 +435,7 @@ fn greek_rule5(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule6(s: &[char], mut len: usize) -> usize {
+fn greek_rule6(s: &[u16], mut len: usize) -> usize {
     const EXC6: &[&str] = &[
         "αλ",
         "αδ",
@@ -476,7 +488,7 @@ fn greek_rule6(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule7(s: &[char], mut len: usize) -> usize {
+fn greek_rule7(s: &[u16], mut len: usize) -> usize {
     const EXC7: &[&str] = &[
         "αναπ",
         "αποθ",
@@ -512,7 +524,7 @@ fn greek_rule7(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule8(s: &mut [char], mut len: usize) -> usize {
+fn greek_rule8(s: &mut [u16], mut len: usize) -> usize {
     const EXC8A: &[&str] = &["τρ", "τσ"];
     const EXC8B: &[&str] = &[
         "βετερ",
@@ -637,10 +649,10 @@ fn greek_rule8(s: &mut [char], mut len: usize) -> usize {
     }
     if removed && in_set(s, len, EXC8A) {
         len += 4;
-        s[len - 4] = 'α';
-        s[len - 3] = 'γ';
-        s[len - 2] = 'α';
-        s[len - 1] = 'ν';
+        s[len - 4] = u('α');
+        s[len - 3] = u('γ');
+        s[len - 2] = u('α');
+        s[len - 1] = u('ν');
     }
     if len > 3 && ends_with(s, len, "ανε") {
         len -= 3;
@@ -651,7 +663,7 @@ fn greek_rule8(s: &mut [char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule9(s: &[char], mut len: usize) -> usize {
+fn greek_rule9(s: &[u16], mut len: usize) -> usize {
     const EXC9: &[&str] = &[
         "αβαρ",
         "βεν",
@@ -724,22 +736,22 @@ fn greek_rule9(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule10(s: &mut [char], mut len: usize) -> usize {
+fn greek_rule10(s: &mut [u16], mut len: usize) -> usize {
     if len > 5 && (ends_with(s, len, "οντασ") || ends_with(s, len, "ωντασ")) {
         len -= 5;
         if len == 3 && ends_with(s, len, "αρχ") {
             len += 3;
-            s[len - 3] = 'ο';
+            s[len - 3] = u('ο');
         }
         if ends_with(s, len, "κρε") {
             len += 3;
-            s[len - 3] = 'ω';
+            s[len - 3] = u('ω');
         }
     }
     len
 }
 
-fn greek_rule11(s: &mut [char], mut len: usize) -> usize {
+fn greek_rule11(s: &mut [u16], mut len: usize) -> usize {
     if len > 6 && ends_with(s, len, "ομαστε") {
         len -= 6;
         if len == 2 && ends_with(s, len, "ον") {
@@ -749,17 +761,17 @@ fn greek_rule11(s: &mut [char], mut len: usize) -> usize {
         len -= 7;
         if len == 2 && ends_with(s, len, "ον") {
             len += 5;
-            s[len - 5] = 'ο';
-            s[len - 4] = 'μ';
-            s[len - 3] = 'α';
-            s[len - 2] = 'σ';
-            s[len - 1] = 'τ';
+            s[len - 5] = u('ο');
+            s[len - 4] = u('μ');
+            s[len - 3] = u('α');
+            s[len - 2] = u('σ');
+            s[len - 1] = u('τ');
         }
     }
     len
 }
 
-fn greek_rule12(s: &[char], mut len: usize) -> usize {
+fn greek_rule12(s: &[u16], mut len: usize) -> usize {
     const EXC12A: &[&str] = &["π", "απ", "συμπ", "ασυμπ", "ακαταπ", "αμεταμφ"];
     const EXC12B: &[&str] = &["αλ", "αρ", "εκτελ", "ζ", "μ", "ξ", "παρακαλ", "προ", "νισ"];
     if len > 5 && ends_with(s, len, "ιεστε") {
@@ -777,7 +789,7 @@ fn greek_rule12(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule13(s: &[char], mut len: usize) -> usize {
+fn greek_rule13(s: &[u16], mut len: usize) -> usize {
     const EXC13: &[&str] = &["διαθ", "θ", "παρακαταθ", "προσθ", "συνθ"];
     if len > 6 && ends_with(s, len, "ηθηκεσ") {
         len -= 6;
@@ -806,7 +818,7 @@ fn greek_rule13(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule14(s: &[char], mut len: usize) -> usize {
+fn greek_rule14(s: &[u16], mut len: usize) -> usize {
     const EXC14: &[&str] = &[
         "φαρμακ",
         "χαδ",
@@ -863,7 +875,7 @@ fn greek_rule14(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule15(s: &[char], mut len: usize) -> usize {
+fn greek_rule15(s: &[u16], mut len: usize) -> usize {
     const EXC15A: &[&str] = &[
         "αβαστ",
         "πολυφ",
@@ -939,7 +951,7 @@ fn greek_rule15(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule16(s: &[char], mut len: usize) -> usize {
+fn greek_rule16(s: &[u16], mut len: usize) -> usize {
     const EXC16: &[&str] = &["ν", "χερσον", "δωδεκαν", "ερημον", "μεγαλον", "επταν"];
     let mut removed = false;
     if len > 4 && ends_with(s, len, "ησου") {
@@ -955,7 +967,7 @@ fn greek_rule16(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule17(s: &[char], mut len: usize) -> usize {
+fn greek_rule17(s: &[u16], mut len: usize) -> usize {
     const EXC17: &[&str] = &[
         "ασβ",
         "σβ",
@@ -977,7 +989,7 @@ fn greek_rule17(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule18(s: &mut [char], mut len: usize) -> usize {
+fn greek_rule18(s: &mut [u16], mut len: usize) -> usize {
     const EXC18: &[&str] = &["ν", "ρ", "σπι", "στραβομουτσ", "κακομουτσ", "εξων"];
     let mut removed = false;
     if len > 6 && (ends_with(s, len, "ησουνε") || ends_with(s, len, "ηθουνε")) {
@@ -989,14 +1001,14 @@ fn greek_rule18(s: &mut [char], mut len: usize) -> usize {
     }
     if removed && in_set(s, len, EXC18) {
         len += 3;
-        s[len - 3] = 'ο';
-        s[len - 2] = 'υ';
-        s[len - 1] = 'ν';
+        s[len - 3] = u('ο');
+        s[len - 2] = u('υ');
+        s[len - 1] = u('ν');
     }
     len
 }
 
-fn greek_rule19(s: &mut [char], mut len: usize) -> usize {
+fn greek_rule19(s: &mut [u16], mut len: usize) -> usize {
     const EXC19: &[&str] = &["παρασουσ", "φ", "χ", "ωριοπλ", "αζ", "αλλοσουσ", "ασουσ"];
     let mut removed = false;
     if len > 6 && (ends_with(s, len, "ησουμε") || ends_with(s, len, "ηθουμε")) {
@@ -1008,14 +1020,14 @@ fn greek_rule19(s: &mut [char], mut len: usize) -> usize {
     }
     if removed && in_set(s, len, EXC19) {
         len += 3;
-        s[len - 3] = 'ο';
-        s[len - 2] = 'υ';
-        s[len - 1] = 'μ';
+        s[len - 3] = u('ο');
+        s[len - 2] = u('υ');
+        s[len - 1] = u('μ');
     }
     len
 }
 
-fn greek_rule20(s: &[char], mut len: usize) -> usize {
+fn greek_rule20(s: &[u16], mut len: usize) -> usize {
     if len > 5 && (ends_with(s, len, "ματων") || ends_with(s, len, "ματοσ")) {
         len -= 3;
     } else if len > 4 && ends_with(s, len, "ματα") {
@@ -1024,7 +1036,7 @@ fn greek_rule20(s: &[char], mut len: usize) -> usize {
     len
 }
 
-fn greek_rule21(s: &[char], len: usize) -> usize {
+fn greek_rule21(s: &[u16], len: usize) -> usize {
     if len > 9 && ends_with(s, len, "ιοντουσαν") {
         return len - 9;
     }
@@ -1138,7 +1150,7 @@ fn greek_rule21(s: &[char], len: usize) -> usize {
     len
 }
 
-fn greek_rule22(s: &[char], len: usize) -> usize {
+fn greek_rule22(s: &[u16], len: usize) -> usize {
     if ends_with(s, len, "εστερ") || ends_with(s, len, "εστατ") {
         return len - 5;
     }
@@ -1369,7 +1381,7 @@ pub fn indic_hindi_normalize(word: &str) -> Option<String> {
 }
 
 pub fn hindi_stem(word: &str) -> Option<String> {
-    let mut s: Vec<char> = word.chars().collect();
+    let mut s: Vec<u16> = word.encode_utf16().collect();
     let len = s.len();
     let cut = if len > 6
         && (ends_with(&s, len, "ाएंगी")
@@ -1457,20 +1469,20 @@ pub fn hindi_stem(word: &str) -> Option<String> {
         return None;
     };
     s.truncate(cut);
-    Some(s.into_iter().collect())
+    Some(String::from_utf16_lossy(&s))
 }
 
 // ------------------------------------------------------------------ Bulgarian
 
 pub fn bulgarian_stem(word: &str) -> Option<String> {
-    let mut s: Vec<char> = word.chars().collect();
+    let mut s: Vec<u16> = word.encode_utf16().collect();
     let mut len = s.len();
     if len < 4 {
         return None;
     }
     if len > 5 && ends_with(&s, len, "ища") {
         s.truncate(len - 3);
-        return Some(s.into_iter().collect());
+        return Some(String::from_utf16_lossy(&s));
     }
     // removeArticle
     if len > 6 && ends_with(&s, len, "ият") {
@@ -1489,23 +1501,23 @@ pub fn bulgarian_stem(word: &str) -> Option<String> {
     if len > 6 && (ends_with(&s, len, "овци") || ends_with(&s, len, "ове")) {
         len -= 3;
     } else if len > 6 && ends_with(&s, len, "еве") {
-        s[len - 3] = 'й';
+        s[len - 3] = u('й');
         len -= 2;
     } else if len > 5 && ends_with(&s, len, "ища") {
         len -= 3;
     } else if len > 5 && ends_with(&s, len, "та") {
         len -= 2;
     } else if len > 5 && ends_with(&s, len, "ци") {
-        s[len - 2] = 'к';
+        s[len - 2] = u('к');
         len -= 1;
     } else if len > 5 && ends_with(&s, len, "зи") {
-        s[len - 2] = 'г';
+        s[len - 2] = u('г');
         len -= 1;
-    } else if len > 5 && s[len - 3] == 'е' && s[len - 1] == 'и' {
-        s[len - 3] = 'я';
+    } else if len > 5 && s[len - 3] == u('е') && s[len - 1] == u('и') {
+        s[len - 3] = u('я');
         len -= 1;
     } else if len > 4 && ends_with(&s, len, "си") {
-        s[len - 2] = 'х';
+        s[len - 2] = u('х');
         len -= 1;
     } else if len > 4 && ends_with(&s, len, "и") {
         len -= 1;
@@ -1520,21 +1532,21 @@ pub fn bulgarian_stem(word: &str) -> Option<String> {
         }
     }
     if len > 4 && ends_with(&s, len, "ен") {
-        s[len - 2] = 'н';
+        s[len - 2] = u('н');
         len -= 1;
     }
-    if len > 5 && s[len - 2] == 'ъ' {
+    if len > 5 && s[len - 2] == u('ъ') {
         s[len - 2] = s[len - 1];
         len -= 1;
     }
     s.truncate(len);
-    Some(s.into_iter().collect())
+    Some(String::from_utf16_lossy(&s))
 }
 
 // ------------------------------------------------------------------ Czech
 
 pub fn czech_stem(word: &str) -> Option<String> {
-    let mut s: Vec<char> = word.chars().collect();
+    let mut s: Vec<u16> = word.encode_utf16().collect();
     let mut len = s.len();
     // removeCase
     if len > 7 && ends_with(&s, len, "atech") {
@@ -1589,7 +1601,18 @@ pub fn czech_stem(word: &str) -> Option<String> {
     } else if len > 3
         && matches!(
             s[len - 1],
-            'a' | 'e' | 'i' | 'o' | 'u' | 'ů' | 'y' | 'á' | 'é' | 'í' | 'ý' | 'ě'
+            0x0061
+                | 0x0065
+                | 0x0069
+                | 0x006F
+                | 0x0075
+                | 0x016F
+                | 0x0079
+                | 0x00E1
+                | 0x00E9
+                | 0x00ED
+                | 0x00FD
+                | 0x011B
         )
     {
         len -= 1;
@@ -1602,29 +1625,29 @@ pub fn czech_stem(word: &str) -> Option<String> {
     // normalize
     if len > 0 {
         if ends_with(&s, len, "čt") {
-            s[len - 2] = 'c';
-            s[len - 1] = 'k';
+            s[len - 2] = u('c');
+            s[len - 1] = u('k');
         } else if ends_with(&s, len, "št") {
-            s[len - 2] = 's';
-            s[len - 1] = 'k';
-        } else if matches!(s[len - 1], 'c' | 'č') {
-            s[len - 1] = 'k';
-        } else if matches!(s[len - 1], 'z' | 'ž') {
-            s[len - 1] = 'h';
-        } else if len > 1 && s[len - 2] == 'e' {
+            s[len - 2] = u('s');
+            s[len - 1] = u('k');
+        } else if matches!(s[len - 1], 0x0063 | 0x010D) {
+            s[len - 1] = u('k');
+        } else if matches!(s[len - 1], 0x007A | 0x017E) {
+            s[len - 1] = u('h');
+        } else if len > 1 && s[len - 2] == u('e') {
             s[len - 2] = s[len - 1];
             len -= 1;
-        } else if len > 2 && s[len - 2] == 'ů' {
-            s[len - 2] = 'o';
+        } else if len > 2 && s[len - 2] == u('ů') {
+            s[len - 2] = u('o');
         }
     }
     s.truncate(len);
-    Some(s.into_iter().collect())
+    Some(String::from_utf16_lossy(&s))
 }
 
 // ------------------------------------------------------------------ Galician (RSLP)
 
-fn rslp_apply(step: &RslpStep, s: &mut Vec<char>) {
+fn rslp_apply(step: &RslpStep, s: &mut Vec<u16>) {
     let len = s.len();
     if len < step.min {
         return;
@@ -1633,7 +1656,7 @@ fn rslp_apply(step: &RslpStep, s: &mut Vec<char>) {
         return;
     }
     for rule in step.rules {
-        let suf_len = rule.suffix.chars().count();
+        let suf_len = rule.suffix.encode_utf16().count();
         if len >= suf_len + rule.min && ends_with(s, len, rule.suffix) {
             let blocked = if step.whole_word_exceptions {
                 rule.exceptions.iter().any(|&ex| eq_chars(s, len, ex))
@@ -1642,7 +1665,7 @@ fn rslp_apply(step: &RslpStep, s: &mut Vec<char>) {
             };
             if !blocked {
                 s.truncate(len - suf_len);
-                s.extend(rule.replacement.chars());
+                s.extend(rule.replacement.encode_utf16());
                 return;
             }
         }
@@ -1650,7 +1673,7 @@ fn rslp_apply(step: &RslpStep, s: &mut Vec<char>) {
 }
 
 pub fn galician_stem(word: &str) -> Option<String> {
-    let mut s: Vec<char> = word.chars().collect();
+    let mut s: Vec<u16> = word.encode_utf16().collect();
     rslp_apply(&galician_rslp::PLURAL, &mut s);
     rslp_apply(&galician_rslp::UNIFICATION, &mut s);
     rslp_apply(&galician_rslp::ADVERB, &mut s);
@@ -1669,15 +1692,15 @@ pub fn galician_stem(word: &str) -> Option<String> {
     rslp_apply(&galician_rslp::VOWEL, &mut s);
     for c in &mut s {
         *c = match *c {
-            'á' => 'a',
-            'é' | 'ê' => 'e',
-            'í' => 'i',
-            'ó' => 'o',
-            'ú' => 'u',
+            0x00E1 => 0x0061,
+            0x00E9 | 0x00EA => 0x0065,
+            0x00ED => 0x0069,
+            0x00F3 => 0x006F,
+            0x00FA => 0x0075,
             other => other,
         };
     }
-    Some(s.into_iter().collect())
+    Some(String::from_utf16_lossy(&s))
 }
 
 // ------------------------------------------------------------------ Indonesian
@@ -1691,15 +1714,15 @@ pub fn indonesian_stem(word: &str) -> Option<String> {
     const REMOVED_BER: u32 = 32;
     const REMOVED_PE: u32 = 64;
 
-    fn is_vowel(c: char) -> bool {
-        matches!(c, 'a' | 'e' | 'i' | 'o' | 'u')
+    fn is_vowel(c: u16) -> bool {
+        matches!(c, 0x0061 | 0x0065 | 0x0069 | 0x006F | 0x0075)
     }
-    fn starts_with(s: &[char], pref: &str) -> bool {
-        let n = pref.chars().count();
-        s.len() >= n && s[..n].iter().copied().eq(pref.chars())
+    fn starts_with(s: &[u16], pref: &str) -> bool {
+        let n = pref.encode_utf16().count();
+        s.len() >= n && s[..n].iter().copied().eq(pref.encode_utf16())
     }
 
-    let mut s: Vec<char> = word.chars().collect();
+    let mut s: Vec<u16> = word.encode_utf16().collect();
     let mut num_syl: usize = s.iter().filter(|&&c| is_vowel(c)).count();
     let mut flags: u32 = 0;
 
@@ -1723,14 +1746,14 @@ pub fn indonesian_stem(word: &str) -> Option<String> {
         }
     }
 
-    let remove_first_order = |s: &mut Vec<char>, flags: &mut u32, num_syl: &mut usize| {
+    let remove_first_order = |s: &mut Vec<u16>, flags: &mut u32, num_syl: &mut usize| {
         if starts_with(s, "meng") {
             *flags |= REMOVED_MENG;
             *num_syl -= 1;
             s.drain(..4);
         } else if starts_with(s, "meny") && s.len() > 4 && is_vowel(s[4]) {
             *flags |= REMOVED_MENG;
-            s[3] = 's';
+            s[3] = u('s');
             *num_syl -= 1;
             s.drain(..3);
         } else if starts_with(s, "men") || starts_with(s, "mem") {
@@ -1747,7 +1770,7 @@ pub fn indonesian_stem(word: &str) -> Option<String> {
             s.drain(..4);
         } else if starts_with(s, "peny") && s.len() > 4 && is_vowel(s[4]) {
             *flags |= REMOVED_PENG;
-            s[3] = 's';
+            s[3] = u('s');
             *num_syl -= 1;
             s.drain(..3);
         } else if starts_with(s, "peny") {
@@ -1756,7 +1779,7 @@ pub fn indonesian_stem(word: &str) -> Option<String> {
             s.drain(..4);
         } else if starts_with(s, "pen") && s.len() > 3 && is_vowel(s[3]) {
             *flags |= REMOVED_PENG;
-            s[2] = 't';
+            s[2] = u('t');
             *num_syl -= 1;
             s.drain(..2);
         } else if starts_with(s, "pen") || starts_with(s, "pem") {
@@ -1778,7 +1801,7 @@ pub fn indonesian_stem(word: &str) -> Option<String> {
         }
     };
 
-    let remove_second_order = |s: &mut Vec<char>, flags: &mut u32, num_syl: &mut usize| {
+    let remove_second_order = |s: &mut Vec<u16>, flags: &mut u32, num_syl: &mut usize| {
         if starts_with(s, "ber") || (s.len() == 7 && starts_with(s, "belajar")) {
             *flags |= REMOVED_BER;
             *num_syl -= 1;
@@ -1786,8 +1809,8 @@ pub fn indonesian_stem(word: &str) -> Option<String> {
         } else if starts_with(s, "be")
             && s.len() > 4
             && !is_vowel(s[2])
-            && s[3] == 'e'
-            && s[4] == 'r'
+            && s[3] == u('e')
+            && s[4] == u('r')
         {
             *flags |= REMOVED_BER;
             *num_syl -= 1;
@@ -1802,7 +1825,7 @@ pub fn indonesian_stem(word: &str) -> Option<String> {
         }
     };
 
-    let remove_suffix = |s: &mut Vec<char>, flags: u32, num_syl: &mut usize| {
+    let remove_suffix = |s: &mut Vec<u16>, flags: u32, num_syl: &mut usize| {
         let len = s.len();
         if ends_with(s, len, "kan") && (flags & (REMOVED_KE | REMOVED_PENG | REMOVED_PE)) == 0 {
             *num_syl -= 1;
@@ -1843,7 +1866,7 @@ pub fn indonesian_stem(word: &str) -> Option<String> {
         }
     }
 
-    Some(s.into_iter().collect())
+    Some(String::from_utf16_lossy(&s))
 }
 
 // ------------------------------------------------------------------ Latvian
@@ -1890,31 +1913,36 @@ pub fn latvian_stem(word: &str) -> Option<String> {
         ("š", 0, false),
     ];
 
-    let mut s: Vec<char> = word.chars().collect();
+    let mut s: Vec<u16> = word.encode_utf16().collect();
     let num_vowels = s
         .iter()
-        .filter(|&&c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'ā' | 'ī' | 'ē' | 'ū'))
+        .filter(|&&c| {
+            matches!(
+                c,
+                0x0061 | 0x0065 | 0x0069 | 0x006F | 0x0075 | 0x0101 | 0x012B | 0x0113 | 0x016B
+            )
+        })
         .count();
     let len = s.len();
     for &(affix, vc, palatalizes) in AFFIXES {
-        let alen = affix.chars().count();
+        let alen = affix.encode_utf16().count();
         if num_vowels > vc && len >= alen + 3 && ends_with(&s, len, affix) {
             let mut new_len = len - alen;
             if palatalizes {
                 let removed_first = s[new_len];
-                if removed_first == 'u' {
+                if removed_first == u('u') {
                     if ends_with(&s, new_len, "kš") {
                         new_len += 1;
-                        s[new_len - 2] = 's';
-                        s[new_len - 1] = 't';
+                        s[new_len - 2] = u('s');
+                        s[new_len - 1] = u('t');
                         s.truncate(new_len);
-                        return Some(s.into_iter().collect());
+                        return Some(String::from_utf16_lossy(&s));
                     }
                     if ends_with(&s, new_len, "ņņ") {
-                        s[new_len - 2] = 'n';
-                        s[new_len - 1] = 'n';
+                        s[new_len - 2] = u('n');
+                        s[new_len - 1] = u('n');
                         s.truncate(new_len);
-                        return Some(s.into_iter().collect());
+                        return Some(String::from_utf16_lossy(&s));
                     }
                 }
                 if ends_with(&s, new_len, "pj")
@@ -1924,33 +1952,33 @@ pub fn latvian_stem(word: &str) -> Option<String> {
                 {
                     new_len -= 1;
                 } else if ends_with(&s, new_len, "šņ") {
-                    s[new_len - 2] = 's';
-                    s[new_len - 1] = 'n';
+                    s[new_len - 2] = u('s');
+                    s[new_len - 1] = u('n');
                 } else if ends_with(&s, new_len, "žņ") {
-                    s[new_len - 2] = 'z';
-                    s[new_len - 1] = 'n';
+                    s[new_len - 2] = u('z');
+                    s[new_len - 1] = u('n');
                 } else if ends_with(&s, new_len, "šļ") {
-                    s[new_len - 2] = 's';
-                    s[new_len - 1] = 'l';
+                    s[new_len - 2] = u('s');
+                    s[new_len - 1] = u('l');
                 } else if ends_with(&s, new_len, "žļ") {
-                    s[new_len - 2] = 'z';
-                    s[new_len - 1] = 'l';
+                    s[new_len - 2] = u('z');
+                    s[new_len - 1] = u('l');
                 } else if ends_with(&s, new_len, "ļņ") {
-                    s[new_len - 2] = 'l';
-                    s[new_len - 1] = 'n';
+                    s[new_len - 2] = u('l');
+                    s[new_len - 1] = u('n');
                 } else if ends_with(&s, new_len, "ļļ") {
-                    s[new_len - 2] = 'l';
-                    s[new_len - 1] = 'l';
-                } else if s[new_len - 1] == 'č' {
-                    s[new_len - 1] = 'c';
-                } else if s[new_len - 1] == 'ļ' {
-                    s[new_len - 1] = 'l';
-                } else if s[new_len - 1] == 'ņ' {
-                    s[new_len - 1] = 'n';
+                    s[new_len - 2] = u('l');
+                    s[new_len - 1] = u('l');
+                } else if s[new_len - 1] == u('č') {
+                    s[new_len - 1] = u('c');
+                } else if s[new_len - 1] == u('ļ') {
+                    s[new_len - 1] = u('l');
+                } else if s[new_len - 1] == u('ņ') {
+                    s[new_len - 1] = u('n');
                 }
             }
             s.truncate(new_len);
-            return Some(s.into_iter().collect());
+            return Some(String::from_utf16_lossy(&s));
         }
     }
     None
@@ -2368,9 +2396,13 @@ pub fn irish_lowercase(word: &str) -> Option<String> {
         start = 1;
     }
     for &c in &chars[start..] {
-        match c {
-            '\u{0130}' => out.push('i'),
-            _ => out.extend(c.to_lowercase()),
+        if (c as u32) > 0xFFFF {
+            out.push(c);
+        } else {
+            match c {
+                '\u{0130}' => out.push('i'),
+                _ => out.extend(c.to_lowercase()),
+            }
         }
     }
     Some(out)
@@ -2567,6 +2599,18 @@ mod tests {
                 "İstanbul Türkiye'nin IŞIK I\u{0307}STANBUL I\u{093c}\u{0307}STANBUL evlerimizde",
                 "istanbul@0 türki@1 ışık@2 istanbul@3 i\u{093c}stanbul@4 ev@5",
             ),
+            // P2-9: supplementary-plane UTF-16 lengths, BMP Finnish ıııı, and BMP-only Irish casing.
+            ("arabic-lucene", "\u{10400}ات", "\u{10428}@0"),
+            ("czech-lucene", "a\u{10400}e", "a\u{10428}@0"),
+            ("danish-lucene", "\u{10400}ene", "\u{10428}en@0"),
+            ("finnish-lucene", "ıııı", "ıııı@0"),
+            ("galician-lucene", "\u{10400}s", "\u{10428}@0"),
+            ("greek-lucene", "\u{10400}ος", "\u{10428}@0"),
+            ("irish-lucene", "\u{10400}", "\u{10400}@0"),
+            ("latvian-lucene", "a\u{10400}s", "a\u{10428}@0"),
+            ("norwegian-lucene", "\u{10400}ene", "\u{10428}en@0"),
+            ("romanian-lucene", "\u{10400}ea", "\u{10428}e@0"),
+            ("turkish-lucene", "a\u{10400}dan", "a\u{10428}@0"),
         ];
         for &(name, text, expected) in cases {
             let a = Analyzer::named(name).unwrap_or_else(|| panic!("unknown analyzer {name}"));
@@ -2606,6 +2650,7 @@ mod tests {
             ("irish-lucene", "nAthair", "n-athair"),
             ("irish-lucene", "tÉireann", "t-éireann"),
             ("irish-lucene", "d'fhoghlaim", "fhoghlaim"),
+            ("irish-lucene", "\u{10400}", "\u{10400}"),
             ("latvian-lucene", "RĪGA", "rīga"),
             ("norwegian-lucene", "NORGE", "norge"),
             (
