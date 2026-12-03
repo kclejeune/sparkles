@@ -78,13 +78,46 @@ codegen-units = 4
 panic = "unwind"
 
 # The same debug settings as the root workspace, so builds in the shared target directory
-# reuse its compiled dependencies.
+# reuse its compiled dependencies and engine `.rlib`s.
 [profile.dev]
+opt-level = 0
 debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
 
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+[profile.dev.package.sparkles-core]
+opt-level = 1
+
+[profile.dev.package.sparkles-owl]
+opt-level = 1
+
+[profile.dev.package.sparkles-reasoner]
+opt-level = 1
+
+[profile.dev.package.sparkles-shacl]
+opt-level = 1
+
+[profile.dev.package.sparkles-shex]
+opt-level = 1
+
+[profile.dev.package.sparkles-incremental]
+opt-level = 1
+
+[profile.dev.package.sparkles-graph]
+opt-level = 1
+
+[profile.dev.package.sparkles-text]
+opt-level = 1
+
+[profile.dev.package.sparkles-geometry]
+opt-level = 1
+
+[profile.dev.package.sparkles-ontology]
+opt-level = 1
 
 # the root workspace's patch (see vendor/spargebra/PATCHED.md)
 [patch.crates-io]
