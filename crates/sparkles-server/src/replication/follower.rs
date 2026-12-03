@@ -25,12 +25,10 @@ use sparkles::error::Error as CoreError;
 use sparkles::fsutil::{sync_dir, write_atomic};
 use sparkles::outbound::OutboundPolicy;
 use sparkles::replication::{
-    CaptureManifest, EnvelopeVariant, LineageEntry, PrimaryRef, ReplicationEnvelope,
-    ReplicationFile, Role, SEED_DIR_PREFIX, hex_decode_32, read_envelopes, validate_capture_id,
-    validate_capture_rel_path, write_replication_file,
+    CaptureManifest, EnvelopeVariant, LineageCheck, LineageEntry, PrimaryRef, ReplicationEnvelope,
+    ReplicationFile, Role, SEED_DIR_PREFIX, check_lineage, hex_decode_32, read_envelopes,
+    validate_capture_id, validate_capture_rel_path, write_replication_file,
 };
-#[cfg(feature = "backup")]
-use sparkles::replication::{LineageCheck, check_lineage};
 use sparkles::store::{Store, StoreOptions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -1231,7 +1229,75 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         }
         if *fh.paused.lock() {
             fh.set_state(FollowerState::Paused);
-            fh.wake.notified().await;
+            // Probe primary status while paused without applying commits so `primaryHead`,
+            // `lagCommits`, `lagMs`, and Prometheus lag gauges stay accurate during a pause (R16).
+            if let Lookup::Open(d) = st.lookup(&ds)
+                && d.store.role().is_replica()
+            {
+                let spec = fh.spec.read().clone();
+                if let Ok(client) = build_client(&spec, Some(&st.outbound)) {
+                    let local_head = d.store.head_commit().seq;
+                    let local_id = d.store.dataset_id();
+                    let pds = spec.primary_dataset(&ds);
+                    if let Ok(status_url) =
+                        build_replication_url(&spec.primary, &["$", "replication", pds], &[])
+                        && let Ok(hdrs) = auth_headers(&spec)
+                    {
+                        let mut wake_fut = std::pin::pin!(fh.wake.notified());
+                        if wake_fut.as_mut().enable() {
+                            wake_fut.set(fh.wake.notified());
+                            wake_fut.as_mut().enable();
+                        }
+                        if *fh.stopped.lock() || !*fh.paused.lock() {
+                            continue;
+                        }
+                        let probe_fut = async {
+                            let resp = client.get(status_url).headers(hdrs).send().await.ok()?;
+                            if !resp.status().is_success() {
+                                return None;
+                            }
+                            let bytes =
+                                read_bounded_bytes(resp, MAX_MANIFEST_BYTES, "primary status")
+                                    .await
+                                    .ok()?;
+                            let body: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+                            let remote_id = body
+                                .get("datasetId")
+                                .and_then(|s| s.as_str())
+                                .and_then(|s| uuid::Uuid::parse_str(s).ok())?;
+                            let remote_lineage: Vec<LineageEntry> = body
+                                .get("lineage")
+                                .cloned()
+                                .and_then(|v| serde_json::from_value(v).ok())
+                                .unwrap_or_default();
+                            let lineage_ok = matches!(
+                                check_lineage(remote_id, &remote_lineage, local_id, local_head),
+                                LineageCheck::Current | LineageCheck::AncestorCovered(_)
+                            );
+                            if !lineage_ok {
+                                return None;
+                            }
+                            let remote_head = body
+                                .get("head")
+                                .and_then(|h| h.get("seq"))
+                                .and_then(|v| v.as_u64())?;
+                            (remote_head >= local_head).then_some(remote_head)
+                        };
+                        let probed = tokio::select! {
+                            biased;
+                            () = &mut wake_fut => None,
+                            res = probe_fut => res,
+                        };
+                        if let Some(remote_head) = probed
+                            && *fh.paused.lock()
+                            && !*fh.stopped.lock()
+                        {
+                            fh.note_contact(local_head, remote_head);
+                        }
+                    }
+                }
+            }
+            sleep_or_wake(&fh.wake, Duration::from_millis(250)).await;
             continue;
         }
         if fh.state.read().is_diverged() {
@@ -1452,31 +1518,27 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         }
 
         // 410 Gone (history-gone): catch up online via capture + adopt_generation.
-        // Do NOT refresh `last_contact_boottime_ms` until capture adoption succeeds (P2-2).
+        // Do NOT trust unverified `head` in the 410 body for lag, readiness, or contact,
+        // and do NOT promote a non-ready state before capture succeeds (P2-1).
         if status == reqwest::StatusCode::GONE {
-            let gone_head = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "gone response")
-                .await
-                .ok()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                .and_then(|v| v.get("head").and_then(|h| h.as_u64()))
-                .filter(|&h| h >= local_head);
-            if let Some(h) = gone_head {
-                fh.note_progress(local_head, Some(h));
+            let _ = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES, "gone response").await;
+            if matches!(*fh.state.read(), FollowerState::Following) {
+                fh.set_state(FollowerState::CatchingUp);
             }
-            fh.set_state(FollowerState::CatchingUp);
             match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                 Ok(new_seq) => {
                     backoff = Duration::from_secs(1);
                     *fh.last_error.lock() = None;
-                    let _ =
-                        fetch_and_apply_settings(&client, &spec, &ds, &dataset, Some(&fh)).await;
-                    let observed = gone_head.map_or(new_seq, |h| h.max(new_seq));
+                    let prev_validated = *fh.primary_head.lock();
+                    let observed = prev_validated.map_or(new_seq, |h| h.max(new_seq));
                     fh.note_contact(new_seq, observed);
                     if observed > new_seq {
                         fh.set_state(FollowerState::CatchingUp);
                     } else {
                         fh.set_state(FollowerState::Following);
                     }
+                    let _ =
+                        fetch_and_apply_settings(&client, &spec, &ds, &dataset, Some(&fh)).await;
                 }
                 Err(e) => {
                     *fh.last_error.lock() = Some(format!("410 catch-up failed: {e:#}"));

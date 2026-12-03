@@ -712,6 +712,8 @@ pub async fn create_capture(
     let ds_name = ds.clone();
     let id_clone = id.clone();
     let ttl = cfg.capture_ttl;
+    #[cfg(test)]
+    let rep_mgr_hook = Arc::clone(&st.replication);
 
     // Move `reservation` INTO the blocking builder job so HTTP cancellation cannot drop the
     // slot while capture resources are still being built, and if cancelled the returned
@@ -719,6 +721,8 @@ pub async fn create_capture(
     let (active_cap, reservation) = tokio::task::spawn_blocking(
         move || -> Result<(Arc<ActiveCapture>, super::CaptureReservation), Error> {
             let cap = ds_handle.store.replication_capture(&id_clone)?;
+            #[cfg(test)]
+            rep_mgr_hook.run_capture_build_hook(&id_clone);
             let now_ms = chrono::Utc::now().timestamp_millis();
             let expires_ms = now_ms.saturating_add(ttl.as_millis().min(i64::MAX as u128) as i64);
             let cut_hash = if cap.commit.seq == 0 {

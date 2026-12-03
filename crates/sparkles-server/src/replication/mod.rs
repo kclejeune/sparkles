@@ -205,13 +205,16 @@ impl FollowerHandle {
     }
 
     /// Update observed primary head without modifying last contact time (used when a
-    /// response reports a newer primary head while catching up).
+    /// response reports a newer primary head while catching up). Never lowers a previously
+    /// validated primary head so stale or misleading observations cannot mask real lag.
     pub fn note_progress(&self, applied: u64, primary_head: Option<u64>) {
         let now = boottime_ms();
         if let Some(h) = primary_head {
-            *self.primary_head.lock() = Some(h);
+            let mut head = self.primary_head.lock();
+            let effective = head.map_or(h, |prev| prev.max(h));
+            *head = Some(effective);
             let mut lag_since = self.lag_since_boottime_ms.lock();
-            if h > applied {
+            if effective > applied {
                 lag_since.get_or_insert(now);
             } else {
                 *lag_since = None;
@@ -476,6 +479,9 @@ pub struct DatasetReplicationReadiness {
     pub last_contact_age_ms: Option<u64>,
 }
 
+#[cfg(test)]
+pub(crate) type CaptureBuildHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Process-wide replication coordinator mounted on [`AppState`].
 pub struct ReplicationManager {
     pub config: ArcSwap<ReplicationConfig>,
@@ -492,6 +498,8 @@ pub struct ReplicationManager {
     startup_fenced: RwLock<BTreeSet<String>>,
     pub metrics: ReplicationMetrics,
     auth_policy_digest: ArcSwap<String>,
+    #[cfg(test)]
+    pub(crate) capture_build_hook: Mutex<Option<CaptureBuildHook>>,
 }
 
 impl ReplicationManager {
@@ -508,7 +516,17 @@ impl ReplicationManager {
             startup_fenced: RwLock::new(BTreeSet::new()),
             metrics: ReplicationMetrics::default(),
             auth_policy_digest: ArcSwap::from_pointee(String::new()),
+            #[cfg(test)]
+            capture_build_hook: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_capture_build_hook(&self, capture_id: &str) {
+        let hook = self.capture_build_hook.lock().clone();
+        if let Some(h) = hook {
+            h(capture_id);
+        }
     }
 
     pub fn disabled() -> Arc<Self> {
