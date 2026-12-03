@@ -802,16 +802,19 @@ let
     in
     lib.optional hasDefault "default";
 
-  # Match Cargo's proc-macro target classification (`[lib].proc-macro`, legacy
-  # `proc_macro`, or `"proc-macro"` in `[lib].crate-type` / `crate_type`).
+  # Match Cargo's proc-macro target classification: an explicit `[lib].proc-macro`
+  # (or legacy `proc_macro`) boolean takes precedence over `"proc-macro"` in
+  # `[lib].crate-type` / `crate_type`.
   isProcMacro =
     crateName:
     let
       libTarget = crateManifests.${crateName}.lib or { };
+      explicit = libTarget.proc-macro or libTarget.proc_macro or null;
     in
-    (libTarget.proc-macro or false)
-    || (libTarget.proc_macro or false)
-    || builtins.elem "proc-macro" (libTarget.crate-type or libTarget.crate_type or [ ]);
+    if explicit != null then
+      explicit
+    else
+      builtins.elem "proc-macro" (libTarget.crate-type or libTarget.crate_type or [ ]);
 
   # Local workspace crate dependencies declared in `crates/<name>/Cargo.toml` for the
   # active target and host modes.
