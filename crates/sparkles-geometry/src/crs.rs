@@ -453,11 +453,18 @@ fn register_as(
     } else {
         std::f64::consts::PI / 180.0
     };
+    #[cfg(feature = "proj4")]
     let linear_unit_m = if is_latlong {
         1.0
     } else {
-        parse_linear_unit_m(proj4, wkt)?
+        let u = proj.to_meter();
+        if !u.is_finite() || u <= 0.0 {
+            return Err(format!("invalid linear unit factor {u}"));
+        }
+        u
     };
+    #[cfg(not(feature = "proj4"))]
+    let linear_unit_m = 1.0;
     let r = Registered {
         def: CrsDef {
             iri: Cow::Owned(n.clone()),
@@ -565,55 +572,6 @@ fn parse_wkt_angular_unit_rad(wkt: Option<&str>) -> Result<f64, String> {
         return Ok(DEG);
     };
     factor.ok_or_else(|| format!("unsupported geographic angular unit {name:?}"))
-}
-
-/// Linear unit in metres per coordinate unit for a projected CRS (defaults to metres).
-fn parse_linear_unit_m(proj4: &str, wkt: Option<&str>) -> Result<f64, String> {
-    for tok in proj4.split_whitespace() {
-        if let Some(val) = tok.strip_prefix("+to_meter=") {
-            let f: f64 = val
-                .parse()
-                .map_err(|_| format!("invalid +to_meter={val}"))?;
-            if !f.is_finite() || f <= 0.0 {
-                return Err(format!("invalid +to_meter={val}"));
-            }
-            return Ok(f);
-        }
-        if let Some(u) = tok.strip_prefix("+units=") {
-            let f = match u {
-                "m" => 1.0,
-                "km" => 1000.0,
-                "dm" => 0.1,
-                "cm" => 0.01,
-                "mm" => 0.001,
-                "kmi" => 1852.0,
-                "in" => 0.0254,
-                "ft" => 0.3048,
-                "yd" => 0.9144,
-                "mi" => 1609.344,
-                "fath" => 1.8288,
-                "ch" => 20.1168,
-                "link" => 0.201168,
-                "us-in" => 1.0 / 39.37,
-                "us-ft" => 1200.0 / 3937.0,
-                "us-yd" => 3600.0 / 3937.0,
-                "us-ch" => 20.11684023368047,
-                "us-mi" => 1609.347218694437,
-                "us-link" => 0.2011684023368047,
-                "ind-yd" => 0.91439523,
-                "ind-ft" => 0.30479841,
-                "ind-ch" => 20.11669506,
-                _ => return Err(format!("unknown +units={u}")),
-            };
-            return Ok(f);
-        }
-    }
-    if let Some(w) = wkt
-        && let Some((_, Some(factor))) = top_level_wkt_unit(w)
-    {
-        return Ok(factor);
-    }
-    Ok(1.0)
 }
 
 // ---------------------------------------------------------------- datum accuracy --
@@ -945,22 +903,64 @@ pub fn refusal(iri: &str) -> Option<String> {
     }
 }
 
-/// A hash of the definitions the operator registered (0 when there are none), part of the
-/// spatial index's identity: literals in a CRS registered later are indexed by a
-/// rebuild. CRSs of the build's EPSG table are left out, since every process of the
-/// build has them.
+/// A hash of the definitions the operator registered and their effective transform
+/// bindings (0 when there are none and no auto-resolved EPSG CRS diverges from the
+/// currently loaded shift grids), part of the spatial index's identity: literals in a
+/// CRS registered later, or bound to a different effective shift-grid list, are rebuilt.
 pub fn registry_fingerprint() -> u64 {
     let Ok(reg) = registry().read() else {
         return 0;
     };
     let mut h: u64 = 0;
     for slot in REGISTERED.iter().take(reg.n) {
-        if let Some(r) = slot.get().filter(|r| !r.auto) {
-            let mut f = super::Fnv::new();
-            f.field(r.def.iri.as_bytes());
-            f.field(r.proj4.as_bytes());
-            f.field(&[u8::from(r.def.lat_first)]);
-            h = h.wrapping_add(f.finish());
+        if let Some(r) = slot.get() {
+            #[cfg(feature = "proj4")]
+            let include = if !r.auto {
+                true
+            } else {
+                // Auto-resolved EPSG CRSs are omitted when their bound grids match what
+                // a fresh process with the current grid registry resolves, but included
+                // if resolved before a later-registered grid changed effective resolution.
+                let bound: Vec<u64> = r.grids.iter().map(|g| g.content_hash()).collect();
+                let wkt = {
+                    #[cfg(feature = "epsg")]
+                    {
+                        r.def
+                            .iri
+                            .strip_prefix(EPSG_PREFIX)
+                            .and_then(|c| c.parse::<u16>().ok())
+                            .and_then(crs_definitions::from_code)
+                            .map(|d| d.wkt)
+                    }
+                    #[cfg(not(feature = "epsg"))]
+                    {
+                        None
+                    }
+                };
+                datum_accuracy_and_grids(&r.proj4, wkt).map_or(true, |(_, gs)| {
+                    let cur: Vec<u64> = gs.iter().map(|g| g.content_hash()).collect();
+                    cur != bound
+                })
+            };
+            #[cfg(not(feature = "proj4"))]
+            let include = !r.auto;
+
+            if include {
+                let mut f = super::Fnv::new();
+                f.field(r.def.iri.as_bytes());
+                f.field(r.proj4.as_bytes());
+                f.field(&[u8::from(r.def.lat_first)]);
+                f.field(&r.linear_unit_m.to_bits().to_le_bytes());
+                f.field(&r.unit_to_rad.to_bits().to_le_bytes());
+                #[cfg(feature = "proj4")]
+                {
+                    f.field(&(r.grids.len() as u64).to_le_bytes());
+                    for g in &r.grids {
+                        f.field(&g.content_hash().to_le_bytes());
+                    }
+                }
+                h = h.wrapping_add(f.finish());
+            }
         }
     }
     h
@@ -1176,9 +1176,9 @@ mod epsg {
     /// Why the table's CRS of the normalized IRI `n` was refused.
     pub(super) fn refusal(n: &str) -> Option<String> {
         let code: u16 = n.strip_prefix(EPSG_PREFIX)?.parse().ok()?;
-        if !MISSES.lock().ok()?.contains_key(&code) {
-            // not tried yet (a registered CRS is found, and a miss is recorded)
-            resolve(n)?;
+        if !MISSES.lock().ok()?.contains_key(&code) && resolve(n).is_some() {
+            // not tried yet, and resolving succeeded: no refusal
+            return None;
         }
         MISSES.lock().ok()?.get(&code).cloned().flatten()
     }
@@ -1777,6 +1777,7 @@ mod tests {
     #[cfg(feature = "epsg")]
     #[test]
     fn epsg_reference_points() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Lambert-93 and ETRS89 / UTM 32N are on GRS 80 datums: exact to the millimetre
         check_points(
             "EPSG:2154",
@@ -1857,6 +1858,7 @@ mod tests {
     #[cfg(feature = "epsg")]
     #[test]
     fn epsg_table_census() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut counts = std::collections::BTreeMap::<&str, u32>::new();
         for code in 0..=u16::MAX {
             let Some(def) = crs_definitions::from_code(code) else {
@@ -2202,5 +2204,65 @@ mod tests {
         let dist =
             crate::ops::distance::distance_m(&p1, &p2, crate::DistanceModel::Geodesic).unwrap();
         assert!((dist - ft).abs() < 1e-9, "distance {dist} vs {ft}");
+    }
+
+    #[cfg(feature = "proj4")]
+    #[test]
+    fn proj_units_precedence_matches_proj4rs_to_meter_regardless_of_token_order() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Round-2 #6: proj4rs gives +units precedence over +to_meter regardless of order.
+        let a = register(
+            "urn:review:r2-units-order-a",
+            "+proj=merc +datum=WGS84 +to_meter=0.5 +units=km +no_defs",
+            false,
+        )
+        .unwrap();
+        let b = register(
+            "urn:review:r2-units-order-b",
+            "+proj=merc +datum=WGS84 +units=km +to_meter=0.5 +no_defs",
+            false,
+        )
+        .unwrap();
+        assert_eq!(a.linear_unit_m(), Some(1000.0));
+        assert_eq!(b.linear_unit_m(), Some(1000.0));
+        let pa = from_lonlat(a, 1.0, 0.0).unwrap();
+        let pb = from_lonlat(b, 1.0, 0.0).unwrap();
+        assert!((pa.0 - pb.0).abs() < 1e-12 && (pa.1 - pb.1).abs() < 1e-12);
+    }
+
+    #[cfg(feature = "proj4")]
+    #[test]
+    fn registry_fingerprint_tracks_effective_bound_grid_list() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Round-2 #4: two CRSs with the exact same proj4 string (+nadgrids=@primary,fallback)
+        // bound before vs after `primary` is loaded must contribute different fingerprints.
+        let fallback = b"Fallback\n2 2 1 -80 2 35 2\n0: 0 0 0 0\n1: 0 0 0 0\n";
+        let primary = b"Primary\n2 2 1 -80 2 35 2\n0: 2000000 0 0 0\n1: 2000000 0 0 0\n";
+        crate::grids::register_bytes("r2-fp-fallback.lla", fallback).unwrap();
+
+        let proj4 =
+            "+proj=longlat +datum=WGS84 +nadgrids=@r2-fp-primary.lla,r2-fp-fallback.lla +no_defs";
+        let fp0 = registry_fingerprint();
+        let c1 = register("urn:review:r2-fp-same-def-1", proj4, false).unwrap();
+        let fp1 = registry_fingerprint();
+        let delta1 = fp1.wrapping_sub(fp0);
+
+        crate::grids::register_bytes("r2-fp-primary.lla", primary).unwrap();
+        // Re-registering c1 under the same IRI now fails because its bound grid list changed.
+        assert!(register("urn:review:r2-fp-same-def-1", proj4, false).is_err());
+
+        // Registering the same proj4 under a second IRI binds [primary, fallback] instead of
+        // [fallback], and its effective bound grid hash differs from c1's.
+        let c2 = register("urn:review:r2-fp-same-def-2", proj4, false).unwrap();
+        let p1 = to_lonlat(c1, -79.0, 36.0).unwrap();
+        let p2 = to_lonlat(c2, -79.0, 36.0).unwrap();
+        assert!((p1.0 - p2.0).abs() > 1e-4, "bound transforms should differ");
+        // Verify that the per-slot hash depends on bound grids (not just IRI/proj4):
+        let r1 = REGISTERED[c1.registered_index().unwrap()].get().unwrap();
+        let r2 = REGISTERED[c2.registered_index().unwrap()].get().unwrap();
+        let h1: Vec<u64> = r1.grids.iter().map(|g| g.content_hash()).collect();
+        let h2: Vec<u64> = r2.grids.iter().map(|g| g.content_hash()).collect();
+        assert_ne!(h1, h2);
+        assert_ne!(delta1, 0);
     }
 }

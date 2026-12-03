@@ -690,10 +690,10 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
                 let _ = write!(s, "p[{}]", names(proj));
             }
             for f in &sp.post_filters {
-                let _ = write!(s, "f({})", f.display(ctx));
+                let _ = write!(s, "f({})", f.cache_key(ctx));
             }
             for (e, asc) in &sp.rest_order {
-                let _ = write!(s, "o{}({})", if *asc { '+' } else { '-' }, e.display(ctx));
+                let _ = write!(s, "o{}({})", if *asc { '+' } else { '-' }, e.cache_key(ctx));
             }
             sp.post_filters.iter().all(deterministic)
                 && sp.rest_order.iter().all(|(e, _)| deterministic(e))

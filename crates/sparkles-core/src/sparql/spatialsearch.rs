@@ -439,7 +439,12 @@ mod on {
             let dist_var = bind_dist
                 .clone()
                 .unwrap_or_else(|| Variable::new_unchecked(INTERNAL_DIST_VAR));
-            let dist_expr = dist_expr_for(left_expr, right_expr, eff_unit, eff_unit_iri);
+            let dist_expr = dist_expr_for(
+                left_expr.clone(),
+                right_expr.clone(),
+                eff_unit,
+                eff_unit_iri,
+            );
             gp = GraphPattern::Extend {
                 inner: Box::new(gp),
                 variable: dist_var.clone(),
@@ -450,11 +455,15 @@ mod on {
                 inner: Box::new(gp),
             };
             if let Some(max_m) = max_dist {
+                // Keep `maxDistance` in exact metres independent of `bindDistance`'s unit
+                // so boundary matches are never lost to divide-and-multiply rounding.
+                let lhs = if eff_unit.factor == 1.0 {
+                    Expression::Variable(dist_var.clone())
+                } else {
+                    geof_call("metricDistance", vec![left_expr, right_expr])
+                };
                 gp = GraphPattern::Filter {
-                    expr: Expression::LessOrEqual(
-                        Box::new(Expression::Variable(dist_var.clone())),
-                        Box::new(double_lit(eff_unit.from_base(max_m))),
-                    ),
+                    expr: Expression::LessOrEqual(Box::new(lhs), Box::new(double_lit(max_m))),
                     inner: Box::new(gp),
                 };
             }

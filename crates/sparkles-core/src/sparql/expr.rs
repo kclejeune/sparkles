@@ -908,6 +908,146 @@ impl Expr {
         text
     }
 
+    /// Structural canonical encoding for result-cache keys: preserves every AST variant
+    /// (including unary `+`, operator kinds, function variants, and length-prefixed
+    /// constants) while keeping `?var` tokens in the format `cache::rename_anon` expects.
+    pub(crate) fn cache_key(&self, ctx: &Ctx) -> String {
+        let mut out = String::new();
+        self.write_cache_key(ctx, &mut out);
+        out
+    }
+
+    pub(crate) fn write_cache_key(&self, ctx: &Ctx, out: &mut String) {
+        use std::fmt::Write;
+
+        fn write_term(tag: &str, id: Id, ctx: &Ctx, out: &mut String) {
+            let rendered = match ctx.plan_term(id) {
+                Some(term) => term.to_string(),
+                None => "UNDEF".to_string(),
+            };
+            let _ = write!(out, "({tag} {}:{rendered})", rendered.len());
+        }
+
+        fn write_list(tag: &str, args: &[Expr], ctx: &Ctx, out: &mut String) {
+            let _ = write!(out, "({tag}");
+            for a in args {
+                out.push(' ');
+                a.write_cache_key(ctx, out);
+            }
+            out.push(')');
+        }
+
+        match self {
+            Expr::Const(id) => write_term("const", *id, ctx, out),
+            Expr::Lit(id, _) => write_term("lit", *id, ctx, out),
+            Expr::Var(var) => {
+                let _ = write!(out, "(var ?{})", ctx.var_names.read()[*var as usize]);
+            }
+            Expr::Or(a, b) => {
+                out.push_str("(or ");
+                a.write_cache_key(ctx, out);
+                out.push(' ');
+                b.write_cache_key(ctx, out);
+                out.push(')');
+            }
+            Expr::And(a, b) => {
+                out.push_str("(and ");
+                a.write_cache_key(ctx, out);
+                out.push(' ');
+                b.write_cache_key(ctx, out);
+                out.push(')');
+            }
+            Expr::Eq(a, b) => {
+                out.push_str("(eq ");
+                a.write_cache_key(ctx, out);
+                out.push(' ');
+                b.write_cache_key(ctx, out);
+                out.push(')');
+            }
+            Expr::Cmp(a, b, op) => {
+                let _ = write!(out, "(cmp {op:?} ");
+                a.write_cache_key(ctx, out);
+                out.push(' ');
+                b.write_cache_key(ctx, out);
+                out.push(')');
+            }
+            Expr::Arith(a, b, op) => {
+                let _ = write!(out, "(arith {op:?} ");
+                a.write_cache_key(ctx, out);
+                out.push(' ');
+                b.write_cache_key(ctx, out);
+                out.push(')');
+            }
+            Expr::Not(a) => {
+                out.push_str("(not ");
+                a.write_cache_key(ctx, out);
+                out.push(')');
+            }
+            Expr::Neg(a) => {
+                out.push_str("(neg ");
+                a.write_cache_key(ctx, out);
+                out.push(')');
+            }
+            Expr::Pos(a) => {
+                out.push_str("(pos ");
+                a.write_cache_key(ctx, out);
+                out.push(')');
+            }
+            Expr::Bound(var) => {
+                let _ = write!(out, "(bound ?{})", ctx.var_names.read()[*var as usize]);
+            }
+            Expr::Exists(_) => out.push_str("(exists)"),
+            Expr::SameTerm(a, b) => {
+                out.push_str("(sameTerm ");
+                a.write_cache_key(ctx, out);
+                out.push(' ');
+                b.write_cache_key(ctx, out);
+                out.push(')');
+            }
+            Expr::In(a, list) => {
+                out.push_str("(in ");
+                a.write_cache_key(ctx, out);
+                out.push(' ');
+                write_list("list", list, ctx, out);
+                out.push(')');
+            }
+            Expr::If(a, b, c) => {
+                out.push_str("(if ");
+                a.write_cache_key(ctx, out);
+                out.push(' ');
+                b.write_cache_key(ctx, out);
+                out.push(' ');
+                c.write_cache_key(ctx, out);
+                out.push(')');
+            }
+            Expr::Coalesce(args) => write_list("coalesce", args, ctx, out),
+            Expr::Call(function, args) => {
+                out.push_str("(call ");
+                match function {
+                    Func::Builtin(b) => {
+                        let _ = write!(out, "(builtin {b:?})");
+                    }
+                    Func::Cast(iri) => {
+                        let s = iri.as_str();
+                        let _ = write!(out, "(cast {}:{s})", s.len());
+                    }
+                    Func::Registered(desc) => {
+                        let iri = desc.iri.as_str();
+                        let _ = write!(out, "(reg {}:{iri} {:?})", iri.len(), desc.volatility);
+                    }
+                    Func::Ext(iri) => {
+                        let _ = write!(out, "(ext {}:{iri})", iri.len());
+                    }
+                }
+                for a in args {
+                    out.push(' ');
+                    a.write_cache_key(ctx, out);
+                }
+                out.push(')');
+            }
+        }
+    }
+
     /// Count the rendered bytes without allocating the description. Dictionary
     /// reconstruction and each temporary term must fit before they are decoded.
     pub(super) fn description_bytes(&self, ctx: &Ctx) -> Result<usize> {

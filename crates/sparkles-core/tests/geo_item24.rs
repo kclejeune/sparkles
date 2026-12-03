@@ -788,6 +788,7 @@ ex:far a ex:Restaurant ; geo:asWKT "POINT(1 0)"^^geo:wktLiteral .
     assert!(sorted_rows(&r_gt200k).is_empty());
 }
 
+#[cfg(feature = "geo-proj4")]
 #[test]
 fn per_row_knn_grid_shifted_interior_vertex_not_pruned() {
     // 3x3 .lla shift grid whose perimeter has zero shift while the interior node
@@ -1117,4 +1118,239 @@ ex:b2 a ex:B ; geo:asWKT "POINT(0.06 0.0)"^^geo:wktLiteral .
             "expected Error::Invalid, got {err:?}"
         );
     }
+}
+
+#[test]
+fn per_row_knn_cache_key_distinguishes_unary_plus_residual_filter() {
+    // Round-2 #1: Expr::display discards unary `+`, while evaluation rejects non-numeric
+    // operands. Structural cache keys must distinguish `?label` from `+?label`.
+    let s = Store::in_memory(StoreOptions {
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    });
+    let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:st1 a ex:Station ; geo:asWKT "POINT(0 0)"^^geo:wktLiteral .
+ex:r1  a ex:Restaurant ; ex:label "ok" ; geo:asWKT "POINT(0.01 0)"^^geo:wktLiteral .
+"#;
+    load_trig(&s, data);
+    let snap = s.snapshot();
+    let cached = QueryOptions {
+        no_cache: false,
+        ..Default::default()
+    };
+
+    let q_plain = "SELECT ?st ?r { \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        LATERAL { \
+          SELECT ?ws ?r { \
+            ?r a ex:Restaurant ; ex:label ?label ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+            FILTER(IF(BOUND(?d), ?label = \"ok\", false)) \
+          } ORDER BY ?d LIMIT 1 \
+        } \
+      }";
+    let q_unary_plus = "SELECT ?st ?r { \
+        ?st a ex:Station ; geo:asWKT ?ws . \
+        LATERAL { \
+          SELECT ?ws ?r { \
+            ?r a ex:Restaurant ; ex:label ?label ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+            FILTER(IF(BOUND(?d), +?label = \"ok\", false)) \
+          } ORDER BY ?d LIMIT 1 \
+        } \
+      }";
+    let r_plain = run(&snap, q_plain, &cached);
+    let r_plus = run(&snap, q_unary_plus, &cached);
+    assert!(find_op(r_plain.plan(), "SpatialKnn").is_some());
+    assert!(find_op(r_plus.plan(), "SpatialKnn").is_some());
+    assert_eq!(sorted_rows(&r_plain), vec!["st1 r1"]);
+    assert!(
+        sorted_rows(&r_plus).is_empty(),
+        "unary plus on string literal must not reuse cached answer: {:?}",
+        sorted_rows(&r_plus)
+    );
+}
+
+#[test]
+fn per_row_knn_zero_distance_bound_at_pole() {
+    // Round-2 #2: CRS84 POINT(0 90) and POINT(180 90) have exact geodesic distance 0 m;
+    // the tree lower bound must not prune them under `FILTER(?d <= 0)`.
+    let s = Store::in_memory(StoreOptions::default());
+    let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:ln a ex:L ; geo:asWKT "POINT(0 90)"^^geo:wktLiteral .
+ex:rn a ex:R ; geo:asWKT "POINT(180 90)"^^geo:wktLiteral .
+ex:ls a ex:L ; geo:asWKT "POINT(0 -90)"^^geo:wktLiteral .
+ex:rs a ex:R ; geo:asWKT "POINT(180 -90)"^^geo:wktLiteral .
+"#;
+    load_trig(&s, data);
+    let snap = s.snapshot();
+    let q = "SELECT ?l ?r ?d { \
+        ?l a ex:L ; geo:asWKT ?wl . \
+        LATERAL { \
+          SELECT ?wl ?r ?d { \
+            ?r a ex:R ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+            FILTER(?d <= 0) \
+          } ORDER BY ?d LIMIT 1 \
+        } \
+      }";
+    let fast = run(&snap, q, &opts(true));
+    let slow = run(&snap, q, &opts(false));
+    assert!(find_op(fast.plan(), "SpatialKnn").is_some());
+    assert_eq!(sorted_rows(&fast), sorted_rows(&slow));
+    assert_eq!(sorted_rows(&fast), vec!["ln rn 0.000000", "ls rs 0.000000"]);
+}
+
+#[test]
+fn per_row_knn_admits_candidate_scratch_and_cancels_mid_search() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    // Part A: inputs fit comfortably in the memory budget, while retained secondary
+    // sort-key string payloads inside `TopNeed` exceed the budget and are refused before
+    // retention.
+    let s = Store::in_memory(StoreOptions::default());
+    let pad = "x".repeat(4096);
+    let mut nt = String::new();
+    nt.push_str(
+        "<http://example.org/l0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/L> .\n\
+         <http://example.org/l0> <http://www.opengis.net/ont/geosparql#asWKT> \"POINT(0 0)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n",
+    );
+    for j in 0..80usize {
+        nt.push_str(&format!(
+            "<http://example.org/r{j}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/R> .\n\
+             <http://example.org/r{j}> <http://example.org/pad> \"{pad}\" .\n\
+             <http://example.org/r{j}> <http://www.opengis.net/ont/geosparql#asWKT> \"POINT(0 0)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
+        ));
+    }
+    load_nt(&s, &nt);
+    let snap = s.snapshot();
+
+    // Budget comfortably admits both input tables (80 right rows + 1 left row), so the
+    // plain query without large constructed sort keys succeeds.
+    let budget = 512 << 10;
+    let mut budgeted = opts(true);
+    budgeted.max_memory_bytes = Some(budget);
+    let q_small = "SELECT ?l ?r ?d { \
+        ?l a ex:L ; geo:asWKT ?wl . \
+        LATERAL { \
+          SELECT ?wl ?r ?d { \
+            ?r a ex:R ; ex:pad ?p ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+            FILTER(BOUND(?d)) \
+          } ORDER BY ?d LIMIT 80 \
+        } \
+      }";
+    let ok = run(&snap, q_small, &budgeted);
+    assert!(find_op(ok.plan(), "SpatialKnn").is_some());
+    assert_eq!(ok.rows().unwrap().len(), 80);
+
+    // Constructing a ~16 KiB secondary sort-key string per candidate (~1.3 MiB across 80
+    // retained candidates) exceeds the 512 KiB budget inside `TopNeed` admission.
+    let q_big_keys = "SELECT ?l ?r ?d { \
+        ?l a ex:L ; geo:asWKT ?wl . \
+        LATERAL { \
+          SELECT ?wl ?r ?d { \
+            ?r a ex:R ; ex:pad ?p ; geo:asWKT ?wr . \
+            BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+            FILTER(BOUND(?d)) \
+          } ORDER BY ?d CONCAT(?p, ?p, ?p, ?p) LIMIT 80 \
+        } \
+      }";
+    let err = query(snap.clone(), &format!("{P}{q_big_keys}"), &budgeted)
+        .err()
+        .expect("expected secondary sort-key payload scratch to exceed budget");
+    assert!(
+        matches!(
+            err,
+            sparkles_core::Error::BudgetExceeded(ref b)
+                if b.kind == sparkles_core::BudgetKind::Memory
+        ),
+        "expected BudgetExceeded(Memory), got {err:?}"
+    );
+
+    // Part B: mid-execution cancellation interrupts an active linear-fallback search
+    // (flag starts false and flips while `spatial_knn_join` is running).
+    let s2 = Store::in_memory(StoreOptions::default());
+    let mut nt2 = String::with_capacity(2_000_000);
+    for i in 0..400usize {
+        nt2.push_str(&format!(
+            "<http://example.org/l{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/L> .\n\
+             <http://example.org/l{i}> <http://www.opengis.net/ont/geosparql#asWKT> \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT({i} 0)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
+        ));
+    }
+    for j in 0..8_000usize {
+        nt2.push_str(&format!(
+            "<http://example.org/r{j}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/R> .\n\
+             <http://example.org/r{j}> <http://www.opengis.net/ont/geosparql#asWKT> \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT({j} 100)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
+        ));
+    }
+    load_nt(&s2, &nt2);
+    let snap2 = s2.snapshot();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let mut live_opts = opts(true);
+    live_opts.cancel = Some(cancel.clone());
+    let q_heavy = format!(
+        "{P}SELECT ?l ?r ?d {{ \
+           ?l a ex:L ; geo:asWKT ?wl . \
+           LATERAL {{ \
+             SELECT ?wl ?r ?d {{ \
+               ?r a ex:R ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+               FILTER(BOUND(?d)) \
+             }} ORDER BY ?d LIMIT 5 \
+           }} \
+         }}"
+    );
+    let t0 = Instant::now();
+    let handle = std::thread::spawn(move || query(snap2, &q_heavy, &live_opts));
+    std::thread::sleep(Duration::from_millis(15));
+    cancel_bg.store(true, Ordering::Release);
+    let res = handle.join().unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(res, Err(sparkles_core::Error::Cancelled)),
+        "expected mid-search Cancelled, got {:?}",
+        res.map(|r| r.rows().map(|rs| rs.len()))
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "cancellation took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn qlever_spatial_search_exact_metre_boundary_with_km_binding() {
+    // Round-2 #7: EPSG:3857 points separated by exactly 1001 m must pass `maxDistance 1001`
+    // even when `bindDistance` uses the default kilometre unit (no 1001 -> 1.001 -> 1000.9999... loss).
+    let s = Store::in_memory(StoreOptions::default());
+    let data = r#"
+@prefix ex: <http://example.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+ex:a a ex:A ; geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(0 0)"^^geo:wktLiteral .
+ex:b a ex:B ; geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(1001 0)"^^geo:wktLiteral .
+"#;
+    load_trig(&s, data);
+    let snap = s.snapshot();
+    let q = "SELECT ?a ?b ?d { \
+        ?a a ex:A ; geo:asWKT ?wa . \
+        SERVICE spatialSearch: { \
+          _:c spatialSearch:left ?wa ; \
+              spatialSearch:right ?wb ; \
+              spatialSearch:numNearestNeighbors 1 ; \
+              spatialSearch:maxDistance 1001 ; \
+              spatialSearch:bindDistance ?d . \
+          { ?b a ex:B ; geo:asWKT ?wb . } \
+        } \
+      }";
+    let fast = run(&snap, q, &opts(true));
+    let slow = run(&snap, q, &opts(false));
+    assert!(find_op(fast.plan(), "SpatialKnn").is_some());
+    assert_eq!(sorted_rows(&fast), sorted_rows(&slow));
+    assert_eq!(sorted_rows(&fast), vec!["a b 1.001000"]);
 }

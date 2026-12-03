@@ -332,13 +332,14 @@ pending the `sparkles-server` split.
   persist a `RegionApprox` combining the cell grid, a conservative simplified outer ring
   (at most 64 vertices), and up to eight maximal disjoint interior rectangles. The
   on-disk index format increments to version 2 (`FILE_VERSION = 2`) with explicit
-  versioned approximation records and clean refusal of unknown versions. In the test
-  harness (`crates/sparkles-core/tests/geo_item24.rs`, `test` profile with optimizations
-  and debug info on host `stanley`, Linux x86_64; not a benchmark-host run in
-  `docs/benchmarks/spatial/RESULTS.md`), a join of 10,000 48-vertex administrative regions
-  against 10,000 48-vertex parcels reopened from v2 files without reparsing runs in
-  344.1 ms, matches the plain plan, and skips 7,323 of 8,316 exact tests (88.1%, reported
-  in `approxSkipped`).
+  versioned approximation records and clean refusal of unknown versions. In a traced test
+  run (`mbx test -p sparkles-core --features geo-epsg --test geo_item24 -- --nocapture`,
+  commit `043f8c1e4`, `test` profile with optimizations and debug info on host `stanley`,
+  Linux x86_64; not a benchmark-host run in `docs/benchmarks/spatial/RESULTS.md`), a join
+  of 10,000 48-vertex administrative regions against 10,000 48-vertex parcels reopened
+  from v2 files without reparsing ran in 163.2 ms, matched the plain plan on the
+  200-region parity slice, and skipped 7,323 of 8,316 exact tests (88.1%, reported in
+  `approxSkipped`, `matched = 2,673`).
 * **Metric-property rewrites.** Under `queryRewrite`, `georewrite.rs` and both eager and
   streaming cursor `SpatialRelate` executors derive `geo:hasMetricArea`,
   `geo:hasMetricLength`, `geo:hasMetricPerimeterLength`, and `geo:hasMetricSize` from
@@ -349,14 +350,19 @@ pending the `sparkles-server` split.
   optional `OFFSET`, upper distance bounds, residual filters, and secondary `ORDER BY`
   keys) plan as a per-row `SpatialKnn` join (`SpatialKnnJoinSpec`) that evaluates the
   right pattern once, packs its distinct geometries into a `PackedTree`, and runs
-  parallel best-first k-NN searches per distinct left geometry. In the test harness
-  (`crates/sparkles-core/tests/geo_item24.rs`, `test` profile with optimizations and debug
-  info on host `stanley`, Linux x86_64; not a benchmark-host run), on 10,000 stations and
-  100,000 restaurants (`k = 5`), the optimized plan produces all 50,000 rows in 103.8 ms
-  (evaluating 50,760 exact distances across 84,490 visited tree nodes). Head-to-head on
-  20 stations against all 100,000 restaurants, the optimized plan runs in 37.2 ms against
-  14,577.4 ms for generic `LATERAL` with identical answers, projecting a ~70,200× speedup
-  at the full 10,000-station scale.
+  parallel best-first k-NN searches per distinct left geometry. In the same traced test
+  run (commit `043f8c1e4`, `mbx test -p sparkles-core --features geo-epsg --test
+  geo_item24 -- --nocapture`, `test` profile on `stanley`, Linux x86_64; not a
+  benchmark-host run):
+  * Directly measured full-scale optimized run (10,000 stations × 100,000 restaurants,
+    `k = 5`): 103.3 ms for all 50,000 rows (`50,760` exact distances evaluated, `84,490`
+    visited tree nodes).
+  * Directly measured head-to-head sample (20 stations × 100,000 restaurants, `k = 5`):
+    36.7 ms for `SpatialKnn` against 13,878.0 ms for generic `LATERAL` with identical
+    answers (378× directly measured speedup on the 20-station sample).
+  * Linear extrapolation from the 20-station generic sample to 10,000 stations (500×
+    stations): ~6,939 s estimated for generic `LATERAL`, or ~67,180× extrapolated speedup
+    against the directly measured 103.3 ms full-scale optimized run.
 * **QLever `SERVICE spatialSearch:` syntax.** `spatialsearch.rs` recognizes
   `<https://qlever.cs.uni-freiburg.de/spatialSearch/>` before remote `SERVICE` planning
   (bypassing outbound policies) and translates `left`, `right`, `numNearestNeighbors`,

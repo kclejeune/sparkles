@@ -696,9 +696,46 @@ fn eval_rest_order(
     Ok(vals)
 }
 
+fn value_heap_bytes(v: &Value) -> u64 {
+    match v {
+        Value::Iri(s) | Value::BNode(s) | Value::Str(s) => (s.len() as u64).saturating_add(16),
+        Value::Lang(s, l) | Value::LangDir(s, l, _) => {
+            ((s.len() + l.len()) as u64).saturating_add(32)
+        }
+        Value::Other { lex, dt } => ((lex.len() + dt.len()) as u64).saturating_add(32),
+        Value::Triple(t) => (t.to_string().len() as u64).saturating_add(64),
+        Value::BigInteger(n) => (n.to_string().len() as u64).saturating_add(32),
+        Value::BigDecimal(n) => (n.to_string().len() as u64).saturating_add(32),
+        Value::Bool(_)
+        | Value::Integer(_)
+        | Value::Decimal(_)
+        | Value::Float(_)
+        | Value::Double(_)
+        | Value::DateTime(_)
+        | Value::Date(_)
+        | Value::Time(_)
+        | Value::Duration(_)
+        | Value::YearMonth(_)
+        | Value::DayTime(_) => 0,
+    }
+}
+
+fn rest_payload_bytes(rest: &[Option<Value>]) -> u64 {
+    let slots = (rest.len() as u64).saturating_mul(std::mem::size_of::<Option<Value>>() as u64);
+    let payloads: u64 = rest
+        .iter()
+        .flatten()
+        .map(value_heap_bytes)
+        .fold(0u64, u64::saturating_add);
+    slots.saturating_add(payloads)
+}
+
+type KnnWinner = (Option<f64>, usize);
+
 struct TopEntry {
     dist: Option<f64>,
     rest: Vec<Option<Value>>,
+    payload_bytes: u64,
     ri: usize,
 }
 
@@ -732,12 +769,13 @@ fn cmp_top_entry(a: &TopEntry, b: &TopEntry, rest_order: &[(Expr, bool)]) -> std
 }
 
 /// Strictly bounded top-`need` accumulator (max-heap where `heap[0]` is the worst
-/// retained candidate). Keeps memory O(`need`) even when all right rows tie at equal
-/// distance or share an error key.
+/// retained candidate). Admits capacity growth and secondary sort-key payloads before
+/// allocating or retaining them, keeping memory O(`need`) even on ties.
 struct TopNeed<'a> {
     need: usize,
     rest_order: &'a [(Expr, bool)],
     heap: Vec<TopEntry>,
+    payload_bytes: u64,
 }
 
 impl<'a> TopNeed<'a> {
@@ -746,6 +784,7 @@ impl<'a> TopNeed<'a> {
             need,
             rest_order,
             heap: Vec::new(),
+            payload_bytes: 0,
         }
     }
 
@@ -781,34 +820,64 @@ impl<'a> TopNeed<'a> {
         }
     }
 
-    fn bytes_estimate(&self) -> u64 {
-        let base =
-            (self.heap.capacity() as u64).saturating_mul(std::mem::size_of::<TopEntry>() as u64);
-        let rest = if self.rest_order.is_empty() {
-            0
-        } else {
-            (self.heap.len() as u64)
-                .saturating_mul(self.rest_order.len() as u64)
-                .saturating_mul(std::mem::size_of::<Option<Value>>() as u64)
-        };
-        base.saturating_add(rest)
+    #[inline]
+    fn bytes_for(&self, cap: usize, payload_bytes: u64) -> u64 {
+        (cap as u64)
+            .saturating_mul(std::mem::size_of::<TopEntry>() as u64)
+            .saturating_add(payload_bytes)
     }
 
-    fn push(&mut self, entry: TopEntry) -> bool {
+    #[inline]
+    fn bytes_estimate(&self) -> u64 {
+        self.bytes_for(self.heap.capacity(), self.payload_bytes)
+    }
+
+    /// Admit growth and payload bytes on `wcharge` before mutating or growing the heap.
+    fn push(&mut self, entry: TopEntry, wcharge: &Charge<'_>, extra_bytes: u64) -> Result<bool> {
         if self.need == 0 {
-            return false;
+            return Ok(false);
         }
         if self.heap.len() < self.need {
+            let cur_cap = self.heap.capacity();
+            let next_cap = if self.heap.len() == cur_cap {
+                if cur_cap == 0 {
+                    self.need.clamp(1, 8)
+                } else {
+                    cur_cap.saturating_mul(2).min(self.need)
+                }
+            } else {
+                cur_cap
+            };
+            let next_payload = self.payload_bytes.saturating_add(entry.payload_bytes);
+            let need_bytes = self
+                .bytes_for(next_cap, next_payload)
+                .saturating_add(extra_bytes);
+            wcharge.cover(need_bytes, 4096)?;
+            if next_cap > cur_cap {
+                self.heap.reserve_exact(next_cap - self.heap.len());
+            }
+            self.payload_bytes = next_payload;
             self.heap.push(entry);
             self.sift_up(self.heap.len() - 1);
-            true
+            Ok(true)
         } else if cmp_top_entry(&entry, &self.heap[0], self.rest_order) == std::cmp::Ordering::Less
         {
+            let next_payload = self
+                .payload_bytes
+                .saturating_sub(self.heap[0].payload_bytes)
+                .saturating_add(entry.payload_bytes);
+            if next_payload > self.payload_bytes {
+                let need_bytes = self
+                    .bytes_for(self.heap.capacity(), next_payload)
+                    .saturating_add(extra_bytes);
+                wcharge.cover(need_bytes, 4096)?;
+            }
+            self.payload_bytes = next_payload;
             self.heap[0] = entry;
             self.sift_down(0);
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -853,20 +922,53 @@ impl<'a> TopNeed<'a> {
         }
     }
 
-    fn into_winners(mut self, offset: usize) -> Vec<(Option<f64>, usize)> {
+    /// Sort in place (O(1) extra space) and pre-admit the retained winners vector before
+    /// allocating it so the caller can drop its transient worker charge with no uncharged gap.
+    fn into_winners_charged<'ctx>(
+        mut self,
+        offset: usize,
+        ctx: &'ctx Ctx,
+    ) -> Result<(Vec<KnnWinner>, Charge<'ctx>)> {
         let rest_order = self.rest_order;
-        self.heap.sort_by(|a, b| cmp_top_entry(a, b, rest_order));
-        if self.heap.len() <= offset {
-            return Vec::new();
-        }
         self.heap
-            .into_iter()
-            .skip(offset)
-            .map(|e| (e.dist, e.ri))
-            .collect()
+            .sort_unstable_by(|a, b| cmp_top_entry(a, b, rest_order));
+        let win_len = self.heap.len().saturating_sub(offset);
+        let wbytes = (win_len as u64)
+            .saturating_mul(std::mem::size_of::<(Option<f64>, usize)>() as u64)
+            .saturating_add(std::mem::size_of::<Vec<(Option<f64>, usize)>>() as u64);
+        let rcharge = ctx.charge(wbytes)?;
+        let mut winners = Vec::with_capacity(win_len);
+        for e in self.heap.into_iter().skip(offset) {
+            winners.push((e.dist, e.ri));
+        }
+        Ok((winners, rcharge))
     }
 }
 
+/// Pre-admit growth on `wcharge` before pushing into the best-first R-tree priority queue.
+fn push_pq(
+    pq: &mut BinaryHeap<Reverse<(Key, usize)>>,
+    item: Reverse<(Key, usize)>,
+    top_bytes: u64,
+    wcharge: &Charge<'_>,
+) -> Result<()> {
+    const ENTRY_BYTES: u64 = std::mem::size_of::<Reverse<(Key, usize)>>() as u64;
+    if pq.len() == pq.capacity() {
+        let cur_cap = pq.capacity();
+        let next_cap = if cur_cap == 0 {
+            16
+        } else {
+            cur_cap.saturating_mul(2)
+        };
+        let next_pq_bytes = (next_cap as u64).saturating_mul(ENTRY_BYTES);
+        wcharge.cover(top_bytes.saturating_add(next_pq_bytes), 4096)?;
+        pq.reserve_exact(next_cap - pq.len());
+    }
+    pq.push(item);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn consider_row(
     top: &mut TopNeed<'_>,
     spec: &SpatialKnnJoinSpec,
@@ -874,6 +976,8 @@ fn consider_row(
     ri: usize,
     dist_units: Option<f64>,
     ctx: &Ctx,
+    wcharge: &Charge<'_>,
+    extra_bytes: u64,
 ) -> Result<bool> {
     match dist_units {
         Some(d_u) if !top.can_beat_dist(d_u) => return Ok(false),
@@ -884,11 +988,17 @@ fn consider_row(
         return Ok(false);
     }
     let rest = eval_rest_order(spec, right, ri, dist_units, ctx)?;
-    Ok(top.push(TopEntry {
-        dist: dist_units,
-        rest,
-        ri,
-    }))
+    let payload_bytes = rest_payload_bytes(&rest);
+    top.push(
+        TopEntry {
+            dist: dist_units,
+            rest,
+            payload_bytes,
+            ri,
+        },
+        wcharge,
+        extra_bytes,
+    )
 }
 
 /// Execute a per-row [`SpatialKnnJoinSpec`]: pack distinct right geometries into an
@@ -1031,7 +1141,10 @@ pub fn spatial_knn_join(
     let total_nodes = AtomicU64::new(0);
 
     // 3. Run one k-NN search per distinct left geometry in parallel.
-    type KnnWinner = (Option<f64>, usize);
+    scratch.add(
+        (left_groups.len() as u64)
+            .saturating_mul(std::mem::size_of::<(Vec<KnnWinner>, Charge<'_>)>() as u64),
+    )?;
     let per_group: Result<Vec<(Vec<KnnWinner>, Charge<'_>)>> = left_geoms
         .par_iter()
         .enumerate()
@@ -1051,21 +1164,15 @@ pub fn spatial_knn_join(
                         if ri.is_multiple_of(256) {
                             ctx.check()?;
                         }
-                        if consider_row(&mut top, spec, right, ri, None, ctx)? {
-                            wcharge.cover(top.bytes_estimate(), 4096)?;
-                        }
+                        consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
                         if top.full_of_errors() && spec.rest_order.is_empty() {
                             break;
                         }
                     }
                 }
-                let winners = top.into_winners(spec.offset);
+                let out = top.into_winners_charged(spec.offset, ctx)?;
                 drop(wcharge);
-                let wbytes = (winners.len() as u64)
-                    .saturating_mul(std::mem::size_of::<KnnWinner>() as u64)
-                    .saturating_add(std::mem::size_of::<Vec<KnnWinner>>() as u64);
-                let rcharge = ctx.charge(wbytes)?;
-                return Ok((winners, rcharge));
+                return Ok(out);
             };
 
             let q_geographic = q.crs.known().is_some_and(|c| c.is_geographic());
@@ -1087,9 +1194,7 @@ pub fn spatial_knn_join(
                         if steps.is_multiple_of(256) {
                             ctx.check()?;
                         }
-                        if consider_row(&mut top, spec, right, ri, None, ctx)? {
-                            wcharge.cover(top.bytes_estimate(), 4096)?;
-                        }
+                        consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
                         if top.full_of_errors() && spec.rest_order.is_empty() {
                             break;
                         }
@@ -1101,9 +1206,7 @@ pub fn spatial_knn_join(
                                 if steps.is_multiple_of(256) {
                                     ctx.check()?;
                                 }
-                                if consider_row(&mut top, spec, right, ri, None, ctx)? {
-                                    wcharge.cover(top.bytes_estimate(), 4096)?;
-                                }
+                                consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
                                 if top.full_of_errors() && spec.rest_order.is_empty() {
                                     break 'unplaced;
                                 }
@@ -1114,15 +1217,19 @@ pub fn spatial_knn_join(
                         && u64::from(q.vertices) + u64::from(max_placed_vertices) > op_vertices
                     {
                         'oversized: for it in &placed {
+                            steps += 1;
+                            if steps.is_multiple_of(256) {
+                                ctx.check()?;
+                            }
                             if u64::from(q.vertices) + u64::from(it.geom.vertices) > op_vertices {
                                 for &ri in &it.rows {
                                     steps += 1;
                                     if steps.is_multiple_of(256) {
                                         ctx.check()?;
                                     }
-                                    if consider_row(&mut top, spec, right, ri, None, ctx)? {
-                                        wcharge.cover(top.bytes_estimate(), 4096)?;
-                                    }
+                                    consider_row(
+                                        &mut top, spec, right, ri, None, ctx, &wcharge, 0,
+                                    )?;
                                     if top.full_of_errors() && spec.rest_order.is_empty() {
                                         break 'oversized;
                                     }
@@ -1135,9 +1242,13 @@ pub fn spatial_knn_join(
                 if !top.full_of_errors() {
                     let mut pq: BinaryHeap<Reverse<(Key, usize)>> = BinaryHeap::new();
                     let root = tr.root();
-                    pq.push(Reverse((Key(bound.of_box(tr.bbox(root))), root)));
                     let pq_entry_bytes = std::mem::size_of::<Reverse<(Key, usize)>>() as u64;
-                    let mut charged_pq_cap = 0usize;
+                    push_pq(
+                        &mut pq,
+                        Reverse((Key(bound.of_box(tr.bbox(root))), root)),
+                        top.bytes_estimate(),
+                        &wcharge,
+                    )?;
 
                     while let Some(Reverse((Key(lb_m), pos))) = pq.pop() {
                         steps += 1;
@@ -1178,19 +1289,22 @@ pub fn spatial_knn_join(
                             if !top.can_beat_dist(d_u) {
                                 continue;
                             }
+                            let pq_bytes = (pq.capacity() as u64).saturating_mul(pq_entry_bytes);
                             for &ri in &it.rows {
                                 steps += 1;
                                 if steps.is_multiple_of(256) {
                                     ctx.check()?;
                                 }
-                                if consider_row(&mut top, spec, right, ri, Some(d_u), ctx)? {
-                                    let pq_bytes =
-                                        (pq.capacity() as u64).saturating_mul(pq_entry_bytes);
-                                    wcharge.cover(
-                                        top.bytes_estimate().saturating_add(pq_bytes),
-                                        4096,
-                                    )?;
-                                }
+                                consider_row(
+                                    &mut top,
+                                    spec,
+                                    right,
+                                    ri,
+                                    Some(d_u),
+                                    ctx,
+                                    &wcharge,
+                                    pq_bytes,
+                                )?;
                                 if !top.can_beat_dist(d_u) {
                                     break;
                                 }
@@ -1202,6 +1316,7 @@ pub fn spatial_knn_join(
                                 Cutoff::ErrorOnly => break,
                                 Cutoff::Finite(worst_u) => Some(worst_u * spec.metres_per_unit),
                             };
+                            let top_bytes = top.bytes_estimate();
                             for ch in tr.children(pos) {
                                 let clb = bound.of_box(tr.bbox(ch));
                                 if let Some((lim, incl)) = spec.max_metres
@@ -1214,14 +1329,7 @@ pub fn spatial_knn_join(
                                 {
                                     continue;
                                 }
-                                pq.push(Reverse((Key(clb), ch)));
-                            }
-                            if pq.capacity() > charged_pq_cap {
-                                charged_pq_cap = pq.capacity();
-                                let pq_bytes =
-                                    (charged_pq_cap as u64).saturating_mul(pq_entry_bytes);
-                                wcharge
-                                    .cover(top.bytes_estimate().saturating_add(pq_bytes), 4096)?;
+                                push_pq(&mut pq, Reverse((Key(clb), ch)), top_bytes, &wcharge)?;
                             }
                         }
                     }
@@ -1237,9 +1345,7 @@ pub fn spatial_knn_join(
                         if steps.is_multiple_of(256) {
                             ctx.check()?;
                         }
-                        if consider_row(&mut top, spec, right, ri, None, ctx)? {
-                            wcharge.cover(top.bytes_estimate(), 4096)?;
-                        }
+                        consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
                         if top.full_of_errors() && spec.rest_order.is_empty() {
                             break;
                         }
@@ -1269,9 +1375,16 @@ pub fn spatial_knn_join(
                                     if steps.is_multiple_of(256) {
                                         ctx.check()?;
                                     }
-                                    if consider_row(&mut top, spec, right, ri, Some(d_u), ctx)? {
-                                        wcharge.cover(top.bytes_estimate(), 4096)?;
-                                    }
+                                    consider_row(
+                                        &mut top,
+                                        spec,
+                                        right,
+                                        ri,
+                                        Some(d_u),
+                                        ctx,
+                                        &wcharge,
+                                        0,
+                                    )?;
                                     if !top.can_beat_dist(d_u) {
                                         break;
                                     }
@@ -1284,9 +1397,9 @@ pub fn spatial_knn_join(
                                         if steps.is_multiple_of(256) {
                                             ctx.check()?;
                                         }
-                                        if consider_row(&mut top, spec, right, ri, None, ctx)? {
-                                            wcharge.cover(top.bytes_estimate(), 4096)?;
-                                        }
+                                        consider_row(
+                                            &mut top, spec, right, ri, None, ctx, &wcharge, 0,
+                                        )?;
                                         if top.full_of_errors() && spec.rest_order.is_empty() {
                                             break 'linear;
                                         }
@@ -1298,16 +1411,12 @@ pub fn spatial_knn_join(
                 }
             }
 
-            let winners = top.into_winners(spec.offset);
+            let out = top.into_winners_charged(spec.offset, ctx)?;
             drop(wcharge);
             total_candidates.fetch_add(local_cands, Ordering::Relaxed);
             total_refined.fetch_add(local_refined, Ordering::Relaxed);
             total_nodes.fetch_add(local_nodes, Ordering::Relaxed);
-            let wbytes = (winners.len() as u64)
-                .saturating_mul(std::mem::size_of::<KnnWinner>() as u64)
-                .saturating_add(std::mem::size_of::<Vec<KnnWinner>>() as u64);
-            let rcharge = ctx.charge(wbytes)?;
-            Ok((winners, rcharge))
+            Ok(out)
         })
         .collect();
 
@@ -1353,9 +1462,15 @@ pub fn spatial_knn_join(
         })
         .collect();
 
+    let max_winners = if spec.bind_dist_var.is_some() {
+        per_group.iter().map(|(w, _)| w.len()).max().unwrap_or(0)
+    } else {
+        0
+    };
+    scratch.add((max_winners as u64).saturating_mul(std::mem::size_of::<Id>() as u64))?;
     let mut out = Table::new(vars.to_vec());
     let mut row = vec![Id::UNDEF; vars.len()];
-    let mut interned_dists: Vec<Id> = Vec::new();
+    let mut interned_dists: Vec<Id> = Vec::with_capacity(max_winners);
     let mut emitted = 0usize;
     for ((_, lrows), (winners, _)) in left_groups.iter().zip(&per_group) {
         if winners.is_empty() {
@@ -1363,7 +1478,10 @@ pub fn spatial_knn_join(
         }
         interned_dists.clear();
         if spec.bind_dist_var.is_some() {
-            for &(d, _) in winners {
+            for (wi, &(d, _)) in winners.iter().enumerate() {
+                if wi.is_multiple_of(256) {
+                    ctx.check()?;
+                }
                 interned_dists.push(
                     d.map(|val| ctx.intern_value(&Value::Double(val.into())))
                         .unwrap_or(Id::UNDEF),

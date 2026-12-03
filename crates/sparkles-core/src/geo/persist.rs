@@ -175,6 +175,11 @@ pub fn crc32(parts: &[&[u8]]) -> u32 {
     c.sum()
 }
 
+/// Semantic version of coordinate transforms and persisted WGS 84 envelopes (bumped
+/// whenever `.lla` sign, angular/linear units, or `bbox84` envelope rules change so
+/// previously written index files rebuild cleanly).
+const COORD_SEMANTICS_VERSION: u32 = 2;
+
 /// The hash of how this build reads literals into the index (its version, CRS table and
 /// the CRSs registered in this process): files written by another build, or with other
 /// registered CRSs, are rebuilt, since it may classify literals differently.
@@ -188,6 +193,7 @@ pub fn engine_hash() -> u64 {
             let mut h = super::Fnv::new();
             h.field(env!("CARGO_PKG_VERSION").as_bytes());
             h.field(&FILE_VERSION.to_le_bytes());
+            h.field(&COORD_SEMANTICS_VERSION.to_le_bytes());
             h.field(&sparkles_geometry::ops::cells::APPROX_VERSION.to_le_bytes());
             for id in super::crs::CrsId::all() {
                 h.field(id.iri().as_bytes());

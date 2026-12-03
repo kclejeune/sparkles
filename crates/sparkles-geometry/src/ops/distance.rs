@@ -81,9 +81,11 @@ pub fn lower_bound_m(p: [f64; 2], bbox: [f64; 4]) -> f64 {
         return 0.0;
     }
     let lat = lat.clamp(-90.0, 90.0);
-    // within the box's longitudes (in any of their 360° representations): along the
-    // meridian
-    if x1 - x0 >= 360.0
+    // At either pole all longitudes coincide, so distance is strictly meridional.
+    // Likewise when the box spans the point's longitude (in any 360° representation),
+    // the shortest path runs along the meridian.
+    if lat.abs() >= 90.0
+        || x1 - x0 >= 360.0
         || [lon, lon - 360.0, lon + 360.0]
             .iter()
             .any(|&l| x0 <= l && l <= x1)
@@ -91,14 +93,23 @@ pub fn lower_bound_m(p: [f64; 2], bbox: [f64; 4]) -> f64 {
         return (lat - lat.clamp(y0, y1)).abs().to_radians() * LOWER_BOUND_RADIUS;
     }
     // else the nearest point lies on one of the two bounding meridians: the foot of the
-    // perpendicular when it falls within the edge, else an end
+    // perpendicular when it falls within the edge, else an end (handling ±90° poles
+    // explicitly so floating-point cos(±π/2) > 0 never adds a spurious positive residual).
     let edge = |x: f64| -> f64 {
         let dl = (x - lon).to_radians();
         let (sp, cp) = lat.to_radians().sin_cos();
         let foot = sp.atan2(cp * dl.cos()).to_degrees();
         [foot.clamp(y0, y1), y0, y1]
             .into_iter()
-            .map(|y| central_angle(Coord { x: lon, y: lat }, Coord { x, y }))
+            .map(|y| {
+                if y >= 90.0 {
+                    (90.0 - lat).to_radians()
+                } else if y <= -90.0 {
+                    (lat + 90.0).to_radians()
+                } else {
+                    central_angle(Coord { x: lon, y: lat }, Coord { x, y })
+                }
+            })
             .fold(f64::INFINITY, f64::min)
     };
     edge(x0).min(edge(x1)) * LOWER_BOUND_RADIUS
@@ -873,6 +884,18 @@ mod tests {
         assert!(
             (d - 0.5f64.to_radians() * LOWER_BOUND_RADIUS).abs() < 1e-6,
             "{d}"
+        );
+        // Round-2 #2: at either pole all longitudes coincide, so lower_bound_m must be
+        // exact 0.0 (no floating-point cos(±π/2) > 0 positive residual).
+        assert_eq!(lower_bound_m([0.0, 90.0], [180.0, 90.0, 180.0, 90.0]), 0.0);
+        assert_eq!(
+            lower_bound_m([0.0, -90.0], [180.0, -90.0, 180.0, -90.0]),
+            0.0
+        );
+        let near_pole = lower_bound_m([0.0, 89.0], [180.0, 90.0, 180.0, 90.0]);
+        assert!(
+            (near_pole - 1.0f64.to_radians() * LOWER_BOUND_RADIUS).abs() < 1e-6,
+            "{near_pole}"
         );
     }
 

@@ -1333,9 +1333,48 @@ mod on {
         // 8. Classify peeled filter conjuncts.
         let dist_text = dist_expr.display(ctx);
         let key_text = first_key.display(ctx);
-        let is_dist_ref = |x: &Expr| -> bool {
-            bind_dist_var.is_some_and(|dv| matches!(x, Expr::Var(v) if *v == dv))
-                || x.display(ctx) == dist_text
+        let dist_key = dist_expr.cache_key(ctx);
+        // Recognizes either the bound/ordered distance expression (in `metres_per_unit`)
+        // or an explicit `geof:metricDistance` / `geof:distance` call on the same pair and
+        // orientation (so e.g. QLever's metre-based `maxDistance` stays exact without
+        // dividing and multiplying through a kilometre binding unit).
+        let dist_ref_factor = |x: &Expr| -> Result<Option<f64>> {
+            if bind_dist_var.is_some_and(|dv| matches!(x, Expr::Var(v) if *v == dv))
+                || x.cache_key(ctx) == dist_key
+            {
+                return Ok(Some(metres_per_unit));
+            }
+            let Some((fname, args)) = geof_call(x) else {
+                return Ok(None);
+            };
+            let factor = match fname {
+                "metricDistance" if args.len() == 2 => 1.0,
+                "distance" if args.len() == 3 => {
+                    let Some(val) = fold_const_checked(&args[2], ctx)? else {
+                        return Ok(None);
+                    };
+                    let Some(iri) = unit_iri(&val) else {
+                        return Ok(None);
+                    };
+                    let Some(u) = units::unit(&iri) else {
+                        return Ok(None);
+                    };
+                    if u.kind != UnitKind::Length {
+                        return Ok(None);
+                    }
+                    u.factor
+                }
+                _ => return Ok(None),
+            };
+            let (Some(a0), Some(a1)) = (var(&args[0]), var(&args[1])) else {
+                return Ok(None);
+            };
+            let expected = if left_first {
+                (left_geom_var, right_geom_var)
+            } else {
+                (right_geom_var, left_geom_var)
+            };
+            Ok(((a0, a1) == expected).then_some(factor))
         };
         let mut drop_errors = false;
         let mut max_metres: Option<(f64, bool)> = None;
@@ -1349,22 +1388,23 @@ mod on {
                 continue;
             }
             if let Expr::Cmp(a, b, op) = &f {
-                let oriented = if is_dist_ref(a.as_ref()) {
-                    Some((b.as_ref(), *op))
-                } else if is_dist_ref(b.as_ref()) {
-                    Some((
-                        a.as_ref(),
-                        match *op {
-                            CmpOp::Lt => CmpOp::Gt,
-                            CmpOp::Le => CmpOp::Ge,
-                            CmpOp::Gt => CmpOp::Lt,
-                            CmpOp::Ge => CmpOp::Le,
-                        },
-                    ))
+                let oriented = if let Some(factor) = dist_ref_factor(a.as_ref())? {
+                    Some((b.as_ref(), *op, factor))
                 } else {
-                    None
+                    dist_ref_factor(b.as_ref())?.map(|factor| {
+                        (
+                            a.as_ref(),
+                            match *op {
+                                CmpOp::Lt => CmpOp::Gt,
+                                CmpOp::Le => CmpOp::Ge,
+                                CmpOp::Gt => CmpOp::Lt,
+                                CmpOp::Ge => CmpOp::Le,
+                            },
+                            factor,
+                        )
+                    })
                 };
-                if let Some((other, norm_op)) = oriented
+                if let Some((other, norm_op, factor)) = oriented
                     && let Some(val) = fold_const_checked(other, ctx)?
                     && let Some(num) = number(&val)
                     && num.is_finite()
@@ -1373,11 +1413,11 @@ mod on {
                     if num >= 0.0 {
                         match norm_op {
                             CmpOp::Lt => {
-                                tighten_max(&mut max_metres, num * metres_per_unit, false);
+                                tighten_max(&mut max_metres, num * factor, false);
                                 continue;
                             }
                             CmpOp::Le => {
-                                tighten_max(&mut max_metres, num * metres_per_unit, true);
+                                tighten_max(&mut max_metres, num * factor, true);
                                 continue;
                             }
                             _ => {}
@@ -1524,12 +1564,12 @@ mod on {
         }
         h.field(&(post_filters.len() as u64).to_le_bytes());
         for f in &post_filters {
-            h.field(f.display(ctx).as_bytes());
+            h.field(f.cache_key(ctx).as_bytes());
         }
         h.field(&(rest_order.len() as u64).to_le_bytes());
         for (e, asc) in &rest_order {
             h.field(&[u8::from(*asc)]);
-            h.field(e.display(ctx).as_bytes());
+            h.field(e.cache_key(ctx).as_bytes());
         }
         let mut desc = format!(
             "per-row {} nearest {} to {}{}",

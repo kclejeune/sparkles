@@ -53,11 +53,16 @@ struct Subgrid {
     n_lat: usize,
     /// `(dlon_deg, dlat_deg)` at `(row, col)` (East-positive, North-positive)
     shifts: Vec<(f64, f64)>,
-    /// Precomputed min/max of `shifts` for shifted-coverage inverse search.
-    min_dlon: f64,
-    max_dlon: f64,
-    min_dlat: f64,
-    max_dlat: f64,
+    /// Shifted-space envelope of this subgrid alone (`[min_lon + min_dlon, ...]`).
+    shifted_min_lon: f64,
+    shifted_max_lon: f64,
+    shifted_min_lat: f64,
+    shifted_max_lat: f64,
+    /// Union of shifted-space envelopes across this subgrid and all its descendants.
+    subtree_min_lon: f64,
+    subtree_max_lon: f64,
+    subtree_min_lat: f64,
+    subtree_max_lat: f64,
     children: Vec<usize>,
 }
 
@@ -86,6 +91,10 @@ impl Subgrid {
             min_dlat = min_dlat.min(dlat);
             max_dlat = max_dlat.max(dlat);
         }
+        let shifted_min_lon = min_lon + min_dlon;
+        let shifted_max_lon = max_lon + max_dlon;
+        let shifted_min_lat = min_lat + min_dlat;
+        let shifted_max_lat = max_lat + max_dlat;
         Self {
             name,
             parent,
@@ -98,10 +107,14 @@ impl Subgrid {
             n_lon,
             n_lat,
             shifts,
-            min_dlon,
-            max_dlon,
-            min_dlat,
-            max_dlat,
+            shifted_min_lon,
+            shifted_max_lon,
+            shifted_min_lat,
+            shifted_max_lat,
+            subtree_min_lon: shifted_min_lon,
+            subtree_max_lon: shifted_max_lon,
+            subtree_min_lat: shifted_min_lat,
+            subtree_max_lat: shifted_max_lat,
             children: Vec::new(),
         }
     }
@@ -115,12 +128,20 @@ impl Subgrid {
             && lat <= self.max_lat + EPS
     }
 
-    fn contains_shifted(&self, lon_dst: f64, lat_dst: f64) -> bool {
+    fn contains_shifted_self(&self, lon_dst: f64, lat_dst: f64) -> bool {
         const EPS: f64 = 1e-9;
-        lon_dst >= self.min_lon + self.min_dlon - EPS
-            && lon_dst <= self.max_lon + self.max_dlon + EPS
-            && lat_dst >= self.min_lat + self.min_dlat - EPS
-            && lat_dst <= self.max_lat + self.max_dlat + EPS
+        lon_dst >= self.shifted_min_lon - EPS
+            && lon_dst <= self.shifted_max_lon + EPS
+            && lat_dst >= self.shifted_min_lat - EPS
+            && lat_dst <= self.shifted_max_lat + EPS
+    }
+
+    fn contains_shifted_subtree(&self, lon_dst: f64, lat_dst: f64) -> bool {
+        const EPS: f64 = 1e-9;
+        lon_dst >= self.subtree_min_lon - EPS
+            && lon_dst <= self.subtree_max_lon + EPS
+            && lat_dst >= self.subtree_min_lat - EPS
+            && lat_dst <= self.subtree_max_lat + EPS
     }
 
     /// Bilinear interpolation of `(dlon_deg, dlat_deg)` at `(lon, lat)` inside this
@@ -352,6 +373,35 @@ impl ShiftGrid {
             } else {
                 roots.push(i);
             }
+        }
+        // Propagate shifted coverage envelopes bottom-up so a parent's subtree check
+        // never prunes a descendant whose displacement extends beyond the parent's own.
+        fn propagate_subtree(subgrids: &mut [Subgrid], idx: usize, visiting: &mut [bool]) {
+            if visiting[idx] {
+                return;
+            }
+            visiting[idx] = true;
+            let children = subgrids[idx].children.clone();
+            let mut min_lon = subgrids[idx].shifted_min_lon;
+            let mut max_lon = subgrids[idx].shifted_max_lon;
+            let mut min_lat = subgrids[idx].shifted_min_lat;
+            let mut max_lat = subgrids[idx].shifted_max_lat;
+            for c in children {
+                propagate_subtree(subgrids, c, visiting);
+                min_lon = min_lon.min(subgrids[c].subtree_min_lon);
+                max_lon = max_lon.max(subgrids[c].subtree_max_lon);
+                min_lat = min_lat.min(subgrids[c].subtree_min_lat);
+                max_lat = max_lat.max(subgrids[c].subtree_max_lat);
+            }
+            subgrids[idx].subtree_min_lon = min_lon;
+            subgrids[idx].subtree_max_lon = max_lon;
+            subgrids[idx].subtree_min_lat = min_lat;
+            subgrids[idx].subtree_max_lat = max_lat;
+            visiting[idx] = false;
+        }
+        let mut visiting = vec![false; subgrids.len()];
+        for &r in &roots {
+            propagate_subtree(&mut subgrids, r, &mut visiting);
         }
         let mut h = Fnv::new();
         h.field(b"ntv2");
@@ -658,7 +708,7 @@ impl ShiftGrid {
         ) -> Option<(f64, f64)> {
             let sg = &grid.subgrids[idx];
             let adj_dst = lon_dst + wrap;
-            if !sg.contains_shifted(adj_dst, lat_dst) {
+            if !sg.contains_shifted_subtree(adj_dst, lat_dst) {
                 return None;
             }
             // Prefer more specific child subgrids before their parent.
@@ -666,6 +716,9 @@ impl ShiftGrid {
                 if let Some(hit) = try_subgrid(grid, child, lon_dst, lat_dst, wrap) {
                     return Some(hit);
                 }
+            }
+            if !sg.contains_shifted_self(adj_dst, lat_dst) {
+                return None;
             }
             let mut lon = adj_dst.clamp(sg.min_lon, sg.max_lon);
             let mut lat = lat_dst.clamp(sg.min_lat, sg.max_lat);
@@ -1092,5 +1145,99 @@ pub(crate) mod tests {
         // Far outside shifted coverage must return None.
         assert!(g.inverse(-81.0, 36.0).is_none());
         assert!(g.inverse(-77.0, 36.0).is_none());
+    }
+
+    #[test]
+    fn inverse_grid_shift_reaches_child_extending_beyond_parent_shifted_edge() {
+        // Round-2 #5: parent has west edge -80° with zero shift; child shares -80° with
+        // constant 2" westward shift, so source -79.9999° shifts to -80.0004555...°
+        // outside the parent's own shifted envelope.
+        let mut out = Vec::new();
+        let put_u32 = |out: &mut Vec<u8>, k: &[u8; 8], v: u32| {
+            out.extend_from_slice(k);
+            out.extend_from_slice(&v.to_le_bytes());
+            out.extend_from_slice(&[0u8; 4]);
+        };
+        let put_str = |out: &mut Vec<u8>, k: &[u8; 8], v: &[u8; 8]| {
+            out.extend_from_slice(k);
+            out.extend_from_slice(v);
+        };
+        let put_f64 = |out: &mut Vec<u8>, k: &[u8; 8], v: f64| {
+            out.extend_from_slice(k);
+            out.extend_from_slice(&v.to_le_bytes());
+        };
+        let push_subgrid = |out: &mut Vec<u8>,
+                            name: &[u8; 8],
+                            parent: &[u8; 8],
+                            s_lat_deg: f64,
+                            n_lat_deg: f64,
+                            w_lon_deg: f64,
+                            e_lon_deg: f64,
+                            dlon_w_arcsec: f32| {
+            let s_lat = s_lat_deg * 3600.0;
+            let n_lat_s = n_lat_deg * 3600.0;
+            let e_long = -e_lon_deg * 3600.0;
+            let w_long = -w_lon_deg * 3600.0;
+            put_str(out, b"SUB_NAME", name);
+            put_str(out, b"PARENT  ", parent);
+            put_str(out, b"CREATED ", b"20261203");
+            put_str(out, b"UPDATED ", b"20261203");
+            put_f64(out, b"S_LAT   ", s_lat);
+            put_f64(out, b"N_LAT   ", n_lat_s);
+            put_f64(out, b"E_LONG  ", e_long);
+            put_f64(out, b"W_LONG  ", w_long);
+            put_f64(out, b"LAT_INC ", n_lat_s - s_lat);
+            put_f64(out, b"LONG_INC", w_long - e_long);
+            put_u32(out, b"GS_COUNT", 4);
+            for _ in 0..4 {
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+                out.extend_from_slice(&dlon_w_arcsec.to_le_bytes());
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+        };
+        put_u32(&mut out, b"NUM_OREC", 11);
+        put_u32(&mut out, b"NUM_SREC", 11);
+        put_u32(&mut out, b"NUM_FILE", 2);
+        put_str(&mut out, b"GS_TYPE ", b"SECONDS ");
+        put_str(&mut out, b"VERSION ", b"NTv2.0  ");
+        put_str(&mut out, b"SYSTEM_F", b"NAD27   ");
+        put_str(&mut out, b"SYSTEM_T", b"NAD83   ");
+        put_f64(&mut out, b"MAJOR_F ", 6_378_206.4);
+        put_f64(&mut out, b"MINOR_F ", 6_356_583.8);
+        put_f64(&mut out, b"MAJOR_T ", 6_378_137.0);
+        put_f64(&mut out, b"MINOR_T ", 6_356_752.314);
+        push_subgrid(
+            &mut out,
+            b"PARENT  ",
+            b"NONE    ",
+            35.0,
+            37.0,
+            -80.0,
+            -78.0,
+            0.0,
+        );
+        push_subgrid(
+            &mut out,
+            b"CHILD   ",
+            b"PARENT  ",
+            35.0,
+            36.0,
+            -80.0,
+            -79.0,
+            2.0,
+        );
+
+        let g = ShiftGrid::parse_ntv2(&out).unwrap();
+        let (lon_dst, lat_dst) = g.forward(-79.9999, 35.5).unwrap();
+        assert!(
+            lon_dst < -80.0,
+            "child should shift west of parent edge: {lon_dst}"
+        );
+        let (lon_back, lat_back) = g
+            .inverse(lon_dst, lat_dst)
+            .expect("nested child shifted-edge inverse must succeed");
+        assert!((lon_back - (-79.9999)).abs() < 1e-11, "{lon_back}");
+        assert!((lat_back - 35.5).abs() < 1e-11, "{lat_back}");
     }
 }
