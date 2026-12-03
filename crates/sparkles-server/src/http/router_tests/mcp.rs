@@ -1028,14 +1028,16 @@ async fn a24_disconnect_cancels_the_call() {
             tool(
                 &app,
                 "sparql_query",
-                json!({"query": "SELECT (COUNT(*) AS ?n) WHERE { ?a ex:v ?x . ?b ex:v ?y . ?c ex:v ?z }", "timeoutSeconds": 30}),
+                json!({"query": "SELECT ?a ?b WHERE { ?a ex:v ?x . ?b ex:v ?y . FILTER(SHA256(STR(?x + ?y)) = \"none\") }", "timeoutSeconds": 30}),
                 &[],
             )
             .await
         })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!slow.is_finished(), "the query is running");
+    if slow.is_finished() {
+        panic!("the query is running, got: {:?}", slow.await);
+    }
     slow.abort();
     let t = std::time::Instant::now();
     let r = tool(&app, "sparql_query", json!({"query": "ASK {}"}), &[]).await;
