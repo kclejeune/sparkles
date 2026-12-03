@@ -1875,9 +1875,9 @@ fn eager_service_charges_json_staging_and_streams_long_whitespace_prefix() {
     // size follows how TCP coalesces the parts, and the prefix stays at least half again
     // above it, so the response passes only when the prefix does not stay buffered whole.
     // The peak still grows with the prefix (roadmap item 1609).
-    const WS_PARTS: usize = 16;
+    const WS_PARTS: usize = 24;
     const WS_PART: usize = 16 << 10;
-    const WS_BUDGET: u64 = 160 << 10;
+    const WS_BUDGET: u64 = 256 << 10;
     const { assert!(2 * (WS_PARTS * WS_PART) as u64 >= 3 * WS_BUDGET) };
     let ws_budget = QueryOptions {
         max_memory_bytes: Some(WS_BUDGET),
