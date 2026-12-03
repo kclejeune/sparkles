@@ -152,11 +152,13 @@ codegen-units = 1
 # Full debug info made each test binary about 1.3 GB, so linking and writing the 130-odd
 # test binaries dominated `cargo test`. Line tables keep file and line numbers in
 # backtraces and panics. For a debugger session that needs variables, build with
-# CARGO_PROFILE_DEV_DEBUG=true. Basic optimization (opt-level = 1) speeds up compute-heavy
-# OWL, SPARQL and reasoner test suites by ~4-5x and shrinks the nextest archive by ~35%
-# while keeping debug assertions and overflow checks enabled.
+# CARGO_PROFILE_DEV_DEBUG=true. Keep the default dev profile at opt-level = 0 so
+# `sparkles-server`, `sparkles`, `sparkles-fmt`, `sparkles-backup` and the other non-engine
+# crates — along with their `--test` harness executables (which mbx does not cache across
+# pushes) — compile quickly without per-push LLVM optimization overhead, while debug
+# assertions and overflow checks remain enabled.
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
 debug-assertions = true
 overflow-checks = true
@@ -165,13 +167,39 @@ overflow-checks = true
 opt-level = 2
 debug = false
 
-# A debug test build compiles `sparkles_server` twice (once for the ordinary library linked
-# by the thin `sparkles` binary and once for its `cfg(test)` unit-test harness). Compiling
-# both at opt-level = 1 adds ~12 minutes on 4 cores and pushes CI's Build tests step past
-# its 38-minute limit. Keep sparkles-server at opt-level = 0 while all other workspace
-# crates (including sparkles-core, sparkles-owl and sparkles-reasoner) build at opt-level = 1.
-[profile.dev.package.sparkles-server]
-opt-level = 0
+# Hot engine crates stay at opt-level = 1 so compute-heavy OWL, SPARQL, SHACL, ShEx and
+# reasoner tests run ~4-6x faster. Their `.rlib` artifacts are cached by mbx across pushes;
+# note that Cargo's per-package override applies to all targets of these crates, while every
+# other workspace crate and its test binaries stay at `[profile.dev]` (`opt-level = 0`).
+[profile.dev.package.sparkles-core]
+opt-level = 1
+
+[profile.dev.package.sparkles-owl]
+opt-level = 1
+
+[profile.dev.package.sparkles-reasoner]
+opt-level = 1
+
+[profile.dev.package.sparkles-shacl]
+opt-level = 1
+
+[profile.dev.package.sparkles-shex]
+opt-level = 1
+
+[profile.dev.package.sparkles-incremental]
+opt-level = 1
+
+[profile.dev.package.sparkles-graph]
+opt-level = 1
+
+[profile.dev.package.sparkles-text]
+opt-level = 1
+
+[profile.dev.package.sparkles-geometry]
+opt-level = 1
+
+[profile.dev.package.sparkles-ontology]
+opt-level = 1
 
 # The formatter's browser build (scripts/build-fmt-wasm.sh, nix/fmt-wasm.nix) is built for
 # size: opt-level "z", one codegen unit, fat LTO, no debug info, symbols stripped.

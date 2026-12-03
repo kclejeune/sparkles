@@ -286,19 +286,24 @@ failure. `.config/nextest.toml` holds these settings. Debug builds keep line tab
 so backtraces have file and line numbers but a debugger cannot show variables. Set
 `CARGO_PROFILE_DEV_DEBUG=true` for full debug information.
 
-Workspace crates use optimization level 1 in development and inherited test profiles,
-with `sparkles-server` kept at optimization level 0 because its ordinary library and
-`cfg(test)` unit-test harness still compile separately. Line tables, debug assertions and
-overflow checks remain enabled. Basic optimization speeds up compute-heavy OWL, SPARQL
-and reasoner tests and shrinks the nextest archive while keeping complete test profiles,
-seeds, samples and proof checks within the ten-minute case limit. [Item 190](ROADMAP.md)
-tracks the remaining reasoning development-build and runtime costs.
+The default development and inherited test profile uses optimization level 0 so
+`sparkles-server`, `sparkles`, `sparkles-fmt`, `sparkles-backup` and the other
+non-engine crates compile their libraries and test harnesses without optimization
+overhead. Ten compute-heavy engine crates (`sparkles-core`, `sparkles-owl`,
+`sparkles-reasoner`, `sparkles-shacl`, `sparkles-shex`, `sparkles-incremental`,
+`sparkles-graph`, `sparkles-text`, `sparkles-geometry` and `sparkles-ontology`)
+override `profile.dev` to optimization level 1, so their cached library artifacts keep
+OWL, SPARQL, SHACL, ShEx and reasoner tests fast. Line tables, debug assertions and
+overflow checks remain enabled, and complete test profiles, seeds, samples and proof
+checks stay within the ten-minute case limit. [Item 190](ROADMAP.md) tracks the
+remaining reasoning development-build and runtime costs.
 
-For debugging workspace crates with unoptimized code and full variable information (while
-non-workspace dependencies remain at optimization level 2 without debug info), run:
+For debugging an engine crate with unoptimized code and full variable information while
+non-workspace dependencies remain at optimization level 2 without debug info, override
+that package's optimization level on the command line:
 
 ```sh
-CARGO_PROFILE_DEV_DEBUG=true mbx test -p sparkles-reasoner --config 'profile.dev.opt-level=0'
+CARGO_PROFILE_DEV_DEBUG=true mbx test -p sparkles-reasoner --config 'profile.dev.package.sparkles-reasoner.opt-level=0'
 ```
 
 The server crate keeps its implementation in the `sparkles_server` library at `src/lib.rs`,
@@ -1350,7 +1355,7 @@ manual **compatibility-features** input.
 | Clippy | Clippy with warnings as errors on the workspace, on the formatter's wasm32 build and on the three binding crates with and without their default features. |
 | Build tests | The job builds the server's unit tests alone, then `mbx nextest archive` builds every other test binary once and uploads three artifacts. These are the whole archive, a small archive of the binaries in `HEAVY_1` and `HEAVY_2`, and the debug server binary. `scripts/ci-free-disk.sh` removes unused preinstalled toolchains from GitHub's runner when it has less than 60 GiB free and reports the least free disk the job reached. |
 | Doctests | The workspace's doctests, which nextest does not run. They build in parallel with the test archive, so the test jobs do not wait for them. |
-| Test | Two heavy shards run the binaries with the slowest tests from the small archive. The `timing` shard runs the `timing` group of `.config/nextest.toml`, which needs a machine to itself. Eight more shards split the other tests by count, and the `SPARKLES_TEST_SLICES` variable changes how many. |
+| Test | Two heavy shards run the binaries with the slowest tests from the small archive. The `timing` shard runs the `timing` group of `.config/nextest.toml`, which needs a machine to itself. Six more shards split the other tests by count, and the `SPARKLES_TEST_SLICES` variable changes how many. |
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
 | Features | A manual run with **compatibility-features** checked runs six jobs through `scripts/test-features.sh`, with the default features off and one feature set each. They build apart from the archive and restore the test build's cache. |
 
@@ -1431,7 +1436,7 @@ Short jobs such as Changes, Jena clients and the installed server smoke tests al
 GitHub's runners, as do arm64, macOS and every publishing job. The workflows treat each
 value as an opaque label, so any provider that registers runners for the repository works.
 `SPARKLES_TEST_SLICES` sets how many shards split the tests outside the heavy and timing
-shards, from 1 to 16, and defaults to 4.
+shards, from 1 to 16, and defaults to 6.
 
 The test binaries find the server binary, the UI and their fixtures by paths fixed when
 they compile. When the build and a test shard run on runners with different checkout

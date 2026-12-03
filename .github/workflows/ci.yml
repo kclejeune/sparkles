@@ -117,11 +117,11 @@ jobs:
       shards: ${{ steps.shards.outputs.shards }}
     steps:
       # The two heavy shards, the timing shard and SPARKLES_TEST_SLICES shards (default
-      # eight) that split the other tests by count.
+      # six) that split the other tests by count.
       - name: Test shards
         id: shards
         env:
-          SLICES: ${{ vars.SPARKLES_TEST_SLICES || '8' }}
+          SLICES: ${{ vars.SPARKLES_TEST_SLICES || '6' }}
         run: |
           case "$SLICES" in
             [1-9] | 1[0-6]) ;;
