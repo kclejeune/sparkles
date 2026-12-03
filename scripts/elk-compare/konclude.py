@@ -78,11 +78,21 @@ def expand(term, prefixes):
     return prefixes[p] + m.group(3)
 
 
+def _join_owx_iri(base, raw):
+    if not base:
+        return raw
+    joined = urljoin(base, raw)
+    # Python <= 3.12 urljoin drops an explicit empty fragment ('#'), which is
+    # significant in RDF/OWL namespace IRIs such as http://example.org/ore#.
+    if raw.endswith("#") and not joined.endswith("#"):
+        joined += "#"
+    return joined
+
+
 def _resolve_owx_iri(el, prefixes, el_bases, fallback_base):
     eff_base = el_bases.get(id(el), fallback_base)
     if "IRI" in el.attrib:
-        raw = el.attrib["IRI"]
-        return urljoin(eff_base, raw) if eff_base else raw
+        return _join_owx_iri(eff_base, el.attrib["IRI"])
     if "abbreviatedIRI" in el.attrib:
         abbr = el.attrib["abbreviatedIRI"]
         if ":" not in abbr:
@@ -130,7 +140,7 @@ def read_owx(path):
             parent_base = base_stack[-1]
             raw_base = el.attrib.get(XML_BASE)
             eff_base = (
-                (urljoin(parent_base, raw_base) if parent_base else raw_base)
+                _join_owx_iri(parent_base, raw_base)
                 if raw_base is not None
                 else parent_base
             )
@@ -143,7 +153,7 @@ def read_owx(path):
             if raw_iri is None:
                 raise ValueError(f"OWL/XML Prefix element missing IRI attribute: {el.attrib!r}")
             eff_base = el_bases.get(id(el), base_stack[-1])
-            prefixes[el.attrib.get("name", "")] = urljoin(eff_base, raw_iri) if eff_base else raw_iri
+            prefixes[el.attrib.get("name", "")] = _join_owx_iri(eff_base, raw_iri)
             _clear_owx_el(el, el_bases)
         elif tag == "Declaration":
             for c in el:
@@ -242,7 +252,7 @@ def read_realization_owx(path):
             parent_base = base_stack[-1]
             raw_base = el.attrib.get(XML_BASE)
             eff_base = (
-                (urljoin(parent_base, raw_base) if parent_base else raw_base)
+                _join_owx_iri(parent_base, raw_base)
                 if raw_base is not None
                 else parent_base
             )
@@ -255,7 +265,7 @@ def read_realization_owx(path):
             if raw_iri is None:
                 raise ValueError(f"OWL/XML Prefix element missing IRI attribute: {el.attrib!r}")
             eff_base = el_bases.get(id(el), base_stack[-1])
-            prefixes[el.attrib.get("name", "")] = urljoin(eff_base, raw_iri) if eff_base else raw_iri
+            prefixes[el.attrib.get("name", "")] = _join_owx_iri(eff_base, raw_iri)
             _clear_owx_el(el, el_bases)
         elif tag == "Declaration":
             for c in el:
