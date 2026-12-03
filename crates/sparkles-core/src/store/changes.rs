@@ -258,7 +258,11 @@ impl Store {
         Self::check_change_feed_triple_admission(o)?;
         // Bound the upper commit BEFORE checking family evidence admission so raw log
         // reads remain bounded to commits <= `head.seq` if Evidence enables concurrently.
-        let head = self.head_commit();
+        let head = self.head_commit_until(&crate::guard::WriteOptions {
+            cancel: o.cancel.clone(),
+            deadline: o.deadline,
+            ..Default::default()
+        })?;
         self.check_change_feed_evidence_admission(o)?;
         if after > head.seq {
             return Err(Error::NotFound(format!(

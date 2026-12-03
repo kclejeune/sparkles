@@ -1171,7 +1171,12 @@ impl Store {
         o: &DiffOptions,
         admission: Option<DiffAdmission<'_>>,
     ) -> Result<Diff> {
-        let head = self.head_commit();
+        let head = self.head_commit_until(&crate::guard::WriteOptions {
+            cancel: o.cancel.clone(),
+            cancellation: o.cancellation.clone(),
+            deadline: o.deadline,
+            ..Default::default()
+        })?;
         let rf = self.resolve_with(from, head)?;
         let rt = self.resolve_with(to, head)?;
         let (a, b) = (rf.commit.seq, rt.commit.seq);

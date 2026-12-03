@@ -2658,6 +2658,182 @@ impl PreparedView {
         crate::store::BoundReadSource::prepared(self.clone())
     }
 
+    /// Order-independent streaming multiset fingerprint of all caller-visible quads in
+    /// `target`, pinned to this prepared view's snapshot and checking cancellation and
+    /// deadline on every chunk and batch.
+    pub fn fingerprint_graph(&self, target: &oxrdf::GraphName) -> Result<u64> {
+        use crate::id::Id;
+        use crate::index::Perm;
+        use crate::store::Chunk;
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let (snap, access, prep) = self.query_input();
+        prep.check()?;
+        let empty = || {
+            let mut h = DefaultHasher::new();
+            (0u64, 0u64, 0u64).hash(&mut h);
+            h.finish()
+        };
+        let gid = match target {
+            oxrdf::GraphName::DefaultGraph => {
+                if !access.readable(None) {
+                    return Ok(empty());
+                }
+                Id::DEFAULT_GRAPH
+            }
+            oxrdf::GraphName::NamedNode(n) => {
+                if !access.readable(Some(&oxrdf::Term::NamedNode(n.clone()))) {
+                    return Ok(empty());
+                }
+                let Some(id) = snap.lookup_iri(n.as_str()) else {
+                    return Ok(empty());
+                };
+                id
+            }
+            oxrdf::GraphName::BlankNode(_) => return Ok(empty()),
+        };
+
+        let mut count: u64 = 0;
+        let mut xor_acc: u64 = 0;
+        let mut sum_acc: u64 = 0;
+        let mut seen: u64 = 0;
+        let mut hash_key = |k: &crate::index::Key| -> Result<()> {
+            seen = seen.wrapping_add(1);
+            if seen.is_multiple_of(256) {
+                prep.check()?;
+            }
+            let quad = Perm::Gspo.to_quad(k);
+            let mut h = DefaultHasher::new();
+            for id in [quad[3], quad[0], quad[1], quad[2]] {
+                if id == Id::DEFAULT_GRAPH {
+                    0u8.hash(&mut h);
+                } else if let Some(bytes) = snap.key(id) {
+                    1u8.hash(&mut h);
+                    bytes.as_ref().hash(&mut h);
+                } else {
+                    2u8.hash(&mut h);
+                    id.0.hash(&mut h);
+                }
+            }
+            let rh = h.finish();
+            count = count.wrapping_add(1);
+            xor_acc ^= rh;
+            sum_acc = sum_acc.wrapping_add(rh.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            Ok(())
+        };
+        snap.scan_checked(
+            Perm::Gspo,
+            &[gid.0],
+            || prep.check(),
+            |chunk| {
+                match chunk {
+                    Chunk::Block(blk, start, end) => {
+                        for i in start..end {
+                            hash_key(&blk.key(i))?;
+                        }
+                    }
+                    Chunk::Row(k) => hash_key(&k)?,
+                }
+                Ok(true)
+            },
+        )?;
+        let mut out = DefaultHasher::new();
+        (count, xor_acc, sum_acc).hash(&mut out);
+        Ok(out.finish())
+    }
+
+    /// Order-independent streaming multiset fingerprint of all caller-visible quads
+    /// mentioning `entity` in subject, predicate, or object position, pinned to this
+    /// prepared view's snapshot and checking cancellation and deadline on every batch.
+    pub fn fingerprint_entity(&self, entity: &oxrdf::NamedNode) -> Result<u64> {
+        use crate::id::Id;
+        use crate::index::Perm;
+        use crate::store::Chunk;
+        use rustc_hash::FxHashMap;
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let (snap, access, prep) = self.query_input();
+        prep.check()?;
+        let empty = || {
+            let mut h = DefaultHasher::new();
+            (0u64, 0u64, 0u64).hash(&mut h);
+            h.finish()
+        };
+        let Some(eid) = snap.lookup_iri(entity.as_str()) else {
+            return Ok(empty());
+        };
+        let mut graph_ok: FxHashMap<Id, bool> = FxHashMap::default();
+        let mut count: u64 = 0;
+        let mut xor_acc: u64 = 0;
+        let mut sum_acc: u64 = 0;
+        let mut seen: u64 = 0;
+        let perms = [Perm::Spo, Perm::Pso, Perm::Osp];
+        for perm in perms {
+            prep.check()?;
+            let mut visit = |k: &crate::index::Key| -> Result<()> {
+                seen = seen.wrapping_add(1);
+                if seen.is_multiple_of(256) {
+                    prep.check()?;
+                }
+                let quad = perm.to_quad(k);
+                match perm {
+                    Perm::Pso if quad[0] == eid => return Ok(()),
+                    Perm::Osp if quad[0] == eid || quad[1] == eid => return Ok(()),
+                    _ => {}
+                }
+                let gid = quad[3];
+                let ok = *graph_ok.entry(gid).or_insert_with(|| {
+                    if gid == Id::DEFAULT_GRAPH {
+                        access.readable(None)
+                    } else {
+                        snap.term(gid).is_some_and(|t| access.readable(Some(&t)))
+                    }
+                });
+                if !ok {
+                    return Ok(());
+                }
+                let mut h = DefaultHasher::new();
+                for id in [quad[3], quad[0], quad[1], quad[2]] {
+                    if id == Id::DEFAULT_GRAPH {
+                        0u8.hash(&mut h);
+                    } else if let Some(bytes) = snap.key(id) {
+                        1u8.hash(&mut h);
+                        bytes.as_ref().hash(&mut h);
+                    } else {
+                        2u8.hash(&mut h);
+                        id.0.hash(&mut h);
+                    }
+                }
+                let rh = h.finish();
+                count = count.wrapping_add(1);
+                xor_acc ^= rh;
+                sum_acc = sum_acc.wrapping_add(rh.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                Ok(())
+            };
+            snap.scan_checked(
+                perm,
+                &[eid.0],
+                || prep.check(),
+                |chunk| {
+                    match chunk {
+                        Chunk::Block(blk, start, end) => {
+                            for i in start..end {
+                                visit(&blk.key(i))?;
+                            }
+                        }
+                        Chunk::Row(k) => visit(&k)?,
+                    }
+                    Ok(true)
+                },
+            )?;
+        }
+        let mut out = DefaultHasher::new();
+        (count, xor_acc, sum_acc).hash(&mut out);
+        Ok(out.finish())
+    }
+
     pub(crate) fn query_input(&self) -> (&Arc<Snapshot>, &Arc<GraphAccess>, &Preparation) {
         (
             &self.inner.snapshot,

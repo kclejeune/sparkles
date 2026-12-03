@@ -18,13 +18,12 @@
 use super::context::{
     Kind, caller_reads_graph, parse_entity_target, parse_graph_target, parse_uri,
 };
-use super::{Call, McpServer, Outcome};
+use super::{Call, McpServer};
 use crate::auth::{Endpoint, Principal};
-use serde_json::{Map, Value};
-use sparkles::history::At;
+use sparkles::history::{At, HistoryOptions};
 use sparkles::store::{ChangesOptions, DiffOptions};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -114,94 +113,71 @@ fn hash<T: Hash>(t: &T) -> u64 {
 struct DataCursor {
     instance: usize,
     commit: u64,
-    extra: u64,
+    /// For Graph/Entity: exact visible multiset fingerprint pinned to `commit` (`None`
+    /// only when unavailable, never a fake `0` or stale baseline).
+    /// For QueryResults: stored query version.
+    extra: Option<u64>,
     revision: u64,
     state: u64,
 }
 
-/// Strip per-call volatile metadata and canonicalize unordered collections before hashing
-/// a stored-query result snapshot (P1-4).
-fn canonicalize_json(v: &mut Value, sort_unordered: bool) {
-    if let Value::Object(map) = v {
-        map.remove("elapsedMs");
-        map.remove("commit");
-        if sort_unordered {
-            if let Some(Value::Array(rows)) = map.get_mut("rows") {
-                sort_json_array(rows);
-            }
-            if let Some(Value::Array(triples)) = map.get_mut("triples") {
-                sort_json_array(triples);
-            }
-            if let Some(Value::Object(results)) = map.get_mut("results")
-                && let Some(Value::Array(bindings)) = results.get_mut("bindings")
-            {
-                sort_json_array(bindings);
-            }
-        }
+/// Outcome of comparing caller-visible changes between two commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisibilityDiff {
+    /// Confirmed zero caller-visible changes in `(from, to]`.
+    Unchanged,
+    /// Confirmed at least one caller-visible change in `(from, to]`.
+    Changed,
+    /// Commit history between `from` and `to` is no longer retained (or entity diff
+    /// exceeded its bounded quad cap); callers must fall back to pinned snapshot evaluation.
+    HistoryUnavailable,
+    /// Transient comparison failure (cancelled, deadline exceeded, writer busy, or I/O).
+    Failed,
+}
+
+/// Outcome of polling one subscribed resource URI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourcePoll {
+    /// Resource is readable with the computed state hash.
+    State(u64),
+    /// Resource is unreadable, unknown, or ineligible for this caller.
+    Unavailable,
+    /// Transient failure (cancelled, deadline exceeded, or evaluation failure): preserve
+    /// the previous good state and cursor without emitting a notification.
+    TransientError,
+}
+
+#[cfg(test)]
+pub(crate) type WatchHeadCaptureHook = Box<dyn Fn(&str, u64) + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) static AFTER_WATCH_HEAD_CAPTURE: parking_lot::Mutex<Option<WatchHeadCaptureHook>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) static FAIL_NEXT_WATCH_QUERY: AtomicBool = AtomicBool::new(false);
+
+fn cancelled_or_expired(deadline: Instant, cancel: &Arc<AtomicBool>) -> bool {
+    cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
+}
+
+fn head_commit_bounded(
+    store: &sparkles::store::Store,
+    deadline: Instant,
+    cancel: &Arc<AtomicBool>,
+) -> Option<u64> {
+    if cancelled_or_expired(deadline, cancel) {
+        return None;
     }
-}
-
-fn sort_json_array(items: &mut [Value]) {
-    items.sort_by_cached_key(canonical_json_string);
-}
-
-fn canonical_json_string(v: &Value) -> String {
-    match v {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let mut out = String::from("{");
-            for (i, k) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(k).unwrap_or_default());
-                out.push(':');
-                out.push_str(&canonical_json_string(&map[k]));
-            }
-            out.push('}');
-            out
-        }
-        Value::Array(arr) => {
-            let mut out = String::from("[");
-            for (i, item) in arr.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&canonical_json_string(item));
-            }
-            out.push(']');
-            out
-        }
-        other => other.to_string(),
-    }
-}
-
-fn canonical_query_payload(outcome: Outcome, sort_unordered: bool) -> String {
-    let normalize_text = |raw: String| -> String {
-        if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
-            canonicalize_json(&mut v, sort_unordered);
-            return canonical_json_string(&v);
-        }
-        let mut lines: Vec<&str> = raw.lines().filter(|l| !l.starts_with('#')).collect();
-        if sort_unordered {
-            lines.sort_unstable();
-        }
-        lines.join("\n")
+    let wo = sparkles::guard::WriteOptions {
+        cancel: Some(cancel.clone()),
+        deadline: Some(deadline),
+        ..Default::default()
     };
-    match outcome {
-        Outcome::Structured(mut v) => {
-            canonicalize_json(&mut v, sort_unordered);
-            canonical_json_string(&v)
-        }
-        Outcome::Text(t) => normalize_text(t),
-        Outcome::Retained(r) => normalize_text(r.as_str().to_string()),
-    }
+    store.head_commit_until(&wo).ok().map(|c| c.seq)
 }
 
 /// Check whether ANY caller-visible quad on `ds` changed between commits `from` and `to`.
-/// Returns `Some(false)` when guaranteed zero caller-visible changes occurred, `Some(true)`
-/// when at least one visible change occurred, or `None` when history could not be compared.
 fn caller_visible_dataset_changed(
     ds: &crate::state::Dataset,
     p: &Principal,
@@ -209,9 +185,9 @@ fn caller_visible_dataset_changed(
     to: u64,
     deadline: Instant,
     cancel: &Arc<AtomicBool>,
-) -> Option<bool> {
-    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-        return None;
+) -> VisibilityDiff {
+    if cancelled_or_expired(deadline, cancel) {
+        return VisibilityDiff::Failed;
     }
     let graphs = p.view(&ds.name, Endpoint::Query);
     let c_opts = ChangesOptions {
@@ -221,11 +197,24 @@ fn caller_visible_dataset_changed(
         deadline: Some(deadline),
         cancel: Some(cancel.clone()),
     };
-    if let Ok(page) = ds.store.changes(from, &c_opts)
-        && page.commits.last().map_or(from, |cc| cc.commit.seq) == to
-        && page.commits.iter().all(|cc| cc.complete())
-    {
-        return Some(page.commits.iter().any(|cc| cc.added > 0 || cc.removed > 0));
+    match ds.store.changes(from, &c_opts) {
+        Ok(page)
+            if page.commits.last().map_or(from, |cc| cc.commit.seq) == to
+                && page.commits.iter().all(|cc| cc.complete()) =>
+        {
+            return if page.commits.iter().any(|cc| cc.added > 0 || cc.removed > 0) {
+                VisibilityDiff::Changed
+            } else {
+                VisibilityDiff::Unchanged
+            };
+        }
+        Err(sparkles::Error::Cancelled | sparkles::Error::Timeout) => {
+            return VisibilityDiff::Failed;
+        }
+        _ => {}
+    }
+    if cancelled_or_expired(deadline, cancel) {
+        return VisibilityDiff::Failed;
     }
     // Exact caller-visible diff fallback (handles evidence visibility and state-dependent
     // triple protections where raw `changes()` is refused).
@@ -239,14 +228,15 @@ fn caller_visible_dataset_changed(
         terms: None,
     };
     match ds.store.diff(&At::Commit(from), &At::Commit(to), &d_opts) {
-        Ok(d) => Some(d.added > 0 || d.removed > 0),
-        Err(sparkles::Error::BudgetExceeded(_)) => Some(true),
-        Err(_) => None,
+        Ok(d) if d.added > 0 || d.removed > 0 => VisibilityDiff::Changed,
+        Ok(_) => VisibilityDiff::Unchanged,
+        Err(sparkles::Error::BudgetExceeded(_)) => VisibilityDiff::Changed,
+        Err(sparkles::Error::HistoryGone(_)) => VisibilityDiff::HistoryUnavailable,
+        Err(_) => VisibilityDiff::Failed,
     }
 }
 
 /// Check whether `target` graph had any caller-visible change between `from` and `to`.
-/// Returns `None` only when history is unretained or cancelled.
 fn caller_visible_graph_changed(
     ds: &crate::state::Dataset,
     p: &Principal,
@@ -255,9 +245,9 @@ fn caller_visible_graph_changed(
     to: u64,
     deadline: Instant,
     cancel: &Arc<AtomicBool>,
-) -> Option<bool> {
-    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-        return None;
+) -> VisibilityDiff {
+    if cancelled_or_expired(deadline, cancel) {
+        return VisibilityDiff::Failed;
     }
     let graphs = p.view(&ds.name, Endpoint::Query);
     let c_opts = ChangesOptions {
@@ -267,15 +257,28 @@ fn caller_visible_graph_changed(
         deadline: Some(deadline),
         cancel: Some(cancel.clone()),
     };
-    if let Ok(page) = ds.store.changes(from, &c_opts)
-        && page.commits.last().map_or(from, |cc| cc.commit.seq) == to
-        && page.commits.iter().all(|cc| cc.complete())
-    {
-        return Some(
-            page.commits
+    match ds.store.changes(from, &c_opts) {
+        Ok(page)
+            if page.commits.last().map_or(from, |cc| cc.commit.seq) == to
+                && page.commits.iter().all(|cc| cc.complete()) =>
+        {
+            return if page
+                .commits
                 .iter()
-                .any(|cc| cc.iter().any(|(_, q)| q.graph_name == *target)),
-        );
+                .any(|cc| cc.iter().any(|(_, q)| q.graph_name == *target))
+            {
+                VisibilityDiff::Changed
+            } else {
+                VisibilityDiff::Unchanged
+            };
+        }
+        Err(sparkles::Error::Cancelled | sparkles::Error::Timeout) => {
+            return VisibilityDiff::Failed;
+        }
+        _ => {}
+    }
+    if cancelled_or_expired(deadline, cancel) {
+        return VisibilityDiff::Failed;
     }
     // Exact bounded caller-visible diff for `target` (handles evidence visibility and
     // state-dependent triple protections without sample truncation).
@@ -289,9 +292,11 @@ fn caller_visible_graph_changed(
         terms: None,
     };
     match ds.store.diff(&At::Commit(from), &At::Commit(to), &d_opts) {
-        Ok(d) => Some(d.added > 0 || d.removed > 0),
-        Err(sparkles::Error::BudgetExceeded(_)) => Some(true),
-        Err(_) => None,
+        Ok(d) if d.added > 0 || d.removed > 0 => VisibilityDiff::Changed,
+        Ok(_) => VisibilityDiff::Unchanged,
+        Err(sparkles::Error::BudgetExceeded(_)) => VisibilityDiff::Changed,
+        Err(sparkles::Error::HistoryGone(_)) => VisibilityDiff::HistoryUnavailable,
+        Err(_) => VisibilityDiff::Failed,
     }
 }
 
@@ -311,9 +316,9 @@ fn caller_visible_entity_changed(
     to: u64,
     deadline: Instant,
     cancel: &Arc<AtomicBool>,
-) -> Option<bool> {
-    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-        return None;
+) -> VisibilityDiff {
+    if cancelled_or_expired(deadline, cancel) {
+        return VisibilityDiff::Failed;
     }
     let graphs = p.view(&ds.name, Endpoint::Query);
     let c_opts = ChangesOptions {
@@ -323,15 +328,28 @@ fn caller_visible_entity_changed(
         deadline: Some(deadline),
         cancel: Some(cancel.clone()),
     };
-    if let Ok(page) = ds.store.changes(from, &c_opts)
-        && page.commits.last().map_or(from, |cc| cc.commit.seq) == to
-        && page.commits.iter().all(|cc| cc.complete())
-    {
-        return Some(
-            page.commits
+    match ds.store.changes(from, &c_opts) {
+        Ok(page)
+            if page.commits.last().map_or(from, |cc| cc.commit.seq) == to
+                && page.commits.iter().all(|cc| cc.complete()) =>
+        {
+            return if page
+                .commits
                 .iter()
-                .any(|cc| cc.iter().any(|(_, q)| quad_mentions_entity(&q, entity))),
-        );
+                .any(|cc| cc.iter().any(|(_, q)| quad_mentions_entity(&q, entity)))
+            {
+                VisibilityDiff::Changed
+            } else {
+                VisibilityDiff::Unchanged
+            };
+        }
+        Err(sparkles::Error::Cancelled | sparkles::Error::Timeout) => {
+            return VisibilityDiff::Failed;
+        }
+        _ => {}
+    }
+    if cancelled_or_expired(deadline, cancel) {
+        return VisibilityDiff::Failed;
     }
     // Exact bounded caller-visible diff across all graphs (handles evidence visibility
     // and state-dependent triple protections, including predicate matches).
@@ -345,31 +363,248 @@ fn caller_visible_entity_changed(
         terms: None,
     };
     match ds.store.diff(&At::Commit(from), &At::Commit(to), &d_opts) {
-        Ok(d) => Some(d.iter().any(|(_, q)| quad_mentions_entity(&q, entity))),
-        Err(_) => None,
+        Ok(d) if d.iter().any(|(_, q)| quad_mentions_entity(&q, entity)) => VisibilityDiff::Changed,
+        Ok(_) => VisibilityDiff::Unchanged,
+        Err(sparkles::Error::HistoryGone(_) | sparkles::Error::BudgetExceeded(_)) => {
+            VisibilityDiff::HistoryUnavailable
+        }
+        Err(_) => VisibilityDiff::Failed,
     }
 }
 
 impl McpServer {
-    /// The tools `p` may call, with the versions of the stored queries behind them.
-    fn tools_state(&self, p: &Principal) -> u64 {
+    /// The tools `p` may call, with the versions of the stored queries behind them,
+    /// honoring cancellation and deadline controls.
+    fn tools_state(
+        &self,
+        p: &Principal,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<u64> {
+        if cancelled_or_expired(deadline, cancel) {
+            return None;
+        }
         let fixed: Vec<&str> = self.tools_for(p).iter().map(|t| t.name).collect();
-        let stored: Vec<(String, u64)> = self
-            .stored_tools(p)
-            .into_iter()
-            .map(|t| (t.name, t.stored.version.version))
-            .collect();
-        hash(&(fixed, stored))
+        if cancelled_or_expired(deadline, cancel) {
+            return None;
+        }
+        let mut stored = Vec::new();
+        for t in self.stored_tools(p) {
+            if cancelled_or_expired(deadline, cancel) {
+                return None;
+            }
+            stored.push((t.name, t.stored.version.version));
+        }
+        Some(hash(&(fixed, stored)))
     }
 
-    /// The resources `p` may read.
-    fn resources_state(&self, p: &Principal) -> u64 {
-        let names: Vec<String> = self.visible(p).iter().map(|d| d.name.clone()).collect();
-        hash(&names)
+    /// The resources `p` may read, honoring cancellation and deadline controls.
+    fn resources_state(
+        &self,
+        p: &Principal,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<u64> {
+        if cancelled_or_expired(deadline, cancel) {
+            return None;
+        }
+        let mut names = Vec::new();
+        for d in self.visible(p) {
+            if cancelled_or_expired(deadline, cancel) {
+                return None;
+            }
+            names.push(d.name.clone());
+        }
+        Some(hash(&names))
     }
 
-    /// Evaluate the state of resource `uri` for `p` (`None`: not readable by `p`),
-    /// updating `cursor` for data-change resources so unchanged commits cost O(1).
+    /// Prepare a caller-scoped read-only view pinned to exact `commit` under the
+    /// watcher's deadline, cancellation, and memory controls.
+    fn prepare_watch_view_at(
+        &self,
+        ds: &crate::state::Dataset,
+        p: &Principal,
+        commit: u64,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<sparkles::access::PreparedView> {
+        if cancelled_or_expired(deadline, cancel) {
+            return None;
+        }
+        let hopts = HistoryOptions {
+            cancel: Some(cancel.clone()),
+            deadline: Some(deadline),
+        };
+        let (snap, _) = ds.store.snapshot_at(&At::Commit(commit), &hopts).ok()?;
+        let mut call = Call {
+            arrived: Instant::now(),
+            cancel: cancel.clone(),
+            request_id: "watch-view".into(),
+            principal: p.clone(),
+            headers: None,
+            held: None,
+            grant: None,
+            preparation: None,
+            stored_writes: None,
+        };
+        self.prepare_call(&mut call).ok()?;
+        let prep = call.preparation.as_ref()?;
+        let opts = sparkles::sparql::QueryOptions {
+            max_memory_bytes: self.cfg().query_memory_bytes,
+            pool: self.state.catalog.pool().cloned(),
+            cancel: Some(cancel.clone()),
+            deadline: Some(deadline),
+            ..Default::default()
+        };
+        let controlled = prep.checked_for_query(&opts).ok()?;
+        let all = sparkles::access::GraphAccess::all();
+        let policy = p.view(&ds.name, Endpoint::Query);
+        let access = policy.as_deref().unwrap_or(&all);
+        access.masked_controlled_read_only(&snap, &controlled).ok()
+    }
+
+    /// Controlled, streaming hash of an eligible stored query pinned to `commit`.
+    /// Never truncates unordered results at MCP page limits, never calls `rows()`, and
+    /// checks cancellation and deadline on every decoded chunk (r2 P2.2 & P2.3).
+    fn stored_query_fingerprint_at(
+        &self,
+        ds: &crate::state::Dataset,
+        p: &Principal,
+        tool: &super::stored::StoredTool,
+        commit: u64,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<u64> {
+        #[cfg(test)]
+        if FAIL_NEXT_WATCH_QUERY.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        if cancelled_or_expired(deadline, cancel) {
+            return None;
+        }
+        let view = self.prepare_watch_view_at(ds, p, commit, deadline, cancel)?;
+        let prefix_map = super::tools::dataset_prefixes(ds);
+        let bindings = tool
+            .stored
+            .definition
+            .bind(&BTreeMap::new(), &prefix_map)
+            .ok()?;
+        let mut parse_opts = sparkles::sparql::QueryOptions {
+            prefixes: prefix_map.into_iter().collect(),
+            list_bindings: bindings.lists,
+            max_memory_bytes: self.cfg().query_memory_bytes,
+            pool: self.state.catalog.pool().cloned(),
+            cancel: Some(cancel.clone()),
+            deadline: Some(deadline),
+            ..Default::default()
+        };
+        let (parsed, _) =
+            sparkles::sparql::parse_query_for(&tool.stored.definition.query, &parse_opts).ok()?;
+        parse_opts.list_bindings.clear();
+        parse_opts.initial_bindings = bindings.initial;
+        let mut res = sparkles::sparql::execute_source(
+            view.read_source(),
+            &ds.store,
+            &parsed,
+            &parse_opts,
+            0.0,
+        )
+        .ok()?;
+        let ordered = tool.has_top_level_order();
+        match res.kind {
+            sparkles::sparql::QueryKind::Ask => Some(hash(&("ask", res.boolean))),
+            sparkles::sparql::QueryKind::Select => {
+                if ordered {
+                    sparkles::sparql::select_star_order(&tool.stored.definition.query, &mut res)
+                        .ok()?;
+                }
+                let vars: Vec<String> = res.variables().to_vec();
+                let len = res.len();
+                const CHUNK: usize = 256;
+                if ordered {
+                    let mut h = DefaultHasher::new();
+                    "select-ordered".hash(&mut h);
+                    vars.hash(&mut h);
+                    len.hash(&mut h);
+                    let mut start = 0usize;
+                    while start < len {
+                        if cancelled_or_expired(deadline, cancel) {
+                            return None;
+                        }
+                        let end = (start + CHUNK).min(len);
+                        let rows = res.rows_range(start..end).ok()?;
+                        for r in rows {
+                            for val in r.values() {
+                                match val {
+                                    Some(t) => {
+                                        1u8.hash(&mut h);
+                                        t.to_string().hash(&mut h);
+                                    }
+                                    None => 0u8.hash(&mut h),
+                                }
+                            }
+                        }
+                        start = end;
+                    }
+                    Some(h.finish())
+                } else {
+                    let mut count: u64 = 0;
+                    let mut xor_acc: u64 = 0;
+                    let mut sum_acc: u64 = 0;
+                    let mut start = 0usize;
+                    while start < len {
+                        if cancelled_or_expired(deadline, cancel) {
+                            return None;
+                        }
+                        let end = (start + CHUNK).min(len);
+                        let rows = res.rows_range(start..end).ok()?;
+                        for r in rows {
+                            let mut h = DefaultHasher::new();
+                            for val in r.values() {
+                                match val {
+                                    Some(t) => {
+                                        1u8.hash(&mut h);
+                                        t.to_string().hash(&mut h);
+                                    }
+                                    None => 0u8.hash(&mut h),
+                                }
+                            }
+                            let rh = h.finish();
+                            count = count.wrapping_add(1);
+                            xor_acc ^= rh;
+                            sum_acc = sum_acc.wrapping_add(rh.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                        }
+                        start = end;
+                    }
+                    Some(hash(&("select-unordered", vars, count, xor_acc, sum_acc)))
+                }
+            }
+            sparkles::sparql::QueryKind::Construct | sparkles::sparql::QueryKind::Describe => {
+                let mut count: u64 = 0;
+                let mut xor_acc: u64 = 0;
+                let mut sum_acc: u64 = 0;
+                for (i, triple) in res.triples().iter().enumerate() {
+                    if i.is_multiple_of(256) && cancelled_or_expired(deadline, cancel) {
+                        return None;
+                    }
+                    let mut h = DefaultHasher::new();
+                    triple.subject.to_string().hash(&mut h);
+                    triple.predicate.as_str().hash(&mut h);
+                    triple.object.to_string().hash(&mut h);
+                    let rh = h.finish();
+                    count = count.wrapping_add(1);
+                    xor_acc ^= rh;
+                    sum_acc = sum_acc.wrapping_add(rh.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                }
+                Some(hash(&("graph", count, xor_acc, sum_acc)))
+            }
+        }
+    }
+
+    /// Evaluate the state of resource `uri` for `p`, updating `cursor` for data-change
+    /// resources so unchanged commits cost O(1). Transient errors (cancellation, deadline,
+    /// writer contention, or failed comparison/evaluation) return
+    /// [`ResourcePoll::TransientError`] so callers preserve the last good state.
     fn resource_state_with_cursor(
         &self,
         p: &Principal,
@@ -377,35 +612,70 @@ impl McpServer {
         cursor: &mut Option<DataCursor>,
         deadline: Instant,
         cancel: &Arc<AtomicBool>,
-    ) -> Option<u64> {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-            return cursor.map(|c| c.state);
+    ) -> ResourcePoll {
+        if cancelled_or_expired(deadline, cancel) {
+            return ResourcePoll::TransientError;
         }
-        let (name, kind, key) = parse_uri(uri)?;
+        let Some((name, kind, key)) = parse_uri(uri) else {
+            *cursor = None;
+            return ResourcePoll::Unavailable;
+        };
         let ds = if kind == Kind::Branches {
-            self.main_dataset(&p.clone().on_branch(None), Some(name))
-                .ok()?
+            match self.main_dataset(&p.clone().on_branch(None), Some(name)) {
+                Ok(ds) => ds,
+                Err(_) => {
+                    *cursor = None;
+                    return ResourcePoll::Unavailable;
+                }
+            }
         } else {
-            self.dataset(p, Some(name)).ok()?
+            match self.dataset(p, Some(name)) {
+                Ok(ds) => ds,
+                Err(_) => {
+                    *cursor = None;
+                    return ResourcePoll::Unavailable;
+                }
+            }
         };
         // a dataset deleted and created again under its name is another one
         let instance = Arc::as_ptr(&ds) as usize;
         match kind {
-            Kind::Schema => Some(hash(&(instance, ds.store.head_commit().seq))),
-            Kind::Review => {
-                let state = super::memory::pending::state(&self.state, &ds, p)?;
-                Some(hash(&(instance, state)))
+            Kind::Schema => {
+                let Some(head) = head_commit_bounded(&ds.store, deadline, cancel) else {
+                    return ResourcePoll::TransientError;
+                };
+                ResourcePoll::State(hash(&(instance, head)))
             }
+            Kind::Review => match super::memory::pending::state(&self.state, &ds, p) {
+                Some(state) => ResourcePoll::State(hash(&(instance, state))),
+                None => ResourcePoll::Unavailable,
+            },
             Kind::Branches => {
-                // P2-7: any caller with read access to some branch of `ds` may watch its
-                // scratch/handed-off branches resource regardless of `create_branch`.
+                // P2-7 & r2 P2.3: any caller with read access to some branch of `ds` may
+                // watch its scratch/handed-off branches resource under bounded controls.
                 let default = self.shared.cfg.scratch_ttl;
-                let state = super::branches::own_branches_state(&self.state, &ds, p, default);
-                Some(hash(&(instance, state)))
+                match super::branches::own_branches_state_bounded(
+                    &self.state,
+                    &ds,
+                    p,
+                    default,
+                    deadline,
+                    cancel,
+                ) {
+                    Some(state) => ResourcePoll::State(hash(&(instance, state))),
+                    None => ResourcePoll::TransientError,
+                }
             }
-            Kind::Prefixes => Some(hash(&(instance, super::tools::dataset_prefixes(&ds)))),
+            Kind::Prefixes => {
+                ResourcePoll::State(hash(&(instance, super::tools::dataset_prefixes(&ds))))
+            }
             Kind::Query => {
-                let query = key?;
+                let Some(query) = key else {
+                    return ResourcePoll::Unavailable;
+                };
+                if cancelled_or_expired(deadline, cancel) {
+                    return ResourcePoll::TransientError;
+                }
                 // the definition the caller may read as this resource, as `read_resource`
                 // finds it: a query it cannot see changes nothing it is told
                 let version = self
@@ -413,46 +683,75 @@ impl McpServer {
                     .into_iter()
                     .find(|t| t.dataset.name == ds.name && t.query == query)
                     .map(|t| t.stored.version.version);
-                Some(hash(&(instance, version)))
+                ResourcePoll::State(hash(&(instance, version)))
             }
             Kind::Graph => {
-                let target = parse_graph_target(key?)?;
+                let Some(target) = key.and_then(parse_graph_target) else {
+                    *cursor = None;
+                    return ResourcePoll::Unavailable;
+                };
                 if !caller_reads_graph(p, &ds.name, &target) {
                     *cursor = None;
-                    return None;
+                    return ResourcePoll::Unavailable;
                 }
-                let head = ds.store.head_commit().seq;
+                let Some(head) = head_commit_bounded(&ds.store, deadline, cancel) else {
+                    return ResourcePoll::TransientError;
+                };
+                #[cfg(test)]
+                if let Some(hook) = AFTER_WATCH_HEAD_CAPTURE.lock().as_ref() {
+                    hook(uri, head);
+                }
                 if let Some(c) = *cursor
                     && c.instance == instance
                     && c.commit == head
                 {
-                    return Some(c.state);
+                    return ResourcePoll::State(c.state);
                 }
                 let (next_fp, next_rev) = match *cursor {
                     Some(c) if c.instance == instance && head > c.commit => {
                         match caller_visible_graph_changed(
                             &ds, p, &target, c.commit, head, deadline, cancel,
                         ) {
-                            Some(true) => (
-                                visible_graph_fingerprint(&ds, p, &target, deadline, cancel)
-                                    .unwrap_or(c.extra),
-                                c.revision.wrapping_add(1),
-                            ),
-                            Some(false) => (c.extra, c.revision),
-                            // History unretained: fall back to full streaming multiset hash.
-                            None => {
-                                match visible_graph_fingerprint(&ds, p, &target, deadline, cancel) {
-                                    Some(fp) if fp != c.extra => (fp, c.revision.wrapping_add(1)),
-                                    Some(fp) => (fp, c.revision),
-                                    None => return Some(c.state),
+                            VisibilityDiff::Changed => {
+                                // Pin fingerprint strictly to `head` (r2 P2.4); on transient
+                                // failure, keep old cursor/state and retry next poll rather
+                                // than advancing commit with a stale or zero baseline.
+                                let Some(fp) = self
+                                    .prepare_watch_view_at(&ds, p, head, deadline, cancel)
+                                    .and_then(|v| v.fingerprint_graph(&target).ok())
+                                else {
+                                    return ResourcePoll::TransientError;
+                                };
+                                (Some(fp), c.revision.wrapping_add(1))
+                            }
+                            VisibilityDiff::Unchanged => (c.extra, c.revision),
+                            VisibilityDiff::Failed => return ResourcePoll::TransientError,
+                            // History unretained: compare pinned streaming multiset hash at
+                            // `head` against the cursor's pinned baseline at `c.commit`.
+                            VisibilityDiff::HistoryUnavailable => {
+                                let Some(fp) = self
+                                    .prepare_watch_view_at(&ds, p, head, deadline, cancel)
+                                    .and_then(|v| v.fingerprint_graph(&target).ok())
+                                else {
+                                    return ResourcePoll::TransientError;
+                                };
+                                if c.extra == Some(fp) {
+                                    (Some(fp), c.revision)
+                                } else {
+                                    (Some(fp), c.revision.wrapping_add(1))
                                 }
                             }
                         }
                     }
-                    _ => (
-                        visible_graph_fingerprint(&ds, p, &target, deadline, cancel).unwrap_or(0),
-                        0,
-                    ),
+                    _ => {
+                        let Some(fp) = self
+                            .prepare_watch_view_at(&ds, p, head, deadline, cancel)
+                            .and_then(|v| v.fingerprint_graph(&target).ok())
+                        else {
+                            return ResourcePoll::TransientError;
+                        };
+                        (Some(fp), 0)
+                    }
                 };
                 let state = hash(&(instance, next_rev));
                 *cursor = Some(DataCursor {
@@ -462,43 +761,66 @@ impl McpServer {
                     revision: next_rev,
                     state,
                 });
-                Some(state)
+                ResourcePoll::State(state)
             }
             Kind::Entity => {
-                let entity = parse_entity_target(key?)?;
-                let head = ds.store.head_commit().seq;
+                let Some(entity) = key.and_then(parse_entity_target) else {
+                    *cursor = None;
+                    return ResourcePoll::Unavailable;
+                };
+                let Some(head) = head_commit_bounded(&ds.store, deadline, cancel) else {
+                    return ResourcePoll::TransientError;
+                };
+                #[cfg(test)]
+                if let Some(hook) = AFTER_WATCH_HEAD_CAPTURE.lock().as_ref() {
+                    hook(uri, head);
+                }
                 if let Some(c) = *cursor
                     && c.instance == instance
                     && c.commit == head
                 {
-                    return Some(c.state);
+                    return ResourcePoll::State(c.state);
                 }
                 let (next_fp, next_rev) = match *cursor {
                     Some(c) if c.instance == instance && head > c.commit => {
                         match caller_visible_entity_changed(
                             &ds, p, &entity, c.commit, head, deadline, cancel,
                         ) {
-                            Some(true) => (
-                                visible_entity_fingerprint(&ds, p, &entity, deadline, cancel)
-                                    .unwrap_or(c.extra),
-                                c.revision.wrapping_add(1),
-                            ),
-                            Some(false) => (c.extra, c.revision),
-                            // History unretained: fall back to full streaming multiset hash.
-                            None => {
-                                match visible_entity_fingerprint(&ds, p, &entity, deadline, cancel)
-                                {
-                                    Some(fp) if fp != c.extra => (fp, c.revision.wrapping_add(1)),
-                                    Some(fp) => (fp, c.revision),
-                                    None => return Some(c.state),
+                            VisibilityDiff::Changed => {
+                                let Some(fp) = self
+                                    .prepare_watch_view_at(&ds, p, head, deadline, cancel)
+                                    .and_then(|v| v.fingerprint_entity(&entity).ok())
+                                else {
+                                    return ResourcePoll::TransientError;
+                                };
+                                (Some(fp), c.revision.wrapping_add(1))
+                            }
+                            VisibilityDiff::Unchanged => (c.extra, c.revision),
+                            VisibilityDiff::Failed => return ResourcePoll::TransientError,
+                            VisibilityDiff::HistoryUnavailable => {
+                                let Some(fp) = self
+                                    .prepare_watch_view_at(&ds, p, head, deadline, cancel)
+                                    .and_then(|v| v.fingerprint_entity(&entity).ok())
+                                else {
+                                    return ResourcePoll::TransientError;
+                                };
+                                if c.extra == Some(fp) {
+                                    (Some(fp), c.revision)
+                                } else {
+                                    (Some(fp), c.revision.wrapping_add(1))
                                 }
                             }
                         }
                     }
-                    _ => (
-                        visible_entity_fingerprint(&ds, p, &entity, deadline, cancel).unwrap_or(0),
-                        0,
-                    ),
+                    _ => {
+                        let Some(fp) = self
+                            .prepare_watch_view_at(&ds, p, head, deadline, cancel)
+                            .and_then(|v| v.fingerprint_entity(&entity).ok())
+                        else {
+                            return ResourcePoll::TransientError;
+                        };
+                        (Some(fp), 0)
+                    }
                 };
                 let state = hash(&(instance, next_rev));
                 *cursor = Some(DataCursor {
@@ -508,75 +830,68 @@ impl McpServer {
                     revision: next_rev,
                     state,
                 });
-                Some(state)
+                ResourcePoll::State(state)
             }
             Kind::QueryResults => {
-                let query = key?;
-                let tool = self.stored_tools(p).into_iter().find(|t| {
+                let Some(query) = key else {
+                    *cursor = None;
+                    return ResourcePoll::Unavailable;
+                };
+                if cancelled_or_expired(deadline, cancel) {
+                    return ResourcePoll::TransientError;
+                }
+                let Some(tool) = self.stored_tools(p).into_iter().find(|t| {
                     t.dataset.name == ds.name && t.query == query && t.is_result_eligible()
-                })?;
-                let head = ds.store.head_commit().seq;
+                }) else {
+                    *cursor = None;
+                    return ResourcePoll::Unavailable;
+                };
+                let Some(head) = head_commit_bounded(&ds.store, deadline, cancel) else {
+                    return ResourcePoll::TransientError;
+                };
                 let ver = tool.stored.version.version;
                 if let Some(c) = *cursor
                     && c.instance == instance
                     && c.commit == head
-                    && c.extra == ver
+                    && c.extra == Some(ver)
                 {
-                    return Some(c.state);
+                    return ResourcePoll::State(c.state);
                 }
-                // P1-4: gate re-evaluation on caller-visible changes so a hidden-only
-                // commit never triggers re-evaluation or notification.
+                // P1-4 & r2 P2.2: gate re-evaluation on caller-visible changes.
+                // - `Unchanged`: advance cursor commit without re-evaluating.
+                // - `Failed`: preserve previous state and cursor without evaluating.
+                // - `Changed` or `HistoryUnavailable`: re-evaluate the deterministic,
+                //   untruncated query pinned to `head` over the caller's masked view; if
+                //   the full canonical fingerprint matches `c.state` (e.g. a hidden-only
+                //   commit before history loss), no notification is emitted.
                 if let Some(c) = *cursor
                     && c.instance == instance
-                    && c.extra == ver
+                    && c.extra == Some(ver)
                     && head > c.commit
-                    && caller_visible_dataset_changed(&ds, p, c.commit, head, deadline, cancel)
-                        == Some(false)
                 {
-                    *cursor = Some(DataCursor { commit: head, ..c });
-                    return Some(c.state);
+                    match caller_visible_dataset_changed(&ds, p, c.commit, head, deadline, cancel) {
+                        VisibilityDiff::Unchanged => {
+                            *cursor = Some(DataCursor { commit: head, ..c });
+                            return ResourcePoll::State(c.state);
+                        }
+                        VisibilityDiff::Failed => return ResourcePoll::TransientError,
+                        VisibilityDiff::Changed | VisibilityDiff::HistoryUnavailable => {}
+                    }
                 }
-                let mut call = Call {
-                    arrived: Instant::now(),
-                    cancel: cancel.clone(),
-                    request_id: "watch-query-results".into(),
-                    principal: p.clone(),
-                    headers: None,
-                    held: None,
-                    grant: None,
-                    preparation: None,
-                    stored_writes: None,
+                let Some(fp) =
+                    self.stored_query_fingerprint_at(&ds, p, &tool, head, deadline, cancel)
+                else {
+                    return ResourcePoll::TransientError;
                 };
-                let mut args = Map::new();
-                if !tool.stored.definition.parameters.contains_key("format") {
-                    args.insert("format".into(), Value::String("json".into()));
-                }
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return cursor.map(|c| c.state);
-                }
-                if !tool
-                    .stored
-                    .definition
-                    .parameters
-                    .contains_key("timeoutSeconds")
-                {
-                    args.insert(
-                        "timeoutSeconds".into(),
-                        serde_json::json!(rem.as_secs_f64().max(0.05)),
-                    );
-                }
-                let outcome = self.run_stored_query_def_now(&tool, args, &mut call).ok()?;
-                let payload = canonical_query_payload(outcome, !tool.has_top_level_order());
-                let state = hash(&(instance, ver, payload));
+                let state = hash(&(instance, ver, fp));
                 *cursor = Some(DataCursor {
                     instance,
                     commit: head,
-                    extra: ver,
+                    extra: Some(ver),
                     revision: 0,
                     state,
                 });
-                Some(state)
+                ResourcePoll::State(state)
             }
         }
     }
@@ -602,13 +917,27 @@ impl McpServer {
             .into_iter()
             .map(|u| {
                 let mut cursor = None;
-                let state = self.resource_state_with_cursor(&p, &u, &mut cursor, deadline, cancel);
+                let state =
+                    match self.resource_state_with_cursor(&p, &u, &mut cursor, deadline, cancel) {
+                        ResourcePoll::State(s) => Some(s),
+                        ResourcePoll::Unavailable | ResourcePoll::TransientError => None,
+                    };
                 (u, state, cursor)
             })
             .collect();
         Watcher {
-            tools: w.tools.then(|| self.tools_state(&p)),
-            resources: w.resources.then(|| self.resources_state(&p)),
+            watch_tools: w.tools,
+            watch_resources: w.resources,
+            tools: if w.tools {
+                self.tools_state(&p, deadline, cancel)
+            } else {
+                None
+            },
+            resources: if w.resources {
+                self.resources_state(&p, deadline, cancel)
+            } else {
+                None
+            },
             states,
             pending: VecDeque::new(),
             server: self.clone(),
@@ -638,6 +967,8 @@ impl McpServer {
 pub struct Watcher {
     server: McpServer,
     p: Principal,
+    watch_tools: bool,
+    watch_resources: bool,
     tools: Option<u64>,
     resources: Option<u64>,
     /// subscribed resources, their last states (`None`: not readable), and data cursors
@@ -663,6 +994,8 @@ impl Watcher {
             let _drop_cancel = CancelOnDrop(cancel.clone());
             let server = self.server.clone();
             let p = self.p.clone();
+            let watch_tools = self.watch_tools;
+            let watch_resources = self.watch_resources;
             let tools = self.tools;
             let resources = self.resources;
             let states = self.states.clone();
@@ -670,7 +1003,17 @@ impl Watcher {
             if let Ok((next_tools, next_resources, next_states, found)) =
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    look_blocking(&server, &p, tools, resources, states, deadline, &cancel)
+                    look_blocking(
+                        &server,
+                        &p,
+                        watch_tools,
+                        watch_resources,
+                        tools,
+                        resources,
+                        states,
+                        deadline,
+                        &cancel,
+                    )
                 })
                 .await
             {
@@ -690,9 +1033,12 @@ type WatchSnap = (
     Vec<Change>,
 );
 
+#[allow(clippy::too_many_arguments)]
 fn look_blocking(
     s: &McpServer,
     p: &Principal,
+    watch_tools: bool,
+    watch_resources: bool,
     mut tools: Option<u64>,
     mut resources: Option<u64>,
     mut states: Vec<(String, Option<u64>, Option<DataCursor>)>,
@@ -700,118 +1046,44 @@ fn look_blocking(
     cancel: &Arc<AtomicBool>,
 ) -> WatchSnap {
     let mut found = Vec::new();
-    if let Some(last) = &mut tools {
-        let now = s.tools_state(p);
-        if now != *last {
-            *last = now;
+    if watch_tools
+        && !cancelled_or_expired(deadline, cancel)
+        && let Some(now) = s.tools_state(p, deadline, cancel)
+    {
+        if tools.is_some_and(|last| now != last) {
             found.push(Change::Tools);
         }
+        tools = Some(now);
     }
-    if let Some(last) = &mut resources {
-        let now = s.resources_state(p);
-        if now != *last {
-            *last = now;
+    if watch_resources
+        && !cancelled_or_expired(deadline, cancel)
+        && let Some(now) = s.resources_state(p, deadline, cancel)
+    {
+        if resources.is_some_and(|last| now != last) {
             found.push(Change::Resources);
         }
+        resources = Some(now);
     }
     for (uri, last, cursor) in &mut states {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if cancelled_or_expired(deadline, cancel) {
             break;
         }
-        let now = s.resource_state_with_cursor(p, uri, cursor, deadline, cancel);
-        // a resource the caller may not read reports nothing
-        if now != *last && now.is_some() {
-            found.push(Change::Updated(uri.clone()));
-        }
-        *last = now;
-    }
-    (tools, resources, states, found)
-}
-
-/// Order-independent multiset fingerprint over visible rows so unretained-history fallback
-/// covers all visible triples without sample truncation (P2-4) under deadline/cancel.
-fn multiset_rows_hash(
-    snap: Arc<sparkles::store::Snapshot>,
-    query: &str,
-    opts: &sparkles::sparql::QueryOptions,
-) -> Option<u64> {
-    let rows = sparkles::sparql::query(snap, query, opts)
-        .ok()?
-        .rows()
-        .ok()?;
-    let mut count: u64 = 0;
-    let mut xor_acc: u64 = 0;
-    let mut sum_acc: u64 = 0;
-    for r in rows {
-        let mut h = DefaultHasher::new();
-        for val in r.values() {
-            match val {
-                Some(t) => {
-                    1u8.hash(&mut h);
-                    t.to_string().hash(&mut h);
+        match s.resource_state_with_cursor(p, uri, cursor, deadline, cancel) {
+            ResourcePoll::State(now) => {
+                if Some(now) != *last {
+                    found.push(Change::Updated(uri.clone()));
                 }
-                None => 0u8.hash(&mut h),
+                *last = Some(now);
+            }
+            ResourcePoll::Unavailable => {
+                *last = None;
+                *cursor = None;
+            }
+            ResourcePoll::TransientError => {
+                // Preserve `*last` and `*cursor` so a transient failure never clobbers
+                // the last good state or causes a duplicate notification on retry.
             }
         }
-        let rh = h.finish();
-        count = count.wrapping_add(1);
-        xor_acc ^= rh;
-        sum_acc = sum_acc.wrapping_add(rh.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     }
-    Some(hash(&(count, xor_acc, sum_acc)))
-}
-
-/// Caller-visible fallback fingerprint of a graph when commit history is unretained.
-fn visible_graph_fingerprint(
-    ds: &crate::state::Dataset,
-    p: &Principal,
-    target: &oxrdf::GraphName,
-    deadline: Instant,
-    cancel: &Arc<AtomicBool>,
-) -> Option<u64> {
-    let opts = sparkles::sparql::QueryOptions {
-        graphs: p.view(&ds.name, Endpoint::Query),
-        deadline: Some(deadline),
-        cancel: Some(cancel.clone()),
-        ..Default::default()
-    };
-    let pattern = match target {
-        oxrdf::GraphName::DefaultGraph => "{ ?s ?p ?o }".to_string(),
-        oxrdf::GraphName::NamedNode(n) => format!("{{ GRAPH <{}> {{ ?s ?p ?o }} }}", n.as_str()),
-        oxrdf::GraphName::BlankNode(_) => return Some(0),
-    };
-    multiset_rows_hash(
-        ds.store.snapshot(),
-        &format!("SELECT ?s ?p ?o WHERE {pattern}"),
-        &opts,
-    )
-}
-
-/// Caller-visible fallback fingerprint of an entity (including subject, predicate, and
-/// object positions across default and visible named graphs) when history is unretained.
-fn visible_entity_fingerprint(
-    ds: &crate::state::Dataset,
-    p: &Principal,
-    entity: &oxrdf::NamedNode,
-    deadline: Instant,
-    cancel: &Arc<AtomicBool>,
-) -> Option<u64> {
-    let opts = sparkles::sparql::QueryOptions {
-        graphs: p.view(&ds.name, Endpoint::Query),
-        deadline: Some(deadline),
-        cancel: Some(cancel.clone()),
-        ..Default::default()
-    };
-    let iri = entity.as_str();
-    let q = format!(
-        "SELECT ?g ?s ?p ?o WHERE {{ \
-            {{ BIND(<{iri}> AS ?s) ?s ?p ?o }} \
-            UNION {{ BIND(<{iri}> AS ?p) ?s ?p ?o }} \
-            UNION {{ BIND(<{iri}> AS ?o) ?s ?p ?o }} \
-            UNION {{ GRAPH ?g {{ BIND(<{iri}> AS ?s) ?s ?p ?o }} }} \
-            UNION {{ GRAPH ?g {{ BIND(<{iri}> AS ?p) ?s ?p ?o }} }} \
-            UNION {{ GRAPH ?g {{ BIND(<{iri}> AS ?o) ?s ?p ?o }} }} \
-        }}"
-    );
-    multiset_rows_hash(ds.store.snapshot(), &q, &opts)
+    (tools, resources, states, found)
 }

@@ -18,9 +18,63 @@ use serde_json::{Map, Value, json};
 use sparkles::branch::{MAIN, ReviewQueue};
 use std::sync::Arc;
 
+/// A verified policy-bound approval-queue branch identity carried from verification into
+/// branch resolution and `before_publish` enforcement (r2 P2.1).
+#[derive(Clone)]
+pub(crate) struct QueueBinding {
+    pub main: Arc<Dataset>,
+    pub branch: String,
+    pub id: uuid::Uuid,
+    pub creator: String,
+    pub queue: ReviewQueue,
+}
+
+impl QueueBinding {
+    /// Publish hook verifying that `self.id` still exists under `self.branch` with the
+    /// exact creator and `ReviewQueue` scratch binding right before publication or dry-run.
+    pub(crate) fn publish_hook(&self) -> sparkles::guard::PublishHook {
+        let main = self.main.clone();
+        let branch = self.branch.clone();
+        let id = self.id;
+        let creator = self.creator.clone();
+        let queue = self.queue.clone();
+        sparkles::guard::PublishHook::new(move || {
+            let Some((live_name, live_scratch)) = main.store.branch_name_and_scratch_by_id(id)?
+            else {
+                return Err(sparkles::Error::PreconditionFailed(format!(
+                    "review branch {branch} no longer exists under its verified identity"
+                )));
+            };
+            if live_name != branch {
+                return Err(sparkles::Error::PreconditionFailed(format!(
+                    "review branch {branch} was renamed before execution"
+                )));
+            }
+            let valid = live_scratch
+                .as_ref()
+                .is_some_and(|s| s.creator == creator && s.review_queue.as_ref() == Some(&queue));
+            if !valid {
+                return Err(sparkles::Error::PreconditionFailed(format!(
+                    "review branch {branch} no longer belongs to this {} review queue",
+                    queue.kind
+                )));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Outcome of [`ensure_queue_branch`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueueBranch {
+    pub id: uuid::Uuid,
+    pub created: bool,
+}
+
 /// A redirected tool call together with the metadata attached to its structured result.
 pub(crate) struct Redirect {
     pub call: Call,
+    pub binding: QueueBinding,
     pub notice: String,
     pub review_required: bool,
     pub review_branch: Option<String>,
@@ -35,20 +89,20 @@ pub(crate) struct UpdateQueuePlan {
     pub notice_commit: String,
 }
 
-fn fnv1a_32(s: &str) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in s.as_bytes() {
-        h ^= *b as u32;
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    h
+fn principal_hash_hex(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    )
 }
 
 /// A deterministic, branch-safe slug for `principal` when a role-based policy isolates
 /// each matching principal onto its own queue branch under `proposals.{role}.*`.
 fn principal_slug(p: &Principal) -> String {
     let raw = p.caller().user.clone().unwrap_or_else(|| p.id());
-    let mut slug: String = raw
+    let slug: String = raw
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
@@ -59,35 +113,40 @@ fn principal_slug(p: &Principal) -> String {
         })
         .collect();
     let trimmed = slug.trim_matches(|c| !matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9'));
-    slug = trimmed.to_string();
-    if slug.is_empty() || !slug.bytes().any(|b| b.is_ascii_alphabetic()) {
-        slug = format!("p{:08x}", fnv1a_32(&p.id()));
+    if trimmed.is_empty() || !trimmed.bytes().any(|b| b.is_ascii_alphabetic()) {
+        String::new()
+    } else {
+        trimmed.to_string()
     }
-    slug
 }
 
 /// Compute the queue branch name for `(agent, by_role, suffix)` (staying within the
-/// 64-byte branch name limit and matching `proposals.{agent}.*` grants).
+/// 64-byte branch name limit and matching `proposals.{agent}.*` grants). Role-matched
+/// queues always carry a stable hash suffix derived from the full `Principal::id()` so
+/// principals with colliding normalized labels or shared labels across auth kinds never
+/// contend for one branch.
 fn queue_branch_name(p: &Principal, agent: &str, by_role: bool, suffix: &str) -> String {
     if !by_role {
         return format!("proposals.{agent}.{suffix}");
     }
     let slug = principal_slug(p);
-    let candidate = format!("proposals.{agent}.{slug}.{suffix}");
-    if candidate.len() <= 64 && sparkles::branch::valid_name(&candidate) {
-        return candidate;
-    }
-    let hash = format!("{:08x}", fnv1a_32(&p.id()));
+    let hash = principal_hash_hex(&p.id());
     let fixed_len = "proposals.".len() + agent.len() + 1 + 1 + hash.len() + 1 + suffix.len();
-    if fixed_len < 64 {
+    if !slug.is_empty() && fixed_len < 64 {
         let keep = (64 - fixed_len).min(slug.len());
-        let short = &slug[..keep];
-        let trimmed = format!("proposals.{agent}.{short}-{hash}.{suffix}");
-        if trimmed.len() <= 64 && sparkles::branch::valid_name(&trimmed) {
-            return trimmed;
+        let short = slug[..keep].trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        if !short.is_empty() {
+            let candidate = format!("proposals.{agent}.{short}-{hash}.{suffix}");
+            if candidate.len() <= 64 && sparkles::branch::valid_name(&candidate) {
+                return candidate;
+            }
         }
     }
-    format!("proposals.{agent}.p{hash}.{suffix}")
+    let fallback = format!("proposals.{agent}.p{hash}.{suffix}");
+    if fallback.len() <= 64 && sparkles::branch::valid_name(&fallback) {
+        return fallback;
+    }
+    format!("proposals.{agent}.p{}.{suffix}", &hash[..8])
 }
 
 /// The branch of an agent's held conversation facts (user-matched default name).
@@ -117,13 +176,14 @@ pub(crate) fn call_on_branch(call: &Call, branch: Option<&str>) -> Call {
 }
 
 /// Verify that an existing branch at `branch` genuinely belongs to this review queue
-/// (same dataset `main` base, scratch mark owned by `p`, matching `ReviewQueue` binding).
+/// (same dataset `main` base, scratch mark owned by `p`, matching `ReviewQueue` binding)
+/// and return its verified UUID.
 pub(crate) fn verify_queue_branch(
     ds: &Dataset,
     branch: &str,
     p: &Principal,
     expected: &ReviewQueue,
-) -> Result<(), ToolError> {
+) -> Result<uuid::Uuid, ToolError> {
     let info = ds.store.branch_info(branch).map_err(|e| {
         ToolError::new(
             e.code(),
@@ -149,12 +209,11 @@ pub(crate) fn verify_queue_branch(
             ),
         ));
     }
-    Ok(())
+    Ok(info.id)
 }
 
-/// Ensure the policy-bound queue branch exists and matches `expected`. Returns `Ok(Some(id))`
-/// when this call created the branch, or `Ok(None)` when an already-existing verified queue
-/// branch was reused.
+/// Ensure the policy-bound queue branch exists and matches `expected`. Returns its
+/// verified UUID and whether this call created it.
 pub(crate) fn ensure_queue_branch(
     server: &McpServer,
     call: &Call,
@@ -162,10 +221,10 @@ pub(crate) fn ensure_queue_branch(
     branch: &str,
     note: String,
     expected: &ReviewQueue,
-) -> Result<Option<uuid::Uuid>, ToolError> {
+) -> Result<QueueBranch, ToolError> {
     if ds.store.branch_info(branch).is_ok() {
-        verify_queue_branch(ds, branch, &call.principal, expected)?;
-        return Ok(None);
+        let id = verify_queue_branch(ds, branch, &call.principal, expected)?;
+        return Ok(QueueBranch { id, created: false });
     }
     let t = Tools { server, call };
     let mut a = Map::new();
@@ -173,12 +232,12 @@ pub(crate) fn ensure_queue_branch(
     a.insert("name".into(), branch.to_string().into());
     a.insert("note".into(), note.into());
     match t.create_branch_with_queue(a, Some(expected.clone())) {
-        Ok((_, id)) => Ok(Some(id)),
+        Ok((_, id)) => Ok(QueueBranch { id, created: true }),
         // created meanwhile by another call: verify its identity before reusing it
         Err(e) if ds.store.branch_info(branch).is_ok() => {
             tracing::debug!(target: "sparkles::mcp::memory::policy", "{branch}: {}", e.message);
-            verify_queue_branch(ds, branch, &call.principal, expected)?;
-            Ok(None)
+            let id = verify_queue_branch(ds, branch, &call.principal, expected)?;
+            Ok(QueueBranch { id, created: false })
         }
         Err(e) => Err(e),
     }
@@ -226,7 +285,7 @@ pub(crate) fn redirect(
         agent: agent.clone(),
         target: MAIN.into(),
     };
-    ensure_queue_branch(
+    let qb = ensure_queue_branch(
         server,
         call,
         &ds,
@@ -234,11 +293,19 @@ pub(crate) fn redirect(
         format!("Conversation facts of {agent} held for review"),
         &queue,
     )?;
+    let binding = QueueBinding {
+        main: ds,
+        branch: branch.clone(),
+        id: qb.id,
+        creator: call.principal.id(),
+        queue,
+    };
     let notice = format!(
         "conversationFacts is review for {agent}: the facts were written to branch {branch}, not main, for a person to review. Pass branch \"{branch}\" to recall to read them."
     );
     Ok(Some(Redirect {
         call: call_on_branch(call, Some(&branch)),
+        binding,
         notice,
         review_required: false,
         review_branch: None,

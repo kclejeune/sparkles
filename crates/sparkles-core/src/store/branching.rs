@@ -820,6 +820,11 @@ pub struct BranchSet {
     cache: Arc<BlockCache>,
     quota: Arc<quota::Quota>,
     pub(super) table: Arc<Mutex<TableFile>>,
+    /// Serializes branch metadata mutations (scratch handoffs, revocations, renames,
+    /// deletions) against commit publication hooks (`before_publish` + publish).
+    /// Lock order: `holds.publishing` -> `store.writer` -> `holds.state` ->
+    /// `metadata_publish_gate` -> `table`.
+    pub(super) metadata_publish_gate: Arc<parking_lot::RwLock<()>>,
     // A fork may have captured a base that retention no longer lists. Reconciliation
     // excludes in-flight captures while releasing holds based on retained history.
     forks: Arc<parking_lot::RwLock<()>>,
@@ -937,6 +942,7 @@ impl BranchSet {
             cache,
             quota,
             table: Arc::new(Mutex::new(TableFile::new(dataset_id))),
+            metadata_publish_gate: Arc::new(parking_lot::RwLock::new(())),
             forks: Arc::default(),
             stores: Default::default(),
             openings: Default::default(),
@@ -1073,6 +1079,7 @@ impl BranchSet {
             cache,
             quota,
             table: Arc::new(Mutex::new(table)),
+            metadata_publish_gate: Arc::new(parking_lot::RwLock::new(())),
             forks: Arc::default(),
             stores: Default::default(),
             openings: Default::default(),
@@ -2413,6 +2420,13 @@ impl Store {
 
     /// Every branch, `main` first, then by name.
     pub fn branches(&self) -> Result<Vec<BranchInfo>> {
+        self.branches_until(&Default::default())
+    }
+
+    /// Like [`branches`](Self::branches), honoring cancellation and deadline controls
+    /// while waiting for branch writers.
+    pub fn branches_until(&self, o: &crate::guard::WriteOptions) -> Result<Vec<BranchInfo>> {
+        o.check()?;
         let set = self.owned_set()?;
         let mut names: Vec<String> = set
             .table
@@ -2422,9 +2436,10 @@ impl Store {
             .map(|e| e.name.clone())
             .collect();
         names.sort();
-        let mut out = vec![self.branch_info(MAIN)?];
+        let mut out = vec![self.branch_info_until(MAIN, o)?];
         for n in names {
-            match self.branch_info(&n) {
+            o.check()?;
+            match self.branch_info_until(&n, o) {
                 Ok(i) => out.push(i),
                 Err(e) if matches!(&e, Error::Branch(b) if b.code == "no-such-branch") => {}
                 Err(e) => return Err(e),
@@ -2473,6 +2488,17 @@ impl Store {
     /// One branch. Refuses with a conflict if its head or its upstream's head
     /// needs a write transaction held by this thread.
     pub fn branch_info(&self, name: &str) -> Result<BranchInfo> {
+        self.branch_info_until(name, &Default::default())
+    }
+
+    /// Like [`branch_info`](Self::branch_info), honoring cancellation and deadline
+    /// controls while waiting for branch writers.
+    pub fn branch_info_until(
+        &self,
+        name: &str,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<BranchInfo> {
+        o.check()?;
         let set = self.owned_set()?;
         self.check_branch_info_writers(set, name)?;
         if name == MAIN {
@@ -2494,7 +2520,7 @@ impl Store {
                 name: MAIN.into(),
                 id: self.dataset_id,
                 ordinal: 0,
-                head: Some(self.head_commit()),
+                head: Some(self.head_commit_until(o)?),
                 from: None,
                 upstream: None,
                 merge_base: None,
@@ -2551,7 +2577,7 @@ impl Store {
             return Ok(info);
         }
         let store = set.open_store(e.id)?;
-        let head = store.head_commit();
+        let head = store.head_commit_until(o)?;
         info.head = Some(head);
         info.storage.generation = store.snapshot().generation.name.clone();
         info.storage.held_bytes = e
@@ -2577,7 +2603,7 @@ impl Store {
             .sum();
         // relative to the upstream, if it still exists
         if let Some(up) = &upstream_name {
-            let up_head = self.branch(up)?.head_commit().seq;
+            let up_head = self.branch(up)?.head_commit_until(o)?.seq;
             let me = CommitRef {
                 branch_id: e.id,
                 seq: head.seq,
@@ -3056,11 +3082,14 @@ impl Store {
         if name == MAIN {
             return Err(branch::invalid_branch("main cannot be a scratch branch"));
         }
-        self.update_entry(name, |_, e| {
-            if let Some(e) = e {
-                e.scratch = scratch.clone();
-            }
-        })?;
+        {
+            let _gate = self.owned_set()?.metadata_publish_gate.write();
+            self.update_entry(name, |_, e| {
+                if let Some(e) = e {
+                    e.scratch = scratch.clone();
+                }
+            })?;
+        }
         self.branch_info(name)
     }
 
@@ -3068,13 +3097,30 @@ impl Store {
     /// Takes only the branch table lock, so it is safe to call from a target writer's
     /// `before_publish` hook.
     pub fn branch_scratch_by_id(&self, id: uuid::Uuid) -> Result<Option<Option<branch::Scratch>>> {
+        Ok(self
+            .branch_name_and_scratch_by_id(id)?
+            .map(|(_, scratch)| scratch))
+    }
+
+    /// The live branch name and scratch mark of branch `id` (`Ok(None)` when no live
+    /// branch has `id`). For `main` (`id == self.dataset_id`), returns `Ok(Some(("main", None)))`.
+    /// Takes only the branch table lock, so it is safe to call from a target writer's
+    /// `before_publish` hook (under `metadata_publish_gate.read()`).
+    pub fn branch_name_and_scratch_by_id(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<Option<(String, Option<branch::Scratch>)>> {
+        if id == self.dataset_id {
+            return Ok(Some((MAIN.to_string(), None)));
+        }
         let set = self.owned_set()?;
         let t = set.table.lock();
-        Ok(t.by_id(id).map(|e| e.scratch.clone()))
+        Ok(t.by_id(id).map(|e| (e.name.clone(), e.scratch.clone())))
     }
 
     /// Update the scratch mark (and optionally the note) of branch `name` atomically
-    /// under the branch table lock, only while `name` still resolves to `expected_id`.
+    /// under `metadata_publish_gate` and the branch table lock, only while `name` still
+    /// resolves to `expected_id`.
     pub fn update_branch_scratch_id(
         &self,
         name: &str,
@@ -3090,20 +3136,23 @@ impl Store {
         {
             return Err(branch::invalid_branch("the note is longer than 1024 bytes"));
         }
-        self.try_update_entry(name, |_, e| {
-            let e = e.ok_or_else(|| branch::no_such_branch(name))?;
-            if e.id != expected_id {
-                return Err(branch::conflict(
-                    "branch-changed",
-                    format!("branch {name} changed before update; check it and retry"),
-                ));
-            }
-            f(&mut e.scratch)?;
-            if let Some(n) = &note {
-                e.note = n.clone();
-            }
-            Ok(())
-        })?;
+        {
+            let _gate = self.owned_set()?.metadata_publish_gate.write();
+            self.try_update_entry(name, |_, e| {
+                let e = e.ok_or_else(|| branch::no_such_branch(name))?;
+                if e.id != expected_id {
+                    return Err(branch::conflict(
+                        "branch-changed",
+                        format!("branch {name} changed before update; check it and retry"),
+                    ));
+                }
+                f(&mut e.scratch)?;
+                if let Some(n) = &note {
+                    e.note = n.clone();
+                }
+                Ok(())
+            })?;
+        }
         self.branch_info(name)
     }
 
@@ -3848,7 +3897,7 @@ impl Store {
     /// `o.release_holds`, which releases those holds durably first (see
     /// [`crate::holds`]).
     pub fn delete_branch_with(&self, name: &str, o: &branch::DeleteOptions) -> Result<()> {
-        self.delete_branch_with_checked_id(name, None, o)
+        self.delete_branch_with_checked_id(name, None, o, false)
     }
 
     /// Delete branch `name` only while it still resolves to `expected_id`, refusing with
@@ -3859,7 +3908,24 @@ impl Store {
         expected_id: uuid::Uuid,
         o: &branch::DeleteOptions,
     ) -> Result<()> {
-        self.delete_branch_with_checked_id(name, Some(expected_id), o)
+        self.delete_branch_with_checked_id(name, Some(expected_id), o, false)
+    }
+
+    /// Delete branch `name` atomically only while it still resolves to `expected_id`, has
+    /// no children or holds, and has not advanced past its initial `from.seq` under its
+    /// own writer lock. Used to clean up freshly created branches after a failed first
+    /// write without racing with a concurrent second write that commits on the branch.
+    pub fn delete_empty_branch_with_id(&self, name: &str, expected_id: uuid::Uuid) -> Result<()> {
+        self.delete_branch_with_checked_id(
+            name,
+            Some(expected_id),
+            &branch::DeleteOptions {
+                force: false,
+                reparent: false,
+                release_holds: false,
+            },
+            true,
+        )
     }
 
     fn delete_branch_with_checked_id(
@@ -3867,6 +3933,7 @@ impl Store {
         name: &str,
         expected_id: Option<uuid::Uuid>,
         o: &branch::DeleteOptions,
+        only_if_unadvanced: bool,
     ) -> Result<()> {
         let _family = self.shared_family(&Default::default())?;
         if name == MAIN {
@@ -3911,7 +3978,23 @@ impl Store {
             ));
         }
         self.check_branch_writer(&set, e.id)?;
-        let checked = if !o.force && !set.broken.lock().contains(&e.id) {
+        let checked = if only_if_unadvanced {
+            if set.broken.lock().contains(&e.id) {
+                return Err(branch::conflict(
+                    "unmerged",
+                    format!("branch {name} is broken; refusing empty-branch cleanup"),
+                ));
+            }
+            let store = set.open_store(e.id)?;
+            let head = store.head_commit().seq;
+            if head != e.from.seq {
+                return Err(branch::conflict(
+                    "unmerged",
+                    format!("branch {name} already has commits; refusing empty-branch cleanup"),
+                ));
+            }
+            Some((store, e.from.seq))
+        } else if !o.force && !set.broken.lock().contains(&e.id) {
             let store = set.open_store(e.id)?;
             let head = store.head_commit().seq;
             if head > e.from.seq {
@@ -3966,6 +4049,7 @@ impl Store {
             None => None,
         };
         let mut holds = self.family.holds.state.lock();
+        let _publish_gate = set.metadata_publish_gate.write();
         // the commit point: the table without the name
         let mut t = set.table.lock();
         if t.by_name(name).is_none_or(|entry| entry.id != e.id) {
@@ -4042,6 +4126,7 @@ impl Store {
             writer.poisoned = true;
         }
         drop(t);
+        drop(_publish_gate);
         drop(holds);
         drop(publishing);
         self.failpoint("branch-delete-committed");
@@ -4154,6 +4239,7 @@ impl Store {
         branch::check_name(new, false)?;
         let set = self.owned_set()?.clone();
         let id = {
+            let _publish_gate = set.metadata_publish_gate.write();
             let mut t = set.table.lock();
             if t.by_name(new).is_some() {
                 return Err(branch::conflict(

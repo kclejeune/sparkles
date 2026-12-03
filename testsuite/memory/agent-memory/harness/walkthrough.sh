@@ -26,21 +26,21 @@ Modes:
   --dry-run   Verify offline fixtures (and prebuilt sparkles CLI checks when
               available), print copyable cross-surface commands, and run Python
               and TypeScript offline metadata checks (default; no server needed).
-  --live      Execute live HTTP/MCP contract checks against a disposable dataset
-              on a running Sparkles server. Writes C25 evidence settings,
-              proposes and replays claims, accepts and withdraws a claim, and
-              verifies stateless MCP templates (and authenticated resolve
-              equivalence when SPARKLES_SECURITY_TOKEN and SPARKLES_PUBLIC_TOKEN
-              are set). Rerunning against the same dataset replays idempotency
-              keys rather than minting fresh commits.
+  --live      Execute live HTTP/MCP contract checks against a fresh empty
+              disposable dataset on a running Sparkles server. Refuses already
+              populated datasets (head > 0) before writing evidence settings.
+              Writes C25 evidence settings, proposes and replays claims, accepts
+              and withdraws a claim, and verifies stateless MCP templates (and
+              authenticated resolve equivalence when SPARKLES_SECURITY_TOKEN and
+              SPARKLES_PUBLIC_TOKEN are set).
 
 Options:
   --server URL       Base URL of a running Sparkles server (default: http://127.0.0.1:3030)
   --dataset NAME     Disposable target dataset name (default: ops-memory-demo)
   --create-dataset   Provision a fresh in-memory dataset via POST /$/datasets
                      (fails if the dataset already exists)
-  --allow-mutate     Explicitly permit overwriting evidence settings and writing
-                     fixture claims/reviews/withdrawals to an existing dataset
+  --allow-mutate     Explicitly permit mutating an existing empty disposable
+                     dataset (head == 0)
   -h, --help         Show this help text
 EOF
 }
@@ -83,6 +83,13 @@ done
 shell_quote() {
   printf '%q' "$1"
 }
+
+if [ "${MODE}" = "live" ] && [ "${CREATE_DATASET}" != "1" ] && [ "${ALLOW_MUTATE}" != "1" ]; then
+  echo "Refusing to mutate dataset '${DATASET}' in --live mode without --create-dataset or --allow-mutate." >&2
+  echo "Live mode overwrites /$/evidence/${DATASET}/settings and writes claim proposals, reviews, and withdrawals." >&2
+  echo "Pass --create-dataset to provision a fresh disposable dataset, or --allow-mutate to target an existing empty disposable dataset." >&2
+  exit 2
+fi
 
 if [ "${SPARKLES_WALKTHROUGH_SKIP_VERIFY:-0}" != "1" ]; then
   echo "==> Step 0: Verify deterministic Demo 2.1 fixture pack"
@@ -144,13 +151,6 @@ if [ "${MODE}" = "dry-run" ]; then
   exit 0
 fi
 
-if [ "${CREATE_DATASET}" != "1" ] && [ "${ALLOW_MUTATE}" != "1" ]; then
-  echo "Refusing to mutate dataset '${DATASET}' in --live mode without --create-dataset or --allow-mutate." >&2
-  echo "Live mode overwrites /$/evidence/${DATASET}/settings and writes claim proposals, reviews, and withdrawals." >&2
-  echo "Pass --create-dataset to provision a fresh disposable dataset, or --allow-mutate to target an existing disposable dataset." >&2
-  exit 2
-fi
-
 echo "==> Live mode against ${SERVER_URL} (dataset: ${DATASET})"
 AUTH_ARGS=()
 if [ -n "${TOKEN}" ]; then
@@ -179,6 +179,24 @@ ver = info.get("version")
 claims = info.get("capabilities", {}).get("claims", {})
 print(f"    Server version={ver} claims_capabilities={claims}")
 '
+
+echo "    Verifying target dataset '${DATASET}' is empty (head == 0) before writing settings"
+INIT_COMMITS="$(curl -fsS "${AUTH_ARGS[@]}" "${SERVER_URL}/\$/commits/${DATASET}?limit=1")"
+if ! python3 -B -c '
+import json, sys
+head = json.loads(sys.argv[1]).get("head")
+if head != 0:
+    print(
+        f"Refusing to run walkthrough.sh --live against already-populated dataset "
+        f"(head={head}). The full propose/review/withdraw lifecycle requires a fresh "
+        f"empty disposable dataset (head == 0); pass --create-dataset with a fresh name "
+        f"or target an empty dataset before writing settings.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+' "${INIT_COMMITS}"; then
+  exit 2
+fi
 
 echo "    Applying C25 evidence settings from manifest.json"
 python3 -B -c '

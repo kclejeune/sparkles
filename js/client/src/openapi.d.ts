@@ -7040,6 +7040,7 @@ export interface components {
             scratch?: {
                 creator?: string;
                 keep?: boolean;
+                /** @description Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16). Stored sorted and deduplicated after trimming outer whitespace; each trimmed ID is at most 200 UTF-8 bytes (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. */
                 sharedWith?: string[];
             } | null;
             storage: {
@@ -7076,7 +7077,7 @@ export interface components {
              * @enum {boolean}
              */
             scratch?: false;
-            /** @description Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). Creator or branch `admin` only; cannot be combined with `scratch: false`. */
+            /** @description Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 limit per ID (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. Creator or branch `admin` only; cannot be combined with `scratch: false`. */
             sharedWith?: string[];
         };
         /** @description What a review branch proposes and retracts, its new entities and the text of the sources it cites. */

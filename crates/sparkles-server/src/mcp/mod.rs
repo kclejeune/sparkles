@@ -59,7 +59,7 @@ mod search;
 mod semantic;
 mod session;
 mod share;
-mod stored;
+pub(crate) mod stored;
 mod tasks;
 pub(crate) mod tools;
 pub(crate) use tools::RECALL_PREFLIGHT;

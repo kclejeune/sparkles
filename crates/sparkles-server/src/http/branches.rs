@@ -2246,59 +2246,72 @@ pub(crate) async fn execute(
         }
         return Err(e);
     }
-    // C33 approval queue (P1-1): enforce reviewer eligibility on every HTTP merge and
-    // cherry-pick publishing to main (including async tasks and governance merges).
+    // C33 approval queue (P1-1 / r2 P1.1): bind the live source branch (failing closed on
+    // any source lookup error), enforce reviewer eligibility upfront, and re-verify live
+    // source identity, name, review-queue mark, and policy right before publication.
     if matches!(op, Op::Merge { .. } | Op::CherryPick { .. }) && op.target() == MAIN {
-        let source_info = ds.store.branch_info(op.source()).ok();
+        let source_name = op.source().to_string();
+        let source_info = match ds.store.branch_info(&source_name) {
+            Ok(info) => info,
+            Err(e) => return Err(refused_override(name, &op, &o, dry_run, e.into())),
+        };
         if let Err((status, code, msg)) =
-            crate::assist::check_publish_to_main(st, &ds, p, source_info.as_ref())
+            crate::assist::check_publish_to_main(st, &ds, p, Some(&source_info))
         {
             let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
             let e = err_code(sc, code, msg);
             return Err(refused_override(name, &op, &o, dry_run, e));
         }
-        if let Some(info) = source_info {
-            o.expect_source_id.get_or_insert(info.id);
-            let check_st = st.clone();
-            let check_ds = ds.clone();
-            let check_p = p.clone();
-            let source_id = info.id;
-            let prev = o.write.before_publish.take();
-            o.write.before_publish = Some(sparkles::guard::PublishHook::new(move || {
-                if let Some(prev) = &prev {
-                    (prev.0)()?;
-                }
-                let live_scratch = check_ds.store.branch_scratch_by_id(source_id)?;
-                let settings =
-                    crate::assist::try_memory_settings(&check_st, &check_ds).map_err(|msg| {
-                        Error::invalid(format!("cannot enforce sparqlUpdates policy: {msg}"))
-                    })?;
-                if crate::assist::matched_agent_policy(&check_p, &settings, |a| {
-                    a.sparql_updates == crate::assist::ConversationFacts::Review
-                })
-                .is_some()
-                {
-                    return Err(Error::NotPermitted(
-                        "sparqlUpdates review policy requires another reviewer to merge into main"
-                            .into(),
-                    ));
-                }
-                if let Some(Some(s)) = live_scratch
-                    && let Some(q) = &s.review_queue
-                    && q.kind == "sparqlUpdates"
-                    && q.target == MAIN
-                    && !check_p.is_local()
-                    && (s.creator == check_p.id()
-                        || crate::assist::principal_matches_agent_key(&check_p, &q.agent))
-                {
-                    return Err(Error::NotPermitted(
-                        "another reviewer must approve and merge this review queue into main"
-                            .into(),
-                    ));
-                }
-                Ok(())
-            }));
-        }
+        o.expect_source_id.get_or_insert(source_info.id);
+        let check_st = st.clone();
+        let check_ds = ds.clone();
+        let check_p = p.clone();
+        let source_id = source_info.id;
+        let prev = o.write.before_publish.take();
+        o.write.before_publish = Some(sparkles::guard::PublishHook::new(move || {
+            if let Some(prev) = &prev {
+                (prev.0)()?;
+            }
+            let Some((live_name, live_scratch)) =
+                check_ds.store.branch_name_and_scratch_by_id(source_id)?
+            else {
+                return Err(Error::PreconditionFailed(
+                    "source branch no longer exists under its authorized identity".into(),
+                ));
+            };
+            if live_name != source_name {
+                return Err(Error::PreconditionFailed(
+                    "source branch was renamed before publication".into(),
+                ));
+            }
+            let settings =
+                crate::assist::try_memory_settings(&check_st, &check_ds).map_err(|msg| {
+                    Error::invalid(format!("cannot enforce sparqlUpdates policy: {msg}"))
+                })?;
+            if crate::assist::matched_agent_policy(&check_p, &settings, |a| {
+                a.sparql_updates == crate::assist::ConversationFacts::Review
+            })
+            .is_some()
+            {
+                return Err(Error::NotPermitted(
+                    "sparqlUpdates review policy requires another reviewer to merge into main"
+                        .into(),
+                ));
+            }
+            if let Some(s) = &live_scratch
+                && let Some(q) = &s.review_queue
+                && q.kind == "sparqlUpdates"
+                && q.target == MAIN
+                && !check_p.is_local()
+                && (s.creator == check_p.id()
+                    || crate::assist::principal_matches_agent_key(&check_p, &q.agent))
+            {
+                return Err(Error::NotPermitted(
+                    "another reviewer must approve and merge this review queue into main".into(),
+                ));
+            }
+            Ok(())
+        }));
     }
     if let Some(a) = p.log_name() {
         o.write.author = Some(a.into());

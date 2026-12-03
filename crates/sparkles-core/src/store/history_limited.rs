@@ -185,7 +185,11 @@ impl Store {
         limit: &C,
     ) -> Result<Resolved> {
         if !C::ACCOUNTS {
-            return self.resolve(at);
+            if !C::CHECKS {
+                return self.resolve(at);
+            }
+            let head = limit.lock(&self.writer)?.head;
+            return self.resolve_in(at, head, limit);
         }
         if let At::Snapshot(name) = at
             && !crate::history::valid_name(name)

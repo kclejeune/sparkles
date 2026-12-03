@@ -66,7 +66,11 @@ pub fn run(
     });
     let bound_evidence =
         name == "link_entities" && args.get("evidence") == Some(&Value::Bool(true));
-    let out = dispatch(&t, name, args);
+    let out = if name == "assert_facts" {
+        t.assert_facts_with_binding(args, held.as_ref().map(|r| &r.binding))
+    } else {
+        dispatch(&t, name, args)
+    };
     if let Some(ds) = inbox
         && out.is_ok()
     {
@@ -133,7 +137,8 @@ pub(crate) fn sparql_query_full(
         return Err(t.ctx(&[], 0.0).engine(Error::Cancelled));
     }
     let a: SparqlQueryArgs = parse(args)?;
-    let (out, whole) = t.run_sparql_with(a, Default::default(), true)?;
+    let (out, whole) =
+        t.run_sparql_with(a, Default::default(), true, ResourceRenderOpts::default())?;
     Ok((out, whole.unwrap_or(Value::Null)))
 }
 
@@ -511,11 +516,21 @@ struct Cursor {
     a: String,
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Format {
+pub(crate) enum Format {
     Table,
     Json,
+}
+
+/// Out-of-band rendering overrides for MCP resource reads (`sparkles://{ds}/queries/{q}/results`)
+/// so resource formatting and commit/timing omission never collide with stored-query
+/// parameters (such as an optional `format` parameter) or rely on post-hoc JSON rewriting.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ResourceRenderOpts {
+    pub force_format: Option<Format>,
+    pub omit_commit: bool,
+    pub omit_elapsed_ms: bool,
 }
 
 /// The `reasoning` argument of `sparql_query` and `explain_query`: a boolean, as the other
@@ -1331,7 +1346,18 @@ impl Tools<'_> {
         a: SparqlQueryArgs,
         bindings: sparkles::stored::Bindings,
     ) -> Result<Outcome, ToolError> {
-        self.run_sparql_with(a, bindings, false).map(|(o, _)| o)
+        self.run_sparql_rendered(a, bindings, ResourceRenderOpts::default())
+    }
+
+    /// [`Tools::run_sparql`] with out-of-band resource rendering controls (r2 P3.1).
+    pub(super) fn run_sparql_rendered(
+        &self,
+        a: SparqlQueryArgs,
+        bindings: sparkles::stored::Bindings,
+        render: ResourceRenderOpts,
+    ) -> Result<Outcome, ToolError> {
+        self.run_sparql_with(a, bindings, false, render)
+            .map(|(o, _)| o)
     }
 
     /// [`Tools::run_sparql`], and with `full` the same result in the
@@ -1342,6 +1368,7 @@ impl Tools<'_> {
         a: SparqlQueryArgs,
         bindings: sparkles::stored::Bindings,
         full: bool,
+        render: ResourceRenderOpts,
     ) -> Result<(Outcome, Option<Value>), ToolError> {
         let cfg = self.cfg();
         query_text(&a.query)?;
@@ -1362,7 +1389,7 @@ impl Tools<'_> {
         let max_chars = bounded("maxTermChars", a.max_term_chars, 500, 16, 100_000)? as usize;
         let offset = bounded("offset", a.offset, 0, 0, u64::MAX >> 1)? as usize;
         let exact_total = a.exact_total.unwrap_or(true);
-        let format = a.format.unwrap_or(Format::Table);
+        let format = render.force_format.or(a.format).unwrap_or(Format::Table);
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
         let prefix_map = dataset_prefixes(&ds);
@@ -1448,12 +1475,14 @@ impl Tools<'_> {
         let derived = r.reasoning().and_then(|a| a.header());
         let budget = sparkles::sparql::output::NativeBudget::from_preparation(&controlled)
             .map_err(|e| ctx.engine(e))?;
+        let commit = (!render.omit_commit).then_some(snap.commit);
+        let elapsed_field = (!render.omit_elapsed_ms).then_some(elapsed_ms);
         let rendered = match r.kind {
             QueryKind::Ask => render::owned_ask(
                 &ds.name,
-                snap.commit,
+                commit,
                 r.boolean,
-                elapsed_ms,
+                elapsed_field,
                 derived.as_deref(),
                 format == Format::Json,
                 &budget,
@@ -1471,7 +1500,7 @@ impl Tools<'_> {
                 };
                 let page = QueryPage {
                     dataset: &ds.name,
-                    commit: snap.commit,
+                    commit,
                     query_type: query_type(&parsed),
                     vars,
                     rows,
@@ -1482,7 +1511,7 @@ impl Tools<'_> {
                     max_rows,
                     max_bytes,
                     max_chars,
-                    elapsed_ms,
+                    elapsed_ms: elapsed_field,
                     reasoning: derived.as_deref(),
                 };
                 render::owned_page(&page, &prefixes, format == Format::Json, &budget)

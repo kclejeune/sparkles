@@ -640,6 +640,12 @@ impl Store {
                     };
                     unchanged_target_toggles(self, &set, base, tc, &dopts, &report)?;
                 }
+                let _publish_gate = o
+                    .write
+                    .before_publish
+                    .as_ref()
+                    .map(|_| set.metadata_publish_gate.read());
+                o.write.check_publish()?;
                 report.up_to_date = true;
                 return Ok(MergeOutcome::UpToDate(report));
             }
@@ -810,6 +816,10 @@ impl Store {
         report.conflicts_resolved = plan.resolved;
         report.inferences_excluded = plan.excluded;
         if !plan.remaining.is_empty() {
+            if o.write.before_publish.is_some() {
+                let _publish_gate = set.metadata_publish_gate.read();
+                o.write.check_publish()?;
+            }
             let c = conflict_report(&snap, &plan, o, &w.what, &report)?;
             if preview {
                 report.conflicts = Some(c);
@@ -819,6 +829,10 @@ impl Store {
         }
         if !w.force && plan.changes.is_empty() {
             // nothing to write and no second parent to record
+            if o.write.before_publish.is_some() {
+                let _publish_gate = set.metadata_publish_gate.read();
+                o.write.check_publish()?;
+            }
             report.up_to_date = true;
             return Ok(Step::Done(MergeOutcome::UpToDate(report)));
         }
@@ -826,6 +840,10 @@ impl Store {
         // the refusal that the commit would meet.
         tgt.admit_managed_keys(plan.changes.keys().map(|k| &*k[0]))?;
         if preview {
+            if o.write.before_publish.is_some() {
+                let _publish_gate = set.metadata_publish_gate.read();
+                o.write.check_publish()?;
+            }
             o.progress.report(1.0, "previewed");
             return Ok(Step::Done(MergeOutcome::Merged(report)));
         }
@@ -1442,7 +1460,15 @@ fn plan_merge(
         t_o.retain(|k, _| k[0] != inferred);
         let before = t_t.len();
         t_t.retain(|k, _| k[0] != inferred);
-        excluded = Some((before - t_t.len()) as u64);
+        // Suppress excluded inference counts when source visibility restricts the caller
+        // so hidden inferred toggles never leak into merge previews (r2 P2.5).
+        if !o
+            .source_graphs
+            .as_ref()
+            .is_some_and(|a| !a.reads_everything())
+        {
+            excluded = Some((before - t_t.len()) as u64);
+        }
     }
     let scope = o.scope;
     let mut resolutions: Vec<KeyedResolution> = o

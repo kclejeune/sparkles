@@ -1122,6 +1122,43 @@ impl AppState {
         Ok(ds)
     }
 
+    /// Like [`branch_dataset`](Self::branch_dataset), refusing with `branch-changed`
+    /// unless `branch` still resolves to `expected_id`.
+    pub fn branch_dataset_by_id(
+        &self,
+        main: &Arc<Dataset>,
+        branch: &str,
+        expected_id: uuid::Uuid,
+    ) -> sparkles::Result<Arc<Dataset>> {
+        if branch == sparkles::branch::MAIN {
+            if main.store.dataset_id() != expected_id {
+                return Err(sparkles::Error::Conflict(format!(
+                    "branch {branch} changed before execution; retry"
+                )));
+            }
+            return Ok(main.clone());
+        }
+        let id = main.store.branch_id_of(branch)?;
+        if id != expected_id {
+            return Err(sparkles::Error::Conflict(format!(
+                "branch {branch} changed before execution; retry"
+            )));
+        }
+        if let Some(d) = main.branches.lock().get(branch)
+            && d.store.branch_id() == expected_id
+        {
+            return Ok(d.clone());
+        }
+        let dataset = main.dataset.branch_with_id(branch, expected_id)?;
+        let mut ds = self.wrap_dataset(&main.name, main.kind, dataset, main.ephemeral);
+        Arc::get_mut(&mut ds).expect("just made").branch = Some(BranchOf {
+            name: RwLock::new(branch.to_string()),
+            main: Arc::downgrade(main),
+        });
+        main.branches.lock().insert(branch.to_string(), ds.clone());
+        Ok(ds)
+    }
+
     /// After branch `old` of `main` was renamed `new`: its dataset object, if one is
     /// open, serves the new name, and the old one names nothing.
     pub fn renamed_branch(&self, main: &Arc<Dataset>, old: &str, new: &str) {

@@ -33,11 +33,12 @@ const TS_ERROR_MAPPING = {
 
 async function runLive(manifest, replay, serverUrl, dataset, { createDataset, allowMutate }) {
   if (!createDataset && !allowMutate) {
-    throw new Error(
+    console.error(
       `Refusing to mutate dataset '${dataset}' in --live mode without --create-dataset or --allow-mutate. ` +
         `Live mode overwrites C25 evidence settings and writes claim proposals; pass --create-dataset to ` +
         `provision a fresh disposable dataset or --allow-mutate to target an existing disposable dataset.`,
     );
+    process.exit(2);
   }
   const token = process.env.SPARKLES_TOKEN || '';
   const base = serverUrl.replace(/\/+$/, '');

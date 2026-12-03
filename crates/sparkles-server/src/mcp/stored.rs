@@ -22,6 +22,7 @@ const MAX_TOOL_NAME: usize = 64;
 const MAX_CHANGES: usize = 100;
 
 /// One stored query offered as a tool.
+#[derive(Clone)]
 pub struct StoredTool {
     pub name: String,
     pub dataset: Arc<Dataset>,
@@ -326,12 +327,14 @@ impl McpServer {
     }
 
     /// Run an already-resolved, read-only stored query definition directly (without
-    /// re-resolving by tool name) under normal MCP call admission and tool concurrency slots.
-    pub(super) async fn run_stored_query_def(
+    /// re-resolving by tool name) under normal MCP call admission and tool concurrency slots,
+    /// applying out-of-band resource rendering options (`render`).
+    pub(crate) async fn run_stored_query_def(
         &self,
         tool: StoredTool,
         args: Map<String, Value>,
         mut call: super::Call,
+        render: super::tools::ResourceRenderOpts,
     ) -> Result<super::Outcome, ToolError> {
         self.admit_call(&mut call).await?;
         let Ok(permit) = self.shared.slots.clone().acquire_owned().await else {
@@ -345,25 +348,13 @@ impl McpServer {
                 server: &server,
                 call: &call,
             }
-            .run_stored_query_def(&tool, args)
+            .run_stored_query_def(&tool, args, render)
         })
         .await
         .unwrap_or_else(|e| {
             tracing::error!(target: "sparkles::mcp::stored", request_id, "MCP stored query resource panicked: {e}");
             Err(ToolError::internal(&request_id))
         })
-    }
-
-    /// Blocking variant of [`Self::run_stored_query_def`] for callers already inside an
-    /// admitted blocking task (such as subscription polling).
-    pub(super) fn run_stored_query_def_now(
-        &self,
-        tool: &StoredTool,
-        args: Map<String, Value>,
-        call: &mut super::Call,
-    ) -> Result<super::Outcome, ToolError> {
-        self.prepare_call(call)?;
-        Tools { server: self, call }.run_stored_query_def(tool, args)
     }
 }
 
@@ -396,7 +387,7 @@ impl Tools<'_> {
         if tool.kind == Kind::Update {
             return self.stored_update(tool, args);
         }
-        self.run_stored_query_def(&tool, args)
+        self.run_stored_query_def(&tool, args, super::tools::ResourceRenderOpts::default())
     }
 
     /// Execute an already-checked read-only stored query definition directly, refusing
@@ -405,6 +396,7 @@ impl Tools<'_> {
         &self,
         tool: &StoredTool,
         mut args: Map<String, Value>,
+        render: super::tools::ResourceRenderOpts,
     ) -> Result<super::Outcome, ToolError> {
         if tool.kind == Kind::Update {
             return Err(ToolError::bad_argument(format!(
@@ -450,7 +442,7 @@ impl Tools<'_> {
         rest.insert("dataset".into(), tool.dataset.name.clone().into());
         rest.insert("query".into(), tool.stored.definition.query.clone().into());
         let a: SparqlQueryArgs = super::tools::parse(rest)?;
-        self.run_sparql(a, bindings)
+        self.run_sparql_rendered(a, bindings, render)
     }
 
     /// Run a stored update tool with the preview-first flow of `sparql_update`, on the
@@ -598,6 +590,18 @@ fn is_deterministic_query(q: &spargebra::Query) -> bool {
     }
 }
 
+fn pattern_has_order(mut pattern: &spargebra::algebra::GraphPattern) -> bool {
+    loop {
+        match pattern {
+            spargebra::algebra::GraphPattern::OrderBy { .. } => return true,
+            spargebra::algebra::GraphPattern::Project { inner, .. }
+            | spargebra::algebra::GraphPattern::Distinct { inner }
+            | spargebra::algebra::GraphPattern::Reduced { inner } => pattern = inner.as_ref(),
+            _ => return false,
+        }
+    }
+}
+
 fn query_has_top_level_order(q: &spargebra::Query) -> bool {
     let spargebra::Query::Select { pattern, .. } = q else {
         return false;
@@ -619,7 +623,7 @@ fn is_deterministic_pattern(p: &spargebra::algebra::GraphPattern) -> bool {
     use spargebra::algebra::GraphPattern as GP;
     match p {
         GP::Bgp { .. } | GP::Path { .. } | GP::Values { .. } => true,
-        GP::Service { .. } => false,
+        GP::Service { .. } | GP::Reduced { .. } => false,
         GP::Join { left, right }
         | GP::Union { left, right }
         | GP::Minus { left, right }
@@ -640,11 +644,10 @@ fn is_deterministic_pattern(p: &spargebra::algebra::GraphPattern) -> bool {
         GP::Filter { expr, inner } => {
             is_deterministic_expr(expr) && is_deterministic_pattern(inner)
         }
-        GP::Graph { inner, .. }
-        | GP::Project { inner, .. }
-        | GP::Distinct { inner }
-        | GP::Reduced { inner }
-        | GP::Slice { inner, .. } => is_deterministic_pattern(inner),
+        GP::Graph { inner, .. } | GP::Project { inner, .. } | GP::Distinct { inner } => {
+            is_deterministic_pattern(inner)
+        }
+        GP::Slice { inner, .. } => pattern_has_order(inner) && is_deterministic_pattern(inner),
         GP::Extend {
             inner, expression, ..
         }
@@ -680,12 +683,13 @@ fn is_deterministic_aggregate(agg: &spargebra::algebra::AggregateExpression) -> 
     match agg {
         AE::CountSolutions { .. } => true,
         AE::FunctionCall { name, expr, .. } => {
-            !matches!(name, AF::Sample) && is_deterministic_expr(expr)
+            !matches!(name, AF::Sample | AF::GroupConcat { .. }) && is_deterministic_expr(expr)
         }
         AE::Fold {
             expr, value, order, ..
         } => {
-            is_deterministic_expr(expr)
+            !order.is_empty()
+                && is_deterministic_expr(expr)
                 && value.as_ref().is_none_or(is_deterministic_expr)
                 && order.iter().all(is_deterministic_order)
         }

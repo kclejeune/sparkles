@@ -377,23 +377,20 @@ impl McpServer {
                     )));
                 }
                 let restricted = call.principal.restricted(&ds.name);
-                let mut args = Map::new();
-                if !t.stored.definition.parameters.contains_key("format") {
-                    args.insert("format".into(), json!("json"));
-                }
+                // r2 P3.1: control resource JSON format and omit commit/atCommit/elapsedMs
+                // out-of-band before rendering so stored queries with an optional `format`
+                // parameter still render JSON cleanly and restricted callers get byte-exact
+                // responses with no unfiltered sequence or timing noise.
+                let render = super::tools::ResourceRenderOpts {
+                    force_format: Some(super::tools::Format::Json),
+                    omit_commit: restricted,
+                    omit_elapsed_ms: true,
+                };
                 // Bind the checked definition directly rather than re-resolving by tool name.
-                match self.run_stored_query_def(t, args, call).await {
-                    Ok(Outcome::Structured(mut v)) => {
-                        if restricted && let Some(obj) = v.as_object_mut() {
-                            obj.remove("commit");
-                        }
-                        Ok((kind, v.to_string()))
-                    }
-                    Ok(Outcome::Text(s)) => Ok((kind, strip_commit_if_restricted(s, restricted))),
-                    Ok(Outcome::Retained(p)) => Ok((
-                        kind,
-                        strip_commit_if_restricted(p.as_str().to_string(), restricted),
-                    )),
+                match self.run_stored_query_def(t, Map::new(), call, render).await {
+                    Ok(Outcome::Structured(v)) => Ok((kind, v.to_string())),
+                    Ok(Outcome::Text(s)) => Ok((kind, s)),
+                    Ok(Outcome::Retained(p)) => Ok((kind, p.as_str().to_string())),
                     Err(e) => Err(ContextError::Tool(e)),
                 }
             }
@@ -960,17 +957,4 @@ fn read_entity_resource(
         out["commit"] = json!(commit);
     }
     Ok(out)
-}
-
-fn strip_commit_if_restricted(raw: String, restricted: bool) -> String {
-    if !restricted {
-        return raw;
-    }
-    if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
-        if let Some(obj) = v.as_object_mut() {
-            obj.remove("commit");
-        }
-        return v.to_string();
-    }
-    raw
 }

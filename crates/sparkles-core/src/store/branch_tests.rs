@@ -3271,3 +3271,82 @@ fn unchanged_target_merges_only_over_the_base_quads() {
         assert!(s.merge("dev", "main", &o).is_err());
     }
 }
+
+#[test]
+fn delete_empty_branch_with_id_refuses_concurrent_commit_after_empty_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(&dir.path().join("ds"), Default::default()).unwrap());
+    let info = s.create_branch("queue", &Default::default()).unwrap();
+    let s_hook = s.clone();
+    s.set_failpoint(
+        "branch-delete-head-checked",
+        Some(Arc::new(move |_| {
+            let b = s_hook.branch("queue").unwrap();
+            crate::sparql::update::update(
+                &b,
+                "INSERT DATA { <urn:s> <urn:p> \"concurrent-commit\" }",
+                &Default::default(),
+            )
+            .unwrap();
+        })),
+    );
+    let err = s
+        .delete_empty_branch_with_id("queue", info.id)
+        .expect_err("concurrent commit after empty check must prevent deletion");
+    s.set_failpoint("branch-delete-head-checked", None);
+    assert_eq!(code(&err), "unmerged", "{err}");
+    let after = s.branch_info("queue").expect("queue branch must survive");
+    assert_eq!(after.id, info.id);
+    assert_eq!(after.ahead, 1);
+    let b = s.branch("queue").unwrap();
+    assert!(
+        has(&b, "concurrent-commit"),
+        "second submission's committed triple must remain intact"
+    );
+}
+
+#[test]
+fn diff_changes_and_branches_until_honor_cancel_while_writer_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(&dir.path().join("ds"), Default::default()).unwrap());
+    crate::sparql::update::update(
+        &s,
+        "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+        &Default::default(),
+    )
+    .unwrap();
+    s.create_branch("dev", &Default::default()).unwrap();
+    let _writer = s.write();
+
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let s_bg = s.clone();
+    let handle = std::thread::spawn(move || {
+        let d = s_bg.diff(
+            &crate::history::At::Commit(0),
+            &crate::history::At::Commit(1),
+            &crate::store::DiffOptions {
+                cancel: Some(cancel_bg.clone()),
+                ..Default::default()
+            },
+        );
+        let c = s_bg.changes(
+            0,
+            &crate::store::ChangesOptions {
+                cancel: Some(cancel_bg.clone()),
+                ..Default::default()
+            },
+        );
+        let b = s_bg.branches_until(&crate::guard::WriteOptions {
+            cancel: Some(cancel_bg),
+            ..Default::default()
+        });
+        (d.err(), c.err(), b.err())
+    });
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (d, c, b) = handle.join().unwrap();
+    assert!(matches!(d, Some(Error::Cancelled)), "diff: {d:?}");
+    assert!(matches!(c, Some(Error::Cancelled)), "changes: {c:?}");
+    assert!(matches!(b, Some(Error::Cancelled)), "branches_until: {b:?}");
+}

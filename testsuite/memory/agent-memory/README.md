@@ -167,11 +167,15 @@ Live mode mutates the target dataset: all three harnesses overwrite
 `PUT /$/evidence/{dataset}/settings` and submit fixture proposals via `POST /{dataset}/claims`,
 and `walkthrough.sh --live` also accepts and withdraws a fixture claim and probes stateless MCP
 `resources/templates/list` (`MCP-Protocol-Version: 2026-07-28`) when `/$/mcp` is enabled. To
-prevent accidental modification of an existing dataset, every harness refuses `--live` unless
-either `--create-dataset` (which provisions a fresh disposable in-memory dataset via
-`POST /$/datasets` and fails if the name already exists) or `--allow-mutate` (explicitly
-targeting an existing disposable dataset) is passed. Rerunning against an already-populated
-disposable dataset replays idempotency keys rather than minting new commits.
+prevent accidental modification of an existing dataset, every harness refuses `--live` with
+exit code `2` unless either `--create-dataset` (which provisions a fresh disposable in-memory
+dataset via `POST /$/datasets` and fails if the name already exists) or `--allow-mutate`
+(explicitly targeting an existing disposable dataset) is passed. Because `walkthrough.sh --live`
+exercises the full propose, review, withdraw, and re-acceptance refusal lifecycle with head
+preconditions, it requires a fresh empty disposable dataset (`head == 0`) and refuses an
+already-populated target before writing evidence settings. The Python and TypeScript live
+harnesses run settings, proposal/replay, direct-write refusal, and `Q01` checks and replay
+proposal idempotency keys when rerun against a dataset they already populated.
 
 ```sh
 testsuite/memory/agent-memory/harness/walkthrough.sh --live --server http://127.0.0.1:3030 --dataset ops-memory-demo --create-dataset

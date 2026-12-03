@@ -201,27 +201,79 @@ impl Tools<'_> {
         // the engine refuses LOAD too, should the check above not have parsed the update
         opts.forbid_remote_load = true;
         opts.forbid_file_load = true;
-        if !is_patch && plan.is_some() {
-            // Reject syntax errors before allocating a review branch.
-            sparkles::sparql::update::parse_update(text, &opts).map_err(|e| ctx.engine(e))?;
+        if plan.is_some() {
+            if is_patch {
+                // Reject RDF Patch syntax errors before allocating a review branch.
+                let mut reader = sparkles::patch::PatchReader::text(text.as_bytes());
+                let mut rows = 0usize;
+                while reader.next_row().map_err(|e| ctx.engine(e))?.is_some() {
+                    rows += 1;
+                    if rows.is_multiple_of(1024) {
+                        if self.call.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err(ctx.engine(sparkles::Error::Cancelled));
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(ctx.engine(sparkles::Error::Timeout));
+                        }
+                    }
+                }
+            } else {
+                // Reject SPARQL Update syntax errors before allocating a review branch.
+                sparkles::sparql::update::parse_update(text, &opts).map_err(|e| ctx.engine(e))?;
+            }
+        }
+        struct CreatedQueueCleanup {
+            main: std::sync::Arc<crate::state::Dataset>,
+            branch: String,
+            id: uuid::Uuid,
+            armed: bool,
+        }
+        impl Drop for CreatedQueueCleanup {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if self
+                    .main
+                    .dataset
+                    .delete_empty_branch_with_id(&self.branch, self.id)
+                    .is_ok()
+                {
+                    let mut cached = self.main.branches.lock();
+                    if cached
+                        .get(&self.branch)
+                        .is_some_and(|d| d.store.branch_id() == self.id)
+                    {
+                        cached.remove(&self.branch);
+                    }
+                }
+            }
         }
         let mut branch_existed = false;
-        let mut created_id: Option<uuid::Uuid> = None;
+        let mut cleanup_guard: Option<CreatedQueueCleanup> = None;
+        let mut queue_binding: Option<super::memory::policy::QueueBinding> = None;
         let target_ds = if let Some(plan) = &plan {
             if self.call.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(ctx.engine(sparkles::Error::Cancelled));
             }
             if main_ds.store.branch_info(&plan.branch).is_ok() {
-                super::memory::policy::verify_queue_branch(
+                let id = super::memory::policy::verify_queue_branch(
                     &main_ds,
                     &plan.branch,
                     &self.call.principal,
                     &plan.queue,
                 )?;
                 branch_existed = true;
+                queue_binding = Some(super::memory::policy::QueueBinding {
+                    main: main_ds.clone(),
+                    branch: plan.branch.clone(),
+                    id,
+                    creator: self.call.principal.id(),
+                    queue: plan.queue.clone(),
+                });
                 self.server
                     .state
-                    .branch_dataset(&main_ds, &plan.branch)
+                    .branch_dataset_by_id(&main_ds, &plan.branch, id)
                     .map_err(|e| ctx.engine(e))?
             } else {
                 // Verify branch-creation grants and limits before either a first dry run
@@ -230,7 +282,7 @@ impl Tools<'_> {
                 if dry_run {
                     main_ds.clone()
                 } else {
-                    created_id = super::memory::policy::ensure_queue_branch(
+                    let qb = super::memory::policy::ensure_queue_branch(
                         self.server,
                         self.call,
                         &main_ds,
@@ -238,9 +290,24 @@ impl Tools<'_> {
                         plan.note.clone(),
                         &plan.queue,
                     )?;
+                    if qb.created {
+                        cleanup_guard = Some(CreatedQueueCleanup {
+                            main: main_ds.clone(),
+                            branch: plan.branch.clone(),
+                            id: qb.id,
+                            armed: true,
+                        });
+                    }
+                    queue_binding = Some(super::memory::policy::QueueBinding {
+                        main: main_ds.clone(),
+                        branch: plan.branch.clone(),
+                        id: qb.id,
+                        creator: self.call.principal.id(),
+                        queue: plan.queue.clone(),
+                    });
                     self.server
                         .state
-                        .branch_dataset(&main_ds, &plan.branch)
+                        .branch_dataset_by_id(&main_ds, &plan.branch, qb.id)
                         .map_err(|e| ctx.engine(e))?
                 }
             }
@@ -258,7 +325,9 @@ impl Tools<'_> {
             precondition: a.if_head.map(if_head),
             no_wait: false,
             preview_as_new_branch: dry_run && plan.is_some() && !branch_existed,
-            before_publish: None,
+            before_publish: queue_binding
+                .as_ref()
+                .map(super::memory::policy::QueueBinding::publish_hook),
             graphs: opts.graphs.clone(),
             dry_run: dry_run.then_some(sparkles::preview::DryRun {
                 changes,
@@ -270,38 +339,15 @@ impl Tools<'_> {
         };
         // a caller limited to some graphs learns that the guard refused, not its results
         let restricted = opts.graphs.is_some();
-        let cleanup_created = || {
-            if let (Some(plan), Some(id)) = (&plan, created_id) {
-                let _marks = crate::assist::SCRATCH_MARKS.lock();
-                if let Ok(info) = main_ds.store.branch_info(&plan.branch)
-                    && info.id == id
-                    && info.ahead == 0
-                {
-                    let _ = main_ds.dataset.delete_branch_with_id(
-                        &plan.branch,
-                        id,
-                        &sparkles::branch::DeleteOptions {
-                            force: true,
-                            reparent: false,
-                            release_holds: false,
-                        },
-                    );
-                    main_ds.branches.lock().remove(&plan.branch);
-                }
-            }
-        };
-        let refused = |e: sparkles::Error| {
-            cleanup_created();
-            match e {
-                sparkles::Error::Rejected(_) if restricted => ToolError::new(
-                    "validation-failed",
-                    422,
-                    format!(
-                        "the {what} does not conform to the dataset's validation guard; nothing was written"
-                    ),
+        let refused = |e: sparkles::Error| match e {
+            sparkles::Error::Rejected(_) if restricted => ToolError::new(
+                "validation-failed",
+                422,
+                format!(
+                    "the {what} does not conform to the dataset's validation guard; nothing was written"
                 ),
-                e => ctx.engine(e),
-            }
+            ),
+            e => ctx.engine(e),
         };
         let elapsed = || (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
         let attach_dry_plan = |mut doc: Value| {
@@ -364,13 +410,15 @@ impl Tools<'_> {
                 Err(e) => return Err(refused(e)),
                 Ok(stats) => {
                     let Some(receipt) = stats.commit else {
-                        cleanup_created();
                         return Err(ToolError::internal(&self.call.request_id));
                     };
                     (receipt, stats.inserted, stats.deleted, None)
                 }
             }
         };
+        if let Some(guard) = &mut cleanup_guard {
+            guard.armed = false;
+        }
         let mut out = write_outcome(
             &target_ds.name,
             &receipt,

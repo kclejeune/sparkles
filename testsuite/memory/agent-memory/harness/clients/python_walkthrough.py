@@ -134,12 +134,14 @@ def run_live(
     allow_mutate: bool = False,
 ) -> None:
     if not create_dataset and not allow_mutate:
-        raise SystemExit(
+        print(
             f"Refusing to mutate dataset {dataset!r} in --live mode without --create-dataset "
             "or --allow-mutate. Live mode overwrites C25 evidence settings and writes claim "
             "proposals; pass --create-dataset to provision a fresh disposable dataset or "
-            "--allow-mutate to target an existing disposable dataset."
+            "--allow-mutate to target an existing disposable dataset.",
+            file=sys.stderr,
         )
+        raise SystemExit(2)
     token = os.environ.get("SPARKLES_TOKEN") or None
     st, info = _http_call(server_url, "GET", "/$/server", token=token)
     assert st == 200, f"GET /$/server failed: {st} {info}"

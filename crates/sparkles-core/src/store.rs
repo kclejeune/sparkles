@@ -8295,11 +8295,28 @@ impl Store {
             }
             // a walk of the directory during the build counted the candidate
             self.quota.invalidate();
+            self.failpoint("before-publish-gate");
+            let publish_gate = o.before_publish.as_ref().and_then(|_| {
+                self.branching
+                    .set()
+                    .map(|s| s.metadata_publish_gate.read_arc())
+            });
+            o.check_publish().map_err(SparqlLoadError::Store)?;
+            drop(publish_gate);
             return Err(SparqlLoadError::Store(Error::DryRun(Box::new(
                 preview.map_err(SparqlLoadError::Store)?,
             ))));
         }
-        // the last check of the bulk commit, before anything of it becomes durable
+        // the last check of the bulk commit, before anything of it becomes durable.
+        // Hold the branch-metadata publish gate across `check_publish` and generation
+        // publication so concurrent scratch revocations or renames linearize strictly
+        // before or after this commit.
+        self.failpoint("before-publish-gate");
+        let _publish_gate = o.before_publish.as_ref().and_then(|_| {
+            self.branching
+                .set()
+                .map(|s| s.metadata_publish_gate.read_arc())
+        });
         if let Err(e) = o.check_publish() {
             drop(gen_);
             if self.root.is_some() {
@@ -10030,6 +10047,15 @@ impl WriteTxn<'_> {
         }
         if self.bulk.is_empty() {
             if let Some(dr) = self.opts.dry_run.clone() {
+                self.store.failpoint("before-publish-gate");
+                let _publish_gate = self.opts.before_publish.as_ref().and_then(|_| {
+                    self.store
+                        .branching
+                        .set()
+                        .map(|s| s.metadata_publish_gate.read_arc())
+                });
+                self.opts.check_publish()?;
+                drop(_publish_gate);
                 return Err(Error::DryRun(Box::new(self.preview_log(&dr)?)));
             }
             if self.net_ins == 0 && self.net_del == 0 && !self.force {
@@ -10038,14 +10064,36 @@ impl WriteTxn<'_> {
                     // prefixes are reconciled against the control frame sequence inside
                     // `publish_control_only` so a refused control frame never publishes
                     // them.
+                    self.store.failpoint("before-publish-gate");
+                    let _publish_gate = self.opts.before_publish.as_ref().and_then(|_| {
+                        self.store
+                            .branching
+                            .set()
+                            .map(|s| s.metadata_publish_gate.read_arc())
+                    });
                     self.opts.check_publish()?;
                     return self.publish_control_only();
                 }
                 // no net change: no commit, nothing to validate or publish
                 if !self.staged_prefixes.is_empty() {
+                    self.store.failpoint("before-publish-gate");
+                    let _publish_gate = self.opts.before_publish.as_ref().and_then(|_| {
+                        self.store
+                            .branching
+                            .set()
+                            .map(|s| s.metadata_publish_gate.read_arc())
+                    });
                     self.opts.check_publish()?;
                     let staged = std::mem::take(&mut self.staged_prefixes);
                     self.store.add_prefixes(staged)?;
+                } else if self.opts.before_publish.is_some() {
+                    self.store.failpoint("before-publish-gate");
+                    let _publish_gate = self
+                        .store
+                        .branching
+                        .set()
+                        .map(|s| s.metadata_publish_gate.read_arc());
+                    self.opts.check_publish()?;
                 }
                 let head = self.guard.head;
                 return Ok(Receipt {
@@ -10073,7 +10121,17 @@ impl WriteTxn<'_> {
                 }
                 other => other?,
             };
-            // the last check, after the validation, right before publication
+            // the last check, after the validation, right before publication. Hold the
+            // branch-metadata publish gate across `check_publish` and publication so a
+            // concurrent scratch revocation or rename linearizes strictly before or
+            // after this commit (lock order: writer -> metadata_publish_gate -> table).
+            self.store.failpoint("before-publish-gate");
+            let _publish_gate = self.opts.before_publish.as_ref().and_then(|_| {
+                self.store
+                    .branching
+                    .set()
+                    .map(|s| s.metadata_publish_gate.read_arc())
+            });
             self.opts.check_publish()?;
             let staged_prefixes = std::mem::take(&mut self.staged_prefixes);
             if staged_prefixes.is_empty() {
