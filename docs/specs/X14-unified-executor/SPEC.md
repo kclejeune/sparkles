@@ -2243,15 +2243,51 @@ the 1% noise band), five unambiguous decrease flags, one bimodal (`B`) downward 
 `count-all` streaming (inconclusive pending rerun), a typical two-context-switch drop on
 single-batch streaming samples (`7.00` to `5.00`), and 0.50 to 1.50 fewer context
 switches on the four predominantly in-place default queries. The hand-off implementation
-has shipped, while item 534 remains open for valid isolated twelve-thread timing
-confirmation, an adherent X14 sub-0.3 ms Intel gate run, and resolution or explicit
-acceptance of the confirmed one-thread costs in item 1680 (which also retains unresolved
-diagnostic points and earlier `5369883f..dcdf4726` observations, with `fbe62c12..dcdf4726`
-as an unmeasured candidate range). The
-[synthetic results](../../benchmarks/synthetic/RESULTS.md#isolated-confirmation-of-fbe62c12-against-5369883f)
+has shipped. A subsequent quiet `atlas` run executed unmodified
+`scripts/x08-gates/latency.sh --base --tip` (without `--force`, paired `wally`
+`nix develop` release builds with `MBX_LEARNED_INCREMENTAL=false`, identical compilers and
+build-configuration JSONs, twelve `A,B,B,A` rounds of 200 timed requests, both orders
+combined via `scripts/x08-gates/combine.py`, same-binary control, and full untimed TSV
+plus 316,800 timed native JSON answer checks per mode across all eleven stage-4 sub-0.3 ms
+queries including `predicate-subjects`). One protocol difference from
+[X14's Intel rule](PLAN.md#the-intel-rule) applies: that plan specifies both builds sharing
+one store, whereas unmodified `scripts/x08-gates/latency.sh --base --tip` loads separate
+stores per binary in `tip-second` and `tip-first` and sets `SHARE_STORE=1` only on `same`.
+The timings are retained with that store arrangement disclosed pending reconciliation of
+the plan and harness. All three modes returned identical answers (`the answers agree`)
+after passing preflight at 99.70% to 99.80% idle and 0.00% steal. Streaming execution
+passed all eleven queries (`0.9045` to `0.9978`, upper 95% bounds `0.9257` to `1.0044`,
+−3.25 to −0.12 µs), resolving `subquery-agg` (`0.9960`, −0.66 µs) and passing
+`predicate-subjects` (`0.9856`, −0.12 µs). Default execution passed all eleven queries
+(`minus` `0.8080`, −50.18 µs; `subquery-agg` `0.9878`, −2.01 µs; `predicate-subjects`
+`1.0025`, +0.02 µs; all sub-15 µs queries within +0.02 to +0.24 µs). Eager execution passed
+nine queries and failed two: `path-plus` (`1.0501`, 95% interval `1.0319` to `1.0642`,
++0.59 µs) and `types-grouped` (`1.0736`, 95% interval `1.0542` to `1.0833`, +0.57 µs),
+while eager `minus` (`1.0104`, 95% interval `1.0079` to `1.0136`, +3.82 µs) passed X14's
+1.02 upper bound while triggering the repository's real-cost classification. Targeted
+one-thread hardware instruction counts (`scripts/request-insn.py` on `atlas`, exact paired
+builds, kernel instructions unavailable) returned zero flags (`verdict: clean`) on eager
+`path-plus` (`1.0013` instructions, `0.997` CPU time), `types-grouped` (`1.0002`
+instructions, `0.999` CPU time) and `minus` (`1.0001` instructions, `1.005` CPU time). In
+addition, seven controlled same-binary (`fbe62c12` against itself, `SHARE_STORE=1`)
+multi-thread streaming runs on quiet `atlas` tested `curl` and persistent clients, no
+spinners, six-P-core and twelve-CPU `SCHED_IDLE` spinners, and a six-thread non-SMT P-core
+control (`0,2,4,6,8,10`); all seven tested configurations failed `nsc-bench-summary.py`'s
+3% spread bound at 9.7% to 25.2%. That diagnostic conclusion is limited to those seven
+tested configurations and does not establish an underlying cause or rule out untested
+configurations. Item 534 therefore remains open for resolving or explicitly accepting the
+two eager sub-0.3 ms gate misses (`path-plus` and `types-grouped`), reconciling the
+harness store arrangement with X14's shared-store wording, valid multi-thread confirmation
+under a host or acceptance method that can pass validity, and resolution or explicit
+acceptance of the confirmed one-thread costs in item 1680 (which now also tracks the three
+eager gate entries alongside unresolved diagnostic points and earlier `5369883f..dcdf4726`
+observations, with `fbe62c12..dcdf4726` as an unmeasured candidate range). The
+[synthetic results](../../benchmarks/synthetic/RESULTS.md#sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12)
 give every ratio and the
+[sub-0.3 ms gate run record](../../benchmarks/synthetic/runs/2026-12-03-sub300us-gate-atlas-fbe62c12/README.md)
+and
 [isolated run record](../../benchmarks/synthetic/runs/2026-12-02-streamed-response-atlas-fbe62c12/README.md)
-holds the samples alongside the earlier
+hold the samples alongside the earlier
 [dcdf4726 run record](../../benchmarks/synthetic/runs/2026-11-28-streamed-response-atlas-dcdf4726/README.md).
 
 ### One writer per format and exact row accounting (items 828 and 243)

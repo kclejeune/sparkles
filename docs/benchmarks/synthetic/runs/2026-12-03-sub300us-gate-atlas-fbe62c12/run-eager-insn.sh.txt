@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export TMPDIR=/tmp
+export PATH="/run/current-system/sw/bin:/etc/profiles/per-user/kclejeune/bin:$HOME/.nix-profile/bin:/run/wrappers/bin:$PATH"
+LANE="$HOME/lanes/wd-x14-534-sub300us-atlas"
+exec >"$LANE/eager-insn.log" 2>&1
+finish() {
+    code=$?
+    printf "%s\n" "$code" > "$LANE/eager-insn.exit.tmp"
+    mv "$LANE/eager-insn.exit.tmp" "$LANE/eager-insn.exit"
+}
+trap finish EXIT
+cd "$LANE"
+exec 9>"$HOME/lanes/.bench.lock"
+flock 9
+exec 8>"$HOME/lanes/.heavy.lock"
+flock 8
+(cd "$LANE/bin" && sha256sum -c binaries.sha256)
+rm -rf "$LANE/eager-insn"
+python3 "$HOME/lanes/wd-x14-534-atlas/scripts/request-insn.py" run \
+    --a "$LANE/bin/sparkles-base" --label-a 5369883f \
+    --b "$LANE/bin/sparkles-tip" --label-b fbe62c12 \
+    --data "$HOME/lanes/wd-x14-534-atlas/data.nt.zst" \
+    --queries "$LANE/work-eager/queries" \
+    --only "path-plus,types-grouped,minus" \
+    --execution "eager" \
+    --rounds 4 --reps 50 --warmup 5 --max-window-ms 1500 \
+    --server-cpu 2 --client-cpu 4 --rayon-threads 1 --port 31536 \
+    --out "$LANE/eager-insn" || true
+python3 "$HOME/lanes/wd-x14-534-atlas/scripts/request-insn.py" summarize "$LANE/eager-insn" > "$LANE/eager-insn/summary.md" || true
+rm -rf "$LANE/eager-insn/store-A" "$LANE/eager-insn/store-B"
+echo "EAGER_INSN_DONE at $(date -u +%FT%TZ)"
