@@ -126,74 +126,108 @@ struct DataCursor {
 }
 
 /// Snapshot of a dataset's semantic query configuration sampled consistently with a
-/// stored-query watch evaluation (r4 P2.3).
+/// stored-query watch evaluation (r4 P2.3, r5 P1.1 & P2.1).
 struct QueryConfigSample {
     prefixes: BTreeMap<String, String>,
     mode: sparkles::reasoning::ReasoningMode,
     has_reasoning_record: bool,
-    has_rdfs: bool,
+    rdfs: Option<Arc<sparkles::sparql::rdfs::RdfsOnRead>>,
+    aggregate_errors: sparkles::sparql::AggregateErrors,
+    describe: sparkles::sparql::describe::DescribeOptions,
+    store_rev: u64,
+    dataset_rev: u64,
     fingerprint: u64,
 }
 
-fn sample_query_config(ds: &crate::state::Dataset) -> QueryConfigSample {
-    let prefixes = super::tools::dataset_prefixes(ds);
-    let query_reasoning = ds.dataset.query_reasoning();
-    let mode = query_reasoning
-        .as_ref()
-        .and_then(|s| s.default_mode())
-        .unwrap_or_default();
-    let record = ds.read_reasoning();
-    let has_reasoning_record = record.is_some();
-    let rdfs_ptr = ds
-        .dataset
-        .query_options()
-        .rdfs
-        .as_ref()
-        .map_or(0usize, |r| Arc::as_ptr(r) as usize);
-    let has_rdfs = rdfs_ptr != 0;
-    let aggregate_errors = format!("{:?}", ds.store.aggregate_errors());
-    let describe = serde_json::to_string(&ds.store.describe_settings()).unwrap_or_default();
-    let query_setting_json = query_reasoning
-        .as_ref()
-        .and_then(|s| serde_json::to_string(s).ok());
-    let record_fp = record.as_ref().map(|r| {
-        hash(&(
-            (
-                &r.profile,
-                r.inferred,
-                r.commit,
-                &r.position_source,
-                &r.dataset_id,
-                &r.rules,
-            ),
-            (
-                &r.vocabularies,
-                r.geo_default_geometry,
-                r.inherited_stale,
-                r.inputs
-                    .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok()),
-                &r.input_graphs,
-                &r.watched_graphs,
-                &r.fetched_imports,
-            ),
-        ))
-    });
-    let fingerprint = hash(&(
-        &prefixes,
-        query_setting_json,
-        record_fp,
-        rdfs_ptr,
-        aggregate_errors,
-        describe,
-    ));
-    QueryConfigSample {
-        prefixes,
-        mode,
-        has_reasoning_record,
-        has_rdfs,
-        fingerprint,
+fn sample_query_config(ds: &crate::state::Dataset) -> Option<QueryConfigSample> {
+    // Retry briefly if a concurrent settings write lands mid-sample; never hold two
+    // setting locks simultaneously (r5 P1.1) and return `None` if settings keep moving.
+    for _ in 0..3 {
+        let store_rev = ds.store.query_config_revision();
+        let dataset_rev = ds.dataset.query_config_revision();
+
+        let prefixes = super::tools::dataset_prefixes(ds);
+        let query_reasoning = ds.dataset.query_reasoning();
+        let mode = query_reasoning
+            .as_ref()
+            .and_then(|s| s.default_mode())
+            .unwrap_or_default();
+        let (has_reasoning_record, record_fp) = {
+            let record = ds.read_reasoning();
+            let fp = record.as_ref().map(|r| {
+                hash(&(
+                    (
+                        &r.profile,
+                        r.inferred,
+                        r.commit,
+                        &r.position_source,
+                        &r.dataset_id,
+                        &r.rules,
+                    ),
+                    (
+                        &r.vocabularies,
+                        r.geo_default_geometry,
+                        r.inherited_stale,
+                        r.inputs
+                            .as_ref()
+                            .and_then(|v| serde_json::to_string(v).ok()),
+                        &r.input_graphs,
+                        &r.watched_graphs,
+                        &r.fetched_imports,
+                    ),
+                ))
+            });
+            (record.is_some(), fp)
+        };
+        #[cfg(test)]
+        {
+            let hook = AFTER_REASONING_SAMPLE
+                .lock()
+                .get(&ds.store.owner_dataset_id())
+                .cloned();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // Sample RDFS on read directly rather than via `Dataset::query_options()` so
+        // `DatasetState::reasoning` is never locked twice or held across another lock.
+        let rdfs = ds.dataset.reasoning().rdfs().get();
+        let rdfs_ptr = rdfs.as_ref().map_or(0usize, |r| Arc::as_ptr(r) as usize);
+        let aggregate_errors = ds.store.aggregate_errors();
+        let describe = ds.store.describe_settings();
+
+        if ds.store.query_config_revision() != store_rev
+            || ds.dataset.query_config_revision() != dataset_rev
+        {
+            continue;
+        }
+
+        let aggregate_errors_str = format!("{aggregate_errors:?}");
+        let describe_json = serde_json::to_string(&describe).unwrap_or_default();
+        let query_setting_json = query_reasoning
+            .as_ref()
+            .and_then(|s| serde_json::to_string(s).ok());
+        let fingerprint = hash(&(
+            &prefixes,
+            query_setting_json,
+            record_fp,
+            rdfs_ptr,
+            aggregate_errors_str,
+            describe_json,
+        ));
+        return Some(QueryConfigSample {
+            prefixes,
+            mode,
+            has_reasoning_record,
+            rdfs,
+            aggregate_errors,
+            describe,
+            store_rev,
+            dataset_rev,
+            fingerprint,
+        });
     }
+    None
 }
 
 /// Outcome of comparing caller-visible changes between two commits.
@@ -280,6 +314,74 @@ pub(crate) fn install_fail_next_watch_query(
     let key = (dataset_id, query.into());
     FAIL_NEXT_WATCH_QUERY.lock().insert(key.clone());
     FailNextWatchQueryGuard { key }
+}
+
+#[cfg(test)]
+pub(crate) type AfterReasoningSampleHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+static AFTER_REASONING_SAMPLE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<uuid::Uuid, AfterReasoningSampleHook>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) struct AfterReasoningSampleGuard {
+    dataset_id: uuid::Uuid,
+}
+
+#[cfg(test)]
+impl Drop for AfterReasoningSampleGuard {
+    fn drop(&mut self) {
+        AFTER_REASONING_SAMPLE.lock().remove(&self.dataset_id);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_after_reasoning_sample(
+    dataset_id: uuid::Uuid,
+    hook: impl Fn() + Send + Sync + 'static,
+) -> AfterReasoningSampleGuard {
+    AFTER_REASONING_SAMPLE
+        .lock()
+        .insert(dataset_id, Arc::new(hook));
+    AfterReasoningSampleGuard { dataset_id }
+}
+
+#[cfg(test)]
+type WatchQueryConfigHookPair = (
+    Option<Arc<dyn Fn() + Send + Sync>>,
+    Option<Arc<dyn Fn() + Send + Sync>>,
+);
+
+#[cfg(test)]
+static WATCH_QUERY_CONFIG_HOOKS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<(uuid::Uuid, String), WatchQueryConfigHookPair>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) struct WatchQueryConfigHooksGuard {
+    key: (uuid::Uuid, String),
+}
+
+#[cfg(test)]
+impl Drop for WatchQueryConfigHooksGuard {
+    fn drop(&mut self) {
+        WATCH_QUERY_CONFIG_HOOKS.lock().remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_watch_query_config_hooks(
+    dataset_id: uuid::Uuid,
+    query: impl Into<String>,
+    before_options: Option<Arc<dyn Fn() + Send + Sync>>,
+    before_verify: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> WatchQueryConfigHooksGuard {
+    let key = (dataset_id, query.into());
+    WATCH_QUERY_CONFIG_HOOKS
+        .lock()
+        .insert(key.clone(), (before_options, before_verify));
+    WatchQueryConfigHooksGuard { key }
 }
 
 fn cancelled_or_expired(deadline: Instant, cancel: &Arc<AtomicBool>) -> bool {
@@ -696,8 +798,30 @@ impl McpServer {
             &bindings.lists,
         )
         .ok()?;
+        #[cfg(test)]
+        {
+            let hook = WATCH_QUERY_CONFIG_HOOKS
+                .lock()
+                .get(&(ds.store.owner_dataset_id(), tool.query.clone()))
+                .and_then(|(before_options, _)| before_options.clone());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let default_graph_extra = if reasoning {
+            vec![sparkles::reasoning::INFERRED_GRAPH.to_string()]
+        } else {
+            Vec::new()
+        };
+        let rdfs = if reasoning { config.rdfs.clone() } else { None };
+        let defaults = ds.dataset.query_options_from_sampled(
+            rdfs,
+            default_graph_extra,
+            config.describe.clone(),
+            config.aggregate_errors,
+        );
         let mut opts = tools
-            .query_options(&ds.name, Endpoint::Query, reasoning, deadline, prefix_map)
+            .query_options_with_defaults(&ds.name, Endpoint::Query, defaults, deadline, prefix_map)
             .ok()?;
         tools.apply_demand(ds, mode, None, None, &mut opts).ok()?;
         opts.initial_bindings = bindings.initial;
@@ -715,10 +839,22 @@ impl McpServer {
         let mut res =
             sparkles::sparql::execute_source(view.read_source(), &ds.store, &parsed, &opts, 0.0)
                 .ok()?;
-        // Confirm semantic query configuration did not change mid-evaluation (e.g.
-        // concurrent `PUT /$/reason/{ds}/query` or materialization record install) so
-        // the caller never caches a cursor keyed by a mismatched configuration.
-        if sample_query_config(ds).fingerprint != config.fingerprint {
+        #[cfg(test)]
+        {
+            let hook = WATCH_QUERY_CONFIG_HOOKS
+                .lock()
+                .get(&(ds.store.owner_dataset_id(), tool.query.clone()))
+                .and_then(|(_, before_verify)| before_verify.clone());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // Confirm no semantic query configuration changed mid-evaluation (including an
+        // A -> B -> A replacement that restores the prior value) so the caller never
+        // caches a cursor keyed by a mismatched configuration (r4 P2.3, r5 P2.1).
+        if ds.store.query_config_revision() != config.store_rev
+            || ds.dataset.query_config_revision() != config.dataset_rev
+        {
             return None;
         }
         let ordered = tool.has_top_level_order();
@@ -1085,7 +1221,9 @@ impl McpServer {
                     return ResourcePoll::TransientError;
                 };
                 let ver = tool.stored.version.version;
-                let config = sample_query_config(&ds);
+                let Some(config) = sample_query_config(&ds) else {
+                    return ResourcePoll::TransientError;
+                };
                 if let Some(c) = *cursor
                     && c.instance == instance
                     && c.commit == head
@@ -1110,7 +1248,7 @@ impl McpServer {
                     && c.config == Some(config.fingerprint)
                     && head > c.commit
                     && !config.has_reasoning_record
-                    && !config.has_rdfs
+                    && config.rdfs.is_none()
                     && config.mode.demand().is_none()
                 {
                     match caller_visible_dataset_changed(

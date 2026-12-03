@@ -812,6 +812,28 @@ impl Tools<'_> {
                 .stored_inference_view(reasoning)
                 .apply(&mut defaults);
         }
+        self.query_options_with_defaults(ds, endpoint, defaults, deadline, prefixes)
+    }
+
+    pub(super) fn query_options_with_defaults(
+        &self,
+        ds: &str,
+        endpoint: crate::auth::Endpoint,
+        defaults: QueryOptions,
+        deadline: Instant,
+        prefixes: &BTreeMap<String, String>,
+    ) -> Result<QueryOptions, Error> {
+        // a grant limited to other endpoints does not reach this tool
+        if !self
+            .call
+            .principal
+            .can_at(ds, endpoint, crate::auth::Level::Read)
+        {
+            return Err(Error::NotPermitted(format!(
+                "the {} endpoint of /{ds} is not allowed",
+                endpoint.as_str()
+            )));
+        }
         // the MCP memory budget, and no spill, which MCP calls do not use
         let budgets = sparkles::Budgets {
             timeout: Some(remaining(deadline)?),

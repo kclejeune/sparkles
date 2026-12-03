@@ -5487,3 +5487,352 @@ roles = ["{long_role}"]
         "pending review branch entry misclassified compact queue: {pending_branch}"
     );
 }
+
+/// r5 P1.1: `sample_query_config` must drop `ds.read_reasoning()` before sampling RDFS
+/// (and sample RDFS directly without `Dataset::query_options()`) so concurrent reasoning
+/// publication cannot deadlock stored-query watch polling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demo21_r6_p1_1_stored_query_poll_does_not_deadlock_concurrent_reasoning_publish() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut st =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+    let state = Arc::new(st);
+    let ds = state.attach("r6deadlock", DbType::Memory, None).unwrap();
+    let app = crate::http::router(state.clone());
+
+    sparkles::sparql::update::update(
+        &ds.store,
+        &format!(
+            "INSERT DATA {{
+                <urn:x> a <urn:Sub> .
+                GRAPH <{}> {{ <urn:x> a <urn:Super> . }}
+            }}",
+            sparkles::reasoning::INFERRED_GRAPH
+        ),
+        &Default::default(),
+    )
+    .unwrap();
+    let head = ds.store.head_commit().seq;
+
+    let put_q = send(
+        &app,
+        axum::http::Request::put("/$/queries/r6deadlock/has_super")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "query": "ASK { <urn:x> a <urn:Super> }",
+                    "mcp": true
+                }))
+                .unwrap(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(put_q.status.is_success(), "{}", put_q.text());
+
+    let uri = "sparkles://r6deadlock/queries/has_super/results".to_string();
+
+    // Inject a concurrent `set_reasoning` publication inside `sample_query_config` right
+    // after reading the reasoning record and before reading RDFS. Under the r5 recursive
+    // read-lock bug, `record` was still held here so `set_reasoning` blocked forever and
+    // `query_options()` deadlocked behind the queued writer.
+    let fired = Arc::new(AtomicBool::new(false));
+    let published = Arc::new(AtomicBool::new(false));
+    let ds_hook = ds.clone();
+    let fired_hook = Arc::clone(&fired);
+    let published_hook = Arc::clone(&published);
+    let _hook = crate::mcp::notify::install_after_reasoning_sample(
+        ds.store.owner_dataset_id(),
+        move || {
+            if fired_hook.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let ds_writer = ds_hook.clone();
+            let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
+            let writer = std::thread::spawn(move || {
+                let res = ds_writer
+                    .set_reasoning(Some(sparkles::reasoning::ReasoningRecord {
+                        profile: "rdfs".into(),
+                        inferred: 1,
+                        commit: Some(head),
+                        ..Default::default()
+                    }))
+                    .map_err(|e| e.to_string());
+                let _ = done_tx.send(res);
+            });
+            let res = done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("concurrent set_reasoning must not deadlock with sample_query_config");
+            res.expect("set_reasoning must succeed");
+            writer.join().unwrap();
+            published_hook.store(true, Ordering::Release);
+        },
+    );
+
+    let mcp = McpServer::new(
+        state.clone(),
+        McpConfig {
+            watch_interval: Duration::from_millis(25),
+            ..McpConfig::default()
+        },
+    );
+    let mut watcher = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || {
+            mcp.watcher(
+                Principal::local(),
+                &Watch {
+                    tools: false,
+                    resources: false,
+                    uris: vec![uri.clone()],
+                },
+            )
+        }),
+    )
+    .await
+    .expect("watcher initialization must not deadlock")
+    .unwrap();
+    assert!(fired.load(Ordering::Acquire), "hook must have fired");
+    assert!(
+        published.load(Ordering::Acquire),
+        "concurrent reasoning publication must have completed"
+    );
+    drop(_hook);
+
+    // Clearing the record at the same head still wakes the live watcher cleanly.
+    ds.set_reasoning(None).unwrap();
+    let evt = tokio::time::timeout(Duration::from_secs(3), watcher.next())
+        .await
+        .expect("watcher must observe subsequent reasoning clear");
+    assert_eq!(
+        evt,
+        Change::Updated("sparkles://r6deadlock/queries/has_super/results".into())
+    );
+}
+
+/// r5 P2.1: A -> B -> A configuration transitions between sampling, options/demand
+/// construction, and post-query verification must never cache B's result under A's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demo21_r6_p2_1_stored_query_watch_rejects_aba_config_race() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Part A: `aggregate_errors` Spec -> Jena -> Spec across options construction and
+    // post-query verification.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+        let state = Arc::new(st);
+        let ds = state.attach("r6aba_agg", DbType::Memory, None).unwrap();
+        let app = crate::http::router(state.clone());
+
+        sparkles::sparql::update::update(
+            &ds.store,
+            "INSERT DATA { <urn:s> <urn:item> <urn:i1>, <urn:i2> . <urn:i1> <urn:val> 10 . }",
+            &Default::default(),
+        )
+        .unwrap();
+        // Start under Jena (`MAX` over [10, unbound] is unbound; under Spec it is 10).
+        ds.store
+            .set_aggregate_errors_setting(Some(sparkles::sparql::AggregateErrors::Jena))
+            .unwrap();
+
+        let put_q = send(
+            &app,
+            axum::http::Request::put("/$/queries/r6aba_agg/max_err")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "query": "SELECT (MAX(?x) AS ?m) WHERE { <urn:s> <urn:item> ?item . OPTIONAL { ?item <urn:val> ?x } }",
+                        "mcp": true
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert!(put_q.status.is_success(), "{}", put_q.text());
+
+        let uri = "sparkles://r6aba_agg/queries/max_err/results".to_string();
+        let mcp = McpServer::new(
+            state.clone(),
+            McpConfig {
+                watch_interval: Duration::from_millis(25),
+                ..McpConfig::default()
+            },
+        );
+        // Baseline cached under Jena (`?m` unbound).
+        let mut watcher = mcp.watcher(
+            Principal::local(),
+            &Watch {
+                tools: false,
+                resources: false,
+                uris: vec![uri.clone()],
+            },
+        );
+
+        let before_fired = Arc::new(AtomicBool::new(false));
+        let verify_fired = Arc::new(AtomicBool::new(false));
+        let ds_before = ds.clone();
+        let ds_verify = ds.clone();
+        let before_flag = Arc::clone(&before_fired);
+        let verify_flag = Arc::clone(&verify_fired);
+        let _hooks = crate::mcp::notify::install_watch_query_config_hooks(
+            ds.store.owner_dataset_id(),
+            "max_err",
+            Some(Arc::new(move || {
+                if !before_flag.swap(true, Ordering::AcqRel) {
+                    // After sampling `Spec` (A), flip to `Jena` (B) before options build.
+                    ds_before
+                        .store
+                        .set_aggregate_errors_setting(Some(sparkles::sparql::AggregateErrors::Jena))
+                        .unwrap();
+                }
+            })),
+            Some(Arc::new(move || {
+                if !verify_flag.swap(true, Ordering::AcqRel) {
+                    // Restore `Spec` (A) before post-query verification.
+                    ds_verify
+                        .store
+                        .set_aggregate_errors_setting(Some(sparkles::sparql::AggregateErrors::Spec))
+                        .unwrap();
+                }
+            })),
+        );
+
+        // Switch steady setting to `Spec` (A, where `MAX` yields `10`). The first poll
+        // hits the A -> B -> A race, must reject caching, and the next tick at steady
+        // `Spec` must emit `Change::Updated`.
+        ds.store
+            .set_aggregate_errors_setting(Some(sparkles::sparql::AggregateErrors::Spec))
+            .unwrap();
+
+        let evt = tokio::time::timeout(Duration::from_secs(3), watcher.next())
+            .await
+            .expect("watcher must recover from aggregate_errors A -> B -> A race and notify");
+        assert_eq!(evt, Change::Updated(uri));
+        assert!(before_fired.load(Ordering::Acquire));
+        assert!(verify_fired.load(Ordering::Acquire));
+    }
+
+    // Part B: `query_reasoning` A -> B -> A race across `apply_demand` and post-query
+    // verification (where `apply_demand` actually executes under B while the post-query
+    // sample sees A again).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        st.mcp = Some(conf(&st, &["--mcp-allow-update"]));
+        let state = Arc::new(st);
+        let ds = state.attach("r6aba_dem", DbType::Memory, None).unwrap();
+        let app = crate::http::router(state.clone());
+
+        sparkles::sparql::update::update(
+            &ds.store,
+            "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA { <urn:Sub> rdfs:subClassOf <urn:Super> . <urn:x> a <urn:Sub> . }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let setting_a = sparkles::reasoning::QuerySetting {
+            default: Some("demand".into()),
+            profile: Some("rdfs".into()),
+            ..Default::default()
+        };
+        let setting_b = sparkles::reasoning::QuerySetting {
+            default: Some("demand".into()),
+            profile: Some("rules".into()),
+            rules: Some("[r1: (?s <urn:unrelated> ?o) -> (?s <urn:unrelated2> ?o)]".into()),
+            ..Default::default()
+        };
+
+        // Start under setting B (ASK = false).
+        ds.dataset
+            .set_query_reasoning(Some(setting_b.clone()))
+            .unwrap();
+
+        let put_q = send(
+            &app,
+            axum::http::Request::put("/$/queries/r6aba_dem/has_super")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "query": "ASK { <urn:x> a <urn:Super> }",
+                        "mcp": true
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert!(put_q.status.is_success(), "{}", put_q.text());
+
+        let uri = "sparkles://r6aba_dem/queries/has_super/results".to_string();
+        let mcp = McpServer::new(
+            state.clone(),
+            McpConfig {
+                watch_interval: Duration::from_millis(25),
+                ..McpConfig::default()
+            },
+        );
+        // Baseline cached under setting B (false).
+        let mut watcher = mcp.watcher(
+            Principal::local(),
+            &Watch {
+                tools: false,
+                resources: false,
+                uris: vec![uri.clone()],
+            },
+        );
+
+        let before_fired = Arc::new(AtomicBool::new(false));
+        let verify_fired = Arc::new(AtomicBool::new(false));
+        let ds_before = ds.clone();
+        let ds_verify = ds.clone();
+        let before_flag = Arc::clone(&before_fired);
+        let verify_flag = Arc::clone(&verify_fired);
+        let setting_a_restore = setting_a.clone();
+        let setting_b_race = setting_b.clone();
+        let _hooks = crate::mcp::notify::install_watch_query_config_hooks(
+            ds.store.owner_dataset_id(),
+            "has_super",
+            Some(Arc::new(move || {
+                if !before_flag.swap(true, Ordering::AcqRel) {
+                    // After sampling A (rdfs -> true), flip to B (unrelated rules -> false)
+                    // so `apply_demand` executes with B and returns `false`.
+                    ds_before
+                        .dataset
+                        .set_query_reasoning(Some(setting_b_race.clone()))
+                        .unwrap();
+                }
+            })),
+            Some(Arc::new(move || {
+                if !verify_flag.swap(true, Ordering::AcqRel) {
+                    // Restore A before post-query verification so fingerprint(after) == fingerprint(before),
+                    // while `dataset.query_config_revision()` has advanced by 2.
+                    ds_verify
+                        .dataset
+                        .set_query_reasoning(Some(setting_a_restore.clone()))
+                        .unwrap();
+                }
+            })),
+        );
+
+        // Switch to setting A (rdfs -> true). Without monotonic revision checks, the first
+        // poll would cache B's `false` under A's key and never emit an update.
+        ds.dataset.set_query_reasoning(Some(setting_a)).unwrap();
+
+        let evt = tokio::time::timeout(Duration::from_secs(3), watcher.next())
+            .await
+            .expect("watcher must reject demand A -> B -> A race and notify on steady A");
+        assert_eq!(evt, Change::Updated(uri));
+        assert!(before_fired.load(Ordering::Acquire));
+        assert!(verify_fired.load(Ordering::Acquire));
+    }
+}

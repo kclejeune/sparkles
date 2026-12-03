@@ -145,9 +145,13 @@ impl Dataset {
         )?;
         if ds.store().root().is_none() {
             ds.state().inherit_reasoning(source.state())?;
-            *ds.state().rdfs.write() = source.state().rdfs.read().as_ref().map(|r| {
-                std::sync::Arc::new(crate::sparql::rdfs::RdfsOnRead::new(r.source.clone()))
-            });
+            {
+                let mut dst = ds.state().rdfs.write();
+                *dst = source.state().rdfs.read().as_ref().map(|r| {
+                    std::sync::Arc::new(crate::sparql::rdfs::RdfsOnRead::new(r.source.clone()))
+                });
+                ds.state().bump_query_config_revision();
+            }
             let guard = source
                 .write_guard()
                 .map(|guard| guard.fork_for_store(ds.store()))
