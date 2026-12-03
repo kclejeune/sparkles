@@ -98,6 +98,15 @@ impl Default for ValidateOptions {
     }
 }
 
+pub(crate) fn normalize_deadline(
+    deadline: Option<Instant>,
+    timeout: Option<Duration>,
+    now: Instant,
+) -> Option<Instant> {
+    let relative = timeout.and_then(|timeout| now.checked_add(timeout));
+    deadline.into_iter().chain(relative).min()
+}
+
 pub(crate) struct ValidationControls {
     pub deadline: Option<Instant>,
     pub cancel: Option<Arc<AtomicBool>>,
@@ -106,11 +115,8 @@ pub(crate) struct ValidationControls {
 
 impl ValidationControls {
     fn new(opts: &ValidateOptions) -> Self {
-        let relative = opts
-            .timeout
-            .and_then(|timeout| Instant::now().checked_add(timeout));
         Self {
-            deadline: opts.deadline.into_iter().chain(relative).min(),
+            deadline: normalize_deadline(opts.deadline, opts.timeout, Instant::now()),
             cancel: opts.cancel.clone(),
             cancellation: opts.cancellation.clone(),
         }
