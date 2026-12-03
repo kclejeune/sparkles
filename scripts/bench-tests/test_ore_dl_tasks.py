@@ -1311,9 +1311,11 @@ print(json.dumps({{"task": "realization", "consistent": True, "individuals": 1, 
             self.assertEqual(judged[0]["konclude"]["outcome"], "failed")
 
             # Also verify ours-compare directly rejects missing `individuals` or missing `consistent`
-            # even when given a valid 0-byte reference
+            # even when given a valid 0-byte reference backed by explicit producer evidence
             valid_ref = Path(d) / "valid_ref.ofn"
             valid_ref.write_text("")
+            valid_ref_rep = Path(d) / "valid_ref.json"
+            valid_ref_rep.write_text(json.dumps({"task": "realization", "consistent": True, "individuals": 0}))
             for bad_rep in [
                 {"complete": True, "outside": 0, "consistent": True},
                 {"complete": True, "outside": 0, "consistent": True, "individuals": None},
@@ -1325,7 +1327,8 @@ print(json.dumps({{"task": "realization", "consistent": True, "individuals": 1, 
                 res = json.loads(subprocess.check_output([
                     sys.executable, str(ELK_DIR / "ours-compare.py"),
                     "--task", "realization", "--strict", "--status", "0", "--name", "z",
-                    "--konclude", str(valid_ref), "--report", str(rp), "--realization", str(empty),
+                    "--konclude", str(valid_ref), "--konclude-report", str(valid_ref_rep),
+                    "--report", str(rp), "--realization", str(empty),
                 ], text=True))
                 self.assertEqual(res["outcome"], "failed", f"expected failed for {bad_rep}, got {res}")
 
@@ -1555,6 +1558,308 @@ print("Total processing time: 5 ms.")
             self.assertFalse(rows["inc_r2"]["sparklesComplete"])
             self.assertFalse(rows["inc_r2"]["complete"])
             self.assertEqual(rows["inc_r2"]["rejectReason"], "incomplete")
+
+    def test_dl_oracle_iri_validation_builtin_prefix_protection_and_parens_in_iri(self):
+        """R3 P2-2: Preserve built-in prefixes, validate IRIs per RFC 3987 §2.2, and allow
+        legal parentheses inside angle-bracketed IRIs."""
+        with tempfile.TemporaryDirectory() as d:
+            # 1. Rebinding built-in prefixes (owl, rdf, rdfs, xsd) to another IRI must fail
+            for pfx in ("owl", "rdf", "rdfs", "xsd"):
+                shadow = Path(d) / f"shadow_{pfx}.ofn"
+                shadow.write_text(
+                    f"Prefix({pfx}:=<urn:shadow:>)\n"
+                    "SubClassOf(owl:Thing owl:Nothing)\n"
+                )
+                with self.assertRaises(ValueError, msg=f"rebound {pfx} must fail read_consistency"):
+                    DL_ORACLE.read_consistency(str(shadow))
+                with self.assertRaises(ValueError, msg=f"rebound {pfx} must fail read_realization"):
+                    DL_ORACLE.read_realization(str(shadow))
+
+            # Re-declaring a built-in prefix with its exact canonical IRI remains legal
+            canonical_owl = Path(d) / "canonical_owl.ofn"
+            canonical_owl.write_text(
+                "Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n"
+                "SubClassOf(owl:Thing owl:Nothing)\n"
+            )
+            self.assertEqual(DL_ORACLE.read_consistency(str(canonical_owl)), "inconsistent")
+            c_canon, _, _ = DL_ORACLE.read_realization(str(canonical_owl))
+            self.assertFalse(c_canon)
+
+            # 2. Invalid IRIs per RFC 3987 §2.2 must be rejected in all functional positions
+            for idx, bad_iri in enumerate([
+                "urn:bad|iri",
+                "urn:bad\\iri",
+                "urn:bad^iri",
+                "urn:bad{iri}",
+                'urn:bad"iri',
+                "urn:bad`iri",
+                "urn:bad%2G",
+                "noscheme",
+                "urn:a#b#c",
+                "urn:a[0]",
+            ]):
+                bad_file = Path(d) / f"bad_iri_{idx}.ofn"
+                bad_file.write_text(f"ClassAssertion(<{bad_iri}> <urn:i>)\n")
+                with self.assertRaises(ValueError, msg=f"invalid IRI {bad_iri!r} must fail read_consistency"):
+                    DL_ORACLE.read_consistency(str(bad_file))
+                with self.assertRaises(ValueError, msg=f"invalid IRI {bad_iri!r} must fail read_realization"):
+                    DL_ORACLE.read_realization(str(bad_file))
+
+            # 3. Legal parentheses inside angle-bracketed IRIs must be parsed cleanly
+            parens = Path(d) / "parens.ofn"
+            parens.write_text(
+                "Ontology(<urn:ont(1)>\n"
+                "Declaration(NamedIndividual(<urn:i(1)>))\n"
+                "Declaration(Class(<urn:a(b)>))\n"
+                "SubClassOf(<urn:a(b)> <urn:c(d)>)\n"
+                "EquivalentClasses(<urn:c(d)> <urn:e(f)>)\n"
+                "ClassAssertion(<urn:a(b)> <urn:i(1)>)\n"
+                ")\n"
+            )
+            self.assertEqual(DL_ORACLE.read_consistency(str(parens)), "consistent")
+            c_ok, inds_ok, types_ok = DL_ORACLE.read_realization(str(parens))
+            self.assertTrue(c_ok)
+            self.assertEqual(inds_ok, {"urn:i(1)"})
+            self.assertEqual(types_ok["urn:i(1)"], {THING, "urn:a(b)"})
+
+    def test_blank_only_realization_and_unbacked_standalone_zero_byte_references_rejected(self):
+        """R3 P2-3: Blank-only realization files and standalone zero-byte references without
+        explicit producer evidence (`consistent is True` and integer `individuals == 0`) must
+        never be certified as equal."""
+        with tempfile.TemporaryDirectory() as d:
+            # 1. Benchmark fixture: both realization files contain " \n" and both arms have
+            #    only {"complete": true} -> must NOT produce equal or enter accepted summary.
+            out = Path(d) / "run_blank"
+            (out / "r1" / "sparkles").mkdir(parents=True)
+            (out / "r1" / "konclude").mkdir(parents=True)
+            (out / "run-meta.json").write_text(json.dumps({
+                "runId": "r_blank", "task": "realization", "rounds": 1, "repeat": 1,
+                "wallAligned": True, "strata": {"b.owl": "horn"},
+            }))
+            (out / "r1" / "sparkles" / "b.t1.real").write_text(" \n")
+            (out / "r1" / "konclude" / "b.t1.ofn").write_text(" \n")
+            (out / "r1" / "sparkles" / "b.t1.json").write_text(json.dumps({"complete": True}))
+            (out / "r1" / "sparkles" / "b.t1.err").write_text("")
+            (out / "r1" / "konclude" / "b.t1.json").write_text(json.dumps({"complete": True}))
+            (out / "r1" / "konclude" / "b.t1.err").write_text("")
+            (out / "log.txt").write_text(
+                "r1 sparkles b t1 status=0 wallMs=5.0 runId=r_blank\n"
+                "r1 konclude b t1 status=0 wallMs=10.0 runId=r_blank\n"
+            )
+            judged = BENCH.judge_run(str(out), "realization", strict=True)
+            self.assertEqual(len(judged), 1)
+            self.assertEqual(judged[0]["reference"], "none")
+            self.assertEqual(judged[0]["sparkles"]["outcome"], "no-reference")
+            self.assertEqual(judged[0]["konclude"]["outcome"], "failed")
+            rows = BENCH.analyze_run(str(out), "realization")
+            self.assertEqual(len(rows), 1)
+            self.assertFalse(rows[0]["accepted"])
+
+            # 2. Standalone ours-compare.py: zero-byte and blank-only --konclude / --hermit
+            #    references without a producer report must return no-reference even against a
+            #    verified empty Sparkles result.
+            s_empty = Path(d) / "s_empty.real"
+            s_empty.write_text("")
+            s_blank = Path(d) / "s_blank.real"
+            s_blank.write_text(" \n")
+            s_ok_rep = Path(d) / "s_ok.json"
+            s_ok_rep.write_text(json.dumps({
+                "complete": True, "outside": 0, "rules": 0, "partial": {},
+                "consistency": "consistent", "consistent": True, "individuals": 0,
+            }))
+            s_min_rep = Path(d) / "s_min.json"
+            s_min_rep.write_text(json.dumps({"complete": True}))
+
+            ref_zero = Path(d) / "ref_zero.ofn"
+            ref_zero.write_text("")
+            ref_blank = Path(d) / "ref_blank.ofn"
+            ref_blank.write_text(" \n")
+            ref_ok_rep = Path(d) / "ref_ok.json"
+            ref_ok_rep.write_text(json.dumps({"task": "realization", "consistent": True, "individuals": 0}))
+            ref_bad_rep = Path(d) / "ref_bad.json"
+            ref_bad_rep.write_text(json.dumps({"complete": True}))
+
+            for flag, rep_flag in [("--konclude", "--konclude-report"), ("--hermit", "--hermit-report")]:
+                for ref_path in (ref_zero, ref_blank):
+                    # No producer report -> no-reference
+                    res_no_rep = json.loads(subprocess.check_output([
+                        sys.executable, str(ELK_DIR / "ours-compare.py"),
+                        "--task", "realization", "--strict", "--status", "0", "--name", "z",
+                        flag, str(ref_path), "--report", str(s_ok_rep), "--realization", str(s_empty),
+                    ], text=True))
+                    self.assertEqual(res_no_rep["outcome"], "no-reference", res_no_rep)
+
+                    # Uncertified producer report -> no-reference
+                    res_bad_rep = json.loads(subprocess.check_output([
+                        sys.executable, str(ELK_DIR / "ours-compare.py"),
+                        "--task", "realization", "--strict", "--status", "0", "--name", "z",
+                        flag, str(ref_path), rep_flag, str(ref_bad_rep),
+                        "--report", str(s_ok_rep), "--realization", str(s_empty),
+                    ], text=True))
+                    self.assertEqual(res_bad_rep["outcome"], "no-reference", res_bad_rep)
+
+                    # Certified reference + blank-only Sparkles with {"complete": true} -> failed
+                    res_blank_s = json.loads(subprocess.check_output([
+                        sys.executable, str(ELK_DIR / "ours-compare.py"),
+                        "--task", "realization", "--strict", "--status", "0", "--name", "z",
+                        flag, str(ref_path), rep_flag, str(ref_ok_rep),
+                        "--report", str(s_min_rep), "--realization", str(s_blank),
+                    ], text=True))
+                    self.assertEqual(res_blank_s["outcome"], "failed", res_blank_s)
+
+                    # Certified reference + certified empty Sparkles -> equal
+                    res_both_ok = json.loads(subprocess.check_output([
+                        sys.executable, str(ELK_DIR / "ours-compare.py"),
+                        "--task", "realization", "--strict", "--status", "0", "--name", "z",
+                        flag, str(ref_path), rep_flag, str(ref_ok_rep),
+                        "--report", str(s_ok_rep), "--realization", str(s_empty),
+                    ], text=True))
+                    self.assertEqual(res_both_ok["outcome"], "equal", res_both_ok)
+
+    def test_prelaunch_cleanup_propagates_permission_error_instead_of_reusing_stale_raw(self):
+        """R3 P2-4: Prelaunch unlink failure (PermissionError) must abort cleanly rather than
+        reusing a stale raw output file in both konclude.py and ore-dl-bench.py."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            fake_noop = Path(d) / "fake_noop.py"
+            fake_noop.write_text(f"""#!{sys.executable}
+print("Ontology parsed in 1 ms.")
+print("Ontology 'o1' is consistent.")
+print("Total processing time: 4 ms.")
+""")
+            os.chmod(fake_noop, os.stat(fake_noop).st_mode | stat.S_IXUSR)
+            inp = Path(d) / "o1.owl"
+            inp.write_text("Prefix(:=<urn:ex:>)\nOntology(\nDeclaration(Class(:A))\n)\n")
+
+            # 1. konclude.py run: simulated PermissionError when unlinking stale raw file
+            out_cons = Path(d) / "out.cons"
+            stale_raw = Path(str(out_cons) + ".konclude.txt")
+            stale_raw.write_text("true\n")
+            real_unlink = os.unlink
+
+            def deny_stale(path, *args, **kwargs):
+                if os.path.abspath(path) == os.path.abspath(stale_raw):
+                    raise PermissionError(13, "Permission denied", path)
+                return real_unlink(path, *args, **kwargs)
+
+            k_args = KONCLUDE.build_parser().parse_args([
+                "run", "--konclude", str(fake_noop), "--task", "consistency",
+                "--threads", "1", "--output", str(out_cons), str(inp),
+            ])
+            with mock.patch("os.unlink", side_effect=deny_stale):
+                with self.assertRaises(PermissionError):
+                    KONCLUDE.run(k_args)
+            self.assertFalse(out_cons.exists(), "canonical output must not be written after unlink error")
+
+            # Also verify konclude.py subprocess exits non-zero on a real read-only directory
+            if os.geteuid() != 0:
+                ro_dir = Path(d) / "ro_konclude"
+                ro_dir.mkdir()
+                ro_out = ro_dir / "out.cons"
+                ro_raw = Path(str(ro_out) + ".konclude.txt")
+                ro_raw.write_text("true\n")
+                os.chmod(ro_dir, 0o555)
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, str(ELK_DIR / "konclude.py"), "run",
+                         "--konclude", str(fake_noop), "--task", "consistency",
+                         "--threads", "1", "--output", str(ro_out), str(inp)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertFalse(ro_out.exists())
+                finally:
+                    os.chmod(ro_dir, 0o755)
+
+            # 2. ore-dl-bench.py direct native Konclude launch: PermissionError on stale raw
+            files_dir = Path(d) / "files"
+            files_dir.mkdir()
+            (files_dir / "o1.owl").write_text(inp.read_text())
+            bench_out = Path(d) / "bench_out"
+            k_dir = bench_out / "r1" / "konclude"
+            k_dir.mkdir(parents=True)
+            stale_bench_raw = k_dir / "o1.t1.konclude.txt"
+            stale_bench_raw.write_text("true\n")
+
+            fake_s = Path(d) / "fake_s.py"
+            fake_s.write_text(f"""#!{sys.executable}
+import json, sys
+out = sys.argv[sys.argv.index("--output") + 1]
+open(out, "w").write("consistent\\n")
+print(json.dumps({{"task": "consistency", "complete": True, "outside": 0, "rules": 0,
+                   "partial": {{}}, "consistency": "consistent", "consistent": True,
+                   "readMs": 1.0, "classifyMs": [1.0], "classifyMedianMs": 1.0}}))
+""")
+            os.chmod(fake_s, os.stat(fake_s).st_mode | stat.S_IXUSR)
+
+            def deny_bench_stale(path, *args, **kwargs):
+                if os.path.abspath(path) == os.path.abspath(stale_bench_raw):
+                    raise PermissionError(13, "Permission denied", path)
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch("os.unlink", side_effect=deny_bench_stale):
+                with self.assertRaises(PermissionError):
+                    BENCH.main([
+                        "run", "--task", "consistency",
+                        "--sparkles", str(fake_s), "--konclude", str(fake_noop),
+                        "--files-dir", str(files_dir), "--out", str(bench_out),
+                        "--threads", "1", "--rounds", "1", "--repeat", "1",
+                        "--timeout", "0", "--no-scope", "o1.owl",
+                    ])
+            # Konclude must not have produced a status=0 log entry or canonical output
+            log_text = (bench_out / "log.txt").read_text() if (bench_out / "log.txt").exists() else ""
+            self.assertNotIn("r1 konclude o1 t1 status=0", log_text)
+            self.assertFalse((k_dir / "o1.t1.cons").exists())
+
+    def test_analyzer_rejects_metadata_backed_judge_row_omitting_task(self):
+        """R3 P2-5: A metadata-backed judge.jsonl row carrying the current runId but omitting
+        `task` (or setting it to None) must be rejected and must not authorize a timing ratio."""
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "run"
+            (out / "r1" / "sparkles").mkdir(parents=True)
+            (out / "r1" / "konclude").mkdir(parents=True)
+            (out / "run-meta.json").write_text(json.dumps({
+                "runId": "run_cur", "task": "consistency", "rounds": 1, "repeat": 1,
+                "wallAligned": True, "strata": {"no_task.owl": "horn", "null_task.owl": "horn"},
+            }))
+            for name in ("no_task", "null_task"):
+                (out / "r1" / "sparkles" / f"{name}.t1.json").write_text(json.dumps({
+                    "task": "consistency", "complete": True, "outside": 0, "rules": 0,
+                    "partial": {}, "tier": "horn", "consistency": "consistent", "consistent": True,
+                    "readMs": 1.0, "classifyMs": [2.0], "classifyMedianMs": 2.0,
+                }))
+                (out / "r1" / "konclude" / f"{name}.t1.json").write_text(json.dumps({
+                    "task": "consistency", "consistent": True,
+                    "parseMs": [1.0], "totalMs": [5.0], "consistencyMs": [4.0], "wallMs": [10.0],
+                }))
+            (out / "log.txt").write_text(
+                "r1 sparkles no_task t1 status=0 wallMs=5.0 runId=run_cur\n"
+                "r1 konclude no_task t1 status=0 wallMs=10.0 runId=run_cur\n"
+                "r1 sparkles null_task t1 status=0 wallMs=5.0 runId=run_cur\n"
+                "r1 konclude null_task t1 status=0 wallMs=10.0 runId=run_cur\n"
+            )
+            (out / "judge.jsonl").write_text("\n".join([
+                json.dumps({
+                    "runId": "run_cur", "name": "no_task", "threads": 1,
+                    "reference": "hermit",
+                    "sparkles": {"outcome": "equal"}, "konclude": {"outcome": "equal"},
+                }),
+                json.dumps({
+                    "runId": "run_cur", "task": None, "name": "null_task", "threads": 1,
+                    "reference": "hermit",
+                    "sparkles": {"outcome": "equal"}, "konclude": {"outcome": "equal"},
+                }),
+            ]) + "\n")
+
+            rows = BENCH.analyze_run(str(out), "consistency")
+            by_name = {r["name"]: r for r in rows}
+            for name in ("no_task", "null_task"):
+                self.assertFalse(by_name[name]["accepted"])
+                self.assertEqual(by_name[name]["rejectReason"], "stale-judge")
+                self.assertIsNone(by_name[name]["sparklesOutcome"])
+            md = BENCH.format_markdown(rows, "consistency")
+            self.assertIn("| `horn` | 1 | 2 | 0 | 0 | 0 | 0 | 0 | 2 | – | – | 0 | 0 |", md)
 
 
 if __name__ == "__main__":

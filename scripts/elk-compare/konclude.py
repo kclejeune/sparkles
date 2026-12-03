@@ -633,11 +633,12 @@ def log_ms(text, pattern):
 
 
 def _remove_if_exists(path):
-    if path and os.path.exists(path):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
 
 
 def run(args):

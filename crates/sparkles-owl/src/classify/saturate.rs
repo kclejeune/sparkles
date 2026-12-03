@@ -329,7 +329,12 @@ impl Subs {
     #[inline]
     pub fn insert(&mut self, x: Ex) -> bool {
         match self {
-            Subs::Set(set) => set.insert(x),
+            Subs::Set(set) => {
+                if set.len() == set.capacity() && set.contains(&x) {
+                    return false;
+                }
+                set.insert(x)
+            }
             Subs::List(list) => {
                 if has(list, x) {
                     return false;

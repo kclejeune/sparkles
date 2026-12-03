@@ -350,11 +350,12 @@ def load_last_json(path):
 
 
 def _remove_if_exists(path):
-    if path and os.path.exists(path):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
 
 
 def _load_run_meta(out_dir):
@@ -563,12 +564,26 @@ def _report_confirms_empty_realization(report):
     return type(inds) is int and inds == 0
 
 
+def _is_blank_file(path):
+    """Return True iff `path` contains zero non-whitespace characters."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for chunk in iter(lambda: f.read(65536), ""):
+            if chunk.strip():
+                return False
+    return True
+
+
 def _valid_realization_file(path, report=None, require_report_for_empty=True):
-    """Admit a non-empty realization file, or a 0-byte realization file backed by a clean
-    report explicitly confirming `consistent is True` and integer `individuals == 0`."""
+    """Admit a realization file with substantive (non-whitespace) content, or a blank/0-byte
+    realization file backed by a clean report explicitly confirming `consistent is True` and
+    integer `individuals == 0`."""
     if not path or not os.path.isfile(path):
         return False
-    if os.path.getsize(path) > 0:
+    try:
+        blank = _is_blank_file(path)
+    except OSError:
+        return False
+    if not blank:
         return True
     if report is None:
         return not require_report_for_empty
@@ -683,6 +698,7 @@ def judge_run(out_dir, task, hermit_dir=None, strict=False, out_path=None):
             )
             or ""
         )
+        h_json_path = os.path.join(hermit_dir, f"{name}.json") if hermit_dir else ""
         oc_cmd = [
             sys.executable,
             "-I",
@@ -695,8 +711,12 @@ def judge_run(out_dir, task, hermit_dir=None, strict=False, out_path=None):
             name,
             "--hermit",
             h_ref,
+            "--hermit-report",
+            h_json_path if h_ref else "",
             "--konclude",
             k_ref,
+            "--konclude-report",
+            k_json_path if k_ref else "",
             "--report",
             s_json,
             "--stderr",
@@ -847,7 +867,11 @@ def analyze_run(out_dir, task, judge_path=None, strata_path=None, rows_path=None
                     key = (j["name"], j["threads"])
                     j_task = j.get("task")
                     j_run_id = j.get("runId")
-                    if j_task is not None and j_task != task:
+                    if meta is not None:
+                        if j_task != task:
+                            stale_judge.add(key)
+                            continue
+                    elif j_task is not None and j_task != task:
                         stale_judge.add(key)
                         continue
                     if run_id is not None:

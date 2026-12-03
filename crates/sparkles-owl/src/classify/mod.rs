@@ -18815,33 +18815,42 @@ impl Saturation {
                     continue;
                 }
                 if let Some(nom_ex) = self.interner.get(&Node::Nominal(u as u32)) {
-                    self.visit_satisfiable_named_subsumers(nom_ex, |s| {
-                        tick(1)?;
-                        if matches!(ix.head(s).node, Node::Class(_)) {
-                            ensure_rep_entry(
-                                &mut by_rep,
-                                &mut by_rep_map_bytes,
-                                r,
-                                totals,
-                                &mut scratch_bytes,
-                            )?;
-                            let entry = by_rep.entry(r).or_default();
-                            if let Some(grow) = reserve_vec(
-                                entry.len(),
-                                entry.capacity(),
-                                std::mem::size_of::<Ex>(),
-                                1,
-                                totals,
-                                &mut scratch_bytes,
-                            )? {
-                                entry
-                                    .try_reserve_exact(grow)
-                                    .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
+                    self.visit_satisfiable_named_subsumers(
+                        nom_ex,
+                        || {
+                            #[cfg(test)]
+                            publish_root_test_hooks::emit(
+                                publish_root_test_hooks::Event::ClosureTick,
+                            );
+                            tick(1)
+                        },
+                        |s| {
+                            if matches!(ix.head(s).node, Node::Class(_)) {
+                                ensure_rep_entry(
+                                    &mut by_rep,
+                                    &mut by_rep_map_bytes,
+                                    r,
+                                    totals,
+                                    &mut scratch_bytes,
+                                )?;
+                                let entry = by_rep.entry(r).or_default();
+                                if let Some(grow) = reserve_vec(
+                                    entry.len(),
+                                    entry.capacity(),
+                                    std::mem::size_of::<Ex>(),
+                                    1,
+                                    totals,
+                                    &mut scratch_bytes,
+                                )? {
+                                    entry
+                                        .try_reserve_exact(grow)
+                                        .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
+                                }
+                                entry.push(s);
                             }
-                            entry.push(s);
-                        }
-                        Ok(())
-                    })?;
+                            Ok(())
+                        },
+                    )?;
                 }
             }
         }
@@ -18857,26 +18866,31 @@ impl Saturation {
                 #[cfg(test)]
                 publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClosureTick);
                 tick(1)?;
-                self.visit_satisfiable_named_subsumers(b, |s| {
-                    #[cfg(test)]
-                    publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClosureTick);
-                    tick(1)?;
-                    if matches!(ix.head(s).node, Node::Class(_)) {
-                        if let Some(grow) = reserve_vec(
-                            cs.len(),
-                            cs.capacity(),
-                            std::mem::size_of::<Ex>(),
-                            1,
-                            totals,
-                            &mut scratch_bytes,
-                        )? {
-                            cs.try_reserve_exact(grow)
-                                .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
+                self.visit_satisfiable_named_subsumers(
+                    b,
+                    || {
+                        #[cfg(test)]
+                        publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClosureTick);
+                        tick(1)
+                    },
+                    |s| {
+                        if matches!(ix.head(s).node, Node::Class(_)) {
+                            if let Some(grow) = reserve_vec(
+                                cs.len(),
+                                cs.capacity(),
+                                std::mem::size_of::<Ex>(),
+                                1,
+                                totals,
+                                &mut scratch_bytes,
+                            )? {
+                                cs.try_reserve_exact(grow)
+                                    .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
+                            }
+                            cs.push(s);
                         }
-                        cs.push(s);
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    },
+                )?;
             }
             cs.sort_unstable();
             cs.dedup();
@@ -18960,7 +18974,9 @@ impl Saturation {
                     aborted = Some(err);
                     break;
                 }
-                st.subs.insert(b);
+                if !st.subs.contains(&b) {
+                    st.subs.insert(b);
+                }
             }
             let after = st.subs.bytes();
             if after > before {
@@ -20920,14 +20936,17 @@ impl Saturation {
     }
 
     /// Streams the named subsumers (`Node::Class` or `Node::Top`) of a saturated context
-    /// without allocating an intermediate vector. Returns `Ok(None)` when `e` has no
-    /// context, `Ok(Some(true))` when `e` is unsatisfiable (without calling `f`), or
+    /// without allocating an intermediate vector. Calls `on_entry` for every examined
+    /// subsumer before filtering by expression kind so wide rows of non-class expressions
+    /// still poll cancellation/timeout limits. Returns `Ok(None)` when `e` has no context,
+    /// `Ok(Some(true))` when `e` is unsatisfiable (without calling `on_entry` or `f`), or
     /// `Ok(Some(false))` after visiting every named subsumer.
     ///
-    /// Callers must not lock any context inside `f`.
+    /// Callers must not lock any context inside `on_entry` or `f`.
     fn visit_satisfiable_named_subsumers<E>(
         &self,
         e: Ex,
+        mut on_entry: impl FnMut() -> Result<(), E>,
         mut f: impl FnMut(Ex) -> Result<(), E>,
     ) -> Result<Option<bool>, E> {
         if let Some((bottom, subs)) = self.worlds.get(&e) {
@@ -20935,6 +20954,7 @@ impl Saturation {
                 return Ok(Some(true));
             }
             for &s in subs {
+                on_entry()?;
                 if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
                     f(s)?;
                 }
@@ -20948,9 +20968,22 @@ impl Saturation {
         if st.bottom {
             return Ok(Some(true));
         }
-        for &s in st.subs.iter() {
-            if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
-                f(s)?;
+        match &st.subs {
+            saturate::Subs::List(list) => {
+                for &s in list {
+                    on_entry()?;
+                    if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                        f(s)?;
+                    }
+                }
+            }
+            saturate::Subs::Set(set) => {
+                for &s in set {
+                    on_entry()?;
+                    if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                        f(s)?;
+                    }
+                }
             }
         }
         Ok(Some(false))
@@ -39171,6 +39204,264 @@ Ontology(
                 check_growth(initial, add);
             }
         }
+    }
+
+    #[test]
+    fn subs_duplicate_insert_never_rehashes_full_set() {
+        // 1. Already-full 28-entry and 56-entry Subs::Set rows receiving duplicates must
+        //    project zero growth and never rehash/grow on duplicate insertion.
+        for (full_len, expected_bytes) in [(28usize, 160usize), (56usize, 320usize)] {
+            let mut subs = saturate::Subs::default();
+            for i in 0..full_len {
+                assert!(subs.insert(i as index::Ex));
+            }
+            assert_eq!(subs.len(), full_len);
+            assert_eq!(subs.bytes(), expected_bytes);
+            assert_eq!(subs.projected_growth_bytes(0), (0, 0));
+
+            for i in 0..full_len {
+                assert!(
+                    !subs.insert(i as index::Ex),
+                    "duplicate {i} in full {full_len}-entry row must return false"
+                );
+                assert_eq!(
+                    subs.bytes(),
+                    expected_bytes,
+                    "duplicate {i} must not rehash full {full_len}-entry row"
+                );
+            }
+            assert_eq!(subs.len(), full_len);
+        }
+
+        // 2. 27-entry Subs::Set row receiving 1 new entry (filling to 28) followed by
+        //    duplicates must project zero net/transient growth and stay at 160 bytes.
+        let mut subs = saturate::Subs::default();
+        for i in 0..27u32 {
+            assert!(subs.insert(i));
+        }
+        assert_eq!(subs.len(), 27);
+        assert_eq!(subs.bytes(), 160);
+        assert_eq!(subs.projected_growth_bytes(1), (0, 0));
+
+        assert!(subs.insert(27));
+        assert_eq!(subs.len(), 28);
+        assert_eq!(subs.bytes(), 160);
+
+        for dup in [0u32, 13, 27] {
+            assert!(!subs.insert(dup));
+            assert_eq!(
+                subs.bytes(),
+                160,
+                "duplicate {dup} after filling 27 -> 28 must not rehash to 320/480 bytes"
+            );
+        }
+        assert_eq!(subs.len(), 28);
+    }
+
+    #[test]
+    fn visit_satisfiable_named_subsumers_polls_filtered_non_class_entries() {
+        // 1. Direct Subs::List and Subs::Set rows containing only filtered non-class
+        //    expressions must still invoke the per-entry poll hook before filtering.
+        let c = |s: &str| Class::new(format!("http://ex.org/filter_poll/{s}"));
+        let prop = |s: &str| ObjectProperty::new(format!("http://ex.org/filter_poll/{s}"));
+        let ind = |s: &str| NamedIndividual::new(format!("http://ex.org/filter_poll/{s}"));
+
+        let seed_axioms = [
+            Axiom::sub_class_of(c("ListHost"), c("Anchor")),
+            Axiom::sub_class_of(c("SetHost"), c("Anchor")),
+            Axiom::sub_class_of(
+                c("Anchor"),
+                ClassExpression::ObjectSomeValuesFrom(
+                    ObjectPropertyExpression::Property(prop("r")),
+                    Box::new(c("Anchor").into()),
+                ),
+            ),
+        ];
+        let seed_kinds: Vec<&AxiomKind> = seed_axioms.iter().map(|a| &a.kind).collect();
+        let unrestricted = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        let mut sat = Saturation::new();
+        sat.classify(&seed_kinds, None, &unrestricted).unwrap();
+
+        // Synthesize 5,000 non-class Exist nodes in the interner and populate a Subs::List
+        // row (8 entries) and a Subs::Set row (5,000 entries) with zero named classes.
+        let mut non_class_ex = Vec::with_capacity(5000);
+        for k in 0..5000u32 {
+            let ex = sat.interner.nodes.len() as index::Ex;
+            sat.interner.nodes.push(index::Node::Exist(k, TOP));
+            non_class_ex.push(ex);
+        }
+
+        let class_ex = |sat: &Saturation, name: &str| -> index::Ex {
+            let target = c(name);
+            let id = sat
+                .interner
+                .classes
+                .iter()
+                .position(|cls| cls == &target)
+                .unwrap() as u32;
+            sat.interner.get(&index::Node::Class(id)).unwrap()
+        };
+        let list_host = class_ex(&sat, "ListHost");
+        let set_host = class_ex(&sat, "SetHost");
+
+        {
+            let ctx = sat.ctx[list_host as usize].get().unwrap();
+            let mut st = ctx.st.lock();
+            st.subs = saturate::Subs::default();
+            for &ex in &non_class_ex[..8] {
+                assert!(st.subs.insert(ex));
+            }
+            assert!(matches!(st.subs, saturate::Subs::List(_)));
+        }
+        {
+            let ctx = sat.ctx[set_host as usize].get().unwrap();
+            let mut st = ctx.st.lock();
+            st.subs = saturate::Subs::default();
+            for &ex in &non_class_ex {
+                assert!(st.subs.insert(ex));
+            }
+            assert!(matches!(st.subs, saturate::Subs::Set(_)));
+        }
+
+        // Subs::List: polls all 8 filtered entries and aborts immediately when cancelled.
+        let mut list_polled = 0usize;
+        let mut list_named = 0usize;
+        let list_res = sat.visit_satisfiable_named_subsumers(
+            list_host,
+            || {
+                list_polled += 1;
+                if list_polled == 3 {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                list_named += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(list_res, Err(Error::Cancelled));
+        assert_eq!(list_polled, 3);
+        assert_eq!(list_named, 0);
+
+        // Subs::Set: crosses POLL_INVALIDATE (4096) on filtered non-class entries and aborts
+        // before scanning the full 5,000-entry row even with zero named-class hits.
+        let mut set_polled = 0usize;
+        let mut set_named = 0usize;
+        let mut work = 0usize;
+        let cancel_lim = Limits {
+            threads: 1,
+            cancelled: Some(std::sync::Arc::new(|| true)),
+            ..Limits::default()
+        };
+        let set_res = sat.visit_satisfiable_named_subsumers(
+            set_host,
+            || {
+                set_polled += 1;
+                work += 1;
+                if work >= POLL_INVALIDATE {
+                    work = 0;
+                    poll(&cancel_lim)?;
+                }
+                Ok(())
+            },
+            |_| {
+                set_named += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(set_res, Err(Error::Cancelled));
+        assert_eq!(set_polled, POLL_INVALIDATE);
+        assert_eq!(set_named, 0);
+
+        // 2. End-to-end publish_root_ground_facts cancellation on a class whose saturated
+        //    Subs::Set row is dominated by >4,096 filtered non-class SelfLoop restrictions.
+        let mut axioms = Vec::new();
+        axioms.push(Axiom::sub_class_of(c("A"), c("Wide")));
+        axioms.push(Axiom::sub_class_of(c("B"), c("Wide")));
+        for k in 0..4200 {
+            axioms.push(Axiom::sub_class_of(
+                c("Wide"),
+                ClassExpression::ObjectHasSelf(ObjectPropertyExpression::Property(prop(&format!(
+                    "s{k}"
+                )))),
+            ));
+        }
+        axioms.push(Axiom::new(AxiomKind::ClassAssertion(
+            ClassExpression::ObjectUnionOf([c("A").into(), c("B").into()].into()),
+            Individual::Named(ind("i0")),
+        )));
+        axioms.push(Axiom::new(AxiomKind::SameIndividual(
+            [Individual::Named(ind("i0")), Individual::Named(ind("j0"))].into(),
+        )));
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+        let mut fresh = Saturation::new();
+        let fresh_out = fresh.classify(&kinds, None, &unrestricted).unwrap();
+        assert!(
+            fresh_out.complete && fresh_out.consistent,
+            "complete={} consistent={} stats={:?}",
+            fresh_out.complete,
+            fresh_out.consistent,
+            fresh_out.stats
+        );
+        let wide_ex = class_ex(&fresh, "Wide");
+        let wide_non_class = {
+            let st = fresh.ctx[wide_ex as usize].get().unwrap().st.lock();
+            st.subs
+                .iter()
+                .filter(|&&s| {
+                    !matches!(
+                        fresh.interner.nodes[s as usize],
+                        index::Node::Class(_) | index::Node::Top
+                    )
+                })
+                .count()
+        };
+        assert!(
+            wide_non_class >= POLL_INVALIDATE,
+            "expected Wide row to hold >= {POLL_INVALIDATE} filtered non-class entries, got {wide_non_class}"
+        );
+
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        let completed = std::sync::Arc::new(AtomicUsize::new(0));
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let polls_cb = polls.clone();
+        let completed_cb = completed.clone();
+        let armed_cb = armed.clone();
+        let armed_cancel = armed.clone();
+        let pub_cancel_lim = Limits {
+            threads: 1,
+            cancelled: Some(std::sync::Arc::new(move || {
+                armed_cancel.load(Ordering::Acquire)
+            })),
+            ..Limits::default()
+        };
+        let mut sat_pub = Saturation::new();
+        let res = publish_root_test_hooks::with_hook(
+            Some(std::sync::Arc::new(move |ev| match ev {
+                publish_root_test_hooks::Event::ClosureTick => {
+                    armed_cb.store(true, Ordering::Release);
+                }
+                publish_root_test_hooks::Event::PeriodicPoll => {
+                    polls_cb.fetch_add(1, Ordering::Relaxed);
+                }
+                publish_root_test_hooks::Event::Completed => {
+                    completed_cb.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            })),
+            || sat_pub.classify(&kinds, None, &pub_cancel_lim),
+        );
+        assert!(armed.load(Ordering::Acquire));
+        assert_eq!(res.unwrap_err(), Error::Cancelled);
+        assert!(polls.load(Ordering::Acquire) >= 1);
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+        assert!(sat_pub.dirty);
     }
 }
 

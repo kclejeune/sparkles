@@ -48,12 +48,41 @@ def nonempty(path):
     return bool(path) and os.path.isfile(path) and os.path.getsize(path) > 0
 
 
-def valid_ref(path, task):
+def is_blank_file(path):
+    """Return True iff `path` contains zero non-whitespace characters."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for chunk in iter(lambda: f.read(65536), ""):
+            if chunk.strip():
+                return False
+    return True
+
+
+def _load_last_json(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+        return json.loads(lines[-1]) if lines else None
+    except (OSError, ValueError):
+        return None
+
+
+def valid_ref(path, task, report_path=None):
     if not path or not os.path.isfile(path):
         return False
     if task == "realization":
-        # Consistent ontologies with 0 named individuals validly produce 0-byte realizations.
-        return True
+        try:
+            blank = is_blank_file(path)
+        except OSError:
+            return False
+        if not blank:
+            return True
+        # Empty / whitespace-only realization references require explicit producer evidence
+        # (`consistent is True` and exact integer `individuals == 0`).
+        if not report_path:
+            return False
+        return report_confirms_empty_realization(_load_last_json(report_path))
     return os.path.getsize(path) > 0
 
 
@@ -286,7 +315,18 @@ def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--task", choices=("classification", "consistency", "realization"), default="classification")
     p.add_argument("--strict", action="store_true")
-    for a in ["name", "hermit", "konclude", "report", "stderr", "taxonomy", "realization", "output"]:
+    for a in [
+        "name",
+        "hermit",
+        "hermit-report",
+        "konclude",
+        "konclude-report",
+        "report",
+        "stderr",
+        "taxonomy",
+        "realization",
+        "output",
+    ]:
         p.add_argument("--" + a)
     p.add_argument("--status", type=int)
     a = p.parse_args(argv)
@@ -318,7 +358,13 @@ def main(argv=None):
     ]:
         if k in report:
             out[k] = report[k]
-    ref = a.hermit if valid_ref(a.hermit, a.task) else a.konclude if valid_ref(a.konclude, a.task) else None
+    ref = (
+        a.hermit
+        if valid_ref(a.hermit, a.task, a.hermit_report)
+        else a.konclude
+        if valid_ref(a.konclude, a.task, a.konclude_report)
+        else None
+    )
     if ref is None:
         out["outcome"] = "no-reference"
         print(json.dumps(out))
@@ -331,7 +377,7 @@ def main(argv=None):
         if not real_path or not os.path.isfile(real_path):
             out["outcome"] = "failed"
             out["why"] = "missing realization output file"
-        elif os.path.getsize(real_path) == 0 and not report_confirms_empty_realization(report):
+        elif is_blank_file(real_path) and not report_confirms_empty_realization(report):
             out["outcome"] = "failed"
             out["why"] = "empty realization output requires explicit consistent=true and individuals=0 in report"
         else:

@@ -441,12 +441,16 @@ impl Saturation {
         if self.top_row_closed() {
             #[cfg(test)]
             top_closure_count_visit();
-            let _ = self.visit_satisfiable_named_subsumers(TOP, |e| {
-                if e == TOP || !bottom.contains(&e) {
-                    top.insert(e);
-                }
-                Ok::<(), std::convert::Infallible>(())
-            });
+            let _ = self.visit_satisfiable_named_subsumers(
+                TOP,
+                || Ok::<(), std::convert::Infallible>(()),
+                |e| {
+                    if e == TOP || !bottom.contains(&e) {
+                        top.insert(e);
+                    }
+                    Ok(())
+                },
+            );
             top.retain(|&e| e == TOP || (!bottom.contains(&e) && !self.is_bottom(e)));
             return top;
         }
@@ -455,24 +459,32 @@ impl Saturation {
         let mut stack: Vec<Ex> = Vec::new();
         #[cfg(test)]
         top_closure_count_visit();
-        let seed_ok = self.visit_satisfiable_named_subsumers(TOP, |e| {
-            if !bottom.contains(&e) && seen.insert(e) {
-                stack.push(e);
-            }
-            Ok::<(), std::convert::Infallible>(())
-        });
+        let seed_ok = self.visit_satisfiable_named_subsumers(
+            TOP,
+            || Ok::<(), std::convert::Infallible>(()),
+            |e| {
+                if !bottom.contains(&e) && seen.insert(e) {
+                    stack.push(e);
+                }
+                Ok(())
+            },
+        );
         if !matches!(seed_ok, Ok(Some(false))) {
             return top;
         }
         while let Some(e) = stack.pop() {
             #[cfg(test)]
             top_closure_count_visit();
-            let visited = self.visit_satisfiable_named_subsumers(e, |x| {
-                if !bottom.contains(&x) && seen.insert(x) {
-                    stack.push(x);
-                }
-                Ok::<(), std::convert::Infallible>(())
-            });
+            let visited = self.visit_satisfiable_named_subsumers(
+                e,
+                || Ok::<(), std::convert::Infallible>(()),
+                |x| {
+                    if !bottom.contains(&x) && seen.insert(x) {
+                        stack.push(x);
+                    }
+                    Ok(())
+                },
+            );
             match visited {
                 Ok(Some(true)) => continue,
                 Ok(Some(false)) | Ok(None) => {

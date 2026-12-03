@@ -34,15 +34,173 @@ BUILTIN_PREFIXES = {
     "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
     "xsd": "http://www.w3.org/2001/XMLSchema#",
 }
-TERM_RE = re.compile(r"^(?:<([^<>\s]+)>|([A-Za-z][\w.-]*)?:([\w.-]*))$")
-PREFIX_RE = re.compile(r"^Prefix\(\s*([\w.-]*):=<([^<>\s]+)>\s*\)$")
-ONTOLOGY_OPEN_RE = re.compile(r"^Ontology\(\s*(?:<[^<>\s]+>(?:\s+<[^<>\s]+>)?\s*)?$")
-DECL_RE = re.compile(
-    r"^Declaration\((Class|NamedIndividual|ObjectProperty|DataProperty|AnnotationProperty|Datatype)\(([^()]+)\)\)$"
+DECL_KINDS = (
+    "Class",
+    "NamedIndividual",
+    "ObjectProperty",
+    "DataProperty",
+    "AnnotationProperty",
+    "Datatype",
 )
-SUBCLASS_RE = re.compile(r"^SubClassOf\(([^()]+)\)$")
-EQUIV_RE = re.compile(r"^EquivalentClasses\(([^()]+)\)$")
-CLASS_ASSERT_RE = re.compile(r"^ClassAssertion\(([^()]+)\)$")
+FULL_IRI_RE = re.compile(r"^<([^<>\s]+)>$")
+TERM_RE = re.compile(r"^(?:<([^<>\s]+)>|([A-Za-z][\w.-]*)?:([\w.-]*))$")
+PREFIX_BODY_RE = re.compile(r"^([\w.-]*):=<([^<>\s]+)>$")
+SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+IP_LITERAL_HOSTPORT_RE = re.compile(r"^\[([A-Za-z0-9:._~!$&'()*+,;=-]+)\](?::([0-9]*))?$")
+HEX_DIGITS = set("0123456789abcdefABCDEF")
+FORBIDDEN_IRI_ASCII = set('<>"{}|\\^`')
+
+
+def _is_ucschar(cp):
+    return (
+        (0xA0 <= cp <= 0xD7FF)
+        or (0xF900 <= cp <= 0xFDCF)
+        or (0xFDF0 <= cp <= 0xFFEF)
+        or (0x10000 <= cp <= 0x1FFFD)
+        or (0x20000 <= cp <= 0x2FFFD)
+        or (0x30000 <= cp <= 0x3FFFD)
+        or (0x40000 <= cp <= 0x4FFFD)
+        or (0x50000 <= cp <= 0x5FFFD)
+        or (0x60000 <= cp <= 0x6FFFD)
+        or (0x70000 <= cp <= 0x7FFFD)
+        or (0x80000 <= cp <= 0x8FFFD)
+        or (0x90000 <= cp <= 0x9FFFD)
+        or (0xA0000 <= cp <= 0xAFFFD)
+        or (0xB0000 <= cp <= 0xBFFFD)
+        or (0xC0000 <= cp <= 0xCFFFD)
+        or (0xD0000 <= cp <= 0xDFFFD)
+        or (0xE1000 <= cp <= 0xEFFFD)
+    )
+
+
+def _is_iprivate(cp):
+    return (
+        (0xE000 <= cp <= 0xF8FF)
+        or (0xF0000 <= cp <= 0xFFFFD)
+        or (0x100000 <= cp <= 0x10FFFD)
+    )
+
+
+def _check_iri_part(part, *, allow_iprivate=False, iri=""):
+    i = 0
+    n = len(part)
+    while i < n:
+        ch = part[i]
+        cp = ord(ch)
+        if ch == "%":
+            if i + 2 >= n or part[i + 1] not in HEX_DIGITS or part[i + 2] not in HEX_DIGITS:
+                raise ValueError(f"invalid percent-encoding in IRI {iri!r}")
+            i += 3
+            continue
+        if cp <= 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F):
+            raise ValueError(f"illegal control or whitespace character in IRI {iri!r}")
+        if ch in FORBIDDEN_IRI_ASCII or ch in "[]":
+            raise ValueError(f"illegal character {ch!r} in IRI {iri!r}")
+        if cp >= 0xA0:
+            if not (_is_ucschar(cp) or (allow_iprivate and _is_iprivate(cp))):
+                raise ValueError(f"illegal Unicode character U+{cp:04X} in IRI {iri!r}")
+        i += 1
+
+
+def validate_iri(iri):
+    """Validate an absolute IRI against RFC 3987 §2.2."""
+    if not iri or not SCHEME_RE.match(iri):
+        raise ValueError(f"invalid IRI (missing or invalid scheme): {iri!r}")
+    if "#" in iri:
+        head, frag = iri.split("#", 1)
+        if "#" in frag:
+            raise ValueError(f"invalid IRI (multiple '#' characters): {iri!r}")
+        _check_iri_part(frag, allow_iprivate=False, iri=iri)
+    else:
+        head = iri
+    if "?" in head:
+        before_q, query = head.split("?", 1)
+        _check_iri_part(query, allow_iprivate=True, iri=iri)
+    else:
+        before_q = head
+    hier = before_q[before_q.index(":") + 1 :]
+    if hier.startswith("//"):
+        rest = hier[2:]
+        if "/" in rest:
+            authority, path = rest.split("/", 1)
+            _check_iri_part(path, allow_iprivate=False, iri=iri)
+        else:
+            authority = rest
+        if "@" in authority:
+            userinfo, hostport = authority.split("@", 1)
+            if "@" in hostport:
+                raise ValueError(f"invalid IRI authority: {iri!r}")
+            _check_iri_part(userinfo, allow_iprivate=False, iri=iri)
+        else:
+            hostport = authority
+        if hostport.startswith("["):
+            if not IP_LITERAL_HOSTPORT_RE.fullmatch(hostport):
+                raise ValueError(f"invalid IP-literal host in IRI {iri!r}")
+        else:
+            if ":" in hostport:
+                host, port = hostport.rsplit(":", 1)
+                if ":" in host or (port and not port.isdigit()):
+                    raise ValueError(f"invalid host/port in IRI {iri!r}")
+            else:
+                host = hostport
+            _check_iri_part(host, allow_iprivate=False, iri=iri)
+    else:
+        _check_iri_part(hier, allow_iprivate=False, iri=iri)
+    return iri
+
+
+def _parse_wrapped(line, keyword):
+    prefix = f"{keyword}("
+    if line.startswith(prefix) and line.endswith(")"):
+        return line[len(prefix) : -1]
+    return None
+
+
+def _parse_prefix(line):
+    inner = _parse_wrapped(line, "Prefix")
+    if inner is None:
+        return None
+    m = PREFIX_BODY_RE.fullmatch(inner.strip())
+    if not m:
+        return None
+    return m.group(1), m.group(2)
+
+
+def _bind_prefix(prefixes, name, iri, path):
+    validate_iri(iri)
+    if name in BUILTIN_PREFIXES and iri != BUILTIN_PREFIXES[name]:
+        raise ValueError(f"cannot rebind built-in prefix {name!r} to {iri!r} in {path}")
+    prefixes[name] = iri
+
+
+def _parse_ontology_open(line):
+    if not line.startswith("Ontology("):
+        return None
+    rest = line[len("Ontology(") :].strip()
+    if not rest:
+        return []
+    tokens = rest.split()
+    if len(tokens) > 2:
+        return None
+    iris = []
+    for tok in tokens:
+        m = FULL_IRI_RE.fullmatch(tok)
+        if not m:
+            return None
+        iris.append(validate_iri(m.group(1)))
+    return iris
+
+
+def _parse_declaration(line):
+    inner = _parse_wrapped(line, "Declaration")
+    if inner is None:
+        return None
+    inner = inner.strip()
+    for kind in DECL_KINDS:
+        body = _parse_wrapped(inner, kind)
+        if body is not None:
+            return kind, body
+    return None
 
 
 def expand_terms(body, prefixes):
@@ -55,12 +213,12 @@ def expand_terms(body, prefixes):
         if not m:
             raise ValueError(f"malformed IRI term {tok!r} in {body!r}")
         if m.group(1) is not None:
-            out.append(m.group(1))
+            out.append(validate_iri(m.group(1)))
         else:
             pfx = m.group(2) or ""
             if pfx not in prefixes:
                 raise ValueError(f"undeclared prefix {pfx!r} in {tok!r}")
-            out.append(prefixes[pfx] + m.group(3))
+            out.append(validate_iri(prefixes[pfx] + m.group(3)))
     return out
 
 
@@ -99,7 +257,7 @@ def read_consistency(path):
             inconsistent = True
             recognized += 1
             continue
-        if ONTOLOGY_OPEN_RE.fullmatch(line):
+        if _parse_ontology_open(line) is not None:
             if open_ontology:
                 raise ValueError(f"nested Ontology( in {path}: {line!r}")
             open_ontology = True
@@ -111,23 +269,23 @@ def read_consistency(path):
             open_ontology = False
             recognized += 1
             continue
-        m = PREFIX_RE.fullmatch(line)
-        if m:
-            prefixes[m.group(1)] = m.group(2)
+        pfx_binding = _parse_prefix(line)
+        if pfx_binding is not None:
+            _bind_prefix(prefixes, pfx_binding[0], pfx_binding[1], path)
             recognized += 1
             continue
-        m = SUBCLASS_RE.fullmatch(line)
-        if m:
-            ts = expand_terms(m.group(1), prefixes)
+        sub_body = _parse_wrapped(line, "SubClassOf")
+        if sub_body is not None:
+            ts = expand_terms(sub_body, prefixes)
             if len(ts) != 2:
                 raise ValueError(f"malformed SubClassOf in {path}: {line!r}")
             if ts[0] == THING and ts[1] == NOTHING:
                 inconsistent = True
             recognized += 1
             continue
-        m = EQUIV_RE.fullmatch(line)
-        if m:
-            ts = expand_terms(m.group(1), prefixes)
+        eq_body = _parse_wrapped(line, "EquivalentClasses")
+        if eq_body is not None:
+            ts = expand_terms(eq_body, prefixes)
             if len(ts) < 2:
                 raise ValueError(f"malformed EquivalentClasses in {path}: {line!r}")
             tset = set(ts)
@@ -135,16 +293,16 @@ def read_consistency(path):
                 inconsistent = True
             recognized += 1
             continue
-        m = DECL_RE.fullmatch(line)
-        if m:
-            ts = expand_terms(m.group(2), prefixes)
+        decl = _parse_declaration(line)
+        if decl is not None:
+            ts = expand_terms(decl[1], prefixes)
             if len(ts) != 1:
                 raise ValueError(f"malformed Declaration in {path}: {line!r}")
             recognized += 1
             continue
-        m = CLASS_ASSERT_RE.fullmatch(line)
-        if m:
-            ts = expand_terms(m.group(1), prefixes)
+        ca_body = _parse_wrapped(line, "ClassAssertion")
+        if ca_body is not None:
+            ts = expand_terms(ca_body, prefixes)
             if len(ts) != 2:
                 raise ValueError(f"malformed ClassAssertion in {path}: {line!r}")
             if ts[0] == NOTHING:
@@ -235,7 +393,7 @@ def _read_ref_realization(lines, path="<realization>"):
     inds = set()
     types = {}
     for line in lines:
-        if ONTOLOGY_OPEN_RE.fullmatch(line):
+        if _parse_ontology_open(line) is not None:
             if open_ontology:
                 raise ValueError(f"nested Ontology( in {path}: {line!r}")
             open_ontology = True
@@ -245,39 +403,39 @@ def _read_ref_realization(lines, path="<realization>"):
                 raise ValueError(f"unexpected ')' outside Ontology( in {path}")
             open_ontology = False
             continue
-        m = PREFIX_RE.fullmatch(line)
-        if m:
-            prefixes[m.group(1)] = m.group(2)
+        pfx_binding = _parse_prefix(line)
+        if pfx_binding is not None:
+            _bind_prefix(prefixes, pfx_binding[0], pfx_binding[1], path)
             continue
-        m = SUBCLASS_RE.fullmatch(line)
-        if m:
-            ts = expand_terms(m.group(1), prefixes)
+        sub_body = _parse_wrapped(line, "SubClassOf")
+        if sub_body is not None:
+            ts = expand_terms(sub_body, prefixes)
             if len(ts) != 2:
                 raise ValueError(f"malformed SubClassOf in {path}: {line!r}")
             if ts[0] == THING and ts[1] == NOTHING:
                 consistent = False
             continue
-        m = EQUIV_RE.fullmatch(line)
-        if m:
-            ts = expand_terms(m.group(1), prefixes)
+        eq_body = _parse_wrapped(line, "EquivalentClasses")
+        if eq_body is not None:
+            ts = expand_terms(eq_body, prefixes)
             if len(ts) < 2:
                 raise ValueError(f"malformed EquivalentClasses in {path}: {line!r}")
             tset = set(ts)
             if THING in tset and NOTHING in tset:
                 consistent = False
             continue
-        m = DECL_RE.fullmatch(line)
-        if m and m.group(1) in ("NamedIndividual", "Class"):
-            ts = expand_terms(m.group(2), prefixes)
+        decl = _parse_declaration(line)
+        if decl is not None and decl[0] in ("NamedIndividual", "Class"):
+            ts = expand_terms(decl[1], prefixes)
             if len(ts) != 1:
-                raise ValueError(f"malformed Declaration({m.group(1)}) in {path}: {line!r}")
-            if m.group(1) == "NamedIndividual":
+                raise ValueError(f"malformed Declaration({decl[0]}) in {path}: {line!r}")
+            if decl[0] == "NamedIndividual":
                 inds.add(ts[0])
                 types.setdefault(ts[0], set())
             continue
-        m = CLASS_ASSERT_RE.fullmatch(line)
-        if m:
-            ts = expand_terms(m.group(1), prefixes)
+        ca_body = _parse_wrapped(line, "ClassAssertion")
+        if ca_body is not None:
+            ts = expand_terms(ca_body, prefixes)
             if len(ts) != 2:
                 raise ValueError(f"malformed ClassAssertion in {path}: {line!r}")
             cls, ind = ts[0], ts[1]
