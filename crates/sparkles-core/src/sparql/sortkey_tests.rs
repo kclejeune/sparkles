@@ -338,8 +338,8 @@ fn errors_and_unbound_sort_first_and_tie() {
 
 #[test]
 fn partial_dates_are_compared_by_the_comparator() {
-    // 12:00Z < 15:00 (no timezone; incomparable, by lexical form) < 00:00+14:00, which is
-    // 10:00Z and so before 12:00Z: a cycle, so no total key exists for these rows
+    // 2020-01-02T00:00:00+14:00 (10:00Z) < 2020-01-01T12:00:00Z (12:00Z) <
+    // 2020-01-01T15:00:00 (15:00 implicit UTC): strict weak order with no cycle.
     let dates = [
         "2020-01-02T00:00:00+14:00",
         "2020-01-01T15:00:00",
@@ -355,9 +355,9 @@ fn partial_dates_are_compared_by_the_comparator() {
             assert_eq!(ka.cmp(kb), order_cmp(a.as_ref(), b.as_ref()));
         }
     }
-    assert_eq!(keys[2].cmp(&keys[1]), Ordering::Less);
-    assert_eq!(keys[1].cmp(&keys[0]), Ordering::Less);
     assert_eq!(keys[0].cmp(&keys[2]), Ordering::Less);
+    assert_eq!(keys[2].cmp(&keys[1]), Ordering::Less);
+    assert_eq!(keys[0].cmp(&keys[1]), Ordering::Less);
     // the heap is deterministic for each input order, and keeps the heap's answer
     // whether rows arrive one at a time or are offered after a screen
     for perm in [

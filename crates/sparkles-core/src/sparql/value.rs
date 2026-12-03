@@ -1141,7 +1141,8 @@ pub fn decimal_f64(d: Decimal) -> f64 {
 }
 
 /// Compare two exact or floating-point numbers by their exact mathematical value for
-/// `ORDER BY` (transitive across all numeric datatypes; returns `None` if either is `NaN`).
+/// `ORDER BY` (transitive total preorder across all numeric datatypes, with `NaN` ordered
+/// after all finite and infinite numbers).
 ///
 /// Unlike [`num_cmp`] (which implements XPath numeric promotion for `FILTER` `<` and `=`),
 /// this never rounds an exact integer or decimal to `f64` when comparing against a close
@@ -1154,20 +1155,85 @@ fn order_num_cmp(a: Num<'_>, b: Num<'_>) -> Option<Ordering> {
     };
     match (to_f64_opt(a), to_f64_opt(b)) {
         (None, None) => num_cmp(a, b),
-        (Some(x), Some(y)) => {
-            if x.is_nan() || y.is_nan() {
-                None
-            } else if x < y {
+        (Some(x), Some(y)) => match (x.is_nan(), y.is_nan()) {
+            (true, true) => Some(Ordering::Equal),
+            (true, false) => Some(Ordering::Greater),
+            (false, true) => Some(Ordering::Less),
+            (false, false) => {
+                if x < y {
+                    Some(Ordering::Less)
+                } else if x > y {
+                    Some(Ordering::Greater)
+                } else {
+                    Some(Ordering::Equal)
+                }
+            }
+        },
+        (None, Some(f)) => {
+            if f.is_nan() {
                 Some(Ordering::Less)
-            } else if x > y {
-                Some(Ordering::Greater)
             } else {
-                Some(Ordering::Equal)
+                exact_vs_f64(a, f)
             }
         }
-        (None, Some(f)) => exact_vs_f64(a, f),
-        (Some(f), None) => exact_vs_f64(b, f).map(Ordering::reverse),
+        (Some(f), None) => {
+            if f.is_nan() {
+                Some(Ordering::Greater)
+            } else {
+                exact_vs_f64(b, f).map(Ordering::reverse)
+            }
+        }
     }
+}
+
+/// Extract the exact UTC/implicit-UTC timeline instant from an `oxsdatatypes`
+/// `DateTime`, `Date`, or `Time` `to_be_bytes()` encoding (`bytes[0..16]` is the
+/// signed `i128` raw `Decimal` timestamp in 10⁻¹⁸ s).
+///
+/// Treating unzoned temporal values as implicit UTC (`+00:00`) is a strict linear
+/// extension of XSD's partial order: whenever `x.partial_cmp(y) == Some(ord)`,
+/// `temporal_instant(x).cmp(&temporal_instant(y)) == ord`.
+#[inline]
+fn temporal_instant(be: [u8; 18]) -> i128 {
+    i128::from_be_bytes(be[0..16].try_into().expect("16-byte timestamp slice"))
+}
+
+#[inline]
+fn as_duration(v: &Value) -> Option<Duration> {
+    match v {
+        Value::Duration(d) => Some(*d),
+        Value::YearMonth(d) => Some(Duration::from(*d)),
+        Value::DayTime(d) => Some(Duration::from(*d)),
+        _ => None,
+    }
+}
+
+/// Total-order key for `xsd:duration` / `xsd:yearMonthDuration` / `xsd:dayTimeDuration`
+/// that strictly extends `oxsdatatypes::Duration::partial_cmp`.
+///
+/// `Duration::partial_cmp` returns `Some(ord)` only when adding both durations to all
+/// four XSD reference dates (starting with `1969-09-01T00:00:00`) agrees on `ord`. Using
+/// that first reference date preserves every comparable `<`/`>` result while defining a
+/// strict weak order across incomparable year-month / day-time combinations.
+fn duration_order_key(d: Duration) -> (u8, i128, i64, i128) {
+    static REF_DT: std::sync::OnceLock<DateTime> = std::sync::OnceLock::new();
+    let ref_dt = *REF_DT.get_or_init(|| {
+        "1969-09-01T00:00:00"
+            .parse()
+            .expect("1969-09-01T00:00:00 is a valid DateTime")
+    });
+    if let Some(dt) = ref_dt.checked_add_duration(d) {
+        return (1, temporal_instant(dt.to_be_bytes()), 0, 0);
+    }
+    let bytes = d.to_be_bytes();
+    let months = i64::from_be_bytes(bytes[0..8].try_into().expect("8-byte months"));
+    let seconds = i128::from_be_bytes(bytes[8..24].try_into().expect("16-byte seconds"));
+    let bucket = if months < 0 || (months == 0 && seconds < 0) {
+        0
+    } else {
+        2
+    };
+    (bucket, 0, months, seconds)
 }
 
 fn exact_vs_f64(exact: Num<'_>, f: f64) -> Option<Ordering> {
@@ -1274,6 +1340,26 @@ pub fn order_cmp(a: Option<&Value>, b: Option<&Value>) -> Ordering {
             && let Some(o) = order_num_cmp(na, nb)
             && o != Ordering::Equal
         {
+            return o;
+        }
+    } else if let (Value::DateTime(x), Value::DateTime(y)) = (a, b) {
+        let o = temporal_instant(x.to_be_bytes()).cmp(&temporal_instant(y.to_be_bytes()));
+        if o != Ordering::Equal {
+            return o;
+        }
+    } else if let (Value::Date(x), Value::Date(y)) = (a, b) {
+        let o = temporal_instant(x.to_be_bytes()).cmp(&temporal_instant(y.to_be_bytes()));
+        if o != Ordering::Equal {
+            return o;
+        }
+    } else if let (Value::Time(x), Value::Time(y)) = (a, b) {
+        let o = temporal_instant(x.to_be_bytes()).cmp(&temporal_instant(y.to_be_bytes()));
+        if o != Ordering::Equal {
+            return o;
+        }
+    } else if let (Some(dx), Some(dy)) = (as_duration(a), as_duration(b)) {
+        let o = duration_order_key(dx).cmp(&duration_order_key(dy));
+        if o != Ordering::Equal {
             return o;
         }
     } else if let Ok(Some(o)) = compare(a, b)
@@ -1561,6 +1647,119 @@ mod tests {
         // FILTER promotion semantics stay separate from ORDER BY exact ordering.
         assert!(equals(&a, &c).unwrap());
         assert_eq!(compare(&a, &c).unwrap(), Some(Ordering::Equal));
+    }
+
+    #[test]
+    fn order_cmp_date_time_is_strict_weak_order_and_matches_compare() {
+        // B3 counterexample: A = 12:00Z, B = 08:00-05:00 (13:00Z), C = 10:00 (unzoned).
+        let a = lit("2020-01-01T12:00:00Z", xsd::DATE_TIME);
+        let b = lit("2020-01-01T08:00:00-05:00", xsd::DATE_TIME);
+        let c = lit("2020-01-01T10:00:00", xsd::DATE_TIME);
+
+        // SPARQL `<` (`compare`) stays indeterminate on incomparable zoned/unzoned pairs.
+        assert_eq!(compare(&a, &b), Ok(Some(Ordering::Less)));
+        assert_eq!(compare(&b, &c), Ok(None));
+        assert_eq!(compare(&c, &a), Ok(None));
+
+        // `order_cmp` must be a strict weak order: C (10:00) < A (12:00Z) < B (13:00Z).
+        assert_eq!(order_cmp(Some(&c), Some(&a)), Ordering::Less);
+        assert_eq!(order_cmp(Some(&a), Some(&b)), Ordering::Less);
+        assert_eq!(order_cmp(Some(&c), Some(&b)), Ordering::Less);
+        assert_eq!(order_cmp(Some(&a), Some(&c)), Ordering::Greater);
+        assert_eq!(order_cmp(Some(&b), Some(&a)), Ordering::Greater);
+        assert_eq!(order_cmp(Some(&b), Some(&c)), Ordering::Greater);
+
+        // Sorting all 6 permutations with `slice::sort_by` must succeed and produce [C, A, B].
+        let items = [&a, &b, &c];
+        let expected_lex = [
+            "2020-01-01T10:00:00",
+            "2020-01-01T12:00:00Z",
+            "2020-01-01T08:00:00-05:00",
+        ];
+        for perm in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut v = [items[perm[0]], items[perm[1]], items[perm[2]]];
+            v.sort_by(|x, y| order_cmp(Some(x), Some(y)));
+            let got: Vec<String> = v.iter().map(|x| x.lexical().unwrap().to_string()).collect();
+            assert_eq!(got, expected_lex, "perm {perm:?}");
+        }
+
+        // Exhaustive strict-weak-order & SPARQL `<`-consistency check over a mixed corpus
+        // of dateTimes, dates, times, durations, and numerics (including NaN).
+        let corpus: Vec<Option<Value>> = vec![
+            None,
+            Some(lit("2020-01-01T12:00:00Z", xsd::DATE_TIME)),
+            Some(lit("2020-01-01T08:00:00-05:00", xsd::DATE_TIME)),
+            Some(lit("2020-01-01T10:00:00", xsd::DATE_TIME)),
+            Some(lit("2020-01-01T13:00:00", xsd::DATE_TIME)),
+            Some(lit("2020-01-01T14:00:00+02:00", xsd::DATE_TIME)),
+            Some(lit("2020-01-01T12:00:00", xsd::DATE_TIME)),
+            Some(lit("2020-01-02T00:00:00+14:00", xsd::DATE_TIME)),
+            Some(lit("2020-01-01T15:00:00", xsd::DATE_TIME)),
+            Some(lit("2020-01-05T00:00:00", xsd::DATE_TIME)),
+            Some(lit("2020-01-05T00:00:00Z", xsd::DATE_TIME)),
+            Some(lit("2020-01-01+14:00", xsd::DATE)),
+            Some(lit("2019-12-31-14:00", xsd::DATE)),
+            Some(lit("2020-01-01", xsd::DATE)),
+            Some(lit("2020-01-01Z", xsd::DATE)),
+            Some(lit("2020-01-05", xsd::DATE)),
+            Some(lit("12:00:00Z", xsd::TIME)),
+            Some(lit("08:00:00-05:00", xsd::TIME)),
+            Some(lit("10:00:00", xsd::TIME)),
+            Some(lit("P1M", xsd::DURATION)),
+            Some(lit("P30D", xsd::DURATION)),
+            Some(lit("P29D", xsd::DURATION)),
+            Some(lit("P31D", xsd::DURATION)),
+            Some(lit("P1Y", xsd::YEAR_MONTH_DURATION)),
+            Some(lit("P12M", xsd::YEAR_MONTH_DURATION)),
+            Some(lit("P365D", xsd::DAY_TIME_DURATION)),
+            Some(lit("-P1M", xsd::DURATION)),
+            Some(lit("-P30D", xsd::DURATION)),
+            Some(lit("NaN", xsd::DOUBLE)),
+            Some(lit("NaN", xsd::FLOAT)),
+            Some(lit("INF", xsd::DOUBLE)),
+            Some(lit("-INF", xsd::DOUBLE)),
+            Some(lit("1", xsd::INTEGER)),
+            Some(lit("1.0", xsd::DECIMAL)),
+        ];
+
+        for x in &corpus {
+            assert_eq!(order_cmp(x.as_ref(), x.as_ref()), Ordering::Equal);
+            for y in &corpus {
+                let xy = order_cmp(x.as_ref(), y.as_ref());
+                let yx = order_cmp(y.as_ref(), x.as_ref());
+                assert_eq!(xy, yx.reverse(), "antisymmetry failed for {x:?} vs {y:?}");
+                if let (Some(vx), Some(vy)) = (x, y)
+                    && let Ok(Some(ord)) = compare(vx, vy)
+                    && ord != Ordering::Equal
+                {
+                    assert_eq!(xy, ord, "order_cmp violated SPARQL < for {vx:?} vs {vy:?}");
+                }
+                for z in &corpus {
+                    let yz = order_cmp(y.as_ref(), z.as_ref());
+                    let xz = order_cmp(x.as_ref(), z.as_ref());
+                    if xy == Ordering::Less && yz != Ordering::Greater {
+                        assert_eq!(
+                            xz,
+                            Ordering::Less,
+                            "transitivity (<, <=) failed for {x:?}, {y:?}, {z:?}"
+                        );
+                    }
+                    if xy == Ordering::Equal {
+                        assert_eq!(
+                            xz, yz,
+                            "equivalence substitution failed for {x:?}, {y:?}, {z:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
