@@ -134,6 +134,8 @@ pub struct FollowerHandle {
     pub dataset: String,
     pub spec: RwLock<ReplicaSpec>,
     pub state: RwLock<FollowerState>,
+    /// Validated dataset UUID that current `primary_head` / lag / contact evidence belongs to.
+    pub observed_dataset_id: Mutex<Option<uuid::Uuid>>,
     pub primary_head: Mutex<Option<u64>>,
     /// `CLOCK_BOOTTIME` millisecond when the follower first observed `primary_head > applied`,
     /// cleared to `None` once caught up (`applied >= primary_head`; spec F10 §13.3, P2-2).
@@ -163,6 +165,7 @@ impl FollowerHandle {
             dataset,
             spec: RwLock::new(spec),
             state: RwLock::new(initial_state),
+            observed_dataset_id: Mutex::new(None),
             primary_head: Mutex::new(None),
             lag_since_boottime_ms: Mutex::new(None),
             last_contact_boottime_ms: Mutex::new(None),
@@ -190,41 +193,77 @@ impl FollowerHandle {
         *self.state.write() = st;
     }
 
-    /// Record verified primary contact with a validated `primary_head` and update
-    /// `CLOCK_BOOTTIME`-based lag tracking coherently (P2-2). Preserves the greatest
-    /// validated `primary_head` on this follower handle so stale same-lineage responses
-    /// cannot lower observed lag.
-    pub fn note_contact(&self, applied: u64, primary_head: u64) {
-        let now = boottime_ms();
+    /// Clear cached primary head, contact time, and lag timer when the replica adopts a
+    /// new dataset identity on failover so observations from the prior lineage cannot cause
+    /// phantom lag against the replacement primary (P2-1).
+    pub fn reset_observations(&self) {
+        let mut obs_id = self.observed_dataset_id.lock();
         let mut head = self.primary_head.lock();
-        let effective = head.map_or(primary_head, |prev| prev.max(primary_head));
-        *head = Some(effective);
-        *self.last_contact_boottime_ms.lock() = Some(now);
+        let mut last_contact = self.last_contact_boottime_ms.lock();
         let mut lag_since = self.lag_since_boottime_ms.lock();
+        *obs_id = None;
+        *head = None;
+        *last_contact = None;
+        *lag_since = None;
+    }
+
+    /// Record verified primary contact with a validated `(dataset_id, primary_head)` and
+    /// update `CLOCK_BOOTTIME`-based lag tracking coherently (P2-2, P2-1). Preserves the
+    /// greatest validated `primary_head` within the same `dataset_id` so stale same-lineage
+    /// responses cannot lower observed lag, while resetting monotonic state when the
+    /// validated dataset identity changes.
+    pub fn note_contact(&self, dataset_id: uuid::Uuid, applied: u64, primary_head: u64) -> u64 {
+        let now = boottime_ms();
+        let mut obs_id = self.observed_dataset_id.lock();
+        let mut head = self.primary_head.lock();
+        let mut last_contact = self.last_contact_boottime_ms.lock();
+        let mut lag_since = self.lag_since_boottime_ms.lock();
+        let same_lineage = *obs_id == Some(dataset_id);
+        let effective = if same_lineage {
+            head.map_or(primary_head, |prev| prev.max(primary_head))
+        } else {
+            *obs_id = Some(dataset_id);
+            *lag_since = None;
+            primary_head
+        };
+        *head = Some(effective);
+        *last_contact = Some(now);
         if effective > applied {
             lag_since.get_or_insert(now);
         } else {
             *lag_since = None;
         }
+        effective
     }
 
     /// Record a validated same-lineage status observation while paused.
     ///
     /// Ignores any response whose `remote_head` is strictly below previously validated
-    /// `primary_head` evidence so a stale status probe while paused can neither erase
-    /// existing lag nor refresh `last_contact_boottime_ms` across a pause/resume cycle.
-    pub fn note_paused_observation(&self, applied: u64, remote_head: u64) {
+    /// `primary_head` evidence for the same `dataset_id` so a stale status probe while
+    /// paused can neither erase existing lag nor refresh `last_contact_boottime_ms` across
+    /// a pause/resume cycle.
+    pub fn note_paused_observation(&self, dataset_id: uuid::Uuid, applied: u64, remote_head: u64) {
         let now = boottime_ms();
+        let mut obs_id = self.observed_dataset_id.lock();
         let mut head = self.primary_head.lock();
-        if let Some(prev) = *head
+        let mut last_contact = self.last_contact_boottime_ms.lock();
+        let mut lag_since = self.lag_since_boottime_ms.lock();
+        let same_lineage = *obs_id == Some(dataset_id);
+        if same_lineage
+            && let Some(prev) = *head
             && remote_head < prev
         {
             return;
         }
-        let effective = head.map_or(remote_head, |prev| prev.max(remote_head));
+        let effective = if same_lineage {
+            head.map_or(remote_head, |prev| prev.max(remote_head))
+        } else {
+            *obs_id = Some(dataset_id);
+            *lag_since = None;
+            remote_head
+        };
         *head = Some(effective);
-        *self.last_contact_boottime_ms.lock() = Some(now);
-        let mut lag_since = self.lag_since_boottime_ms.lock();
+        *last_contact = Some(now);
         if effective > applied {
             lag_since.get_or_insert(now);
         } else {
@@ -234,14 +273,25 @@ impl FollowerHandle {
 
     /// Update observed primary head without modifying last contact time (used when a
     /// response reports a newer primary head while catching up). Never lowers a previously
-    /// validated primary head so stale or misleading observations cannot mask real lag.
-    pub fn note_progress(&self, applied: u64, primary_head: Option<u64>) {
+    /// validated primary head within the same `dataset_id`, while resetting monotonic state
+    /// if the validated dataset identity changed.
+    pub fn note_progress(&self, dataset_id: uuid::Uuid, applied: u64, primary_head: Option<u64>) {
         let now = boottime_ms();
         if let Some(h) = primary_head {
+            let mut obs_id = self.observed_dataset_id.lock();
             let mut head = self.primary_head.lock();
-            let effective = head.map_or(h, |prev| prev.max(h));
-            *head = Some(effective);
+            let mut last_contact = self.last_contact_boottime_ms.lock();
             let mut lag_since = self.lag_since_boottime_ms.lock();
+            let same_lineage = *obs_id == Some(dataset_id);
+            let effective = if same_lineage {
+                head.map_or(h, |prev| prev.max(h))
+            } else {
+                *obs_id = Some(dataset_id);
+                *last_contact = None;
+                *lag_since = None;
+                h
+            };
+            *head = Some(effective);
             if effective > applied {
                 lag_since.get_or_insert(now);
             } else {
@@ -388,6 +438,13 @@ impl CaptureSlot {
     }
 }
 
+/// Outcome of epoch-synchronized capture publication.
+pub enum CaptureCommitOutcome {
+    Committed,
+    Superseded,
+    ReservationMissing,
+}
+
 /// RAII guard for a reserved capture slot; releases the slot if building fails or cancels.
 pub struct CaptureReservation {
     mgr: Arc<ReplicationManager>,
@@ -396,17 +453,27 @@ pub struct CaptureReservation {
 }
 
 impl CaptureReservation {
-    /// Promote this `Building` slot to `Ready` conditionally under the registry lock (P2-1).
-    /// Returns `true` if published, `false` if the slot was no longer in `Building`.
-    pub fn commit(mut self, cap: Arc<ActiveCapture>) -> bool {
-        let mut map = self.mgr.captures.lock();
-        if matches!(map.get(&self.id), Some(CaptureSlot::Building { .. })) {
-            map.insert(self.id.clone(), CaptureSlot::Ready(cap));
-            self.committed = true;
-            true
-        } else {
-            false
-        }
+    /// Promote this `Building` slot to `Ready` atomically with store history-epoch
+    /// validation so a concurrent same-head replacement cannot interleave between the final
+    /// epoch check and capture registration (P1-1).
+    pub fn commit_for_epoch(
+        mut self,
+        cap: Arc<ActiveCapture>,
+        store: &sparkles::store::Store,
+        expected: sparkles::store::HistoryEpoch,
+    ) -> CaptureCommitOutcome {
+        store
+            .with_history_epoch_checked(expected, || {
+                let mut map = self.mgr.captures.lock();
+                if matches!(map.get(&self.id), Some(CaptureSlot::Building { .. })) {
+                    map.insert(self.id.clone(), CaptureSlot::Ready(cap));
+                    self.committed = true;
+                    CaptureCommitOutcome::Committed
+                } else {
+                    CaptureCommitOutcome::ReservationMissing
+                }
+            })
+            .unwrap_or(CaptureCommitOutcome::Superseded)
     }
 }
 
@@ -532,7 +599,13 @@ pub struct ReplicationManager {
     #[cfg(test)]
     pub(crate) capture_build_hook: Mutex<Option<CaptureBuildHook>>,
     #[cfg(test)]
+    pub(crate) capture_before_publish_hook: Mutex<Option<CaptureBuildHook>>,
+    #[cfg(test)]
     pub(crate) commits_before_cache_hook: Mutex<Option<CommitsBeforeCacheHook>>,
+    #[cfg(test)]
+    pub(crate) commits_before_publish_hook: Mutex<Option<CommitsBeforeCacheHook>>,
+    #[cfg(test)]
+    pub(crate) commits_before_hash_reconstruct_hook: Mutex<Option<CommitsBeforeCacheHook>>,
 }
 
 impl ReplicationManager {
@@ -552,7 +625,13 @@ impl ReplicationManager {
             #[cfg(test)]
             capture_build_hook: Mutex::new(None),
             #[cfg(test)]
+            capture_before_publish_hook: Mutex::new(None),
+            #[cfg(test)]
             commits_before_cache_hook: Mutex::new(None),
+            #[cfg(test)]
+            commits_before_publish_hook: Mutex::new(None),
+            #[cfg(test)]
+            commits_before_hash_reconstruct_hook: Mutex::new(None),
         })
     }
 
@@ -565,8 +644,32 @@ impl ReplicationManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn run_capture_before_publish_hook(&self, capture_id: &str) {
+        let hook = self.capture_before_publish_hook.lock().clone();
+        if let Some(h) = hook {
+            h(capture_id);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn run_commits_before_cache_hook(&self, ds: &str, seq: u64) {
         let hook = self.commits_before_cache_hook.lock().clone();
+        if let Some(h) = hook {
+            h(ds, seq);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_commits_before_publish_hook(&self, ds: &str, seq: u64) {
+        let hook = self.commits_before_publish_hook.lock().clone();
+        if let Some(h) = hook {
+            h(ds, seq);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_commits_before_hash_reconstruct_hook(&self, ds: &str, seq: u64) {
+        let hook = self.commits_before_hash_reconstruct_hook.lock().clone();
         if let Some(h) = hook {
             h(ds, seq);
         }

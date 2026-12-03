@@ -1151,7 +1151,7 @@ pub async fn reseed_dataset(
     let head_seq = ds.store.head_commit().seq;
     // Respawn the follower cleanly against the newly swapped dataset.
     let new_fh = spawn_or_replace(Arc::clone(st), local_ds.to_string(), spec);
-    new_fh.note_contact(head_seq, manifest.commit.seq);
+    new_fh.note_contact(ds.store.dataset_id(), head_seq, manifest.commit.seq);
     new_fh.set_state(FollowerState::Following);
     Ok(head_seq)
 }
@@ -1270,11 +1270,9 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 .cloned()
                                 .and_then(|v| serde_json::from_value(v).ok())
                                 .unwrap_or_default();
-                            let lineage_ok = matches!(
-                                check_lineage(remote_id, &remote_lineage, local_id, local_head),
-                                LineageCheck::Current | LineageCheck::AncestorCovered(_)
-                            );
-                            if !lineage_ok {
+                            if check_lineage(remote_id, &remote_lineage, local_id, local_head)
+                                != LineageCheck::Current
+                            {
                                 return None;
                             }
                             let remote_head = body
@@ -1292,7 +1290,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             && *fh.paused.lock()
                             && !*fh.stopped.lock()
                         {
-                            fh.note_paused_observation(local_head, remote_head);
+                            fh.note_paused_observation(local_id, local_head, remote_head);
                         }
                     }
                 }
@@ -1381,8 +1379,9 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 "initial settings sync after bootstrap failed; will retry on poll"
                             );
                         }
-                        fh.note_contact(h, primary_head.max(h));
-                        if primary_head > h {
+                        let effective_head =
+                            fh.note_contact(d.store.dataset_id(), h, primary_head.max(h));
+                        if effective_head > h {
                             fh.set_state(FollowerState::CatchingUp);
                         } else {
                             fh.set_state(FollowerState::Following);
@@ -1529,9 +1528,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                 Ok(new_seq) => {
                     backoff = Duration::from_secs(1);
                     *fh.last_error.lock() = None;
-                    let prev_validated = *fh.primary_head.lock();
-                    let observed = prev_validated.map_or(new_seq, |h| h.max(new_seq));
-                    fh.note_contact(new_seq, observed);
+                    let observed = fh.note_contact(dataset.store.dataset_id(), new_seq, new_seq);
                     if observed > new_seq {
                         fh.set_state(FollowerState::CatchingUp);
                     } else {
@@ -1578,11 +1575,13 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     let adopt_res = tokio::task::spawn_blocking(move || {
                         let _permit = work_permit;
                         if *fh_b.stopped.lock() {
-                            return Ok(());
+                            return Ok(false);
                         }
                         #[cfg(test)]
                         fh_b.run_blocking_hook("adopt-lineage");
+                        let prev_id = ds_c.store.dataset_id();
                         ds_c.store.adopt_lineage(nid, &lineage)?;
+                        let changed = ds_c.store.dataset_id() != prev_id;
                         if let Err(e) = st_save.catalog.save() {
                             tracing::warn!(
                                 target: "sparkles::replication",
@@ -1591,11 +1590,15 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 "failed to persist updated catalog identity after adopt_lineage"
                             );
                         }
-                        Ok(())
+                        Ok(changed)
                     })
                     .await;
                     match adopt_res {
-                        Ok(Ok(())) => {
+                        Ok(Ok(changed)) => {
+                            if changed {
+                                fh.reset_observations();
+                                fh.set_state(FollowerState::CatchingUp);
+                            }
                             tracing::info!(
                                 target: "sparkles::replication",
                                 dataset = %ds,
@@ -1756,7 +1759,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     reason = %msg,
                     "commit stream exceeded body ceiling; falling back to verified capture adoption"
                 );
-                fh.note_progress(local_head, Some(remote_head));
+                fh.note_progress(local_id, local_head, Some(remote_head));
                 fh.set_state(FollowerState::CatchingUp);
                 match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                     Ok(new_seq) => {
@@ -1767,8 +1770,11 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh)
                                     .await;
                         }
-                        let observed_head = remote_head.max(new_seq);
-                        fh.note_contact(new_seq, observed_head);
+                        let observed_head = fh.note_contact(
+                            dataset.store.dataset_id(),
+                            new_seq,
+                            remote_head.max(new_seq),
+                        );
                         if observed_head > new_seq {
                             fh.set_state(FollowerState::CatchingUp);
                         } else {
@@ -1837,8 +1843,8 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             backoff = Duration::from_secs(1);
             *fh.last_error.lock() = None;
             let cur = dataset.store.head_commit().seq;
-            fh.note_contact(cur, remote_head);
-            if remote_head > cur {
+            let effective_head = fh.note_contact(local_id, cur, remote_head);
+            if effective_head > cur {
                 fh.set_state(FollowerState::CatchingUp);
             } else {
                 fh.set_state(FollowerState::Following);
@@ -2182,7 +2188,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             continue;
         }
         if stalled {
-            fh.note_progress(dataset.store.head_commit().seq, Some(remote_head));
+            fh.note_progress(local_id, dataset.store.head_commit().seq, Some(remote_head));
             sleep_or_wake(&fh.wake, Duration::from_secs(30)).await;
             continue;
         }
@@ -2190,7 +2196,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             // Record the newly observed validated remote head so lag reflects pending
             // commits, while NOT refreshing `last_contact_boottime_ms` (P2-2).
             let cur_head = dataset.store.head_commit().seq;
-            fh.note_progress(cur_head, Some(remote_head));
+            fh.note_progress(local_id, cur_head, Some(remote_head));
             if remote_head > cur_head {
                 fh.set_state(FollowerState::CatchingUp);
             }
@@ -2200,7 +2206,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         }
 
         if need_bulk_copy {
-            fh.note_progress(dataset.store.head_commit().seq, Some(remote_head));
+            fh.note_progress(local_id, dataset.store.head_commit().seq, Some(remote_head));
             fh.set_state(FollowerState::CatchingUp);
             match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                 Ok(new_seq) => {
@@ -2210,8 +2216,11 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         let _ =
                             sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh).await;
                     }
-                    let observed_head = remote_head.max(new_seq);
-                    fh.note_contact(new_seq, observed_head);
+                    let observed_head = fh.note_contact(
+                        dataset.store.dataset_id(),
+                        new_seq,
+                        remote_head.max(new_seq),
+                    );
                     if observed_head > new_seq {
                         fh.set_state(FollowerState::CatchingUp);
                     } else {
@@ -2242,8 +2251,8 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         backoff = Duration::from_secs(1);
         *fh.last_error.lock() = None;
         let now_head = dataset.store.head_commit().seq;
-        fh.note_contact(now_head, remote_head);
-        if remote_head > now_head {
+        let effective_head = fh.note_contact(local_id, now_head, remote_head);
+        if effective_head > now_head {
             fh.set_state(FollowerState::CatchingUp);
         } else {
             fh.set_state(FollowerState::Following);

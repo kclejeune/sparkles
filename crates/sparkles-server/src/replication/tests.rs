@@ -108,6 +108,91 @@ fn http_client() -> reqwest::Client {
         .unwrap()
 }
 
+/// Panic-safe bounded synchronization barrier for concurrency tests (P2-3).
+///
+/// Guarantees that:
+/// 1. Waiting for a worker hook to fire is always bounded by a timeout so a broken condition
+///    fails fast instead of hanging the test binary.
+/// 2. Dropping the barrier (including on early panic/assertion failure) clears any registered
+///    hook and releases any parked worker thread so Tokio's blocking pool shuts down cleanly.
+struct TestBarrier {
+    state: Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl TestBarrier {
+    fn new(cleanup: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            state: Arc::new((
+                std::sync::Mutex::new((false, false)),
+                std::sync::Condvar::new(),
+            )),
+            cleanup: Some(Box::new(cleanup)),
+        }
+    }
+
+    fn hook_state(&self) -> Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)> {
+        Arc::clone(&self.state)
+    }
+
+    fn park_once(state: &(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)) {
+        let (lock, cv) = state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.0 {
+            st.0 = true;
+            cv.notify_all();
+            while !st.1 {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    async fn wait_arrived(&self, timeout: Duration) -> bool {
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || {
+            let (lock, cv) = &*state;
+            let deadline = std::time::Instant::now() + timeout;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.0 {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return false;
+                };
+                let (guard, res) = cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                if res.timed_out() && !st.0 {
+                    return false;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn expect_arrived(&self, timeout: Duration, context: &str) {
+        assert!(
+            self.wait_arrived(timeout).await,
+            "timed out after {timeout:?} waiting for test barrier: {context}"
+        );
+    }
+
+    fn release(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.1 = true;
+        cv.notify_all();
+    }
+}
+
+impl Drop for TestBarrier {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 async fn resp_json(resp: reqwest::Response) -> J {
     let bytes = resp.bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
@@ -1367,7 +1452,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
     fh.spec.write().max_contact_age_seconds = Some(1);
     *fh.paused.lock() = false;
     fh.set_state(FollowerState::Following);
-    fh.note_contact(1, 1);
+    fh.note_contact(r.st.get("ds").unwrap().store.dataset_id(), 1, 1);
     fh.wake.notify_one();
     assert_eq!(
         client
@@ -2179,7 +2264,8 @@ fn p2_2_readiness_requires_verified_contact_and_monotonic_boottime_lag() {
     assert!(reason.is_some());
 
     // After verified contact with primary_head > applied, lag_ms tracks monotonically.
-    fh.note_contact(1, 5);
+    let ds_id = uuid::Uuid::new_v4();
+    fh.note_contact(ds_id, 1, 5);
     let snap1 = fh.snapshot(1, None);
     assert_eq!(snap1.lag_commits, Some(4));
     assert!(snap1.lag_ms.is_some());
@@ -2193,7 +2279,7 @@ fn p2_2_readiness_requires_verified_contact_and_monotonic_boottime_lag() {
     );
 
     // Once caught up, lag_ms drops back to 0 and readiness becomes true.
-    fh.note_contact(5, 5);
+    fh.note_contact(ds_id, 5, 5);
     fh.set_state(FollowerState::Following);
     let snap3 = fh.snapshot(5, None);
     assert_eq!(snap3.lag_commits, Some(0));
@@ -3436,8 +3522,11 @@ async fn p2_1_capture_reservation_lifetime_and_receiver_staging_guard() {
         ttl: Duration::from_secs(60),
     });
     assert!(
-        !res2.commit(active),
-        "commit must refuse to publish when its Building slot is no longer present"
+        matches!(
+            res2.commit_for_epoch(active, &ds.store, ds.store.history_epoch()),
+            super::CaptureCommitOutcome::ReservationMissing
+        ),
+        "commit_for_epoch must refuse to publish when its Building slot is no longer present"
     );
     assert_eq!(primary.st.replication.prune_and_count_captures("ds"), 0);
 
@@ -3472,7 +3561,6 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use axum::routing::{delete, get, post};
-    use std::sync::{Condvar, Mutex as StdMutex};
 
     let p_dir = TempDir::new().unwrap();
     let r_dir = TempDir::new().unwrap();
@@ -3498,16 +3586,13 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
     .await;
 
     // 1. Cancel HTTP POST /captures WHILE `spawn_blocking` is actively inside the build.
-    let gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
-    let gate_hook = Arc::clone(&gate);
+    let rep_cleanup = Arc::clone(&primary.st.replication);
+    let mut barrier = TestBarrier::new(move || {
+        *rep_cleanup.capture_build_hook.lock() = None;
+    });
+    let gate_hook = barrier.hook_state();
     *primary.st.replication.capture_build_hook.lock() = Some(Arc::new(move |_id: &str| {
-        let (lock, cv) = &*gate_hook;
-        let mut st = lock.lock().unwrap();
-        st.0 = true; // entered blocking build
-        cv.notify_all();
-        while !st.1 {
-            st = cv.wait(st).unwrap();
-        }
+        TestBarrier::park_once(&gate_hook);
     }));
 
     let c1 = client.clone();
@@ -3515,16 +3600,9 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
     let req_task = tokio::spawn(async move { c1.post(create_url).send().await });
 
     // Wait until the blocking builder actually entered the build.
-    let gate_wait = Arc::clone(&gate);
-    tokio::task::spawn_blocking(move || {
-        let (lock, cv) = &*gate_wait;
-        let mut st = lock.lock().unwrap();
-        while !st.0 {
-            st = cv.wait(st).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    barrier
+        .expect_arrived(Duration::from_secs(10), "capture_build_hook")
+        .await;
 
     // While build is running, slot is held (`Building`) and a 2nd capture gets 429.
     assert_eq!(primary.st.replication.prune_and_count_captures("ds"), 1);
@@ -3547,13 +3625,7 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
     );
 
     // Release the blocking builder and clear hook.
-    *primary.st.replication.capture_build_hook.lock() = None;
-    {
-        let (lock, cv) = &*gate;
-        let mut st = lock.lock().unwrap();
-        st.1 = true;
-        cv.notify_all();
-    }
+    barrier.release();
     for _ in 0..60 {
         if primary.st.replication.prune_and_count_captures("ds") == 0 {
             break;
@@ -4041,7 +4113,8 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
     .await;
 
     // Establish validated lag evidence with a still-fresh contact (applied=2, primary_head=50).
-    fh.note_contact(2, 50);
+    let ds_id = primary.st.get("ds").unwrap().store.dataset_id();
+    fh.note_contact(ds_id, 2, 50);
     fh.set_state(FollowerState::CatchingUp);
     let contact_before = *fh.last_contact_boottime_ms.lock();
     assert_eq!(
@@ -4092,9 +4165,8 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
     );
 
     // Reset synthetic validated head to 2 so mode-1 tests inflated 410 {"head": 999999} with real capture at 3.
-    *fh.primary_head.lock() = None;
-    *fh.lag_since_boottime_ms.lock() = None;
-    fh.note_contact(2, 2);
+    fh.reset_observations();
+    fh.note_contact(ds_id, 2, 2);
     mode.store(1, Ordering::SeqCst);
     fh.wake.notify_one();
 
@@ -5109,15 +5181,15 @@ async fn r6_independent_compaction_policies_match_historical_snapshots() {
         p_bases, r_bases,
         "primary and replica must have independently compacted generation layouts"
     );
-
-    // Compute exact expected overlapping commits held by BOTH primary and replica:
-    // primary keeps 1..=9; replica bootstrapped at compacted base 3 and kept 3..=9.
-    let p_min = *p_bases.iter().min().unwrap();
-    let r_min = *r_bases.iter().min().unwrap();
-    let shared_start = p_min.max(r_min).max(1);
-    assert!(
-        shared_start <= 3,
-        "expected shared retained history starting at or before commit 3, got {shared_start}"
+    assert_eq!(
+        p_bases,
+        vec![0, 3, 7],
+        "primary must retain generations compacted at 0, 3, and 7"
+    );
+    assert_eq!(
+        r_bases,
+        vec![0, 5, 9],
+        "replica must retain generations compacted at 0, 5, and 9"
     );
 
     let parse_triples = |v: &J| -> BTreeSet<(String, String, String)> {
@@ -5135,9 +5207,9 @@ async fn r6_independent_compaction_policies_match_historical_snapshots() {
             .collect()
     };
 
-    // Every single commit in the expected shared retained range MUST return 200 on BOTH
-    // primary and replica with identical full triple contents matching ground truth.
-    for n in shared_start..=9u64 {
+    // Every single commit 1..=9 MUST return 200 on BOTH primary and replica with identical
+    // full triple contents matching ground truth (no skipping early commits 1 or 2; P2-4).
+    for n in 1..=9u64 {
         let q = "SELECT+%3Fs+%3Fp+%3Fo+WHERE+%7B+%3Fs+%3Fp+%3Fo+%7D+ORDER+BY+%3Fs+%3Fp+%3Fo";
         let p_resp = client
             .get(format!("{}/ds/query?at=commit:{n}&query={q}", primary.url))
@@ -5181,8 +5253,6 @@ async fn r6_independent_compaction_policies_match_historical_snapshots() {
 /// `503` while catching up, then drains back to `0` lag and `200` readiness.
 #[tokio::test]
 async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
-    use std::sync::{Condvar, Mutex as StdMutex};
-
     const PAUSED_WRITES: u64 = 2_000;
 
     let p_dir = TempDir::new().unwrap();
@@ -5370,27 +5440,22 @@ async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
         "expected sparkles_replication_lag_seconds >= 9.0s, got {metric_lag_secs}"
     );
 
-    // Install a one-shot barrier on the first unpaused `apply-batch` so we also verify
-    // `max_lag_commits` triggers 503 during real unpaused `catching-up` (zero manual injection).
-    let gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
-    let gate_hook = Arc::clone(&gate);
+    // Install a one-shot panic-safe barrier on the first unpaused `apply-batch` so we also
+    // verify `max_lag_commits` triggers 503 during real unpaused `catching-up` (zero manual injection).
     let fh = replica.st.replication.follower("ds").unwrap();
+    let fh_cleanup = Arc::clone(&fh);
+    let mut barrier = TestBarrier::new(move || {
+        *fh_cleanup.blocking_hook.lock() = None;
+    });
+    let gate_hook = barrier.hook_state();
     *fh.blocking_hook.lock() = Some(Arc::new(move |phase: &str| {
         if phase != "apply-batch" {
             return;
         }
-        let (lock, cv) = &*gate_hook;
-        let mut st = lock.lock().unwrap();
-        if !st.0 {
-            st.0 = true;
-            cv.notify_all();
-            while !st.1 {
-                st = cv.wait(st).unwrap();
-            }
-        }
+        TestBarrier::park_once(&gate_hook);
     }));
 
-    // Resume follower -> enters real CatchingUp with lag 400 > max_lag_commits (10).
+    // Resume follower -> enters real CatchingUp with lag 2,000 > max_lag_commits (10).
     assert_eq!(
         client
             .post(format!("{}/$/replication/ds/resume", replica.url))
@@ -5400,16 +5465,9 @@ async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
             .status(),
         200
     );
-    let gate_wait = Arc::clone(&gate);
-    tokio::task::spawn_blocking(move || {
-        let (lock, cv) = &*gate_wait;
-        let mut st = lock.lock().unwrap();
-        while !st.0 {
-            st = cv.wait(st).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    barrier
+        .expect_arrived(Duration::from_secs(15), "R16 apply-batch catch-up barrier")
+        .await;
 
     // While unpaused and catching up with real lag > 10, `/$/ready/ds` MUST return 503
     // specifically because of the `max_lag_commits` threshold (not because it is paused).
@@ -5433,14 +5491,8 @@ async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
         503
     );
 
-    // Release the barrier and let catch-up finish to 401.
-    *fh.blocking_hook.lock() = None;
-    {
-        let (lock, cv) = &*gate;
-        let mut st = lock.lock().unwrap();
-        st.1 = true;
-        cv.notify_all();
-    }
+    // Release the barrier and let catch-up finish.
+    barrier.release();
 
     let st_done = wait_for_replica_seq(&client, &replica.url, "ds", 1 + PAUSED_WRITES).await;
     assert_eq!(st_done["lagCommits"], 0);
@@ -5550,8 +5602,6 @@ async fn reseed_cutover_failure_restores_follower_and_cleans_staging() {
 /// hash, and the next downstream `/commits` envelope must chain from the new cut hash.
 #[tokio::test]
 async fn cascade_inflight_commits_fenced_against_same_head_adoption() {
-    use std::sync::{Condvar, Mutex as StdMutex};
-
     let p_dir = TempDir::new().unwrap();
     let r_dir = TempDir::new().unwrap();
     let stage_dir = TempDir::new().unwrap();
@@ -5635,22 +5685,17 @@ async fn cascade_inflight_commits_fenced_against_same_head_adoption() {
 
     // Hold the cascade `/commits?after=0` worker right AFTER it constructs the old envelope
     // for commit 2 and BEFORE it publishes to `record_hashes`.
-    let gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
-    let gate_hook = Arc::clone(&gate);
+    let rep_cleanup = Arc::clone(&replica.st.replication);
+    let mut barrier = TestBarrier::new(move || {
+        *rep_cleanup.commits_before_cache_hook.lock() = None;
+    });
+    let gate_hook = barrier.hook_state();
     *replica.st.replication.commits_before_cache_hook.lock() =
         Some(Arc::new(move |ds: &str, seq: u64| {
             if ds != "ds" || seq != 2 {
                 return;
             }
-            let (lock, cv) = &*gate_hook;
-            let mut st = lock.lock().unwrap();
-            if !st.0 {
-                st.0 = true;
-                cv.notify_all();
-                while !st.1 {
-                    st = cv.wait(st).unwrap();
-                }
-            }
+            TestBarrier::park_once(&gate_hook);
         }));
 
     // Fire the downstream cascade request in the background and wait until it hits commit 2.
@@ -5662,16 +5707,12 @@ async fn cascade_inflight_commits_fenced_against_same_head_adoption() {
     );
     let inflight =
         tokio::spawn(async move { cascade_client.get(cascade_url).send().await.unwrap() });
-    let gate_wait = Arc::clone(&gate);
-    tokio::task::spawn_blocking(move || {
-        let (lock, cv) = &*gate_wait;
-        let mut st = lock.lock().unwrap();
-        while !st.0 {
-            st = cv.wait(st).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    barrier
+        .expect_arrived(
+            Duration::from_secs(10),
+            "commits_before_cache_hook at commit 2",
+        )
+        .await;
 
     // While the cascade response is paused after constructing old envelope 2, complete a
     // same-head adoption of primary's verified capture at head 2 (`new_hash_2`).
@@ -5699,13 +5740,7 @@ async fn cascade_inflight_commits_fenced_against_same_head_adoption() {
     }
 
     // Release the paused cascade worker and verify it is rejected rather than polluting cache.
-    *replica.st.replication.commits_before_cache_hook.lock() = None;
-    {
-        let (lock, cv) = &*gate;
-        let mut st = lock.lock().unwrap();
-        st.1 = true;
-        cv.notify_all();
-    }
+    barrier.release();
     let stale_resp = inflight.await.unwrap();
     assert_eq!(
         stale_resp.status(),
@@ -5907,7 +5942,7 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
     // Establish validated primary head 50 (lag = 40 > max_lag_commits = 5) and redirect to mock.
     let fh = replica.st.replication.follower("ds").unwrap();
     fh.spec.write().primary = mock_url;
-    fh.note_contact(10, 50);
+    fh.note_contact(primary_id, 10, 50);
     let contact_before = *fh.last_contact_boottime_ms.lock();
     let lag_since_before = *fh.lag_since_boottime_ms.lock();
     assert!(lag_since_before.is_some());
@@ -6019,4 +6054,813 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
         503,
         "readiness must stay 503 when resumed follower hits 410 and capture fails"
     );
+}
+
+fn stage_capture_to_dir(store: &sparkles::store::Store, id: &str, dst: &Path) {
+    let cap = store.replication_capture(id).unwrap();
+    for f in &cap.files {
+        let out = dst.join(&f.path);
+        if let Some(p) = out.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let mut buf = vec![0u8; f.len as usize];
+        if !buf.is_empty() {
+            let mut off = 0usize;
+            while off < buf.len() {
+                let n = f.read_at(off as u64, &mut buf[off..]).unwrap();
+                assert!(n > 0);
+                off += n;
+            }
+        }
+        std::fs::write(&out, &buf).unwrap();
+    }
+}
+
+/// P1-1: Pausing a cascade `/commits` handler AFTER its final fenced hash write and
+/// `collect_followed_settings` (right at HTTP 200 response publication), completing a
+/// same-head replacement, and resuming must reject the stale response with `503
+/// history-superseded` rather than serving the old envelope under the same dataset UUID.
+#[tokio::test]
+async fn cascade_commits_fenced_at_response_publication_boundary() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let stage_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    let p_ds = primary.st.get("ds").unwrap();
+    let p_store = &p_ds.store;
+
+    let mut r_cfg = ReplicationConfig::default();
+    r_cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(r_cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/pub1> <http://example.org/p> \"primary-1\" }",
+    )
+    .await;
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/pub2> <http://example.org/p> \"primary-2\" }",
+    )
+    .await;
+    let new_hash_2 = super::primary::resolve_canonical_hash(p_store, 2).unwrap();
+
+    let r_ds = replica.st.get("ds").unwrap();
+    let r_store = &r_ds.store;
+    r_store.set_role(Role::Primary).unwrap();
+    sparql_update(
+        &client,
+        &replica.url,
+        "ds",
+        "INSERT DATA { <http://example.org/pub1> <http://example.org/p> \"old-1\" }",
+    )
+    .await;
+    sparql_update(
+        &client,
+        &replica.url,
+        "ds",
+        "INSERT DATA { <http://example.org/pub2> <http://example.org/p> \"old-2\" }",
+    )
+    .await;
+    r_store
+        .set_role(Role::Replica {
+            primary: sparkles::replication::PrimaryRef {
+                url: primary.url.clone(),
+                dataset: "ds".into(),
+            },
+        })
+        .unwrap();
+
+    // Pause AFTER the final fenced hash write and `collect_followed_settings`, right before
+    // HTTP 200 publication.
+    let rep_cleanup = Arc::clone(&replica.st.replication);
+    let mut barrier = TestBarrier::new(move || {
+        *rep_cleanup.commits_before_publish_hook.lock() = None;
+    });
+    let gate_hook = barrier.hook_state();
+    *replica.st.replication.commits_before_publish_hook.lock() =
+        Some(Arc::new(move |ds: &str, last_seq: u64| {
+            if ds != "ds" || last_seq != 2 {
+                return;
+            }
+            TestBarrier::park_once(&gate_hook);
+        }));
+
+    let cascade_client = client.clone();
+    let cascade_url = format!("{}/$/replication/ds/commits?after=0", replica.url);
+    let inflight =
+        tokio::spawn(async move { cascade_client.get(cascade_url).send().await.unwrap() });
+    barrier
+        .expect_arrived(
+            Duration::from_secs(10),
+            "commits_before_publish_hook at seq 2",
+        )
+        .await;
+
+    // Complete same-head replacement while the worker is paused right at publication.
+    stage_capture_to_dir(p_store, "pub-cut2", stage_dir.path());
+    r_store
+        .adopt_generation_with_cut(stage_dir.path(), Some(2), Some(new_hash_2))
+        .unwrap();
+
+    barrier.release();
+    let stale_resp = inflight.await.unwrap();
+    assert_eq!(
+        stale_resp.status(),
+        503,
+        "superseded cascade response paused after hash write and settings collection must be rejected with 503"
+    );
+    let stale_body = resp_json(stale_resp).await;
+    assert_eq!(stale_body["code"], "history-superseded");
+    assert_eq!(r_store.canonical_record_hash(2).unwrap(), Some(new_hash_2));
+}
+
+/// P1-1 & P2-2: Capture creation interrupted by a same-head replacement BOTH during capture
+/// build AND right before `reservation.commit_for_epoch` publication must return `503
+/// history-superseded` (never `409` or `201`) and never register an obsolete snapshot.
+#[tokio::test]
+async fn cascade_capture_fenced_during_build_and_at_publication_boundary() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    let p_ds = primary.st.get("ds").unwrap();
+    let p_store = &p_ds.store;
+
+    let mut r_cfg = ReplicationConfig::default();
+    r_cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(r_cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/cap1> <http://example.org/p> \"primary-1\" }",
+    )
+    .await;
+    let new_hash_1 = super::primary::resolve_canonical_hash(p_store, 1).unwrap();
+
+    let r_ds = replica.st.get("ds").unwrap();
+    let r_store = &r_ds.store;
+    r_store.set_role(Role::Primary).unwrap();
+    sparql_update(
+        &client,
+        &replica.url,
+        "ds",
+        "INSERT DATA { <http://example.org/cap1> <http://example.org/p> \"old-1\" }",
+    )
+    .await;
+    r_store
+        .set_role(Role::Replica {
+            primary: sparkles::replication::PrimaryRef {
+                url: primary.url.clone(),
+                dataset: "ds".into(),
+            },
+        })
+        .unwrap();
+
+    // 1. Pause DURING capture build (`capture_build_hook`), replace history, release -> 503 history-superseded.
+    {
+        let stage1 = TempDir::new().unwrap();
+        let rep_cleanup = Arc::clone(&replica.st.replication);
+        let mut barrier = TestBarrier::new(move || {
+            *rep_cleanup.capture_build_hook.lock() = None;
+        });
+        let gate_hook = barrier.hook_state();
+        *replica.st.replication.capture_build_hook.lock() = Some(Arc::new(move |_id: &str| {
+            TestBarrier::park_once(&gate_hook);
+        }));
+
+        let c = client.clone();
+        let url = format!("{}/$/replication/ds/captures", replica.url);
+        let inflight = tokio::spawn(async move { c.post(url).send().await.unwrap() });
+        barrier
+            .expect_arrived(Duration::from_secs(10), "capture_build_hook")
+            .await;
+
+        stage_capture_to_dir(p_store, "cap-build-cut", stage1.path());
+        r_store
+            .adopt_generation_with_cut(stage1.path(), Some(1), Some(new_hash_1))
+            .unwrap();
+
+        barrier.release();
+        let resp = inflight.await.unwrap();
+        assert_eq!(
+            resp.status(),
+            503,
+            "capture interrupted mid-build by same-head replacement must return 503 (not 409)"
+        );
+        let body = resp_json(resp).await;
+        assert_eq!(body["code"], "history-superseded");
+        assert!(replica.st.replication.list_captures("ds").is_empty());
+        assert_eq!(replica.st.replication.prune_and_count_captures("ds"), 0);
+    }
+
+    // 2. Pause AFTER manifest construction right before `reservation.commit_for_epoch`,
+    //    complete another same-head replacement, release -> 503 history-superseded and NO capture registered.
+    {
+        let stage2 = TempDir::new().unwrap();
+        let captured_id = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let captured_id_hook = Arc::clone(&captured_id);
+        let rep_cleanup = Arc::clone(&replica.st.replication);
+        let mut barrier = TestBarrier::new(move || {
+            *rep_cleanup.capture_before_publish_hook.lock() = None;
+        });
+        let gate_hook = barrier.hook_state();
+        *replica.st.replication.capture_before_publish_hook.lock() =
+            Some(Arc::new(move |id: &str| {
+                *captured_id_hook.lock() = Some(id.to_string());
+                TestBarrier::park_once(&gate_hook);
+            }));
+
+        let c = client.clone();
+        let url = format!("{}/$/replication/ds/captures", replica.url);
+        let inflight = tokio::spawn(async move { c.post(url).send().await.unwrap() });
+        barrier
+            .expect_arrived(Duration::from_secs(10), "capture_before_publish_hook")
+            .await;
+
+        stage_capture_to_dir(p_store, "cap-pub-cut", stage2.path());
+        r_store
+            .adopt_generation_with_cut(stage2.path(), Some(1), Some(new_hash_1))
+            .unwrap();
+
+        barrier.release();
+        let resp = inflight.await.unwrap();
+        assert_eq!(
+            resp.status(),
+            503,
+            "capture paused between final epoch check and reservation.commit must return 503"
+        );
+        let body = resp_json(resp).await;
+        assert_eq!(body["code"], "history-superseded");
+        assert!(
+            replica.st.replication.list_captures("ds").is_empty(),
+            "obsolete capture must not be registered after same-head replacement"
+        );
+        assert_eq!(replica.st.replication.prune_and_count_captures("ds"), 0);
+        let cid = captured_id.lock().clone();
+        if let Some(cid) = cid {
+            assert_eq!(
+                client
+                    .get(format!("{}/$/replication/ds/captures/{cid}", replica.url))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                404
+            );
+        }
+    }
+}
+
+/// P1-2: Clean pre-switch rollback during same-head adoption re-enables cascade stream
+/// requests (`200 OK`), while an incomplete post-switch cutover (`after-switch`) or a failed
+/// rollback keeps the epoch fence permanently closed (`503 history-superseded`) until reopen.
+#[tokio::test]
+async fn incomplete_cutover_keeps_cascade_fenced_while_clean_rollback_reopens() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    let p_ds = primary.st.get("ds").unwrap();
+    let p_store = &p_ds.store;
+
+    let mut r_cfg = ReplicationConfig::default();
+    r_cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(r_cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/cut1> <http://example.org/p> \"primary-1\" }",
+    )
+    .await;
+    let new_hash_1 = super::primary::resolve_canonical_hash(p_store, 1).unwrap();
+
+    let r_ds = replica.st.get("ds").unwrap();
+    let r_store = &r_ds.store;
+    r_store.set_role(Role::Primary).unwrap();
+    sparql_update(
+        &client,
+        &replica.url,
+        "ds",
+        "INSERT DATA { <http://example.org/cut1> <http://example.org/p> \"old-1\" }",
+    )
+    .await;
+    r_store
+        .set_role(Role::Replica {
+            primary: sparkles::replication::PrimaryRef {
+                url: primary.url.clone(),
+                dataset: "ds".into(),
+            },
+        })
+        .unwrap();
+
+    let r_ds_dir = r_dir.path().join("databases").join("ds");
+
+    // 1. Clean pre-switch rollback: place a directory at `CURRENT.tmp` so `switch_generation`
+    //    fails BEFORE touching `CURRENT` (`maybe_switched == false`) and rolls back cleanly.
+    {
+        let stage_rb = TempDir::new().unwrap();
+        stage_capture_to_dir(p_store, "clean-rb", stage_rb.path());
+        std::fs::create_dir(r_ds_dir.join("CURRENT.tmp")).unwrap();
+        let err = r_store
+            .adopt_generation_with_cut(stage_rb.path(), Some(1), Some(new_hash_1))
+            .expect_err("CURRENT.tmp directory conflict must abort switch before CURRENT rename");
+        assert!(matches!(err, sparkles::error::Error::Io(_)));
+        std::fs::remove_dir(r_ds_dir.join("CURRENT.tmp")).unwrap();
+
+        assert!(
+            r_store.history_epoch().is_stable(),
+            "clean pre-switch rollback must re-enable stable history epoch"
+        );
+        let ok_resp = client
+            .get(format!("{}/$/replication/ds/commits?after=0", replica.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_resp.status(),
+            200,
+            "fresh cascade stream request must succeed after clean pre-switch rollback"
+        );
+    }
+
+    // 2. Post-switch fault (`after-switch`): `CURRENT` switched and catalog/annotations were
+    //    replaced while old snapshot remains published. Fresh cascade `/commits` and `/captures`
+    //    requests BEFORE reopen MUST be refused with `503 history-superseded`.
+    {
+        let stage_fault = TempDir::new().unwrap();
+        stage_capture_to_dir(p_store, "post-switch-fault", stage_fault.path());
+        sparkles::store::set_adopt_crash_point(Some("after-switch"));
+        let err = r_store
+            .adopt_generation_with_cut(stage_fault.path(), Some(1), Some(new_hash_1))
+            .expect_err("injected after-switch fault must fail");
+        assert!(matches!(err, sparkles::error::Error::Invalid(_)));
+        assert!(
+            !r_store.history_epoch().is_stable(),
+            "incomplete cutover after switch must keep history epoch fenced"
+        );
+
+        let fenced_commits = client
+            .get(format!("{}/$/replication/ds/commits?after=0", replica.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            fenced_commits.status(),
+            503,
+            "fresh cascade /commits request must be rejected while store has incomplete cutover"
+        );
+        assert_eq!(
+            resp_json(fenced_commits).await["code"],
+            "history-superseded"
+        );
+
+        let fenced_capture = client
+            .post(format!("{}/$/replication/ds/captures", replica.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            fenced_capture.status(),
+            503,
+            "fresh /captures request must be rejected while store has incomplete cutover"
+        );
+        assert_eq!(
+            resp_json(fenced_capture).await["code"],
+            "history-superseded"
+        );
+    }
+
+    // Reopen recovers the post-switch cutover cleanly and serves requests again.
+    drop(r_ds);
+    replica.stop().await;
+    let replica2 = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    let ok_after_reopen = client
+        .get(format!("{}/$/replication/ds/commits?after=1", replica2.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_after_reopen.status(), 200);
+
+    // 3. Failed rollback (`fail_catalog_writes(true)`): poisons writer and MUST also keep
+    //    cascade readers fenced (`503 history-superseded`) before reopen.
+    let r_ds2 = replica2.st.get("ds").unwrap();
+    let stage_fail_rb = TempDir::new().unwrap();
+    stage_capture_to_dir(p_store, "fail-rb", stage_fail_rb.path());
+    r_ds2.store.fail_catalog_writes(true);
+    let err = r_ds2
+        .store
+        .adopt_generation_with_cut(stage_fail_rb.path(), Some(1), Some(new_hash_1))
+        .expect_err("catalog failure during same-head adoption must fail");
+    assert!(matches!(err, sparkles::error::Error::Invalid(_)));
+    assert!(!r_ds2.store.history_epoch().is_stable());
+    let fenced_after_fail_rb = client
+        .get(format!("{}/$/replication/ds/commits?after=0", replica2.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fenced_after_fail_rb.status(), 503);
+    assert_eq!(
+        resp_json(fenced_after_fail_rb).await["code"],
+        "history-superseded"
+    );
+}
+
+/// P2-1: A live SIGHUP repoint to a promoted primary whose head is behind the old primary's
+/// previously observed head must reset monotonic lag/contact state upon lineage adoption so
+/// the caught-up replica reports `lagCommits == 0`, `lagMs == 0`, and `/$/ready/ds == 200`.
+#[tokio::test]
+async fn sighup_failover_to_promoted_primary_behind_old_head_recovers_readiness() {
+    let p1_dir = TempDir::new().unwrap();
+    let r1_dir = TempDir::new().unwrap();
+    let r2_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let p1 = TestServer::start(
+        p1_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    p1.st.create("ds", DbType::Persistent).unwrap();
+    for i in 1..=10u64 {
+        sparql_update(
+            &client,
+            &p1.url,
+            "ds",
+            &format!("INSERT DATA {{ <http://example.org/f/{i}> <http://example.org/p> \"{i}\" }}"),
+        )
+        .await;
+    }
+
+    // R1 replicates commits 1..=10, then promotes to P2 (new UUID D2 forked at 10) and writes commit 11.
+    let mut r1_cfg = ReplicationConfig::default();
+    r1_cfg.replicas.push(replica_spec("ds", &p1.url));
+    let p2 = TestServer::start(
+        r1_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(r1_cfg, PeerRoster::empty()),
+    )
+    .await;
+    p2.st.replication.start_background(p2.st.clone());
+    wait_for_replica_seq(&client, &p2.url, "ds", 10).await;
+
+    // R2 is configured via a TOML config file with `max_lag_commits = 5` and follows P1 to commit 10.
+    let conf_path = r2_dir.path().join("replication.toml");
+    std::fs::write(
+        &conf_path,
+        format!(
+            "[[replica]]\ndataset = \"ds\"\nprimary = \"{}\"\nallow_http = true\nwait_seconds = 1\nmax_lag_commits = 5\n",
+            p1.url
+        ),
+    )
+    .unwrap();
+    let mut r2_spec = replica_spec("ds", &p1.url);
+    r2_spec.max_lag_commits = Some(5);
+    let r2_cfg = ReplicationConfig {
+        config_file: Some(conf_path.clone()),
+        replicas: vec![r2_spec],
+        ..Default::default()
+    };
+    let r2 = TestServer::start(
+        r2_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(r2_cfg, PeerRoster::empty()),
+    )
+    .await;
+    r2.st.replication.start_background(r2.st.clone());
+    wait_for_replica_seq(&client, &r2.url, "ds", 10).await;
+
+    // Promote R1 -> P2 (D2, forked at 10) and write commit 11 on P2.
+    let prom = client
+        .post(format!("{}/$/replication/ds/promote", p2.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prom.status(), 200);
+    let d2_id = resp_json(prom).await["datasetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sparql_update(
+        &client,
+        &p2.url,
+        "ds",
+        "INSERT DATA { <http://example.org/f/11> <http://example.org/p> \"promoted-11\" }",
+    )
+    .await;
+    assert_eq!(p2.st.get("ds").unwrap().store.head_commit().seq, 11);
+
+    // Pause R2 and advance P1 to head 50 so R2 organically observes primaryHead = 50 (lag 40 > 5).
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds/pause", r2.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for i in 11..=50u64 {
+        sparql_update(
+            &client,
+            &p1.url,
+            "ds",
+            &format!(
+                "INSERT DATA {{ <http://example.org/p1/{i}> <http://example.org/p> \"{i}\" }}"
+            ),
+        )
+        .await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = resp_json(
+            client
+                .get(format!("{}/$/replication/ds", r2.url))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        if st["primaryHead"] == 50 && st["lagCommits"] == 40 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for paused R2 to observe P1 head 50; last status: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Stop P1 and resume R2 -> R2 is live at applied=10, primaryHead=50 (lag 40), unready (503).
+    p1.stop().await;
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds/resume", r2.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/$/ready/ds", r2.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+
+    // Repoint R2 in place via SIGHUP config reload to promoted P2 (head 11 < old observed 50).
+    std::fs::write(
+        &conf_path,
+        format!(
+            "[[replica]]\ndataset = \"ds\"\nprimary = \"{}\"\nallow_http = true\nwait_seconds = 1\nmax_lag_commits = 5\n",
+            p2.url
+        ),
+    )
+    .unwrap();
+    r2.st.replication.reload_on_sighup(&r2.st).await;
+
+    // R2 must adopt D2, apply commit 11, clear the old D1 head 50, and become ready (200 OK).
+    let st_done = wait_for_replica_seq(&client, &r2.url, "ds", 11).await;
+    assert_eq!(st_done["datasetId"], d2_id);
+    assert_eq!(st_done["applied"], 11);
+    assert_eq!(
+        st_done["primaryHead"], 11,
+        "after adopting promoted lineage D2, primaryHead must reflect D2 (11), not old D1 (50)"
+    );
+    assert_eq!(st_done["lagCommits"], 0);
+    assert_eq!(st_done["lagMs"], 0);
+    assert_eq!(st_done["state"], "following");
+    assert_eq!(
+        client
+            .get(format!("{}/$/ready/ds", r2.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "caught-up replica after valid SIGHUP failover must report 200 ready"
+    );
+}
+
+/// P2-2: If same-head cutover completes after `resolve_canonical_hash_for_epoch`'s initial
+/// epoch check and before lookup/diff, retiring the old generation so the requested parent
+/// commit becomes `HistoryGone`, `/commits` must return retryable `503 history-superseded`
+/// rather than `410 history-gone`.
+#[tokio::test]
+async fn cascade_parent_hash_reconstruction_superseded_returns_503_not_410() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let stage_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    let p_ds = primary.st.get("ds").unwrap();
+    let p_store = &p_ds.store;
+
+    let mut r_cfg = ReplicationConfig::default();
+    r_cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(r_cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
+    assert_eq!(
+        client
+            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Primary writes commits 1 and 2, then compacts at commit 2 so its capture has base 2
+    // (commit 1 is NOT reconstructable from the replacement generation).
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/hr1> <http://example.org/p> \"p1\" }",
+    )
+    .await;
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/hr2> <http://example.org/p> \"p2\" }",
+    )
+    .await;
+    let new_hash_2 = super::primary::resolve_canonical_hash(p_store, 2).unwrap();
+    p_store.compact().unwrap();
+
+    // Replica has local commits 1 and 2 in gen-0001 with NO cached hash for commit 1, so
+    // `GET /commits?after=1` must enter `resolve_canonical_hash_for_epoch(store, 1, epoch)`.
+    let r_ds = replica.st.get("ds").unwrap();
+    let r_store = &r_ds.store;
+    r_store.set_role(Role::Primary).unwrap();
+    sparql_update(
+        &client,
+        &replica.url,
+        "ds",
+        "INSERT DATA { <http://example.org/hr1> <http://example.org/p> \"old1\" }",
+    )
+    .await;
+    sparql_update(
+        &client,
+        &replica.url,
+        "ds",
+        "INSERT DATA { <http://example.org/hr2> <http://example.org/p> \"old2\" }",
+    )
+    .await;
+    r_store
+        .set_role(Role::Replica {
+            primary: sparkles::replication::PrimaryRef {
+                url: primary.url.clone(),
+                dataset: "ds".into(),
+            },
+        })
+        .unwrap();
+    assert_eq!(r_store.canonical_record_hash(1).unwrap(), None);
+
+    // Pause right after the initial epoch check inside `resolve_canonical_hash_for_epoch`
+    // and BEFORE `store.commit(1)` / `store.diff(0, 1)`.
+    let rep_cleanup = Arc::clone(&replica.st.replication);
+    let mut barrier = TestBarrier::new(move || {
+        *rep_cleanup.commits_before_hash_reconstruct_hook.lock() = None;
+    });
+    let gate_hook = barrier.hook_state();
+    *replica
+        .st
+        .replication
+        .commits_before_hash_reconstruct_hook
+        .lock() = Some(Arc::new(move |ds: &str, seq: u64| {
+        if ds != "ds" || seq != 1 {
+            return;
+        }
+        TestBarrier::park_once(&gate_hook);
+    }));
+
+    let c = client.clone();
+    let url = format!("{}/$/replication/ds/commits?after=1", replica.url);
+    let inflight = tokio::spawn(async move { c.get(url).send().await.unwrap() });
+    barrier
+        .expect_arrived(
+            Duration::from_secs(10),
+            "commits_before_hash_reconstruct_hook at seq 1",
+        )
+        .await;
+
+    // Complete same-head replacement with primary's compacted capture (base 2, head 2),
+    // superseding gen-0001 so commit 1 now raises `HistoryGone`.
+    stage_capture_to_dir(p_store, "hr-cut2", stage_dir.path());
+    r_store
+        .adopt_generation_with_cut(stage_dir.path(), Some(2), Some(new_hash_2))
+        .unwrap();
+
+    barrier.release();
+    let resp = inflight.await.unwrap();
+    assert_eq!(
+        resp.status(),
+        503,
+        "HistoryGone caused by concurrent same-head cutover during parent-hash reconstruction must return 503 (not 410)"
+    );
+    let body = resp_json(resp).await;
+    assert_eq!(body["code"], "history-superseded");
 }
