@@ -9075,3 +9075,119 @@ async fn reseed_cutover_failure_preserves_concurrent_pause() {
 
     proxy_jh.abort();
 }
+
+/// B5 (round-2 P2-1): A failed reseed cutover must never undo an acknowledged `resume`
+/// even if the drained handle still carried a stale `FollowerState::Paused` status while
+/// `paused == false`.
+#[tokio::test]
+async fn reseed_cutover_failure_preserves_acknowledged_resume_despite_stale_paused_state() {
+    use std::sync::atomic::Ordering;
+
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/b5r/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    let (proxy_url, gate_armed, gate_entered, gate_release, proxy_jh) =
+        start_capture_gating_proxy(primary.url.clone()).await;
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &proxy_url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    gate_armed.store(true, Ordering::SeqCst);
+    let reseed_client = client.clone();
+    let reseed_url = format!("{}/$/replication/ds/reseed", replica.url);
+    let reseed_task = tokio::spawn(async move { reseed_client.post(reseed_url).send().await });
+
+    tokio::time::timeout(Duration::from_secs(10), gate_entered.notified())
+        .await
+        .expect("reseed did not reach capture download");
+
+    // Pause, then resume so `paused == false`, and simulate a stale `FollowerState::Paused`
+    // status left on the handle right before `reseed` drains and fails cutover.
+    let pause_resp = client
+        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), 200);
+    let resume_resp = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), 200);
+
+    let old_fh = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower must be active during capture download");
+    assert!(!*old_fh.paused.lock());
+    old_fh.set_state(FollowerState::Paused);
+
+    // Block cutover so `reseed_dataset` enters its failure restoration branch.
+    let blocker = replica
+        .st
+        .reserve_restore("ds", "test-b5-resume-cutover-blocker")
+        .unwrap();
+    gate_release.notify_one();
+
+    let reseed_resp = tokio::time::timeout(Duration::from_secs(15), reseed_task)
+        .await
+        .expect("reseed task timed out")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reseed_resp.status(), 500);
+    drop(blocker);
+
+    let restored = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower must be restored after failed cutover");
+    assert!(
+        !*restored.paused.lock(),
+        "failed reseed must not re-pause an acknowledged resume"
+    );
+    assert_ne!(
+        *restored.state.read(),
+        FollowerState::Paused,
+        "restored follower must normalize stale Paused state to unpaused"
+    );
+
+    // Subsequent primary commits must replicate without another manual resume.
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/b5r/c2> <http://example.org/p> \"2\" }",
+    )
+    .await;
+    let caught_up = wait_for_replica_seq(&client, &replica.url, "ds", 2).await;
+    assert_eq!(caught_up["applied"], 2);
+
+    proxy_jh.abort();
+}

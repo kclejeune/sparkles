@@ -1133,9 +1133,13 @@ pub async fn reseed_dataset(
         Ok(ds) => ds,
         Err(e) => {
             // Restore follower so a failed reseed never leaves the replica permanently dead,
-            // installing the intended state and pause flag before spawning its worker.
+            // installing the intended state and pause flag before spawning its worker. If
+            // `resume` cleared `paused` before drain while the worker left a stale `Paused`
+            // status, normalize the restored state to `CatchingUp` so the resume is preserved.
             let restored_state = if was_paused {
                 FollowerState::Paused
+            } else if matches!(prev_state, FollowerState::Paused) {
+                FollowerState::CatchingUp
             } else {
                 prev_state
             };
@@ -1215,9 +1219,7 @@ fn spawn_or_replace_with_state(
         let _ = st.metrics.dataset_label(Some(&ds));
     }
     let handle = FollowerHandle::new(ds.clone(), spec, initial_state);
-    if paused {
-        *handle.paused.lock() = true;
-    }
+    *handle.paused.lock() = paused;
     if let Some((dataset_id, applied, primary_head)) = initial_contact {
         handle.note_contact(dataset_id, applied, primary_head);
     }
@@ -1276,8 +1278,16 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         if *fh.stopped.lock() {
             return;
         }
-        if *fh.paused.lock() {
-            fh.set_state(FollowerState::Paused);
+        let is_paused = {
+            let paused = fh.paused.lock();
+            if *paused {
+                fh.set_state(FollowerState::Paused);
+                true
+            } else {
+                false
+            }
+        };
+        if is_paused {
             // Probe primary status while paused without applying commits so `primaryHead`,
             // `lagCommits`, `lagMs`, and Prometheus lag gauges stay accurate during a pause (R16).
             if let Lookup::Open(d) = st.lookup(&ds)
