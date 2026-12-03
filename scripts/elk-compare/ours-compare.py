@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
-"""Judge one run of the classifier against a reference taxonomy (roadmap item 603).
+"""Judge one run of the classifier against a reference reasoner (roadmap items 603 and 792).
 
-The classifier's run is `el_classify --taxonomy OURS.txt`, with its exit status, its JSON
-report and its standard error. The reference is HermiT's taxonomy, or Konclude's where
-HermiT wrote none, in the functional-style form of `scripts/elk-compare`. The answer is
-one JSON line with the outcome:
+Supports `--task classification` (default), `--task consistency` and `--task realization`.
+The classifier's run is `el_classify` with its exit status, its JSON report, its standard
+error and its task output (`--taxonomy OURS.txt` or `--realization OURS.real`). The
+reference is HermiT's answer, or Konclude's where HermiT wrote none, in the canonical
+forms of `scripts/elk-compare`. The answer is one JSON line with the outcome:
 
-* `refused`: the reader refused the file, which is not a classification answer
+* `refused`: the reader refused the file, which is not a reasoning answer
 * `timeout` and `failed`: the run did not end with an answer
-* `no-reference`: neither reasoner wrote a taxonomy
-* `equal`: the run left nothing out and its subsumptions are the reference's
-* `differs`: the run left nothing out and its subsumptions are not the reference's
-* `sound`: the run left axioms out or used some in part, and every subsumption it
-  answers is entailed
-* `unsound`: some subsumption the run answers is not entailed
+* `no-reference`: neither reasoner wrote a reference answer
+* `equal`: the run left nothing out and its answer matches the reference
+* `differs`: the run left nothing out and its answer misses entailments or disagrees
+* `sound`: the run left axioms out or used some in part, and every entailment it answers
+  is sound (or consistency is reported as `unknown`)
+* `unsound`: some entailment the run answers is not entailed, or it reports a false
+  inconsistency or false consistency
 
-    ours-compare.py --status S --name N --hermit H --konclude K --report R --stderr E \
-        --taxonomy T
+    ours-compare.py [--task classification|consistency|realization] --status S --name N \
+        --hermit H --konclude K --report R --stderr E [--taxonomy T] [--realization F]
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -28,6 +31,14 @@ import sys
 THING = "http://www.w3.org/2002/07/owl#Thing"
 NOTHING = "http://www.w3.org/2002/07/owl#Nothing"
 IRI = re.compile(r"<([^>]*)>")
+
+
+def _load_dl_oracle():
+    here = os.path.dirname(os.path.abspath(__file__))
+    spec = importlib.util.spec_from_file_location("dl_oracle", os.path.join(here, "dl-oracle.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def nonempty(path):
@@ -105,15 +116,118 @@ def unentailed(have, want):
     return out
 
 
-def main():
+def is_partial_or_incomplete(report):
+    return bool(
+        report.get("outside", 0)
+        or report.get("rules", 0)
+        or report.get("partial")
+        or report.get("dlRootedDeclined")
+        or report.get("complete") is False
+    )
+
+
+def sparkles_consistency(report):
+    v = report.get("consistency")
+    if v in ("consistent", "inconsistent", "unknown"):
+        return v
+    if "consistent" in report and isinstance(report["consistent"], bool):
+        return "consistent" if report["consistent"] else "inconsistent"
+    return "unknown"
+
+
+def judge_consistency(out, report, ref):
+    dl = _load_dl_oracle()
+    want = dl.read_consistency(ref)
+    have = sparkles_consistency(report)
+    out["referenceConsistency"] = want
+    out["consistency"] = have
+    incomplete = is_partial_or_incomplete(report)
+    if want not in ("consistent", "inconsistent"):
+        out["outcome"] = "no-reference"
+    elif have == "inconsistent" and want == "consistent":
+        out["outcome"] = "unsound"
+    elif have == "consistent" and want == "inconsistent":
+        out["outcome"] = "differs" if not incomplete else "unsound"
+    elif have == "unknown":
+        out["outcome"] = "differs" if not incomplete else "sound"
+    else:
+        out["outcome"] = "sound" if incomplete else "equal"
+
+
+def judge_realization(out, report, ref, real_path):
+    dl = _load_dl_oracle()
+    want_c, want_inds, want_types = dl.read_realization(ref)
+    have_c, have_inds, have_types = dl.read_realization(real_path)
+    incomplete = is_partial_or_incomplete(report)
+    consistency = sparkles_consistency(report)
+    common = sorted(want_inds & have_inds)
+    out["referenceConsistent"] = want_c
+    out["otherConsistent"] = have_c
+    out["consistency"] = consistency
+    out["individuals"] = len(common)
+    out["onlyReference"] = len(want_inds - have_inds)
+    out["onlyOurs"] = len(have_inds - want_inds)
+    if not have_c and want_c:
+        out["unentailed"] = 1
+        out["unentailedFirst"] = [["INCONSISTENT", "consistent"]]
+        out["outcome"] = "unsound"
+        return
+    if have_c and not want_c:
+        if not incomplete:
+            out["missing"] = 1
+            out["missingFirst"] = [["INCONSISTENT", "consistent"]]
+            out["outcome"] = "differs"
+        elif consistency == "unknown":
+            out["outcome"] = "sound"
+        else:
+            out["unentailed"] = 1
+            out["unentailedFirst"] = [["consistent", "INCONSISTENT"]]
+            out["outcome"] = "unsound"
+        return
+    if not have_c and not want_c:
+        out["unentailed"] = 0
+        out["unentailedFirst"] = []
+        out["outcome"] = "sound" if incomplete else "equal"
+        return
+    extra = []
+    missing = []
+    for ind in common:
+        wset = want_types.get(ind, {THING})
+        hset = have_types.get(ind, {THING})
+        for cls in sorted(hset - wset):
+            extra.append((ind, cls))
+        for cls in sorted(wset - hset):
+            missing.append((ind, cls))
+    out["unentailed"] = len(extra)
+    out["unentailedFirst"] = extra[:5]
+    if extra:
+        out["outcome"] = "unsound"
+    elif incomplete:
+        out["missing"] = len(missing)
+        out["missingFirst"] = missing[:5]
+        out["outcome"] = "sound"
+    else:
+        out["missing"] = len(missing)
+        out["missingFirst"] = missing[:5]
+        out["outcome"] = "differs" if missing else "equal"
+
+
+def main(argv=None):
     p = argparse.ArgumentParser()
-    for a in ["name", "hermit", "konclude", "report", "stderr", "taxonomy"]:
+    p.add_argument("--task", choices=("classification", "consistency", "realization"), default="classification")
+    for a in ["name", "hermit", "konclude", "report", "stderr", "taxonomy", "realization", "output"]:
         p.add_argument("--" + a)
     p.add_argument("--status", type=int)
-    a = p.parse_args()
+    a = p.parse_args(argv)
     out = {"name": a.name, "status": a.status}
+    if a.task != "classification":
+        out["task"] = a.task
     if a.status != 0:
-        err = open(a.stderr, encoding="utf-8", errors="replace").read() if nonempty(a.stderr) else ""
+        if nonempty(a.stderr):
+            with open(a.stderr, encoding="utf-8", errors="replace") as ef:
+                err = ef.read()
+        else:
+            err = ""
         if a.status == 124:
             out["outcome"] = "timeout"
         elif re.search(r"line \d+, column \d+: ", err):
@@ -123,37 +237,49 @@ def main():
             out["outcome"] = "failed"
             out["why"] = err.strip()[-300:]
         print(json.dumps(out))
-        return
-    report = json.load(open(a.report))
-    for k in ["outside", "rules", "partial", "tier", "outsideTaken", "conjunctions", "classifyMedianMs", "classes"]:
+        return 0
+    with open(a.report, encoding="utf-8") as rf:
+        report = json.load(rf)
+    for k in [
+        "outside", "rules", "partial", "tier", "outsideTaken", "conjunctions",
+        "classifyMedianMs", "realizeMedianMs", "totalReasonMedianMs",
+        "classes", "individuals", "classAssertions",
+    ]:
         if k in report:
             out[k] = report[k]
     ref = a.hermit if nonempty(a.hermit) else a.konclude if nonempty(a.konclude) else None
     if ref is None:
         out["outcome"] = "no-reference"
         print(json.dumps(out))
-        return
+        return 0
     out["reference"] = "hermit" if ref == a.hermit else "konclude"
-    want = Closure(reference(ref))
-    have = Closure(ours(a.taxonomy))
-    extra = unentailed(have, want)
-    out["unentailed"] = len(extra)
-    out["unentailedFirst"] = extra[:5]
-    if extra:
-        out["outcome"] = "unsound"
-    elif (
-        report.get("outside", 0)
-        or report.get("rules", 0)
-        or report.get("partial")
-        or report.get("dlRootedDeclined")
-    ):
-        out["outcome"] = "sound"
+    if a.task == "consistency":
+        judge_consistency(out, report, ref)
+    elif a.task == "realization":
+        real_path = a.realization or a.output
+        if not nonempty(real_path):
+            out["outcome"] = "failed"
+            out["why"] = "missing realization output file"
+        else:
+            judge_realization(out, report, ref, real_path)
     else:
-        missing = unentailed(want, have)
-        out["missing"] = len(missing)
-        out["missingFirst"] = missing[:5]
-        out["outcome"] = "differs" if missing else "equal"
+        tax_path = a.taxonomy or a.output
+        want = Closure(reference(ref))
+        have = Closure(ours(tax_path))
+        extra = unentailed(have, want)
+        out["unentailed"] = len(extra)
+        out["unentailedFirst"] = extra[:5]
+        if extra:
+            out["outcome"] = "unsound"
+        elif is_partial_or_incomplete(report):
+            out["outcome"] = "sound"
+        else:
+            missing = unentailed(want, have)
+            out["missing"] = len(missing)
+            out["missingFirst"] = missing[:5]
+            out["outcome"] = "differs" if missing else "equal"
     print(json.dumps(out))
+    return 0
 
 
 if __name__ == "__main__":

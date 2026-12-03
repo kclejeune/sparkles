@@ -181,3 +181,19 @@ The ORE 2015 sample is `ore2015_sample.zip` of the ORE 2015 Reasoner Competition
 Corpus, Zenodo record 18578. The 298 ontologies that
 `pool_sample/el/classification/fileorder.txt` lists are functional-style files under
 `pool_sample/files`, which both tools read as they are.
+
+## Consistency and realization runs
+
+`scripts/elk-compare/ore-dl.py scan` accepts `--task classification`, `--task consistency`
+and `--task realization` (mapping to the corpus `instantiation` track) and keeps shared
+ontologies in the same development, held-out and final split across tasks.
+`el_classify`, `scripts/elk-compare/konclude.py`, `scripts/elk-compare/ElkClassify.java`
+and `scripts/elk-compare/elk.sh` accept `--task consistency` and `--task realization`
+together with `--realization FILE` (or `--output FILE` for consistency verdicts).
+`scripts/elk-compare/dl-oracle.py` checks consistency and realization equivalence
+directly between two reasoners, and `scripts/elk-compare/ours-compare.py --task` judges
+Sparkles consistency and realization runs against HermiT or Konclude under the same
+`equal`, `differs`, `sound` and `unsound` outcomes used for classification.
+`scripts/elk-compare/ore-dl-bench.py` runs interleaved rounds against Konclude and
+HermiT, judges round-one outputs and summarizes per-stratum medians, ratios and geometric
+means in JSONL and Markdown.

@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""The ORE 2015 DL classification sample of roadmap item 603: what each ontology needs
-of a DL reasoner, its stratum, and a development, a held-out and a final set.
+"""The ORE 2015 DL sample of roadmap items 603 and 792: what each ontology needs of a DL
+reasoner, its stratum, and a development, a held-out and a final set across the
+classification, consistency and realization (instantiation) tasks.
 
-The sample is the union of the `dl` and `pure_dl` classification tracks of
-`ore2015_sample.zip` (ORE 2015 Reasoner Competition Corpus, Zenodo record 18578), 591
-functional-style files. `scan` reads each file from the zip without extracting it and
-writes one JSON line per ontology with its axiom counts, the constructors it uses, the
-number of non-Horn axioms, a fingerprint of its logical axioms and the stratum that
-follows. `select` deals the ontologies of each stratum and size band to the three sets in
-turn, in the order of a hash of the file name, so the split is the same on every host,
-and keeps the copies of one ontology that the corpus holds under several names, which
-have the same fingerprint, in one set. `extract` writes the files of a list to a
-directory, for the reasoners.
+The sample is the union of the `dl` and `pure_dl` tracks of `ore2015_sample.zip`
+(ORE 2015 Reasoner Competition Corpus, Zenodo record 18578) for the chosen task
+(591 classification, 587 consistency and 534 realization/instantiation functional-style
+files). `scan` reads each file from the zip without extracting it and writes one JSON
+line per ontology with its axiom counts, the constructors it uses, the number of non-Horn
+axioms, a fingerprint of its logical axioms and the stratum that follows. `select` deals
+the ontologies of each stratum and size band to the three sets in turn, in the order of a
+hash of the file name, so the split is the same on every host and shared ontologies stay
+in the same split across tasks, and keeps the copies of one ontology that the corpus holds
+under several names, which have the same fingerprint, in one set. `extract` writes the
+files of a list to a directory, for the reasoners.
 
-    ore-dl.py scan ZIP OUT.jsonl [--jobs N]
+    ore-dl.py scan ZIP OUT.jsonl [--task classification|consistency|realization] [--jobs N]
     ore-dl.py select SCAN.jsonl OUT.tsv
     ore-dl.py extract ZIP LIST DIR
 
@@ -28,6 +30,7 @@ the OWL API writes one axiom per line. It counts the continuation lines of multi
 literals it skips, and an axiom it cannot read leaves the file without a stratum.
 """
 
+import argparse
 import csv
 import hashlib
 import io
@@ -40,6 +43,18 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 
 TRACKS = ("dl", "pure_dl", "el")
+TASK_DIRS = {
+    "classification": "classification",
+    "consistency": "consistency",
+    "realization": "instantiation",
+    "instantiation": "instantiation",
+}
+CANONICAL_TASK = {
+    "classification": "classification",
+    "consistency": "consistency",
+    "realization": "realization",
+    "instantiation": "realization",
+}
 # a constructor's name is written against its parenthesis, which tells it from an
 # argument followed by a list, as the class of a key is
 TOKEN = re.compile(
@@ -558,10 +573,13 @@ def scan_one(job):
     }
 
 
-def tracks(z):
+def tracks(z, task="classification"):
+    if task not in TASK_DIRS:
+        raise ValueError(f"unknown ORE 2015 task: {task}")
+    ore_dir = TASK_DIRS[task]
     out = {}
     for t in TRACKS:
-        meta = z.read(f"pool_sample/{t}/classification/metadata.csv").decode()
+        meta = z.read(f"pool_sample/{t}/{ore_dir}/metadata.csv").decode()
         for r in csv.DictReader(io.StringIO(meta)):
             e = out.setdefault(r["ore2015_filename"], {"tracks": [], "meta": {}})
             e["tracks"].append(t)
@@ -571,21 +589,33 @@ def tracks(z):
     return out
 
 
-def cmd_scan(path, out, jobs=6):
+def cmd_scan(path, out, jobs=6, task="classification"):
+    canonical = CANONICAL_TASK[task]
     z = zipfile.ZipFile(path)
-    meta = tracks(z)
+    meta = tracks(z, task=task)
     names = {i.filename.split("/")[-1]: i.filename for i in z.infolist() if "/files/" in i.filename}
     todo = sorted(
         (n for n, m in meta.items() if set(m["tracks"]) & {"dl", "pure_dl"}),
         key=lambda n: -z.getinfo(names[n]).file_size,
     )
-    with ProcessPoolExecutor(jobs) as ex, open(out, "w") as w:
-        for r in ex.map(scan_one, [(path, names[n]) for n in todo]):
-            r.update(meta[r["file"]])
-            r["bytes"] = z.getinfo(names[r["file"]]).file_size
-            w.write(json.dumps(r, sort_keys=True) + "\n")
-            w.flush()
-            print(r["file"], r["stratum"], r["band"], file=sys.stderr)
+    work = [(path, names[n]) for n in todo]
+    with open(out, "w") as w:
+        if jobs == 1:
+            results = map(scan_one, work)
+        else:
+            ex = ProcessPoolExecutor(jobs)
+            results = ex.map(scan_one, work)
+        try:
+            for r in results:
+                r.update(meta[r["file"]])
+                r["task"] = canonical
+                r["bytes"] = z.getinfo(names[r["file"]]).file_size
+                w.write(json.dumps(r, sort_keys=True) + "\n")
+                w.flush()
+                print(r["file"], r["stratum"], r["band"], file=sys.stderr)
+        finally:
+            if jobs != 1:
+                ex.shutdown(wait=True)
 
 
 SETS = ("dev", "heldout", "final")
@@ -638,17 +668,39 @@ def cmd_extract(path, listing, d):
         os.replace(target + ".part", target)
 
 
+def build_parser():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("scan")
+    s.add_argument("zip_path")
+    s.add_argument("out_path")
+    s.add_argument("--task", choices=sorted(TASK_DIRS), default="classification")
+    s.add_argument("--jobs", type=int, default=6)
+    sel = sub.add_parser("select")
+    sel.add_argument("scan_path")
+    sel.add_argument("out_path")
+    ext = sub.add_parser("extract")
+    ext.add_argument("zip_path")
+    ext.add_argument("listing_path")
+    ext.add_argument("out_dir")
+    return ap
+
+
 def main(argv):
-    if len(argv) >= 3 and argv[0] == "scan":
-        jobs = int(argv[argv.index("--jobs") + 1]) if "--jobs" in argv else 6
-        cmd_scan(argv[1], argv[2], jobs)
-    elif len(argv) == 3 and argv[0] == "select":
-        cmd_select(argv[1], argv[2])
-    elif len(argv) == 4 and argv[0] == "extract":
-        cmd_extract(argv[1], argv[2], argv[3])
-    else:
-        sys.stderr.write(__doc__)
-        return 2
+    ap = build_parser()
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+    if args.cmd == "scan":
+        if args.jobs < 1:
+            sys.stderr.write("--jobs takes a positive integer\n")
+            return 2
+        cmd_scan(args.zip_path, args.out_path, jobs=args.jobs, task=args.task)
+    elif args.cmd == "select":
+        cmd_select(args.scan_path, args.out_path)
+    elif args.cmd == "extract":
+        cmd_extract(args.zip_path, args.listing_path, args.out_dir)
     return 0
 
 

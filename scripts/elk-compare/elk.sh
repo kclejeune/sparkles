@@ -3,8 +3,9 @@
 # of sparkles-owl in docs/benchmarks/el-classification: ELK or Whelk, two OWL 2 EL
 # reasoners, or HermiT or Konclude, two complete OWL 2 DL reasoners.
 #
-#   scripts/elk-compare/elk.sh run [--reasoner elk|hermit|whelk|konclude] [--threads N]
-#     [--repeat N] [--taxonomy FILE] INPUT
+#   scripts/elk-compare/elk.sh run [--reasoner elk|hermit|whelk|konclude]
+#     [--task classification|consistency|realization] [--threads N] [--repeat N]
+#     [--taxonomy FILE] [--realization FILE] [--output FILE] INPUT
 #   scripts/elk-compare/elk.sh path elk|hermit|whelk|konclude|robot
 #
 # The reasoners are the flake's packages of nix/reasoners, built from checksum-pinned

@@ -4,7 +4,8 @@
 // `whelk-classify` wrappers run it. scripts/elk-compare/elk.sh runs those wrappers with
 // explicit heap settings.
 //
-//   ElkClassify [--reasoner elk|hermit|whelk] [--threads N] [--repeat N] [--taxonomy FILE] INPUT
+//   ElkClassify [--reasoner elk|hermit|whelk] [--task classification|consistency|realization]
+//     [--threads N] [--repeat N] [--taxonomy FILE] [--realization FILE] [--output FILE] INPUT
 //
 // --reasoner hermit runs HermiT, a complete OWL 2 DL reasoner, and --reasoner whelk runs
 // Whelk, an OWL 2 EL reasoner in Scala, in place of ELK. Both run with their default
@@ -52,6 +53,7 @@ import org.semanticweb.owlapi.io.FileDocumentSource;
 import org.semanticweb.owlapi.io.OWLOntologyDocumentSource;
 import org.semanticweb.owlapi.model.MissingImportHandlingStrategy;
 import org.semanticweb.owlapi.model.OWLClass;
+import org.semanticweb.owlapi.model.OWLNamedIndividual;
 import org.semanticweb.owlapi.model.OWLOntology;
 import org.semanticweb.owlapi.model.OWLOntologyManager;
 import org.semanticweb.owlapi.model.parameters.Imports;
@@ -70,29 +72,45 @@ public class ElkClassify {
         int threads = Runtime.getRuntime().availableProcessors();
         int repeat = 1;
         String taxonomy = null;
+        String realization = null;
+        String output = null;
         String input = null;
         String which = "elk";
+        String task = "classification";
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--threads": threads = Integer.parseInt(args[++i]); break;
                 case "--repeat": repeat = Integer.parseInt(args[++i]); break;
                 case "--taxonomy": taxonomy = args[++i]; break;
+                case "--realization": realization = args[++i]; break;
+                case "--output": output = args[++i]; break;
                 case "--reasoner": which = args[++i]; break;
+                case "--task": task = args[++i]; break;
                 case "--self-test": selfTest(); return;
                 default: input = args[i];
             }
         }
-        if (input == null || threads < 1 || repeat < 1 || !java.util.Arrays.asList("elk", "hermit", "whelk").contains(which)) {
-            System.err.println("usage: ElkClassify [--reasoner elk|hermit|whelk] [--threads N] [--repeat N] [--taxonomy FILE] INPUT");
+        if (input == null || threads < 1 || repeat < 1
+                || !java.util.Arrays.asList("elk", "hermit", "whelk").contains(which)
+                || !java.util.Arrays.asList("classification", "consistency", "realization").contains(task)) {
+            System.err.println("usage: ElkClassify [--reasoner elk|hermit|whelk] [--task classification|consistency|realization] [--threads N] [--repeat N] [--taxonomy FILE] [--realization FILE] [--output FILE] INPUT");
             System.exit(2);
+        }
+        if (task.equals("classification") && taxonomy == null && output != null) {
+            taxonomy = output;
+        }
+        if (task.equals("realization") && realization == null && output != null) {
+            realization = output;
         }
         File file = new File(input);
         boolean functional = input.endsWith(".ofn") || startsFunctional(file);
         List<Double> loadMs = new ArrayList<>();
-        List<Double> classifyMs = new ArrayList<>();
+        List<Double> reasonMs = new ArrayList<>();
         List<Double> cpuMs = new ArrayList<>();
         List<Double> retainedMib = new ArrayList<>();
         int classes = 0;
+        int individuals = 0;
+        int classAssertions = 0;
         int logicalAxioms = 0;
         boolean consistent = true;
         int unsatisfiable = 0;
@@ -118,34 +136,57 @@ public class ElkClassify {
                 ? elk(ontology, threads)
                 : factory(which).createReasoner(ontology);
             // ELK answers an inconsistent ontology with an exception once it has found the
-            // inconsistency, which ends that classification.
+            // inconsistency, which ends that reasoning step.
             try {
-                reasoner.precomputeInferences(InferenceType.CLASS_HIERARCHY);
-                // Whelk can call an ontology consistent whose owl:Thing it finds
-                // unsatisfiable, which makes it inconsistent.
-                consistent = reasoner.isConsistent() && !reasoner.getUnsatisfiableClasses()
-                    .contains(ontology.getOWLOntologyManager().getOWLDataFactory().getOWLThing());
+                if (task.equals("consistency")) {
+                    consistent = reasoner.isConsistent();
+                    if (consistent && which.equals("whelk")) {
+                        consistent = !reasoner.getUnsatisfiableClasses()
+                            .contains(ontology.getOWLOntologyManager().getOWLDataFactory().getOWLThing());
+                    }
+                } else if (task.equals("realization")) {
+                    reasoner.precomputeInferences(InferenceType.CLASS_HIERARCHY, InferenceType.CLASS_ASSERTIONS);
+                    consistent = reasoner.isConsistent() && !reasoner.getUnsatisfiableClasses()
+                        .contains(ontology.getOWLOntologyManager().getOWLDataFactory().getOWLThing());
+                } else {
+                    reasoner.precomputeInferences(InferenceType.CLASS_HIERARCHY);
+                    // Whelk can call an ontology consistent whose owl:Thing it finds
+                    // unsatisfiable, which makes it inconsistent.
+                    consistent = reasoner.isConsistent() && !reasoner.getUnsatisfiableClasses()
+                        .contains(ontology.getOWLOntologyManager().getOWLDataFactory().getOWLThing());
+                }
             } catch (InconsistentOntologyException e) {
                 consistent = false;
             }
             long t3 = System.nanoTime();
             long c1 = os.getProcessCpuTime();
             loadMs.add((t1 - t0) / 1e6);
-            classifyMs.add((t3 - t2) / 1e6);
+            reasonMs.add((t3 - t2) / 1e6);
             cpuMs.add((c1 - c0) / 1e6);
             System.gc();
             Runtime rt = Runtime.getRuntime();
             retainedMib.add((rt.totalMemory() - rt.freeMemory()) / 1048576.0);
             classes = ontology.getClassesInSignature(Imports.INCLUDED).size();
+            individuals = ontology.getIndividualsInSignature(Imports.INCLUDED).size();
             logicalAxioms = ontology.getLogicalAxiomCount(Imports.INCLUDED);
-            // An inconsistent ontology makes every class unsatisfiable, owl:Thing included,
-            // as the taxonomy below writes it.
-            unsatisfiable = consistent
-                ? reasoner.getUnsatisfiableClasses().getEntitiesMinusBottom().size()
-                : (int) ontology.getClassesInSignature(Imports.INCLUDED).stream()
-                    .filter(c -> !c.isOWLNothing() && !c.isOWLThing()).count() + 1;
-            if (run == repeat - 1 && taxonomy != null) {
-                writeTaxonomy(ontology, reasoner, consistent, new File(taxonomy));
+            if (task.equals("classification")) {
+                // An inconsistent ontology makes every class unsatisfiable, owl:Thing included,
+                // as the taxonomy below writes it.
+                unsatisfiable = consistent
+                    ? reasoner.getUnsatisfiableClasses().getEntitiesMinusBottom().size()
+                    : (int) ontology.getClassesInSignature(Imports.INCLUDED).stream()
+                        .filter(c -> !c.isOWLNothing() && !c.isOWLThing()).count() + 1;
+                if (run == repeat - 1 && taxonomy != null) {
+                    writeTaxonomy(ontology, reasoner, consistent, new File(taxonomy));
+                }
+            } else if (task.equals("consistency")) {
+                if (run == repeat - 1 && output != null) {
+                    Files.write(new File(output).toPath(),
+                        ((consistent ? "consistent" : "inconsistent") + "\n").getBytes(StandardCharsets.UTF_8));
+                }
+            } else if (run == repeat - 1) {
+                File realFile = realization != null ? new File(realization) : null;
+                classAssertions = writeRealization(ontology, reasoner, consistent, realFile);
             }
             reasoner.dispose();
             for (OWLOntology o : new ArrayList<>(manager.getOntologies())) {
@@ -153,26 +194,49 @@ public class ElkClassify {
             }
         }
         StringBuilder out = new StringBuilder("{");
+        if (!task.equals("classification")) {
+            field(out, "task", "\"" + task + "\"");
+        }
         field(out, "input", "\"" + input.replace("\\", "\\\\").replace("\"", "\\\"") + "\"");
         field(out, "reasoner", "\"" + NAMES.get(which) + " "
             + factory(which).getClass().getPackage().getImplementationVersion() + "\"");
         field(out, "java", "\"" + System.getProperty("java.vm.name") + " " + System.getProperty("java.version") + "\"");
-        // HermiT and Whelk classify on one thread whatever --threads asks for.
+        // HermiT and Whelk reason on one thread whatever --threads asks for.
         field(out, "threads", Integer.toString(which.equals("elk") ? threads : 1));
         field(out, "classes", Integer.toString(classes));
+        if (task.equals("realization")) {
+            field(out, "individuals", Integer.toString(individuals));
+            field(out, "classAssertions", Integer.toString(classAssertions));
+        }
         field(out, "logicalAxioms", Integer.toString(logicalAxioms));
         field(out, "consistent", Boolean.toString(consistent));
-        field(out, "unsatisfiable", Integer.toString(unsatisfiable));
+        if (task.equals("classification")) {
+            field(out, "unsatisfiable", Integer.toString(unsatisfiable));
+        }
         field(out, "loadMs", list(loadMs));
-        field(out, "classifyMs", list(classifyMs));
-        field(out, "classifyCpuMs", list(cpuMs));
-        field(out, "medianLoadMs", fmt(median(loadMs)));
-        field(out, "medianClassifyMs", fmt(median(classifyMs)));
         List<Double> total = new ArrayList<>();
         for (int i = 0; i < loadMs.size(); i++) {
-            total.add(loadMs.get(i) + classifyMs.get(i));
+            total.add(loadMs.get(i) + reasonMs.get(i));
         }
-        field(out, "medianLoadAndClassifyMs", fmt(median(total)));
+        if (task.equals("consistency")) {
+            field(out, "consistencyMs", list(reasonMs));
+            field(out, "consistencyCpuMs", list(cpuMs));
+            field(out, "medianLoadMs", fmt(median(loadMs)));
+            field(out, "medianConsistencyMs", fmt(median(reasonMs)));
+            field(out, "medianLoadAndConsistencyMs", fmt(median(total)));
+        } else if (task.equals("realization")) {
+            field(out, "realizeMs", list(reasonMs));
+            field(out, "realizeCpuMs", list(cpuMs));
+            field(out, "medianLoadMs", fmt(median(loadMs)));
+            field(out, "medianRealizeMs", fmt(median(reasonMs)));
+            field(out, "medianLoadAndRealizeMs", fmt(median(total)));
+        } else {
+            field(out, "classifyMs", list(reasonMs));
+            field(out, "classifyCpuMs", list(cpuMs));
+            field(out, "medianLoadMs", fmt(median(loadMs)));
+            field(out, "medianClassifyMs", fmt(median(reasonMs)));
+            field(out, "medianLoadAndClassifyMs", fmt(median(total)));
+        }
         field(out, "retainedHeapMib", list(retainedMib));
         field(out, "maxHeapMib", Long.toString(Runtime.getRuntime().maxMemory() / 1048576));
         field(out, "jvmArgs", "[" + ManagementFactory.getRuntimeMXBean().getInputArguments().stream()
@@ -289,9 +353,49 @@ public class ElkClassify {
         }
     }
 
-    // Checks writeTaxonomy against a reasoner that answers every query with an empty node, as
-    // Whelk does for some, on an ontology of three classes with B under A. The nix packages
-    // run it when they compile this file.
+    static int writeRealization(OWLOntology ontology, OWLReasoner reasoner, boolean consistent, File path)
+            throws Exception {
+        Set<OWLNamedIndividual> inds = ontology.getIndividualsInSignature(Imports.INCLUDED);
+        TreeSet<String> lines = new TreeSet<>();
+        int assertions = 0;
+        if (!consistent) {
+            lines.add("SubClassOf(<" + THING + "> <" + NOTHING + ">)");
+            for (OWLNamedIndividual ind : inds) {
+                lines.add("Declaration(NamedIndividual(<" + ind.getIRI() + ">))");
+            }
+        } else {
+            for (OWLNamedIndividual ind : inds) {
+                String indIri = ind.getIRI().toString();
+                lines.add("Declaration(NamedIndividual(<" + indIri + ">))");
+                TreeSet<String> types = new TreeSet<>();
+                types.add(THING);
+                for (Node<OWLClass> n : reasoner.getTypes(ind, false)) {
+                    for (OWLClass c : n.getEntities()) {
+                        if (!c.isOWLNothing()) {
+                            types.add(c.getIRI().toString());
+                        }
+                    }
+                }
+                for (String clsIri : types) {
+                    lines.add("ClassAssertion(<" + clsIri + "> <" + indIri + ">)");
+                    assertions++;
+                }
+            }
+        }
+        if (path != null) {
+            try (java.io.BufferedWriter w = Files.newBufferedWriter(path.toPath(), StandardCharsets.UTF_8)) {
+                for (String l : lines) {
+                    w.write(l);
+                    w.newLine();
+                }
+            }
+        }
+        return assertions;
+    }
+
+    // Checks writeTaxonomy and writeRealization against a stub reasoner that answers
+    // queries with an empty node, as Whelk does for some, on an ontology of three classes
+    // and one individual. The nix packages run it when they compile this file.
     static void selfTest() throws Exception {
         OWLOntologyManager m = OWLManager.createOWLOntologyManager();
         org.semanticweb.owlapi.model.OWLDataFactory f = m.getOWLDataFactory();
@@ -299,9 +403,11 @@ public class ElkClassify {
         OWLClass a = f.getOWLClass(org.semanticweb.owlapi.model.IRI.create("urn:t:A"));
         OWLClass b = f.getOWLClass(org.semanticweb.owlapi.model.IRI.create("urn:t:B"));
         OWLClass u = f.getOWLClass(org.semanticweb.owlapi.model.IRI.create("urn:t:U"));
+        OWLNamedIndividual i1 = f.getOWLNamedIndividual(org.semanticweb.owlapi.model.IRI.create("urn:t:i1"));
         for (OWLClass c : new OWLClass[] {a, b, u}) {
             m.addAxiom(o, f.getOWLDeclarationAxiom(c));
         }
+        m.addAxiom(o, f.getOWLDeclarationAxiom(i1));
         OWLReasoner r = (OWLReasoner) java.lang.reflect.Proxy.newProxyInstance(
             OWLReasoner.class.getClassLoader(), new Class<?>[] {OWLReasoner.class}, (proxy, method, margs) -> {
                 switch (method.getName()) {
@@ -315,6 +421,9 @@ public class ElkClassify {
                                 new org.semanticweb.owlapi.reasoner.impl.OWLClassNode(a))
                             : new org.semanticweb.owlapi.reasoner.impl.OWLClassNodeSet(
                                 new org.semanticweb.owlapi.reasoner.impl.OWLClassNode());
+                    case "getTypes":
+                        return new org.semanticweb.owlapi.reasoner.impl.OWLClassNodeSet(
+                            new org.semanticweb.owlapi.reasoner.impl.OWLClassNode(a));
                     default:
                         throw new UnsupportedOperationException(method.getName());
                 }
@@ -331,7 +440,30 @@ public class ElkClassify {
             "SubClassOf(<urn:t:A> <" + THING + ">)",
             "SubClassOf(<urn:t:B> <urn:t:A>)");
         if (!got.equals(want)) {
-            System.err.println("self-test: got " + got + ", want " + want);
+            System.err.println("self-test taxonomy: got " + got + ", want " + want);
+            System.exit(1);
+        }
+        File rout = File.createTempFile("realization", ".ofn");
+        rout.deleteOnExit();
+        int assertions = writeRealization(o, r, true, rout);
+        List<String> rgot = Files.readAllLines(rout.toPath());
+        List<String> rwant = java.util.Arrays.asList(
+            "ClassAssertion(<" + THING + "> <urn:t:i1>)",
+            "ClassAssertion(<urn:t:A> <urn:t:i1>)",
+            "Declaration(NamedIndividual(<urn:t:i1>))");
+        if (assertions != 2 || !rgot.equals(rwant)) {
+            System.err.println("self-test realization: assertions=" + assertions + " got " + rgot + ", want " + rwant);
+            System.exit(1);
+        }
+        File iout = File.createTempFile("realization-inconsistent", ".ofn");
+        iout.deleteOnExit();
+        int iassertions = writeRealization(o, r, false, iout);
+        List<String> igot = Files.readAllLines(iout.toPath());
+        List<String> iwant = java.util.Arrays.asList(
+            "Declaration(NamedIndividual(<urn:t:i1>))",
+            "SubClassOf(<" + THING + "> <" + NOTHING + ">)");
+        if (iassertions != 0 || !igot.equals(iwant)) {
+            System.err.println("self-test inconsistent realization: got " + igot + ", want " + iwant);
             System.exit(1);
         }
         System.out.println("self-test passed");
