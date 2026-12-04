@@ -2125,7 +2125,13 @@ fn rows(
                     learning_rate: spec.float("learningRate", 0.025),
                     seed: spec.int("seed", 0),
                 };
-                algo::node2vec::run(g, &p, ctl)?
+                // F14 §4: node2vec training is sequential by default for seeded repeatability;
+                // an explicit `algo:concurrency > 1` dispatches parallel SGD on the admitted pool.
+                if spec.int("concurrency", 0) > 1 {
+                    algo::node2vec::run_parallel(g, &p, par, ctl)?
+                } else {
+                    algo::node2vec::run(g, &p, ctl)?
+                }
             };
             let c = b.col(o.embedding);
             let mut stats = algo::Stats::new();
