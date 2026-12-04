@@ -9794,3 +9794,249 @@ async fn pause_during_two_envelope_apply_batch_one_stops_before_second_chunk_and
     wait_for_replica_seq(&client, &replica.url, "ds", 3).await;
     assert_eq!(replica_ds.store.head_commit().seq, 3);
 }
+
+/// Sol Review r3 P2 regression: during a 410 Gone online catch-up, generation adoption drops
+/// its `work_lock` permit before `fetch_and_apply_settings` fetches `/$/replication/{ds}/settings`.
+/// If `POST /pause` runs and acknowledges `"paused"` while that settings GET is parked in flight,
+/// releasing the GET must NOT mutate live prefixes or settings while paused; once `POST /resume`
+/// runs, the next poll syncs and installs the new settings cleanly.
+#[tokio::test]
+async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_until_resume() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, Response, StatusCode};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_waiters();
+        }
+    }
+
+    let p_dir = tempfile::tempdir().unwrap();
+    let r_dir = tempfile::tempdir().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/p410/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+    let primary_ds = match primary.st.lookup("ds") {
+        crate::state::Lookup::Open(d) => d,
+        _ => panic!("expected open primary dataset"),
+    };
+
+    // Transparent proxy that injects one 410 Gone on `/commits` and parks one `/settings` GET
+    // until released so `POST /pause` can drain and acknowledge before the GET completes.
+    let inject_410 = Arc::new(AtomicBool::new(false));
+    let park_settings = Arc::new(AtomicBool::new(false));
+    let (settings_arrived_tx, settings_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let settings_arrived_tx = Arc::new(parking_lot::Mutex::new(Some(settings_arrived_tx)));
+    let settings_release = Arc::new(tokio::sync::Notify::new());
+    let _release_on_drop = NotifyOnDrop(Arc::clone(&settings_release));
+
+    let upstream_url = primary.url.clone();
+    let inject_410_c = Arc::clone(&inject_410);
+    let park_settings_c = Arc::clone(&park_settings);
+    let arrived_c = Arc::clone(&settings_arrived_tx);
+    let release_c = Arc::clone(&settings_release);
+    let fwd_client = http_client();
+    let proxy_app = axum::Router::new().fallback(move |req: Request<Body>| {
+        let upstream = upstream_url.clone();
+        let fwd = fwd_client.clone();
+        let inject = Arc::clone(&inject_410_c);
+        let park = Arc::clone(&park_settings_c);
+        let arrived = Arc::clone(&arrived_c);
+        let release = Arc::clone(&release_c);
+        async move {
+            let method = req.method().clone();
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            let headers = req.headers().clone();
+            let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024)
+                .await
+                .unwrap_or_default();
+
+            if method == Method::GET
+                && path_and_query.starts_with("/$/replication/ds/commits")
+                && inject.swap(false, Ordering::SeqCst)
+            {
+                return Response::builder()
+                    .status(StatusCode::GONE)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"code":"history-gone"}"#))
+                    .unwrap();
+            }
+
+            if method == Method::GET
+                && path_and_query.starts_with("/$/replication/ds/settings")
+                && park.swap(false, Ordering::SeqCst)
+            {
+                if let Some(tx) = arrived.lock().take() {
+                    let _ = tx.send(());
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(10), release.notified()).await;
+            }
+
+            let mut rb = fwd.request(method, format!("{upstream}{path_and_query}"));
+            for (k, v) in &headers {
+                if k != axum::http::header::HOST && k != axum::http::header::CONTENT_LENGTH {
+                    rb = rb.header(k, v);
+                }
+            }
+            if !body_bytes.is_empty() {
+                rb = rb.body(body_bytes);
+            }
+            let resp = rb.send().await.expect("proxy upstream request failed");
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+            let resp_bytes = resp.bytes().await.expect("proxy upstream body failed");
+
+            let mut builder = Response::builder().status(status);
+            for (k, v) in &resp_headers {
+                if k != axum::http::header::TRANSFER_ENCODING
+                    && k != axum::http::header::CONTENT_LENGTH
+                {
+                    builder = builder.header(k, v);
+                }
+            }
+            builder.body(Body::from(resp_bytes)).unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+    let _proxy_guard = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(listener, proxy_app).await;
+    }));
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &proxy_url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    let replica_ds = match replica.st.lookup("ds") {
+        crate::state::Lookup::Open(d) => d,
+        _ => panic!("expected open replica dataset"),
+    };
+    assert!(
+        !replica_ds.store.prefixes().contains_key("after410"),
+        "prefix after410 must not exist initially"
+    );
+
+    // Pause cleanly at seq 1 so we can stage commit 2 + a new followed prefix on the primary
+    // and arm the 410 + parked settings GET before resuming.
+    let p0 = client
+        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p0.status(), 200);
+
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/p410/c2> <http://example.org/p> \"2\" }",
+    )
+    .await;
+    primary_ds
+        .store
+        .set_prefix("after410", "http://example.org/after410/")
+        .unwrap();
+
+    inject_410.store(true, Ordering::SeqCst);
+    park_settings.store(true, Ordering::SeqCst);
+
+    // Resume: follower hits 410 Gone, completes `catch_up_via_capture` (seq 2, dropping its
+    // `work_lock` permit), then parks inside `fetch_and_apply_settings`'s GET `/settings`.
+    let r0 = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), 200);
+
+    tokio::time::timeout(Duration::from_secs(10), settings_arrived_rx)
+        .await
+        .expect("410 catch-up did not reach GET /settings")
+        .unwrap();
+
+    // Pause now: generation adoption already released `work_lock`, so `POST /pause` drains
+    // immediately and acknowledges `"paused"` while GET `/settings` is still in flight!
+    let pause_resp = client
+        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), 200);
+    assert_eq!(resp_json(pause_resp).await["state"], "paused");
+
+    // Release GET `/settings`: `fetch_and_apply_settings` acquires a fresh `work_lock` permit,
+    // sees `paused == true`, and MUST leave live settings unchanged while paused.
+    settings_release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    assert_eq!(replica_ds.store.head_commit().seq, 2);
+    assert!(
+        !replica_ds.store.prefixes().contains_key("after410"),
+        "410 catch-up settings GET completing after pause ack must not mutate live prefixes"
+    );
+    let status_resp = client
+        .get(format!("{}/$/replication/ds", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), 200);
+    assert_eq!(resp_json(status_resp).await["state"], "paused");
+
+    // Resume: the next poll observes the updated settings tag and installs prefix `after410`.
+    let r1 = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if replica_ds
+            .store
+            .prefixes()
+            .get("after410")
+            .map(String::as_str)
+            == Some("http://example.org/after410/")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prefix after410 was not synced after resume"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

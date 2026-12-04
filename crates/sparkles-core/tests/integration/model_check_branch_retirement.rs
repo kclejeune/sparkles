@@ -1270,24 +1270,37 @@ impl Drop for ClearFailpointsOnDrop<'_> {
     }
 }
 
-/// Poll until `name` is removed from `main`'s live branch table, failing fast if the deleter
-/// thread exits early without removing it or if `timeout` elapses.
-fn wait_until_branch_removed(
-    main: &Store,
+/// Wait for `delete_branch_with` to cross its `branch-delete-committed` commit point using a
+/// non-blocking channel signal (never acquiring `set.table` on the test thread), failing fast
+/// if `deleter_finished` returns true before the signal or if `timeout` elapses.
+fn wait_until_delete_committed(
+    rx: &std::sync::mpsc::Receiver<()>,
     name: &str,
     deleter_finished: impl Fn() -> bool,
     timeout: Duration,
 ) {
     let deadline = Instant::now() + timeout;
-    while main.branch(name).is_ok() {
-        if deleter_finished() && main.branch(name).is_ok() {
-            panic!("deleter finished before removing live branch {name:?}");
+    loop {
+        if rx.try_recv().is_ok() {
+            return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out after {timeout:?} waiting for branch {name:?} to be removed"
-        );
-        std::thread::sleep(Duration::from_millis(1));
+        if deleter_finished() {
+            if rx.try_recv().is_ok() {
+                return;
+            }
+            panic!("deleter finished before reaching branch-delete-committed for {name:?}");
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            panic!("timed out after {timeout:?} waiting for branch-delete-committed on {name:?}");
+        };
+        let step = rem.min(Duration::from_millis(10));
+        match rx.recv_timeout(step) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("branch-delete-committed channel disconnected for {name:?}");
+            }
+        }
     }
 }
 
@@ -1339,44 +1352,60 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
             )
             .unwrap();
 
-            let mut admitted = retained
-                .try_write_with(kind, WriteOptions::default())
-                .unwrap();
-            let q_after = quad("after-admitted", "p", "bad");
-            let ids = [
-                admitted.intern(&q_after.subject.clone().into()).unwrap(),
-                admitted.intern(&q_after.predicate.clone().into()).unwrap(),
-                admitted.intern(&q_after.object).unwrap(),
-                Id::DEFAULT_GRAPH,
-            ];
-            admitted.insert(ids).unwrap();
-
-            let main_c = Arc::clone(&main);
-            let bname_c = bname.clone();
-            let del_thread = std::thread::spawn(move || {
-                main_c.delete_branch_with(
-                    &bname_c,
-                    &DeleteOptions {
-                        force: true,
-                        reparent: true,
-                        release_holds: false,
-                    },
-                )
-            });
-
-            wait_until_branch_removed(
-                &main,
-                &bname,
-                || del_thread.is_finished(),
-                Duration::from_secs(10),
+            let (del_tx, del_rx) = std::sync::mpsc::channel();
+            main.set_failpoint(
+                "branch-delete-committed",
+                Some(Arc::new(move |_| {
+                    let _ = del_tx.send(());
+                })),
             );
+            let _clear_del_fp = ClearFailpointsOnDrop {
+                entries: vec![(&*main, "branch-delete-committed")],
+            };
 
-            let commit_res = admitted.commit();
+            let (commit_res, del_res) = std::thread::scope(|s| {
+                let mut admitted = retained
+                    .try_write_with(kind, WriteOptions::default())
+                    .unwrap();
+                let q_after = quad("after-admitted", "p", "bad");
+                let ids = [
+                    admitted.intern(&q_after.subject.clone().into()).unwrap(),
+                    admitted.intern(&q_after.predicate.clone().into()).unwrap(),
+                    admitted.intern(&q_after.object).unwrap(),
+                    Id::DEFAULT_GRAPH,
+                ];
+                admitted.insert(ids).unwrap();
+
+                let main_c = Arc::clone(&main);
+                let bname_c = bname.clone();
+                let del_thread = s.spawn(move || {
+                    main_c.delete_branch_with(
+                        &bname_c,
+                        &DeleteOptions {
+                            force: true,
+                            reparent: true,
+                            release_holds: false,
+                        },
+                    )
+                });
+
+                wait_until_delete_committed(
+                    &del_rx,
+                    &bname,
+                    || del_thread.is_finished(),
+                    Duration::from_secs(10),
+                );
+
+                let commit_res = admitted.commit();
+                (commit_res, del_thread.join().unwrap())
+            });
+            drop(_clear_del_fp);
+
             assert!(
                 commit_res.is_err(),
                 "mode={mode} kind={kind:?}: already-admitted txn must NOT commit after retirement commit point"
             );
-            del_thread.join().unwrap().unwrap();
+            del_res.unwrap();
 
             let fresh_res = insert_one(&retained, kind, &quad("fresh", "p", "bad"));
             assert!(
@@ -1578,8 +1607,19 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
                 }
             })),
         );
+        let (del_tx, del_rx) = std::sync::mpsc::channel();
+        main.set_failpoint(
+            "branch-delete-committed",
+            Some(Arc::new(move |_| {
+                let _ = del_tx.send(());
+            })),
+        );
         let _clear_fps = ClearFailpointsOnDrop {
-            entries: vec![(&*dev, "group-published"), (&*dev, "group-sealed")],
+            entries: vec![
+                (&*dev, "group-published"),
+                (&*dev, "group-sealed"),
+                (&*main, "branch-delete-committed"),
+            ],
         };
 
         let (r1, r2, del_res) = std::thread::scope(|s| {
@@ -1611,9 +1651,9 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
                 )
             });
 
-            // Wait until the delete commit point removes `pub-sync` from the live table.
-            wait_until_branch_removed(
-                &main,
+            // Wait via non-blocking commit-point signal until `pub-sync` is committed removed.
+            wait_until_delete_committed(
+                &del_rx,
                 "pub-sync",
                 || td.is_finished(),
                 Duration::from_secs(10),
@@ -1766,8 +1806,18 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
                 cmp_gate_c.enter_and_wait(Duration::from_secs(15));
             })),
         );
+        let (del_tx, del_rx) = std::sync::mpsc::channel();
+        main.set_failpoint(
+            "branch-delete-committed",
+            Some(Arc::new(move |_| {
+                let _ = del_tx.send(());
+            })),
+        );
         let _clear_fps = ClearFailpointsOnDrop {
-            entries: vec![(&*dev, "compact-before-current")],
+            entries: vec![
+                (&*dev, "compact-before-current"),
+                (&*main, "branch-delete-committed"),
+            ],
         };
 
         let (cmp_res, del_res) = std::thread::scope(|s| {
@@ -1788,10 +1838,10 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
                 )
             });
 
-            // Wait until delete commit point removes `compact-race` from live table while
-            // compaction is paused right before `CURRENT` switch.
-            wait_until_branch_removed(
-                &main,
+            // Wait via non-blocking commit-point signal until `compact-race` is committed removed
+            // while compaction is paused right before `CURRENT` switch.
+            wait_until_delete_committed(
+                &del_rx,
                 "compact-race",
                 || td.is_finished(),
                 Duration::from_secs(10),

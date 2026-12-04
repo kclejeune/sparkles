@@ -1037,6 +1037,9 @@ async fn fetch_and_apply_settings(
             if *h.stopped.lock() {
                 bail!("follower stopped before applying followed settings");
             }
+            if *h.paused.lock() {
+                return Ok(());
+            }
             #[cfg(test)]
             h.run_blocking_hook("apply-settings");
         }
@@ -1464,12 +1467,14 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 "initial settings sync after bootstrap failed; will retry on poll"
                             );
                         }
-                        let effective_head =
-                            fh.note_contact(d.store.dataset_id(), h, primary_head.max(h));
-                        if effective_head > h {
-                            fh.set_state(FollowerState::CatchingUp);
-                        } else {
-                            fh.set_state(FollowerState::Following);
+                        if !*fh.stopped.lock() && !*fh.paused.lock() {
+                            let effective_head =
+                                fh.note_contact(d.store.dataset_id(), h, primary_head.max(h));
+                            if effective_head > h {
+                                fh.set_state(FollowerState::CatchingUp);
+                            } else {
+                                fh.set_state(FollowerState::Following);
+                            }
                         }
                         d
                     }
@@ -1611,18 +1616,27 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             }
             match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                 Ok(new_seq) => {
+                    if *fh.stopped.lock() || *fh.paused.lock() {
+                        continue;
+                    }
                     backoff = Duration::from_secs(1);
                     *fh.last_error.lock() = None;
+                    let _ =
+                        fetch_and_apply_settings(&client, &spec, &ds, &dataset, Some(&fh)).await;
+                    if *fh.stopped.lock() || *fh.paused.lock() {
+                        continue;
+                    }
                     let observed = fh.note_contact(dataset.store.dataset_id(), new_seq, new_seq);
                     if observed > new_seq {
                         fh.set_state(FollowerState::CatchingUp);
                     } else {
                         fh.set_state(FollowerState::Following);
                     }
-                    let _ =
-                        fetch_and_apply_settings(&client, &spec, &ds, &dataset, Some(&fh)).await;
                 }
                 Err(e) => {
+                    if *fh.stopped.lock() || *fh.paused.lock() {
+                        continue;
+                    }
                     *fh.last_error.lock() = Some(format!("410 catch-up failed: {e:#}"));
                     sleep_or_wake(&fh.wake, backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
