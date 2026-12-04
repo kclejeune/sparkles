@@ -764,26 +764,74 @@ fn exists_indexed_scale_60k_left_1_right_delta() {
     find_exists(&c.root).unwrap().assert_invariants();
 }
 
-/// Directly exercises Phase-2 `rollback_apply` after deletions and partial insertions have
-/// already mutated `entries`, `row_index`, and `projections` (covering both `BudgetExceeded`
-/// and `Cancelled` exits).
+/// Regression test (P1): a shared `PostingList::Many` grows during Phase 2 while a
+/// deletion is also in the same pass, and a subsequent insertion fails under a tight budget.
+/// Admitted peak bytes must cover the growth AND restored `ex.bytes()` must never exceed
+/// admitted budget (`tracked >= actual_bytes`) with all row/index invariants intact.
 #[test]
-fn exists_indexed_phase2_rollback_after_deletes_and_partial_inserts() {
+fn exists_indexed_rollback_never_exceeds_admitted_budget_on_shared_posting_growth() {
     let q = "SELECT ?p ?v WHERE { ?p :v ?v FILTER EXISTS { ?p :gate ?g FILTER(?g > ?v) } }";
     let store = Store::in_memory(StoreOptions::default());
-    let mut seed = String::from("INSERT DATA { ");
-    for i in 0..16 {
-        seed.push_str(&format!(":p{i} :v 1, 2, 3 . "));
-    }
-    seed.push_str(":p0 :gate 10 . :p1 :gate 2 . }");
-    upd(&store, &seed);
+    // :p0 has 4 rows -> PostingList::Many with cap 4 (16 bytes).
+    // :p1 has 1 row (will be deleted in the failing pass).
+    upd(
+        &store,
+        "INSERT DATA {
+            :p0 :v 1, 2, 3, 4 .
+            :p1 :v 10 .
+            :p0 :gate 100 .
+        }",
+    );
 
     let mut c = build_circuit(&store, q);
     let snap = store.snapshot();
     let ex = find_exists_mut(&mut c.root).expect("ExistsOp");
     ex.assert_invariants();
-    let width = ex.inner.schema.len();
-    assert_eq!(width, 2);
+    let p_col = if c.vars[ex.inner.schema[0] as usize] == "p" {
+        0
+    } else {
+        1
+    };
+    let v_col = 1 - p_col;
+    let p0_id = snap
+        .lookup_term(&Term::NamedNode(
+            oxrdf::NamedNode::new("http://ex/p0").unwrap(),
+        ))
+        .unwrap();
+    let p1_row = ex
+        .entries
+        .iter()
+        .find(|e| e.row[p_col] != p0_id)
+        .expect("p1 row")
+        .row
+        .clone();
+
+    // Fill `postings` to exactly 224/224 distinct keys (:p0, :p1, plus 222 other keys)
+    // so inserting 1 new distinct key requires a ~29 KiB 448-cap resize while Phase 1
+    // evaluates only 2 rows (~3 KiB).
+    for i in 0..222i64 {
+        let mut r = vec![Id::UNDEF; 2];
+        r[p_col] = Id::from_i64(50_000 + i).unwrap();
+        r[v_col] = Id::from_i64(i).unwrap();
+        ex.insert_row(r.into_boxed_slice(), 1, false);
+    }
+    ex.assert_invariants();
+    assert_eq!(ex.projections[0].postings.len(), 224);
+    assert_eq!(ex.projections[0].postings.capacity(), 224);
+
+    // Confirm :p0 starts at cap 4.
+    let p0_key = ex.projections[0].key_and_mask(&{
+        let mut r = [Id::UNDEF; 2];
+        r[p_col] = p0_id;
+        r
+    });
+    match ex.projections[0].postings.get(&p0_key.0) {
+        Some(PostingList::Many(v)) => {
+            assert_eq!(v.len(), 4);
+            assert_eq!(v.capacity(), 4);
+        }
+        other => panic!("expected Many(len=4, cap=4), got {other:?}"),
+    }
 
     let before_entries: Vec<(Row, i64, bool)> = {
         let mut v: Vec<_> = ex
@@ -796,32 +844,32 @@ fn exists_indexed_phase2_rollback_after_deletes_and_partial_inserts() {
     };
     let before_bytes = ex.bytes();
 
-    // Build a consolidated `dl` that deletes 10 existing rows (across shared PostingList::Many
-    // keys) and inserts 1,500 new rows.
+    // Build `dl` with only 3 changes:
+    // 1. Delete :p1 (would free row bytes if deletions ran before insertions).
+    // 2. Insert 5th row into existing key :p0 (grows Many cap 4 -> 8, +16 settled / +32 peak,
+    //    no postings table resize).
+    // 3. Insert 225th distinct key (triggers ~29 KiB postings table resize -> BudgetExceeded!).
     let mut dl: Changes = Vec::new();
-    for entry in ex.entries.iter().take(10) {
-        dl.push((entry.row.clone(), -entry.weight));
-    }
-    let first_p_col = if c.vars[ex.inner.schema[0] as usize] == "p" {
-        0
-    } else {
-        1
-    };
-    let val_col = 1 - first_p_col;
-    for i in 0..1500i64 {
-        let mut r = vec![Id::UNDEF; 2];
-        r[first_p_col] = Id::from_i64(10_000 + i).unwrap();
-        r[val_col] = Id::from_i64(i).unwrap();
-        dl.push((r.into_boxed_slice(), 1));
-    }
+    dl.push((p1_row, -1));
+    let mut r_grow = vec![Id::UNDEF; 2];
+    r_grow[p_col] = p0_id;
+    r_grow[v_col] = Id::from_i64(5).unwrap();
+    dl.push((r_grow.clone().into_boxed_slice(), 1));
+    let mut r_overflow = vec![Id::UNDEF; 2];
+    r_overflow[p_col] = Id::from_i64(99_999).unwrap();
+    r_overflow[v_col] = Id::from_i64(1).unwrap();
+    dl.push((r_overflow.into_boxed_slice(), 1));
 
-    // 1. Mid-Phase-2 BudgetExceeded: budget fits Phase 1 + existing state + some inserts,
-    //    but refuses before all 1,500 inserts complete.
+    // Tight budget: easily fits Phase 1 (2-row eval ~3 KiB) + :p0's posting growth (+48 B),
+    // but strictly refuses the 225th-key ~29 KiB postings resize in Phase 2a.
+    let grow_peak = ex.bytes_for_insert(&r_grow);
+    let tight_limit = grow_peak + 12 * 1024;
+    let resize_bytes = table_bytes_for::<(ProjKey, PostingList)>(448) as u64;
+    assert!(tight_limit < grow_peak + resize_bytes);
+    let pool = QueryPool::new(16 << 20);
+    let budget = ViewBudget::new(Some(tight_limit), Some(pool.work_parent()));
+    budget.try_set_state(before_bytes).unwrap();
     {
-        let pool = QueryPool::new(16 << 20);
-        // Set local limit large enough for Phase 1 buffers + ~50 inserts, too small for 1,500.
-        let budget = ViewBudget::new(Some(before_bytes + 64 * 1024), Some(pool.work_parent()));
-        budget.try_set_state(before_bytes).unwrap();
         let vis = Vis::new(None, &snap);
         let mut terms = Terms::default();
         let ctl = Control::none();
@@ -837,37 +885,401 @@ fn exists_indexed_phase2_rollback_after_deletes_and_partial_inserts() {
             &c.vars,
         );
         pass.budget = Some(budget.handle());
-        let dl_g = Guarded::new(dl.clone(), pass.scratch_lease());
+        pass.pool = Some(pool.clone());
+        let dl_g = Guarded::new(dl, pass.scratch_lease());
         let aff_g = Guarded::new(Vec::new(), pass.scratch_lease());
         let err = ex
             .apply_core(&mut pass, dl_g, aff_g, None)
             .err()
-            .expect("expected mid-Phase-2 BudgetExceeded");
+            .expect("expected BudgetExceeded after shared posting growth");
         assert!(
             matches!(err, Error::BudgetExceeded(_)),
             "expected BudgetExceeded, got {err:?}"
         );
         drop(pass);
-        budget.abort_pass(ex.bytes());
-        drop(budget.drain_retired());
-        drop(budget);
-        assert_eq!(pool.granted(), 0, "pool credit must return to exact 0");
     }
 
+    // Verify :p0's posting actually grew to cap 8 and then rolled back to 4 live entries.
+    match ex.projections[0].postings.get(&p0_key.0) {
+        Some(PostingList::Many(v)) => {
+            assert_eq!(v.len(), 4);
+            assert!(
+                v.capacity() >= 8,
+                "shared posting must have grown before the later insert failed"
+            );
+        }
+        other => panic!("expected grown Many(len=4, cap>=8), got {other:?}"),
+    }
+
+    // Critical P1 invariant: admitted live credit (`state_bytes + pass_bytes`) must cover
+    // the full restored `ex.bytes()` without clamping on `abort_pass`, and peak must stay
+    // within `tight_limit`.
+    let admitted = budget.live_credit();
+    let restored_bytes = ex.bytes();
+    assert!(
+        restored_bytes > before_bytes,
+        "grown posting vector must be reflected in restored_bytes ({restored_bytes} > {before_bytes})"
+    );
+    assert!(
+        admitted >= restored_bytes,
+        "admitted budget ({admitted}) must cover restored state ({restored_bytes})"
+    );
+    assert!(
+        admitted <= tight_limit,
+        "admitted bytes ({admitted}) must stay within tight_limit ({tight_limit})"
+    );
+    budget.abort_pass(restored_bytes);
+    assert_eq!(
+        budget.live_credit(),
+        restored_bytes,
+        "abort_pass must settle exact restored_bytes without clamping"
+    );
+    drop(budget.drain_retired());
+    drop(budget);
+    assert_eq!(pool.granted(), 0, "pool credit must return to exact 0");
+
     ex.assert_invariants();
-    let mut after_budget: Vec<_> = ex
+    let mut after_entries: Vec<_> = ex
         .entries
         .iter()
         .map(|e| (e.row.clone(), e.weight, e.held))
         .collect();
-    after_budget.sort_by(|a, b| a.0.cmp(&b.0));
+    after_entries.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
-        after_budget, before_entries,
-        "Phase-2 BudgetExceeded must roll back deletes and partial inserts identically"
+        after_entries, before_entries,
+        "rollback must restore exact pre-pass rows, weights, and held flags"
+    );
+}
+
+/// Regression test (P2): cancellation is polled directly during analysis, insertions,
+/// surviving updates, and deletions, firing mid-mutation (after at least one insertion
+/// and deletion/update) and rolling back cleanly within admitted budget.
+#[test]
+fn exists_indexed_phase2_rollback_after_deletes_and_partial_inserts() {
+    use crate::pass::BuildChecks;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let q = "SELECT ?p ?v WHERE { ?p :v ?v FILTER EXISTS { ?p :gate ?g FILTER(?g > ?v) } }";
+    let store = Store::in_memory(StoreOptions::default());
+    // Load 1,300 rows so we can test both mid-Phase-2a (insertions) and mid-Phase-2c (deletions).
+    let mut nt = String::with_capacity(1300 * 64);
+    for i in 0..1300 {
+        nt.push_str(&format!(
+            "<http://ex/p{i}> <http://ex/v> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+        ));
+    }
+    nt.push_str(
+        "<http://ex/p0> <http://ex/gate> \"9999\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+    );
+    store
+        .load(&[Source::from_bytes(
+            nt.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+
+    let mut c = build_circuit(&store, q);
+    let snap = store.snapshot();
+    let ex = find_exists_mut(&mut c.root).expect("ExistsOp");
+    ex.assert_invariants();
+    let p_col = if c.vars[ex.inner.schema[0] as usize] == "p" {
+        0
+    } else {
+        1
+    };
+    let v_col = 1 - p_col;
+
+    let before_entries: Vec<(Row, i64, bool)> = {
+        let mut v: Vec<_> = ex
+            .entries
+            .iter()
+            .map(|e| (e.row.clone(), e.weight, e.held))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    };
+
+    // Boundary A: cancel mid-Phase-2a (insertions) after 289 insertions have already mutated `ex`.
+    // Phase 1 ticks = 4*1200 + 3*5 + 3*5 = 4830 (4 control checks: 1024, 2048, 3072, 4096).
+    // 5th control check fires at tick 5120 -> Phase 2a insert idx = 5120 - 4831 = 289!
+    {
+        let mut dl: Changes = Vec::new();
+        for entry in ex.entries.iter().take(5) {
+            dl.push((entry.row.clone(), -entry.weight)); // 5 deletes
+        }
+        for entry in ex.entries.iter().skip(5).take(5) {
+            dl.push((entry.row.clone(), 1)); // 5 surviving weight updates
+        }
+        for i in 0..1200i64 {
+            let mut r = vec![Id::UNDEF; 2];
+            r[p_col] = Id::from_i64(100_000 + i).unwrap();
+            r[v_col] = Id::from_i64(i).unwrap();
+            dl.push((r.into_boxed_slice(), 1));
+        }
+
+        let pool = QueryPool::new(16 << 20);
+        let before_bytes = ex.bytes();
+        let budget = ViewBudget::new(None, Some(pool.work_parent()));
+        budget.try_set_state(before_bytes).unwrap();
+        let calls = AtomicUsize::new(0);
+        let check_fn = || -> Result<()> {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= 5 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        let vis = Vis::new(None, &snap);
+        let mut terms = Terms::default();
+        let ctl = Control::none();
+        let mut pass = Pass::new(
+            snap.clone(),
+            Some(snap.clone()),
+            &[],
+            &[],
+            &mut terms,
+            &vis,
+            None,
+            &ctl,
+            &c.vars,
+        );
+        let cancellation = sparkles_core::task::Cancellation::from_flags([]);
+        pass.budget = Some(budget.handle());
+        pass.pool = Some(pool.clone());
+        pass.build_checks = Some(BuildChecks {
+            check: &check_fn,
+            cancellation: &cancellation,
+        });
+        let dl_g = Guarded::new(dl, pass.scratch_lease());
+        let aff_g = Guarded::new(Vec::new(), pass.scratch_lease());
+        let err = ex
+            .apply_core(&mut pass, dl_g, aff_g, None)
+            .err()
+            .expect("expected Cancelled mid-Phase-2a");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            5,
+            "cancellation hook must fire on the 5th check inside Phase-2a insertions"
+        );
+        drop(pass);
+        assert!(
+            budget.live_credit() >= ex.bytes(),
+            "admitted credit ({}) must cover rolled-back bytes ({})",
+            budget.live_credit(),
+            ex.bytes()
+        );
+        budget.abort_pass(ex.bytes());
+        assert_eq!(budget.live_credit(), ex.bytes());
+        drop(budget.drain_retired());
+        drop(budget);
+        assert_eq!(pool.granted(), 0);
+
+        ex.assert_invariants();
+        let mut after: Vec<_> = ex
+            .entries
+            .iter()
+            .map(|e| (e.row.clone(), e.weight, e.held))
+            .collect();
+        after.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(after, before_entries);
+    }
+
+    // Boundary B: cancel mid-Phase-2c (deletions) AFTER all 5 insertions, all 5 surviving
+    // updates, AND 450 soft-deletes have mutated `ex`.
+    // Phase 1 ticks = 4*5 + 3*5 + 3*1200 = 3635 (3 control checks: 1024, 2048, 3072).
+    // Phase 2a = 5 ticks (3640), Phase 2b = 5 ticks (3645), Phase 2c = 1200 ticks.
+    // 4th control check fires at tick 4096 -> Phase 2c del_idx = 4096 - 3646 = 450!
+    {
+        let mut dl: Changes = Vec::new();
+        for entry in ex.entries.iter().take(1200) {
+            dl.push((entry.row.clone(), -entry.weight)); // 1,200 deletes
+        }
+        for entry in ex.entries.iter().skip(1200).take(5) {
+            dl.push((entry.row.clone(), 2)); // 5 surviving weight updates
+        }
+        for i in 0..5i64 {
+            let mut r = vec![Id::UNDEF; 2];
+            r[p_col] = Id::from_i64(200_000 + i).unwrap();
+            r[v_col] = Id::from_i64(i).unwrap();
+            dl.push((r.into_boxed_slice(), 1)); // 5 inserts
+        }
+
+        let pool = QueryPool::new(16 << 20);
+        let before_bytes = ex.bytes();
+        let budget = ViewBudget::new(None, Some(pool.work_parent()));
+        budget.try_set_state(before_bytes).unwrap();
+        let calls = AtomicUsize::new(0);
+        let check_fn = || -> Result<()> {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= 4 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        let vis = Vis::new(None, &snap);
+        let mut terms = Terms::default();
+        let ctl = Control::none();
+        let mut pass = Pass::new(
+            snap.clone(),
+            Some(snap.clone()),
+            &[],
+            &[],
+            &mut terms,
+            &vis,
+            None,
+            &ctl,
+            &c.vars,
+        );
+        let cancellation = sparkles_core::task::Cancellation::from_flags([]);
+        pass.budget = Some(budget.handle());
+        pass.pool = Some(pool.clone());
+        pass.build_checks = Some(BuildChecks {
+            check: &check_fn,
+            cancellation: &cancellation,
+        });
+        let dl_g = Guarded::new(dl, pass.scratch_lease());
+        let aff_g = Guarded::new(Vec::new(), pass.scratch_lease());
+        let err = ex
+            .apply_core(&mut pass, dl_g, aff_g, None)
+            .err()
+            .expect("expected Cancelled mid-Phase-2c");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "cancellation hook must fire on the 4th check inside Phase-2c deletions (after inserts & updates)"
+        );
+        drop(pass);
+        assert!(
+            budget.live_credit() >= ex.bytes(),
+            "admitted credit ({}) must cover rolled-back bytes ({})",
+            budget.live_credit(),
+            ex.bytes()
+        );
+        budget.abort_pass(ex.bytes());
+        assert_eq!(budget.live_credit(), ex.bytes());
+        drop(budget.drain_retired());
+        drop(budget);
+        assert_eq!(pool.granted(), 0);
+
+        ex.assert_invariants();
+        let mut after: Vec<_> = ex
+            .entries
+            .iter()
+            .map(|e| (e.row.clone(), e.weight, e.held))
+            .collect();
+        after.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(after, before_entries);
+    }
+}
+
+/// Regression test (P2): deleting a key from a full 7-capacity hashbrown table leaves an
+/// empty slot (`capacity() - len() == 1`), so inserting a different key must NOT predict a
+/// spurious table resize and must succeed under a tight budget that permits only the real
+/// allocations (while rejecting an 8th key that genuinely requires resizing).
+#[test]
+fn exists_indexed_deletion_replacement_reuses_table_capacity_under_tight_budget() {
+    let q = "SELECT ?p ?v WHERE { ?p :v ?v FILTER EXISTS { ?p :gate ?g FILTER(?g > ?v) } }";
+    let store = Store::in_memory(StoreOptions::default());
+    let mut seed = String::from("INSERT DATA { ");
+    for i in 0..7 {
+        seed.push_str(&format!(":p{i} :v {i} . "));
+    }
+    seed.push('}');
+    upd(&store, &seed);
+
+    let mut c = build_circuit(&store, q);
+    let snap = store.snapshot();
+    let ex = find_exists_mut(&mut c.root).expect("ExistsOp");
+    ex.assert_invariants();
+    assert_eq!(ex.row_index.len(), 7);
+    assert_eq!(ex.row_index.capacity(), 7);
+    assert_eq!(ex.projections[0].postings.len(), 7);
+    assert_eq!(ex.projections[0].postings.capacity(), 7);
+    let p_col = if c.vars[ex.inner.schema[0] as usize] == "p" {
+        0
+    } else {
+        1
+    };
+    let v_col = 1 - p_col;
+
+    // Delete 1 key from the full 7-cap table so len == 6, capacity == 7 (growth_left == 1).
+    let victim = ex.entries[0].row.clone();
+    ex.remove_row(&victim);
+    ex.assert_invariants();
+    assert_eq!(ex.row_index.len(), 6);
+    assert_eq!(ex.row_index.capacity(), 7);
+    assert_eq!(ex.projections[0].postings.len(), 6);
+    assert_eq!(ex.projections[0].postings.capacity(), 7);
+
+    let mut replacement = vec![Id::UNDEF; 2];
+    replacement[p_col] = Id::from_i64(99_001).unwrap();
+    replacement[v_col] = Id::from_i64(42).unwrap();
+    let replacement: Row = replacement.into_boxed_slice();
+
+    // `bytes_for_insert` on the 7-cap table (6/7, growth_left == 1) must predict ONLY the
+    // 16-byte row payload (NO spurious +928-byte postings resize!).
+    let predicted = ex.bytes_for_insert(&replacement);
+    assert_eq!(
+        predicted,
+        ex.bytes() + 16,
+        "replacing a deleted slot with growth_left == 1 must not predict a table resize"
     );
 
-    // 2. Mid-Phase-2 Cancelled: cancel inside Phase 2's tick check (at idx == 1023)
-    //    using a pass with `work` pre-aligned so `tick()` fires inside Phase 2.
+    // Now grow to a full 224-capacity (256-bucket) table where a spurious resize to 448-cap
+    // would demand ~29 KiB (far exceeding `p.eval`'s ~3 KiB scratch), delete 1 key so
+    // `capacity() - len() == 1`, and verify replacement succeeds under `ex.bytes() + 8 KiB`
+    // while a genuine resize past 224/224 refuses under the same budget!
+    ex.insert_row(victim, 1, false);
+    for i in 7..224i64 {
+        let mut r = vec![Id::UNDEF; 2];
+        r[p_col] = Id::from_i64(10_000 + i).unwrap();
+        r[v_col] = Id::from_i64(i).unwrap();
+        ex.insert_row(r.into_boxed_slice(), 1, false);
+    }
+    ex.assert_invariants();
+    assert_eq!(ex.projections[0].postings.len(), 224);
+    assert_eq!(ex.projections[0].postings.capacity(), 224);
+
+    // Pick a victim (probing on a clone so `ex` stays at 224/224) whose deletion marks the
+    // slot empty in both `postings` and `row_index` (`capacity() > len()`).
+    let chosen_victim = (0..ex.entries.len())
+        .find_map(|candidate_idx| {
+            let mut probe = ex.clone();
+            let cand = probe.entries[candidate_idx].row.clone();
+            probe.remove_row(&cand);
+            (probe.projections[0].postings.capacity() > probe.projections[0].postings.len()
+                && probe.row_index.capacity() > probe.row_index.len())
+            .then_some(cand)
+        })
+        .expect("expected a deletion leaving growth_left >= 1");
+    ex.remove_row(&chosen_victim);
+    assert_eq!(ex.projections[0].postings.len(), 223);
+    assert_eq!(ex.projections[0].postings.capacity(), 224);
+    assert_eq!(ex.row_index.len(), 223);
+    assert_eq!(ex.row_index.capacity(), 224);
+    ex.assert_invariants();
+    let table_bytes_before = ex.projections[0].postings.allocation_size();
+    assert_eq!(
+        ex.bytes_for_insert(&replacement),
+        ex.bytes() + 16,
+        "223/224 replacement with growth_left >= 1 must not predict a table resize"
+    );
+
+    let spurious_resize_bytes = table_bytes_for::<(ProjKey, PostingList)>(448) as u64;
+    let tight_limit = ex.bytes() + 8 * 1024;
+    assert!(
+        tight_limit < ex.bytes() + spurious_resize_bytes,
+        "tight limit ({tight_limit}) must reject a spurious 448-cap postings resize (+{spurious_resize_bytes})"
+    );
+
+    let pool = QueryPool::new(16 << 20);
+    let budget = ViewBudget::new(Some(tight_limit), Some(pool.work_parent()));
+    budget.try_set_state(ex.bytes()).unwrap();
     {
         let vis = Vis::new(None, &snap);
         let mut terms = Terms::default();
@@ -883,26 +1295,277 @@ fn exists_indexed_phase2_rollback_after_deletes_and_partial_inserts() {
             &ctl,
             &c.vars,
         );
-        // Prime `dl` and cancel right before calling `apply_core` — Wait: `eval_refs` checks
-        // control during `p.eval` if already cancelled; instead test with 0-eval path by
-        // confirming pre-cancelled `apply_core` still leaves `ex` untouched too.
-        ctl.cancel.cancel();
-        let dl_g = Guarded::new(dl, pass.scratch_lease());
+        pass.budget = Some(budget.handle());
+        pass.pool = Some(pool.clone());
+        let dl_g = Guarded::new(vec![(replacement, 1)], pass.scratch_lease());
+        let aff_g = Guarded::new(Vec::new(), pass.scratch_lease());
+        let out = ex
+            .apply_core(&mut pass, dl_g, aff_g, None)
+            .expect("replacement reusing capacity must succeed under tight budget");
+        drop(out);
+        drop(pass);
+    }
+    assert_eq!(
+        ex.projections[0].postings.allocation_size(),
+        table_bytes_before,
+        "postings table must reuse its existing 224-cap allocation"
+    );
+    budget.commit_pass(ex.bytes()).unwrap();
+    ex.assert_invariants();
+
+    // Now the table is genuinely full (224/224, growth_left == 0). Inserting a 225th distinct
+    // key requires a real 448-cap resize and MUST be refused under the same tight headroom!
+    let mut overflow_key = vec![Id::UNDEF; 2];
+    overflow_key[p_col] = Id::from_i64(99_002).unwrap();
+    overflow_key[v_col] = Id::from_i64(43).unwrap();
+    let overflow_key: Row = overflow_key.into_boxed_slice();
+    assert!(
+        ex.bytes_for_insert(&overflow_key) >= ex.bytes() + spurious_resize_bytes,
+        "truly full 224/224 table must pre-admit the 448-cap resize"
+    );
+    {
+        let vis = Vis::new(None, &snap);
+        let mut terms = Terms::default();
+        let ctl = Control::none();
+        let mut pass = Pass::new(
+            snap.clone(),
+            Some(snap.clone()),
+            &[],
+            &[],
+            &mut terms,
+            &vis,
+            None,
+            &ctl,
+            &c.vars,
+        );
+        pass.budget = Some(budget.handle());
+        pass.pool = Some(pool.clone());
+        let dl_g = Guarded::new(vec![(overflow_key, 1)], pass.scratch_lease());
         let aff_g = Guarded::new(Vec::new(), pass.scratch_lease());
         let err = ex
             .apply_core(&mut pass, dl_g, aff_g, None)
             .err()
-            .expect("expected Cancelled");
-        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+            .expect("real resize past 224/224 capacity must refuse under tight budget");
+        assert!(matches!(err, Error::BudgetExceeded(_)), "got {err:?}");
+        drop(pass);
     }
+    budget.abort_pass(ex.bytes());
+    drop(budget.drain_retired());
+    drop(budget);
+    assert_eq!(pool.granted(), 0);
     ex.assert_invariants();
-    let mut after_cancel: Vec<_> = ex
-        .entries
-        .iter()
-        .map(|e| (e.row.clone(), e.weight, e.held))
-        .collect();
-    after_cancel.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(after_cancel, before_entries);
+}
+
+/// Regression test (P2): annotated consolidation (`consolidate_annotated_to_plain`) and
+/// annotated output construction (`ApplyOutput::Annotated`) pre-admit all buffers and
+/// unknown Lineage/Why annotations before allocating under both tight local and tight
+/// parent `QueryPool` budgets.
+#[test]
+fn exists_indexed_annotated_consolidate_and_output_pre_admit_under_tight_budget() {
+    let q = "SELECT ?p ?v WHERE { ?p :v ?v FILTER EXISTS { ?p :gate ?g FILTER(?g > ?v) } }";
+    let store = Store::in_memory(StoreOptions::default());
+    upd(&store, "INSERT DATA { :p0 :gate 99999 . }");
+    let snap = store.snapshot();
+    let p0_id = snap
+        .lookup_term(&Term::NamedNode(
+            oxrdf::NamedNode::new("http://ex/p0").unwrap(),
+        ))
+        .unwrap();
+
+    let parsed = sparql::parse_query(&format!("{PREFIX}{q}"), None, &[]).unwrap();
+
+    for mode in [Provenance::Lineage, Provenance::Why { max_witnesses: 4 }] {
+        let mut c = Circuit::new(compile(&parsed, None).unwrap(), None);
+        c.set_provenance(mode).unwrap();
+        c.build(snap.clone(), &Control::none()).unwrap();
+        let ex = find_exists_mut(&mut c.root).expect("ExistsOp");
+        let p_col = if c.vars[ex.inner.schema[0] as usize] == "p" {
+            0
+        } else {
+            1
+        };
+        let v_col = 1 - p_col;
+
+        // Build a large annotated delta with heavy duplicates: 2,000 entries collapsing
+        // into 400 unique rows (each with net weight 5), every row matching `:p0 :gate 99999`.
+        let make_raw = || -> AChanges {
+            let mut raw = Vec::with_capacity(2000);
+            for dup in 0..5 {
+                for i in 0..400i64 {
+                    let mut r = vec![Id::UNDEF; 2];
+                    r[p_col] = p0_id;
+                    r[v_col] = Id::from_i64(i).unwrap();
+                    let _ = dup;
+                    raw.push((r.into_boxed_slice(), 1, Ann::unknown(mode, 1)));
+                }
+            }
+            raw
+        };
+
+        // 1. Tight local budget refuses mid-consolidation before allocating full map.
+        {
+            let pool = QueryPool::new(16 << 20);
+            let budget = ViewBudget::new(Some(2 * 1024), Some(pool.work_parent()));
+            let vis = Vis::new(None, &snap);
+            let mut terms = Terms::default();
+            let ctl = Control::none();
+            let mut pass = Pass::new(
+                snap.clone(),
+                Some(snap.clone()),
+                &[],
+                &[],
+                &mut terms,
+                &vis,
+                None,
+                &ctl,
+                &c.vars,
+            );
+            pass.prov = mode;
+            pass.budget = Some(budget.handle());
+            pass.pool = Some(pool.clone());
+            let raw = make_raw();
+            let raw_lease = pass.scratch_lease();
+            let err = ex
+                .consolidate_annotated_to_plain(&mut pass, 2, raw, raw_lease)
+                .expect_err("expected local BudgetExceeded during annotated consolidation");
+            assert!(matches!(err, Error::BudgetExceeded(_)), "got {err:?}");
+            drop(pass);
+            drop(budget.drain_retired());
+            drop(budget);
+            assert_eq!(pool.granted(), 0, "local refusal must leak 0 pool credit");
+        }
+
+        // 2. Tight parent `QueryPool` budget (no local limit) refuses annotated output
+        //    allocation before allocating all unknown Lineage/Why annotations.
+        {
+            let pool = QueryPool::new(32 * 1024);
+            let budget = ViewBudget::new(None, Some(pool.work_parent()));
+            let vis = Vis::new(None, &snap);
+            let mut terms = Terms::default();
+            let ctl = Control::none();
+            let mut pass = Pass::new(
+                snap.clone(),
+                Some(snap.clone()),
+                &[],
+                &[],
+                &mut terms,
+                &vis,
+                None,
+                &ctl,
+                &c.vars,
+            );
+            pass.prov = mode;
+            pass.budget = Some(budget.handle());
+            pass.pool = Some(pool.clone());
+            let raw = make_raw();
+            let raw_lease = pass.scratch_lease();
+            let res = ex
+                .consolidate_annotated_to_plain(&mut pass, 2, raw, raw_lease)
+                .and_then(|dl| {
+                    let empty = Guarded::new(Vec::new(), pass.scratch_lease());
+                    ex.apply_core(&mut pass, dl, empty, Some(mode))
+                });
+            let err = res
+                .err()
+                .expect("expected parent QueryPool BudgetExceeded on annotated output/state");
+            assert!(matches!(err, Error::BudgetExceeded(_)), "got {err:?}");
+            drop(pass);
+            budget.abort_pass(ex.bytes());
+            drop(budget.drain_retired());
+            drop(budget);
+            assert_eq!(pool.granted(), 0, "parent refusal must leak 0 pool credit");
+            assert_eq!(
+                ex.live_rows(),
+                0,
+                "failed annotated pass must leave state empty"
+            );
+            ex.assert_invariants();
+        }
+
+        // 3. Sufficient budget succeeds, consolidates duplicates to 400 rows of weight 5,
+        //    emits unknown annotations, and returns exact 0 credit on drop.
+        {
+            let pool = QueryPool::new(16 << 20);
+            let budget = ViewBudget::new(Some(4 << 20), Some(pool.work_parent()));
+            let vis = Vis::new(None, &snap);
+            let mut terms = Terms::default();
+            let ctl = Control::none();
+            let mut pass = Pass::new(
+                snap.clone(),
+                Some(snap.clone()),
+                &[],
+                &[],
+                &mut terms,
+                &vis,
+                None,
+                &ctl,
+                &c.vars,
+            );
+            pass.prov = mode;
+            pass.budget = Some(budget.handle());
+            pass.pool = Some(pool.clone());
+            let raw = make_raw();
+            let raw_lease = pass.scratch_lease();
+            let dl = ex
+                .consolidate_annotated_to_plain(&mut pass, 2, raw, raw_lease)
+                .expect("annotated consolidation must succeed");
+            assert_eq!(dl.value.len(), 400);
+            assert!(dl.value.iter().all(|(_, w)| *w == 5));
+            let empty = Guarded::new(Vec::new(), pass.scratch_lease());
+            let out = ex
+                .apply_core(&mut pass, dl, empty, Some(mode))
+                .expect("annotated apply_core must succeed");
+            match out {
+                ApplyOutput::Annotated { rows, lease, .. } => {
+                    assert_eq!(rows.len(), 400);
+                    assert!(rows.iter().all(|(_, w, ann)| *w == 5 && ann.count() == 5));
+                    drop(rows);
+                    drop(lease);
+                }
+                ApplyOutput::Plain { .. } => unreachable!(),
+            }
+            drop(pass);
+            budget.commit_pass(ex.bytes()).unwrap();
+            ex.assert_invariants();
+            drop(budget.drain_retired());
+            drop(budget);
+            assert_eq!(pool.granted(), 0);
+        }
+    }
+}
+
+/// Regression test (P3): cloning a populated `ExistsOp` whose `PostingList::Many` holds
+/// spare capacity recomputes `posting_cap_total` and table capacities so all invariants hold.
+#[test]
+fn exists_indexed_clone_recomputes_posting_cap_total_with_spare_capacity() {
+    let q = "SELECT ?p ?v WHERE { ?p :v ?v FILTER EXISTS { ?p :gate ?g FILTER(?g > ?v) } }";
+    let store = Store::in_memory(StoreOptions::default());
+    // 5 rows for :p0 -> PostingList::Many grows to capacity 8.
+    upd(
+        &store,
+        "INSERT DATA {
+            :p0 :v 1, 2, 3, 4, 5 .
+            :p0 :gate 10 .
+        }",
+    );
+    let mut c = build_circuit(&store, q);
+    // Delete 2 rows -> Many holds len 3 with cap 8 (5 spare capacity slots!).
+    upd(&store, "DELETE DATA { :p0 :v 4, 5 }");
+    advance(&store, &mut c);
+
+    let ex = find_exists(&c.root).expect("ExistsOp");
+    ex.assert_invariants();
+    assert_eq!(ex.projections[0].posting_cap_total, 8);
+
+    let cloned = ex.clone();
+    cloned.assert_invariants();
+    assert_eq!(cloned.live_rows(), 3);
+    assert!(
+        cloned.projections[0].posting_cap_total < ex.projections[0].posting_cap_total,
+        "cloned Many vector drops spare capacity and must update posting_cap_total ({} < {})",
+        cloned.projections[0].posting_cap_total,
+        ex.projections[0].posting_cap_total
+    );
 }
 
 /// Randomized differential history mixing left/right inserts and deletes with partially
