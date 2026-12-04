@@ -1,0 +1,902 @@
+//! Brute-force oracle tests: the minimal supports of every fact, found by running the
+//! rules over every subset of the explicit facts, against the witnesses a build and a
+//! history of updates keep.
+
+use super::*;
+use crate::facts::Base;
+use crate::graph::Graph;
+use crate::incremental::tests::{
+    OWL, RDF, RDFS, Rng, Vocab, compiled, full, limits, set_default_graph,
+};
+use crate::incremental::{Fallback, update};
+use crate::terms::Terms;
+
+/// The number of random cases, `SPARKLES_WITNESS_CASES` for longer runs.
+fn cases(default: u64) -> u64 {
+    std::env::var("SPARKLES_WITNESS_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+fn seed0() -> u64 {
+    std::env::var("SPARKLES_WITNESS_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+}
+
+/// A random fact over three names of each kind, so that few facts interact.
+fn small(v: &Vocab, r: &mut Rng, owl: bool) -> Triple {
+    let rdf = |l| v.id(RDF, l);
+    let rdfs = |l| v.id(RDFS, l);
+    let o = |l| v.id(OWL, l);
+    let (c, p, i) = (&v.classes[..3], &v.props[..3], &v.inds[..3]);
+    match r.below(if owl { 14 } else { 8 }) {
+        0 => [r.pick(c), rdfs("subClassOf"), r.pick(c)],
+        1 => [r.pick(p), rdfs("subPropertyOf"), r.pick(p)],
+        2 => [r.pick(p), rdfs("domain"), r.pick(c)],
+        3 => [r.pick(p), rdfs("range"), r.pick(c)],
+        4 => [r.pick(i), rdf("type"), r.pick(c)],
+        5..=7 => [r.pick(i), r.pick(p), r.pick(i)],
+        8 => [r.pick(i), o("sameAs"), r.pick(i)],
+        9 => [r.pick(p), o("inverseOf"), r.pick(p)],
+        10 => [
+            r.pick(p),
+            rdf("type"),
+            r.pick(&[o("TransitiveProperty"), o("SymmetricProperty")]),
+        ],
+        11 => [r.pick(c), o("equivalentClass"), r.pick(c)],
+        12 => [r.pick(p), o("equivalentProperty"), r.pick(p)],
+        _ => [r.pick(i), r.pick(&p[..1]), r.pick(i)],
+    }
+}
+
+/// A closure of `base` built with the closure operators.
+fn full_operators(v: &Vocab, text: &str, base: &FxHashSet<Triple>) -> Closure {
+    let snap = set_default_graph(v, base);
+    let terms = Terms::new(snap.clone());
+    let rules = compiled(text, &terms);
+    let mut lim = limits();
+    lim.closures = true;
+    let b = Arc::new(Base::new(snap, &[Id::DEFAULT_GRAPH]).unwrap());
+    let mut g = Graph::with_base(b.clone());
+    if let Err(e) = engine::run(&mut g, &rules, &terms, &lim, None) {
+        assert!(e.is::<crate::closure::Restart>(), "{e:#}");
+        g = Graph::with_base(b);
+        engine::run(&mut g, &rules, &terms, &limits(), None).unwrap();
+    }
+    Closure::new(g, terms).unwrap()
+}
+
+/// The minimal supports of every fact of the closure of `base`, by brute force.
+struct Oracle {
+    /// the explicit facts, by bit
+    keys: FxHashMap<FactKey, u32>,
+    /// per subset of the explicit facts: its closure, as text
+    closures: Vec<FxHashSet<String>>,
+    /// per fact, as text: the subsets that minimally derive it
+    minimal: FxHashMap<String, Vec<u32>>,
+}
+
+fn text(terms: &Terms, t: &Triple) -> String {
+    let s = |x: u64| terms.term(x).map_or(format!("?{x:x}"), |t| t.to_string());
+    format!("{} {} {}", s(t[0]), s(t[1]), s(t[2]))
+}
+
+fn oracle(v: &Vocab, rule_text: &str, base: &[Triple]) -> Oracle {
+    let terms = Terms::new(v.store.snapshot());
+    let rules = compiled(rule_text, &terms);
+    let n = base.len();
+    assert!(n <= 12);
+    let key = |x: u64| terms.key_of(x).unwrap();
+    let keys = base
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            (
+                FactKey::of_keys(&key(t[0]), &key(t[1]), &key(t[2]), None),
+                i as u32,
+            )
+        })
+        .collect();
+    let mut closures = Vec::with_capacity(1 << n);
+    for mask in 0u32..(1 << n) {
+        let mut g = Graph::with_capacity(16);
+        g.add_batch((0..n).filter(|i| mask & (1 << i) != 0).map(|i| base[i]));
+        engine::run(&mut g, &rules, &terms, &limits(), None).unwrap();
+        let set: FxHashSet<String> = (0..g.len())
+            .filter(|&r| g.alive(r))
+            .map(|r| text(&terms, &g.triple(r)))
+            .collect();
+        closures.push(set);
+    }
+    let mut masks: Vec<u32> = (0..(1u32 << n)).collect();
+    masks.sort_by_key(|m| m.count_ones());
+    let mut minimal: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+    for m in masks {
+        for f in &closures[m as usize] {
+            let e = minimal.entry(f.clone()).or_default();
+            if !e.iter().any(|&x| x & !m == 0) {
+                e.push(m);
+            }
+        }
+    }
+    Oracle {
+        keys,
+        closures,
+        minimal,
+    }
+}
+
+/// The facts of both tiers, by their text.
+fn facts(c: &Closure) -> FxHashMap<String, Triple> {
+    let mut out: FxHashMap<String, Triple> =
+        c.live().map(|(t, _)| (text(&c.terms, &t), t)).collect();
+    c.graph
+        .base()
+        .unwrap()
+        .for_each(None, None, None, |t| {
+            out.insert(text(&c.terms, &t), t);
+            true
+        })
+        .unwrap();
+    out
+}
+
+fn mask(o: &Oracle, w: &Witness, what: &str) -> u32 {
+    w.atoms()
+        .iter()
+        .map(|a| match a {
+            Atom::Fact(k) => {
+                1 << o.keys.get(k).unwrap_or_else(|| {
+                    panic!("{what}: a witness names {k:?}, not an explicit fact")
+                })
+            }
+            Atom::Absent(_) => panic!("{what}: a negative condition"),
+        })
+        .fold(0, |a, b| a | b)
+}
+
+/// The kept supports and the truncation of `t`.
+fn kept(c: &Closure, w: &Witnesses, t: &Triple) -> Option<(Vec<Witness>, bool)> {
+    match w.node(t) {
+        Some(i) => {
+            let n = &w.nodes[i as usize];
+            Some((n.w.clone(), n.trunc))
+        }
+        None => {
+            let a = w.report_of(c, t)?;
+            Some((a.witnesses, a.truncated))
+        }
+    }
+}
+
+/// Check the two rules for every fact; returns the facts that are exact and those
+/// that are truncated.
+fn check(o: &Oracle, c: &Closure, w: &Witnesses, what: &str) -> (usize, usize) {
+    let all = o.closures.last().unwrap();
+    let have = facts(c);
+    let names: FxHashSet<&String> = have.keys().collect();
+    assert_eq!(
+        names,
+        all.iter().collect::<FxHashSet<_>>(),
+        "{what}: the closure differs from the oracle's"
+    );
+    let (mut exact, mut truncated) = (0, 0);
+    for (f, t) in &have {
+        let (ws, trunc) = kept(c, w, t).unwrap_or_else(|| panic!("{what}: no witnesses for {f}"));
+        assert!(
+            ws.len() <= w.max,
+            "{what}: {f} keeps {} witnesses",
+            ws.len()
+        );
+        let masks: Vec<u32> = ws.iter().map(|x| mask(o, x, what)).collect();
+        // rule 1: every kept support derives the fact
+        for (x, m) in ws.iter().zip(&masks) {
+            assert!(
+                o.closures[*m as usize].contains(f),
+                "{what}: {f} keeps {x:?}, which does not derive it"
+            );
+        }
+        // the kept supports form an antichain
+        for (a, x) in masks.iter().enumerate() {
+            for (b, y) in masks.iter().enumerate() {
+                assert!(
+                    a == b || x & y != *x,
+                    "{what}: {f} keeps a support and a superset"
+                );
+            }
+        }
+        if trunc {
+            truncated += 1;
+            continue;
+        }
+        // rule 2: a fact that is not truncated keeps exactly its minimal supports
+        let mut want = o.minimal[f].clone();
+        want.sort_unstable();
+        let mut got = masks.clone();
+        got.sort_unstable();
+        assert_eq!(got, want, "{what}: {f} is exact with other supports");
+        exact += 1;
+    }
+    (exact, truncated)
+}
+
+/// Facts that a fresh build of `c` keeps exactly are kept exactly, with the same
+/// supports, by `w`.
+fn converged(c: &mut Closure, rules: &[CRule], w: &Witnesses, what: &str) {
+    let fresh = Witnesses::build(c, rules, w.max, &limits()).unwrap();
+    for (f, t) in facts(c) {
+        let (a, ta) = kept(c, &fresh, &t).unwrap();
+        if ta {
+            continue;
+        }
+        let (b, tb) = kept(c, w, &t).unwrap();
+        assert!(
+            !tb,
+            "{what}: {f} is exact in a fresh build and truncated after the update"
+        );
+        assert_eq!(a, b, "{what}: {f}");
+    }
+}
+
+fn base_of(v: &Vocab, r: &mut Rng, owl: bool, n: usize) -> FxHashSet<Triple> {
+    let mut base = FxHashSet::default();
+    while base.len() < n {
+        base.insert(small(v, r, owl));
+    }
+    base
+}
+
+fn sorted(b: &FxHashSet<Triple>) -> Vec<Triple> {
+    let mut v: Vec<Triple> = b.iter().copied().collect();
+    v.sort_unstable();
+    v
+}
+
+/// A build over random small ontologies, checked against the oracle.
+fn builds(text_rules: &str, owl: bool, max: usize, operators: bool, cases: u64) -> (usize, usize) {
+    let v = Vocab::new();
+    let (mut exact, mut truncated) = (0, 0);
+    for seed in seed0()..seed0() + cases {
+        let mut r = Rng(seed * 7919 + max as u64);
+        let n = 3 + r.below(6);
+        let base = base_of(&v, &mut r, owl, n);
+        let mut c = if operators {
+            full_operators(&v, text_rules, &base)
+        } else {
+            full(&v, text_rules, &base)
+        };
+        let rules = compiled(text_rules, &c.terms);
+        let w = Witnesses::build(&mut c, &rules, max, &limits()).unwrap();
+        let o = oracle(&v, text_rules, &sorted(&base));
+        let (e, t) = check(&o, &c, &w, &format!("seed {seed} max {max}"));
+        exact += e;
+        truncated += t;
+    }
+    (exact, truncated)
+}
+
+#[test]
+fn rdfs_builds_match_the_oracle() {
+    let (exact, _) = builds(crate::RDFS_RULES, false, 256, false, cases(12));
+    assert!(exact > 0);
+}
+
+#[test]
+fn rdfs_builds_without_truncation_are_exact() {
+    // with a bound above every fact's minimal supports nothing is truncated
+    let (_, truncated) = builds(crate::RDFS_SIMPLE_RULES, false, 256, false, cases(12));
+    assert_eq!(truncated, 0);
+}
+
+#[test]
+fn owl_rl_builds_match_the_oracle_with_closure_operators() {
+    let (exact, _) = builds(crate::OWL_RL_RULES, true, 8, true, cases(8));
+    assert!(exact > 0);
+}
+
+#[test]
+fn truncated_builds_keep_real_witnesses() {
+    for max in [1, 2] {
+        let (_, truncated) = builds(crate::RDFS_RULES, false, max, false, cases(8));
+        assert!(truncated > 0, "max {max}: nothing was truncated");
+        builds(crate::OWL_RL_RULES, true, max, true, cases(4));
+    }
+}
+
+/// Bring `c` and `w` to the explicit facts `base`, reached by `inserted` and
+/// `removed`, as an incremental run does.
+#[allow(clippy::too_many_arguments)]
+fn step(
+    v: &Vocab,
+    text_rules: &str,
+    max: usize,
+    c: &mut Closure,
+    w: &mut Witnesses,
+    base: &FxHashSet<Triple>,
+    inserted: &[Triple],
+    removed: &[Triple],
+) {
+    let snap = set_default_graph(v, base);
+    let moved = c.terms.rebase(snap.clone()).unwrap();
+    c.remap(&moved).unwrap();
+    w.remap(&moved);
+    if let Some(mut l) = c.set_inputs(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap() {
+        l.update(inserted, removed, crate::facts::rank);
+        c.put_lookups(l);
+    }
+    let rules = compiled(text_rules, &c.terms);
+    let mut prep = None;
+    let res = {
+        let mut hook = |cl: &mut Closure| -> anyhow::Result<()> {
+            prep = Some(w.prepare(cl, &rules, &limits(), removed, &[])?);
+            Ok(())
+        };
+        update(c, &rules, &limits(), inserted, removed, Some(&mut hook))
+    };
+    match res {
+        Ok(up) => {
+            let added: Vec<Triple> = up.added(c).collect();
+            let ok = w
+                .update(
+                    c,
+                    &rules,
+                    &limits(),
+                    prep.take().expect("the hook ran"),
+                    inserted,
+                    removed,
+                    &up.deleted,
+                    &added,
+                    &[],
+                )
+                .unwrap();
+            if !ok {
+                *w = Witnesses::build(c, &rules, max, &limits()).unwrap();
+            }
+        }
+        Err(e) => {
+            assert!(e.downcast_ref::<Fallback>().is_some(), "{e:#}");
+            *c = full(v, text_rules, base);
+            let rules = compiled(text_rules, &c.terms);
+            *w = Witnesses::build(c, &rules, max, &limits()).unwrap();
+        }
+    }
+}
+
+/// Random insertions and deletions, each followed by an update of the closure and
+/// its witnesses, checked against the oracle and against a fresh build.
+fn history(text_rules: &str, owl: bool, max: usize, seed: u64, steps: usize) {
+    let v = Vocab::new();
+    let mut r = Rng(seed * 104_729 + max as u64);
+    let n = 3 + r.below(5);
+    let mut base = base_of(&v, &mut r, owl, n);
+    let mut c = full(&v, text_rules, &base);
+    let rules = compiled(text_rules, &c.terms);
+    let mut w = Witnesses::build(&mut c, &rules, max, &limits()).unwrap();
+    for k in 0..steps {
+        let what = format!("seed {seed} max {max} step {k}");
+        let (mut inserted, mut removed) = (Vec::new(), Vec::new());
+        let current = sorted(&base);
+        for _ in 0..r.below(3) {
+            if current.is_empty() {
+                break;
+            }
+            let t = r.pick(&current);
+            if base.remove(&t) {
+                removed.push(t);
+            }
+        }
+        for _ in 0..r.below(3) {
+            if base.len() >= 9 {
+                break;
+            }
+            let t = small(&v, &mut r, owl);
+            if base.insert(t) {
+                inserted.push(t);
+            }
+        }
+        step(
+            &v, text_rules, max, &mut c, &mut w, &base, &inserted, &removed,
+        );
+        let o = oracle(&v, text_rules, &sorted(&base));
+        check(&o, &c, &w, &what);
+        let rules = compiled(text_rules, &c.terms);
+        converged(&mut c, &rules, &w, &what);
+        c.compact_if_needed(false).unwrap();
+    }
+}
+
+#[test]
+fn rdfs_histories_match_the_oracle() {
+    for seed in seed0()..seed0() + cases(6) {
+        for max in [8, 2, 1] {
+            history(crate::RDFS_SIMPLE_RULES, false, max, seed, 6);
+        }
+    }
+}
+
+#[test]
+fn full_rdfs_histories_match_the_oracle() {
+    for seed in seed0()..seed0() + cases(3) {
+        history(crate::RDFS_RULES, false, 8, seed, 5);
+        history(crate::RDFS_RULES, false, 1, seed, 5);
+    }
+}
+
+#[test]
+fn owl_rl_histories_match_the_oracle() {
+    for seed in seed0()..seed0() + cases(3) {
+        history(crate::OWL_RL_RULES, true, 8, seed, 5);
+        history(crate::OWL_RL_RULES, true, 2, seed, 5);
+    }
+}
+
+/// The facts of `v` named by local name, for the hand-made cases.
+fn ex(v: &Vocab, l: &str) -> u64 {
+    v.id(crate::incremental::tests::EX, l)
+}
+
+/// Two derivations of one fact under a bound of 1: the fact is truncated, keeps the
+/// smaller support, and is exact again once either support is removed, also when the
+/// removed fact is only in the support it did not keep.
+#[test]
+fn a_truncated_fact_converges_after_a_deletion() {
+    let v = Vocab::new();
+    let sub = v.id(RDFS, "subClassOf");
+    let ty = v.id(RDF, "type");
+    let (c0, c1, c2) = (ex(&v, "C0"), ex(&v, "C1"), ex(&v, "C2"));
+    let i0 = ex(&v, "i0");
+    let rules_text = crate::RDFS_SIMPLE_RULES;
+    for drop_kept in [false, true] {
+        // i0 a C2 follows from i0 a C0 with C0 ⊑ C2, and from i0 a C1 with C1 ⊑ C2
+        let facts = [[i0, ty, c0], [c0, sub, c2], [i0, ty, c1], [c1, sub, c2]];
+        let mut base: FxHashSet<Triple> = facts.iter().copied().collect();
+        let mut c = full(&v, rules_text, &base);
+        let rules = compiled(rules_text, &c.terms);
+        let mut w = Witnesses::build(&mut c, &rules, 1, &limits()).unwrap();
+        let target = [i0, ty, c2];
+        let (ws, trunc) = kept(&c, &w, &target).unwrap();
+        assert!(trunc && ws.len() == 1);
+        // remove a fact of the kept support, or of the one that was dropped
+        let kept_keys: FxHashSet<FactKey> = ws[0]
+            .atoms()
+            .iter()
+            .filter_map(|a| match a {
+                Atom::Fact(k) => Some(*k),
+                _ => None,
+            })
+            .collect();
+        let gone = *facts
+            .iter()
+            .find(|t| kept_keys.contains(&fact_key(&c, t)) == drop_kept && t[1] == sub)
+            .unwrap();
+        base.remove(&gone);
+        let snap = set_default_graph(&v, &base);
+        let moved = c.terms.rebase(snap.clone()).unwrap();
+        c.remap(&moved).unwrap();
+        w.remap(&moved);
+        let _ = c.set_inputs(snap, &[Id::DEFAULT_GRAPH]).unwrap();
+        let rules = compiled(rules_text, &c.terms);
+        let mut prep = None;
+        let up = {
+            let mut hook = |cl: &mut Closure| -> anyhow::Result<()> {
+                prep = Some(w.prepare(cl, &rules, &limits(), &[gone], &[])?);
+                Ok(())
+            };
+            update(&mut c, &rules, &limits(), &[], &[gone], Some(&mut hook)).unwrap()
+        };
+        let added: Vec<Triple> = up.added(&c).collect();
+        assert!(
+            w.update(
+                &mut c,
+                &rules,
+                &limits(),
+                prep.unwrap(),
+                &[],
+                &[gone],
+                &up.deleted,
+                &added,
+                &[]
+            )
+            .unwrap()
+        );
+        let (ws, trunc) = kept(&c, &w, &target).unwrap();
+        assert!(!trunc, "drop_kept {drop_kept}: still truncated");
+        assert_eq!(ws.len(), 1);
+        assert!(
+            ws[0]
+                .atoms()
+                .iter()
+                .all(|a| matches!(a, Atom::Fact(k) if *k != fact_key(&c, &gone)))
+        );
+    }
+}
+
+/// A transitive chain closed by the closure operator: each fact's witness is its path
+/// with the property's declaration.
+#[test]
+fn closure_operator_facts_have_path_witnesses() {
+    let v = Vocab::new();
+    let ty = v.id(RDF, "type");
+    let trans = v.id(OWL, "TransitiveProperty");
+    let p = v.props[0];
+    let i = &v.inds;
+    let mut base: FxHashSet<Triple> = FxHashSet::default();
+    base.insert([p, ty, trans]);
+    for k in 0..4 {
+        base.insert([i[k], p, i[k + 1]]);
+    }
+    let mut c = full_operators(&v, crate::OWL_RL_RULES, &base);
+    let rules = compiled(crate::OWL_RL_RULES, &c.terms);
+    let w = Witnesses::build(&mut c, &rules, 8, &limits()).unwrap();
+    let (ws, trunc) = kept(&c, &w, &[i[0], p, i[4]]).unwrap();
+    assert!(!trunc);
+    let mut want: Vec<Atom> = (0..4)
+        .map(|k| Atom::Fact(fact_key(&c, &[i[k], p, i[k + 1]])))
+        .chain([Atom::Fact(fact_key(&c, &[p, ty, trans]))])
+        .collect();
+    want.sort_unstable();
+    assert_eq!(ws, vec![Witness::new(want)]);
+    let o = oracle(&v, crate::OWL_RL_RULES, &sorted(&base));
+    check(&o, &c, &w, "chain");
+}
+
+/// Regression: with a bound of 1, `p1 rdf:type rdf:Property` follows from
+/// `i0 p1 i0` and from the asserted `p1 rdfs:subPropertyOf p1`, which it derives in
+/// turn, so the two facts and `p1 rdf:type rdfs:Resource` form a cycle of truncated
+/// facts. Removing the asserted fact, which kept the other support and not its own,
+/// leaves one support each. The removed fact must be evaluated again with its
+/// truncation reset, and the reset must reach the whole cycle.
+#[test]
+fn removing_a_truncated_fact_resets_its_cycle() {
+    let v = Vocab::new();
+    let spo = v.id(RDFS, "subPropertyOf");
+    let (p1, i0) = (ex(&v, "p1"), ex(&v, "i0"));
+    let text_rules = crate::RDFS_RULES;
+    let gone = [p1, spo, p1];
+    let mut base: FxHashSet<Triple> = [[i0, p1, i0], gone].into_iter().collect();
+    let mut c = full(&v, text_rules, &base);
+    let rules = compiled(text_rules, &c.terms);
+    let mut w = Witnesses::build(&mut c, &rules, 1, &limits()).unwrap();
+    let ty = v.id(RDF, "type");
+    let prop = v.id(RDF, "Property");
+    assert!(kept(&c, &w, &[p1, ty, prop]).unwrap().1);
+    base.remove(&gone);
+    step(&v, text_rules, 1, &mut c, &mut w, &base, &[], &[gone]);
+    let o = oracle(&v, text_rules, &sorted(&base));
+    check(&o, &c, &w, "after the removal");
+    assert!(!kept(&c, &w, &[p1, ty, prop]).unwrap().1);
+    let rules = compiled(text_rules, &c.terms);
+    converged(&mut c, &rules, &w, "after the removal");
+}
+
+fn singleton(n: u64) -> Witness {
+    let k = FactKey::of_terms(
+        &oxrdf::NamedNode::new_unchecked(format!("http://ex.org/s{n}")).into(),
+        &oxrdf::NamedNode::new_unchecked("http://ex.org/p").into(),
+        &oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex.org/o")),
+        None,
+    );
+    Witness::new(vec![Atom::Fact(k)])
+}
+
+/// Regression (review of item 416): at the largest bound, two premises of 256
+/// incomparable supports each formed all 65,536 unions in one antichain before the
+/// product was cut, billions of subset checks without a check for cancellation. The
+/// working antichain and the unions per premise are bounded, and the cut says so.
+#[test]
+fn products_of_large_premises_are_bounded() {
+    let mut a: Vec<Witness> = (0..256).map(singleton).collect();
+    let mut b: Vec<Witness> = (256..512).map(singleton).collect();
+    a.sort();
+    b.sort();
+    let cap = pool_cap(MAX_WITNESSES_LIMIT);
+    let t0 = Instant::now();
+    let budget = Budget::new(None);
+    let mut tmp = Held::new(&budget);
+    let (r, over) = product(&[&a, &b], cap, &|| false, &mut tmp).unwrap();
+    assert!(over);
+    assert!(r.len() <= cap, "{}", r.len());
+    assert!(r.iter().all(|x| x.len() == 2));
+    assert!(t0.elapsed().as_secs() < 20, "{:?}", t0.elapsed());
+    // the result's heap stays charged
+    assert_eq!(tmp.bytes(), witnesses_bytes(&r));
+    assert!(budget.peak() >= witnesses_bytes(&r));
+    drop(tmp);
+    // a cancelled run stops inside the product
+    let mut tmp = Held::new(&budget);
+    let e = product(&[&a, &b], cap, &|| true, &mut tmp).unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e:#}");
+    // small products are exact and unchanged
+    let (r, over) = product(&[&a[..4], &b[..4]], cap, &|| false, &mut tmp).unwrap();
+    assert!(!over);
+    assert_eq!(r.len(), 16);
+}
+
+/// Regression (third review of item 416): the working antichains of a product were
+/// not charged, so long supports could pass the limit unseen. A product that does not
+/// fit stops with the memory error.
+#[test]
+fn products_are_charged_while_they_are_built() {
+    let long = |from: u64| {
+        let atoms: Vec<Atom> = (from..from + 50).map(|n| singleton(n).atoms()[0]).collect();
+        Witness::new(atoms)
+    };
+    let mut a: Vec<Witness> = (0..16).map(|k| long(k * 100)).collect();
+    let mut b: Vec<Witness> = (0..16).map(|k| long(10_000 + k * 100)).collect();
+    a.sort();
+    b.sort();
+    let budget = Budget::new(Some(64 * 1024));
+    let mut tmp = Held::new(&budget);
+    let e = product(&[&a, &b], 256, &|| false, &mut tmp).unwrap_err();
+    assert!(BudgetFailure::from_anyhow(&e).is_some(), "{e:#}");
+    let budget = Budget::new(None);
+    let mut tmp = Held::new(&budget);
+    let (r, over) = product(&[&a, &b], 256, &|| false, &mut tmp).unwrap();
+    assert!(!over);
+    assert_eq!(r.len(), 256);
+    assert!(
+        budget.peak() >= 256 * 100 * size_of::<Atom>(),
+        "{}",
+        budget.peak()
+    );
+}
+
+/// Regression (review of item 416): the witnesses were charged to the budget only
+/// after a build or an update had allocated them. Each node and each change of kept
+/// supports is now charged as it happens.
+#[test]
+fn witness_state_is_charged_as_it_grows() {
+    let budget = Budget::new(None);
+    let mut w = Witnesses::empty(8, &budget);
+    let before = budget.used();
+    let mut held = 0;
+    for n in 0..1000u64 {
+        let one = singleton(n);
+        let Atom::Fact(k) = &one.atoms()[0] else {
+            unreachable!()
+        };
+        let k = *k;
+        let i = w.add_node([n, 1, 2], Some(k)).unwrap();
+        let ws: Vec<Witness> = (0..8).map(|k| singleton(n * 8 + k)).collect();
+        w.set(i, ws, false, false).unwrap();
+        held = w.held.bytes();
+        // regression (third review): the charge is the heap the final settlement
+        // computes, so that refunds match it
+        assert_eq!(held, w.heap_bytes());
+    }
+    assert!(
+        held >= 1000 * (size_of::<Node>() + 8 * size_of::<Witness>()),
+        "{held}"
+    );
+    assert!(budget.used() >= before + held, "{} {held}", budget.used());
+    for n in 0..1000u64 {
+        let i = w.node(&[n, 1, 2]).unwrap();
+        w.remove_node(i).unwrap();
+        assert_eq!(w.held.bytes(), w.heap_bytes());
+    }
+    w.compact_rev().unwrap();
+    assert_eq!(w.held.bytes(), w.heap_bytes());
+    assert!(w.held.bytes() < held / 2, "{}", w.held.bytes());
+    assert_eq!(w.rev_entries, 0);
+}
+
+/// Regression (third review of item 416): bodies that repeat under other bindings
+/// were charged and then dropped by the deduplication without a refund.
+#[test]
+fn repeated_instances_give_their_charge_back() {
+    let v = Vocab::new();
+    let (p1, i0) = (ex(&v, "p1"), ex(&v, "i0"));
+    let e = crate::incremental::tests::EX;
+    let text = format!("[r: (?s <{e}p0> ?a) (?s <{e}p0> ?b) -> (<{e}i0> <{e}p1> <{e}i0>)]");
+    let p0 = ex(&v, "p0");
+    let base: FxHashSet<Triple> = (0..4)
+        .map(|b| [ex(&v, "i1"), p0, ex(&v, &format!("i{b}"))])
+        .collect();
+    let mut c = full(&v, &text, &base);
+    let rules = compiled(&text, &c.terms);
+    let plans = Plans::new(&mut c.graph, &rules).unwrap();
+    let abort = AtomicBool::new(false);
+    let l = limits();
+    let cx = Cx::new(&c, &rules, &plans, &abort, &l).unwrap();
+    let mut net = 0isize;
+    let mut gross = 0isize;
+    let f = cx
+        .instances([i0, p1, i0], &mut Memo::default(), &mut |n| {
+            net += n;
+            gross += n.max(0);
+            Ok(())
+        })
+        .unwrap();
+    // 16 bindings, of which the 4 with a = b have one premise, and the 12 others
+    // repeat 6 bodies of two premises
+    assert_eq!(f.bodies.len(), 10);
+    let kept: usize = f.bodies.iter().map(|b| body_bytes(b.len())).sum();
+    assert_eq!(net as usize, kept);
+    assert!(gross > net, "{gross} {net}");
+}
+
+/// Regression (second review of item 416): a fact's instances were charged only
+/// after the search had kept every body, so a fact with many large instances could
+/// pass the limit by far before the run refused it. Each body is now charged before it
+/// is kept, and the search stops at the first refusal.
+#[test]
+fn instances_are_charged_as_they_are_found() {
+    let v = Vocab::new();
+    let (p0, p1, i0) = (ex(&v, "p0"), ex(&v, "p1"), ex(&v, "i0"));
+    let text = format!(
+        "[r: (?s <{e}p0> ?o) -> (<{e}i0> <{e}p1> <{e}i0>)]",
+        e = crate::incremental::tests::EX
+    );
+    let base: FxHashSet<Triple> = (0..8)
+        .flat_map(|a| (0..8).map(move |b| (a, b)))
+        .map(|(a, b)| [ex(&v, &format!("i{a}")), p0, ex(&v, &format!("i{b}"))])
+        .collect();
+    let mut c = full(&v, &text, &base);
+    let rules = compiled(&text, &c.terms);
+    let plans = Plans::new(&mut c.graph, &rules).unwrap();
+    let abort = AtomicBool::new(false);
+    let l = limits();
+    let cx = Cx::new(&c, &rules, &plans, &abort, &l).unwrap();
+    let head = [i0, p1, i0];
+    let mut all = 0isize;
+    let f = cx
+        .instances(head, &mut Memo::default(), &mut |n| {
+            all += n;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(f.bodies.len(), 64);
+    let one = body_bytes(1);
+    assert_eq!(all as usize, 64 * one);
+    let budget = Budget::new(Some(10 * one + one / 2));
+    let mut held = Held::new(&budget);
+    let mut charged = 0usize;
+    let Err(e) = cx.instances(head, &mut Memo::default(), &mut |n| {
+        held.try_grow(n as usize)?;
+        charged += n as usize;
+        Ok(())
+    }) else {
+        panic!("the search passed the limit");
+    };
+    assert!(BudgetFailure::from_anyhow(&e).is_some(), "{e:#}");
+    assert!(charged <= 10 * one, "{charged}");
+}
+
+/// Regression (fifth review of item 416): the search before a deletion kept its sets,
+/// queue and region without a charge. The prepared state now holds the charge of
+/// every fact it reached until the update consumes it.
+#[test]
+fn the_search_before_a_deletion_is_charged() {
+    let v = Vocab::new();
+    let sub = v.id(RDFS, "subClassOf");
+    let ty = v.id(RDF, "type");
+    let cs: Vec<u64> = (0..6).map(|k| ex(&v, &format!("C{k}"))).collect();
+    let mut base: FxHashSet<Triple> = cs.windows(2).map(|w| [w[0], sub, w[1]]).collect();
+    for k in 0..8 {
+        base.insert([ex(&v, &format!("i{k}")), ty, cs[0]]);
+    }
+    let text = crate::RDFS_RULES;
+    let mut c = full(&v, text, &base);
+    let rules = compiled(text, &c.terms);
+    let mut w = Witnesses::build(&mut c, &rules, 8, &limits()).unwrap();
+    let budget = Budget::new(None);
+    let l = Limits {
+        budget: budget.clone(),
+        ..limits()
+    };
+    let gone = [cs[0], sub, cs[1]];
+    let prep = w.prepare(&mut c, &rules, &l, &[gone], &[]).unwrap();
+    assert!(!prep.region.is_empty());
+    let reached = prep.held.as_ref().map_or(0, Held::bytes);
+    // every fact of the region was visited, those it started from included (sixth
+    // review)
+    assert!(
+        reached >= prep.region.len() * (REACHED_BYTES + VISITED_BYTES),
+        "{reached} {}",
+        prep.region.len()
+    );
+    assert!(budget.used() >= reached);
+    drop(prep);
+    assert_eq!(budget.used(), 0);
+}
+
+/// Regression (fifth review of item 416): compacting the reverse index built the new
+/// index before charging it, beside the old one. Both are charged during the
+/// compaction.
+#[test]
+fn compaction_charges_both_indexes() {
+    let budget = Budget::new(None);
+    let mut w = Witnesses::empty(8, &budget);
+    for n in 0..1000u64 {
+        let i = w.add_node([n, 1, 2], None).unwrap();
+        let ws: Vec<Witness> = (0..4).map(|k| singleton(n * 4 + k)).collect();
+        w.set(i, ws, false, false).unwrap();
+    }
+    // the supports change, so that the index holds stale entries
+    for n in 0..1000u64 {
+        let i = w.node(&[n, 1, 2]).unwrap();
+        w.set(i, vec![singleton(10_000 + n)], false, false).unwrap();
+    }
+    // a fresh budget, whose peak is the charge from here on
+    let budget = Budget::new(None);
+    w.set_budget(&budget).unwrap();
+    let before = budget.used();
+    assert_eq!(budget.peak(), before);
+    w.compact_rev().unwrap();
+    assert!(w.rev_entries == 1000, "{}", w.rev_entries);
+    // the lists' capacity is charged, not only their entries (sixth review)
+    assert!(w.rev_cap >= 4 * 1000, "{}", w.rev_cap);
+    assert!(budget.used() < before);
+    assert!(
+        budget.peak() >= before + 1000 * 4,
+        "{} {before}",
+        budget.peak()
+    );
+    assert_eq!(w.held.bytes(), w.heap_bytes());
+}
+
+/// Regression (eighth review of item 416): the search before a deletion collected
+/// every moved or removed fact before its first charge. Each is charged as it is
+/// collected, so a large batch under a small budget is refused at once.
+#[test]
+fn a_large_deletion_is_refused_as_it_is_collected() {
+    let v = Vocab::new();
+    let sub = v.id(RDFS, "subClassOf");
+    let ty = v.id(RDF, "type");
+    let mut base: FxHashSet<Triple> = FxHashSet::default();
+    for k in 0..8 {
+        for c in 0..6 {
+            base.insert([ex(&v, &format!("i{k}")), ty, ex(&v, &format!("C{c}"))]);
+        }
+    }
+    base.insert([ex(&v, "C0"), sub, ex(&v, "C1")]);
+    let text = crate::RDFS_RULES;
+    let mut c = full(&v, text, &base);
+    let rules = compiled(text, &c.terms);
+    let mut w = Witnesses::build(&mut c, &rules, 8, &limits()).unwrap();
+    let removed: Vec<Triple> = base.iter().copied().collect();
+    let one = REACHED_BYTES + VISITED_BYTES + size_of::<FactKey>() + 8 + 4;
+    let budget = Budget::new(Some(4 * one));
+    let l = Limits {
+        budget: budget.clone(),
+        ..limits()
+    };
+    let Err(e) = w.prepare(&mut c, &rules, &l, &removed, &[]) else {
+        panic!("the batch passed the limit");
+    };
+    assert!(BudgetFailure::from_anyhow(&e).is_some(), "{e:#}");
+    assert!(budget.peak() <= 4 * one, "{}", budget.peak());
+    assert_eq!(budget.used(), 0);
+    // the collection stopped after the facts that fit: the others keep their keys
+    let taken = removed
+        .iter()
+        .filter(|t| w.node(t).is_some_and(|i| w.nodes[i as usize].key.is_none()))
+        .count();
+    assert!(taken <= 4, "{taken} of {}", removed.len());
+    // and so does a batch of facts that move to another graph's quad: each changed
+    // key is charged before it is taken
+    let mut w = Witnesses::build(&mut c, &rules, 8, &limits()).unwrap();
+    let fake = |t: &Triple| FactKey::of_keys(&t[0].to_le_bytes(), b"moved", b"", None);
+    for t in &removed {
+        let i = w.node(t).unwrap();
+        w.nodes[i as usize].key = Some(fake(t));
+    }
+    let budget = Budget::new(Some(4 * one));
+    let l = Limits {
+        budget: budget.clone(),
+        ..limits()
+    };
+    let Err(e) = w.prepare(&mut c, &rules, &l, &[], &removed) else {
+        panic!("the batch passed the limit");
+    };
+    assert!(BudgetFailure::from_anyhow(&e).is_some(), "{e:#}");
+    let rekeyed = removed
+        .iter()
+        .filter(|t| w.nodes[w.node(t).unwrap() as usize].key != Some(fake(t)))
+        .count();
+    assert!(rekeyed <= 4, "{rekeyed} of {}", removed.len());
+    assert_eq!(budget.used(), 0);
+}
