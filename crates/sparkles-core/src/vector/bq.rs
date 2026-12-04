@@ -107,6 +107,19 @@ impl BqTable {
             .saturating_add(TABLE_OVERHEAD_BYTES)
     }
 
+    pub(crate) fn is_mapped(&self) -> bool {
+        self.codes.is_mapped()
+    }
+
+    /// Separate heap bytes held outside a mapped `.spkv` file.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        if self.is_mapped() {
+            self.sq8.as_ref().map_or(0, |s| s.bytes())
+        } else {
+            self.bytes()
+        }
+    }
+
     pub(crate) fn dim(&self) -> usize {
         self.dim
     }
@@ -251,11 +264,11 @@ impl BqTable {
             let wave_chunks = rayon::current_num_threads().max(1).min(total_chunks);
             let wave_rows = wave_chunks.saturating_mul(256);
             for wave in node_rows.chunks(wave_rows) {
-                if cancelled.load(Ordering::Relaxed)
-                    || ineligible.load(Ordering::Relaxed)
-                    || cancel()
-                {
+                if cancelled.load(Ordering::Relaxed) || cancel() {
                     cancelled.store(true, Ordering::Relaxed);
+                    break;
+                }
+                if ineligible.load(Ordering::Relaxed) {
                     break;
                 }
                 let wave_sums: Vec<Vec<f64>> = wave
@@ -843,5 +856,30 @@ mod tests {
             ),
             super::super::quant::QuantBuild::Ready(_)
         ));
+    }
+
+    #[test]
+    fn bq_multi_wave_ineligible_returns_ineligible_not_cancelled() {
+        // 513 rows = 3 chunks of 256, forcing multiple waves on both 1-thread and 2-thread pools.
+        // Row 0 has finite components whose f32 norm overflows to +inf under Cosine.
+        let n = 513usize;
+        let mut vecs: Vec<Vec<f32>> = (0..n)
+            .map(|i| vec![1.0, (i as f32) * 0.01, 0.2, 0.3])
+            .collect();
+        vecs[0] = vec![1e20, 1e20, 1e20, 1e20];
+        let seg = make_segment(&vecs);
+        let nodes: Vec<u32> = (0..n as u32).collect();
+
+        for threads in [1usize, 2] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let res = pool.install(|| BqTable::build(&seg, &nodes, Metric::Cosine, &|| false));
+            assert!(
+                matches!(res, BqBuild::Ineligible),
+                "expected BqBuild::Ineligible across multiple waves with {threads} thread(s)"
+            );
+        }
     }
 }

@@ -187,7 +187,7 @@ impl Store {
             .filter(|b| !b.hnsw_pending && b.config.build_hash() == cfg.build_hash());
         match kept {
             Some(b) => {
-                gv.install(Arc::new(b.reconfigured(&cfg)));
+                gv.install_reconfigured(Arc::new(b.reconfigured(&cfg)));
                 let e = entry.epoch.fetch_add(1, Ordering::SeqCst) + 1;
                 let last = b.built_ms;
                 entry.finish(
@@ -743,15 +743,27 @@ impl Store {
             }));
             match r {
                 Ok(Ok(Outcome::Ready(b))) if !superseded() => {
-                    tracing::info!(
-                        target: "sparkles::store::vector",
-                        "vector index {}: {} rows {} for the new generation in {:?}",
-                        e.name,
-                        b.segment.rows(),
-                        if b.carried { "carried over" } else { "built" },
-                        t0.elapsed()
-                    );
-                    gv.install(b);
+                    let rows = b.segment.rows();
+                    let carried = b.carried;
+                    match gv.install(b) {
+                        Ok(()) => {
+                            tracing::info!(
+                                target: "sparkles::store::vector",
+                                "vector index {}: {} rows {} for the new generation in {:?}",
+                                e.name,
+                                rows,
+                                if carried { "carried over" } else { "built" },
+                                t0.elapsed()
+                            );
+                        }
+                        Err(m) => {
+                            tracing::warn!(
+                                target: "sparkles::store::vector",
+                                "vector index {}: {m}",
+                                e.name
+                            );
+                        }
+                    }
                 }
                 Ok(Err(err)) => {
                     tracing::warn!(target: "sparkles::store::vector", "vector index {}: carrying it over failed: {err}; it is built after the switch", e.name);
@@ -928,17 +940,17 @@ impl Store {
                     carry_only: false,
                 };
                 let gv = &snap.generation.vectors;
-                let install = |b: Arc<Built>| {
+                let install_partial = |b: Arc<Built>| {
                     // under the entry's lock, so no older build replaces a newer one
                     let _i = entry.info.lock();
                     if !superseded() {
-                        gv.install(b);
+                        let _ = gv.install(b);
                     }
                 };
                 let reading = snap.without_cache_fill();
                 let t0 = std::time::Instant::now();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    build_index(&reading, &entry.name, &entry.config, &ctl, &install)
+                    build_index(&reading, &entry.name, &entry.config, &ctl, &install_partial)
                 }));
                 drop(reading);
                 while registry
@@ -952,26 +964,54 @@ impl Store {
                     Ok(Ok(Outcome::Ready(b))) => {
                         let rows = b.segment.rows() as u64;
                         let carried = b.carried;
-                        install(b);
-                        // the rows committed during the build go into the graph
-                        kick.notify_one();
-                        tracing::info!(
-                            target: "sparkles::store::vector",
-                            "vector index {}: {rows} rows ready in {:?}",
-                            entry.name,
-                            t0.elapsed()
-                        );
-                        entry.finish(
-                            epoch,
-                            "ready",
-                            None,
-                            Some(VectorBuild {
-                                at: crate::commit::rfc3339_ms(crate::commit::now_ms()),
-                                ms: t0.elapsed().as_secs_f64() * 1000.0,
-                                rows,
-                                carried,
-                            }),
-                        );
+                        let installed = {
+                            let _i = entry.info.lock();
+                            if superseded() {
+                                None
+                            } else {
+                                match gv.install(b) {
+                                    Ok(()) => Some(Ok(())),
+                                    Err(m) => {
+                                        gv.remove_built(&entry.name);
+                                        Some(Err(m))
+                                    }
+                                }
+                            }
+                        };
+                        match installed {
+                            Some(Ok(())) => {
+                                // the rows committed during the build go into the graph
+                                kick.notify_one();
+                                tracing::info!(
+                                    target: "sparkles::store::vector",
+                                    "vector index {}: {rows} rows ready in {:?}",
+                                    entry.name,
+                                    t0.elapsed()
+                                );
+                                entry.finish(
+                                    epoch,
+                                    "ready",
+                                    None,
+                                    Some(VectorBuild {
+                                        at: crate::commit::rfc3339_ms(crate::commit::now_ms()),
+                                        ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                        rows,
+                                        carried,
+                                    }),
+                                );
+                            }
+                            Some(Err(m)) => {
+                                tracing::warn!(
+                                    target: "sparkles::store::vector",
+                                    "vector index {}: {m}",
+                                    entry.name
+                                );
+                                entry.finish(epoch, "over-budget", Some(m), None);
+                            }
+                            None => {
+                                entry.done.notify_all();
+                            }
+                        }
                     }
                     Ok(Ok(Outcome::OverBudget(m))) => {
                         tracing::warn!(target: "sparkles::store::vector", "vector index {}: {m}", entry.name);

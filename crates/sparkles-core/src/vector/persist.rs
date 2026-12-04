@@ -189,6 +189,14 @@ fn pad(n: usize) -> usize {
     n.div_ceil(ALIGN) * ALIGN
 }
 
+/// Error returned by [`write_version_status`], distinguishing pre-rename failures
+/// (`published == false`) from post-rename directory-sync failures (`published == true`).
+#[derive(Debug)]
+pub(crate) struct WriteError {
+    pub(crate) err: crate::error::Error,
+    pub(crate) published: bool,
+}
+
 /// Write `path` durably in v1 format (a synced temporary file renamed over it, then the
 /// directory synced). The first two sections after `meta` (ids) are covered by the open
 /// checksum.
@@ -205,6 +213,22 @@ pub fn write_version(
     rows: u64,
     sections: &[Out<'_>],
 ) -> Result<()> {
+    write_version_status(path, version, ident, rows, sections).map_err(|e| e.err)
+}
+
+/// Write `path` durably with an explicit format `version`, reporting whether `rename`
+/// already published the file before any error occurred.
+pub(crate) fn write_version_status(
+    path: &Path,
+    version: u32,
+    ident: &Identity,
+    rows: u64,
+    sections: &[Out<'_>],
+) -> std::result::Result<(), WriteError> {
+    let pre_err = |err: crate::error::Error| WriteError {
+        err,
+        published: false,
+    };
     let n = sections.len();
     let table_end = HEADER + n * 16;
     let mut offsets = Vec::with_capacity(n);
@@ -241,7 +265,7 @@ pub fn write_version(
     }
     let rest_crc = c.sum();
     if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+        std::fs::create_dir_all(d).map_err(|e| pre_err(e.into()))?;
     }
     let tmp = path.with_extension(format!("{EXT}.tmp"));
     let r = (|| -> Result<()> {
@@ -270,10 +294,16 @@ pub fn write_version(
     })();
     if let Err(e) = r {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        return Err(pre_err(e));
     }
-    std::fs::rename(&tmp, path)?;
-    crate::store::sync_dir(path.parent().unwrap_or(Path::new(".")))
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(pre_err(e.into()));
+    }
+    crate::store::sync_dir(path.parent().unwrap_or(Path::new("."))).map_err(|err| WriteError {
+        err,
+        published: true,
+    })
 }
 
 /// A mapped and checked file.

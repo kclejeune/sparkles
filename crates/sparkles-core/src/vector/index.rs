@@ -123,19 +123,23 @@ pub struct Built {
 }
 
 impl Built {
-    /// Heap and mapped bytes: the segment, the graph (counting mapped `.spkv` files at
-    /// their full mapped file size) and the live layer of nodes inserted since the build.
-    /// Takes the live layer's read lock.
+    /// Heap and mapped bytes: for mapped `.spkv` files, the full mapped file size plus any
+    /// separately heap-allocated quantization table (such as SQ8 on v1 or a BQ table's SQ8
+    /// rescore table on v2); for in-memory builds, the segment, graph, and node-row map;
+    /// plus the live layer of nodes inserted since the build. Takes the live layer's read lock.
     pub fn bytes(&self) -> u64 {
-        let base = self
-            .segment
-            .bytes()
-            .saturating_add(self.graph.as_ref().map_or(0, |g| g.bytes()))
-            .saturating_add(self.node_rows.len() as u64 * 4);
         let resident = if self.mapped() {
-            base.max(self.file_bytes)
+            let extra_quant = self
+                .graph
+                .as_ref()
+                .and_then(|g| g.quant.as_deref())
+                .map_or(0, QuantTable::heap_bytes);
+            self.file_bytes.saturating_add(extra_quant)
         } else {
-            base
+            self.segment
+                .bytes()
+                .saturating_add(self.graph.as_ref().map_or(0, |g| g.bytes()))
+                .saturating_add(self.node_rows.len() as u64 * 4)
         };
         resident.saturating_add(self.live.read().bytes())
     }
@@ -273,23 +277,20 @@ impl GenerationVectors {
         self.result_cache.trim_to(target);
     }
 
-    /// Atomically trim evictable result-cache entries and reserve up to `max_bytes` of
-    /// headroom under `budget_mu` for an in-flight live-layer growth batch. Returns
-    /// `(available_room, reservation)` where `reservation` reserves `actual_reserve(available_room)`
-    /// bytes until [`GrowthReservation::finish`] runs.
+    /// Atomically trim evictable result-cache entries and reserve headroom under
+    /// `budget_mu` for an in-flight live-layer growth batch. `choose_bytes` receives the
+    /// exact remaining byte headroom `room` after cache eviction and returns the exact
+    /// number of bytes to reserve (`<= room`) until [`GrowthReservation::finish`] runs.
     pub(crate) fn reserve_live_growth(
         &self,
         budget: u64,
         max_bytes: u64,
-        per_row: u64,
-        actual_rows: impl FnOnce(u64) -> u64,
+        choose_bytes: impl FnOnce(u64) -> u64,
     ) -> GrowthReservation<'_> {
         let _guard = self.budget_mu.lock();
         self.trim_result_cache_locked(budget, max_bytes);
         let room = budget.saturating_sub(self.used_bytes());
-        let fit = room / per_row.max(1);
-        let rows_taken = actual_rows(fit);
-        let reserved = rows_taken.saturating_mul(per_row);
+        let reserved = choose_bytes(room).min(room);
         if reserved > 0 {
             self.reserved_bytes.fetch_add(reserved, Ordering::AcqRel);
         }
@@ -316,7 +317,8 @@ impl GenerationVectors {
     }
 
     /// Bytes in use apart from index `name`, the implicit partition of `pred` (which a
-    /// build of that index replaces), and the evictable result cache.
+    /// build of that index replaces), and the evictable result cache. Includes active
+    /// live-layer growth reservations.
     fn used_bytes_without(&self, name: &str, pred: Option<u64>) -> u64 {
         self.by_pred
             .lock()
@@ -332,6 +334,7 @@ impl GenerationVectors {
                     .map(|(_, b)| b.bytes())
                     .sum::<u64>(),
             )
+            .saturating_add(self.reserved_bytes.load(Ordering::Acquire))
     }
 
     /// Record that carrying index `name` over to this generation was declined.
@@ -399,9 +402,45 @@ impl GenerationVectors {
         self.built.read().get(name).cloned()
     }
 
-    /// Install a build of an index (replacing the previous one); the implicit partition
-    /// of its predicate goes, as the index's segment replaces it.
-    pub(crate) fn install(&self, b: Arc<Built>) {
+    /// Install a build of an index within the global vector memory budget (replacing the
+    /// previous one and the implicit partition of its predicate). Revalidates the budget
+    /// atomically under `budget_mu` against concurrent predicate packing, other builds,
+    /// and live-layer growth reservations.
+    pub(crate) fn install(&self, b: Arc<Built>) -> std::result::Result<(), String> {
+        self.install_within_budget(b, super::budget())
+    }
+
+    /// Install a build of an index within `budget`, revalidating atomically under
+    /// `budget_mu`.
+    pub(crate) fn install_within_budget(
+        &self,
+        b: Arc<Built>,
+        budget: u64,
+    ) -> std::result::Result<(), String> {
+        let _guard = self.budget_mu.lock();
+        let used = self.used_bytes_without(&b.name, b.pred);
+        let need = b.bytes();
+        if used.saturating_add(need) > budget {
+            return Err(format!(
+                "index {} needs {need} bytes; {} of {budget} bytes are free (--vector-memory-mb)",
+                b.name,
+                budget.saturating_sub(used),
+            ));
+        }
+        if let Some(p) = b.pred {
+            self.by_pred.lock().remove(&p);
+            self.result_cache.invalidate_pred(p);
+        } else {
+            self.result_cache.clear();
+        }
+        self.built.write().insert(b.name.clone(), b);
+        self.trim_result_cache_locked(budget, 0);
+        Ok(())
+    }
+
+    /// Replace an already-installed build with a metadata-only reconfiguration (sharing
+    /// the same segment, graph, and live layer with zero additional memory).
+    pub(crate) fn install_reconfigured(&self, b: Arc<Built>) {
         let _guard = self.budget_mu.lock();
         if let Some(p) = b.pred {
             self.by_pred.lock().remove(&p);
@@ -1163,8 +1202,23 @@ pub(crate) fn build_index(
                 if !attach_quant(&mut b, used, ctl.budget, ctl.cancel) || cancelled() {
                     return Ok(Outcome::Cancelled);
                 }
-                gv.result_cache()
-                    .trim_to(ctl.budget.saturating_sub(used.saturating_add(b.bytes())));
+                let used_now = gv.used_bytes_without(name, pred);
+                if used_now.saturating_add(b.bytes()) > ctl.budget {
+                    drop_separate_heap_quant(&mut b);
+                }
+                if used_now.saturating_add(b.bytes()) > ctl.budget {
+                    let resident = b.bytes();
+                    drop(b);
+                    return Ok(Outcome::OverBudget(format!(
+                        "index {name} needs {resident} bytes; {} of {} bytes are free (--vector-memory-mb)",
+                        ctl.budget.saturating_sub(used_now),
+                        ctl.budget
+                    )));
+                }
+                gv.result_cache().trim_to(
+                    ctl.budget
+                        .saturating_sub(used_now.saturating_add(b.bytes())),
+                );
                 return Ok(Outcome::Ready(Arc::new(b)));
             }
             Err(Problem::Missing) => {}
@@ -1393,10 +1447,24 @@ pub(crate) fn build_index(
             if cancelled() {
                 return WriteStep::Cancelled;
             }
-            if let Err(e) = write_file(&path, ident, &built) {
+            if let Err(we) = write_file(&path, ident, &built) {
+                if we.published {
+                    // `rename` already published `path`, then `sync_dir` failed. Clean up
+                    // this attempt's unsynced publication inside `with_files`.
+                    persist::remove(dir, Some(name));
+                    return if cancelled() {
+                        WriteStep::Cancelled
+                    } else {
+                        WriteStep::Failed(we.err.to_string())
+                    };
+                }
                 // `write_file` failed before renaming its temp file into place: do NOT
                 // unlink any pre-existing file at `path`.
-                return WriteStep::Failed(e.to_string());
+                return if cancelled() {
+                    WriteStep::Cancelled
+                } else {
+                    WriteStep::Failed(we.err.to_string())
+                };
             }
             // From this point on, `path` is this attempt's published file.
             if cancelled() {
@@ -1437,8 +1505,25 @@ pub(crate) fn build_index(
                 b.opened = false;
                 b.built_ms = built.built_ms;
                 b.carried = built.carried;
-                gv.result_cache()
-                    .trim_to(ctl.budget.saturating_sub(used.saturating_add(b.bytes())));
+                let used_now = gv.used_bytes_without(name, pred);
+                if used_now.saturating_add(b.bytes()) > ctl.budget {
+                    // Drop any separately allocated heap quant table first (leaving the
+                    // mapped `.spkv` payload intact) if that brings the mapping in budget.
+                    drop_separate_heap_quant(&mut b);
+                }
+                if used_now.saturating_add(b.bytes()) > ctl.budget {
+                    let resident = b.bytes();
+                    drop(b);
+                    return Ok(Outcome::OverBudget(format!(
+                        "index {name} needs {resident} bytes; {} of {} bytes are free (--vector-memory-mb)",
+                        ctl.budget.saturating_sub(used_now),
+                        ctl.budget
+                    )));
+                }
+                gv.result_cache().trim_to(
+                    ctl.budget
+                        .saturating_sub(used_now.saturating_add(b.bytes())),
+                );
                 return Ok(Outcome::Ready(Arc::from(b)));
             }
             Some(WriteStep::Cancelled) => return Ok(Outcome::Cancelled),
@@ -1457,11 +1542,44 @@ pub(crate) fn build_index(
     if cancelled() {
         return Ok(Outcome::Cancelled);
     }
+    let used_now = gv.used_bytes_without(name, pred);
+    if used_now.saturating_add(built.bytes()) > ctl.budget {
+        drop_separate_heap_quant(&mut built);
+    }
+    if used_now.saturating_add(built.bytes()) > ctl.budget {
+        let resident = built.bytes();
+        return Ok(Outcome::OverBudget(format!(
+            "index {name} needs {resident} bytes; {} of {} bytes are free (--vector-memory-mb)",
+            ctl.budget.saturating_sub(used_now),
+            ctl.budget
+        )));
+    }
     gv.result_cache().trim_to(
         ctl.budget
-            .saturating_sub(used.saturating_add(built.bytes())),
+            .saturating_sub(used_now.saturating_add(built.bytes())),
     );
     Ok(Outcome::Ready(Arc::new(built)))
+}
+
+/// Drop any separately heap-allocated quantization table on `b` (an SQ8 table, a mapped
+/// BQ table's optional SQ8 rescore table, or any unmapped quant table), leaving mapped
+/// `.spkv` payload sections intact.
+fn drop_separate_heap_quant(b: &mut Built) {
+    let Some(g) = b.graph.as_mut().and_then(Arc::get_mut) else {
+        return;
+    };
+    let drop_whole = match g.quant.as_deref() {
+        Some(QuantTable::Sq8(_)) => true,
+        Some(QuantTable::F16(t)) => !t.is_mapped(),
+        Some(QuantTable::Pq(t)) => !t.is_mapped(),
+        Some(QuantTable::Bq(t)) => !t.is_mapped(),
+        None => false,
+    };
+    if drop_whole {
+        g.quant = None;
+    } else if let Some(QuantTable::Bq(bq)) = g.quant.as_mut().and_then(Arc::get_mut) {
+        bq.set_sq8(None);
+    }
 }
 
 /// Attach or complete the configured quantization table on `b`'s graph when it fits in
@@ -1573,7 +1691,11 @@ impl Built {
 /// Words of the meta section before the rows per graph.
 const META_WORDS: usize = 10;
 
-fn write_file(path: &std::path::Path, ident: &Identity, b: &Built) -> Result<()> {
+fn write_file(
+    path: &std::path::Path,
+    ident: &Identity,
+    b: &Built,
+) -> std::result::Result<(), persist::WriteError> {
     let seg = &b.segment;
     let g = b.graph.as_deref();
     let mut meta: Vec<u64> = vec![
@@ -1652,9 +1774,9 @@ fn write_file(path: &std::path::Path, ident: &Identity, b: &Built) -> Result<()>
             }
             QuantTable::Sq8(_) => {}
         }
-        persist::write_version(path, FILE_VERSION_V2, ident, seg.rows() as u64, &sections)
+        persist::write_version_status(path, FILE_VERSION_V2, ident, seg.rows() as u64, &sections)
     } else {
-        persist::write(path, ident, seg.rows() as u64, &sections)
+        persist::write_version_status(path, FILE_VERSION_V1, ident, seg.rows() as u64, &sections)
     }
 }
 
@@ -3275,6 +3397,652 @@ mod tests {
         assert!(
             entries.is_empty(),
             "post-write cancellation under concurrent retire must leave no files: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn paused_publication_revalidates_against_concurrent_predicate_packing_and_live_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let dim = 4;
+        let mut nt = String::new();
+        for i in 0..24usize {
+            let va = [1.0, (i as f32) * 0.05, 0.2, 0.3];
+            let vb = [0.2, 0.3, (i as f32) * 0.05, 1.0];
+            nt.push_str(&format!(
+                "<urn:s:{i:02}> <urn:predA> \"{}\"^^<urn:x-sparkles:vector> .\n\
+                 <urn:s:{i:02}> <urn:predB> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&va),
+                crate::vector::canonical(&vb),
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.clone().into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let gv = &snap.generation.vectors;
+        let pred_b = snap.lookup_iri("urn:predB").unwrap().0;
+
+        let cfg_a = VectorIndexConfig {
+            hnsw: None,
+            exact_threshold: 0,
+            ..VectorIndexConfig::new("urn:predA", dim)
+        };
+        let ident_a = Identity {
+            config_hash: cfg_a.build_hash(),
+            base_seq: 1,
+            quads: 48,
+            terms: 48,
+        };
+        let vec_dir = tempfile::tempdir().unwrap();
+        // Build index A while predicate B is unpacked, using a budget that fits A alone
+        // (and B alone) but cannot hold both A and B simultaneously.
+        let built_a = match build_index(
+            &snap,
+            "idx_a",
+            &cfg_a,
+            &BuildCtl {
+                budget: 1 << 20,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((vec_dir.path().to_path_buf(), ident_a)),
+                load: false,
+                write: true,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready for index A"),
+        };
+        let a_bytes = built_a.bytes();
+        // Implicit predicate B has 24 rows of dim 4 = 24 * (16 + 4 + 24) = 1056 bytes.
+        let b_bytes = 24u64 * (dim as u64 * 4 + 4 + 24);
+        let budget = a_bytes.max(b_bytes) + 64;
+        assert!(
+            a_bytes + b_bytes > budget,
+            "budget {budget} must exclude A ({a_bytes}) + B ({b_bytes})"
+        );
+
+        // Simulate a paused publication of A while a concurrent query packs predicate B.
+        let packed_b = gv.predicate(&snap, pred_b, budget).unwrap();
+        assert_eq!(packed_b.bytes, b_bytes);
+        assert_eq!(gv.used_bytes(), b_bytes);
+
+        // Resuming publication of A must now be refused under `budget_mu`.
+        assert!(
+            gv.install_within_budget(built_a.clone(), budget).is_err(),
+            "stale pre-build admission must not install index A after predicate B consumed headroom"
+        );
+        assert!(gv.built("idx_a").is_none());
+        assert!(
+            gv.used_bytes() <= budget,
+            "used_bytes {} exceeded budget {budget}",
+            gv.used_bytes()
+        );
+
+        // Also test live-growth reservation interleaving on a fresh generation snapshot:
+        // an active `GrowthReservation` must be included in `used_bytes_without` and block
+        // concurrent index publication until released.
+        let store2 = Store::in_memory(StoreOptions::default());
+        store2
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store2.compact().unwrap();
+        let snap2 = store2.snapshot();
+        let gv2 = &snap2.generation.vectors;
+        let built_a2 = match build_index(
+            &snap2,
+            "idx_a2",
+            &cfg_a,
+            &BuildCtl {
+                budget: 1 << 20,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: None,
+                load: false,
+                write: false,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready"),
+        };
+        let cap2 = built_a2.bytes() + 100;
+        let reservation = gv2.reserve_live_growth(cap2, 200, |room| room.min(200));
+        assert!(
+            gv2.install_within_budget(built_a2.clone(), cap2).is_err(),
+            "active live-growth reservation must block over-budget index publication"
+        );
+        assert!(gv2.built("idx_a2").is_none());
+        reservation.finish(cap2);
+        assert!(
+            gv2.install_within_budget(built_a2, cap2).is_ok(),
+            "releasing live-growth reservation must allow index publication"
+        );
+        assert!(gv2.used_bytes() <= cap2);
+    }
+
+    #[test]
+    fn fresh_mapping_enforces_file_size_budget_and_mapped_sq8_accounts_additively() {
+        // 1) Graphless 1-row, 2D index: logical packed segment is 36 bytes, while its
+        //    `.spkv` file (header + section table + aligned sections + footer) is larger.
+        //    A fresh build with budget between logical size and file size must refuse the
+        //    over-budget mapping instead of publishing it.
+        let dir1 = tempfile::tempdir().unwrap();
+        let store1 = Store::open(dir1.path(), StoreOptions::default()).unwrap();
+        let row1 = format!(
+            "<urn:x> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+            crate::vector::canonical(&[1.0, 0.0])
+        );
+        store1
+            .load(&[Source::from_bytes(
+                row1.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store1.compact().unwrap();
+        let snap1 = store1.snapshot();
+        let cfg1 = VectorIndexConfig {
+            hnsw: None,
+            exact_threshold: 0,
+            ..VectorIndexConfig::new("urn:emb", 2)
+        };
+        let ident1 = Identity {
+            config_hash: cfg1.build_hash(),
+            base_seq: 1,
+            quads: 1,
+            terms: 2,
+        };
+        let probe_dir = tempfile::tempdir().unwrap();
+        let probed = match build_index(
+            &snap1,
+            "one",
+            &cfg1,
+            &BuildCtl {
+                budget: 1 << 20,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((probe_dir.path().to_path_buf(), ident1)),
+                load: false,
+                write: true,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready under generous budget"),
+        };
+        assert!(probed.mapped());
+        assert_eq!(probed.segment.bytes(), 36);
+        let file_bytes = probed.file_bytes;
+        assert!(
+            file_bytes > 36,
+            "expected .spkv file ({file_bytes}) > logical segment (36)"
+        );
+
+        for tight in [36u64, file_bytes - 1] {
+            let fresh_dir = tempfile::tempdir().unwrap();
+            let res = build_index(
+                &snap1,
+                "one",
+                &cfg1,
+                &BuildCtl {
+                    budget: tight,
+                    progress: &|_| {},
+                    cancel: &|| false,
+                    files: Some((fresh_dir.path().to_path_buf(), ident1)),
+                    load: false,
+                    write: true,
+                    sequential: true,
+                    carry: None,
+                    carry_only: false,
+                },
+                &|_| {},
+            )
+            .unwrap();
+            assert!(
+                matches!(res, Outcome::OverBudget(_)),
+                "fresh mapping of {file_bytes} B must return OverBudget under cap {tight}"
+            );
+        }
+
+        // Exact file_bytes budget must succeed.
+        let exact_dir = tempfile::tempdir().unwrap();
+        let exact = match build_index(
+            &snap1,
+            "one",
+            &cfg1,
+            &BuildCtl {
+                budget: file_bytes,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((exact_dir.path().to_path_buf(), ident1)),
+                load: false,
+                write: true,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready at exact file_bytes {file_bytes}"),
+        };
+        assert_eq!(exact.bytes(), file_bytes);
+
+        // 2) Reopened mapped v1 SQ8 and mapped v2 BQ+SQ8 must report `file_bytes + sq8.bytes()`
+        //    additively, and decline the separate heap SQ8 table when `file_bytes + sq8` exceeds
+        //    the budget while `file_bytes` alone fits.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::open(dir2.path(), StoreOptions::default()).unwrap();
+        let dim = 16usize;
+        let n = 64usize;
+        let mut nt = String::new();
+        for i in 0..n {
+            let v: Vec<f32> = (0..dim)
+                .map(|d| ((i * 7 + d * 3) as f32 * 0.13).sin() + 0.5)
+                .collect();
+            nt.push_str(&format!(
+                "<urn:q:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store2
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store2.compact().unwrap();
+        let snap2 = store2.snapshot();
+
+        // (a) Mapped v1 + separate heap SQ8.
+        let sq8_cfg = VectorIndexConfig {
+            hnsw: Some(HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 32,
+            }),
+            exact_threshold: 0,
+            quantization: Quantization::Sq8,
+            ..VectorIndexConfig::new("urn:emb", dim)
+        };
+        let sq8_ident = Identity {
+            config_hash: sq8_cfg.build_hash(),
+            base_seq: 1,
+            quads: n as u64,
+            terms: n as u64,
+        };
+        let sq8_dir = tempfile::tempdir().unwrap();
+        let built_sq8 = match build_index(
+            &snap2,
+            "emb_sq8",
+            &sq8_cfg,
+            &BuildCtl {
+                budget: 1 << 20,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((sq8_dir.path().to_path_buf(), sq8_ident)),
+                load: false,
+                write: true,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready for SQ8 build"),
+        };
+        assert!(built_sq8.mapped());
+        let sq8_heap = built_sq8
+            .graph
+            .as_ref()
+            .unwrap()
+            .quant
+            .as_ref()
+            .unwrap()
+            .bytes();
+        assert_eq!(
+            built_sq8.bytes(),
+            built_sq8.file_bytes + sq8_heap,
+            "fresh mapped v1 + SQ8 must account additively"
+        );
+
+        let reopened_sq8 = match build_index(
+            &snap2,
+            "emb_sq8",
+            &sq8_cfg,
+            &BuildCtl {
+                budget: 1 << 20,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((sq8_dir.path().to_path_buf(), sq8_ident)),
+                load: true,
+                write: false,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready for SQ8 reopen"),
+        };
+        assert!(reopened_sq8.mapped());
+        assert_eq!(
+            reopened_sq8.bytes(),
+            reopened_sq8.file_bytes + sq8_heap,
+            "reopened mapped v1 + SQ8 must account additively"
+        );
+
+        let tight_sq8 = reopened_sq8.file_bytes + sq8_heap - 1;
+        let reopened_sq8_tight = match build_index(
+            &snap2,
+            "emb_sq8",
+            &sq8_cfg,
+            &BuildCtl {
+                budget: tight_sq8,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((sq8_dir.path().to_path_buf(), sq8_ident)),
+                load: true,
+                write: false,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready without SQ8 when file fits"),
+        };
+        assert!(reopened_sq8_tight.graph.as_ref().unwrap().quant.is_none());
+        assert_eq!(reopened_sq8_tight.bytes(), reopened_sq8_tight.file_bytes);
+
+        // (b) Mapped v2 BQ + separate heap SQ8 rescore table.
+        let bq_cfg = VectorIndexConfig {
+            hnsw: Some(HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 32,
+            }),
+            exact_threshold: 0,
+            quantization: Quantization::bq(Some(32), true),
+            ..VectorIndexConfig::new("urn:emb", dim)
+        };
+        let bq_ident = Identity {
+            config_hash: bq_cfg.build_hash(),
+            base_seq: 1,
+            quads: n as u64,
+            terms: n as u64,
+        };
+        let bq_dir = tempfile::tempdir().unwrap();
+        let built_bq = match build_index(
+            &snap2,
+            "emb_bq",
+            &bq_cfg,
+            &BuildCtl {
+                budget: 1 << 20,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((bq_dir.path().to_path_buf(), bq_ident)),
+                load: false,
+                write: true,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready for BQ+SQ8 build"),
+        };
+        assert!(built_bq.mapped());
+        let bq_sq8_heap = match built_bq.graph.as_ref().unwrap().quant.as_deref() {
+            Some(QuantTable::Bq(bq)) => {
+                assert!(bq.is_mapped());
+                bq.sq8()
+                    .expect("SQ8 rescore table must be attached")
+                    .bytes()
+            }
+            _ => panic!("expected mapped BQ table"),
+        };
+        assert_eq!(
+            built_bq.bytes(),
+            built_bq.file_bytes + bq_sq8_heap,
+            "fresh mapped v2 BQ + SQ8 rescore must account additively"
+        );
+
+        let reopened_bq = match build_index(
+            &snap2,
+            "emb_bq",
+            &bq_cfg,
+            &BuildCtl {
+                budget: 1 << 20,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((bq_dir.path().to_path_buf(), bq_ident)),
+                load: true,
+                write: false,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready for BQ+SQ8 reopen"),
+        };
+        assert_eq!(
+            reopened_bq.bytes(),
+            reopened_bq.file_bytes + bq_sq8_heap,
+            "reopened mapped v2 BQ + SQ8 rescore must account additively"
+        );
+
+        let tight_bq = reopened_bq.file_bytes + bq_sq8_heap - 1;
+        let reopened_bq_tight = match build_index(
+            &snap2,
+            "emb_bq",
+            &bq_cfg,
+            &BuildCtl {
+                budget: tight_bq,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((bq_dir.path().to_path_buf(), bq_ident)),
+                load: true,
+                write: false,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready with mapped BQ and no SQ8 rescore"),
+        };
+        match reopened_bq_tight.graph.as_ref().unwrap().quant.as_deref() {
+            Some(QuantTable::Bq(bq)) => {
+                assert!(bq.is_mapped());
+                assert!(
+                    bq.sq8().is_none(),
+                    "SQ8 rescore must be declined when tight"
+                );
+            }
+            _ => panic!("expected mapped BQ table"),
+        }
+        assert_eq!(reopened_bq_tight.bytes(), reopened_bq_tight.file_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_rename_sync_dir_failure_cleans_up_published_file_inside_with_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let nt = format!(
+            "<urn:s0> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+            crate::vector::canonical(&[1.0, 0.0, 0.0, 0.0])
+        );
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let cfg = VectorIndexConfig {
+            hnsw: None,
+            exact_threshold: 0,
+            ..VectorIndexConfig::new("urn:emb", 4)
+        };
+        let ident = Identity {
+            config_hash: cfg.build_hash(),
+            base_seq: 1,
+            quads: 1,
+            terms: 2,
+        };
+
+        let parent = tempfile::tempdir().unwrap();
+        let no_read_dir = parent.path().join("no_read");
+        std::fs::create_dir(&no_read_dir).unwrap();
+        std::fs::set_permissions(&no_read_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let _restore = RestoreMode(no_read_dir.clone());
+
+        // Under root (e.g. privileged containers), `0o300` directories can still be opened
+        // for reading, so `sync_dir` would not fail; only assert when `File::open` fails.
+        if std::fs::File::open(&no_read_dir).is_ok() {
+            return;
+        }
+
+        // First verify directly that `write_version_status` reports `published == true`
+        // after renaming into the `0o300` directory and failing on `sync_dir`.
+        let direct_path = persist::file_of(&no_read_dir, "direct");
+        let meta = [4u64, 0, 0, 0, u64::MAX, 0, 0, 0, 0, 0, 0];
+        let we = persist::write_version_status(
+            &direct_path,
+            FILE_VERSION_V1,
+            &ident,
+            0,
+            &[Out::of(&meta)],
+        )
+        .expect_err("sync_dir on 0o300 directory must fail");
+        assert!(
+            we.published,
+            "rename must have succeeded before sync_dir failed"
+        );
+        assert!(direct_path.exists());
+        std::fs::remove_file(&direct_path).unwrap();
+
+        // Count how many times `cancel` is polled before the post-write check in a normal
+        // build, then trip `cancel` on the post-write poll inside `with_files` when
+        // `write_file` returns `Err(WriteError { published: true, .. })`.
+        let probe_dir = tempfile::tempdir().unwrap();
+        let probe_polls = AtomicUsize::new(0);
+        assert!(matches!(
+            build_index(
+                &snap,
+                "post_sync",
+                &cfg,
+                &BuildCtl {
+                    budget: 1 << 20,
+                    progress: &|_| {},
+                    cancel: &|| {
+                        probe_polls.fetch_add(1, Ordering::Relaxed);
+                        false
+                    },
+                    files: Some((probe_dir.path().to_path_buf(), ident)),
+                    load: false,
+                    write: true,
+                    sequential: true,
+                    carry: None,
+                    carry_only: false,
+                },
+                &|_| {},
+            )
+            .unwrap(),
+            Outcome::Ready(_)
+        ));
+        // Normal path polls once after `write_file` and once after `read_file`; the
+        // pre-`write_file` poll count is `probe_polls - 2`.
+        let post_write_poll = probe_polls.load(Ordering::Relaxed).saturating_sub(2);
+
+        let polls = AtomicUsize::new(0);
+        let dest = persist::file_of(&no_read_dir, "post_sync");
+        let res = build_index(
+            &snap,
+            "post_sync",
+            &cfg,
+            &BuildCtl {
+                budget: 1 << 20,
+                progress: &|_| {},
+                cancel: &|| polls.fetch_add(1, Ordering::Relaxed) >= post_write_poll,
+                files: Some((no_read_dir.clone(), ident)),
+                load: false,
+                write: true,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert!(
+            matches!(res, Outcome::Cancelled),
+            "post-rename sync_dir failure with cancellation must return Outcome::Cancelled"
+        );
+        assert!(
+            !dest.exists(),
+            "post-rename sync_dir failure must clean up the already-renamed file inside with_files"
         );
     }
 }

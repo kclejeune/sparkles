@@ -632,6 +632,15 @@ impl F16Table {
             .saturating_add(F16_OVERHEAD_BYTES)
     }
 
+    pub(crate) fn is_mapped(&self) -> bool {
+        self.codes.is_mapped()
+    }
+
+    /// Separate heap bytes held outside a mapped `.spkv` file.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        if self.is_mapped() { 0 } else { self.bytes() }
+    }
+
     pub(crate) fn dim(&self) -> usize {
         self.dim
     }
@@ -848,6 +857,16 @@ impl QuantTable {
             QuantTable::F16(t) => t.bytes(),
             QuantTable::Bq(t) => t.bytes(),
             QuantTable::Pq(t) => t.bytes(),
+        }
+    }
+
+    /// Separate heap bytes held outside a mapped `.spkv` file.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        match self {
+            QuantTable::Sq8(t) => t.bytes(),
+            QuantTable::F16(t) => t.heap_bytes(),
+            QuantTable::Bq(t) => t.heap_bytes(),
+            QuantTable::Pq(t) => t.heap_bytes(),
         }
     }
 

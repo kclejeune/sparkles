@@ -5084,14 +5084,15 @@ mod tests {
     #[test]
     fn concurrent_cache_fill_paused_across_live_growth_respects_budget() {
         let dim = 256;
-        let all = clustered_vecs(120, dim, 6, 61_203);
-        let (data, queries) = all.split_at(80);
+        let all = clustered_vecs(200, dim, 6, 61_203);
+        let (data, queries) = all.split_at(150);
         let (store, _, _) = indexed_clustered_store(data, Metric::Cosine, 8, 32);
         store.pause_vector_catch_up(true);
 
-        // Insert 30 delta vectors that live catch-up will add into `built.live` (~36 KiB).
+        // Insert 40 delta vectors that live catch-up will add into `built.live` until the
+        // tight generation budget is reached.
         let mut delta_nq = String::new();
-        for (i, (_, v)) in queries[..30].iter().enumerate() {
+        for (i, (_, v)) in queries[..40].iter().enumerate() {
             delta_nq.push_str(&format!(
                 "<urn:cg:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:0> .\n",
                 crate::vector::canonical(v)
@@ -5111,17 +5112,17 @@ mod tests {
         let gv = &snap.generation.vectors;
         let before_index = gv.index_used_bytes();
 
-        // 30 live nodes (256D) plus their reverse `side` links on frozen nodes add ~43.5 KiB
-        // to `index_used_bytes()`. Set `tight_budget = before_index + 44_000`:
-        // - Before catch-up: 44 KiB free, so `can_fit_entry_bytes` passes easily for a
-        //   ~1.5 KiB cache entry and search pauses inside `admit(fill_peak)`.
-        // - Thread 2 runs `catch_up_with_budget`, adding all 30 live nodes (~43.5 KiB) and
-        //   leaving < 600 B of headroom.
+        // Set `tight_budget = before_index + 44_000` and search with `k = 160` (cache entry
+        // > 6 KiB, strictly larger than the worst-case single live-node reservation ~2.7 KiB):
+        // - Before catch-up: 44 KiB free, so `can_fit_entry_bytes` passes easily for the
+        //   ~6.3 KiB cache entry and search pauses inside `admit(fill_peak)`.
+        // - Thread 2 runs `catch_up_with_budget`, growing `built.live` until remaining
+        //   headroom is below one node's worst-case cost (< 4 KiB).
         // - When search resumes into `gv.insert_cached_result(..., tight_budget)`, it
         //   recomputes headroom atomically under `budget_mu`, refuses the stale cache fill,
         //   and keeps `gv.used_bytes() <= tight_budget` strictly intact!
         let tight_budget = before_index + 44_000;
-        let qv = queries[35].1.clone();
+        let qv = queries[45].1.clone();
         let all_graphs = |_: u64| true;
 
         let paused_in_fill = Arc::new(std::sync::Barrier::new(2));
@@ -5146,10 +5147,10 @@ mod tests {
             b2.wait();
         });
 
-        // Predict `result_bytes` (`k = 10` -> 320 B) and `fill_peak` (> `result_bytes` +
-        // `256 * 4 = 1024 B`). After seeing the final `admit(result_bytes)` (`320 B`),
-        // the next `admit(b)` with `b > 320` is `admit(fill_peak)`!
-        let k = 10usize;
+        // Predict `result_bytes` (`k = 160` -> 5,120 B) and `fill_peak` (> `result_bytes` +
+        // `256 * 4 = 1,024 B`). After seeing the final `admit(result_bytes)`, the next
+        // `admit(b)` with `b > result_b` is `admit(fill_peak)`!
+        let k = 160usize;
         let result_b = (k * size_of::<Hit>()) as u64;
         let mut saw_result_admit = false;
         let mut did_pause = false;

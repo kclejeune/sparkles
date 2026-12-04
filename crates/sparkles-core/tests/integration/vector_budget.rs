@@ -176,7 +176,10 @@ fn catch_up_resumes_after_a_compaction() {
     let (base, rest) = all.split_at(2_000);
     let (replaced, later) = rest.split_at(250);
     let (s, used) = indexed_store(base);
-    vector::set_budget(used + 30 * 1024);
+    // 48 KiB headroom: fits 20 live nodes (including frozen-node reverse `side` lists,
+    // ~33 KiB) after compaction, while far below the ~400 KiB needed by 250 replaced rows.
+    let budget = used + 48 * 1024;
+    vector::set_budget(budget);
     // 250 rows replaced, which keeps the base's size and needs more than the room left
     let mut body = String::new();
     for (i, v) in base.iter().enumerate().take(250) {
@@ -207,6 +210,11 @@ fn catch_up_resumes_after_a_compaction() {
     assert!(s.wait_vector_catch_up(std::time::Duration::from_secs(60)));
     let st = s.vector_index("emb").unwrap();
     vector::set_budget(initial);
+    assert!(
+        st.memory.segment_bytes + st.memory.hnsw_bytes <= budget,
+        "live layer after compaction must stay within budget {budget}: {:?}",
+        st.memory
+    );
     assert_eq!(
         (st.overlay.indexed, st.overlay.pending),
         (20, 0),

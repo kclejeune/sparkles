@@ -67,6 +67,9 @@ pub(crate) type Item = ((u64, u64), Option<Arc<[f32]>>);
 #[derive(Default)]
 pub struct Live {
     state: RwLock<LiveState>,
+    /// Serializes budgeted batch insertions so deterministic node IDs (`first + j`) used
+    /// to size reservations match the IDs assigned in [`Live::insert`].
+    insert_mu: parking_lot::Mutex<()>,
     /// Cumulative delta rows inspected by [`catch_up`] across all passes.
     catch_up_rows_scanned: AtomicU64,
     /// Cumulative delta rows scanned by [`overlay_split`] when not caught up.
@@ -99,6 +102,9 @@ pub struct LiveState {
     /// monotonic revision incremented whenever nodes/skipped keys or the caught-up
     /// watermark change (keyed into the vector result cache)
     revision: u64,
+    /// exact byte cost of the next delta item that catch-up could not fit into the
+    /// generation budget, cleared as soon as any item is inserted or catch-up finishes.
+    budget_blocked_bytes: Option<u64>,
     /// the last snapshot whose rows were all looked at: a search of a snapshot with the
     /// same delta has no row to score exactly
     caught: Option<Caught>,
@@ -125,6 +131,60 @@ struct Caught {
     ins: KeySet,
 }
 
+/// Precomputed insertion plan with its exact net [`LiveState::bytes`] growth, built under
+/// a read lock before mutating [`LiveState`].
+struct PreparedInsert {
+    first: u32,
+    valid: Vec<(u64, u64)>,
+    bdata: Vec<f32>,
+    bnorms: Vec<f32>,
+    levels: Vec<u8>,
+    skipped: Vec<(u64, u64)>,
+    chosen: Vec<Vec<Vec<u32>>>,
+    updates: Vec<((u8, u32), Vec<u32>)>,
+    exact_bytes: u64,
+}
+
+/// Exact net increase in [`LiveState::bytes`] caused by applying `(valid, skipped, chosen,
+/// updates)` to `st`, assuming `valid` and `skipped` contain distinct pairs absent from
+/// `st.by_key`.
+fn exact_insert_bytes(
+    st: &LiveState,
+    first: u32,
+    dim: usize,
+    valid_len: usize,
+    skipped_len: usize,
+    chosen: &[Vec<Vec<u32>>],
+    updates: &[((u8, u32), Vec<u32>)],
+) -> u64 {
+    let mut delta: i64 = 0;
+    delta += (valid_len as i64) * ((dim as i64) * 4 + 4 + 16 + 1 + SKIPPED_ROW_BYTES as i64);
+    delta += (skipped_len as i64) * (SKIPPED_ROW_BYTES as i64);
+    for layers in chosen {
+        for links in layers {
+            delta += (links.len() as i64) * 4 + 24;
+        }
+    }
+    let base = st.base;
+    for ((l, e), list) in updates {
+        if *e < base {
+            delta += (list.len() as i64) * 4 + 32;
+            if let Some(old) = st.side.get(&(*l, *e)) {
+                delta -= (old.len() as i64) * 4 + 32;
+            }
+        } else if *e < first {
+            let i = (*e - base) as usize;
+            let old_len = st.links[i][*l as usize].len() as i64;
+            delta += (list.len() as i64 - old_len) * 4;
+        } else {
+            let j = (*e - first) as usize;
+            let old_len = chosen[j][*l as usize].len() as i64;
+            delta += (list.len() as i64 - old_len) * 4;
+        }
+    }
+    delta.max(0) as u64
+}
+
 impl Live {
     /// An empty layer over a frozen graph of `base` nodes of dimension `dim`.
     pub fn new(base: usize, dim: usize) -> Live {
@@ -134,6 +194,7 @@ impl Live {
                 dim,
                 ..Default::default()
             }),
+            insert_mu: parking_lot::Mutex::new(()),
             catch_up_rows_scanned: AtomicU64::new(0),
             overlay_split_rows_scanned: AtomicU64::new(0),
         }
@@ -152,6 +213,133 @@ impl Live {
     /// The layer as it stands (searches hold this while they walk the graph).
     pub fn read(&self) -> RwLockReadGuard<'_, LiveState> {
         self.state.read()
+    }
+
+    /// Compute links and reverse updates for `items` under a read lock without mutating
+    /// [`LiveState`], returning the exact byte growth of applying the batch. Caller must
+    /// hold `self.insert_mu` so graph topology stays unchanged until [`Self::apply_insert`].
+    fn prepare_insert(&self, b: &Built, items: Vec<Item>, p: &Params) -> Option<PreparedInsert> {
+        let g = b.graph.as_deref()?;
+        let st = self.state.read();
+        let metric = b.config.metric;
+        let dim = st.dim;
+        let mut skipped: Vec<(u64, u64)> = Vec::new();
+        let (mut valid, mut bdata, mut bnorms) = (Vec::new(), Vec::new(), Vec::new());
+        let mut batch_keys: FxHashSet<(u64, u64)> = FxHashSet::default();
+        for (key, v) in items {
+            if st.by_key.contains_key(&key) || !batch_keys.insert(key) {
+                continue;
+            }
+            match v {
+                Some(v) if v.len() == dim => {
+                    let n = norm(&v);
+                    if metric == Metric::Cosine && n == 0.0 {
+                        skipped.push(key);
+                    } else {
+                        valid.push(key);
+                        bdata.extend_from_slice(&v);
+                        bnorms.push(n);
+                    }
+                }
+                _ => skipped.push(key),
+            }
+        }
+        let first = st.base + st.keys.len() as u32;
+        let nb = valid.len();
+        let levels: Vec<u8> = (0..nb as u32)
+            .map(|j| hnsw::level_of(first + j, p) as u8)
+            .collect();
+        let vecs = Vectors {
+            seg: &b.segment,
+            node_rows: &b.node_rows,
+            live: &st,
+            batch: &bdata,
+            batch_norms: &bnorms,
+            first,
+            metric,
+            len: first as usize + nb,
+        };
+        let view = View {
+            graph: g,
+            live: &st,
+        };
+        let chosen = choose(&vecs, &view, &levels, first, p);
+        let updates = reverse(&vecs, &view, &chosen, first, p);
+        let exact_bytes = exact_insert_bytes(
+            &st,
+            first,
+            dim,
+            valid.len(),
+            skipped.len(),
+            &chosen,
+            &updates,
+        );
+        Some(PreparedInsert {
+            first,
+            valid,
+            bdata,
+            bnorms,
+            levels,
+            skipped,
+            chosen,
+            updates,
+            exact_bytes,
+        })
+    }
+
+    /// Apply a precomputed [`PreparedInsert`] under a write lock. Caller must hold
+    /// `self.insert_mu`.
+    fn apply_insert(&self, b: &Built, prep: PreparedInsert) -> usize {
+        let Some(g) = b.graph.as_deref() else {
+            return 0;
+        };
+        let mut w = self.state.write();
+        debug_assert_eq!(w.base + w.keys.len() as u32, prep.first);
+        let before_bytes = w.bytes();
+        let nb = prep.valid.len();
+        let top = w.entry.or(Layers::entry(g)).map(|e| e.1);
+        let mut best: Option<(u32, usize)> = None;
+        w.data.extend_from_slice(&prep.bdata);
+        w.norms.extend_from_slice(&prep.bnorms);
+        for (j, (key, links)) in prep.valid.into_iter().zip(prep.chosen).enumerate() {
+            let id = prep.first + j as u32;
+            let l = prep.levels[j] as usize;
+            w.keys.push(key);
+            w.levels.push(prep.levels[j]);
+            w.link_bytes += links.iter().map(|x| x.len() as u64 * 4 + 24).sum::<u64>();
+            w.links.push(links);
+            w.by_key.insert(key, id);
+            if top.is_none_or(|t| l > t) && best.is_none_or(|b| l > b.1) {
+                best = Some((id, l));
+            }
+        }
+        let skipped_any = !prep.skipped.is_empty();
+        for key in prep.skipped {
+            w.by_key.insert(key, SKIPPED);
+        }
+        let base = w.base;
+        for ((l, e), list) in prep.updates {
+            if e < base {
+                w.link_bytes += list.len() as u64 * 4 + 32;
+                if let Some(old) = w.side.insert((l, e), list) {
+                    w.link_bytes -= old.len() as u64 * 4 + 32;
+                }
+            } else {
+                let i = (e - base) as usize;
+                let old = std::mem::replace(&mut w.links[i][l as usize], list);
+                let new = w.links[i][l as usize].len() as u64;
+                w.link_bytes = w.link_bytes + new * 4 - old.len() as u64 * 4;
+            }
+        }
+        if best.is_some() {
+            w.entry = best;
+        }
+        if nb > 0 || skipped_any {
+            w.budget_blocked_bytes = None;
+            w.revision = w.revision.wrapping_add(1);
+        }
+        debug_assert_eq!(w.bytes(), before_bytes.saturating_add(prep.exact_bytes));
+        nb
     }
 
     /// Insert `items`, (subject, object) pairs and their vectors (`None`: not a vector),
@@ -247,6 +435,7 @@ impl Live {
             w.entry = best;
         }
         if nb > 0 || skipped_any {
+            w.budget_blocked_bytes = None;
             w.revision = w.revision.wrapping_add(1);
         }
         nb
@@ -631,8 +820,58 @@ fn record_caught_graph(graphs: &mut Option<Vec<u64>>, gid: u64) {
     }
 }
 
+/// Fixed `by_key` entry byte cost retained for each skipped `(subject, object)` pair
+/// (non-vector literal, wrong dimension, or cosine zero-norm vector).
+const SKIPPED_ROW_BYTES: u64 = 24;
+
+fn is_scorable_vector(v: Option<&Arc<[f32]>>, dim: usize, metric: Metric) -> bool {
+    v.is_some_and(|v| v.len() == dim && !(metric == Metric::Cosine && norm(v) == 0.0))
+}
+
+fn frozen_on_layer(g: &Graph, layer: usize) -> usize {
+    if layer == 0 {
+        g.nodes
+    } else {
+        g.upper.get(layer - 1).map_or(0, |(ns, _)| ns.len())
+    }
+}
+
+/// Lower bound on bytes added by one valid node at `level` (even with zero links).
+fn node_min_bytes(dim: usize, level: usize) -> u64 {
+    (dim as u64)
+        .saturating_mul(4)
+        .saturating_add(4 + 16 + 1 + SKIPPED_ROW_BYTES)
+        .saturating_add(((level as u64) + 1).saturating_mul(24))
+}
+
+/// Exact worst-case bytes added to `b`'s live layer by one valid node inserted at HNSW
+/// `level`, accounting for its vector, norm, key, level byte, `by_key` entry, full
+/// outgoing link lists on layers `0..=level`, and worst-case reverse-link updates
+/// (including new replacement lists in `side` for frozen target nodes).
+fn node_max_bytes(g: &Graph, dim: usize, p: &Params, level: usize) -> u64 {
+    let mut bytes = (dim as u64)
+        .saturating_mul(4)
+        .saturating_add(4 + 16 + 1 + SKIPPED_ROW_BYTES);
+    for layer in 0..=level {
+        let cap = p.cap(layer);
+        let outgoing = (cap as u64).saturating_mul(4).saturating_add(24);
+        let rev_frozen = cap.min(frozen_on_layer(g, layer)) as u64;
+        let rev_live = (cap as u64).saturating_sub(rev_frozen);
+        let side_entry = (cap as u64).saturating_mul(4).saturating_add(32);
+        let reverse = rev_frozen
+            .saturating_mul(side_entry)
+            .saturating_add(rev_live.saturating_mul(4));
+        bytes = bytes.saturating_add(outgoing).saturating_add(reverse);
+    }
+    bytes
+}
+
 /// Insert `keys` into `b`'s live layer within the vector memory budget, coordinating
 /// cache eviction and growth reservation atomically with concurrent result-cache commits.
+/// Reserves both the retained `by_key` bytes of skipped pairs and the worst-case link
+/// growth (including frozen-node replacement lists in `side`) of valid nodes before
+/// mutating `b.live`, and falls back to exact precomputed single-node admission at the
+/// tight budget boundary so no valid headroom is wasted while never overshooting `budget`.
 /// Returns `(nodes_added, budget_exhausted)`.
 fn insert_batch_budgeted(
     snap: &Snapshot,
@@ -641,44 +880,136 @@ fn insert_batch_budgeted(
     keys: Vec<(u64, u64)>,
     budget: u64,
 ) -> (usize, bool) {
+    let Some(g) = b.graph.as_deref() else {
+        return (0, false);
+    };
+    let _insert_guard = b.live.insert_mu.lock();
     let gv = &snap.generation.vectors;
     let dim = b.segment.dim;
-    let per_row = row_bytes(b, p);
-    let parsed: Vec<Item> = keys
-        .into_iter()
-        .map(|key| (key, gv.overlay_vector(snap, key.1)))
-        .collect();
-    let valid_total = parsed
-        .iter()
-        .filter(|(_, v)| v.as_ref().is_some_and(|v| v.len() == dim))
-        .count() as u64;
-    let need = valid_total.saturating_mul(per_row);
+    let metric = b.config.metric;
 
-    let mut items: Vec<Item> = Vec::with_capacity(parsed.len());
-    let mut left = false;
-    let reservation = gv.reserve_live_growth(budget, need, per_row, |mut fit| {
-        let mut taken = 0u64;
-        for (key, v) in parsed {
-            if v.as_ref().is_some_and(|v| v.len() == dim) {
-                if fit == 0 {
-                    left = true;
+    // Filter already-seen and duplicate pairs up front so the sequence of `first + j`
+    // node IDs computed for reservation matches `Live::insert` exactly.
+    let mut remaining: Vec<Item> = {
+        let st = b.live.read();
+        let mut batch_keys: FxHashSet<(u64, u64)> = FxHashSet::default();
+        keys.into_iter()
+            .filter(|key| !st.by_key.contains_key(key) && batch_keys.insert(*key))
+            .map(|key| (key, gv.overlay_vector(snap, key.1)))
+            .collect()
+    };
+
+    let mut total_added = 0usize;
+    while !remaining.is_empty() {
+        let first = {
+            let st = b.live.read();
+            st.base + st.keys.len() as u32
+        };
+        let mut need = 0u64;
+        let mut valid_idx = 0u32;
+        for (_, v) in &remaining {
+            if is_scorable_vector(v.as_ref(), dim, metric) {
+                let level = hnsw::level_of(first + valid_idx, p);
+                need = need.saturating_add(node_max_bytes(g, dim, p, level));
+                valid_idx += 1;
+            } else {
+                need = need.saturating_add(SKIPPED_ROW_BYTES);
+            }
+        }
+
+        let mut items: Vec<Item> = Vec::with_capacity(remaining.len());
+        let mut deferred: Vec<Item> = Vec::new();
+        let batch = std::mem::take(&mut remaining);
+        let mut last_room = 0u64;
+        let reservation = gv.reserve_live_growth(budget, need, |room| {
+            last_room = room;
+            let mut used_room = 0u64;
+            let mut taken_valid = 0u32;
+            let mut stopped = false;
+            for (key, v) in batch {
+                if stopped {
+                    deferred.push((key, v));
                     continue;
                 }
-                fit -= 1;
-                taken += 1;
+                let scorable = is_scorable_vector(v.as_ref(), dim, metric);
+                let cost = if scorable {
+                    let level = hnsw::level_of(first + taken_valid, p);
+                    node_max_bytes(g, dim, p, level)
+                } else {
+                    SKIPPED_ROW_BYTES
+                };
+                if used_room.saturating_add(cost) > room {
+                    stopped = true;
+                    deferred.push((key, v));
+                    continue;
+                }
+                if scorable {
+                    taken_valid += 1;
+                }
+                used_room = used_room.saturating_add(cost);
+                items.push((key, v));
             }
-            items.push((key, v));
-        }
-        taken
-    });
+            used_room
+        });
 
-    let added = if !items.is_empty() {
-        b.live.insert(b, items, p)
-    } else {
-        0
-    };
-    reservation.finish(budget);
-    (added, left)
+        let took_any = !items.is_empty();
+        let added = if took_any {
+            b.live.insert(b, items, p)
+        } else {
+            0
+        };
+        reservation.finish(budget);
+        total_added += added;
+
+        if deferred.is_empty() {
+            return (total_added, false);
+        }
+        if took_any {
+            // Worst-case reservation slack released by `finish` may let more deferred items
+            // fit within `budget`; continue until all fit or the next item cannot fit.
+            remaining = deferred;
+            continue;
+        }
+
+        // Tight budget boundary: the next item did not fit under its worst-case upper
+        // bound. For a skipped pair, `SKIPPED_ROW_BYTES` is already exact; for a valid
+        // vector, compute its exact link + frozen-`side` byte cost before mutating
+        // `LiveState` and admit it iff that exact cost fits under `budget_mu`.
+        let next_item = deferred.remove(0);
+        if !is_scorable_vector(next_item.1.as_ref(), dim, metric) {
+            b.live.state.write().budget_blocked_bytes = Some(SKIPPED_ROW_BYTES);
+            return (total_added, true);
+        }
+        let next_level = hnsw::level_of(first, p);
+        let min_cost = node_min_bytes(dim, next_level);
+        if last_room < min_cost {
+            b.live.state.write().budget_blocked_bytes = Some(min_cost);
+            return (total_added, true);
+        }
+        let Some(prep) = b.live.prepare_insert(b, vec![next_item], p) else {
+            return (total_added, false);
+        };
+        let exact = prep.exact_bytes;
+        let mut admitted = false;
+        let exact_res = gv.reserve_live_growth(budget, exact, |room| {
+            if exact <= room {
+                admitted = true;
+                exact
+            } else {
+                0
+            }
+        });
+        if admitted {
+            total_added += b.live.apply_insert(b, prep);
+            exact_res.finish(budget);
+            remaining = deferred;
+            continue;
+        }
+        exact_res.finish(budget);
+        b.live.state.write().budget_blocked_bytes = Some(exact);
+        return (total_added, true);
+    }
+    (total_added, false)
 }
 
 /// Flush one bounded chunk of `(key, is_added)` diff entries from `symmetric_difference`.
@@ -811,6 +1142,7 @@ pub(crate) fn catch_up_with_budget(
                     graphs: prev.graphs.clone(),
                     ins: ins_set.clone(),
                 });
+                st.budget_blocked_bytes = None;
                 st.revision = st.revision.wrapping_add(1);
             }
         }
@@ -889,6 +1221,7 @@ pub(crate) fn catch_up_with_budget(
                 graphs,
                 ins: ins_set.clone(),
             });
+            st.budget_blocked_bytes = None;
             st.revision = st.revision.wrapping_add(1);
         }
         return total_added;
@@ -987,6 +1320,7 @@ pub(crate) fn catch_up_with_budget(
                 graphs,
                 ins: ins_set.clone(),
             });
+            st.budget_blocked_bytes = None;
             st.revision = st.revision.wrapping_add(1);
         }
         return total;
@@ -998,19 +1332,21 @@ pub(crate) fn catch_up_with_budget(
 /// (ignoring evictable result-cache entries), so it turns false as soon as the budget is
 /// raised or other indexes shrink.
 pub(crate) fn at_budget(snap: &Snapshot, b: &Built) -> bool {
-    params_of(b).is_some_and(|p| {
-        snap.generation
-            .vectors
-            .index_used_bytes()
-            .saturating_add(row_bytes(b, &p))
-            > super::budget()
-    })
-}
-
-/// An upper bound of the bytes one node adds to `b`'s live layer: its vector, norm,
-/// key, level and map entry, and a full list of links on layer 0.
-fn row_bytes(b: &Built, p: &Params) -> u64 {
-    b.segment.dim as u64 * 4 + 4 + 16 + 1 + 24 + (2 * p.m as u64 + 1) * 4
+    let (Some(_), Some(p)) = (b.graph.as_deref(), params_of(b)) else {
+        return false;
+    };
+    let next_cost = {
+        let st = b.live.read();
+        st.budget_blocked_bytes.unwrap_or_else(|| {
+            let next_id = st.base + st.keys.len() as u32;
+            node_min_bytes(b.segment.dim, hnsw::level_of(next_id, &p))
+        })
+    };
+    snap.generation
+        .vectors
+        .index_used_bytes()
+        .saturating_add(next_cost)
+        > super::budget()
 }
 
 /// The rows of `snap`'s delta under `b`'s predicate that its graph holds, and those
@@ -1417,5 +1753,143 @@ mod tests {
         assert!(built2.live.read().caught.is_some());
         assert_eq!(overlay_split(&snap_c2, &built2), (16, 0));
         assert_eq!(built2.live.overlay_split_rows_scanned(), 0);
+    }
+
+    #[test]
+    fn catch_up_budget_reserves_skipped_pairs_and_frozen_side_links_with_empty_cache() {
+        let make_single_frozen_store = || {
+            let store = Store::in_memory(StoreOptions::default());
+            store.sequential_vector_builds(true);
+            store.pause_vector_catch_up(true);
+            let base = format!(
+                "<urn:b0> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&[1.0, 0.0])
+            );
+            store
+                .load(&[Source::from_bytes(
+                    base.into_bytes(),
+                    RdfFormat::NTriples,
+                    None,
+                )])
+                .unwrap();
+            store.compact().unwrap();
+            let cfg = VectorIndexConfig {
+                hnsw: Some(HnswConfig {
+                    m: 2,
+                    ef_construction: 8,
+                    ef_search: 8,
+                }),
+                exact_threshold: 0,
+                ..VectorIndexConfig::new("urn:emb", 2)
+            };
+            store.create_vector_index("emb", cfg).unwrap();
+            assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+            store
+        };
+
+        // Case A: Skipped pairs (wrong-dimension vector and plain literal) at the exact
+        // budget boundary with an empty result cache must not push used_bytes over budget.
+        let store_skip = make_single_frozen_store();
+        let snap0 = store_skip.snapshot();
+        let gv_skip = &snap0.generation.vectors;
+        assert_eq!(gv_skip.result_cache().used_bytes(), 0);
+        let base_used = gv_skip.used_bytes();
+
+        let bad_rows = format!(
+            "<urn:bad1> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n\
+             <urn:bad2> <urn:emb> \"not-a-vector\" .\n",
+            crate::vector::canonical(&[1.0, 2.0, 3.0])
+        );
+        store_skip
+            .load(&[Source::from_bytes(
+                bad_rows.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap_skip = store_skip.snapshot();
+        let built_skip = snap_skip.generation.vectors.built("emb").unwrap();
+
+        // Exact cap (0 bytes headroom): neither skipped pair may be inserted.
+        let added = catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used);
+        assert_eq!(added, 0);
+        assert_eq!(
+            snap_skip.generation.vectors.used_bytes(),
+            base_used,
+            "skipped pairs must not grow live layer past exact budget with empty cache"
+        );
+        assert!(built_skip.live.read().caught.is_none());
+
+        // 23 bytes headroom (< 24-byte SKIPPED entry): still refused.
+        catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + 23);
+        assert_eq!(snap_skip.generation.vectors.used_bytes(), base_used);
+
+        // Exactly 24 bytes headroom: admits 1 skipped pair and leaves the 2nd pending.
+        catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + 24);
+        assert_eq!(snap_skip.generation.vectors.used_bytes(), base_used + 24);
+        assert!(built_skip.live.read().caught.is_none());
+
+        // 48 bytes headroom: admits the 2nd skipped pair and marks caught up.
+        catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + 48);
+        assert_eq!(snap_skip.generation.vectors.used_bytes(), base_used + 48);
+        assert!(built_skip.live.read().caught.is_some());
+
+        // Case B: Valid vector linking to the frozen node (`m = 2`) with an empty cache.
+        // Its actual growth includes both the outgoing list (28 B) and the frozen node's
+        // `side` replacement list (36 B), totaling 117 B. Tight budgets below `node_max_bytes`
+        // must never overshoot.
+        let store_valid = make_single_frozen_store();
+        let snap_v0 = store_valid.snapshot();
+        assert_eq!(snap_v0.generation.vectors.result_cache().used_bytes(), 0);
+        let base_v = snap_v0.generation.vectors.used_bytes();
+
+        let good_row = format!(
+            "<urn:d0> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+            crate::vector::canonical(&[0.0, 1.0])
+        );
+        store_valid
+            .load(&[Source::from_bytes(
+                good_row.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap_v1 = store_valid.snapshot();
+        let built_v = snap_v1.generation.vectors.built("emb").unwrap();
+        let p = params_of(&built_v).unwrap();
+        let g = built_v.graph.as_deref().unwrap();
+        let level = hnsw::level_of(g.nodes as u32, &p);
+        let shared_layers = level.min(g.top) + 1;
+        let upper_empty = level.saturating_sub(g.top);
+        // Exact cost of 1 live node (2D) linking to 1 frozen node (`m = 2`):
+        // base (8+4+16+1+24 = 53) + per shared layer (outgoing 28 + frozen side 36)
+        // + per higher empty layer (24).
+        let exact_cost = 53 + (shared_layers as u64) * (28 + 36) + (upper_empty as u64) * 24;
+        assert!(exact_cost >= 117);
+
+        for headroom in [0u64, 73, 100, exact_cost - 1] {
+            let cap = base_v + headroom;
+            let added = catch_up_with_budget(&snap_v1, &built_v, &|| false, cap);
+            assert_eq!(
+                added, 0,
+                "headroom {headroom} below exact node cost {exact_cost} must refuse insert"
+            );
+            assert!(
+                snap_v1.generation.vectors.used_bytes() <= cap,
+                "used_bytes {} exceeded budget {cap}",
+                snap_v1.generation.vectors.used_bytes()
+            );
+        }
+
+        // At `base_v + exact_cost`, the valid node is admitted to the exact byte with zero overshoot.
+        let cap_ok = base_v + exact_cost;
+        let added = catch_up_with_budget(&snap_v1, &built_v, &|| false, cap_ok);
+        assert_eq!(added, 1);
+        let final_used = snap_v1.generation.vectors.used_bytes();
+        assert_eq!(
+            final_used, cap_ok,
+            "expected exact growth including outgoing + frozen side list ({exact_cost} B)"
+        );
+        assert!(built_v.live.read().caught.is_some());
     }
 }
