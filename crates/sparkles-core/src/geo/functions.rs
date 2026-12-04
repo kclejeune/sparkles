@@ -6,14 +6,16 @@
 //! operation over `maxOpVertices`. A geometry result has the datatype and CRS of the
 //! first geometry argument; its literal is charged to the query's memory budget.
 
+use super::column::EntryMeta;
 use super::crs::{self, CrsRef};
 use super::geom::Geom;
 use super::ops::accessors::{self, Bound};
 use super::ops::overlay::{Overlay, overlay};
 use super::ops::{self, OpError, construct, distance, hull, measure, relate, simple};
 use super::units::{Unit, UnitKind, unit};
-use super::vocab::{GEOF, GEOJSON_LITERAL, GML_LITERAL, KML_LITERAL, Relation, WKT_LITERAL};
+use super::vocab::{GEOF, GEOJSON_LITERAL, GML_LITERAL, KML_LITERAL, Relation, SF, WKT_LITERAL};
 use super::{DistanceModel, GeomRef, memo, write};
+use crate::id::Id;
 use crate::sparql::ctx::Ctx;
 use crate::sparql::expr::{Expr, Row, Val, arg};
 use crate::sparql::value::{EvalResult, Num, TypeError, Value};
@@ -139,19 +141,34 @@ pub fn call(iri: &str, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> Option<EvalRe
         "asGeoJSON" => f.convert(GEOJSON_LITERAL),
         "asGML" => f.as_gml(),
         "asKML" => f.convert(KML_LITERAL),
-        "area" => f.measure(measure::area, Some(1), SQUARE_METRE),
-        "metricArea" => f.measure(measure::area, None, SQUARE_METRE),
-        "length" => f.measure(measure::length, Some(1), METRE),
-        "metricLength" => f.measure(measure::length, None, METRE),
-        "perimeter" => f.measure(measure::perimeter, Some(1), METRE),
-        "metricPerimeter" => f.measure(measure::perimeter, None, METRE),
-        "dimension" => f.accessor(|g| integer(i64::from(g.dim()))),
-        "coordinateDimension" => f.accessor(|g| integer(accessors::coordinate_dimension(g))),
-        "spatialDimension" => f.accessor(|g| integer(accessors::spatial_dimension(g))),
-        "is3D" => f.accessor(|g| boolean(g.layout.has_z())),
-        "isMeasured" => f.accessor(|g| boolean(g.layout.has_m())),
-        "isEmpty" => f.accessor(|g| boolean(g.empty)),
-        "geometryType" => f.accessor(|g| any_uri(accessors::geometry_type(g))),
+        "area" => f.measure(measure::area, EntryMeta::area_m2, Some(1), SQUARE_METRE),
+        "metricArea" => f.measure(measure::area, EntryMeta::area_m2, None, SQUARE_METRE),
+        "length" => f.measure(measure::length, EntryMeta::length_m, Some(1), METRE),
+        "metricLength" => f.measure(measure::length, EntryMeta::length_m, None, METRE),
+        "perimeter" => f.measure(measure::perimeter, EntryMeta::perimeter_m, Some(1), METRE),
+        "metricPerimeter" => f.measure(measure::perimeter, EntryMeta::perimeter_m, None, METRE),
+        "dimension" => f.accessor_meta(
+            |m| Some(integer(i64::from(m.dim))),
+            |g| integer(i64::from(g.dim())),
+        ),
+        "coordinateDimension" => f.accessor_meta(
+            |m| Some(integer(2 + i64::from(m.has_z()) + i64::from(m.has_m()))),
+            |g| integer(accessors::coordinate_dimension(g)),
+        ),
+        "spatialDimension" => f.accessor_meta(
+            |m| Some(integer(2 + i64::from(m.has_z()))),
+            |g| integer(accessors::spatial_dimension(g)),
+        ),
+        "is3D" => f.accessor_meta(|m| Some(boolean(m.has_z())), |g| boolean(g.layout.has_z())),
+        "isMeasured" => f.accessor_meta(
+            |m| Some(boolean(m.has_m())),
+            |g| boolean(g.layout.has_m()),
+        ),
+        "isEmpty" => f.accessor_meta(|m| Some(boolean(m.is_empty())), |g| boolean(g.empty)),
+        "geometryType" => f.accessor_meta(
+            |m| Some(any_uri(format!("{SF}{}", m.declared_type()?.sf_name()))),
+            |g| any_uri(accessors::geometry_type(g)),
+        ),
         "numGeometries" => f.accessor(|g| integer(accessors::num_geometries(g))),
         "geometryN" => f.geometry_n(),
         "minX" => f.accessor(|g| double(accessors::bound(g, Bound::MinX).map_err(op)?)),
@@ -178,6 +195,31 @@ impl Call<'_, '_> {
         } else {
             Err(TypeError)
         }
+    }
+
+    fn arg_id(&self, i: usize) -> Option<Id> {
+        match self.args.get(i)? {
+            Expr::Var(v) => Some(self.row.get(*v)),
+            Expr::Const(id) | Expr::Lit(id, _) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn column_entry(&self, i: usize) -> EvalResult<Option<std::sync::Arc<super::column::ColumnEntry>>> {
+        let Some(id) = self.arg_id(i) else {
+            return Ok(None);
+        };
+        if id.is_undef() {
+            return Ok(None);
+        }
+        let Some(entry) = memo::entry_from_column(self.ctx, id) else {
+            return Ok(None);
+        };
+        if let Err(error) = self.ctx.check() {
+            self.ctx.fail_memory(&error);
+            return Err(TypeError);
+        }
+        Ok(Some(entry))
     }
 
     fn geom(&self, i: usize) -> EvalResult<GeomRef> {
@@ -323,6 +365,10 @@ impl Call<'_, '_> {
 
     fn get_srid(&self) -> EvalResult<Val> {
         self.arity(1)?;
+        if let Some(entry) = self.column_entry(0)? {
+            memo::note_entry_crs(self.ctx, &entry);
+            return any_uri(entry.crs().iri().to_owned());
+        }
         any_uri(self.geom(0)?.crs_iri().to_owned())
     }
 
@@ -366,14 +412,32 @@ impl Call<'_, '_> {
     }
 
     /// `area(g, unit)` and the like (`unit_arg` 1), or their `metric…` forms (in
-    /// `metric`).
+    /// `metric`). Uses precomputed SI metrics from `column.spkg` when available.
     fn measure(
         &self,
         f: fn(&Geom, &Unit, DistanceModel) -> Result<f64, OpError>,
+        from_meta: fn(&EntryMeta, DistanceModel) -> Option<f64>,
         unit_arg: Option<usize>,
         metric: Unit,
     ) -> EvalResult<Val> {
         self.arity(unit_arg.map_or(1, |i| i + 1))?;
+        if let Some(entry) = self.column_entry(0)?
+            && let Some(meta) = entry.meta()
+            && let Some(si_val) = from_meta(&meta, self.model())
+        {
+            memo::note_entry_crs(self.ctx, &entry);
+            let u = match unit_arg {
+                Some(i) => self.unit(i)?,
+                None => metric,
+            };
+            if u.kind != metric.kind {
+                return Err(TypeError);
+            }
+            if u64::from(entry.vertices()) > self.ctx.geo.op_vertices() {
+                return Err(TypeError);
+            }
+            return double(si_val / u.factor);
+        }
         let g = self.geom(0)?;
         let u = match unit_arg {
             Some(i) => self.unit(i)?,
@@ -387,6 +451,23 @@ impl Call<'_, '_> {
         self.arity(1)?;
         let g = self.geom(0)?;
         f(&g)
+    }
+
+    fn accessor_meta(
+        &self,
+        from_meta: impl FnOnce(&EntryMeta) -> Option<EvalResult<Val>>,
+        fallback: impl FnOnce(&Geom) -> EvalResult<Val>,
+    ) -> EvalResult<Val> {
+        self.arity(1)?;
+        if let Some(entry) = self.column_entry(0)?
+            && let Some(meta) = entry.meta()
+            && let Some(res) = from_meta(&meta)
+        {
+            memo::note_entry_crs(self.ctx, &entry);
+            return res;
+        }
+        let g = self.geom(0)?;
+        fallback(&g)
     }
 
     fn geometry_n(&self) -> EvalResult<Val> {

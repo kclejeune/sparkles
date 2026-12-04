@@ -40,7 +40,7 @@ use std::sync::Arc;
 /// Exact tests between two cancellation checks.
 const CHECK_EVERY: usize = 256;
 /// Prepare a geometry tested against more candidates than this.
-const PREPARE_OVER: usize = 8;
+const PREPARE_OVER: usize = 2;
 const WORLD: [f64; 4] = [-180.0, -90.0, 180.0, 90.0];
 
 /// A serialization row: geometry `s` has literal `o` in graph `g`.
@@ -296,6 +296,59 @@ impl<'a> Relate<'a> {
         )
     }
 
+    /// Answer a metric property directly from `column.spkg` precomputed metrics without
+    /// decoding the geometry record (`None` = not available in column, fall back to live).
+    fn metric_id_for_lit(&mut self, prop: MetricProperty, lit: Id) -> Result<Option<Id>> {
+        if let Some(entry) = super::memo::entry_from_column(self.ctx, lit)
+            && let Some(meta) = entry.meta()
+            && let Some(val) = meta.metric_property(prop, self.cfg.distance)
+        {
+            super::memo::note_entry_crs(self.ctx, &entry);
+            self.st.refined += 1;
+            if u64::from(entry.vertices()) > self.op_vertices || !val.is_finite() {
+                return Ok(None);
+            }
+            return Ok(Some(self.ctx.intern_value(
+                &crate::sparql::value::Value::Double(val.into()),
+            )));
+        }
+        let Some(geom) = self.geom(lit)? else {
+            return Ok(None);
+        };
+        self.st.refined += 1;
+        Ok(self.metric_id(prop, &geom))
+    }
+
+    /// Scan all serialization rows in scope without eagerly decoding indexed geometries
+    /// (used by metric property rewrites, which answer directly from `column.spkg`).
+    fn metric_rows(&mut self) -> Result<Vec<Ser>> {
+        let ctx = self.ctx;
+        let mut keys = Vec::new();
+        for p in self.preds.clone() {
+            scan_keys(ctx, Perm::Pso, &[p.0], |k| {
+                keys.push(k);
+                if keys.len().is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                Ok(())
+            })?;
+        }
+        let mut rows = Vec::with_capacity(keys.len());
+        for k in keys {
+            if self.ser_graph(k[3])? {
+                rows.push(Ser {
+                    s: Id(k[1]),
+                    o: Id(k[2]),
+                    g: Id(k[3]),
+                });
+            }
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        self.st.candidates = self.st.candidates.max(rows.len() as u64);
+        Ok(rows)
+    }
+
     fn derived_metric(&mut self, prop: MetricProperty) -> Result<()> {
         let obj_filter = match &self.spec.object {
             RelateEnd::Var(_) => None,
@@ -307,13 +360,12 @@ impl<'a> Relate<'a> {
                 if self.preds.is_empty() {
                     return Ok(());
                 }
-                let rows = self.all_rows()?;
-                for r in rows {
-                    let Some(geom) = self.geom(r.o)? else {
-                        continue;
-                    };
-                    self.st.refined += 1;
-                    let Some(val_id) = self.metric_id(prop, &geom) else {
+                let rows = self.metric_rows()?;
+                for (idx, r) in rows.into_iter().enumerate() {
+                    if idx.is_multiple_of(4096) {
+                        self.ctx.check()?;
+                    }
+                    let Some(val_id) = self.metric_id_for_lit(prop, r.o)? else {
                         continue;
                     };
                     if obj_filter.is_some_and(|o| o != val_id) {
@@ -334,11 +386,7 @@ impl<'a> Relate<'a> {
                 let sid = *sid;
                 let lits = self.const_lits(&RelateEnd::Node(sid))?;
                 for cl in lits {
-                    let Some(geom) = self.geom(cl.lit)? else {
-                        continue;
-                    };
-                    self.st.refined += 1;
-                    let Some(val_id) = self.metric_id(prop, &geom) else {
+                    let Some(val_id) = self.metric_id_for_lit(prop, cl.lit)? else {
                         continue;
                     };
                     if obj_filter.is_some_and(|o| o != val_id) {

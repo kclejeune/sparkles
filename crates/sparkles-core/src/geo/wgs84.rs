@@ -13,7 +13,7 @@
 //! being the feature; FILTER pushdown and query rewrite do not (there is no geometry
 //! literal to bind).
 
-use super::column::ColumnEntry;
+use super::column::{ColumnEntry, EntryMeta};
 use super::crs::{CRS84, CrsRef};
 use super::geom::Geom;
 use crate::id::{Id, KEY_SEP, Tag};
@@ -147,9 +147,10 @@ pub fn point(lat: f64, lon: f64) -> Option<Arc<ColumnEntry>> {
             lon, lat,
         )),
     );
-    Some(Arc::new(ColumnEntry::new(
+    Some(Arc::new(ColumnEntry::with_meta(
         Arc::new(g),
         [lon, lat, lon, lat],
+        Some(EntryMeta::point_crs84()),
     )))
 }
 
