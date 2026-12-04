@@ -533,47 +533,185 @@ const MIN_SHARD_BUDGET_BYTES: usize = 2048;
 const MIN_SINGLE_SHARD_BUDGET_BYTES: usize = 512;
 
 type PathCacheKey = (SubPathId, Id);
-type PathMapEntry = (PathCacheKey, Arc<CachedSlice>);
+type PathMapEntry = (PathCacheKey, CachedSlice);
 
-/// Decrements the owning shard's live payload byte counter when the last `Arc<CachedSlice>`
+/// Exact heap allocation size of `ArcInner<T>` (two `AtomicUsize` refcounts plus aligned `T`),
+/// matching `sparkles_budget`'s `arc_layout`.
+const fn arc_inner_bytes<T>() -> usize {
+    let counts = 2 * std::mem::size_of::<AtomicUsize>();
+    let align_t = std::mem::align_of::<T>();
+    let align_u = std::mem::align_of::<AtomicUsize>();
+    let align = if align_t > align_u { align_t } else { align_u };
+    let t_offset = (counts + align_t - 1) & !(align_t - 1);
+    let raw = t_offset + std::mem::size_of::<T>();
+    (raw + align - 1) & !(align - 1)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIVE_BYTES: std::cell::RefCell<Option<Arc<AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[inline]
+fn test_add_live_bytes(bytes: usize) {
+    TEST_LIVE_BYTES.with(|cell| {
+        if let Some(counter) = cell.borrow().as_ref() {
+            counter.fetch_add(bytes, Ordering::AcqRel);
+        }
+    });
+}
+
+#[cfg(test)]
+#[inline]
+fn test_sub_live_bytes(bytes: usize) {
+    TEST_LIVE_BYTES.with(|cell| {
+        if let Some(counter) = cell.borrow().as_ref() {
+            counter.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    });
+}
+
+/// Sized `Arc` owner with no `Weak`/raw conversions whose `Drop` consumes the `Arc` through
+/// `Arc::into_inner` so the `ArcInner<T>` heap box is deallocated before `T` (and any
+/// `MemoryLease` inside `T`) is dropped. Mirrors `sparkles_budget::Shared`.
+struct Shared<T>(Option<Arc<T>>);
+
+impl<T> Shared<T> {
+    fn new(value: T) -> Self {
+        #[cfg(test)]
+        test_add_live_bytes(arc_inner_bytes::<T>());
+        Self(Some(Arc::new(value)))
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0.as_deref().expect("live shared owner")
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take().and_then(Arc::into_inner) {
+            #[cfg(test)]
+            test_sub_live_bytes(arc_inner_bytes::<T>());
+            drop(value);
+        }
+    }
+}
+
+/// Heap `[Id]` buffer wrapper with zero extra fields so tests can verify the buffer is freed
+/// before its enclosing `CachedSliceInner`'s parent lease is released.
+struct SlicePayload(Box<[Id]>);
+
+impl SlicePayload {
+    fn from_vec(vals: Vec<Id>) -> Self {
+        let boxed = vals.into_boxed_slice();
+        #[cfg(test)]
+        test_add_live_bytes(std::mem::size_of_val(boxed.as_ref()));
+        Self(boxed)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Id] {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for SlicePayload {
+    fn drop(&mut self) {
+        let bytes = std::mem::size_of_val(self.0.as_ref());
+        let old = std::mem::replace(&mut self.0, Box::new([]));
+        drop(old);
+        test_sub_live_bytes(bytes);
+    }
+}
+
+/// Per-shard live payload byte counter that carries its own parent reservation for its
+/// `ArcInner` allocation, so an evicted reader outliving `PathCache` teardown keeps both the
+/// slice and the counter's `Arc` box reserved until the last reference drops.
+struct LiveCounterInner {
+    bytes: AtomicUsize,
+    _lease: Option<MemoryLease>,
+}
+
+const ARC_LIVE_COUNTER_BYTES: usize = arc_inner_bytes::<LiveCounterInner>();
+
+#[derive(Clone)]
+struct LiveCounter(Shared<LiveCounterInner>);
+
+impl LiveCounter {
+    fn try_new(parent: Option<&ParentHandle>) -> Result<Self, sparkles_budget::ParentRefused> {
+        let lease = match parent {
+            Some(p) => Some(p.reserve(ARC_LIVE_COUNTER_BYTES as u64)?),
+            None => None,
+        };
+        Ok(Self(Shared::new(LiveCounterInner {
+            bytes: AtomicUsize::new(0),
+            _lease: lease,
+        })))
+    }
+
+    #[inline]
+    fn load(&self) -> usize {
+        self.0.bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn add(&self, bytes: usize) {
+        self.0.bytes.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn sub(&self, bytes: usize) {
+        self.0.bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+/// Decrements the owning shard's live payload byte counter when the last [`CachedSlice`]
 /// reference drops (including after shard eviction while an active reader still holds it).
 struct LiveBytesGuard {
-    counter: Arc<AtomicUsize>,
+    counter: LiveCounter,
     bytes: usize,
 }
 
 impl Drop for LiveBytesGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.counter.sub(self.bytes);
     }
 }
 
-/// A deduplicated value slice stored in [`PathCache`].
+/// Inner payload of a [`CachedSlice`].
 ///
-/// `_live_guard` and `_lease` are declared after `ids` so the heap slice is freed before
-/// its live-byte counter and parent reservation are released, including when an active
-/// reader holds an `Arc` clone past shard eviction.
-pub(crate) struct CachedSlice {
-    ids: Box<[Id]>,
-    _live_guard: LiveBytesGuard,
+/// Field drop order is significant:
+/// 1. `Shared<CachedSliceInner>::drop` deallocates the `ArcInner` box via `Arc::into_inner`
+///    before dropping `CachedSliceInner`.
+/// 2. `ids` frees the `[Id]` heap buffer.
+/// 3. `_lease` releases the entry's parent credit only after both allocations are freed.
+/// 4. `_live_guard` decrements the shard's live byte counter and drops its `LiveCounter`
+///    handle (which, if last, frees the counter's `ArcInner` box before releasing its lease).
+struct CachedSliceInner {
+    ids: SlicePayload,
     _lease: Option<MemoryLease>,
+    _live_guard: LiveBytesGuard,
 }
 
-/// Heap allocation size of `ArcInner<CachedSlice>` (strong/weak atomic counts plus the
-/// `CachedSlice` fields, aligned).
-const ARC_CACHED_SLICE_HEADER: usize = {
-    let raw = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<CachedSlice>();
-    let align = if std::mem::align_of::<CachedSlice>() > std::mem::align_of::<usize>() {
-        std::mem::align_of::<CachedSlice>()
-    } else {
-        std::mem::align_of::<usize>()
-    };
-    (raw + align - 1) & !(align - 1)
-};
+/// A deduplicated value slice stored in [`PathCache`].
+#[derive(Clone)]
+pub(crate) struct CachedSlice(Shared<CachedSliceInner>);
 
-/// Heap allocation size of `ArcInner<AtomicUsize>` (one per shard for live payload tracking).
-const ARC_ATOMIC_BYTES: usize =
-    2 * std::mem::size_of::<usize>() + std::mem::size_of::<AtomicUsize>();
+/// Heap allocation size of `ArcInner<CachedSliceInner>`.
+const ARC_CACHED_SLICE_HEADER: usize = arc_inner_bytes::<CachedSliceInner>();
 
 #[inline]
 const fn arc_cached_slice_bytes(len: usize) -> usize {
@@ -606,13 +744,13 @@ const fn queue_bytes_for_cap(cap: usize) -> usize {
 impl CachedSlice {
     #[inline]
     pub(crate) fn as_slice(&self) -> &[Id] {
-        &self.ids
+        self.0.ids.as_slice()
     }
 }
 
 /// Distinct value nodes produced by path evaluation, avoiding copies on cache hits.
 pub(crate) enum PathValues {
-    Cached(Arc<CachedSlice>),
+    Cached(CachedSlice),
     Owned(Vec<Id>),
 }
 
@@ -639,9 +777,8 @@ impl PathValues {
     }
 }
 
-#[derive(Default)]
 struct PathShardState {
-    map: FxHashMap<PathCacheKey, Arc<CachedSlice>>,
+    map: FxHashMap<PathCacheKey, CachedSlice>,
     order: VecDeque<PathCacheKey>,
     /// Monotonic physical bucket count of `map` (unlike `HashMap::capacity()`, this never
     /// shrinks when SwissTable tombstones accumulate).
@@ -650,15 +787,29 @@ struct PathShardState {
     physical_queue_cap: usize,
     /// Total bytes across all live `CachedSlice`s allocated by this shard, including
     /// evicted slices still held by active readers.
-    live_payload_bytes: Arc<AtomicUsize>,
+    live_payload_bytes: LiveCounter,
     // Declared LAST so `map` and `order` drop before releasing their parent credit.
     container_lease: Option<MemoryLease>,
 }
 
+impl PathShardState {
+    fn new(live_payload_bytes: LiveCounter) -> Self {
+        Self {
+            map: FxHashMap::default(),
+            order: VecDeque::new(),
+            physical_buckets: 0,
+            physical_queue_cap: 0,
+            live_payload_bytes,
+            container_lease: None,
+        }
+    }
+}
+
 type PathShard = RwLock<PathShardState>;
 
-/// Fixed per-shard overhead: the `RwLock<PathShardState>` element plus its `Arc<AtomicUsize>`.
-const SHARD_FIXED_OVERHEAD: usize = std::mem::size_of::<PathShard>() + ARC_ATOMIC_BYTES;
+/// Fixed per-shard overhead: the `RwLock<PathShardState>` element in `shards` plus its
+/// self-leased `LiveCounter` `ArcInner`.
+const SHARD_FIXED_OVERHEAD: usize = std::mem::size_of::<PathShard>() + ARC_LIVE_COUNTER_BYTES;
 
 /// Query-scoped, strictly byte-bounded sharded cache for complex SHACL property-path
 /// suffixes and transitive closures.
@@ -713,7 +864,7 @@ impl PathCache {
         if num_shards == 0 || max_entries == 0 {
             return Self::disabled(parent);
         }
-        let array_bytes = num_shards * SHARD_FIXED_OVERHEAD;
+        let array_bytes = num_shards * std::mem::size_of::<PathShard>();
         let array_lease = match &parent {
             Some(p) => match p.reserve(array_bytes as u64) {
                 Ok(lease) => Some(lease),
@@ -721,10 +872,16 @@ impl PathCache {
             },
             None => None,
         };
-        let shards = (0..num_shards)
-            .map(|_| RwLock::new(PathShardState::default()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let mut shards_vec = Vec::with_capacity(num_shards);
+        for _ in 0..num_shards {
+            let Ok(counter) = LiveCounter::try_new(parent.as_ref()) else {
+                drop(shards_vec);
+                drop(array_lease);
+                return Self::disabled(parent);
+            };
+            shards_vec.push(RwLock::new(PathShardState::new(counter)));
+        }
+        let shards = shards_vec.into_boxed_slice();
         Self {
             cap_bytes,
             shard_byte_budget,
@@ -844,7 +1001,7 @@ impl PathCache {
     }
 
     #[inline]
-    pub(crate) fn get(&self, sub: SubPathId, node: Id) -> Option<Arc<CachedSlice>> {
+    pub(crate) fn get(&self, sub: SubPathId, node: Id) -> Option<CachedSlice> {
         if self.shards.is_empty() {
             return None;
         }
@@ -875,7 +1032,7 @@ impl PathCache {
         let key = (sub, node);
         let mut state = self.shards[self.shard_idx(sub, node)].write().unwrap();
         if let Some(existing) = state.map.get(&key) {
-            return PathValues::Cached(Arc::clone(existing));
+            return PathValues::Cached(existing.clone());
         }
 
         // Compute conservative peak bytes using true monotonic physical container sizes and
@@ -911,7 +1068,7 @@ impl PathCache {
                 .saturating_add(cur_q)
                 .saturating_add(map_grow_peak)
                 .saturating_add(q_grow_peak);
-            let live_payload = state.live_payload_bytes.load(Ordering::Acquire);
+            let live_payload = state.live_payload_bytes.load();
             let total_peak = container_peak
                 .saturating_add(live_payload)
                 .saturating_add(entry_bytes);
@@ -976,18 +1133,16 @@ impl PathCache {
             }
         }
 
-        state
-            .live_payload_bytes
-            .fetch_add(entry_bytes, Ordering::AcqRel);
-        let arc = Arc::new(CachedSlice {
-            ids: vals.into_boxed_slice(),
+        state.live_payload_bytes.add(entry_bytes);
+        let slice = CachedSlice(Shared::new(CachedSliceInner {
+            ids: SlicePayload::from_vec(vals),
+            _lease: entry_lease,
             _live_guard: LiveBytesGuard {
-                counter: Arc::clone(&state.live_payload_bytes),
+                counter: state.live_payload_bytes.clone(),
                 bytes: entry_bytes,
             },
-            _lease: entry_lease,
-        });
-        state.map.insert(key, Arc::clone(&arc));
+        }));
+        state.map.insert(key, slice.clone());
         state.order.push_back(key);
         state.physical_buckets = state
             .physical_buckets
@@ -1012,7 +1167,7 @@ impl PathCache {
             let _ = lease.shrink(lease.bytes() - steady_container);
         }
 
-        PathValues::Cached(arc)
+        PathValues::Cached(slice)
     }
 
     #[cfg(test)]
@@ -1046,7 +1201,7 @@ impl PathCache {
             let state = shard.read().unwrap();
             total += hash_table_bytes::<PathMapEntry>(state.physical_buckets);
             total += queue_bytes_for_cap(state.physical_queue_cap);
-            total += state.live_payload_bytes.load(Ordering::Acquire);
+            total += state.live_payload_bytes.load();
         }
         total
     }
@@ -1258,8 +1413,9 @@ enum ClosureAttempt {
 /// Evaluate a root `ZeroOrMore` (`zero = true`) or `OneOrMore` (`zero = false`) closure.
 ///
 /// Caches each immediate successor's `ZeroOrMore` closure when it fits within
-/// `max_entry_ids`, skips successors already covered in `seen`, and switches to a single
-/// shared root frontier as soon as any successor closure exceeds the per-entry cap so
+/// `max_entry_ids` and is admitted to the cache, skips successors already covered in `seen`,
+/// and switches to a single shared root frontier as soon as any successor closure exceeds
+/// the per-entry cap or is refused cache admission (e.g., under parent memory pressure) so
 /// cycles and converging DAGs never re-traverse already-visited nodes.
 #[allow(clippy::too_many_arguments)]
 fn eval_root_closure(
@@ -1307,7 +1463,7 @@ fn eval_root_closure(
     }
     let mut shared_frontier = Vec::new();
     let max_entry_ids = cache.max_entry_ids();
-    let mut oversized = !cache.is_enabled() || max_entry_ids == 0;
+    let mut use_shared_frontier = !cache.is_enabled() || max_entry_ids == 0;
 
     for &v in step.as_slice() {
         check()?;
@@ -1331,7 +1487,7 @@ fn eval_root_closure(
             }
             continue;
         }
-        if !oversized {
+        if !use_shared_frontier {
             match try_eval_closure_cacheable(
                 arena,
                 cache,
@@ -1343,6 +1499,12 @@ fn eval_root_closure(
                 check,
             )? {
                 ClosureAttempt::Complete(sub_vals) => {
+                    if matches!(sub_vals, PathValues::Owned(_)) {
+                        // Cache admission failed (e.g., parent memory refusal or pinned
+                        // shard bytes): fall back to the shared root frontier for the
+                        // remaining successors so shared tails are not re-traversed.
+                        use_shared_frontier = true;
+                    }
                     for (j, &w) in sub_vals.as_slice().iter().enumerate() {
                         if j.is_multiple_of(256) {
                             check()?;
@@ -1356,7 +1518,7 @@ fn eval_root_closure(
                     visited,
                     remaining_frontier,
                 } => {
-                    oversized = true;
+                    use_shared_frontier = true;
                     for f in remaining_frontier {
                         if f != node && !seen.contains(&f) {
                             shared_frontier.push(f);
@@ -1712,6 +1874,7 @@ mod cache_tests {
     use crate::validate::{Engine, ValidateOptions};
     use crate::vocab::SH_NS;
     use oxrdf::NamedNode;
+    use sparkles_budget::{MemoryDomain, ParentRefused, Scope};
     use sparkles_core::io::{RdfFormat, Source};
     use sparkles_core::store::{Store, StoreOptions};
     use std::collections::BTreeSet;
@@ -2403,23 +2566,61 @@ mod cache_tests {
         assert_eq!(on_vals.len(), 2);
     }
 
+    struct TestLiveBytesScope;
+
+    impl TestLiveBytesScope {
+        fn install() -> (Self, Arc<AtomicUsize>) {
+            let counter = Arc::new(AtomicUsize::new(0));
+            TEST_LIVE_BYTES.with(|cell| {
+                *cell.borrow_mut() = Some(Arc::clone(&counter));
+            });
+            (Self, counter)
+        }
+    }
+
+    impl Drop for TestLiveBytesScope {
+        fn drop(&mut self) {
+            TEST_LIVE_BYTES.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+
     #[test]
     fn fifo_churn_and_held_evicted_slices_never_exceed_budget_or_grow_table() {
-        // Exercise multiple caps including 64-bucket shards across 600+ FIFO insert/evict
-        // cycles, holding evicted Arc<CachedSlice> references across subsequent inserts.
-        for cap in [4096usize, 8192, 16384, 64 * 1024] {
+        // Exercise multiple caps including a 64-bucket shard cap across 700 FIFO insert/evict
+        // cycles per tested shard, holding evicted CachedSlice references across subsequent
+        // inserts and past cache teardown.
+        let mut saw_64_bucket_churn = false;
+        for cap in [4096usize, 8192, 16384, 64 * 1024, 192 * 1024] {
             let (parent, live, peak) = bounded_parent(cap as u64);
             let mut held_evicted: Vec<PathValues> = Vec::new();
+            let mut held_shards = FxHashSet::default();
             {
                 let cache = PathCache::with_cap_bytes(cap, Some(parent));
                 assert!(cache.is_enabled());
                 let sub = SubPathId(0);
-                for i in 0..700u64 {
-                    let key_id = Id(i + 1);
-                    let vals = vec![Id(i + 1000), Id(i + 2000), Id(i + 3000)];
+                // Generate 700 keys targeting shard 0 so even 32-shard caps (such as the
+                // 64-bucket shard case) hammer one shard through 700 FIFO cycles.
+                let mut shard0_keys = Vec::with_capacity(700);
+                let mut candidate = 1u64;
+                while shard0_keys.len() < 700 {
+                    let key_id = Id(candidate);
+                    if cache.shard_idx(sub, key_id) == 0 {
+                        shard0_keys.push(key_id);
+                    }
+                    candidate += 1;
+                }
+                for (i, &key_id) in shard0_keys.iter().enumerate() {
+                    let vals = vec![
+                        Id(key_id.0 + 1000),
+                        Id(key_id.0 + 2000),
+                        Id(key_id.0 + 3000),
+                    ];
                     let res = cache.insert(sub, key_id, vals);
                     // Hold several early slices past their eventual FIFO eviction.
                     if i < 4 && matches!(res, PathValues::Cached(_)) {
+                        held_shards.insert(cache.shard_idx(sub, key_id));
                         held_evicted.push(res);
                     }
                     assert!(
@@ -2439,19 +2640,29 @@ mod cache_tests {
                         peak.load(Ordering::Relaxed)
                     );
                 }
+                if cache.max_buckets_per_shard() == 64 {
+                    assert_eq!(
+                        cache.max_physical_buckets(),
+                        64,
+                        "cap {cap}: expected 64-bucket shard to actually reach 64 buckets during churn"
+                    );
+                    saw_64_bucket_churn = true;
+                }
                 assert!(
                     cache.evictions() > 100,
                     "cap {cap}: expected heavy FIFO churn evictions, got {}",
                     cache.evictions()
                 );
-                // While held_evicted slices remain alive, their bytes are still charged.
+                // While held_evicted slices remain alive, both their slice allocations and
+                // their owning shard's LiveCounter Arc stay charged until dropped.
                 if !held_evicted.is_empty() {
-                    let expected_held = held_evicted.len() * arc_cached_slice_bytes(3);
+                    let expected_held = held_evicted.len() * arc_cached_slice_bytes(3)
+                        + held_shards.len() * ARC_LIVE_COUNTER_BYTES;
                     drop(cache);
                     assert_eq!(
                         live.load(Ordering::Relaxed) as usize,
                         expected_held,
-                        "cap {cap}: evicted slices held by readers must remain charged until dropped"
+                        "cap {cap}: evicted slices and live counters held by readers must remain charged until dropped"
                     );
                 }
             }
@@ -2462,6 +2673,192 @@ mod cache_tests {
                 "cap {cap}: all parent reservations must release when cache and readers drop"
             );
         }
+        assert!(
+            saw_64_bucket_churn,
+            "expected test suite to exercise a 64-bucket FIFO churn case"
+        );
+    }
+
+    #[test]
+    fn cache_release_callback_sees_freed_allocations_and_counter_lifetime_past_teardown() {
+        let (_scope, tracked_live) = TestLiveBytesScope::install();
+        let cap = 4096u64;
+        let reserved = Arc::new(AtomicU64::new(0));
+        let release_calls = Arc::new(AtomicUsize::new(0));
+        let release_order_violations = Arc::new(AtomicUsize::new(0));
+        let domain = MemoryDomain::new();
+
+        let r_res = Arc::clone(&reserved);
+        let r_rel = Arc::clone(&reserved);
+        let live_cb = Arc::clone(&tracked_live);
+        let calls_cb = Arc::clone(&release_calls);
+        let viol_cb = Arc::clone(&release_order_violations);
+        let parent = domain.parent(
+            move |bytes| {
+                let mut cur = r_res.load(Ordering::Acquire);
+                loop {
+                    let next = cur.checked_add(bytes).ok_or(ParentRefused::Overflow)?;
+                    if next > cap {
+                        return Err(ParentRefused::Limit {
+                            limit: cap,
+                            requested: bytes,
+                            scope: Scope::Work,
+                        });
+                    }
+                    match r_res.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(actual) => cur = actual,
+                    }
+                }
+            },
+            move |bytes| {
+                calls_cb.fetch_add(1, Ordering::Relaxed);
+                let after_reserved = r_rel.fetch_sub(bytes, Ordering::AcqRel) - bytes;
+                let cur_live = live_cb.load(Ordering::Acquire) as u64;
+                if cur_live > after_reserved {
+                    viol_cb.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        );
+
+        let cache = PathCache::with_cap_bytes(cap as usize, Some(parent));
+        assert!(cache.is_enabled());
+        assert_eq!(cache.shards.len(), 1);
+        let sub = SubPathId(0);
+
+        let mut held_evicted = Vec::new();
+        for i in 0..80u64 {
+            let res = cache.insert(sub, Id(i + 1), vec![Id(i + 10), Id(i + 20), Id(i + 30)]);
+            if held_evicted.len() < 2 && matches!(res, PathValues::Cached(_)) {
+                held_evicted.push(res);
+            }
+        }
+        assert_eq!(held_evicted.len(), 2);
+        assert!(cache.evictions() > 10);
+
+        // Tear down the cache while both evicted readers are still alive.
+        drop(cache);
+        let expected_after_teardown = 2 * arc_cached_slice_bytes(3) + ARC_LIVE_COUNTER_BYTES;
+        assert_eq!(
+            tracked_live.load(Ordering::Acquire),
+            expected_after_teardown,
+            "held evicted slices and their shard LiveCounter Arc must stay live after cache teardown"
+        );
+        assert_eq!(
+            reserved.load(Ordering::Acquire) as usize,
+            expected_after_teardown,
+            "parent credit must still cover both evicted slices and their LiveCounter Arc"
+        );
+
+        // Dropping the first held slice frees its ArcInner + Box<[Id]> before releasing its
+        // entry lease, while the second slice keeps the LiveCounter Arc reserved.
+        drop(held_evicted.pop());
+        let expected_after_one = arc_cached_slice_bytes(3) + ARC_LIVE_COUNTER_BYTES;
+        assert_eq!(tracked_live.load(Ordering::Acquire), expected_after_one);
+        assert_eq!(
+            reserved.load(Ordering::Acquire) as usize,
+            expected_after_one
+        );
+
+        // Dropping the last held slice frees its ArcInner + Box<[Id]>, releases its entry
+        // lease, then frees the LiveCounter ArcInner before releasing the counter lease.
+        drop(held_evicted.pop());
+        assert_eq!(tracked_live.load(Ordering::Acquire), 0);
+        assert_eq!(reserved.load(Ordering::Acquire), 0);
+        assert!(release_calls.load(Ordering::Acquire) > 10);
+        assert_eq!(
+            release_order_violations.load(Ordering::Acquire),
+            0,
+            "every release callback must observe live_bytes <= remaining reserved_bytes"
+        );
+    }
+
+    #[test]
+    fn root_closure_parent_refusal_switches_to_shared_frontier_with_linear_reads() {
+        // Converging DAG: root -> s0..s15 -> t0 -> t1 -> ... -> t39 (57 nodes total, 40-node
+        // shared tail). The 41-node closure of each s_i fits well below max_entry_ids, so
+        // admission fails ONLY because the parent refuses entry reservations.
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..16 {
+            writeln!(ttl, "ex:root ex:p ex:s{i} .").unwrap();
+            writeln!(ttl, "ex:s{i} ex:p ex:t0 .").unwrap();
+        }
+        for i in 0..39 {
+            writeln!(ttl, "ex:t{i} ex:p ex:t{} .", i + 1).unwrap();
+        }
+        let store = load_ttl(&ttl);
+        let shapes = Shapes::default();
+        let (dg, _) = DataGraph::new(store.snapshot(), None, &[], &[], &shapes).unwrap();
+        let p = CPath::Pred(resolve_id(&dg, "http://ex.org/p"));
+        let zom = CPath::ZeroOrMore(Box::new(p.clone()));
+        let oom = CPath::OneOrMore(Box::new(p));
+        let mut arena = PathArena::default();
+        let zom_id = arena.lower_checked(&zom, &|| Ok(())).unwrap();
+        let oom_id = arena.lower_checked(&oom, &|| Ok(())).unwrap();
+
+        // Allow cache construction (shard array + shard counters), then refuse all further
+        // entry/container reservations.
+        let domain = MemoryDomain::new();
+        let live = Arc::new(AtomicU64::new(0));
+        let refuse_entries = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let l_res = Arc::clone(&live);
+        let l_rel = Arc::clone(&live);
+        let flag = Arc::clone(&refuse_entries);
+        let ref_cnt = Arc::clone(&refusals);
+        let parent = domain.parent(
+            move |bytes| {
+                if flag.load(Ordering::Acquire) {
+                    ref_cnt.fetch_add(1, Ordering::Relaxed);
+                    return Err(ParentRefused::Limit {
+                        limit: 0,
+                        requested: bytes,
+                        scope: Scope::Work,
+                    });
+                }
+                l_res.fetch_add(bytes, Ordering::AcqRel);
+                Ok(())
+            },
+            move |bytes| {
+                l_rel.fetch_sub(bytes, Ordering::AcqRel);
+            },
+        );
+
+        let cache = PathCache::with_cap_bytes(16 * 1024, Some(parent));
+        assert!(cache.is_enabled());
+        assert!(
+            cache.max_entry_ids() >= 60,
+            "expected max_entry_ids >= 60 so 41-node closures are below per-entry cap, got {}",
+            cache.max_entry_ids()
+        );
+        refuse_entries.store(true, Ordering::Release);
+
+        let root = resolve_id(&dg, "http://ex.org/root");
+        for (path, sub) in [(&zom, zom_id), (&oom, oom_id)] {
+            take_pred_step_reads();
+            let got = eval_subpath_checked(&arena, &cache, sub, &dg, root, &|| Ok(())).unwrap();
+            let reads = take_pred_step_reads();
+            let exp = as_set(&path.eval(&dg, root).unwrap());
+            assert_eq!(as_set(got.as_slice()), exp);
+            // 57 total nodes: root (1) + s0..s15 (16) + t0..t39 (40).
+            // Without switching to the shared frontier on parent refusal, 16 successors
+            // re-traverse the 40-node tail (657 reads).
+            assert!(
+                reads <= 60,
+                "parent refusal overshot linear edge reads: {reads} reads for 57 nodes"
+            );
+        }
+        assert!(
+            refusals.load(Ordering::Relaxed) >= 2,
+            "expected parent to refuse cache entry admission"
+        );
+        drop(cache);
+        assert_eq!(live.load(Ordering::Acquire), 0);
     }
 
     #[test]
