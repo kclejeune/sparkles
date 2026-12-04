@@ -1767,8 +1767,8 @@ pub(crate) fn build_atom(
     };
 
     let order = perm.order();
-    let mut prefix = Vec::new();
-    let mut cols = [AtomCol::GraphFilter; 4];
+    let mut resolved = [None; 4];
+    let mut prefix_len = 0usize;
     for (kc, &comp) in order.iter().enumerate() {
         let slot = if comp == G {
             if let Some(gid) = gspo_gid {
@@ -1782,12 +1782,21 @@ pub(crate) fn build_atom(
         } else {
             slots[comp]
         };
+        if matches!(slot, Some(AtomSlot::Const(_))) {
+            if kc != prefix_len {
+                // A constant appeared after a variable column — invalid permutation.
+                return None;
+            }
+            prefix_len += 1;
+        }
+        resolved[kc] = slot;
+    }
+
+    let mut prefix = Vec::with_capacity(prefix_len);
+    let mut cols = [AtomCol::GraphFilter; 4];
+    for (kc, slot) in resolved.into_iter().enumerate() {
         match slot {
             Some(AtomSlot::Const(id)) => {
-                if kc != prefix.len() {
-                    // A constant appeared after a variable column — invalid permutation.
-                    return None;
-                }
                 prefix.push(id);
                 cols[kc] = AtomCol::Const(id);
             }
@@ -1795,7 +1804,7 @@ pub(crate) fn build_atom(
                 cols[kc] = AtomCol::Var(depth_of(v)?);
             }
             None => {
-                debug_assert_eq!(comp, G);
+                debug_assert_eq!(order[kc], G);
                 cols[kc] = AtomCol::GraphFilter;
             }
         }
@@ -3090,13 +3099,17 @@ mod tests {
         );
     }
 
-    /// Regression for P1 #2 & P3: DPccp admits CSG lists, complement-pair buckets, and
-    /// joined plan-state growth against planner reservations, targeting each phase
-    /// explicitly and returning all credit to baseline on refusal.
+    /// Regression for P1 #2 & P3: DPccp admits CSG lists, complement-pair buckets,
+    /// current-union alternatives, finalized entry/distinct arrays, and finalized subset
+    /// tables against planner reservations, targeting each distinct growth site explicitly
+    /// and returning all credit to baseline on refusal.
     #[test]
     fn dpccp_budget_refusals_at_pair_and_state_growth() {
         use crate::access::{GraphAccess, Preparation};
-        use crate::sparql::joinorder::{DPCCP_CSG_PHASE, DPCCP_PAIRS_PHASE, DPCCP_STATE_PHASE};
+        use crate::sparql::joinorder::{
+            DPCCP_CSG_PHASE, DPCCP_CUR_PHASE, DPCCP_PAIRS_PHASE, DPCCP_STATE_PHASE,
+            DPCCP_TABLE_PHASE,
+        };
         use crate::task::Control;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -3123,11 +3136,22 @@ mod tests {
         }
         query.push_str("BIND(?x0 AS ?first) } }");
 
-        // Exercise refusal on CSG growth (`DPCCP_CSG_PHASE`), complement-pair bucket growth
-        // (`DPCCP_PAIRS_PHASE`), and bottom-up joined-state growth (`DPCCP_STATE_PHASE`),
-        // exhausting remaining room on the 3rd event (strictly inside bucket/state growth,
-        // past initial header allocation).
-        for phase in [DPCCP_CSG_PHASE, DPCCP_PAIRS_PHASE, DPCCP_STATE_PHASE] {
+        // Each phase is emitted EXCLUSIVELY at its corresponding growth site (never on
+        // zero-byte setup or unrelated headers):
+        // - `DPCCP_CSG_PHASE` @ hit 3: 4th `csgs` reallocation.
+        // - `DPCCP_PAIRS_PHASE` @ hit 20: strictly past all 19 initial size-bucket
+        //   allocations (`sz in 2..=20`), guaranteeing an existing pair bucket doubles.
+        // - `DPCCP_CUR_PHASE` @ hit 2: `cur_map` / `Vec<Best>` growth.
+        // - `DPCCP_STATE_PHASE` @ hit 1: 2nd finalized `ents`/`dval`/`ddom` reallocation
+        //   beyond `DpCcp::prepare`'s initial capacity.
+        // - `DPCCP_TABLE_PHASE` @ hit 4: finalized subset `ids` / `table` map growth.
+        for (phase, trigger_hit) in [
+            (DPCCP_CSG_PHASE, 3usize),
+            (DPCCP_PAIRS_PHASE, 20),
+            (DPCCP_CUR_PHASE, 2),
+            (DPCCP_STATE_PHASE, 1),
+            (DPCCP_TABLE_PHASE, 4),
+        ] {
             let cancelled = Arc::new(AtomicBool::new(false));
             let hits = Arc::new(AtomicUsize::new(0));
             let account = Arc::new(parking_lot::Mutex::new(
@@ -3137,7 +3161,7 @@ mod tests {
             control.progress = crate::task::Progress::new({
                 let (hits, account) = (hits.clone(), account.clone());
                 move |_, name| {
-                    if name == phase && hits.fetch_add(1, Ordering::Relaxed) == 2 {
+                    if name == phase && hits.fetch_add(1, Ordering::Relaxed) == trigger_hit {
                         let mut guard = account.lock();
                         if let Some((prep, filler)) = guard.as_mut() {
                             *filler = Some(prep.reserve(prep.room()).unwrap());
@@ -3161,8 +3185,8 @@ mod tests {
             );
             drop(account.lock().take());
             assert!(
-                hits.load(Ordering::Relaxed) >= 3,
-                "{phase}: expected growth admissions past initial header, got {}",
+                hits.load(Ordering::Relaxed) > trigger_hit,
+                "{phase}: expected growth hit > {trigger_hit}, got {}",
                 hits.load(Ordering::Relaxed)
             );
             assert!(
@@ -3423,16 +3447,22 @@ mod tests {
             assert!(bin_limit <= 8 << 20, "binary explain never succeeded");
         }
 
-        // With `max_memory_bytes = bin_limit`, enabling multiway_join must refuse cleanly
-        // inside cyclic collapse admission before cloning the 3 * 12 KiB owned graph sets.
+        // With `max_memory_bytes = bin_limit + 8 KiB`, all pre-clone metadata passes (proving
+        // `ScanSpec.graph` was borrowed during inspection), and the exact pre-clone
+        // `graph_clone_bytes` admission (~36 KiB) refuses with ZERO graph sets cloned.
+        use crate::sparql::joinorder::{MULTIWAY_GRAPH_CLONE_REFUSALS, MULTIWAY_GRAPH_CLONES};
+        MULTIWAY_GRAPH_CLONE_REFUSALS.with(|n| n.set(0));
+        MULTIWAY_GRAPH_CLONES.with(|n| n.set(0));
         crate::sparql::joinorder::FORCE_MULTIWAY_JOIN.with(|f| f.set(true));
         let tight_mw_opts = crate::sparql::QueryOptions {
             optimizations: Some(crate::sparql::Optimizations::ALL),
-            max_memory_bytes: Some(bin_limit),
+            max_memory_bytes: Some(bin_limit + 8 * 1024),
             no_cache: true,
             ..Default::default()
         };
         let mw_refused = crate::sparql::explain(snap.clone(), &query, &tight_mw_opts);
+        let refusals = MULTIWAY_GRAPH_CLONE_REFUSALS.with(|n| n.get());
+        let clones_on_refusal = MULTIWAY_GRAPH_CLONES.with(|n| n.get());
         assert!(
             matches!(
                 mw_refused,
@@ -3444,9 +3474,19 @@ mod tests {
             "expected Memory BudgetExceeded when cloning large FROM graph sets in cyclic collapse (bin_limit={bin_limit}), got {:?}",
             mw_refused.err()
         );
+        assert_eq!(
+            refusals, 1,
+            "refusal must occur at the pre-clone GraphFilter::Set admission boundary"
+        );
+        assert_eq!(
+            clones_on_refusal, 0,
+            "zero owned GraphFilter::Set clones may run when pre-clone admission refuses"
+        );
 
-        // With generous budget, the same large-FROM cyclic query plans MultiwayJoin and
-        // produces the exact triangle match.
+        // With generous budget, the same large-FROM cyclic query plans MultiwayJoin, clones
+        // the 3 graph sets after admission, and produces the exact triangle match.
+        MULTIWAY_GRAPH_CLONE_REFUSALS.with(|n| n.set(0));
+        MULTIWAY_GRAPH_CLONES.with(|n| n.set(0));
         let generous_opts = crate::sparql::QueryOptions {
             optimizations: Some(crate::sparql::Optimizations::ALL),
             max_memory_bytes: Some(bin_limit + (2 << 20)),
@@ -3455,8 +3495,85 @@ mod tests {
         };
         let res = crate::sparql::query(snap, &query, &generous_opts).unwrap();
         crate::sparql::joinorder::FORCE_MULTIWAY_JOIN.with(|f| f.set(false));
+        assert_eq!(MULTIWAY_GRAPH_CLONE_REFUSALS.with(|n| n.get()), 0);
+        assert_eq!(MULTIWAY_GRAPH_CLONES.with(|n| n.get()), 3);
         assert!(has_op(res.plan(), "MultiwayJoin"));
         assert_eq!(res.test_application_rows().len(), 1);
+    }
+
+    /// Regression for r3 P1: `build_atom` allocates exact-capacity `prefix` vectors
+    /// (zero spare slots on 0-, 1-, 2-, and 3-constant prefixes).
+    #[test]
+    fn build_atom_prefix_has_exact_capacity() {
+        let vars = vec![0, 1, 2];
+        let cases: &[([Option<AtomSlot>; 4], GraphFilter, usize)] = &[
+            // 0 constants (S, P, O all vars)
+            (
+                [
+                    Some(AtomSlot::Var(0)),
+                    Some(AtomSlot::Var(1)),
+                    Some(AtomSlot::Var(2)),
+                    None,
+                ],
+                GraphFilter::Default,
+                0,
+            ),
+            // 1 constant (P const)
+            (
+                [
+                    Some(AtomSlot::Var(0)),
+                    Some(AtomSlot::Const(10)),
+                    Some(AtomSlot::Var(1)),
+                    None,
+                ],
+                GraphFilter::Default,
+                1,
+            ),
+            // 2 constants (P, O const)
+            (
+                [
+                    Some(AtomSlot::Var(0)),
+                    Some(AtomSlot::Const(10)),
+                    Some(AtomSlot::Const(20)),
+                    None,
+                ],
+                GraphFilter::Default,
+                2,
+            ),
+            // 3 constants (S, P, O const — 3-slot prefix)
+            (
+                [
+                    Some(AtomSlot::Const(10)),
+                    Some(AtomSlot::Const(20)),
+                    Some(AtomSlot::Const(30)),
+                    None,
+                ],
+                GraphFilter::Default,
+                3,
+            ),
+            // Fixed named graph on GSPO (1-slot prefix `[G]`)
+            (
+                [
+                    Some(AtomSlot::Var(0)),
+                    Some(AtomSlot::Var(1)),
+                    Some(AtomSlot::Var(2)),
+                    Some(AtomSlot::Const(99)),
+                ],
+                GraphFilter::One(99),
+                1,
+            ),
+        ];
+        for (slots, gf, expected_len) in cases {
+            let ma = build_atom(*slots, gf.clone(), &vars, None).unwrap();
+            assert_eq!(ma.prefix.len(), *expected_len);
+            assert_eq!(
+                ma.prefix.capacity(),
+                ma.prefix.len(),
+                "prefix must carry zero spare capacity (len={}, cap={})",
+                ma.prefix.len(),
+                ma.prefix.capacity()
+            );
+        }
     }
 
     /// Rewrite one compacted permutation on disk with a custom supported `seg_rows` width
