@@ -3520,6 +3520,10 @@ enum State {
         table: Table,
         at: usize,
     },
+    SharedValues {
+        table: Arc<Table>,
+        at: usize,
+    },
     GraphNames {
         names: Arc<super::plan::PreparedGraphNames>,
         at: usize,
@@ -3864,6 +3868,7 @@ fn supported(kind: &Kind) -> bool {
         kind,
         Kind::Scan(_)
             | Kind::Values(_)
+            | Kind::SharedValues(_)
             | Kind::GraphNames(_)
             | Kind::GraphBranches(_)
             | Kind::Empty
@@ -4076,6 +4081,7 @@ fn output_order(
         Kind::Sort(vars) if node.children.len() == 1 => vars.clone(),
         Kind::Scan(spec) | Kind::RangeScan(spec, _) => spec.cols.iter().map(|&(_, v)| v).collect(),
         Kind::Values(table) => table.sorted.clone(),
+        Kind::SharedValues(table) => table.sorted.clone(),
         // Pairs come in subject order and each subject's predicates in order.
         Kind::PatternScan(_) | Kind::MultiwayJoin(_) => node.sorted.clone(),
         Kind::Path { .. } if walk::eligible(node) => walk::order(node),
@@ -4734,6 +4740,10 @@ impl Operator {
                     };
                     State::Values { table, at: 0 }
                 }
+                Kind::SharedValues(table) => State::SharedValues {
+                    table: Arc::clone(table),
+                    at: 0,
+                },
                 Kind::GraphNames(names) => State::GraphNames {
                     names: names.clone(),
                     at: 0,
@@ -5563,6 +5573,14 @@ impl Operator {
                 }
                 State::Empty => None,
                 State::Values { table, at } => {
+                    let b = copy_rows(ctx, table, *at, cap)?;
+                    if let Some(b) = &b {
+                        *at += b.table.len;
+                    }
+                    self.done = *at == table.len;
+                    b
+                }
+                State::SharedValues { table, at } => {
                     let b = copy_rows(ctx, table, *at, cap)?;
                     if let Some(b) = &b {
                         *at += b.table.len;
@@ -11517,5 +11535,106 @@ mod retained_variable_tests {
             drop(ctx);
             assert_eq!(pool.granted(), 0);
         }
+    }
+
+    #[test]
+    fn cursor_union_limit_shares_shared_values_arc_without_per_branch_clones() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let snap = store.snapshot();
+        let ctx = Ctx::new(snap);
+        let v_this = ctx.var("this");
+        let n_rows = 4_096usize;
+        let col: Vec<Id> = (0..n_rows as i64)
+            .map(|i| Id::from_i64(i).unwrap())
+            .collect();
+        let input = Arc::new(Table {
+            vars: vec![v_this],
+            cols: vec![col],
+            len: n_rows,
+            sorted: vec![v_this],
+        });
+
+        let n_branches = 64usize;
+        let branches: Vec<String> = (0..n_branches)
+            .map(|b| format!("{{ BIND({b} AS ?tag) }}"))
+            .collect();
+        let sparql = format!(
+            "SELECT ?this ?tag WHERE {{ {} }} LIMIT 1",
+            branches.join(" UNION ")
+        );
+        let parsed = super::super::parse_query(&sparql, None, &[]).unwrap();
+        let spargebra::Query::Select { pattern, .. } = parsed else {
+            panic!("expected SELECT");
+        };
+
+        let node = {
+            let mut planner = super::super::plan::Planner::new(&ctx);
+            planner
+                .plan_with_input_table(
+                    &pattern,
+                    &super::super::plan::ActiveGraph::Default,
+                    Arc::clone(&input),
+                )
+                .unwrap()
+        };
+
+        let shared_ctx = ctx.into_shared();
+        let mut root = Operator::build_for_internal(
+            &shared_ctx,
+            node.clone(),
+            FallbackPolicy::AllowMaterialization,
+            true,
+            false,
+        )
+        .unwrap();
+
+        fn count_shared_values(op: &Operator, expected: &Arc<Table>) -> (usize, usize) {
+            let mut shared_hits = 0usize;
+            let mut owned_hits = 0usize;
+            match &op.state {
+                State::SharedValues { table, .. } => {
+                    assert!(
+                        Arc::ptr_eq(table, expected),
+                        "SharedValues cursor state must share the caller Arc<Table>"
+                    );
+                    shared_hits += 1;
+                }
+                State::Values { .. } => owned_hits += 1,
+                _ => {}
+            }
+            for child in &op.children {
+                let (s, o) = count_shared_values(child, expected);
+                shared_hits += s;
+                owned_hits += o;
+            }
+            (shared_hits, owned_hits)
+        }
+
+        let (shared_leaves, owned_leaves) = count_shared_values(&root, &input);
+        assert_eq!(shared_leaves, n_branches);
+        assert_eq!(owned_leaves, 0);
+
+        let batch = root
+            .next(&shared_ctx, &CursorOptions::default(), 1)
+            .unwrap()
+            .expect("LIMIT 1 UNION should yield 1 row");
+        assert_eq!(batch.table.len, 1);
+        assert!(
+            root.next(&shared_ctx, &CursorOptions::default(), 1)
+                .unwrap()
+                .is_none(),
+            "LIMIT 1 must stop after 1 row"
+        );
+        // Pulling 1 row must not copy the 64 * 32 KiB = 2 MiB input payload across branches.
+        let one_copy_bytes = (n_rows * std::mem::size_of::<Id>()) as u64;
+        assert!(
+            shared_ctx.mem_peak() < one_copy_bytes.saturating_mul(2),
+            "peak cursor memory {} unexpectedly scaled with UNION branch count",
+            shared_ctx.mem_peak()
+        );
+        drop(batch);
+        drop(root);
+        drop(node);
+        assert_eq!(Arc::strong_count(&input), 1);
     }
 }

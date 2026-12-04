@@ -386,6 +386,7 @@ fn first_rows_fit(
                     && matches!(stats.graphs.as_slice(), [(g, n)] if *n == stats.quads && scan.graph.accepts(*g))
             }
             Kind::Values(table) => table.len() <= 1,
+            Kind::SharedValues(table) => table.len() <= 1,
             Kind::Project(_) | Kind::Filter(_) | Kind::Sort(_) if node.children.len() == 1 => {
                 unique(ctx, &node.children[0], key, left)
             }
@@ -399,6 +400,7 @@ fn first_rows_fit(
     let fanout = rows.min(key_fanout(ctx, scan, key).unwrap_or(u64::MAX));
     let input = match &drive.kind {
         Kind::Values(table) => (table.len() as u64).min(batch_rows.max(1) as u64),
+        Kind::SharedValues(table) => (table.len() as u64).min(batch_rows.max(1) as u64),
         _ => batch_rows.max(1) as u64,
     };
     let multiplicity = if unique(ctx, drive, key, &mut 64) {

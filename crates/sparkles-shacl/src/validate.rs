@@ -1,6 +1,7 @@
 //! The validation engine (SHACL §3–4).
 
 use crate::data::DataGraph;
+use crate::memo::{CachedConform, ConformsMemo, ShapeStratification};
 use crate::nodeeval::Scope;
 use crate::path::{CPath, PropertyPath};
 use crate::report::{ValidationReport, ValidationResult};
@@ -122,7 +123,7 @@ impl ValidationControls {
         }
     }
 
-    fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         self.deadline.is_some() || self.cancel.is_some() || self.cancellation.is_some()
     }
 
@@ -181,6 +182,9 @@ fn validate_impl(
     )?;
     let mut engine = Engine::new_checked(shapes, &data, ids, opts, controls)?;
     engine.query_limits = query.cloned();
+    if let Some(q) = query {
+        engine.conforms_memo.tighten_budget(q.max_memory_bytes);
+    }
     engine.report_bytes = max_report_bytes.map(sparkles_core::validation::ReportBytes::new);
     engine.check_limits()?;
     engine.run(None)
@@ -381,7 +385,7 @@ pub(crate) struct Out {
 }
 
 impl Out {
-    fn collect() -> Out {
+    pub(crate) fn collect() -> Out {
         Out {
             collect: true,
             results: Vec::new(),
@@ -405,6 +409,8 @@ impl Out {
 #[derive(Default)]
 pub(crate) struct Cx {
     stack: Vec<(ShapeId, Id)>,
+    /// peak `stack.len()` reached during the current `conforms` evaluation
+    peak_stack_len: usize,
     /// nesting of node expression evaluations
     pub depth: usize,
     /// units of work of the top-level evaluation in progress, counted against the budget
@@ -413,18 +419,40 @@ pub(crate) struct Cx {
     pub expr_seen: u64,
 }
 
+impl Cx {
+    #[inline]
+    pub(crate) fn push_frame(&mut self, si: ShapeId, f: Id) {
+        self.stack.push((si, f));
+        self.note_peak_depth(self.stack.len());
+    }
+
+    #[inline]
+    pub(crate) fn pop_frame(&mut self) {
+        self.stack.pop();
+    }
+
+    #[inline]
+    fn note_peak_depth(&mut self, depth: usize) {
+        if depth > self.peak_stack_len {
+            self.peak_stack_len = depth;
+        }
+    }
+}
+
 pub(crate) struct Engine<'a> {
     pub shapes: &'a Shapes,
     pub data: &'a DataGraph,
     /// store id of each term of the shapes' term table
     pub ids: Vec<Id>,
-    paths: Vec<Option<CPath>>,
+    pub(crate) paths: Vec<Option<CPath>>,
     /// the compiled path of each `shnex:pathValues` expression
     pub expr_paths: Vec<Option<CPath>>,
-    parallel: bool,
-    pool: Option<Arc<rayon::ThreadPool>>,
+    strat: ShapeStratification,
+    conforms_memo: ConformsMemo,
+    pub(crate) parallel: bool,
+    pub(crate) pool: Option<Arc<rayon::ThreadPool>>,
     pub controls: ValidationControls,
-    max_results: Option<usize>,
+    pub(crate) max_results: Option<usize>,
     /// the most nodes one node expression evaluation may work through
     pub max_expr_nodes: u64,
     /// the memory budget of each query ([`ValidateOptions::query_memory`])
@@ -512,6 +540,8 @@ impl<'a> Engine<'a> {
                 s.path.as_ref().map(&mut compile).transpose()
             })
             .collect::<sparkles_core::Result<Vec<_>>>()?;
+        let strat = ShapeStratification::build(shapes, &check)?;
+        let conforms_memo = ConformsMemo::new(opts.query_memory);
         check()?;
         Ok(Engine {
             shapes,
@@ -519,6 +549,8 @@ impl<'a> Engine<'a> {
             ids,
             paths,
             expr_paths,
+            strat,
+            conforms_memo,
             parallel: opts.parallel,
             pool: opts.pool.clone(),
             controls,
@@ -539,6 +571,12 @@ impl<'a> Engine<'a> {
 
     pub(crate) fn check_data_scan(&self) -> sparkles_core::Result<()> {
         self.controls.check()
+    }
+
+    /// Whether a result-count or report-byte cap is active (which requires exact scalar
+    /// focus and constraint evaluation order to preserve error precedence).
+    pub(crate) fn has_result_cap(&self) -> bool {
+        self.max_results.is_some() || self.report_bytes.is_some()
     }
 
     /// Admit a report entry or a nested detail before retaining it.
@@ -567,6 +605,16 @@ impl<'a> Engine<'a> {
             Some(t) => Ok(t),
             None => bail!("cannot decode id {id:?}"),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_all_for_test(&self) -> Result<ValidationReport> {
+        self.run(None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memo_hits(&self) -> usize {
+        self.conforms_memo.hits()
     }
 
     fn run(&self, only: Option<Id>) -> Result<ValidationReport> {
@@ -623,34 +671,303 @@ impl<'a> Engine<'a> {
                 }
             };
             run.focus = focus.len();
-            let chunk = |nodes: &[Id]| -> Result<Vec<ValidationResult>> {
-                let mut out = Out::collect();
-                let mut cx = Cx::default();
-                for (i, &f) in nodes.iter().enumerate() {
-                    if i % 256 == 0 {
-                        self.check_limits()?;
-                    }
-                    self.validate_focus(si, f, &mut out, &mut cx)?;
-                }
-                Ok(out.results)
-            };
-            if self.parallel && focus.len() >= 512 {
-                let run_par = || -> Vec<Result<Vec<ValidationResult>>> {
-                    focus.par_chunks(256).map(chunk).collect()
-                };
-                let parts = match &self.pool {
-                    Some(pool) => pool.install(run_par),
-                    None => run_par(),
-                };
-                for p in parts {
-                    run.results.extend(p?);
-                }
+            if !self.has_result_cap()
+                && (focus.len() >= crate::sweep::SWEEP_MIN_FOCUS
+                    || (focus.len() >= 2 && self.shape_has_batchable_sparql(si)?))
+            {
+                let mut sorted_focus = focus;
+                sorted_focus.sort_unstable();
+                sorted_focus.dedup();
+                self.validate_shape_batch(si, &sorted_focus, &[], &mut run.results)?;
+                self.check_limits()?;
             } else {
-                run.results = chunk(&focus)?;
+                run.results = self.run_focus_slice(si, &focus, None, &[])?;
             }
             runs.push(run);
         }
         Ok(runs)
+    }
+
+    fn run_focus_slice(
+        &self,
+        si: ShapeId,
+        focus: &[Id],
+        only_constraints: Option<&[usize]>,
+        stack_frames: &[ShapeId],
+    ) -> Result<Vec<ValidationResult>> {
+        let chunk = |nodes: &[Id]| -> Result<Vec<ValidationResult>> {
+            let mut out = Out::collect();
+            let mut cx = Cx::default();
+            for (i, &f) in nodes.iter().enumerate() {
+                if i % 256 == 0 {
+                    self.check_limits()?;
+                }
+                for &frame in stack_frames {
+                    cx.push_frame(frame, f);
+                }
+                let r = match only_constraints {
+                    None => self.validate_focus(si, f, &mut out, &mut cx),
+                    Some(indices) => self.validate_focus_subset(si, f, indices, &mut out, &mut cx),
+                };
+                for _ in 0..stack_frames.len() {
+                    cx.pop_frame();
+                }
+                r?;
+            }
+            Ok(out.results)
+        };
+        if self.parallel && focus.len() >= 512 {
+            let run_par = || -> Vec<Result<Vec<ValidationResult>>> {
+                focus.par_chunks(256).map(chunk).collect()
+            };
+            let parts = match &self.pool {
+                Some(pool) => pool.install(run_par),
+                None => run_par(),
+            };
+            let mut results = Vec::new();
+            for p in parts {
+                results.extend(p?);
+            }
+            Ok(results)
+        } else {
+            chunk(focus)
+        }
+    }
+
+    fn validate_focus_subset(
+        &self,
+        si: ShapeId,
+        focus: Id,
+        indices: &[usize],
+        out: &mut Out,
+        cx: &mut Cx,
+    ) -> Result<()> {
+        let shape = &self.shapes.shapes[si];
+        if self.deactivated_at(si, focus, cx)? {
+            return Ok(());
+        }
+        let mut values = self.value_nodes(si, focus)?;
+        if shape.path.is_some() && (shape.values.is_some() || shape.default_value.is_some()) {
+            values = self.extend_values(si, focus, values, cx)?;
+        }
+        for &idx in indices {
+            self.check(si, &shape.constraints[idx], focus, &values, out, cx)?;
+            if out.stop() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn shape_has_batchable_sparql(&self, si: ShapeId) -> Result<bool> {
+        let mut visited = FxHashSet::default();
+        let mut stack: Vec<(ShapeId, usize)> = Vec::new();
+        let mut steps = 0usize;
+
+        let try_push =
+            |s: ShapeId, visited: &mut FxHashSet<ShapeId>, stack: &mut Vec<(ShapeId, usize)>| {
+                if !visited.insert(s) {
+                    return;
+                }
+                let shape = &self.shapes.shapes[s];
+                if shape.deactivated
+                    || shape.deactivated_expr.is_some()
+                    || (shape.path.is_some()
+                        && (shape.values.is_some() || shape.default_value.is_some()))
+                {
+                    return;
+                }
+                stack.push((s, 0));
+            };
+
+        try_push(si, &mut visited, &mut stack);
+        while let Some((cur, next_idx)) = stack.last_mut() {
+            if steps.is_multiple_of(256) {
+                #[cfg(test)]
+                control_tests::observe_discovery_poll(steps);
+                self.check_limits()?;
+            }
+            steps += 1;
+
+            let cur = *cur;
+            let shape = &self.shapes.shapes[cur];
+            if *next_idx >= shape.constraints.len() {
+                stack.pop();
+                continue;
+            }
+            let c = &shape.constraints[*next_idx];
+            *next_idx += 1;
+            match c {
+                Constraint::Sparql(_) | Constraint::Component(_) => return Ok(true),
+                Constraint::Property(ps) if shape.path.is_none() => {
+                    try_push(*ps, &mut visited, &mut stack);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn validate_shape_batch(
+        &self,
+        si: ShapeId,
+        sorted_focus: &[Id],
+        stack_frames: &[ShapeId],
+        results: &mut Vec<ValidationResult>,
+    ) -> Result<()> {
+        let shape = &self.shapes.shapes[si];
+        if shape.deactivated
+            || shape.deactivated_expr.is_some()
+            || (shape.path.is_some() && (shape.values.is_some() || shape.default_value.is_some()))
+        {
+            results.extend(self.run_focus_slice(si, sorted_focus, None, stack_frames)?);
+            return Ok(());
+        }
+        let sweep_eligible = sorted_focus.len() >= crate::sweep::SWEEP_MIN_FOCUS;
+        let simple_prop = self.paths[si].as_ref().and_then(crate::sweep::simple_pred);
+        let mut remaining: Vec<usize> = Vec::new();
+        for (idx, c) in shape.constraints.iter().enumerate() {
+            self.check_limits()?;
+            match c {
+                Constraint::Sparql(sc) => {
+                    let mut out = Out::collect();
+                    if self.check_sparql_batch(si, sc, sorted_focus, &mut out)? {
+                        results.extend(out.results);
+                    } else {
+                        remaining.push(idx);
+                    }
+                }
+                Constraint::Component(cc) if !cc.ask => {
+                    let mut out = Out::collect();
+                    if self.check_component_select_batch(si, cc, sorted_focus, &mut out)? {
+                        results.extend(out.results);
+                    } else {
+                        remaining.push(idx);
+                    }
+                }
+                Constraint::Component(cc) if cc.ask && sorted_focus.len() >= 2 => {
+                    if let Some(mut session) = self.begin_ask_batch(si, cc)? {
+                        let mut out = Out::collect();
+                        let mut buf: Vec<(Id, Id)> = Vec::with_capacity(
+                            session.chunk_size.min(sorted_focus.len().saturating_mul(2)),
+                        );
+                        if shape.path.is_none() {
+                            for (i, &f) in sorted_focus.iter().enumerate() {
+                                if i.is_multiple_of(256) {
+                                    self.check_limits()?;
+                                }
+                                buf.push((f, f));
+                                if buf.len() >= session.chunk_size {
+                                    session.run_chunk(self, &buf, &mut out)?;
+                                    buf.clear();
+                                }
+                            }
+                        } else if let Some((pred, inverse)) = simple_prop
+                            && sweep_eligible
+                        {
+                            let chunk_cap = session.chunk_size;
+                            self.sweep_simple_property_pairs(
+                                pred,
+                                inverse,
+                                sorted_focus,
+                                |f, v| {
+                                    buf.push((f, v));
+                                    if buf.len() >= chunk_cap {
+                                        session.run_chunk(self, &buf, &mut out)?;
+                                        buf.clear();
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                        } else {
+                            for (i, &f) in sorted_focus.iter().enumerate() {
+                                if i.is_multiple_of(256) {
+                                    self.check_limits()?;
+                                }
+                                for v in self.value_nodes(si, f)? {
+                                    buf.push((f, v));
+                                    if buf.len() >= session.chunk_size {
+                                        session.run_chunk(self, &buf, &mut out)?;
+                                        buf.clear();
+                                    }
+                                }
+                            }
+                        }
+                        if !buf.is_empty() {
+                            session.run_chunk(self, &buf, &mut out)?;
+                        }
+                        results.extend(out.results);
+                    } else {
+                        remaining.push(idx);
+                    }
+                }
+                Constraint::Property(ps) if shape.path.is_none() => {
+                    if stack_frames.contains(ps) {
+                        // In scalar mode, `Constraint::Property(*ps)` on a node shape
+                        // (`values == &[focus]`) skips `(*ps, focus)` when already on
+                        // `cx.stack`.
+                        continue;
+                    }
+                    let child = &self.shapes.shapes[*ps];
+                    let child_has_computed_values = child.path.is_some()
+                        && (child.values.is_some() || child.default_value.is_some());
+                    if stack_frames.len() < 64
+                        && !child.deactivated
+                        && child.deactivated_expr.is_none()
+                        && !child_has_computed_values
+                        && (sweep_eligible || self.shape_has_batchable_sparql(*ps)?)
+                    {
+                        let mut next_frames = Vec::with_capacity(stack_frames.len() + 1);
+                        next_frames.extend_from_slice(stack_frames);
+                        next_frames.push(*ps);
+                        self.validate_shape_batch(*ps, sorted_focus, &next_frames, results)?;
+                    } else {
+                        remaining.push(idx);
+                    }
+                }
+                _ => remaining.push(idx),
+            }
+        }
+        if !remaining.is_empty() {
+            if sweep_eligible {
+                if let Some((pred, inverse)) = simple_prop {
+                    let prepared = self.prepare_constraints(si, &remaining, sorted_focus.len())?;
+                    self.sweep_simple_property(
+                        si,
+                        pred,
+                        inverse,
+                        sorted_focus,
+                        &prepared,
+                        stack_frames,
+                        results,
+                    )?;
+                } else if shape.path.is_none() {
+                    let prepared = self.prepare_constraints(si, &remaining, sorted_focus.len())?;
+                    self.sweep_node_constraints(
+                        si,
+                        sorted_focus,
+                        &prepared,
+                        stack_frames,
+                        results,
+                    )?;
+                } else {
+                    results.extend(self.run_focus_slice(
+                        si,
+                        sorted_focus,
+                        Some(&remaining),
+                        stack_frames,
+                    )?);
+                }
+            } else {
+                results.extend(self.run_focus_slice(
+                    si,
+                    sorted_focus,
+                    Some(&remaining),
+                    stack_frames,
+                )?);
+            }
+        }
+        Ok(())
     }
 
     /// Focus nodes of a shape's targets (distinct, in target order).
@@ -825,15 +1142,45 @@ impl<'a> Engine<'a> {
                 self.shapes.shapes[si].node
             );
         }
+        let memo_eligible = self.strat.is_memo_eligible(si, &cx.stack);
+        #[cfg(test)]
+        let skip_memo_read = control_tests::conformance_probe_armed();
+        #[cfg(not(test))]
+        let skip_memo_read = false;
+
+        if memo_eligible
+            && !skip_memo_read
+            && let Some(cached) = self.conforms_memo.get(si, v)
+            && cx.stack.len() + cached.subdepth() <= 512
+        {
+            cx.note_peak_depth(cx.stack.len() + cached.subdepth());
+            return Ok(cached.conforms());
+        }
+
+        let base_depth = cx.stack.len();
+        let prev_peak = cx.peak_stack_len;
+        cx.peak_stack_len = base_depth + 1;
         cx.stack.push((si, v));
         let mut out = Out::probe();
         #[cfg(test)]
         control_tests::observe_conformance_probe();
         let r = self.validate_focus(si, v, &mut out, cx);
         cx.stack.pop();
+        let sub_peak = cx.peak_stack_len;
+        cx.peak_stack_len = prev_peak.max(sub_peak);
         r?;
         self.check_limits()?;
-        Ok(!out.failed)
+        let ok = !out.failed;
+        if memo_eligible {
+            let subdepth = if !self.strat.reaches_cycle(si) {
+                self.strat.max_depth(si)
+            } else {
+                sub_peak.saturating_sub(base_depth)
+            };
+            self.conforms_memo
+                .insert(si, v, CachedConform::new(ok, subdepth));
+        }
+        Ok(ok)
     }
 
     /// Record a result (ids are decoded only when results are collected).
@@ -1005,7 +1352,7 @@ impl<'a> Engine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check(
+    pub(crate) fn check(
         &self,
         si: ShapeId,
         c: &Constraint,
@@ -1338,6 +1685,7 @@ impl<'a> Engine<'a> {
                         continue;
                     }
                     cx.stack.push((*ps, v));
+                    cx.note_peak_depth(cx.stack.len());
                     let r = self.validate_focus(*ps, v, out, cx);
                     cx.stack.pop();
                     r?;
@@ -1477,6 +1825,7 @@ impl<'a> Engine<'a> {
                     for m in failing {
                         let mut sub = Out::collect();
                         cx.stack.push((*s, m));
+                        cx.note_peak_depth(cx.stack.len());
                         let r = self.validate_focus(*s, m, &mut sub, cx);
                         cx.stack.pop();
                         r?;
@@ -1680,6 +2029,10 @@ mod control_tests {
 
     thread_local! {
         static EXPIRE_IN_CONFORMANCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn conformance_probe_armed() -> bool {
+        EXPIRE_IN_CONFORMANCE.get()
     }
 
     pub(super) fn observe_conformance_probe() {
@@ -2487,5 +2840,116 @@ mod control_tests {
                 }
             }
         }
+    }
+
+    type DiscoveryPollHook = Option<Box<dyn FnMut(usize)>>;
+
+    thread_local! {
+        static DISCOVERY_POLL_HOOK: std::cell::RefCell<DiscoveryPollHook> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn observe_discovery_poll(steps: usize) {
+        DISCOVERY_POLL_HOOK.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f(steps);
+            }
+        });
+    }
+
+    struct DiscoveryHookGuard;
+    impl Drop for DiscoveryHookGuard {
+        fn drop(&mut self) {
+            DISCOVERY_POLL_HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn discovery_polls_cancellation_inside_wide_constraint_list_and_deduplicates_shared_children() {
+        use std::fmt::Write;
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+
+        // 1. Wide single shape (2,048 constraints): cancel starts false so data-graph
+        //    preparation finishes cleanly, then trips at step 512 inside discovery.
+        let mut wide_ttl = String::from(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             @prefix ex: <http://ex.org/> .\n\
+             ex:Wide a sh:NodeShape ; sh:targetNode ex:x, ex:y ;\n",
+        );
+        for i in 0..2048 {
+            writeln!(wide_ttl, "  sh:minLength {i} ;").unwrap();
+        }
+        wide_ttl.push_str(".\n");
+        let wide_shapes = Shapes::parse(&wide_ttl, RdfFormat::Turtle, None).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let last_step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c_hook = Arc::clone(&cancel);
+        let s_hook = Arc::clone(&last_step);
+        let _guard = DiscoveryHookGuard;
+        DISCOVERY_POLL_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |steps| {
+                s_hook.store(steps, AtomicOrdering::Relaxed);
+                if steps >= 512 {
+                    c_hook.store(true, AtomicOrdering::Relaxed);
+                }
+            }));
+        });
+        let err = validate(
+            &snap,
+            &wide_shapes,
+            &ValidateOptions {
+                parallel: false,
+                cancel: Some(cancel),
+                ..Default::default()
+            },
+        )
+        .expect_err("cancellation triggered inside wide discovery must return Cancelled");
+        assert!(
+            matches!(
+                err.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::Cancelled)
+            ),
+            "expected Cancelled, got {err:#}"
+        );
+        assert_eq!(last_step.load(AtomicOrdering::Relaxed), 512);
+        drop(_guard);
+
+        // 2. Shared-children chain DAG: 100 chain shapes each referencing the same 40
+        //    shared children + next chain shape (4,100 edges, 140 distinct shapes).
+        //    Visitation on push guarantees each shared child is only expanded once.
+        let mut dag_ttl = String::from(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             @prefix ex: <http://ex.org/> .\n",
+        );
+        for s in 0..40 {
+            writeln!(dag_ttl, "ex:Shared{s} a sh:NodeShape ; sh:minLength 0 .").unwrap();
+        }
+        for i in 0..100 {
+            write!(dag_ttl, "ex:Chain{i} a sh:NodeShape ;").unwrap();
+            if i == 0 {
+                write!(dag_ttl, " sh:targetNode ex:x, ex:y ;").unwrap();
+            }
+            for s in 0..40 {
+                write!(dag_ttl, " sh:property ex:Shared{s} ;").unwrap();
+            }
+            if i + 1 < 100 {
+                writeln!(dag_ttl, " sh:property ex:Chain{} .", i + 1).unwrap();
+            } else {
+                writeln!(dag_ttl, " .").unwrap();
+            }
+        }
+        let dag_shapes = Shapes::parse(&dag_ttl, RdfFormat::Turtle, None).unwrap();
+        let report = validate(
+            &snap,
+            &dag_shapes,
+            &ValidateOptions {
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report.conforms);
     }
 }
