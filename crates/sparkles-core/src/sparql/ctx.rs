@@ -905,10 +905,13 @@ pub struct Optimizations {
     /// the predicates of a set of subjects, with the subjects having each, and
     /// `spk:hasPredicate` are read from the generation's predicate patterns
     pub predicate_patterns: bool,
+    /// cyclic BGP subgraphs run through a worst-case optimal Leapfrog Triejoin over
+    /// the sorted permutations instead of binary join trees
+    pub multiway_join: bool,
 }
 
 impl Optimizations {
-    pub const NAMES: [&str; 39] = [
+    pub const NAMES: [&str; 40] = [
         "range_pushdown",
         "incremental_group",
         "count_join_runs",
@@ -948,6 +951,7 @@ impl Optimizations {
         "bound_order_keys",
         "grow_input",
         "predicate_patterns",
+        "multiway_join",
     ];
 
     /// Everything on.
@@ -1001,6 +1005,7 @@ impl Optimizations {
         decode_ahead: true,
         grow_input: true,
         predicate_patterns: true,
+        multiway_join: true,
     };
 
     /// All named optimizations off, using the generic operators.
@@ -1054,6 +1059,7 @@ impl Optimizations {
         decode_ahead: true,
         grow_input: false,
         predicate_patterns: false,
+        multiway_join: false,
     };
 
     fn flag(&mut self, name: &str) -> Option<&mut bool> {
@@ -1097,6 +1103,7 @@ impl Optimizations {
             "bound_order_keys" => &mut self.bound_order_keys,
             "grow_input" => &mut self.grow_input,
             "predicate_patterns" => &mut self.predicate_patterns,
+            "multiway_join" => &mut self.multiway_join,
             _ => return None,
         })
     }

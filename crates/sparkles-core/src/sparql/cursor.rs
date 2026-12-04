@@ -3508,6 +3508,12 @@ enum State {
         /// The reader's decoded storage, which it keeps between pulls.
         charge: OwnedCharge,
     },
+    /// Worst-case optimal Leapfrog Triejoin over sorted permutation tries, streaming
+    /// batches directly with zero intermediate tuple materialization.
+    MultiwayJoin {
+        reader: Box<super::join::leapfrog::LeapfrogJoin>,
+        charge: OwnedCharge,
+    },
     Values {
         table: Table,
         at: usize,
@@ -3872,6 +3878,7 @@ fn supported(kind: &Kind) -> bool {
             | Kind::Extend(..)
             | Kind::CountFilterScan { .. }
             | Kind::PatternScan(_)
+            | Kind::MultiwayJoin(_)
     )
 }
 
@@ -4068,7 +4075,7 @@ fn output_order(
         Kind::Scan(spec) | Kind::RangeScan(spec, _) => spec.cols.iter().map(|&(_, v)| v).collect(),
         Kind::Values(table) => table.sorted.clone(),
         // Pairs come in subject order and each subject's predicates in order.
-        Kind::PatternScan(_) => node.sorted.clone(),
+        Kind::PatternScan(_) | Kind::MultiwayJoin(_) => node.sorted.clone(),
         Kind::Path { .. } if walk::eligible(node) => walk::order(node),
         // Keys come in index order, one row each.
         Kind::GroupCountScan { key, .. } => vec![*key],
@@ -4709,6 +4716,12 @@ impl Operator {
                     spec: spec.clone(),
                     charge: OwnedCharge::new(ctx, 0)?,
                 },
+                Kind::MultiwayJoin(spec) => {
+                    let reader =
+                        Box::new(super::join::leapfrog::LeapfrogJoin::new(&ctx.snap, spec));
+                    let charge = OwnedCharge::new(ctx, reader.state_bytes())?;
+                    State::MultiwayJoin { reader, charge }
+                }
                 Kind::Values(_) => {
                     let Kind::Values(table) = node.kind else {
                         unreachable!()
@@ -4859,6 +4872,10 @@ impl Operator {
         self.released = true;
         match &mut self.state {
             State::Scan(scan) => scan.base = None,
+            State::MultiwayJoin { reader, charge } => {
+                reader.release();
+                let _ = charge.resize(0);
+            }
             State::GraphBranches(branches) => {
                 if let Some(current) = &mut branches.current {
                     current.operator.release_finished();
@@ -5579,6 +5596,16 @@ impl Operator {
                         cap,
                         &mut |bytes| charge.resize(bytes),
                     )?;
+                    b.reconcile()?;
+                    Some(b)
+                }
+                State::MultiwayJoin { reader, charge } => {
+                    let mut b = Buffer::new(ctx, &self.vars, cap)?;
+                    self.done = reader.fill_batch(ctx, &mut b.table, cap)?;
+                    if self.done {
+                        reader.release();
+                        charge.resize(0)?;
+                    }
                     b.reconcile()?;
                     Some(b)
                 }

@@ -100,6 +100,7 @@ pub struct MultiwayJoinSpec {
 }
 
 /// A monotone sorted `u64` iterator supporting `O(log d)` galloping seeks.
+#[allow(dead_code)]
 pub(crate) trait SortedSeek {
     /// Current key, or `None` if exhausted.
     fn key(&self) -> Option<u64>;
@@ -120,6 +121,7 @@ pub(crate) trait SortedSeek {
 
 /// Generic `k`-way Leapfrog intersection over `k >= 2` sorted seek iterators with zero
 /// intermediate tuple materialization.
+#[allow(dead_code)]
 pub(crate) struct LeapfrogIter<I> {
     iters: Vec<I>,
     order: Vec<usize>,
@@ -128,6 +130,7 @@ pub(crate) struct LeapfrogIter<I> {
     steps: usize,
 }
 
+#[allow(dead_code)]
 impl<I: SortedSeek> LeapfrogIter<I> {
     /// Construct a leapfrog iterator over `iters` (`iters.len() >= 1`).
     pub(crate) fn new(iters: Vec<I>) -> Self {
@@ -687,6 +690,7 @@ impl PermTrieCursor {
     }
 
     /// Current value at the opened column, or `None` if exhausted.
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn key(&self) -> Option<u64> {
         self.current
@@ -708,9 +712,7 @@ impl PermTrieCursor {
                 ctx.check()?;
             }
             let mut lo = self.prefix;
-            for c in col..col + span {
-                lo[c] = cand;
-            }
+            lo[col..col + span].fill(cand);
             if col == 3 {
                 if let Col3Check::Filter = self.col3 {
                     let Some(min_g) = graph_next_ge(&self.atom.graph, cand) else {
@@ -749,11 +751,11 @@ impl PermTrieCursor {
             if span > 1 {
                 let mut smaller = false;
                 let mut larger = false;
-                for c in (col + 1)..(col + span) {
-                    if k[c] < v {
+                for &kv in &k[(col + 1)..(col + span)] {
+                    if kv < v {
                         smaller = true;
                         break;
-                    } else if k[c] > v {
+                    } else if kv > v {
                         larger = true;
                         break;
                     }
@@ -859,6 +861,7 @@ impl PermTrieCursor {
 
 /// Adapter binding a [`PermTrieCursor`] to a `&Snapshot` so it implements [`SortedSeek`]
 /// for direct use with [`LeapfrogIter`].
+#[allow(dead_code)]
 pub(crate) struct BoundTrieCursor<'a> {
     pub(crate) snap: &'a Snapshot,
     pub(crate) cursor: PermTrieCursor,
@@ -977,8 +980,7 @@ impl LeapfrogJoin {
                     AtomCol::Var(d) => {
                         let d_usize = d as usize;
                         // Skip column 3 if it echoes a variable already bound at an earlier SPO column.
-                        let echoed =
-                            c == 3 && atom.cols[..3].iter().any(|&prev| prev == AtomCol::Var(d));
+                        let echoed = c == 3 && atom.cols[..3].contains(&AtomCol::Var(d));
                         if echoed {
                             c += 1;
                             continue;
@@ -1043,6 +1045,7 @@ impl LeapfrogJoin {
         (cursors + ins_bufs + levels + bindings) as u64
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn is_done(&self) -> bool {
         self.done
@@ -2014,6 +2017,515 @@ mod tests {
         assert!(
             matches!(err, Err(crate::error::Error::Cancelled)),
             "{err:?}"
+        );
+    }
+
+    fn run_eager(
+        snap: &Arc<Snapshot>,
+        query: &str,
+        opt: crate::sparql::Optimizations,
+    ) -> (Vec<Vec<String>>, crate::sparql::PlanInfo) {
+        let opts = crate::sparql::QueryOptions {
+            optimizations: Some(opt),
+            no_cache: true,
+            ..Default::default()
+        };
+        let res = crate::sparql::query(snap.clone(), query, &opts)
+            .unwrap_or_else(|e| panic!("eager query failed: {e}\n{query}"));
+        let plan = res.plan().clone();
+        let mut rows: Vec<Vec<String>> = res
+            .test_application_rows()
+            .into_iter()
+            .map(|r| {
+                r.into_iter()
+                    .map(|c| c.map_or_else(|| "UNDEF".into(), |t| t.to_string()))
+                    .collect()
+            })
+            .collect();
+        rows.sort();
+        (rows, plan)
+    }
+
+    fn run_streaming_strict(
+        snap: &Arc<Snapshot>,
+        query: &str,
+        opt: crate::sparql::Optimizations,
+        batch_rows: usize,
+    ) -> (Vec<Vec<String>>, crate::sparql::CursorPlan) {
+        let opts = crate::sparql::QueryOptions {
+            optimizations: Some(opt),
+            no_cache: true,
+            ..Default::default()
+        };
+        let copts = crate::sparql::CursorOptions {
+            batch_rows,
+            fallback: crate::sparql::FallbackPolicy::RejectMaterialization,
+            ..Default::default()
+        };
+        let exec = crate::sparql::query_cursor(snap.clone(), query, &opts, &copts)
+            .unwrap_or_else(|e| panic!("strict cursor open failed: {e}\n{query}"));
+        let crate::sparql::QueryExecution::Select(mut cur) = exec else {
+            panic!("expected Select cursor");
+        };
+        let mut rows = Vec::new();
+        while let Some(batch) = cur
+            .next_batch()
+            .unwrap_or_else(|e| panic!("strict cursor pull failed: {e}\n{query}"))
+        {
+            for r in 0..batch.len() {
+                let mut row = Vec::with_capacity(batch.width());
+                for c in 0..batch.width() {
+                    let term = batch.term(r, c).unwrap();
+                    row.push(term.map_or_else(|| "UNDEF".into(), |t| t.as_term().to_string()));
+                }
+                rows.push(row);
+            }
+        }
+        rows.sort();
+        let cplan = cur.plan().clone();
+        assert!(
+            !cplan.has_materialization(),
+            "strict cursor plan must not materialize: {cplan:?}"
+        );
+        (rows, cplan)
+    }
+
+    fn has_op(info: &crate::sparql::PlanInfo, name: &str) -> bool {
+        info.operator == name || info.children.iter().any(|c| has_op(c, name))
+    }
+
+    fn cursor_has_op(info: &crate::sparql::CursorPlan, name: &str) -> bool {
+        info.operator.operator == name || info.children.iter().any(|c| cursor_has_op(c, name))
+    }
+
+    #[test]
+    fn multiway_join_matches_binary_across_cyclic_shapes() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut quads = Vec::new();
+        // 4-cliques on nodes 0..4 and 10..14
+        for base in [0, 10] {
+            for i in 0..4 {
+                for j in 0..4 {
+                    if i != j {
+                        quads.push(q(
+                            &format!("http://ex/n{}", base + i),
+                            "http://ex/e",
+                            &format!("http://ex/n{}", base + j),
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+        // Bowtie triangles sharing hub n20
+        for (a, b, c) in [
+            ("n20", "n21", "n22"),
+            ("n20", "n23", "n24"),
+            ("n20", "n25", "n26"),
+        ] {
+            quads.push(q(
+                &format!("http://ex/{a}"),
+                "http://ex/p1",
+                &format!("http://ex/{b}"),
+                None,
+            ));
+            quads.push(q(
+                &format!("http://ex/{b}"),
+                "http://ex/p2",
+                &format!("http://ex/{c}"),
+                None,
+            ));
+            quads.push(q(
+                &format!("http://ex/{c}"),
+                "http://ex/p3",
+                &format!("http://ex/{a}"),
+                None,
+            ));
+            quads.push(q(
+                &format!("http://ex/{a}"),
+                "http://ex/q1",
+                &format!("http://ex/{b}"),
+                None,
+            ));
+            quads.push(q(
+                &format!("http://ex/{b}"),
+                "http://ex/q2",
+                &format!("http://ex/{c}"),
+                None,
+            ));
+            quads.push(q(
+                &format!("http://ex/{c}"),
+                "http://ex/q3",
+                &format!("http://ex/{a}"),
+                None,
+            ));
+        }
+        // LUBM q2/q9 typed triangle + extra star properties
+        for i in 0..8 {
+            let x = format!("http://ex/s{i}");
+            let y = format!("http://ex/u{}", i % 3);
+            let z = format!("http://ex/d{}", i % 4);
+            quads.push(q(
+                &x,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "http://ex/Student",
+                None,
+            ));
+            quads.push(q(
+                &y,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "http://ex/University",
+                None,
+            ));
+            quads.push(q(
+                &z,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "http://ex/Department",
+                None,
+            ));
+            quads.push(q(&x, "http://ex/memberOf", &z, None));
+            quads.push(q(&z, "http://ex/subOrgOf", &y, None));
+            if i % 2 == 0 {
+                quads.push(q(&x, "http://ex/degreeFrom", &y, None));
+                quads.push(q(
+                    &x,
+                    "http://ex/caption",
+                    &format!("http://ex/cap{i}"),
+                    None,
+                ));
+            }
+        }
+        insert_strs(&store, &quads);
+        let snap = store.snapshot();
+
+        let queries = [
+            // Triangle
+            "PREFIX ex: <http://ex/> SELECT ?a ?b ?c WHERE { ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a }",
+            // 4-clique
+            "PREFIX ex: <http://ex/> SELECT ?a ?b ?c ?d WHERE { \
+                ?a ex:e ?b . ?b ex:e ?c . ?c ex:e ?d . ?d ex:e ?a . ?a ex:e ?c . ?b ex:e ?d }",
+            // Bowtie sharing ?hub
+            "PREFIX ex: <http://ex/> SELECT ?hub ?b1 ?c1 ?b2 ?c2 WHERE { \
+                ?hub ex:p1 ?b1 . ?b1 ex:p2 ?c1 . ?c1 ex:p3 ?hub . \
+                ?hub ex:q1 ?b2 . ?b2 ex:q2 ?c2 . ?c2 ex:q3 ?hub }",
+            // LUBM q2 shape (triangle + 3 unary rdf:type constraints)
+            "PREFIX ex: <http://ex/> SELECT ?x ?y ?z WHERE { \
+                ?x a ex:Student . ?y a ex:University . ?z a ex:Department . \
+                ?x ex:memberOf ?z . ?z ex:subOrgOf ?y . ?x ex:degreeFrom ?y }",
+            // WatDiv C-like shape: cyclic core + dangling star leaf + OPTIONAL
+            "PREFIX ex: <http://ex/> SELECT ?x ?y ?z ?cap WHERE { \
+                ?x ex:memberOf ?z . ?z ex:subOrgOf ?y . ?x ex:degreeFrom ?y . \
+                OPTIONAL { ?x ex:caption ?cap } }",
+        ];
+
+        let no_mw = crate::sparql::Optimizations::ALL
+            .disable("multiway_join")
+            .unwrap();
+        for query in queries {
+            let (expected, bin_plan) = run_eager(&snap, query, no_mw);
+            assert!(
+                !has_op(&bin_plan, "MultiwayJoin"),
+                "disabled switch must not use MultiwayJoin"
+            );
+            assert!(
+                !expected.is_empty(),
+                "fixture should produce answers: {query}"
+            );
+
+            crate::sparql::joinorder::FORCE_MULTIWAY_JOIN.with(|f| f.set(true));
+            let (eager_rows, eager_plan) =
+                run_eager(&snap, query, crate::sparql::Optimizations::ALL);
+            let (stream_rows, stream_plan) =
+                run_streaming_strict(&snap, query, crate::sparql::Optimizations::ALL, 3);
+            crate::sparql::joinorder::FORCE_MULTIWAY_JOIN.with(|f| f.set(false));
+
+            assert!(
+                has_op(&eager_plan, "MultiwayJoin"),
+                "expected MultiwayJoin in eager plan for {query}: {eager_plan:?}"
+            );
+            assert!(
+                cursor_has_op(&stream_plan, "MultiwayJoin"),
+                "expected MultiwayJoin in strict streaming plan for {query}: {stream_plan:?}"
+            );
+            assert_eq!(eager_rows, expected, "eager mismatch for: {query}");
+            assert_eq!(stream_rows, expected, "streaming mismatch for: {query}");
+        }
+    }
+
+    #[test]
+    fn multiway_join_delta_overlay_deletions_named_graphs_and_multiset_duplication() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let mut base = Vec::new();
+        for i in 0..10 {
+            let a = format!("http://ex/a{i}");
+            let b = format!("http://ex/b{i}");
+            let c = format!("http://ex/c{i}");
+            base.push(q(&a, "http://ex/p1", &b, None));
+            base.push(q(&b, "http://ex/p2", &c, None));
+            base.push(q(&c, "http://ex/p3", &a, None));
+            if i < 5 {
+                for gn in ["http://ex/g1", "http://ex/g2"] {
+                    base.push(q(&a, "http://ex/p1", &b, Some(gn)));
+                    base.push(q(&b, "http://ex/p2", &c, Some(gn)));
+                    base.push(q(&c, "http://ex/p3", &a, Some(gn)));
+                }
+            }
+        }
+        insert_strs(&store, &base);
+        store.compact().unwrap();
+
+        // Delta delete breaks triangle 3 in default graph and triangle 2 in g1;
+        // Delta insert creates new triangle 99 in default graph and g2!
+        delete_strs(
+            &store,
+            &[
+                q("http://ex/b3", "http://ex/p2", "http://ex/c3", None),
+                q(
+                    "http://ex/b2",
+                    "http://ex/p2",
+                    "http://ex/c2",
+                    Some("http://ex/g1"),
+                ),
+            ],
+        );
+        insert_strs(
+            &store,
+            &[
+                q("http://ex/a99", "http://ex/p1", "http://ex/b99", None),
+                q("http://ex/b99", "http://ex/p2", "http://ex/c99", None),
+                q("http://ex/c99", "http://ex/p3", "http://ex/a99", None),
+                q(
+                    "http://ex/a99",
+                    "http://ex/p1",
+                    "http://ex/b99",
+                    Some("http://ex/g2"),
+                ),
+                q(
+                    "http://ex/b99",
+                    "http://ex/p2",
+                    "http://ex/c99",
+                    Some("http://ex/g2"),
+                ),
+                q(
+                    "http://ex/c99",
+                    "http://ex/p3",
+                    "http://ex/a99",
+                    Some("http://ex/g2"),
+                ),
+            ],
+        );
+        let snap = store.snapshot();
+
+        let queries = [
+            "PREFIX ex: <http://ex/> SELECT ?a ?b ?c WHERE { ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a }",
+            // GRAPH ?g projecting away ?g -> must preserve duplicate multiplicity (2x for triangles in both g1 & g2)!
+            "PREFIX ex: <http://ex/> SELECT ?a ?b ?c WHERE { GRAPH ?g { ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a } }",
+            "PREFIX ex: <http://ex/> SELECT ?g ?a ?b ?c WHERE { GRAPH ?g { ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a } }",
+            // FROM <g1> FROM <g2> merged default graph -> must dedup identical triples across g1 & g2!
+            "PREFIX ex: <http://ex/> SELECT ?a ?b ?c FROM <http://ex/g1> FROM <http://ex/g2> WHERE { ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a }",
+            // VALUES with duplicate rows joined onto triangle -> must preserve duplicate multiplicity!
+            "PREFIX ex: <http://ex/> SELECT ?a ?b ?c WHERE { VALUES ?a { ex:a0 ex:a0 ex:a99 } ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a }",
+        ];
+
+        let no_mw = crate::sparql::Optimizations::ALL
+            .disable("multiway_join")
+            .unwrap();
+        for query in queries {
+            let (expected, _) = run_eager(&snap, query, no_mw);
+            crate::sparql::joinorder::FORCE_MULTIWAY_JOIN.with(|f| f.set(true));
+            let (eager_rows, eager_plan) =
+                run_eager(&snap, query, crate::sparql::Optimizations::ALL);
+            let (stream_rows, _) =
+                run_streaming_strict(&snap, query, crate::sparql::Optimizations::ALL, 5);
+            crate::sparql::joinorder::FORCE_MULTIWAY_JOIN.with(|f| f.set(false));
+
+            assert!(has_op(&eager_plan, "MultiwayJoin"), "{query}");
+            assert_eq!(eager_rows, expected, "eager mismatch for: {query}");
+            assert_eq!(stream_rows, expected, "streaming mismatch for: {query}");
+        }
+    }
+
+    #[test]
+    fn multiway_join_limit_count_memory_budget_and_cancellation() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut quads = Vec::new();
+        for i in 0..80 {
+            let a = format!("http://ex/a{i:03}");
+            let b = format!("http://ex/b{i:03}");
+            let c = format!("http://ex/c{i:03}");
+            quads.push(q(&a, "http://ex/p1", &b, None));
+            quads.push(q(&b, "http://ex/p2", &c, None));
+            quads.push(q(&c, "http://ex/p3", &a, None));
+        }
+        insert_strs(&store, &quads);
+        let snap = store.snapshot();
+
+        crate::sparql::joinorder::FORCE_MULTIWAY_JOIN.with(|f| f.set(true));
+        let lim_q = "PREFIX ex: <http://ex/> SELECT ?a ?b ?c WHERE { ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a } LIMIT 7";
+        let (lim_eager, lim_plan) = run_eager(&snap, lim_q, crate::sparql::Optimizations::ALL);
+        let (lim_stream, _) =
+            run_streaming_strict(&snap, lim_q, crate::sparql::Optimizations::ALL, 3);
+        assert!(has_op(&lim_plan, "MultiwayJoin"));
+        assert_eq!(lim_eager.len(), 7);
+        assert_eq!(lim_stream.len(), 7);
+
+        let cnt_q = "PREFIX ex: <http://ex/> SELECT (COUNT(*) AS ?n) WHERE { ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a }";
+        let (cnt_eager, cnt_plan) = run_eager(&snap, cnt_q, crate::sparql::Optimizations::ALL);
+        let (cnt_stream, _) =
+            run_streaming_strict(&snap, cnt_q, crate::sparql::Optimizations::ALL, 11);
+        assert!(has_op(&cnt_plan, "MultiwayJoin"));
+        let want_cnt = vec![vec![
+            "\"80\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_string(),
+        ]];
+        assert_eq!(cnt_eager, want_cnt);
+        assert_eq!(cnt_stream, want_cnt);
+
+        // Tight memory budget refuses cleanly without panic.
+        let tight = crate::sparql::QueryOptions {
+            max_memory_bytes: Some(256),
+            no_cache: true,
+            ..Default::default()
+        };
+        let res = crate::sparql::query(
+            snap.clone(),
+            "PREFIX ex: <http://ex/> SELECT ?a ?b ?c WHERE { ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a }",
+            &tight,
+        );
+        crate::sparql::joinorder::FORCE_MULTIWAY_JOIN.with(|f| f.set(false));
+        assert!(
+            matches!(res, Err(crate::error::Error::BudgetExceeded(_))),
+            "expected memory budget error, got {:?}",
+            res.err()
+        );
+    }
+
+    #[test]
+    fn dpccp_and_star_collapsing_plan_large_bgps_optimally() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut quads = Vec::new();
+        for step in 0..22 {
+            for k in 0..3 {
+                quads.push(q(
+                    &format!("http://ex/c{step}_{k}"),
+                    &format!("http://ex/cp{step}"),
+                    &format!("http://ex/c{}_{k}", step + 1),
+                    None,
+                ));
+            }
+        }
+        for h in 0..3 {
+            let hub = format!("http://ex/h{h}");
+            for sp in 0..8 {
+                quads.push(q(
+                    &hub,
+                    &format!("http://ex/sp{h}_{sp}"),
+                    &format!("http://ex/v{h}_{sp}"),
+                    None,
+                ));
+            }
+            if h < 2 {
+                quads.push(q(
+                    &hub,
+                    &format!("http://ex/link{h}"),
+                    &format!("http://ex/h{}", h + 1),
+                    None,
+                ));
+            }
+        }
+        insert_strs(&store, &quads);
+        let snap = store.snapshot();
+
+        // 22-step chain (> 16, planned by DPccp)
+        let mut chain_q = String::from("PREFIX ex: <http://ex/> SELECT ?x0 ?x22 WHERE { ");
+        for step in 0..22 {
+            chain_q.push_str(&format!("?x{step} ex:cp{step} ?x{} . ", step + 1));
+        }
+        chain_q.push('}');
+        let (rows, _) = run_eager(&snap, &chain_q, crate::sparql::Optimizations::ALL);
+        assert_eq!(rows.len(), 3);
+
+        // 26-pattern multi-star BGP (star-collapsing + DP)
+        let mut star_q = String::from("PREFIX ex: <http://ex/> SELECT ?h0 ?h1 ?h2 WHERE { ");
+        for h in 0..3 {
+            for sp in 0..8 {
+                star_q.push_str(&format!("?h{h} ex:sp{h}_{sp} ?v{h}_{sp} . "));
+            }
+            if h < 2 {
+                star_q.push_str(&format!("?h{h} ex:link{h} ?h{} . ", h + 1));
+            }
+        }
+        star_q.push('}');
+        let (star_rows, _) = run_eager(&snap, &star_q, crate::sparql::Optimizations::ALL);
+        assert_eq!(star_rows.len(), 1);
+    }
+
+    /// Reproducible local micro-benchmark showing asymptotic WCOJ speedup on a cyclic
+    /// hub-star triangle where any binary join tree materializes O(N^2) open paths while
+    /// Leapfrog Triejoin runs in O(N log N) with zero intermediate materialization.
+    #[test]
+    fn cyclic_triangle_speedup_microbench() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let n = 1500usize;
+        let mut quads = Vec::with_capacity(6 * n + 150);
+        let h = "http://ex/hub".to_string();
+        for i in 0..n {
+            let xi = format!("http://ex/x{i:04}");
+            let yi = format!("http://ex/y{i:04}");
+            let zi = format!("http://ex/z{i:04}");
+            quads.push(q(&h, "http://ex/p1", &xi, None));
+            quads.push(q(&xi, "http://ex/p1", &h, None));
+            quads.push(q(&xi, "http://ex/p2", &h, None));
+            quads.push(q(&h, "http://ex/p2", &yi, None));
+            quads.push(q(&yi, "http://ex/p3", &h, None));
+            quads.push(q(&h, "http://ex/p3", &zi, None));
+        }
+        // Small 6-vertex clique (216 triangles) alongside the 1500-spoke hubs.
+        for i in 0..6 {
+            for j in 0..6 {
+                let u = format!("http://ex/k{i:02}");
+                let v = format!("http://ex/k{j:02}");
+                quads.push(q(&u, "http://ex/p1", &v, None));
+                quads.push(q(&u, "http://ex/p2", &v, None));
+                quads.push(q(&u, "http://ex/p3", &v, None));
+            }
+        }
+        insert_strs(&store, &quads);
+        store.compact().unwrap();
+        let snap = store.snapshot();
+
+        let query = "PREFIX ex: <http://ex/> SELECT ?a ?b ?c WHERE { \
+            ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a }";
+
+        let no_mw = crate::sparql::Optimizations::ALL
+            .disable("multiway_join")
+            .unwrap();
+        let (bin_rows, bin_plan) = run_eager(&snap, query, no_mw);
+        assert!(!has_op(&bin_plan, "MultiwayJoin"));
+
+        let t_bin = std::time::Instant::now();
+        let (bin_rows2, _) = run_eager(&snap, query, no_mw);
+        let bin_ms = t_bin.elapsed().as_secs_f64() * 1000.0;
+
+        let t_mw = std::time::Instant::now();
+        let (mw_rows, mw_plan) = run_eager(&snap, query, crate::sparql::Optimizations::ALL);
+        let mw_ms = t_mw.elapsed().as_secs_f64() * 1000.0;
+
+        assert!(
+            has_op(&mw_plan, "MultiwayJoin"),
+            "planner should naturally admit MultiwayJoin on skewed cyclic triangle: {mw_plan:?}"
+        );
+        assert_eq!(mw_rows, bin_rows);
+        assert_eq!(mw_rows, bin_rows2);
+        let speedup = bin_ms / mw_ms.max(0.001);
+        eprintln!(
+            "cyclic_triangle_speedup_microbench (N={n}, rows={}): binary={bin_ms:.2}ms, multiway={mw_ms:.2}ms, speedup={speedup:.2}x",
+            mw_rows.len()
+        );
+        assert!(
+            speedup > 2.0,
+            "expected MultiwayJoin to be significantly faster than binary join (binary={bin_ms:.2}ms, multiway={mw_ms:.2}ms, speedup={speedup:.2}x)"
         );
     }
 }
