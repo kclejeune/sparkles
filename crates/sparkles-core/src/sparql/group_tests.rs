@@ -4670,3 +4670,1015 @@ fn retractable_min_max_date_time_never_retains_deleted_value() {
         }
     }
 }
+
+fn run_parallel_observing_path(
+    threads: usize,
+    ctx: &Ctx,
+    table: &Table,
+    keys: &[VarId],
+    aggs: &[(VarId, Agg)],
+    charged: bool,
+) -> crate::error::Result<(
+    Table,
+    super::exprcache::Report,
+    bool,
+    super::group::par::DispatchPath,
+)> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let mut report = super::exprcache::Report::default();
+        let (out, merge_fallback, path) = super::group::par::whole_parallel_observing_path(
+            ctx,
+            table,
+            keys,
+            aggs,
+            charged,
+            true,
+            &mut report,
+        )?;
+        Ok((out, report, merge_fallback, path))
+    })
+}
+
+#[test]
+fn parallel_distinct_zero_key_matches_sequential_across_all_aggregates_and_error_modes() {
+    use super::group::par::DispatchPath;
+
+    let n = 20_000usize;
+    let mut base_ctx = ctx();
+    let v_x = base_ctx.var("x");
+    let v_y = base_ctx.var("y");
+    let v_s = base_ctx.var("s");
+    let v_missing = base_ctx.var("missing");
+
+    let s0 = base_ctx.intern_value(&Value::Str("alpha".into()));
+    let s1 = base_ctx.intern_value(&Value::Str("beta".into()));
+    let s2 = base_ctx.intern_value(&Value::Str("gamma".into()));
+    let d1 = dec_str(&base_ctx, "1.0");
+    let d25 = dec_str(&base_ctx, "2.5");
+
+    let mut table = Table::new(vec![v_x, v_y, v_s]);
+    for i in 0..n {
+        let x = match i % 23 {
+            0 => d1,
+            1 => d25,
+            2 => int(&base_ctx, 1), // Same numeric value as d1, distinct RDF term!
+            _ => int(&base_ctx, (i as i64 % 313) - 100),
+        };
+        let y = if i % 17 == 0 {
+            Id::UNDEF
+        } else {
+            int(&base_ctx, (i as i64 % 97) - 40)
+        };
+        let s = if i == 0 {
+            Id::UNDEF
+        } else {
+            match i % 3 {
+                0 => s0,
+                1 => s1,
+                _ => s2,
+            }
+        };
+        table.push_row(&[x, y, s]);
+    }
+
+    let stdev_iri = oxrdf::NamedNode::new(format!(
+        "{}stdev",
+        spargebra::algebra::ARQ_AGGREGATE_NAMESPACE
+    ))
+    .unwrap();
+    let expr_x_plus_1 = super::expr::Expr::Arith(
+        Box::new(super::expr::Expr::Var(v_x)),
+        Box::new(super::expr::Expr::Const(int(&base_ctx, 1))),
+        super::expr::ArithOp::Add,
+    );
+    let aggs = vec![
+        (10, agg(AggregateFunction::Count, false, false)),
+        (11, agg(AggregateFunction::Count, false, true)),
+        (
+            12,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            13,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            14,
+            Agg {
+                func: AggregateFunction::Avg,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            15,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_y)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            16,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_y)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            17,
+            Agg {
+                func: AggregateFunction::Avg,
+                expr: Some(super::expr::Expr::Var(v_y)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            18,
+            Agg {
+                func: AggregateFunction::Min,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            19,
+            Agg {
+                func: AggregateFunction::Max,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            20,
+            Agg {
+                func: AggregateFunction::Sample,
+                expr: Some(super::expr::Expr::Var(v_s)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            21,
+            Agg {
+                func: AggregateFunction::GroupConcat {
+                    separator: Some(",".into()),
+                },
+                expr: Some(super::expr::Expr::Var(v_s)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            22,
+            Agg {
+                func: AggregateFunction::GroupConcat {
+                    separator: Some(";".into()),
+                },
+                expr: Some(super::expr::Expr::Var(v_s)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            23,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(expr_x_plus_1.clone()),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            24,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(expr_x_plus_1),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            25,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_missing)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            26,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_missing)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            27,
+            Agg {
+                func: AggregateFunction::Avg,
+                expr: Some(super::expr::Expr::Var(v_missing)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            28,
+            Agg {
+                func: AggregateFunction::Custom(stdev_iri),
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+
+    for mode in super::AggregateErrors::ALL {
+        base_ctx.aggregate_errors = mode;
+        for charged in [false, true] {
+            let (seq, seq_rep) =
+                run_whole_in_pool(1, &base_ctx, &table, &[], &aggs, charged).unwrap();
+            let (par, par_rep, merge_fb, path) =
+                run_parallel_observing_path(4, &base_ctx, &table, &[], &aggs, charged).unwrap();
+            assert_eq!(
+                path,
+                DispatchPath::LowCardDistinct,
+                "zero-key DISTINCT must execute LowCardDistinct (mode={mode:?}, charged={charged})"
+            );
+            assert!(!merge_fb);
+            assert_tables_exact_eq(
+                &base_ctx,
+                &par,
+                &seq,
+                &format!("zero-key DISTINCT mode={mode:?} charged={charged}"),
+            );
+            assert_eq!(par_rep.note(), seq_rep.note(), "ExprReport must match");
+        }
+    }
+}
+
+#[test]
+fn parallel_distinct_single_key_low_card_skewed_and_burst_matches_sequential() {
+    use super::group::par::DispatchPath;
+
+    let ctx = ctx();
+    let v_k1 = ctx.var("k1");
+    let v_k2 = ctx.var("k2");
+    let v_x = ctx.var("x");
+    let v_s = ctx.var("s");
+    let s0 = ctx.intern_value(&Value::Str("red".into()));
+    let s1 = ctx.intern_value(&Value::Str("blue".into()));
+    let s2 = ctx.intern_value(&Value::Str("green".into()));
+    let d_half = dec_str(&ctx, "0.5");
+
+    let aggs = vec![
+        (10, agg(AggregateFunction::Count, false, true)),
+        (
+            11,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            12,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            13,
+            Agg {
+                func: AggregateFunction::Avg,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            14,
+            Agg {
+                func: AggregateFunction::Min,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            15,
+            Agg {
+                func: AggregateFunction::Max,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            16,
+            Agg {
+                func: AggregateFunction::Sample,
+                expr: Some(super::expr::Expr::Var(v_s)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            17,
+            Agg {
+                func: AggregateFunction::GroupConcat {
+                    separator: Some("|".into()),
+                },
+                expr: Some(super::expr::Expr::Var(v_s)),
+                distinct: false,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            18,
+            Agg {
+                func: AggregateFunction::GroupConcat {
+                    separator: Some("/".into()),
+                },
+                expr: Some(super::expr::Expr::Var(v_s)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+
+    let n = 20_000usize;
+
+    // 1. Single-key group (every row shares k1 = 42, previously fell back to serial).
+    let mut single = Table::new(vec![v_k1, v_x, v_s]);
+    for i in 0..n {
+        let x = if i % 29 == 0 {
+            d_half
+        } else {
+            int(&ctx, (i as i64 % 521) - 200)
+        };
+        let s = match i % 3 {
+            0 => s0,
+            1 => s1,
+            _ => s2,
+        };
+        single.push_row(&[int(&ctx, 42), x, s]);
+    }
+    for charged in [false, true] {
+        let (seq, _) = run_whole_in_pool(1, &ctx, &single, &[v_k1], &aggs, charged).unwrap();
+        let (par, _, _, path) =
+            run_parallel_observing_path(4, &ctx, &single, &[v_k1], &aggs, charged).unwrap();
+        assert_eq!(path, DispatchPath::LowCardDistinct);
+        assert_tables_exact_eq(
+            &ctx,
+            &par,
+            &seq,
+            &format!("single-key DISTINCT charged={charged}"),
+        );
+    }
+
+    // 2. Low-cardinality multi-column key (4 groups including UNDEF keys).
+    let mut low = Table::new(vec![v_k1, v_k2, v_x, v_s]);
+    for i in 0..n {
+        let k1 = if i % 4 == 0 {
+            Id::UNDEF
+        } else {
+            int(&ctx, (i % 2) as i64)
+        };
+        let k2 = int(&ctx, ((i / 2) % 2) as i64);
+        let x = if i % 31 == 0 && i % 4 == 1 {
+            Id::UNDEF
+        } else {
+            int(&ctx, (i as i64 % 257) - 50)
+        };
+        let s = match (i + (i / 4)) % 3 {
+            0 => s0,
+            1 => s1,
+            _ => s2,
+        };
+        low.push_row(&[k1, k2, x, s]);
+    }
+    let (seq, _) = run_whole_in_pool(1, &ctx, &low, &[v_k1, v_k2], &aggs, true).unwrap();
+    let (par, _, _, path) =
+        run_parallel_observing_path(4, &ctx, &low, &[v_k1, v_k2], &aggs, true).unwrap();
+    assert_eq!(path, DispatchPath::LowCardDistinct);
+    assert_tables_exact_eq(&ctx, &par, &seq, "low-card multi-key DISTINCT");
+
+    // 3. Skewed-key fixture: 90% hot key 0, 10% across 30 cold keys.
+    let mut skewed = Table::new(vec![v_k1, v_x, v_s]);
+    for i in 0..n {
+        let k = if i % 10 != 0 {
+            int(&ctx, 0)
+        } else {
+            int(&ctx, 1 + ((i / 10) % 30) as i64)
+        };
+        let x = if i % 101 == 0 {
+            d_half
+        } else {
+            int(&ctx, (i as i64 % 401) - 100)
+        };
+        let s = match i % 3 {
+            0 => s0,
+            1 => s1,
+            _ => s2,
+        };
+        skewed.push_row(&[k, x, s]);
+    }
+    let (seq, _) = run_whole_in_pool(1, &ctx, &skewed, &[v_k1], &aggs, true).unwrap();
+    let (par, _, _, path) =
+        run_parallel_observing_path(4, &ctx, &skewed, &[v_k1], &aggs, true).unwrap();
+    assert_eq!(path, DispatchPath::LowCardDistinct);
+    assert_tables_exact_eq(&ctx, &par, &seq, "skewed-key DISTINCT");
+
+    // 4. Hidden-burst adversarial skew: mostly key 0, plus a 2,500-key burst in one worker
+    // slice -> LowCardDistinct hits RANGE_SPLIT_MAX_GROUPS and falls through to KeyHash.
+    let mut burst = Table::new(vec![v_k1, v_x, v_s]);
+    for i in 0..n {
+        let k = if (5_000..7_500).contains(&i) {
+            int(&ctx, i as i64)
+        } else {
+            int(&ctx, 0)
+        };
+        burst.push_row(&[k, int(&ctx, (i % 73) as i64), s0]);
+    }
+    let burst_aggs = vec![
+        (
+            11,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            12,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+    let (seq, _) = run_whole_in_pool(1, &ctx, &burst, &[v_k1], &burst_aggs, false).unwrap();
+    let (par, _, _, path) =
+        run_parallel_observing_path(4, &ctx, &burst, &[v_k1], &burst_aggs, false).unwrap();
+    assert_eq!(path, DispatchPath::KeyHash);
+    assert_tables_exact_eq(&ctx, &par, &seq, "burst-skew fallback to KeyHash");
+}
+
+#[test]
+fn parallel_distinct_preserves_rdf_term_distinctness_float_order_errors_and_nontransitive_min_max()
+{
+    use super::group::par::DispatchPath;
+
+    let mut base_ctx = ctx();
+    let v_k = base_ctx.var("k");
+    let v_x = base_ctx.var("x");
+
+    let int_1 = int(&base_ctx, 1);
+    let dec_1 = dec_str(&base_ctx, "1.0");
+    let flt_1 = flt(&base_ctx, 1.0);
+    let dbl_1 = dbl(&base_ctx, 1.0);
+    let dbl_neg0 = dbl(&base_ctx, -0.0);
+    let dbl_pos0 = dbl(&base_ctx, 0.0);
+    let dbl_big = dbl(&base_ctx, 1e16);
+    let str_err = base_ctx.intern_value(&Value::Str("not-a-number".into()));
+    let big_int = base_ctx.intern_term(&oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+        "10000000000000000000000000000000000000001",
+        oxrdf::vocab::xsd::INTEGER,
+    )));
+    // Non-transitive MIN/MAX cycle: a < b < c < a.
+    let cyc_a = int(&base_ctx, -200_000_001);
+    let cyc_b = int(&base_ctx, -199_999_999);
+    let cyc_c = flt(&base_ctx, -200_000_000.0);
+
+    // 6 low-cardinality groups covering every numeric/error/ordering corner case:
+    //   g=0: 1 (int) + 1.0 (dec) + 1 (int) -> distinct RDF terms before numeric promotion!
+    //   g=1: non-associative doubles (1e16, 1.0, 2.0, -0.0, +0.0, 1.0f32) -> unordered merge refuses & re-folds
+    //   g=2: UNDEF mixed with valid numbers -> HardError (errs < rows)
+    //   g=3: ONLY UNDEF -> AVG differs between Jena (UNDEF) and Spec (0)
+    //   g=4: non-numeric string mixed with ints -> HardError (errs == 0 < rows)
+    //   g=5: BigInt mixed with ints + non-transitive MIN/MAX cycle [a, c, b, a]
+    let n = 20_000usize;
+    let mut table = Table::new(vec![v_k, v_x]);
+    for i in 0..n {
+        let g = i % 6;
+        let k = int(&base_ctx, g as i64);
+        let x = match g {
+            0 => match i % 12 {
+                0 => int_1,
+                6 => dec_1,
+                _ => int(&base_ctx, (i / 6 % 19) as i64),
+            },
+            1 => match i / 6 {
+                0 => dbl_big,
+                1 => dbl_1,
+                2 => dbl(&base_ctx, 2.0),
+                3 => dbl_neg0,
+                4 => dbl_pos0,
+                5 => flt_1,
+                _ => dbl(&base_ctx, ((i / 6) % 7) as f64),
+            },
+            2 => {
+                if i == 2 || i == 12_002 {
+                    Id::UNDEF
+                } else {
+                    int(&base_ctx, ((i / 6) % 31) as i64)
+                }
+            }
+            3 => Id::UNDEF,
+            4 => {
+                if i == 400 {
+                    str_err
+                } else {
+                    int(&base_ctx, ((i / 6) % 17) as i64)
+                }
+            }
+            _ => match i / 6 {
+                0 => cyc_a,
+                1 => cyc_c,
+                2 => cyc_b,
+                3 => cyc_a,
+                4 => big_int,
+                _ => cyc_a,
+            },
+        };
+        table.push_row(&[k, x]);
+    }
+
+    let aggs = vec![
+        (
+            10,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            11,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            12,
+            Agg {
+                func: AggregateFunction::Avg,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            13,
+            Agg {
+                func: AggregateFunction::Min,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            14,
+            Agg {
+                func: AggregateFunction::Max,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+
+    for mode in super::AggregateErrors::ALL {
+        base_ctx.aggregate_errors = mode;
+        let (seq, _) = run_whole_in_pool(1, &base_ctx, &table, &[v_k], &aggs, true).unwrap();
+        let (par, _, _, path) =
+            run_parallel_observing_path(4, &base_ctx, &table, &[v_k], &aggs, true).unwrap();
+        assert_eq!(path, DispatchPath::LowCardDistinct);
+        assert_tables_exact_eq(
+            &base_ctx,
+            &par,
+            &seq,
+            &format!("mixed numeric/error/cycle DISTINCT mode={mode:?}"),
+        );
+    }
+    base_ctx.aggregate_errors = super::AggregateErrors::default();
+
+    // Dedicated zero-key check: RDF term distinctness (`1` int + `1.0` dec -> COUNT=2, SUM=2.0).
+    let mut rdf_table = Table::new(vec![v_x]);
+    for i in 0..n {
+        rdf_table.push_row(&[if i % 2 == 0 { int_1 } else { dec_1 }]);
+    }
+    let rdf_aggs = vec![
+        (
+            10,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            11,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            12,
+            Agg {
+                func: AggregateFunction::Avg,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+    let (seq, _) = run_whole_in_pool(1, &base_ctx, &rdf_table, &[], &rdf_aggs, true).unwrap();
+    let (par, _, _, path) =
+        run_parallel_observing_path(4, &base_ctx, &rdf_table, &[], &rdf_aggs, true).unwrap();
+    assert_eq!(path, DispatchPath::LowCardDistinct);
+    assert_tables_exact_eq(
+        &base_ctx,
+        &par,
+        &seq,
+        "RDF term distinctness before promotion",
+    );
+    assert_eq!(
+        exact_key(&base_ctx, par.cols[0][0]),
+        exact_key(&base_ctx, int(&base_ctx, 2))
+    );
+    assert_eq!(
+        exact_key(&base_ctx, par.cols[1][0]),
+        exact_key(&base_ctx, dec_str(&base_ctx, "2.0"))
+    );
+    assert_eq!(
+        exact_key(&base_ctx, par.cols[2][0]),
+        exact_key(&base_ctx, dec_str(&base_ctx, "1.0"))
+    );
+
+    // Dedicated zero-key MIN(DISTINCT)/MAX(DISTINCT) with incomparable DateTime values
+    // concentrated in worker 0's slice while worker 1 sees only UNDEF, exercising
+    // `Running::has_best_hazard` and the `Distinct` re-fold path.
+    let dt_a = base_ctx.intern_term(&oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+        "2020-01-01T12:00:00Z",
+        oxrdf::vocab::xsd::DATE_TIME,
+    )));
+    let dt_b = base_ctx.intern_term(&oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+        "2020-01-01T08:00:00-05:00",
+        oxrdf::vocab::xsd::DATE_TIME,
+    )));
+    let dt_c = base_ctx.intern_term(&oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+        "2020-01-01T10:00:00",
+        oxrdf::vocab::xsd::DATE_TIME,
+    )));
+    let mut cyc_table = Table::new(vec![v_x]);
+    for i in 0..n {
+        let v = match i {
+            0 => dt_a,
+            1 => dt_c,
+            2 => dt_b,
+            3 => dt_a,
+            _ if i < n / 2 => dt_a,
+            _ => Id::UNDEF,
+        };
+        cyc_table.push_row(&[v]);
+    }
+    let cyc_aggs = vec![
+        (
+            10,
+            Agg {
+                func: AggregateFunction::Min,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            11,
+            Agg {
+                func: AggregateFunction::Max,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+    for mode in super::AggregateErrors::ALL {
+        base_ctx.aggregate_errors = mode;
+        let (seq, _) = run_whole_in_pool(1, &base_ctx, &cyc_table, &[], &cyc_aggs, false).unwrap();
+        let (par, _, _, path) =
+            run_parallel_observing_path(2, &base_ctx, &cyc_table, &[], &cyc_aggs, false).unwrap();
+        assert_eq!(path, DispatchPath::LowCardDistinct);
+        assert_tables_exact_eq(
+            &base_ctx,
+            &par,
+            &seq,
+            &format!("single-slice DateTime MIN/MAX(DISTINCT) hazard check mode={mode:?}"),
+        );
+    }
+}
+
+#[test]
+fn parallel_distinct_multi_stripe_multiple_distinct_and_count_distinct_star() {
+    use super::group::par::DispatchPath;
+
+    let ctx = ctx();
+    let v_a = ctx.var("a");
+    let v_b = ctx.var("b");
+    let v_c = ctx.var("c");
+
+    // 70,000 rows (> MAX_DISTINCT_STRIPE_ROWS = 65,536) to exercise multi-stripe scatter/dedup
+    // for both ValueDistinct and StarDistinct, with multiple DISTINCT expressions and UNDEF cells.
+    let n = 70_000usize;
+    let mut table = Table::new(vec![v_a, v_b, v_c]);
+    for i in 0..n {
+        let a = if i % 11 == 0 {
+            Id::UNDEF
+        } else {
+            int(&ctx, (i % 1_009) as i64)
+        };
+        let b = if i % 13 == 0 {
+            Id::UNDEF
+        } else {
+            int(&ctx, ((i * 7) % 503) as i64)
+        };
+        let c = int(&ctx, ((i * 3) % 17) as i64);
+        table.push_row(&[a, b, c]);
+    }
+    let expr_ab = super::expr::Expr::Arith(
+        Box::new(super::expr::Expr::Var(v_a)),
+        Box::new(super::expr::Expr::Var(v_b)),
+        super::expr::ArithOp::Add,
+    );
+    let aggs = vec![
+        (10, agg(AggregateFunction::Count, false, true)),
+        (
+            11,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_a)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            12,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_b)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            13,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(super::expr::Expr::Var(v_c)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            14,
+            Agg {
+                func: AggregateFunction::Avg,
+                expr: Some(super::expr::Expr::Var(v_c)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            15,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(expr_ab),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+
+    let (seq, _) = run_whole_in_pool(1, &ctx, &table, &[], &aggs, true).unwrap();
+    let (par, _, _, path) = run_parallel_observing_path(4, &ctx, &table, &[], &aggs, true).unwrap();
+    assert_eq!(path, DispatchPath::LowCardDistinct);
+    assert_tables_exact_eq(
+        &ctx,
+        &par,
+        &seq,
+        "multi-stripe multiple DISTINCT + COUNT(DISTINCT *)",
+    );
+
+    // Zero-column table for COUNT(DISTINCT *): every row is the empty tuple -> count = 1.
+    let mut empty_cols = Table::new(Vec::new());
+    empty_cols.len = 20_000;
+    let star_only = vec![(10, agg(AggregateFunction::Count, false, true))];
+    let (seq0, _) = run_whole_in_pool(1, &ctx, &empty_cols, &[], &star_only, false).unwrap();
+    let (par0, _, _, path0) =
+        run_parallel_observing_path(4, &ctx, &empty_cols, &[], &star_only, false).unwrap();
+    assert_eq!(path0, DispatchPath::LowCardDistinct);
+    assert_tables_exact_eq(&ctx, &par0, &seq0, "zero-column COUNT(DISTINCT *)");
+    assert_eq!(
+        exact_key(&ctx, par0.cols[0][0]),
+        exact_key(&ctx, int(&ctx, 1))
+    );
+}
+
+#[test]
+fn parallel_distinct_tight_memory_fallback_and_cancellation() {
+    use super::group::par::DispatchPath;
+
+    let base_ctx = ctx();
+    let v_k = base_ctx.var("k");
+    let v_x = base_ctx.var("x");
+    let n = 20_000usize;
+    let mut table = Table::new(vec![v_k, v_x]);
+    for i in 0..n {
+        table.push_row(&[
+            int(&base_ctx, (i % 2) as i64),
+            int(&base_ctx, (i % 2_000) as i64),
+        ]);
+    }
+    let expr_arg = super::expr::Expr::Arith(
+        Box::new(super::expr::Expr::Var(v_x)),
+        Box::new(super::expr::Expr::Const(int(&base_ctx, 1))),
+        super::expr::ArithOp::Add,
+    );
+    let aggs = vec![
+        (
+            10,
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(super::expr::Expr::Var(v_x)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+        (
+            11,
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(expr_arg),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ),
+    ];
+
+    let make_ctx = || {
+        let c = ctx();
+        let k = c.var("k");
+        let x = c.var("x");
+        assert_eq!((k, x), (v_k, v_x));
+        c
+    };
+
+    let (seq, seq_rep) = run_whole_in_pool(1, &base_ctx, &table, &[v_k], &aggs, true).unwrap();
+
+    // 1. Moderate budget: stripe buffers auto-shrink, LowCardDistinct succeeds within budget.
+    let mut mod_ctx = make_ctx();
+    mod_ctx.mem_limit = 2 * 1024 * 1024;
+    let (par_mod, par_rep, _, path_mod) =
+        run_parallel_observing_path(4, &mod_ctx, &table, &[v_k], &aggs, true).unwrap();
+    assert_eq!(path_mod, DispatchPath::LowCardDistinct);
+    assert_tables_exact_eq_cross_ctx(
+        &mod_ctx,
+        &par_mod,
+        &base_ctx,
+        &seq,
+        "moderate-budget DISTINCT",
+    );
+    assert_eq!(par_rep.note(), seq_rep.note(), "ExprReport must match");
+    assert!(mod_ctx.mem_peak() <= mod_ctx.mem_limit);
+
+    // 2. Very tight budget: refuses parallel scatter/dedup and falls back cleanly to sequential
+    // without re-evaluating expressions or latching a sticky memory failure.
+    let mut tight_ctx = make_ctx();
+    // Enough for sequential slots + expr_scratch + 1 Distinct set (~650 KiB), tight enough
+    // that 8 parallel partitions + stripe scatter refuse and fall back cleanly.
+    let probe_seq_ctx = make_ctx();
+    let _ = run_whole_in_pool(1, &probe_seq_ctx, &table, &[v_k], &aggs, true).unwrap();
+    let seq_peak = probe_seq_ctx.mem_peak();
+    tight_ctx.mem_limit = seq_peak.saturating_add(32 * 1024);
+    let (par_fb, fb_rep, _, _) =
+        run_parallel_observing_path(4, &tight_ctx, &table, &[v_k], &aggs, true).unwrap();
+    assert_tables_exact_eq_cross_ctx(
+        &tight_ctx,
+        &par_fb,
+        &base_ctx,
+        &seq,
+        "tight-memory fallback",
+    );
+    assert_eq!(
+        fb_rep.note(),
+        seq_rep.note(),
+        "ExprReport must not duplicate on fallback"
+    );
+    assert!(tight_ctx.mem_peak() <= tight_ctx.mem_limit);
+
+    // 3. Budget below sequential minimum must fail cleanly with BudgetExceeded(Memory).
+    let mut impossible_ctx = make_ctx();
+    impossible_ctx.mem_limit = 16 * 1024;
+    let err = run_whole_in_pool(4, &impossible_ctx, &table, &[v_k], &aggs, true).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::error::Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory
+        ),
+        "expected BudgetExceeded(Memory), got {err:?}"
+    );
+
+    // 4. Cancellation must propagate immediately through parallel DISTINCT.
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut cancel_ctx = make_ctx();
+    cancel_ctx.cancel = cancel;
+    let err = run_whole_in_pool(4, &cancel_ctx, &table, &[], &aggs, false).unwrap_err();
+    assert!(
+        matches!(err, crate::error::Error::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+}

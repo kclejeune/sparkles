@@ -1,6 +1,6 @@
 //! Parallel eager grouping over Rayon partitions.
 //!
-//! Two strategies share the same accumulators and exact single-pass semantics:
+//! Three strategies share the same accumulators and exact single-pass semantics:
 //!
 //! 1. **Contiguous range-split with [`Accumulator::merge`]** for ungrouped queries and
 //!    low-cardinality groupings whose aggregates are all mergeable. Each worker folds a
@@ -8,13 +8,21 @@
 //!    states in slice order, which preserves global first-appearance key order. If a
 //!    `SUM` or `AVG` merge is refused to preserve exact rounding or overflow semantics,
 //!    only that aggregate is re-folded sequentially using the already-built group index.
-//! 2. **Key-hash partitioning** for medium- and high-cardinality groupings and groupings
+//! 2. **Value-hash-partitioned `DISTINCT` for zero-key and low-cardinality/skewed groupings**
+//!    containing `COUNT(DISTINCT ...)`, `SUM(DISTINCT ...)`, `AVG(DISTINCT ...)`,
+//!    `MIN`/`MAX`/`SAMPLE(DISTINCT ...)`, or `COUNT(DISTINCT *)`. Group keys and
+//!    range-mergeable aggregates fold in contiguous slices, while each `DISTINCT`
+//!    aggregate scatters bounded stripes of values (or `(group, value)` / full-row hashes)
+//!    across disjoint value-hash partitions so workers deduplicate in parallel and merge
+//!    deterministically. Any non-associative or order-sensitive aggregate falls back to
+//!    re-folding only that aggregate over the built group index.
+//! 3. **Key-hash partitioning** for medium- and high-cardinality groupings and groupings
 //!    that hold non-mergeable running aggregates (`DISTINCT`, ARQ statistics). Workers
 //!    bucket row indices by a hash of the group keys in one parallel pass; each partition
 //!    then folds its disjoint keys in original row order with no cross-partition merge,
 //!    and the finished groups are assembled in exact first-appearance order.
 
-use super::acc::{Accumulator, Arg, Batch, FinishMemory};
+use super::acc::{Accumulator, Arg, Batch, FinishMemory, Running, hbtable_insert_growth};
 use super::op::{
     BatchBudget, CHUNK_ROWS, Index, RETAIN_STEP, Source, accumulator, accumulators,
     group_bytes_per_entry, sources_of, whole_sequential_with_computed,
@@ -22,12 +30,14 @@ use super::op::{
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::sparql::ctx::{Charge, Ctx, RetainedCharge, table_bytes};
-use crate::sparql::exec::{PAR_MIN_LEN, PAR_THRESHOLD, compute_column};
+use crate::sparql::exec::{PAR_MIN_LEN, PAR_THRESHOLD, compute_column, stat_aggregate};
 use crate::sparql::exprcache::Report as ExprReport;
 use crate::sparql::plan::Agg;
 use crate::sparql::table::{Table, VarId};
+use hashbrown::HashTable;
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
+use spargebra::algebra::AggregateFunction;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Smallest eager input that enters parallel grouping.
@@ -40,7 +50,12 @@ const SAMPLE_ROWS: usize = 256;
 /// Maximum distinct keys seen in the sample to attempt contiguous range-split + `merge`.
 const RANGE_SPLIT_SAMPLE_DISTINCT: usize = 64;
 
-/// Per-worker group cap in range-split before aborting to key-hash partitioning.
+/// Maximum distinct keys seen in the sample (without skew) to prefer value-hash-partitioned
+/// `DISTINCT` over group-key-hash partitioning.
+const LOW_CARD_DISTINCT_MAX_KEYS: usize = 16;
+
+/// Per-worker group cap in range-split and low-cardinality `DISTINCT` before aborting to
+/// key-hash partitioning.
 const RANGE_SPLIT_MAX_GROUPS: usize = 2_048;
 
 /// Rows per L1-friendly folding chunk inside a hash partition.
@@ -49,6 +64,66 @@ const HASH_PART_CHUNK_ROWS: usize = 4_096;
 /// Bounds on the power-of-two hash partition count.
 const MIN_HASH_PARTS: usize = 4;
 const MAX_HASH_PARTS: usize = 64;
+
+/// Bounded stripe size (rows) for value-hash-partitioned `DISTINCT` scatter buffers.
+const MIN_DISTINCT_STRIPE_ROWS: usize = 4_096;
+const MAX_DISTINCT_STRIPE_ROWS: usize = 65_536;
+
+/// Fresh-value batch size flushed to a partition's `SUM`/`AVG` accumulator.
+const DISTINCT_FLUSH_BATCH: usize = 1_024;
+
+/// Speculative retention step per `DISTINCT` hash partition (smaller than `RETAIN_STEP`
+/// so multiple partitions hold bounded speculative headroom).
+const PART_RETAIN_STEP: u64 = 16 << 10;
+
+/// Sentinel partition tag for `Id::UNDEF` arguments routed out of value-hash dedup sets.
+const UNDEF_PART: u8 = u8::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchPath {
+    Sequential,
+    RangeSplit,
+    LowCardDistinct,
+    KeyHash,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParAggKind {
+    /// Non-distinct mergeable aggregate, plus `SAMPLE(DISTINCT)` (unconditionally
+    /// identical to `SAMPLE`) and `MIN(DISTINCT)`/`MAX(DISTINCT)` (identical to
+    /// `MIN`/`MAX` when `has_best_hazard()` is false; otherwise re-folded with `Distinct`).
+    RangeMergeable,
+    /// `COUNT(DISTINCT expr)`, `SUM(DISTINCT expr)`, `AVG(DISTINCT expr)`:
+    /// deduplicated across disjoint value-hash partitions and merged deterministically.
+    ValueDistinct,
+    /// `COUNT(DISTINCT *)`:
+    /// deduplicated across disjoint full-row-hash partitions and merged deterministically.
+    StarDistinct,
+    /// Non-mergeable aggregates requiring exact input order (`GROUP_CONCAT(DISTINCT)`,
+    /// ARQ statistics): re-folded sequentially over the built group index.
+    SerialRefold,
+}
+
+fn classify_agg(agg: &Agg) -> ParAggKind {
+    if stat_aggregate(&agg.func).is_some() {
+        return ParAggKind::SerialRefold;
+    }
+    if !agg.distinct {
+        return ParAggKind::RangeMergeable;
+    }
+    match &agg.func {
+        AggregateFunction::Count if agg.expr.is_none() => ParAggKind::StarDistinct,
+        AggregateFunction::Count | AggregateFunction::Sum | AggregateFunction::Avg => {
+            ParAggKind::ValueDistinct
+        }
+        AggregateFunction::Min | AggregateFunction::Max | AggregateFunction::Sample => {
+            ParAggKind::RangeMergeable
+        }
+        AggregateFunction::GroupConcat { .. } | AggregateFunction::Custom(_) => {
+            ParAggKind::SerialRefold
+        }
+    }
+}
 
 #[inline]
 fn is_memory_budget_error(err: &Error) -> bool {
@@ -67,52 +142,146 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn sample_distinct_keys(table: &Table, key_cols: &[Option<usize>], limit: usize) -> usize {
+#[inline]
+fn value_hash_single(id: Id) -> u64 {
+    mix64(id.0)
+}
+
+#[inline]
+fn value_hash_grouped(slot: u32, id: Id) -> u64 {
+    mix64(mix64(id.0) ^ u64::from(slot))
+}
+
+/// Extract the partition index from middle hash bits (`32..38`) so it stays disjoint from
+/// both hashbrown's low bucket-index bits and its top-7-bit SIMD control tags.
+#[inline]
+fn part_of(h: u64, part_mask: usize) -> usize {
+    ((h >> 32) as usize) & part_mask
+}
+
+#[inline]
+fn full_row_hash(table: &Table, row: usize) -> u64 {
+    match table.cols.as_slice() {
+        [c0] => mix64(c0[row].0),
+        [c0, c1] => mix64(mix64(c0[row].0) ^ c1[row].0),
+        cols => crate::sparql::cursor::row_hash(0, cols.iter().map(|c| c[row])),
+    }
+}
+
+#[inline]
+fn rows_equal(table: &Table, a: usize, b: usize) -> bool {
+    match table.cols.as_slice() {
+        [c0] => c0[a] == c0[b],
+        [c0, c1] => c0[a] == c0[b] && c1[a] == c1[b],
+        cols => cols.iter().all(|c| c[a] == c[b]),
+    }
+}
+
+#[inline]
+fn lookup_group_slot(
+    table: &Table,
+    key_cols: &[Option<usize>],
+    index: &Index,
+    row: usize,
+    key_buf: &mut [Id],
+) -> u32 {
+    if let [Some(c)] = key_cols {
+        let Index::One(map) = index else {
+            unreachable!("a one-key index")
+        };
+        return *map.get(&table.cols[*c][row]).expect("group indexed");
+    }
+    for (k, col) in key_buf.iter_mut().zip(key_cols) {
+        *k = col.map_or(Id::UNDEF, |c| table.cols[c][row]);
+    }
+    match index {
+        Index::One(map) => *map.get(&key_buf[0]).expect("group indexed"),
+        Index::Many(map) => *map.get(key_buf).expect("group indexed"),
+    }
+}
+
+struct KeySample {
+    distinct: usize,
+    max_freq: usize,
+    sampled: usize,
+}
+
+fn sample_key_stats(table: &Table, key_cols: &[Option<usize>], limit: usize) -> KeySample {
     let step = (table.len / SAMPLE_ROWS).max(1);
+    let mut sampled = 0usize;
     match key_cols {
         [Some(col)] => {
             let col = &table.cols[*col];
-            let mut seen: FxHashSet<Id> = FxHashSet::default();
+            let mut seen: FxHashMap<Id, usize> = FxHashMap::default();
             let mut row = 0;
             while row < table.len {
-                seen.insert(col[row]);
+                sampled += 1;
+                *seen.entry(col[row]).or_insert(0) += 1;
                 if seen.len() > limit {
-                    return seen.len();
+                    return KeySample {
+                        distinct: seen.len(),
+                        max_freq: seen.values().copied().max().unwrap_or(0),
+                        sampled,
+                    };
                 }
                 row += step;
             }
-            seen.len()
+            KeySample {
+                distinct: seen.len(),
+                max_freq: seen.values().copied().max().unwrap_or(0),
+                sampled,
+            }
         }
         [Some(c0), Some(c1)] => {
             let (col0, col1) = (&table.cols[*c0], &table.cols[*c1]);
-            let mut seen: FxHashSet<(Id, Id)> = FxHashSet::default();
+            let mut seen: FxHashMap<(Id, Id), usize> = FxHashMap::default();
             let mut row = 0;
             while row < table.len {
-                seen.insert((col0[row], col1[row]));
+                sampled += 1;
+                *seen.entry((col0[row], col1[row])).or_insert(0) += 1;
                 if seen.len() > limit {
-                    return seen.len();
+                    return KeySample {
+                        distinct: seen.len(),
+                        max_freq: seen.values().copied().max().unwrap_or(0),
+                        sampled,
+                    };
                 }
                 row += step;
             }
-            seen.len()
+            KeySample {
+                distinct: seen.len(),
+                max_freq: seen.values().copied().max().unwrap_or(0),
+                sampled,
+            }
         }
         _ => {
-            let mut seen: FxHashSet<Vec<Id>> = FxHashSet::default();
+            let mut seen: FxHashMap<Vec<Id>, usize> = FxHashMap::default();
             let mut key = vec![Id::UNDEF; key_cols.len()];
             let mut row = 0;
             while row < table.len {
+                sampled += 1;
                 for (slot, col) in key.iter_mut().zip(key_cols) {
                     *slot = col.map_or(Id::UNDEF, |c| table.cols[c][row]);
                 }
-                if !seen.contains(&key) {
-                    seen.insert(key.clone());
+                if let Some(count) = seen.get_mut(&key) {
+                    *count += 1;
+                } else {
+                    seen.insert(key.clone(), 1);
                     if seen.len() > limit {
-                        return seen.len();
+                        return KeySample {
+                            distinct: seen.len(),
+                            max_freq: seen.values().copied().max().unwrap_or(0),
+                            sampled,
+                        };
                     }
                 }
                 row += step;
             }
-            seen.len()
+            KeySample {
+                distinct: seen.len(),
+                max_freq: seen.values().copied().max().unwrap_or(0),
+                sampled,
+            }
         }
     }
 }
@@ -389,6 +558,33 @@ pub(super) fn whole_parallel_observing_merge_fallback(
     eager: bool,
     report: &mut ExprReport,
 ) -> Result<(Table, bool)> {
+    let (out, merge_fallback, _) =
+        whole_parallel_inner(ctx, table, keys, aggs, charged, eager, report)?;
+    Ok((out, merge_fallback))
+}
+
+#[cfg(test)]
+pub(crate) fn whole_parallel_observing_path(
+    ctx: &Ctx,
+    table: &Table,
+    keys: &[VarId],
+    aggs: &[(VarId, Agg)],
+    charged: bool,
+    eager: bool,
+    report: &mut ExprReport,
+) -> Result<(Table, bool, DispatchPath)> {
+    whole_parallel_inner(ctx, table, keys, aggs, charged, eager, report)
+}
+
+fn whole_parallel_inner(
+    ctx: &Ctx,
+    table: &Table,
+    keys: &[VarId],
+    aggs: &[(VarId, Agg)],
+    charged: bool,
+    eager: bool,
+    report: &mut ExprReport,
+) -> Result<(Table, bool, DispatchPath)> {
     ctx.check()?;
     let mut vars = keys.to_vec();
     vars.extend(aggs.iter().map(|(v, _)| *v));
@@ -404,6 +600,13 @@ pub(super) fn whole_parallel_observing_merge_fallback(
     let per_group = group_bytes_per_entry(keys.len(), &probe_accs);
     let acc_group_bytes: u64 = probe_accs.iter().map(|a| a.group_bytes()).sum();
     drop(probe_accs);
+
+    let agg_kinds: Vec<ParAggKind> = agg_list.iter().map(classify_agg).collect();
+    let has_parallel_distinct = !all_mergeable
+        && agg_list.iter().any(|a| a.distinct)
+        && agg_kinds
+            .iter()
+            .any(|k| !matches!(k, ParAggKind::SerialRefold));
 
     // Evaluate expression arguments once up front so neither parallel strategy nor any
     // sequential fallback re-evaluates them or duplicates ExprReport entries. Hold the
@@ -476,7 +679,7 @@ pub(super) fn whole_parallel_observing_merge_fallback(
             computed,
             expr_scratch,
         )?;
-        return Ok((out, false));
+        return Ok((out, false, DispatchPath::Sequential));
     }
 
     if keys.is_empty() {
@@ -496,7 +699,31 @@ pub(super) fn whole_parallel_observing_merge_fallback(
                 acc_group_bytes,
                 workers,
             )? {
-                RangeOutcome::Done(out) => return Ok((out, false)),
+                RangeOutcome::Done(out) => return Ok((out, false, DispatchPath::RangeSplit)),
+                RangeOutcome::TooManyGroups => {}
+                RangeOutcome::MemoryFallback { during_merge } => {
+                    merge_fallback = during_merge;
+                }
+            }
+        } else if has_parallel_distinct {
+            match run_low_card_distinct(
+                ctx,
+                table,
+                &key_cols,
+                &agg_list,
+                &agg_kinds,
+                &sources,
+                &mut expr_buf,
+                &vars,
+                charged,
+                eager,
+                per_group,
+                acc_group_bytes,
+                workers,
+            )? {
+                RangeOutcome::Done(out) => {
+                    return Ok((out, false, DispatchPath::LowCardDistinct));
+                }
                 RangeOutcome::TooManyGroups => {}
                 RangeOutcome::MemoryFallback { during_merge } => {
                     merge_fallback = during_merge;
@@ -515,11 +742,11 @@ pub(super) fn whole_parallel_observing_merge_fallback(
             computed,
             expr_scratch,
         )?;
-        return Ok((out, merge_fallback));
+        return Ok((out, merge_fallback, DispatchPath::Sequential));
     }
 
-    let sample_distinct = sample_distinct_keys(table, &key_cols, RANGE_SPLIT_SAMPLE_DISTINCT);
-    if all_mergeable && sample_distinct <= RANGE_SPLIT_SAMPLE_DISTINCT {
+    let sample = sample_key_stats(table, &key_cols, RANGE_SPLIT_SAMPLE_DISTINCT);
+    if all_mergeable && sample.distinct <= RANGE_SPLIT_SAMPLE_DISTINCT {
         match run_range_split(
             ctx,
             table,
@@ -534,7 +761,7 @@ pub(super) fn whole_parallel_observing_merge_fallback(
             acc_group_bytes,
             workers,
         )? {
-            RangeOutcome::Done(out) => return Ok((out, false)),
+            RangeOutcome::Done(out) => return Ok((out, false, DispatchPath::RangeSplit)),
             RangeOutcome::MemoryFallback { during_merge } => {
                 let (computed, expr_scratch) = expr_buf.take().expect("computed columns");
                 let out = whole_sequential_with_computed(
@@ -548,27 +775,71 @@ pub(super) fn whole_parallel_observing_merge_fallback(
                     computed,
                     expr_scratch,
                 )?;
-                return Ok((out, during_merge));
+                return Ok((out, during_merge, DispatchPath::Sequential));
             }
             RangeOutcome::TooManyGroups => {
                 // Fall through to key-hash partitioning for high-cardinality keys.
             }
         }
-    } else if !all_mergeable && sample_distinct <= 1 {
-        // Every sampled row shares one key and aggregates cannot merge across slices.
-        let (computed, expr_scratch) = expr_buf.take().expect("computed columns");
-        let out = whole_sequential_with_computed(
-            ctx,
-            table,
-            keys,
-            aggs,
-            charged,
-            eager,
-            &vars,
-            computed,
-            expr_scratch,
-        )?;
-        return Ok((out, false));
+    } else if !all_mergeable {
+        let low_card_or_skewed = sample.distinct <= 1
+            || (sample.distinct <= RANGE_SPLIT_SAMPLE_DISTINCT
+                && (sample.distinct <= workers.min(LOW_CARD_DISTINCT_MAX_KEYS)
+                    || sample.max_freq.saturating_mul(workers) >= sample.sampled));
+        if low_card_or_skewed && has_parallel_distinct {
+            match run_low_card_distinct(
+                ctx,
+                table,
+                &key_cols,
+                &agg_list,
+                &agg_kinds,
+                &sources,
+                &mut expr_buf,
+                &vars,
+                charged,
+                eager,
+                per_group,
+                acc_group_bytes,
+                workers,
+            )? {
+                RangeOutcome::Done(out) => {
+                    return Ok((out, false, DispatchPath::LowCardDistinct));
+                }
+                RangeOutcome::MemoryFallback { during_merge } => {
+                    let (computed, expr_scratch) = expr_buf.take().expect("computed columns");
+                    let out = whole_sequential_with_computed(
+                        ctx,
+                        table,
+                        keys,
+                        aggs,
+                        charged,
+                        eager,
+                        &vars,
+                        computed,
+                        expr_scratch,
+                    )?;
+                    return Ok((out, during_merge, DispatchPath::Sequential));
+                }
+                RangeOutcome::TooManyGroups => {
+                    // Fall through to key-hash partitioning for high-cardinality keys.
+                }
+            }
+        } else if sample.distinct <= 1 {
+            // Every sampled row shares one key and aggregates have no parallel DISTINCT path.
+            let (computed, expr_scratch) = expr_buf.take().expect("computed columns");
+            let out = whole_sequential_with_computed(
+                ctx,
+                table,
+                keys,
+                aggs,
+                charged,
+                eager,
+                &vars,
+                computed,
+                expr_scratch,
+            )?;
+            return Ok((out, false, DispatchPath::Sequential));
+        }
     }
 
     if let Some(out) = run_hash_partitioned(
@@ -585,7 +856,7 @@ pub(super) fn whole_parallel_observing_merge_fallback(
         acc_group_bytes,
         workers,
     )? {
-        return Ok((out, false));
+        return Ok((out, false, DispatchPath::KeyHash));
     }
 
     let (computed, expr_scratch) = expr_buf.take().expect("computed columns");
@@ -600,7 +871,7 @@ pub(super) fn whole_parallel_observing_merge_fallback(
         computed,
         expr_scratch,
     )?;
-    Ok((out, false))
+    Ok((out, false, DispatchPath::Sequential))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -999,6 +1270,1633 @@ fn run_range_split(
     if n == 0 {
         return Ok(RangeOutcome::Done(Table::new(vars.to_vec())));
     }
+    let mut out = Table::new(vars.to_vec());
+    for col in &mut out.cols {
+        col.reserve_exact(n);
+    }
+    for k in 0..nk {
+        for g in 0..n {
+            if g.is_multiple_of(4_096) {
+                ctx.check()?;
+            }
+            out.cols[k].push(merged.order[g * nk + k]);
+        }
+    }
+    merged.order = Vec::new();
+    merged.shrink_charge(
+        (n as u64)
+            .saturating_mul(merged.acc_group_bytes)
+            .saturating_add(merged.total_growth()),
+    );
+    for (a, acc) in merged.accs.iter_mut().enumerate() {
+        ctx.check()?;
+        for g in 0..n {
+            if g.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            let id = acc.finish(ctx, g)?;
+            out.cols[nk + a].push(id);
+        }
+    }
+    ctx.check()?;
+    out.len = n;
+    Ok(RangeOutcome::Done(out))
+}
+
+fn non_distinct_agg(agg: &Agg) -> Agg {
+    let mut copy = agg.clone();
+    copy.distinct = false;
+    copy
+}
+
+fn choose_distinct_stripe_rows(ctx: &Ctx, len: usize, workers: usize, bytes_per_row: u64) -> usize {
+    let max_rows = MAX_DISTINCT_STRIPE_ROWS.min(len);
+    let min_rows = MIN_DISTINCT_STRIPE_ROWS.min(len).max(workers);
+    if ctx.mem_limit == u64::MAX {
+        return max_rows;
+    }
+    let room = ctx.memory_room();
+    let target = (room / 4) / bytes_per_row.max(1);
+    let target = usize::try_from(target).unwrap_or(max_rows);
+    target.clamp(min_rows, max_rows)
+}
+
+enum DistinctAggOutcome {
+    Done {
+        acc: Box<dyn Accumulator>,
+        payload_bytes: u64,
+    },
+    Refused,
+    MemoryFallback {
+        during_merge: bool,
+    },
+}
+
+enum ValueSet {
+    Single(HashTable<Id>),
+    Grouped(HashTable<(u32, Id)>),
+}
+
+struct ValuePartState {
+    set: ValueSet,
+    counts: Vec<u64>,
+    acc: Option<Running>,
+    charge: Option<RetainedCharge>,
+    bytes: u64,
+    reserved: u64,
+    acc_bytes: u64,
+}
+
+impl ValuePartState {
+    fn new(
+        ctx: &Ctx,
+        agg: &Agg,
+        groups: usize,
+        single_group: bool,
+        is_count: bool,
+        charged: bool,
+    ) -> Result<Self> {
+        let non_distinct = non_distinct_agg(agg);
+        let acc = if is_count {
+            None
+        } else {
+            let mut r = Running::new(&non_distinct, charged);
+            r.init(groups);
+            Some(r)
+        };
+        let acc_bytes = if let Some(r) = &acc {
+            (groups as u64)
+                .saturating_mul(r.group_bytes())
+                .saturating_add(256)
+        } else {
+            (groups as u64).saturating_mul(8).saturating_add(256)
+        };
+        let charge = if charged {
+            ctx.retained_charge(acc_bytes)?
+        } else {
+            None
+        };
+        let set = if single_group {
+            ValueSet::Single(HashTable::new())
+        } else {
+            ValueSet::Grouped(HashTable::new())
+        };
+        Ok(Self {
+            set,
+            counts: if is_count {
+                vec![0u64; groups]
+            } else {
+                Vec::new()
+            },
+            acc,
+            charge,
+            bytes: acc_bytes,
+            reserved: acc_bytes,
+            acc_bytes,
+        })
+    }
+
+    fn retain(&mut self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let retained = self.bytes.saturating_add(bytes);
+        if retained > self.reserved {
+            let reserved = retained.saturating_add((retained / 8).max(PART_RETAIN_STEP));
+            if let Some(charge) = &mut self.charge {
+                if charge.resize(reserved).is_err() {
+                    charge.resize(retained)?;
+                    self.reserved = retained;
+                } else {
+                    self.reserved = reserved;
+                }
+            } else {
+                self.reserved = reserved;
+            }
+        }
+        self.bytes = retained;
+        Ok(())
+    }
+
+    fn retain_acc(&mut self, bytes: u64) -> Result<()> {
+        if bytes > 0 {
+            self.retain(bytes)?;
+            self.acc_bytes = self.acc_bytes.saturating_add(bytes);
+        }
+        Ok(())
+    }
+
+    fn drop_set(&mut self) {
+        self.set = ValueSet::Single(HashTable::new());
+        let target = self.acc_bytes.min(self.reserved);
+        if let Some(charge) = &mut self.charge
+            && target < self.reserved
+        {
+            let _ = charge.resize(target);
+        }
+        self.bytes = target;
+        self.reserved = target;
+    }
+}
+
+struct ValueWorkerScratch {
+    part_ids: Vec<u8>,
+    slot_buf: Vec<u16>,
+    out_ids: Vec<Id>,
+    out_slots: Vec<u16>,
+    offsets: [usize; MAX_HASH_PARTS + 1],
+    undef_counts: Vec<u64>,
+}
+
+impl ValueWorkerScratch {
+    fn new(max_w_len: usize, single_group: bool, groups: usize, track_undef: bool) -> Self {
+        Self {
+            part_ids: Vec::with_capacity(max_w_len),
+            slot_buf: if single_group {
+                Vec::new()
+            } else {
+                Vec::with_capacity(max_w_len)
+            },
+            out_ids: Vec::with_capacity(max_w_len),
+            out_slots: if single_group {
+                Vec::new()
+            } else {
+                Vec::with_capacity(max_w_len)
+            },
+            offsets: [0; MAX_HASH_PARTS + 1],
+            undef_counts: if track_undef {
+                vec![0u64; groups]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_value_distinct_agg(
+    ctx: &Ctx,
+    table: &Table,
+    agg: &Agg,
+    values: Option<&[Id]>,
+    key_cols: &[Option<usize>],
+    group_index: Option<&Index>,
+    groups: usize,
+    charged: bool,
+    workers: usize,
+) -> Result<DistinctAggOutcome> {
+    ctx.check()?;
+    let is_count = matches!(agg.func, AggregateFunction::Count);
+    let non_distinct = non_distinct_agg(agg);
+
+    // Unbound variable argument (`Arg::Unbound`): every row evaluates to `Id::UNDEF`.
+    let Some(vals) = values else {
+        let mut acc = Running::new(&non_distinct, charged);
+        acc.init(groups);
+        if !is_count && table.len > 0 {
+            // Every discovered group has at least one row, and every row is `Id::UNDEF`.
+            let ones = vec![1u64; groups];
+            acc.add_undef_counts(&ones);
+        }
+        return Ok(DistinctAggOutcome::Done {
+            acc: Box::new(acc),
+            payload_bytes: 0,
+        });
+    };
+
+    if table.len == 0 {
+        let mut acc = Running::new(&non_distinct, charged);
+        acc.init(groups);
+        return Ok(DistinctAggOutcome::Done {
+            acc: Box::new(acc),
+            payload_bytes: 0,
+        });
+    }
+
+    let single_group = groups == 1;
+    let parts_count = (workers * 2)
+        .next_power_of_two()
+        .clamp(MIN_HASH_PARTS, MAX_HASH_PARTS);
+    let part_mask = parts_count - 1;
+
+    let bytes_per_row: u64 = if single_group { 9 } else { 13 };
+    let stripe_rows = choose_distinct_stripe_rows(ctx, table.len, workers, bytes_per_row);
+    let max_w_len = stripe_rows.div_ceil(workers);
+    let track_undef = !is_count;
+    let undef_bytes = if track_undef {
+        (workers as u64).saturating_mul(groups as u64 * 8 + 64)
+    } else {
+        0
+    };
+    let flush_bytes = if is_count {
+        0
+    } else {
+        (parts_count as u64).saturating_mul(DISTINCT_FLUSH_BATCH as u64 * 12 + 128)
+    };
+    let stripe_scratch_bytes = (workers as u64)
+        .saturating_mul(
+            (max_w_len as u64)
+                .saturating_mul(bytes_per_row)
+                .saturating_add(512),
+        )
+        .saturating_add(undef_bytes)
+        .saturating_add(flush_bytes)
+        .saturating_add(1024);
+    let stripe_charge = match ctx.charge(stripe_scratch_bytes) {
+        Ok(c) => c,
+        Err(e) if is_memory_budget_error(&e) => {
+            return Ok(DistinctAggOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+
+    let mut part_states: Vec<ValuePartState> = Vec::with_capacity(parts_count);
+    for _ in 0..parts_count {
+        match ValuePartState::new(ctx, agg, groups, single_group, is_count, charged) {
+            Ok(state) => part_states.push(state),
+            Err(e) if is_memory_budget_error(&e) => {
+                return Ok(DistinctAggOutcome::MemoryFallback {
+                    during_merge: false,
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let mut worker_scratch: Vec<ValueWorkerScratch> = (0..workers)
+        .map(|_| ValueWorkerScratch::new(max_w_len, single_group, groups, track_undef))
+        .collect();
+    let mut undef_counts = if track_undef {
+        vec![0u64; groups]
+    } else {
+        Vec::new()
+    };
+
+    let mut stripe_start = 0usize;
+    while stripe_start < table.len {
+        ctx.check()?;
+        let stripe_end = (stripe_start + stripe_rows).min(table.len);
+        let stripe_len = stripe_end - stripe_start;
+
+        // Stripe Pass 1: parallel flat radix scatter into bounded worker buffers.
+        let abort = AtomicBool::new(false);
+        let scatter_res: Vec<std::result::Result<(), WorkerErr>> = worker_scratch
+            .par_iter_mut()
+            .enumerate()
+            .map(|(w, ws)| {
+                let s_start = stripe_start + w * stripe_len / workers;
+                let s_end = stripe_start + (w + 1) * stripe_len / workers;
+                let w_len = s_end - s_start;
+                ws.offsets[..=parts_count].fill(0);
+                ws.out_ids.clear();
+                ws.out_slots.clear();
+                if track_undef {
+                    ws.undef_counts.fill(0);
+                }
+                if w_len == 0 {
+                    return Ok(());
+                }
+                if abort.load(Ordering::Relaxed) {
+                    return Err(WorkerErr::Aborted);
+                }
+                ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+
+                ws.part_ids.clear();
+                let mut counts = [0usize; MAX_HASH_PARTS];
+                if single_group {
+                    for (i, &id) in vals[s_start..s_end].iter().enumerate() {
+                        if i.is_multiple_of(4_096) {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err(WorkerErr::Aborted);
+                            }
+                            ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                        }
+                        if id.is_undef() {
+                            if track_undef {
+                                ws.undef_counts[0] += 1;
+                            }
+                            ws.part_ids.push(UNDEF_PART);
+                        } else {
+                            let p = part_of(value_hash_single(id), part_mask);
+                            ws.part_ids.push(p as u8);
+                            counts[p] += 1;
+                        }
+                    }
+                    let mut total = 0usize;
+                    for (offset, &count) in ws.offsets[..parts_count]
+                        .iter_mut()
+                        .zip(&counts[..parts_count])
+                    {
+                        *offset = total;
+                        total += count;
+                    }
+                    ws.offsets[parts_count] = total;
+                    ws.out_ids.resize(total, Id::UNDEF);
+                    let mut cursor = [0usize; MAX_HASH_PARTS];
+                    cursor[..parts_count].copy_from_slice(&ws.offsets[..parts_count]);
+                    for (&id, &p) in vals[s_start..s_end].iter().zip(&ws.part_ids) {
+                        if p != UNDEF_PART {
+                            let pos = cursor[p as usize];
+                            cursor[p as usize] = pos + 1;
+                            ws.out_ids[pos] = id;
+                        }
+                    }
+                } else {
+                    let index = group_index.expect("group index for multi-group distinct");
+                    ws.slot_buf.clear();
+                    let mut key_buf = vec![Id::UNDEF; key_cols.len()];
+                    for (i, &id) in vals[s_start..s_end].iter().enumerate() {
+                        if i.is_multiple_of(4_096) {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err(WorkerErr::Aborted);
+                            }
+                            ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                        }
+                        let slot =
+                            lookup_group_slot(table, key_cols, index, s_start + i, &mut key_buf);
+                        ws.slot_buf.push(slot as u16);
+                        if id.is_undef() {
+                            if track_undef {
+                                ws.undef_counts[slot as usize] += 1;
+                            }
+                            ws.part_ids.push(UNDEF_PART);
+                        } else {
+                            let p = part_of(value_hash_grouped(slot, id), part_mask);
+                            ws.part_ids.push(p as u8);
+                            counts[p] += 1;
+                        }
+                    }
+                    let mut total = 0usize;
+                    for (offset, &count) in ws.offsets[..parts_count]
+                        .iter_mut()
+                        .zip(&counts[..parts_count])
+                    {
+                        *offset = total;
+                        total += count;
+                    }
+                    ws.offsets[parts_count] = total;
+                    ws.out_ids.resize(total, Id::UNDEF);
+                    ws.out_slots.resize(total, 0);
+                    let mut cursor = [0usize; MAX_HASH_PARTS];
+                    cursor[..parts_count].copy_from_slice(&ws.offsets[..parts_count]);
+                    for ((&id, &slot), &p) in vals[s_start..s_end]
+                        .iter()
+                        .zip(&ws.slot_buf)
+                        .zip(&ws.part_ids)
+                    {
+                        if p != UNDEF_PART {
+                            let pos = cursor[p as usize];
+                            cursor[p as usize] = pos + 1;
+                            ws.out_ids[pos] = id;
+                            ws.out_slots[pos] = slot;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .collect();
+
+        let mut saw_memory = false;
+        for res in scatter_res {
+            match res {
+                Ok(()) => {}
+                Err(WorkerErr::Real(e)) => return Err(e),
+                Err(WorkerErr::Memory) => saw_memory = true,
+                Err(WorkerErr::TooManyGroups | WorkerErr::Aborted) => {}
+            }
+        }
+        if saw_memory {
+            return Ok(DistinctAggOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+        if track_undef {
+            for ws in &worker_scratch {
+                for (dst, &src) in undef_counts.iter_mut().zip(&ws.undef_counts) {
+                    *dst += src;
+                }
+            }
+        }
+
+        // Stripe Pass 2: parallel per-partition deduplication and partial folding in row order.
+        let abort = AtomicBool::new(false);
+        let dedup_res: Vec<std::result::Result<(), WorkerErr>> = part_states
+            .par_iter_mut()
+            .enumerate()
+            .map(|(p, part)| {
+                let mut fresh_slots: Vec<u32> = if is_count {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(DISTINCT_FLUSH_BATCH)
+                };
+                let mut fresh_vals: Vec<Id> = if is_count {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(DISTINCT_FLUSH_BATCH)
+                };
+
+                for ws in &worker_scratch {
+                    let lo = ws.offsets[p];
+                    let hi = ws.offsets[p + 1];
+                    if lo == hi {
+                        continue;
+                    }
+                    if abort.load(Ordering::Relaxed) {
+                        return Err(WorkerErr::Aborted);
+                    }
+                    ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+
+                    if single_group {
+                        for (i, &id) in ws.out_ids[lo..hi].iter().enumerate() {
+                            if i.is_multiple_of(1_024) {
+                                if abort.load(Ordering::Relaxed) {
+                                    return Err(WorkerErr::Aborted);
+                                }
+                                ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                            }
+                            let h = value_hash_single(id);
+                            let fresh = match &mut part.set {
+                                ValueSet::Single(set) => {
+                                    if set.find(h, |&x| x == id).is_some() {
+                                        false
+                                    } else {
+                                        let delta = hbtable_insert_growth(set);
+                                        if delta > 0 {
+                                            part.retain(delta)
+                                                .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                                        }
+                                        let ValueSet::Single(set) = &mut part.set else {
+                                            unreachable!("single-group value set")
+                                        };
+                                        set.insert_unique(h, id, |&x| value_hash_single(x));
+                                        true
+                                    }
+                                }
+                                ValueSet::Grouped(_) => unreachable!("single-group value set"),
+                            };
+                            if fresh {
+                                if is_count {
+                                    part.counts[0] += 1;
+                                } else {
+                                    fresh_slots.push(0);
+                                    fresh_vals.push(id);
+                                    if fresh_vals.len() >= DISTINCT_FLUSH_BATCH {
+                                        flush_distinct_sum_batch(
+                                            ctx,
+                                            table,
+                                            part,
+                                            &mut fresh_slots,
+                                            &mut fresh_vals,
+                                        )
+                                        .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let ids = &ws.out_ids[lo..hi];
+                        let slots = &ws.out_slots[lo..hi];
+                        for (i, (&id, &slot_u16)) in ids.iter().zip(slots).enumerate() {
+                            if i.is_multiple_of(1_024) {
+                                if abort.load(Ordering::Relaxed) {
+                                    return Err(WorkerErr::Aborted);
+                                }
+                                ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                            }
+                            let slot = u32::from(slot_u16);
+                            let entry = (slot, id);
+                            let h = value_hash_grouped(slot, id);
+                            let fresh = match &mut part.set {
+                                ValueSet::Grouped(set) => {
+                                    if set.find(h, |&x| x == entry).is_some() {
+                                        false
+                                    } else {
+                                        let delta = hbtable_insert_growth(set);
+                                        if delta > 0 {
+                                            part.retain(delta)
+                                                .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                                        }
+                                        let ValueSet::Grouped(set) = &mut part.set else {
+                                            unreachable!("grouped value set")
+                                        };
+                                        set.insert_unique(h, entry, |&(s, v)| {
+                                            value_hash_grouped(s, v)
+                                        });
+                                        true
+                                    }
+                                }
+                                ValueSet::Single(_) => unreachable!("grouped value set"),
+                            };
+                            if fresh {
+                                if is_count {
+                                    part.counts[slot as usize] += 1;
+                                } else {
+                                    fresh_slots.push(slot);
+                                    fresh_vals.push(id);
+                                    if fresh_vals.len() >= DISTINCT_FLUSH_BATCH {
+                                        flush_distinct_sum_batch(
+                                            ctx,
+                                            table,
+                                            part,
+                                            &mut fresh_slots,
+                                            &mut fresh_vals,
+                                        )
+                                        .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !fresh_vals.is_empty() {
+                    flush_distinct_sum_batch(ctx, table, part, &mut fresh_slots, &mut fresh_vals)
+                        .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                }
+                Ok(())
+            })
+            .collect();
+
+        let mut saw_memory = false;
+        for res in dedup_res {
+            match res {
+                Ok(()) => {}
+                Err(WorkerErr::Real(e)) => return Err(e),
+                Err(WorkerErr::Memory) => saw_memory = true,
+                Err(WorkerErr::TooManyGroups | WorkerErr::Aborted) => {}
+            }
+        }
+        if saw_memory {
+            return Ok(DistinctAggOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+        stripe_start = stripe_end;
+    }
+
+    // Release all stripe scatter scratch before deterministic partition merge.
+    drop(worker_scratch);
+    drop(stripe_charge);
+
+    if is_count {
+        let mut totals = vec![0u64; groups];
+        for part in &part_states {
+            for (dst, &src) in totals.iter_mut().zip(&part.counts) {
+                *dst += src;
+            }
+        }
+        drop(part_states);
+        let mut acc = Running::new(&non_distinct, false);
+        acc.init(groups);
+        acc.set_counts(&totals);
+        return Ok(DistinctAggOutcome::Done {
+            acc: Box::new(acc),
+            payload_bytes: 0,
+        });
+    }
+
+    // Free every partition's dedup table before merging `SUM`/`AVG` subtotals.
+    for part in &mut part_states {
+        part.drop_set();
+    }
+    let identity_into: Vec<u32> = (0..groups as u32).collect();
+    let mut iter = part_states.into_iter();
+    let mut base = iter.next().expect("at least one partition");
+    let mut base_acc = base.acc.take().expect("SUM/AVG accumulator");
+    base_acc.add_undef_counts(&undef_counts);
+
+    for mut part in iter {
+        ctx.check()?;
+        let mut other_acc = part.acc.take().expect("SUM/AVG accumulator");
+        let mut retain = |delta| base.retain_acc(delta);
+        let merge_res = base_acc.merge_unordered(ctx, &mut other_acc, &identity_into, &mut retain);
+        let _ = base_acc.take_growth();
+        match merge_res {
+            Ok(()) => {}
+            Err(Error::Unsupported(_)) => return Ok(DistinctAggOutcome::Refused),
+            Err(e) if is_memory_budget_error(&e) => {
+                return Ok(DistinctAggOutcome::MemoryFallback { during_merge: true });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let payload_bytes = base_acc.sum_payload_bytes();
+    drop(base);
+    Ok(DistinctAggOutcome::Done {
+        acc: Box::new(base_acc),
+        payload_bytes,
+    })
+}
+
+fn flush_distinct_sum_batch(
+    ctx: &Ctx,
+    table: &Table,
+    part: &mut ValuePartState,
+    fresh_slots: &mut Vec<u32>,
+    fresh_vals: &mut Vec<Id>,
+) -> Result<()> {
+    let mut acc = part.acc.take().expect("SUM/AVG accumulator");
+    let batch = Batch {
+        table,
+        arg: Arg::Column(fresh_vals),
+        rows: None,
+        weights: None,
+        base: 0,
+    };
+    let mut retain = |delta| part.retain_acc(delta);
+    let mut budget = BatchBudget::Retain(&mut retain);
+    let res = acc.add_batch(ctx, &batch, fresh_slots, &mut budget);
+    let _ = acc.take_growth();
+    part.acc = Some(acc);
+    fresh_slots.clear();
+    fresh_vals.clear();
+    res
+}
+
+struct StarPartState {
+    set: HashTable<(u32, u64)>,
+    counts: Vec<u64>,
+    charge: Option<RetainedCharge>,
+    bytes: u64,
+    reserved: u64,
+}
+
+impl StarPartState {
+    fn new(ctx: &Ctx, groups: usize, charged: bool) -> Result<Self> {
+        let base = (groups as u64).saturating_mul(8).saturating_add(256);
+        let charge = if charged {
+            ctx.retained_charge(base)?
+        } else {
+            None
+        };
+        Ok(Self {
+            set: HashTable::new(),
+            counts: vec![0u64; groups],
+            charge,
+            bytes: base,
+            reserved: base,
+        })
+    }
+
+    fn retain(&mut self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let retained = self.bytes.saturating_add(bytes);
+        if retained > self.reserved {
+            let reserved = retained.saturating_add((retained / 8).max(PART_RETAIN_STEP));
+            if let Some(charge) = &mut self.charge {
+                if charge.resize(reserved).is_err() {
+                    charge.resize(retained)?;
+                    self.reserved = retained;
+                } else {
+                    self.reserved = reserved;
+                }
+            } else {
+                self.reserved = reserved;
+            }
+        }
+        self.bytes = retained;
+        Ok(())
+    }
+}
+
+struct StarWorkerScratch {
+    part_ids: Vec<u8>,
+    row_hashes: Vec<u64>,
+    out_rows: Vec<u32>,
+    out_hashes: Vec<u64>,
+    offsets: [usize; MAX_HASH_PARTS + 1],
+}
+
+impl StarWorkerScratch {
+    fn new(max_w_len: usize) -> Self {
+        Self {
+            part_ids: Vec::with_capacity(max_w_len),
+            row_hashes: Vec::with_capacity(max_w_len),
+            out_rows: Vec::with_capacity(max_w_len),
+            out_hashes: Vec::with_capacity(max_w_len),
+            offsets: [0; MAX_HASH_PARTS + 1],
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_star_distinct_agg(
+    ctx: &Ctx,
+    table: &Table,
+    agg: &Agg,
+    key_cols: &[Option<usize>],
+    group_index: Option<&Index>,
+    groups: usize,
+    charged: bool,
+    workers: usize,
+) -> Result<DistinctAggOutcome> {
+    ctx.check()?;
+    let non_distinct = non_distinct_agg(agg);
+    if table.len == 0 {
+        let mut acc = Running::new(&non_distinct, false);
+        acc.init(groups);
+        return Ok(DistinctAggOutcome::Done {
+            acc: Box::new(acc),
+            payload_bytes: 0,
+        });
+    }
+    if table.cols.is_empty() {
+        let mut acc = Running::new(&non_distinct, false);
+        acc.init(groups);
+        let counts = vec![1u64; groups];
+        acc.set_counts(&counts);
+        return Ok(DistinctAggOutcome::Done {
+            acc: Box::new(acc),
+            payload_bytes: 0,
+        });
+    }
+
+    let parts_count = (workers * 2)
+        .next_power_of_two()
+        .clamp(MIN_HASH_PARTS, MAX_HASH_PARTS);
+    let part_mask = parts_count - 1;
+
+    // 1 B part_id + 8 B row_hash + 4 B out_row + 8 B out_hash = 21 B/row.
+    let bytes_per_row: u64 = 21;
+    let stripe_rows = choose_distinct_stripe_rows(ctx, table.len, workers, bytes_per_row);
+    let max_w_len = stripe_rows.div_ceil(workers);
+    let stripe_scratch_bytes = (workers as u64)
+        .saturating_mul(
+            (max_w_len as u64)
+                .saturating_mul(bytes_per_row)
+                .saturating_add(512),
+        )
+        .saturating_add(1024);
+    let stripe_charge = match ctx.charge(stripe_scratch_bytes) {
+        Ok(c) => c,
+        Err(e) if is_memory_budget_error(&e) => {
+            return Ok(DistinctAggOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+
+    let mut part_states: Vec<StarPartState> = Vec::with_capacity(parts_count);
+    for _ in 0..parts_count {
+        match StarPartState::new(ctx, groups, charged) {
+            Ok(state) => part_states.push(state),
+            Err(e) if is_memory_budget_error(&e) => {
+                return Ok(DistinctAggOutcome::MemoryFallback {
+                    during_merge: false,
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let mut worker_scratch: Vec<StarWorkerScratch> = (0..workers)
+        .map(|_| StarWorkerScratch::new(max_w_len))
+        .collect();
+
+    let mut stripe_start = 0usize;
+    while stripe_start < table.len {
+        ctx.check()?;
+        let stripe_end = (stripe_start + stripe_rows).min(table.len);
+        let stripe_len = stripe_end - stripe_start;
+
+        // Stripe Pass 1: parallel full-row hashing and bounded flat radix scatter.
+        let abort = AtomicBool::new(false);
+        let scatter_res: Vec<std::result::Result<(), WorkerErr>> = worker_scratch
+            .par_iter_mut()
+            .enumerate()
+            .map(|(w, ws)| {
+                let s_start = stripe_start + w * stripe_len / workers;
+                let s_end = stripe_start + (w + 1) * stripe_len / workers;
+                let w_len = s_end - s_start;
+                ws.offsets[..=parts_count].fill(0);
+                ws.out_rows.clear();
+                ws.out_hashes.clear();
+                if w_len == 0 {
+                    return Ok(());
+                }
+                if abort.load(Ordering::Relaxed) {
+                    return Err(WorkerErr::Aborted);
+                }
+                ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+
+                ws.part_ids.clear();
+                ws.row_hashes.clear();
+                let mut counts = [0usize; MAX_HASH_PARTS];
+                for offset in 0..w_len {
+                    if offset.is_multiple_of(4_096) {
+                        if abort.load(Ordering::Relaxed) {
+                            return Err(WorkerErr::Aborted);
+                        }
+                        ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                    }
+                    let h = full_row_hash(table, s_start + offset);
+                    let p = part_of(h, part_mask);
+                    ws.row_hashes.push(h);
+                    ws.part_ids.push(p as u8);
+                    counts[p] += 1;
+                }
+                let mut total = 0usize;
+                for (offset, &count) in ws.offsets[..parts_count]
+                    .iter_mut()
+                    .zip(&counts[..parts_count])
+                {
+                    *offset = total;
+                    total += count;
+                }
+                ws.offsets[parts_count] = total;
+                ws.out_rows.resize(total, 0);
+                ws.out_hashes.resize(total, 0);
+                let mut cursor = [0usize; MAX_HASH_PARTS];
+                cursor[..parts_count].copy_from_slice(&ws.offsets[..parts_count]);
+                for (offset, (&h, &p)) in ws.row_hashes.iter().zip(&ws.part_ids).enumerate() {
+                    let pos = cursor[p as usize];
+                    cursor[p as usize] = pos + 1;
+                    ws.out_rows[pos] = (s_start + offset) as u32;
+                    ws.out_hashes[pos] = h;
+                }
+                Ok(())
+            })
+            .collect();
+
+        let mut saw_memory = false;
+        for res in scatter_res {
+            match res {
+                Ok(()) => {}
+                Err(WorkerErr::Real(e)) => return Err(e),
+                Err(WorkerErr::Memory) => saw_memory = true,
+                Err(WorkerErr::TooManyGroups | WorkerErr::Aborted) => {}
+            }
+        }
+        if saw_memory {
+            return Ok(DistinctAggOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+
+        // Stripe Pass 2: parallel per-partition full-row deduplication.
+        let abort = AtomicBool::new(false);
+        let dedup_res: Vec<std::result::Result<(), WorkerErr>> = part_states
+            .par_iter_mut()
+            .enumerate()
+            .map(|(p, part)| {
+                let mut key_buf = vec![Id::UNDEF; key_cols.len()];
+                for ws in &worker_scratch {
+                    let lo = ws.offsets[p];
+                    let hi = ws.offsets[p + 1];
+                    if lo == hi {
+                        continue;
+                    }
+                    if abort.load(Ordering::Relaxed) {
+                        return Err(WorkerErr::Aborted);
+                    }
+                    ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+
+                    for (i, (&r, &h)) in ws.out_rows[lo..hi]
+                        .iter()
+                        .zip(&ws.out_hashes[lo..hi])
+                        .enumerate()
+                    {
+                        if i.is_multiple_of(1_024) {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err(WorkerErr::Aborted);
+                            }
+                            ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                        }
+                        let found = part
+                            .set
+                            .find(h, |&(existing, eh)| {
+                                eh == h && rows_equal(table, existing as usize, r as usize)
+                            })
+                            .is_some();
+                        if !found {
+                            let delta = hbtable_insert_growth(&part.set);
+                            if delta > 0 {
+                                part.retain(delta)
+                                    .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                            }
+                            part.set.insert_unique(h, (r, h), |&(_, eh)| eh);
+                            let slot = match group_index {
+                                None => 0usize,
+                                Some(index) => lookup_group_slot(
+                                    table,
+                                    key_cols,
+                                    index,
+                                    r as usize,
+                                    &mut key_buf,
+                                ) as usize,
+                            };
+                            part.counts[slot] += 1;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .collect();
+
+        let mut saw_memory = false;
+        for res in dedup_res {
+            match res {
+                Ok(()) => {}
+                Err(WorkerErr::Real(e)) => return Err(e),
+                Err(WorkerErr::Memory) => saw_memory = true,
+                Err(WorkerErr::TooManyGroups | WorkerErr::Aborted) => {}
+            }
+        }
+        if saw_memory {
+            return Ok(DistinctAggOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+        stripe_start = stripe_end;
+    }
+
+    drop(worker_scratch);
+    drop(stripe_charge);
+
+    let mut totals = vec![0u64; groups];
+    for part in &part_states {
+        for (dst, &src) in totals.iter_mut().zip(&part.counts) {
+            *dst += src;
+        }
+    }
+    drop(part_states);
+    let mut acc = Running::new(&non_distinct, false);
+    acc.init(groups);
+    acc.set_counts(&totals);
+    Ok(DistinctAggOutcome::Done {
+        acc: Box::new(acc),
+        payload_bytes: 0,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_low_card_distinct(
+    ctx: &Ctx,
+    table: &Table,
+    key_cols: &[Option<usize>],
+    agg_list: &[Agg],
+    agg_kinds: &[ParAggKind],
+    sources: &[Source],
+    expr_buf: &mut ExprScratch<'_>,
+    vars: &[VarId],
+    charged: bool,
+    eager: bool,
+    per_group: u64,
+    acc_group_bytes: u64,
+    workers: usize,
+) -> Result<RangeOutcome> {
+    let nk = key_cols.len();
+    let width = vars.len();
+    let len = table.len;
+    let computed_slice = &expr_buf.as_ref().expect("computed columns").0;
+
+    let range_indices: Vec<usize> = agg_kinds
+        .iter()
+        .enumerate()
+        .filter_map(|(a, &k)| (k == ParAggKind::RangeMergeable).then_some(a))
+        .collect();
+    let range_aggs: Vec<Agg> = range_indices
+        .iter()
+        .map(|&a| non_distinct_agg(&agg_list[a]))
+        .collect();
+    let range_probe = accumulators(ctx, &range_aggs, charged, false);
+    let range_per_group = group_bytes_per_entry(nk, &range_probe);
+    let range_acc_group_bytes: u64 = range_probe.iter().map(|a| a.group_bytes()).sum();
+    drop(range_probe);
+
+    let mut refused = vec![false; agg_list.len()];
+    for (a, &k) in agg_kinds.iter().enumerate() {
+        if k == ParAggKind::SerialRefold {
+            refused[a] = true;
+        }
+    }
+
+    // Phase 1: discover global groups in first-appearance order and fold range-mergeable
+    // aggregates across contiguous slices. Skipped entirely for ungrouped pure-DISTINCT.
+    let mut merged = if nk == 0 && range_indices.is_empty() {
+        ctx.check_rows(1)?;
+        if eager {
+            ctx.check_output_rows(1)?;
+        }
+        let mut state = match LocalState::new(ctx, 0, &[], charged, per_group, acc_group_bytes) {
+            Ok(s) => s,
+            Err(e) if is_memory_budget_error(&e) => {
+                return Ok(RangeOutcome::MemoryFallback {
+                    during_merge: false,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = state.insert_ungrouped(0) {
+            if is_memory_budget_error(&e) {
+                return Ok(RangeOutcome::MemoryFallback {
+                    during_merge: false,
+                });
+            }
+            return Err(e);
+        }
+        if eager && let Err(e) = ctx.check_output(1, width) {
+            if is_memory_budget_error(&e) {
+                return Ok(RangeOutcome::MemoryFallback {
+                    during_merge: false,
+                });
+            }
+            return Err(e);
+        }
+        state
+    } else {
+        let abort = AtomicBool::new(false);
+        let results: Vec<std::result::Result<LocalState, WorkerErr>> = (0..workers)
+            .into_par_iter()
+            .map(|w| {
+                let start = w * len / workers;
+                let end = (w + 1) * len / workers;
+                if abort.load(Ordering::Relaxed) {
+                    return Err(WorkerErr::Aborted);
+                }
+                ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+
+                let mut local = LocalState::new(
+                    ctx,
+                    nk,
+                    &range_aggs,
+                    charged,
+                    range_per_group,
+                    range_acc_group_bytes,
+                )
+                .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                if nk == 0 {
+                    ctx.check_rows(1)
+                        .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                    if eager {
+                        ctx.check_output_rows(1)
+                            .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                    }
+                    local
+                        .insert_ungrouped(start as u32)
+                        .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                }
+
+                let mut slots: Vec<u32> = Vec::new();
+                let mut key_buf: Vec<Id> = vec![Id::UNDEF; nk];
+                let mut base = start;
+                while base < end {
+                    if abort.load(Ordering::Relaxed) {
+                        return Err(WorkerErr::Aborted);
+                    }
+                    ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                    let chunk_end = end.min(base + CHUNK_ROWS);
+                    let chunk_len = chunk_end - base;
+                    let _slot_charge = if !range_indices.is_empty() {
+                        Some(
+                            ctx.charge(chunk_len as u64 * 4 + 64)
+                                .map_err(|e| WorkerErr::from_error(e, &abort))?,
+                        )
+                    } else {
+                        None
+                    };
+                    if !range_indices.is_empty() {
+                        slots.clear();
+                        slots.reserve(chunk_len);
+                    }
+
+                    if nk == 0 {
+                        slots.resize(chunk_len, 0);
+                    } else if let [Some(col)] = key_cols {
+                        let column = &table.cols[*col];
+                        for (offset, &id) in column[base..chunk_end].iter().enumerate() {
+                            if offset.is_multiple_of(1024) {
+                                if abort.load(Ordering::Relaxed) {
+                                    return Err(WorkerErr::Aborted);
+                                }
+                                ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                            }
+                            let found = match &local.index {
+                                Index::One(index) => index.get(&id).copied(),
+                                Index::Many(_) => unreachable!("a one-key index"),
+                            };
+                            let slot = match found {
+                                Some(g) => g,
+                                None => {
+                                    if local.groups >= RANGE_SPLIT_MAX_GROUPS {
+                                        abort.store(true, Ordering::Relaxed);
+                                        return Err(WorkerErr::TooManyGroups);
+                                    }
+                                    let next_groups = local.groups.saturating_add(1);
+                                    ctx.check_rows(next_groups)
+                                        .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                                    if eager {
+                                        ctx.check_output_rows(next_groups)
+                                            .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                                    }
+                                    local
+                                        .insert(&[id], (base + offset) as u32)
+                                        .map_err(|e| WorkerErr::from_error(e, &abort))?
+                                }
+                            };
+                            if !range_indices.is_empty() {
+                                slots.push(slot);
+                            }
+                        }
+                    } else {
+                        for row in base..chunk_end {
+                            if (row - base).is_multiple_of(1024) {
+                                if abort.load(Ordering::Relaxed) {
+                                    return Err(WorkerErr::Aborted);
+                                }
+                                ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                            }
+                            for (k, col) in key_buf.iter_mut().zip(key_cols) {
+                                *k = col.map_or(Id::UNDEF, |c| table.cols[c][row]);
+                            }
+                            let found = match &local.index {
+                                Index::One(index) => index.get(&key_buf[0]).copied(),
+                                Index::Many(index) => index.get(key_buf.as_slice()).copied(),
+                            };
+                            let slot = match found {
+                                Some(g) => g,
+                                None => {
+                                    if local.groups >= RANGE_SPLIT_MAX_GROUPS {
+                                        abort.store(true, Ordering::Relaxed);
+                                        return Err(WorkerErr::TooManyGroups);
+                                    }
+                                    let next_groups = local.groups.saturating_add(1);
+                                    ctx.check_rows(next_groups)
+                                        .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                                    if eager {
+                                        ctx.check_output_rows(next_groups)
+                                            .map_err(|e| WorkerErr::from_error(e, &abort))?;
+                                    }
+                                    local
+                                        .insert(&key_buf, row as u32)
+                                        .map_err(|e| WorkerErr::from_error(e, &abort))?
+                                }
+                            };
+                            if !range_indices.is_empty() {
+                                slots.push(slot);
+                            }
+                        }
+                    }
+
+                    for (ri, &orig_a) in range_indices.iter().enumerate() {
+                        if abort.load(Ordering::Relaxed) {
+                            return Err(WorkerErr::Aborted);
+                        }
+                        ctx.check().map_err(|e| WorkerErr::from_error(e, &abort))?;
+                        let arg = match (&sources[orig_a], &computed_slice[orig_a]) {
+                            (_, Some(values)) => Arg::Column(&values[base..chunk_end]),
+                            (Source::Star | Source::Rows, _) => Arg::Star,
+                            (Source::Column(Some(c)), _) => {
+                                Arg::Column(&table.cols[*c][base..chunk_end])
+                            }
+                            (Source::Column(None), _) => Arg::Unbound,
+                            (Source::Expr(_), None) => unreachable!("a computed argument"),
+                        };
+                        let batch = Batch {
+                            table,
+                            arg,
+                            rows: None,
+                            weights: None,
+                            base,
+                        };
+                        let mut acc = std::mem::replace(
+                            &mut local.accs[ri],
+                            accumulator(ctx, &range_aggs[ri], false, false),
+                        );
+                        let mut retain = |delta| local.record_growth(ri, delta);
+                        let mut budget = BatchBudget::Retain(&mut retain);
+                        let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
+                        let _ = acc.take_growth();
+                        local.accs[ri] = acc;
+                        add_res.map_err(|e| WorkerErr::from_error(e, &abort))?;
+                    }
+                    base = chunk_end;
+                }
+                Ok(local)
+            })
+            .collect();
+
+        let mut parts: Vec<LocalState> = Vec::with_capacity(workers);
+        let mut saw_memory = false;
+        let mut saw_too_many = false;
+        for res in results {
+            match res {
+                Ok(state) => parts.push(state),
+                Err(WorkerErr::Real(err)) => return Err(err),
+                Err(WorkerErr::Memory) => saw_memory = true,
+                Err(WorkerErr::TooManyGroups) => saw_too_many = true,
+                Err(WorkerErr::Aborted) => {}
+            }
+        }
+        if saw_memory {
+            return Ok(RangeOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+        if saw_too_many {
+            return Ok(RangeOutcome::TooManyGroups);
+        }
+
+        let mut iter = parts.into_iter();
+        let mut state = iter.next().expect("at least one worker");
+        ctx.check_rows(state.groups)?;
+        if eager && let Err(e) = ctx.check_output(state.groups, width) {
+            if is_memory_budget_error(&e) {
+                return Ok(RangeOutcome::MemoryFallback {
+                    during_merge: false,
+                });
+            }
+            return Err(e);
+        }
+
+        let mut into: Vec<u32> = Vec::new();
+        for mut part in iter {
+            ctx.check()?;
+            into.clear();
+            into.reserve(part.groups);
+            if nk == 0 {
+                into.push(0);
+            } else {
+                for g in 0..part.groups {
+                    let key = &part.order[g * nk..(g + 1) * nk];
+                    let found = match &state.index {
+                        Index::One(index) => index.get(&key[0]).copied(),
+                        Index::Many(index) => index.get(key).copied(),
+                    };
+                    let slot = match found {
+                        Some(slot) => slot,
+                        None => {
+                            if state.groups >= RANGE_SPLIT_MAX_GROUPS {
+                                return Ok(RangeOutcome::TooManyGroups);
+                            }
+                            ctx.check_rows(state.groups.saturating_add(1))?;
+                            if eager
+                                && let Err(e) =
+                                    ctx.check_output(state.groups.saturating_add(1), width)
+                            {
+                                if is_memory_budget_error(&e) {
+                                    return Ok(RangeOutcome::MemoryFallback {
+                                        during_merge: false,
+                                    });
+                                }
+                                return Err(e);
+                            }
+                            match state.insert(key, part.first_row[g]) {
+                                Ok(slot) => slot,
+                                Err(e) if is_memory_budget_error(&e) => {
+                                    return Ok(RangeOutcome::MemoryFallback {
+                                        during_merge: false,
+                                    });
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    };
+                    into.push(slot);
+                }
+            }
+            for (ri, &orig_a) in range_indices.iter().enumerate() {
+                if refused[orig_a] {
+                    continue;
+                }
+                let mut acc = std::mem::replace(
+                    &mut state.accs[ri],
+                    accumulator(ctx, &range_aggs[ri], false, false),
+                );
+                let mut retain = |delta| state.record_growth(ri, delta);
+                let merge_res = acc.merge(ctx, &mut *part.accs[ri], &into, &mut retain);
+                let _ = acc.take_growth();
+                state.accs[ri] = acc;
+                match merge_res {
+                    Ok(()) => {}
+                    Err(Error::Unsupported(_)) => {
+                        refused[orig_a] = true;
+                    }
+                    Err(e) if is_memory_budget_error(&e) => {
+                        return Ok(RangeOutcome::MemoryFallback { during_merge: true });
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // For `MIN(DISTINCT)` / `MAX(DISTINCT)` folded as non-distinct `Best`, refuse if
+        // any group observed a non-transitive ordering hazard even within a single slice.
+        for (ri, &orig_a) in range_indices.iter().enumerate() {
+            if !refused[orig_a]
+                && agg_list[orig_a].distinct
+                && matches!(
+                    agg_list[orig_a].func,
+                    AggregateFunction::Min | AggregateFunction::Max
+                )
+                && state.accs[ri]
+                    .as_any()
+                    .downcast_ref::<Running>()
+                    .is_some_and(Running::has_best_hazard)
+            {
+                refused[orig_a] = true;
+            }
+        }
+        state
+    };
+
+    if merged.groups == 0 {
+        *expr_buf = None;
+        return Ok(RangeOutcome::Done(Table::new(vars.to_vec())));
+    }
+
+    // Align `merged.accs` and `merged.acc_growth` with full `agg_list` indices.
+    let mut full_accs: Vec<Box<dyn Accumulator>> = agg_list
+        .iter()
+        .map(|a| accumulator(ctx, &non_distinct_agg(a), false, false))
+        .collect();
+    let mut full_growth = vec![0u64; agg_list.len()];
+    let prev_accs = std::mem::take(&mut merged.accs);
+    let prev_growth = std::mem::take(&mut merged.acc_growth);
+    for ((&orig_a, acc), g) in range_indices.iter().zip(prev_accs).zip(prev_growth) {
+        full_accs[orig_a] = acc;
+        full_growth[orig_a] = g;
+    }
+    merged.accs = full_accs;
+    merged.acc_growth = full_growth;
+    let extra_group_bytes = acc_group_bytes.saturating_sub(range_acc_group_bytes);
+    if !(nk == 0 && range_indices.is_empty())
+        && extra_group_bytes > 0
+        && let Err(e) = merged.retain((merged.groups as u64).saturating_mul(extra_group_bytes))
+    {
+        if is_memory_budget_error(&e) {
+            return Ok(RangeOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+        return Err(e);
+    }
+    merged.acc_group_bytes = acc_group_bytes;
+
+    // Phase 2: parallel hash-partitioned DISTINCT per `ValueDistinct` / `StarDistinct`
+    // aggregate, dropping each aggregate's partition buffers and dedup sets immediately
+    // before moving to the next aggregate.
+    for (a, &kind) in agg_kinds.iter().enumerate() {
+        ctx.check()?;
+        match kind {
+            ParAggKind::RangeMergeable | ParAggKind::SerialRefold => {}
+            ParAggKind::ValueDistinct => {
+                let values = match (&sources[a], &computed_slice[a]) {
+                    (_, Some(values)) => Some(values.as_slice()),
+                    (Source::Column(Some(c)), _) => Some(table.cols[*c].as_slice()),
+                    (Source::Column(None), _) => None,
+                    (Source::Star | Source::Rows, _) => {
+                        unreachable!("ValueDistinct always has an expression argument")
+                    }
+                    (Source::Expr(_), None) => unreachable!("a computed argument"),
+                };
+                let group_index = (merged.groups > 1).then_some(&merged.index);
+                match run_value_distinct_agg(
+                    ctx,
+                    table,
+                    &agg_list[a],
+                    values,
+                    key_cols,
+                    group_index,
+                    merged.groups,
+                    charged,
+                    workers,
+                )? {
+                    DistinctAggOutcome::Done { acc, payload_bytes } => {
+                        if payload_bytes > 0
+                            && let Err(e) = merged.record_growth(a, payload_bytes)
+                        {
+                            if is_memory_budget_error(&e) {
+                                return Ok(RangeOutcome::MemoryFallback { during_merge: true });
+                            }
+                            return Err(e);
+                        }
+                        merged.accs[a] = acc;
+                    }
+                    DistinctAggOutcome::Refused => {
+                        refused[a] = true;
+                    }
+                    DistinctAggOutcome::MemoryFallback { during_merge } => {
+                        return Ok(RangeOutcome::MemoryFallback { during_merge });
+                    }
+                }
+            }
+            ParAggKind::StarDistinct => {
+                let group_index = (merged.groups > 1).then_some(&merged.index);
+                match run_star_distinct_agg(
+                    ctx,
+                    table,
+                    &agg_list[a],
+                    key_cols,
+                    group_index,
+                    merged.groups,
+                    charged,
+                    workers,
+                )? {
+                    DistinctAggOutcome::Done { acc, .. } => {
+                        merged.accs[a] = acc;
+                    }
+                    DistinctAggOutcome::Refused => {
+                        refused[a] = true;
+                    }
+                    DistinctAggOutcome::MemoryFallback { during_merge } => {
+                        return Ok(RangeOutcome::MemoryFallback { during_merge });
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 3: sequentially re-fold only refused or order-sensitive `DISTINCT` / stat
+    // aggregates using the already-built global group index.
+    if refused.iter().any(|&r| r) {
+        let track = merged.charge.is_some();
+        for (a, &is_refused) in refused.iter().enumerate() {
+            if is_refused {
+                let mut acc = accumulator(ctx, &agg_list[a], track, false);
+                acc.init(merged.groups);
+                merged.reset_acc(a, acc);
+            }
+        }
+        let mut slots: Vec<u32> = Vec::new();
+        let mut key_buf: Vec<Id> = vec![Id::UNDEF; nk];
+        let mut base = 0;
+        while base < len {
+            ctx.check()?;
+            let chunk_end = len.min(base + CHUNK_ROWS);
+            let chunk_len = chunk_end - base;
+            let _slot_charge = match ctx.charge(chunk_len as u64 * 4 + 64) {
+                Ok(c) => c,
+                Err(e) if is_memory_budget_error(&e) => {
+                    return Ok(RangeOutcome::MemoryFallback {
+                        during_merge: false,
+                    });
+                }
+                Err(e) => return Err(e),
+            };
+            slots.clear();
+            slots.reserve(chunk_len);
+            if merged.groups == 1 {
+                slots.resize(chunk_len, 0);
+            } else if let [Some(col)] = key_cols {
+                let column = &table.cols[*col];
+                let Index::One(index) = &merged.index else {
+                    unreachable!("a one-key index")
+                };
+                for (offset, &id) in column[base..chunk_end].iter().enumerate() {
+                    if offset.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    slots.push(*index.get(&id).expect("group already indexed"));
+                }
+            } else {
+                for row in base..chunk_end {
+                    if (row - base).is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    slots.push(lookup_group_slot(
+                        table,
+                        key_cols,
+                        &merged.index,
+                        row,
+                        &mut key_buf,
+                    ));
+                }
+            }
+            for (a, &is_refused) in refused.iter().enumerate() {
+                if !is_refused {
+                    continue;
+                }
+                ctx.check()?;
+                let arg = match (&sources[a], &computed_slice[a]) {
+                    (_, Some(values)) => Arg::Column(&values[base..chunk_end]),
+                    (Source::Star | Source::Rows, _) => Arg::Star,
+                    (Source::Column(Some(c)), _) => Arg::Column(&table.cols[*c][base..chunk_end]),
+                    (Source::Column(None), _) => Arg::Unbound,
+                    (Source::Expr(_), None) => unreachable!("a computed argument"),
+                };
+                let batch = Batch {
+                    table,
+                    arg,
+                    rows: None,
+                    weights: None,
+                    base,
+                };
+                let mut acc = std::mem::replace(
+                    &mut merged.accs[a],
+                    accumulator(ctx, &agg_list[a], false, false),
+                );
+                let mut retain = |delta| merged.record_growth(a, delta);
+                let mut budget = BatchBudget::Retain(&mut retain);
+                let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
+                let _ = acc.take_growth();
+                merged.accs[a] = acc;
+                if let Err(e) = add_res {
+                    if is_memory_budget_error(&e) {
+                        return Ok(RangeOutcome::MemoryFallback {
+                            during_merge: false,
+                        });
+                    }
+                    return Err(e);
+                }
+            }
+            base = chunk_end;
+        }
+    }
+
+    // Phase 4: release dead lookup structures, probe combined output + finish-interning
+    // memory before dropping expression scratch and committing to infallible `finish()`.
+    merged.release_index();
+    merged.first_row = Vec::new();
+    merged.shrink_charge(
+        (merged.groups as u64)
+            .saturating_mul(nk as u64 * 8 + merged.acc_group_bytes)
+            .saturating_add(merged.total_growth()),
+    );
+
+    ctx.check()?;
+    ctx.check_rows(merged.groups)?;
+    if eager && let Err(e) = ctx.check_output(merged.groups, width) {
+        if is_memory_budget_error(&e) {
+            return Ok(RangeOutcome::MemoryFallback {
+                during_merge: false,
+            });
+        }
+        return Err(e);
+    }
+
+    let mut finish_memory = FinishMemory::default();
+    for acc in &merged.accs {
+        ctx.check()?;
+        finish_memory.add_serial(acc.finish_memory(ctx)?);
+    }
+    let assembly_peak = (if eager {
+        table_bytes(merged.groups, width)
+    } else {
+        0
+    })
+    .saturating_add(finish_memory.retained)
+    .saturating_add(finish_memory.scratch);
+    if assembly_peak > 0 {
+        match ctx.charge(assembly_peak) {
+            Ok(probe) => drop(probe),
+            Err(e) if is_memory_budget_error(&e) => {
+                return Ok(RangeOutcome::MemoryFallback {
+                    during_merge: false,
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    *expr_buf = None;
+
+    let n = merged.groups;
     let mut out = Table::new(vars.to_vec());
     for col in &mut out.cols {
         col.reserve_exact(n);
@@ -1707,5 +3605,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hbtable_insert_growth_matches_hashbrown_allocations() {
+        let mut single: HashTable<Id> = HashTable::new();
+        for i in 0..512i64 {
+            let id = Id::from_i64(i).unwrap();
+            let before = single.allocation_size() as u64;
+            let predicted = hbtable_insert_growth(&single);
+            let h = value_hash_single(id);
+            single.insert_unique(h, id, |&x| value_hash_single(x));
+            let actual = (single.allocation_size() as u64).saturating_sub(before);
+            assert_eq!(predicted, actual, "Id HashTable growth mismatch at i={i}");
+        }
+
+        let mut grouped: HashTable<(u32, Id)> = HashTable::new();
+        for i in 0..512i64 {
+            let entry = ((i % 7) as u32, Id::from_i64(i).unwrap());
+            let before = grouped.allocation_size() as u64;
+            let predicted = hbtable_insert_growth(&grouped);
+            let h = value_hash_grouped(entry.0, entry.1);
+            grouped.insert_unique(h, entry, |&(s, v)| value_hash_grouped(s, v));
+            let actual = (grouped.allocation_size() as u64).saturating_sub(before);
+            assert_eq!(
+                predicted, actual,
+                "(u32, Id) HashTable growth mismatch at i={i}"
+            );
+        }
+
+        let mut star: HashTable<(u32, u64)> = HashTable::new();
+        for i in 0..512u32 {
+            let h = mix64(u64::from(i));
+            let before = star.allocation_size() as u64;
+            let predicted = hbtable_insert_growth(&star);
+            star.insert_unique(h, (i, h), |&(_, eh)| eh);
+            let actual = (star.allocation_size() as u64).saturating_sub(before);
+            assert_eq!(
+                predicted, actual,
+                "(u32, u64) HashTable growth mismatch at i={i}"
+            );
+        }
+    }
+
+    #[test]
+    fn low_card_distinct_tight_budget_refuses_and_preserves_computed_arguments() {
+        let mut ctx = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+        let mut table = Table::new(vec![0]);
+        for i in 0..20_000i64 {
+            table.push_row(&[Id::from_i64(i % 2_000).unwrap()]);
+        }
+        let aggs = [
+            Agg {
+                func: AggregateFunction::Count,
+                expr: Some(Expr::Var(0)),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+            Agg {
+                func: AggregateFunction::Sum,
+                expr: Some(Expr::Coalesce(vec![
+                    Expr::Var(0),
+                    Expr::Const(Id::from_i64(0).unwrap()),
+                ])),
+                distinct: true,
+                fold: None,
+                registered: None,
+            },
+        ];
+        let agg_kinds: Vec<ParAggKind> = aggs.iter().map(classify_agg).collect();
+        let sources = sources_of(&aggs, &table.vars);
+        let probe = accumulators(&ctx, &aggs, true, false);
+        let per_group = group_bytes_per_entry(0, &probe);
+        let acc_group_bytes: u64 = probe.iter().map(|a| a.group_bytes()).sum();
+        drop(probe);
+
+        // Tight budget that holds `expr_buf` (~160 KiB) but refuses the stripe scatter
+        // buffer + partition states: must return MemoryFallback and keep `expr_buf` intact.
+        let expr_bytes = table_bytes(table.len, 1);
+        ctx.mem_limit = expr_bytes + 8 * 1024;
+        let args_charge = ctx.charge(expr_bytes).unwrap();
+        let mut expr_buf = Some((vec![None, Some(table.cols[0].clone())], Some(args_charge)));
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let outcome = pool
+            .install(|| {
+                run_low_card_distinct(
+                    &ctx,
+                    &table,
+                    &[],
+                    &aggs,
+                    &agg_kinds,
+                    &sources,
+                    &mut expr_buf,
+                    &[1, 2],
+                    true,
+                    true,
+                    per_group,
+                    acc_group_bytes,
+                    4,
+                )
+            })
+            .expect("memory refusal must return MemoryFallback rather than a hard error");
+        assert!(
+            matches!(outcome, RangeOutcome::MemoryFallback { .. }),
+            "expected MemoryFallback under tight budget"
+        );
+        assert!(
+            expr_buf.is_some(),
+            "expr_buf must stay intact for sequential fallback without re-evaluating expressions"
+        );
+        assert!(ctx.mem_peak() <= ctx.mem_limit);
     }
 }

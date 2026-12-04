@@ -18,7 +18,7 @@ use crate::id::{Id, Tag};
 use crate::incr::persist::{Reader, Writer};
 use crate::sparql::bignum::{AGG_SUM_SCRATCH_BYTES, BigDec, BigInt, FIXED_AVG_SCRATCH_BYTES};
 use crate::sparql::ctx::{Charge, Ctx};
-use crate::sparql::exec::{AggState, ScratchAdmit, SumAdmit};
+use crate::sparql::exec::{AggState, ScratchAdmit, SumAcc, SumAdmit};
 use crate::sparql::expr::Expr;
 use crate::sparql::plan::Agg;
 use crate::sparql::table::Table;
@@ -231,6 +231,19 @@ pub fn hbmap_insert_growth<K: Eq + std::hash::Hash, V>(map: &HbMap<K, V>, key_ex
         size_of::<(K, V)>(),
         align_of::<(K, V)>(),
         key_extra,
+        sparkles_budget::sizes::table_control_group_width(),
+    )
+}
+
+#[inline]
+pub(super) fn hbtable_insert_growth<T>(table: &hashbrown::HashTable<T>) -> u64 {
+    hbmap_insert_growth_with_group(
+        table.len(),
+        table.capacity(),
+        table.allocation_size(),
+        size_of::<T>(),
+        align_of::<T>(),
+        0,
         sparkles_budget::sizes::table_control_group_width(),
     )
 }
@@ -680,6 +693,105 @@ impl Running {
                 *n += rows;
             }
         }
+    }
+
+    /// Set per-group `COUNT` totals directly (used by parallel hash-partitioned DISTINCT).
+    pub(super) fn set_counts(&mut self, counts: &[u64]) {
+        debug_assert_eq!(self.states.len(), counts.len());
+        for (state, &count) in self.states.iter_mut().zip(counts) {
+            if let AggState::Count(n) = state {
+                *n = count;
+            }
+        }
+    }
+
+    /// Whether any `MIN`/`MAX` group observed a non-transitive ordering hazard
+    /// (incomparable values or mixed exact + floating-point numerics).
+    pub(super) fn has_best_hazard(&self) -> bool {
+        self.is_best() && self.states.iter().any(|state| !state.can_merge(state))
+    }
+
+    /// Fold `undef_counts[g]` `Id::UNDEF` arguments into each `SUM`/`AVG` group `g` in O(1).
+    /// Errors are never deduplicated by `DISTINCT`, and an `Id::UNDEF` argument always
+    /// transitions `SUM`/`AVG` to `HardError` while adding to both `rows` and `errs`.
+    pub(super) fn add_undef_counts(&mut self, undef_counts: &[u64]) {
+        debug_assert_eq!(self.states.len(), undef_counts.len());
+        for (state, &count) in self.states.iter_mut().zip(undef_counts) {
+            if count == 0 {
+                continue;
+            }
+            if let AggState::Sum {
+                acc, rows, errs, ..
+            } = state
+            {
+                *rows += count;
+                *errs += count;
+                *acc = SumAcc::HardError;
+            }
+        }
+    }
+
+    /// Owned heap bytes currently held across all `SUM`/`AVG` group states.
+    pub(super) fn sum_payload_bytes(&self) -> u64 {
+        self.states
+            .iter()
+            .map(AggState::sum_heap_bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Merge a disjoint value-hash partition `other` of the same `SUM`/`AVG` aggregate
+    /// into `self` with identity group mapping `into = 0..G`. Unlike [`Running::merge`],
+    /// `other`'s distinct values are interleaved with `self`'s rather than strictly after
+    /// them in row order, so non-empty merges involving floating-point or overflow states
+    /// are refused atomically while exact integer/decimal sums and hard errors merge.
+    pub(super) fn merge_unordered(
+        &mut self,
+        ctx: &Ctx,
+        other: &mut Running,
+        into: &[u32],
+        retain: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        if !self.is_sum()
+            || self.states.len() != other.states.len()
+            || into.len() != other.states.len()
+        {
+            return Err(Error::unsupported("this aggregate cannot be merged"));
+        }
+        for (l, r) in self.states.iter().zip(&other.states) {
+            let (
+                AggState::Sum {
+                    acc: la,
+                    rows: lr,
+                    deferred: ld,
+                    ..
+                },
+                AggState::Sum {
+                    acc: ra,
+                    rows: rr,
+                    deferred: rd,
+                    ..
+                },
+            ) = (l, r)
+            else {
+                return Err(Error::unsupported("this aggregate cannot be merged"));
+            };
+            if *ld || *rd {
+                return Err(Error::unsupported("this aggregate cannot be merged"));
+            }
+            if *lr == 0 || *rr == 0 {
+                continue;
+            }
+            if matches!(la, SumAcc::HardError) || matches!(ra, SumAcc::HardError) {
+                continue;
+            }
+            if matches!(la, SumAcc::Float(_) | SumAcc::Double(_) | SumAcc::Overflow)
+                || matches!(ra, SumAcc::Float(_) | SumAcc::Double(_) | SumAcc::Overflow)
+                || !l.can_merge(r)
+            {
+                return Err(Error::unsupported("this aggregate cannot be merged"));
+            }
+        }
+        self.merge(ctx, other, into, retain)
     }
 
     fn is_best(&self) -> bool {
