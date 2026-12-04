@@ -957,21 +957,21 @@ mod review_regressions {
         assert_eq!(state.bytes, state._memory.bytes() as usize + diagnostics);
         // The grounded and generalized versions have identical retained RDF facts.
         // The generalized literal typing must not get a second state reservation.
-        let plain = analyze(
-            &dataset,
-            &dataset.store().snapshot(),
-            &AnalysisProgram {
+        let plain = analyze(AnalyzeRequest {
+            dataset: &dataset,
+            snapshot: &dataset.store().snapshot(),
+            program: &AnalysisProgram {
                 profile: Profile::Rules(
                     "[identity: (<urn:s> <urn:p> <urn:o>) -> (<urn:s> <urn:p> <urn:o>)]".into(),
                 ),
                 ..program
             },
-            &options,
-            &control,
-            0,
-            None,
-            &[],
-        )
+            options: &options,
+            control: &control,
+            retained: 0,
+            subset: None,
+            checks: &[],
+        })
         .unwrap();
         assert_eq!(state._memory.bytes(), plain._memory.bytes());
     }

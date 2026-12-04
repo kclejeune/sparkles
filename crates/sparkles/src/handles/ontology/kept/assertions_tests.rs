@@ -572,7 +572,7 @@ fn four_slot_isolation_lru_eviction_and_kept_reads() {
     let h = ds.ontology();
     let opened = h.open(&req(), &opts()).unwrap();
     h.with_kept(
-        super::super::classify::KeptFlightRequest {
+        crate::handles::ontology::classify::KeptFlightRequest {
             opened: &opened,
             req: &req(),
             assertions: true,
@@ -962,7 +962,7 @@ fn kept_assertions_refusal_cancel_and_deadline_before_mutation_preserve_old_entr
                 ..opts()
             };
             h.with_kept(
-                super::super::classify::KeptFlightRequest {
+                crate::handles::ontology::classify::KeptFlightRequest {
                     opened: &o,
                     req: &req(),
                     assertions: true,
