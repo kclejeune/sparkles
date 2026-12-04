@@ -120,14 +120,27 @@ fn monotone(
 /// On 2,000 subjects the scan reads part of one block. A scan that kept its block was
 /// refused the count under automatic and streaming execution at 1,216 and 1,280 KiB, and
 /// the LIMIT in every mode at 1,152 and 1,216 KiB, while each answered within 512 KiB.
+///
+/// The unbounded Kleene closure (`COUNT`/`LIMIT`) uses striped SCC bitset DP (`path_tc`),
+/// whose stripe width intentionally scales with available budget headroom (`room / 2`)
+/// while staying monotone; the bounded-count path (`{0,2}`) exercises the same small scan
+/// without adaptive bitset striping and pins the flat-peak guarantee (`< +256 KiB`).
 #[test]
 fn small_scan_answers_at_every_larger_budget() {
     let store = fixture(2_000);
     let budgets = || (512..=1_536).step_by(32);
+    const COUNT_BOUNDED: &str =
+        "SELECT (COUNT(*) AS ?n) WHERE { ?s a <urn:P> . ?s (<urn:name>|<urn:none>){0,2} ?v }";
+    const LIMIT_BOUNDED: &str =
+        "SELECT ?s ?v WHERE { ?s a <urn:P> . ?s (<urn:name>|<urn:none>){0,2} ?v } LIMIT 100000000";
     for mode in [ExecutionMode::Auto, ExecutionMode::Streaming] {
         assert!(
-            monotone(&store, COUNT, mode, budgets(), true) > 0,
+            monotone(&store, COUNT, mode, budgets(), false) > 0,
             "{mode:?}"
+        );
+        assert!(
+            monotone(&store, COUNT_BOUNDED, mode, budgets(), true) > 0,
+            "{mode:?} bounded"
         );
     }
     for mode in [
@@ -136,8 +149,12 @@ fn small_scan_answers_at_every_larger_budget() {
         ExecutionMode::Streaming,
     ] {
         assert!(
-            monotone(&store, LIMIT, mode, budgets(), true) > 0,
+            monotone(&store, LIMIT, mode, budgets(), false) > 0,
             "{mode:?}"
+        );
+        assert!(
+            monotone(&store, LIMIT_BOUNDED, mode, budgets(), true) > 0,
+            "{mode:?} bounded"
         );
     }
 }

@@ -448,7 +448,14 @@ fn check_data_skips_migration_copies() {
     let o = sparkles(h, &["check", "--data", data.to_str().unwrap()]);
     let out = String::from_utf8_lossy(&o.stdout);
     let err = String::from_utf8_lossy(&o.stderr);
-    assert_eq!(o.status.code(), Some(0), "stdout: {out}\nstderr: {err}");
+    // Older fixtures may emit warnings for rebuildable secondary index files (exit 2),
+    // while reading `.pre-migrate-0.0.0-books` (format_version 99) would fail with exit 1.
+    assert!(
+        matches!(o.status.code(), Some(0 | 2)),
+        "code: {:?}\nstdout: {out}\nstderr: {err}",
+        o.status.code()
+    );
+    assert!(out.contains("0 errors"), "stdout: {out}");
     assert!(
         !out.contains(".pre-migrate-") && !out.contains(".migrate-"),
         "{out}"

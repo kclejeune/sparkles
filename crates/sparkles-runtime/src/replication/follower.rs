@@ -1468,7 +1468,9 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 "initial settings sync after bootstrap failed; will retry on poll"
                             );
                         }
-                        d
+                        // Re-enter the loop so pause/stop flags and any updated `fh.spec`
+                        // are re-checked before issuing the first commits poll.
+                        continue;
                     }
                     Err(e) => {
                         let msg = format!("bootstrap failed: {e:#}");

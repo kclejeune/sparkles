@@ -4073,6 +4073,17 @@ impl Ctx {
         }
     }
 
+    /// Read back an [`Id`] in tests without charging the query's decode envelope, so
+    /// post-execution assertions on a tight-budget context do not trip `reserve_decode`.
+    #[cfg(test)]
+    pub(crate) fn term_for_test(&self, id: Id) -> Option<Term> {
+        match id.tag() {
+            Tag::Local => self.local.read().get(id.payload()).map(copied_output_key),
+            Tag::BNode => Some(Term::BlankNode(bnode_for(id))),
+            _ => self.snap.term(id),
+        }
+    }
+
     #[inline]
     fn checked_decode_bytes(len: usize) -> u64 {
         (len as u64).saturating_mul(8).saturating_add(128)

@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn requests_past_the_grace_period_are_cancelled_and_commit_nothing() {
-        let r = start(Duration::from_millis(100), 3000);
+        let r = start(Duration::from_millis(100), 30_000);
         let before = r.state.get("chain").unwrap().store.snapshot().len();
         let head = r.state.get("chain").unwrap().store.head_commit().seq;
         // a write whose WHERE clause runs for seconds

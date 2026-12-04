@@ -3893,10 +3893,38 @@ async fn p2_2_readiness_ignores_unvalidated_conflict_gone_and_incoherent_head() 
     });
 
     let fh = replica.st.replication.follower("ds").unwrap();
-    // Make last contact 10s old (already past max_contact_age_seconds = 5).
+    // Wait until bootstrap has published its initial contact and entered `Following`,
+    // then pause the follower and stop the real primary so no in-flight bootstrap or
+    // commits poll from the old primary can race and refresh `last_contact_boottime_ms`.
+    for _ in 0..80 {
+        if *fh.primary_head.lock() == Some(2)
+            && matches!(*fh.state.read(), FollowerState::Following)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(*fh.primary_head.lock(), Some(2));
+    let pause_resp = client
+        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), 200);
+    primary.stop().await;
+
+    // Make last contact 10s old (already past max_contact_age_seconds = 5), point the
+    // follower at the hostile mock peer, and resume in `Following` so readiness stays
+    // 503 solely due to stale contact unless a hostile response wrongly refreshes it.
     let old_ts = boottime_ms().saturating_sub(10_000);
-    *fh.last_contact_boottime_ms.lock() = Some(old_ts);
-    fh.spec.write().primary = mock_url;
+    {
+        let _stopped = fh.stopped.lock();
+        let mut paused = fh.paused.lock();
+        *fh.last_contact_boottime_ms.lock() = Some(old_ts);
+        fh.spec.write().primary = mock_url;
+        *paused = false;
+        fh.set_state(FollowerState::Following);
+    }
     fh.wake.notify_one();
 
     // Exercise all 3 hostile modes; NONE may refresh `last_contact_boottime_ms`.

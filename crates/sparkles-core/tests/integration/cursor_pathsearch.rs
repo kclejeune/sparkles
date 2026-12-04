@@ -642,17 +642,26 @@ fn path_search_extended_forms_and_native_topk_pre_admission() {
 #[test]
 fn vector_order_budget_refusal_runs_the_generic_child_to_completion() {
     let store = Store::in_memory(StoreOptions::default());
-    load(
-        &store,
-        "<http://example.org/base> <http://example.org/emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> .",
-        RdfFormat::Turtle,
+    let mut base = String::from(
+        "<http://example.org/base> <http://example.org/emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> .\n\
+         <http://example.org/keep> <http://example.org/emb> \"[0,1,0]\"^^<urn:x-sparkles:vector> .\n",
     );
-    let inserts = (0..12_000)
+    for i in 0..12_000 {
+        base.push_str(&format!(
+            "<http://example.org/d{i:05}> <http://example.org/emb> \"[0,1,0]\"^^<urn:x-sparkles:vector> .\n"
+        ));
+    }
+    load(&store, &base, RdfFormat::Turtle);
+    store.compact().unwrap();
+    // Delete 12,000 base vectors in the delta so the vector search's `deleted` hash set
+    // admission (~400 KiB) exceeds the 256 KiB budget while the streaming generic child
+    // (PSO scan skipping delta deletions + TopK k=2) still fits and completes.
+    let deletes = (0..12_000)
         .map(|i| format!("ex:d{i:05} ex:emb \"[0,1,0]\"^^spk:vector .\n"))
         .collect::<String>();
     sparkles_core::sparql::update::update(
         &store,
-        &format!("{P}INSERT DATA {{ {inserts} }}"),
+        &format!("{P}DELETE DATA {{ {deletes} }}"),
         &QueryOptions::default(),
     )
     .unwrap();

@@ -11215,7 +11215,14 @@ impl<'a> Growth<'a> {
                         crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
                     ) =>
             {
-                try_grow(self, out, need)?;
+                let max_peak = self.held.bytes().saturating_add(self.ctx.memory_room());
+                let max_new = max_peak.saturating_sub(old_bytes.saturating_sub(base_bytes));
+                let capped = usize::try_from(max_new / 8)
+                    .unwrap_or(target)
+                    .clamp(need, target);
+                if try_grow(self, out, capped).is_err() && capped > need {
+                    try_grow(self, out, need)?;
+                }
             }
             res => res?,
         }
@@ -11277,14 +11284,7 @@ impl Graph<'_> {
     /// Neighbours of every node of a sorted, duplicate-free frontier (with duplicates),
     /// for simple predicate paths: per-node seeks for a small frontier, otherwise one
     /// pass over the predicate's index rows between the first and last frontier node,
-    /// merged with the frontier.
-    fn expand(&self, frontier: &[u64], forward: bool, out: &mut Vec<u64>) -> Result<()> {
-        // one charge for the buffer's growth over the whole expansion
-        let mut grown = Growth::new(self.ctx, out)?;
-        self.expand_with(frontier, forward, out, &mut grown)
-    }
-
-    /// Like [`Self::expand`], carrying the caller's [`Growth`] charge across the
+    /// merged with the frontier, carrying the caller's [`Growth`] charge across the
     /// expansion boundary so `out`'s allocation remains charged while callers inspect it.
     fn expand_with(
         &self,
@@ -11500,6 +11500,168 @@ impl Graph<'_> {
         Ok(())
     }
 
+    /// Stream neighbours of every node in a sorted, duplicate-free `frontier` directly to
+    /// `visit` without materializing a full duplicate neighbour vector for wide sweeps.
+    fn expand_visit(
+        &self,
+        frontier: &[u64],
+        forward: bool,
+        mut visit: impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        let mut scanned = 0usize;
+        if let Some((p, rev)) = self.spec.simple {
+            return self.expand_pred_visit(p, rev, frontier, forward, &mut scanned, &mut visit);
+        }
+        if let Some(preds) = &self.spec.preds {
+            for &(p, rev) in preds {
+                self.expand_pred_visit(p, rev, frontier, forward, &mut scanned, &mut visit)?;
+            }
+            return Ok(());
+        }
+        let m = if forward { self.fwd } else { self.bwd };
+        for (i, &x) in frontier.iter().enumerate() {
+            if let Some(ys) = m.and_then(|m| m.get(&x)) {
+                for &y in ys {
+                    visit(y)?;
+                }
+            }
+            if i % 1024 == 1023 {
+                self.ctx.check()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_pred_visit(
+        &self,
+        p: u64,
+        rev: bool,
+        frontier: &[u64],
+        forward: bool,
+        scanned: &mut usize,
+        visit: &mut impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        let perm = if forward != rev { Perm::Pso } else { Perm::Pos };
+        if !self.ctx.opt.batched_paths
+            || frontier.len() < 64
+            || (frontier.len() as u64).saturating_mul(SWEEP_RATIO)
+                < self.ctx.snap.estimate(perm, &[p])
+        {
+            for (i, &x) in frontier.iter().enumerate() {
+                self.seek_visit(p, rev, x, forward, scanned, visit)?;
+                if i % 1024 == 1023 {
+                    self.ctx.check()?;
+                }
+            }
+            return Ok(());
+        }
+        self.sweeps.set(self.sweeps.get() + 1);
+        let gc = perm.col_of(crate::index::G);
+        let (first, last) = (frontier[0], frontier[frontier.len() - 1]);
+        let mut j = 0;
+        self.ctx.snap.scan_between_cols_checked(
+            perm,
+            [p, first, 0, 0],
+            [p, last, u64::MAX, u64::MAX],
+            (1 << 1) | (1 << 2) | (1 << gc),
+            || self.ctx.check(),
+            |c| {
+                match c {
+                    Chunk::Block(b, s, e) => {
+                        let before = *scanned;
+                        *scanned = scanned.saturating_add(e - s);
+                        if before / 65_536 != *scanned / 65_536 {
+                            self.ctx.check()?;
+                        }
+                        let (keys, vals, gs) =
+                            (&b.cols[1][s..e], &b.cols[2][s..e], &b.cols[gc][s..e]);
+                        let mut i = 0;
+                        while i < keys.len() && j < frontier.len() {
+                            let (k, f) = (keys[i], frontier[j]);
+                            if k < f {
+                                i += keys[i..].partition_point(|&x| x < f);
+                            } else if k > f {
+                                j += frontier[j..].partition_point(|&x| x < k);
+                            } else {
+                                while i < keys.len() && keys[i] == f {
+                                    if self.graph.accepts(gs[i]) {
+                                        visit(vals[i])?;
+                                    }
+                                    i += 1;
+                                }
+                            }
+                        }
+                    }
+                    Chunk::Row(k) => {
+                        let before = *scanned;
+                        *scanned = scanned.saturating_add(1);
+                        if before / 65_536 != *scanned / 65_536 {
+                            self.ctx.check()?;
+                        }
+                        j += frontier[j..].partition_point(|&x| x < k[1]);
+                        if j < frontier.len() && frontier[j] == k[1] && self.graph.accepts(k[gc]) {
+                            visit(k[2])?;
+                        }
+                    }
+                }
+                Ok(j < frontier.len())
+            },
+        )?;
+        self.ctx.check()?;
+        Ok(())
+    }
+
+    fn seek_visit(
+        &self,
+        p: u64,
+        rev: bool,
+        x: u64,
+        forward: bool,
+        scanned: &mut usize,
+        visit: &mut impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        let dir = forward != rev;
+        let perm = if dir { Perm::Pso } else { Perm::Pos };
+        let gc = perm.col_of(crate::index::G);
+        let mask = (1 << 2) | (1 << gc);
+        let (lo, hi) = (pad(&[p, x], 0), pad(&[p, x], u64::MAX));
+        self.ctx.snap.scan_between_cols_checked(
+            perm,
+            lo,
+            hi,
+            mask,
+            || self.ctx.check(),
+            |c| {
+                match c {
+                    Chunk::Block(b, s, e) => {
+                        let before = *scanned;
+                        *scanned = scanned.saturating_add(e - s);
+                        if before / 65_536 != *scanned / 65_536 {
+                            self.ctx.check()?;
+                        }
+                        for i in s..e {
+                            if self.graph.accepts(b.cols[gc][i]) {
+                                visit(b.cols[2][i])?;
+                            }
+                        }
+                    }
+                    Chunk::Row(k) => {
+                        let before = *scanned;
+                        *scanned = scanned.saturating_add(1);
+                        if before / 65_536 != *scanned / 65_536 {
+                            self.ctx.check()?;
+                        }
+                        if self.graph.accepts(k[gc]) {
+                            visit(k[2])?;
+                        }
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+        Ok(())
+    }
+
     /// Nodes reachable from `start` according to min/max length (ARQ ranges: once per
     /// way).
     fn reach(&self, start: u64, forward: bool) -> Result<Vec<u64>> {
@@ -11512,11 +11674,11 @@ impl Graph<'_> {
         // in eager execution as in a cursor, so that a wide closure fails at the memory
         // budget rather than growing without bound.
         // The charge takes what the walk adds once it comes to [`WALK_CHARGE_BYTES`],
-        // as the neighbour buffer's growth is charged, and the output's bytes are
-        // checked again each time it doubles, so that a long narrow walk takes the
-        // query's memory ledger, when it has one, once per few hundred nodes rather
-        // than several times per level. Neither depends on the budget, so a run within
-        // a budget of its own peak charges as one without a budget does.
+        // and the output's bytes are checked again each time it doubles, so that a long
+        // narrow walk takes the query's memory ledger, when it has one, once per few
+        // hundred nodes rather than several times per level. Neither depends on the
+        // budget, so a run within a budget of its own peak charges as one without a
+        // budget does.
         let held = self.ctx.charge(64)?;
         let mut pending = 0u64;
         let mut checked_rows = 0usize;
@@ -11527,8 +11689,6 @@ impl Graph<'_> {
         let mut frontier = vec![start];
         let mut next = Vec::new();
         let mut depth = 0;
-        let mut found = Vec::new();
-        let mut found_charged = 0usize;
         let mut whole = self.spec.max_one;
         while !frontier.is_empty() {
             self.ctx.check()?;
@@ -11540,22 +11700,18 @@ impl Graph<'_> {
             if frontier.len() > 1 {
                 frontier.sort_unstable();
             }
-            found.clear();
-            self.expand(&frontier, forward, &mut found)?;
-            for &y in &found {
+            self.expand_visit(&frontier, forward, |y| {
                 if seen.insert(y) {
                     out.push(y);
                     next.push(y);
+                    pending = pending.saturating_add(48);
+                    if pending >= WALK_CHARGE_BYTES {
+                        held.add(std::mem::take(&mut pending))?;
+                        self.ctx.check_output_rows(out.len())?;
+                    }
                 }
-            }
-            // the set entry, the reached node and the frontier node of each, and the
-            // growth of the neighbour buffer
-            let grown = found.capacity().saturating_sub(found_charged);
-            found_charged = found_charged.max(found.capacity());
-            pending = pending.saturating_add(next.len() as u64 * 48 + grown as u64 * 8);
-            if pending >= WALK_CHARGE_BYTES {
-                held.add(std::mem::take(&mut pending))?;
-            }
+                Ok(())
+            })?;
             if self.spec.max_one && depth >= 1 {
                 break;
             }

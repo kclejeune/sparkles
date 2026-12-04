@@ -3593,7 +3593,9 @@ fn collapse_cyclic_multiway(
                 vs.sort_unstable();
                 vs
             };
-            if core_vars.len() < 2 {
+            // A genuine cyclic join requires at least 3 core variables (e.g. a triangle);
+            // parallel edges over 2 variables form an acyclic treewidth-1 multigraph.
+            if core_vars.len() < 3 {
                 continue;
             }
 

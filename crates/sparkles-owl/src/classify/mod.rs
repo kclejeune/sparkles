@@ -5713,7 +5713,13 @@ impl Saturation {
         let retain_off = retained_norm::OFF.with(|c| c.get());
         #[cfg(not(test))]
         let retain_off = false;
-        if prev_cov.is_none() && (changes.is_none() || retain_off) {
+        // Only build or retain `RetainedCoverage` when the next edit can keep this run
+        // incrementally; an unkept, entangled, or `top_chain` run forces a full rebuild
+        // next time (`full = true`), which immediately discards any retained coverage.
+        let can_keep_cov = self.kept.is_some()
+            && !self.entangled
+            && !self.index.as_ref().is_some_and(|ix| ix.top_chain.is_some());
+        if prev_cov.is_none() && (changes.is_none() || !can_keep_cov || retain_off) {
             admitted.cover(axioms, &self.excluded, None)?;
             return Ok(());
         }
@@ -5777,12 +5783,17 @@ impl Saturation {
                     Ok(Some(refs)) => {
                         #[cfg(test)]
                         retained_norm::COVERAGE_PATCHES.with(|x| x.set(x.get() + 1));
-                        let new_cov_bytes = cov.bytes();
-                        let updated_mem = base_held.saturating_add(new_cov_bytes);
-                        admitted.classification.stats.memory = updated_mem;
-                        admitted.classification.stats.peak_memory =
-                            admitted.classification.stats.peak_memory.max(updated_mem);
-                        self.retained_coverage = Some(cov);
+                        if can_keep_cov {
+                            let new_cov_bytes = cov.bytes();
+                            let updated_mem = base_held.saturating_add(new_cov_bytes);
+                            admitted.classification.stats.memory = updated_mem;
+                            admitted.classification.stats.peak_memory =
+                                admitted.classification.stats.peak_memory.max(updated_mem);
+                            self.retained_coverage = Some(cov);
+                        } else {
+                            drop(cov);
+                            admitted.classification.stats.memory = base_held;
+                        }
                         let consistency_known = refs.consistency_known;
                         let over_budget = refs.over_budget;
                         if !refs.incomplete.is_empty() {

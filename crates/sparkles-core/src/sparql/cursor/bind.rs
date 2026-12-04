@@ -4069,7 +4069,7 @@ mod tests {
         single.install(|| {
             let store = Store::in_memory(StoreOptions::default());
             let terms = |ctx: &Ctx, values: &[Id]| -> Vec<Option<Term>> {
-                values.iter().map(|id| ctx.term(*id)).collect()
+                values.iter().map(|id| ctx.term_for_test(*id)).collect()
             };
             let codes = |ctx: &Ctx| -> Vec<&'static str> {
                 ctx.warnings().iter().map(|w| w.code).collect()
