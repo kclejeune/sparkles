@@ -7,8 +7,9 @@
 //! into well-connected parts of their community, so every aggregated node is connected,
 //! and reports each level with its communities split into connected pieces.
 //!
-//! Nodes move in index order and ties keep the current community, so a run is
-//! deterministic for a seed. The moving phases are sequential.
+//! Full sweeps and sparse late active-set waves both move nodes in ascending index order,
+//! and a confirming full sweep checks termination before stopping. Ties keep the current
+//! community, so a run is deterministic for a seed. The moving phases are sequential.
 
 use super::memory::{Buffer, Growing, Work};
 use super::{Control, Csr, Graph, Rng, bad};
@@ -230,8 +231,213 @@ fn renumber(comm: &mut [u32], ctl: &Control) -> Result<usize> {
     Ok(next as usize)
 }
 
-/// Move nodes to the neighbouring community of the best modularity gain until a sweep
-/// moves none. Returns whether any node moved.
+/// Bounded double-buffered active-set queue with O(1) membership deduplication.
+///
+/// Capacity equals the level's node count, which always suffices because two flag bits
+/// (`cur_bit` and `next_bit`) ensure each node appears at most once in the current wave
+/// and at most once in the next wave. Sorting each sparse wave before draining keeps
+/// vertex evaluation in ascending index order with sequential memory access.
+struct ActiveSet {
+    cur: Buffer<u32>,
+    next: Buffer<u32>,
+    flags: Buffer<u8>,
+    cur_bit: u8,
+    next_bit: u8,
+}
+
+impl ActiveSet {
+    fn new(cap: usize, ctl: &Control) -> Result<Self> {
+        Ok(Self {
+            cur: Buffer::new("community-active-cur", cap, ctl)?,
+            next: Buffer::new("community-active-next", cap, ctl)?,
+            flags: Buffer::zeroed("community-active-flags", cap, ctl)?,
+            cur_bit: 1,
+            next_bit: 2,
+        })
+    }
+
+    #[inline]
+    fn cur_is_empty(&self) -> bool {
+        self.cur.is_empty()
+    }
+
+    #[inline]
+    fn cur_len(&self) -> usize {
+        self.cur.len()
+    }
+
+    #[inline]
+    fn next_is_empty(&self) -> bool {
+        self.next.is_empty()
+    }
+
+    #[inline]
+    fn next_len(&self) -> usize {
+        self.next.len()
+    }
+
+    /// Queue `v` for the next wave unless it is already upcoming in the current wave or
+    /// already queued for the next wave.
+    #[inline]
+    fn push_next(&mut self, v: usize) {
+        if (self.flags[v] & (self.cur_bit | self.next_bit)) == 0 {
+            self.flags[v] |= self.next_bit;
+            self.next.push_within(v as u32);
+        }
+    }
+
+    /// Mark `u` as popped from the current wave so later moves in this wave may re-queue
+    /// `u` into the next wave.
+    #[inline]
+    fn mark_visited(&mut self, u: usize) {
+        self.flags[u] &= !self.cur_bit;
+    }
+
+    /// Promote `next` to `cur` after the current wave has been fully drained.
+    fn advance_wave(&mut self) {
+        self.cur.clear();
+        std::mem::swap(&mut self.cur, &mut self.next);
+        std::mem::swap(&mut self.cur_bit, &mut self.next_bit);
+    }
+
+    /// Clear both buffers and all membership flags.
+    fn clear_all(&mut self) {
+        if self.cur.is_empty() && self.next.is_empty() {
+            return;
+        }
+        if (self.cur.len() + self.next.len()) * 4 >= self.flags.len() {
+            self.flags.fill(0);
+        } else {
+            for &u in self.cur.iter() {
+                self.flags[u as usize] = 0;
+            }
+            for &u in self.next.iter() {
+                self.flags[u as usize] = 0;
+            }
+        }
+        self.cur.clear();
+        self.next.clear();
+    }
+}
+
+enum MoveOutcome {
+    Stayed,
+    Moved { ku: f64, best: usize },
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LocalMovingStats {
+    full_sweeps: u64,
+    confirming_sweeps: u64,
+    sparse_visits: u64,
+    total_visits: u64,
+    late_visits: u64,
+    moves: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn evaluate_node(
+    lv: &Level,
+    u: usize,
+    comm: &mut [u32],
+    tot: &mut [f64],
+    acc: &mut [f64],
+    stamp: &mut [u64],
+    visit_id: u64,
+    touched: &mut Growing<u32>,
+    res: f64,
+    work: &mut Work<'_>,
+) -> Result<MoveOutcome> {
+    let (r, ws) = lv.row(u);
+    work.tick_n(r.len() + 1, "community-local-moving")?;
+    if r.is_empty() {
+        return Ok(MoveOutcome::Stayed);
+    }
+    touched.clear();
+    for (i, &v) in r.iter().enumerate() {
+        let c = comm[v as usize] as usize;
+        if stamp[c] != visit_id {
+            stamp[c] = visit_id;
+            acc[c] = 0.0;
+            touched.push(c as u32)?;
+        }
+        acc[c] += ws[i];
+    }
+    let cu = comm[u] as usize;
+    let ku = lv.k[u];
+    tot[cu] -= ku;
+    let own = if stamp[cu] == visit_id { acc[cu] } else { 0.0 };
+    let mut best = cu;
+    let mut best_gain = own - res * tot[cu] * ku / lv.m2;
+    for &c in touched.iter() {
+        let c = c as usize;
+        let gain = acc[c] - res * tot[c] * ku / lv.m2;
+        if gain > best_gain + 1e-12 {
+            best = c;
+            best_gain = gain;
+        }
+    }
+    tot[best] += ku;
+    if best != cu {
+        comm[u] = best as u32;
+        Ok(MoveOutcome::Moved { ku, best })
+    } else {
+        Ok(MoveOutcome::Stayed)
+    }
+}
+
+/// Enqueue neighbours of a moved node `u` that may have gained an improving move.
+///
+/// During a full index-order sweep starting from an empty queue (`only_before_u`),
+/// neighbours `v > u` are evaluated later in the same sweep and need not be queued.
+/// A neighbour already in `best` only needs reactivation when the added community-volume
+/// penalty `res * ku * k[v] / m2` can outweigh the new internal edge weight `w(u, v)`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn enqueue_affected_neighbors(
+    lv: &Level,
+    u: usize,
+    ku: f64,
+    best: usize,
+    comm: &[u32],
+    res: f64,
+    only_before_u: bool,
+    active: &mut ActiveSet,
+    work: &mut Work<'_>,
+) -> Result<()> {
+    let (r, ws) = lv.row(u);
+    debug_assert!(r.windows(2).all(|w| w[0] < w[1]));
+    let limit = if only_before_u {
+        r.partition_point(|&v| (v as usize) < u)
+    } else {
+        r.len()
+    };
+    if limit == 0 {
+        return Ok(());
+    }
+    work.tick_n(limit, "community-local-moving")?;
+    let vol_scale = res * ku / lv.m2;
+    for i in 0..limit {
+        let v = r[i] as usize;
+        if v == u {
+            continue;
+        }
+        if comm[v] as usize != best || ws[i] <= vol_scale * lv.k[v] + 1e-11 {
+            active.push_next(v);
+        }
+    }
+    Ok(())
+}
+
+/// Move nodes to the neighbouring community of the best modularity gain until a
+/// confirming full sweep moves none. Returns whether any node moved.
+///
+/// Early dense sweeps run in ascending index order; once the active neighbourhood shrinks
+/// below a quarter of the nodes, late sweeps drain ascending active-set waves and then
+/// run a confirming full sweep so no improving move caused by non-adjacent community
+/// volume shifts is ever missed.
 fn local_moving(
     lv: &Level,
     comm: &mut [u32],
@@ -239,7 +445,35 @@ fn local_moving(
     max_sweeps: u32,
     ctl: &Control,
 ) -> Result<bool> {
+    local_moving_inner(
+        lv,
+        comm,
+        res,
+        max_sweeps,
+        ctl,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Minimum level size for sparse active-set waves. Below this size (e.g., coarse
+/// aggregated levels with a handful of supernodes), a full sweep is already trivial and
+/// avoids extra confirming passes when each supernode shifts a large share of total volume.
+const MIN_SPARSE_NODES: usize = 32;
+
+fn local_moving_inner(
+    lv: &Level,
+    comm: &mut [u32],
+    res: f64,
+    max_sweeps: u32,
+    ctl: &Control,
+    #[cfg(test)] mut stats: Option<&mut LocalMovingStats>,
+) -> Result<bool> {
+    ctl.check()?;
     let n = lv.n();
+    if n <= 1 || max_sweeps == 0 || lv.m2 <= 0.0 {
+        return Ok(false);
+    }
     let mut tot = Buffer::<f64>::zeroed("community-totals", n, ctl)?;
     let mut work = Work::new(ctl)?;
     for u in 0..n {
@@ -247,53 +481,165 @@ fn local_moving(
         tot[comm[u] as usize] += lv.k[u];
     }
     let mut acc = Buffer::<f64>::zeroed("community-accumulator", n, ctl)?;
-    let mut stamp = Buffer::splat("community-stamp", n, usize::MAX, ctl)?;
+    let mut stamp = Buffer::<u64>::zeroed("community-stamp", n, ctl)?;
     let mut touched: Growing<u32> = Growing::new("community-touched", ctl)?;
+    let use_sparse = max_sweeps > 1 && n >= MIN_SPARSE_NODES;
+    let mut active = ActiveSet::new(if use_sparse { n } else { 0 }, ctl)?;
+
+    let visit_budget = (max_sweeps as u64).saturating_mul(n as u64);
+    let dense_threshold = (n / 4).max(1);
+    let mut visits = 0u64;
+    let mut visit_id = 0u64;
     let mut any = false;
-    for _ in 0..max_sweeps {
+    #[cfg(test)]
+    let mut after_sparse = false;
+
+    while visits < visit_budget {
         ctl.check()?;
+        debug_assert!(active.cur_is_empty() && active.next_is_empty());
+        debug_assert!(active.flags.iter().all(|&f| f == 0));
+
+        #[cfg(test)]
+        {
+            if let Some(s) = stats.as_deref_mut() {
+                s.full_sweeps += 1;
+                if after_sparse {
+                    s.confirming_sweeps += 1;
+                }
+            }
+            after_sparse = false;
+        }
+
         let mut moved = false;
         for u in 0..n {
-            let (r, ws) = lv.row(u);
-            work.tick_n(r.len() + 1, "community-local-moving")?;
-            if r.is_empty() {
-                continue;
-            }
-            touched.clear();
-            for (i, &v) in r.iter().enumerate() {
-                let c = comm[v as usize] as usize;
-                if stamp[c] != u {
-                    stamp[c] = u;
-                    acc[c] = 0.0;
-                    touched.push(c as u32)?;
-                }
-                acc[c] += ws[i];
-            }
-            let cu = comm[u] as usize;
-            let ku = lv.k[u];
-            tot[cu] -= ku;
-            let own = if stamp[cu] == u { acc[cu] } else { 0.0 };
-            let mut best = cu;
-            let mut best_gain = own - res * tot[cu] * ku / lv.m2;
-            for &c in touched.iter() {
-                let c = c as usize;
-                let gain = acc[c] - res * tot[c] * ku / lv.m2;
-                if gain > best_gain + 1e-12 {
-                    best = c;
-                    best_gain = gain;
-                }
-            }
-            tot[best] += ku;
-            if best != cu {
-                comm[u] = best as u32;
+            visit_id += 1;
+            visits += 1;
+            if let MoveOutcome::Moved { ku, best } = evaluate_node(
+                lv,
+                u,
+                comm,
+                &mut tot,
+                &mut acc,
+                &mut stamp,
+                visit_id,
+                &mut touched,
+                res,
+                &mut work,
+            )? {
                 moved = true;
+                #[cfg(test)]
+                if let Some(s) = stats.as_deref_mut() {
+                    s.moves += 1;
+                }
+                if use_sparse && active.next_len() < dense_threshold {
+                    enqueue_affected_neighbors(
+                        lv,
+                        u,
+                        ku,
+                        best,
+                        comm,
+                        res,
+                        true,
+                        &mut active,
+                        &mut work,
+                    )?;
+                }
             }
         }
         if !moved {
             break;
         }
         any = true;
+        if visits >= visit_budget {
+            break;
+        }
+        if !use_sparse {
+            continue;
+        }
+        if active.next_is_empty() {
+            // Every move only affected forward neighbours evaluated later in this sweep
+            // (or strong same-community neighbours), yet community volumes still shifted;
+            // continue to run a confirming full sweep.
+            #[cfg(test)]
+            {
+                after_sparse = true;
+            }
+            continue;
+        }
+        if active.next_len() >= dense_threshold {
+            // Most nodes remain active; another dense full sweep avoids draining a
+            // near-full wave before confirming.
+            active.clear_all();
+            continue;
+        }
+
+        active.advance_wave();
+        #[cfg(test)]
+        {
+            after_sparse = true;
+        }
+        while !active.cur_is_empty() && visits < visit_budget {
+            if active.cur_len() >= dense_threshold {
+                active.clear_all();
+                #[cfg(test)]
+                {
+                    after_sparse = false;
+                }
+                break;
+            }
+            ctl.check()?;
+            active.cur.sort_unstable();
+            for i in 0..active.cur.len() {
+                if visits >= visit_budget {
+                    break;
+                }
+                let u = active.cur[i] as usize;
+                active.mark_visited(u);
+                visit_id += 1;
+                visits += 1;
+                #[cfg(test)]
+                if let Some(s) = stats.as_deref_mut() {
+                    s.sparse_visits += 1;
+                }
+                if let MoveOutcome::Moved { ku, best } = evaluate_node(
+                    lv,
+                    u,
+                    comm,
+                    &mut tot,
+                    &mut acc,
+                    &mut stamp,
+                    visit_id,
+                    &mut touched,
+                    res,
+                    &mut work,
+                )? {
+                    #[cfg(test)]
+                    if let Some(s) = stats.as_deref_mut() {
+                        s.moves += 1;
+                    }
+                    enqueue_affected_neighbors(
+                        lv,
+                        u,
+                        ku,
+                        best,
+                        comm,
+                        res,
+                        false,
+                        &mut active,
+                        &mut work,
+                    )?;
+                }
+            }
+            active.advance_wave();
+        }
     }
+
+    #[cfg(test)]
+    if let Some(s) = stats {
+        s.total_visits = visits;
+        s.late_visits = visits.saturating_sub(n as u64);
+    }
+
     Ok(any)
 }
 
@@ -808,6 +1154,952 @@ mod tests {
                 .unwrap()
                 .levels
                 .is_empty()
+        );
+    }
+
+    /// Reference full-sweep local moving (the pre-active-set baseline), recording visit
+    /// and sweep counts for differential comparison.
+    fn local_moving_full_baseline(
+        lv: &Level,
+        comm: &mut [u32],
+        res: f64,
+        max_sweeps: u32,
+        ctl: &Control,
+        stats: &mut LocalMovingStats,
+    ) -> Result<bool> {
+        ctl.check()?;
+        let n = lv.n();
+        if n <= 1 || max_sweeps == 0 || lv.m2 <= 0.0 {
+            return Ok(false);
+        }
+        let mut tot = Buffer::<f64>::zeroed("community-totals", n, ctl)?;
+        let mut work = Work::new(ctl)?;
+        for u in 0..n {
+            work.tick("community-totals")?;
+            tot[comm[u] as usize] += lv.k[u];
+        }
+        let mut acc = Buffer::<f64>::zeroed("community-accumulator", n, ctl)?;
+        let mut stamp = Buffer::<u64>::zeroed("community-stamp", n, ctl)?;
+        let mut touched: Growing<u32> = Growing::new("community-touched", ctl)?;
+        let mut visit_id = 0u64;
+        let mut any = false;
+        for _ in 0..max_sweeps {
+            ctl.check()?;
+            stats.full_sweeps += 1;
+            let mut moved = false;
+            for u in 0..n {
+                visit_id += 1;
+                stats.total_visits += 1;
+                if let MoveOutcome::Moved { .. } = evaluate_node(
+                    lv,
+                    u,
+                    comm,
+                    &mut tot,
+                    &mut acc,
+                    &mut stamp,
+                    visit_id,
+                    &mut touched,
+                    res,
+                    &mut work,
+                )? {
+                    moved = true;
+                    stats.moves += 1;
+                }
+            }
+            if !moved {
+                break;
+            }
+            any = true;
+        }
+        stats.late_visits = stats.total_visits.saturating_sub(n as u64);
+        Ok(any)
+    }
+
+    /// End-to-end multi-level Louvain/Leiden using `local_moving_full_baseline`.
+    fn run_full_baseline(g: &Graph, p: &Params, ctl: &Control) -> Result<Output> {
+        if p.resolution <= 0.0 {
+            return Err(bad("louvain", "resolution must be above 0"));
+        }
+        let sym = g.weighted_sym(ctl)?;
+        let n = sym.n();
+        let mut levels: Vec<Vec<u32>> = Vec::new();
+        let mut modularity: Vec<f64> = Vec::new();
+        if n == 0 {
+            return Ok(Output { levels, modularity });
+        }
+        let base = Level::from_csr(&sym, ctl)?;
+        let mut rng = Rng::new(p.seed);
+        let mut lv = Level::from_csr(&sym, ctl)?;
+        let mut comm = Buffer::collect("community-membership", n, 0..n as u32, ctl)?;
+        let mut node_of = Buffer::collect("community-node-of", n, 0..n as u32, ctl)?;
+        let mut last_q = f64::NEG_INFINITY;
+        for level in 0..p.max_levels.max(1) {
+            ctl.check()?;
+            let mut stats = LocalMovingStats::default();
+            local_moving_full_baseline(
+                &lv,
+                &mut comm,
+                p.resolution,
+                p.max_sweeps,
+                ctl,
+                &mut stats,
+            )?;
+            let mut dense =
+                Buffer::collect("community-dense", comm.len(), comm.iter().copied(), ctl)?;
+            let count = renumber(&mut dense, ctl)?;
+            let mut flat = Buffer::collect(
+                "community-level",
+                n,
+                node_of.iter().map(|&x| dense[x as usize]),
+                ctl,
+            )?;
+            if p.leiden {
+                flat = split_connected(&sym, &flat, ctl)?;
+            }
+            renumber(&mut flat, ctl)?;
+            let q = base.modularity(&flat, p.resolution, ctl)?;
+            if level > 0 && levels.last().is_some_and(|l| l[..] == flat[..]) {
+                break;
+            }
+            let gain = q - last_q;
+            levels.push(flat.into_output());
+            modularity.push(q);
+            last_q = q;
+            if level > 0 && gain < p.tolerance {
+                break;
+            }
+            if level + 1 >= p.max_levels.max(1) || count == lv.n() {
+                break;
+            }
+            let (parts, pcount) = if p.leiden {
+                refine(
+                    &lv,
+                    &dense,
+                    p.resolution,
+                    p.randomness.max(1e-9),
+                    &mut rng,
+                    ctl,
+                )?
+            } else {
+                let copy =
+                    Buffer::collect("community-parts", dense.len(), dense.iter().copied(), ctl)?;
+                (copy, count)
+            };
+            if pcount == lv.n() {
+                break;
+            }
+            let next = lv.aggregate(&parts, pcount, ctl)?;
+            let mut start = Buffer::<u32>::zeroed("community-membership", pcount, ctl)?;
+            for u in 0..lv.n() {
+                start[parts[u] as usize] = dense[u];
+            }
+            let mut work = Work::new(ctl)?;
+            for x in node_of.iter_mut() {
+                work.tick("community-node-of")?;
+                *x = parts[*x as usize];
+            }
+            lv = next;
+            comm = start;
+        }
+        Ok(Output { levels, modularity })
+    }
+
+    /// Verify that no single vertex in `lv` has a strictly improving modularity move
+    /// (> 1e-12) to any neighbouring community.
+    fn assert_local_optimum(lv: &Level, comm: &[u32], res: f64) {
+        let n = lv.n();
+        if n <= 1 || lv.m2 <= 0.0 {
+            return;
+        }
+        let mut tot = vec![0.0f64; n];
+        for u in 0..n {
+            tot[comm[u] as usize] += lv.k[u];
+        }
+        for u in 0..n {
+            let (r, ws) = lv.row(u);
+            if r.is_empty() {
+                continue;
+            }
+            let mut weights = std::collections::BTreeMap::<usize, f64>::new();
+            for (i, &v) in r.iter().enumerate() {
+                *weights.entry(comm[v as usize] as usize).or_default() += ws[i];
+            }
+            let cu = comm[u] as usize;
+            let ku = lv.k[u];
+            let own = *weights.get(&cu).unwrap_or(&0.0);
+            let own_gain = own - res * (tot[cu] - ku) * ku / lv.m2;
+            for (&c, &w_c) in &weights {
+                if c == cu {
+                    continue;
+                }
+                let gain = w_c - res * tot[c] * ku / lv.m2;
+                assert!(
+                    gain <= own_gain + 1e-11,
+                    "missed improving move: node {u} from comm {cu} (gain={own_gain}) to {c} (gain={gain}, diff={})",
+                    gain - own_gain
+                );
+            }
+        }
+    }
+
+    fn weighted_ugraph(n: u32, edges: &[(u32, u32, f32)]) -> Graph {
+        let mut src = Vec::with_capacity(edges.len() * 2);
+        let mut dst = Vec::with_capacity(edges.len() * 2);
+        let mut w = Vec::with_capacity(edges.len() * 2);
+        for &(a, b, wt) in edges {
+            src.push(a as u64);
+            dst.push(b as u64);
+            w.push(wt);
+            if a != b {
+                src.push(b as u64);
+                dst.push(a as u64);
+                w.push(wt);
+            }
+        }
+        Graph::build(
+            super::super::RawEdges {
+                nodes: (0..n as u64).collect(),
+                src,
+                dst,
+                w: Some(w),
+                symmetric: true,
+            },
+            super::super::Aggregate::Sum,
+            &super::super::Par::single(),
+            &Control::unlimited(),
+        )
+        .unwrap()
+    }
+
+    /// Skewed multi-hub graph: `hubs` high-degree hubs each tied to `spokes_per_hub`
+    /// low-degree spokes, plus deterministic cross-cluster links and a reverse-indexed
+    /// boundary chain that triggers multi-sweep cascading moves.
+    fn skewed_hub_graph(hubs: u32, spokes_per_hub: u32, chain_len: u32, seed: u64) -> Graph {
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let hub_block = hubs * (1 + spokes_per_hub);
+        let total = hub_block + chain_len;
+        let mut e = Vec::new();
+        for h in 0..hubs {
+            let base = h * (1 + spokes_per_hub);
+            for s in 1..=spokes_per_hub {
+                let u = base + s;
+                e.push((base, u));
+                // local triangles around spokes so communities are cohesive
+                if s > 1 {
+                    e.push((u - 1, u));
+                }
+            }
+            // sparse cross-hub bridge edges
+            if h + 1 < hubs {
+                let next_base = (h + 1) * (1 + spokes_per_hub);
+                e.push((base + spokes_per_hub, next_base + 1));
+            }
+        }
+        // noisy skewed links biased toward hubs
+        for _ in 0..(hub_block / 3) {
+            let h = (next() % hubs as u64) as u32 * (1 + spokes_per_hub);
+            let v = (next() % hub_block as u64) as u32;
+            if h != v {
+                e.push((h.min(v), h.max(v)));
+            }
+        }
+        // reverse-indexed ladder chain attached to hub 0 at its high end so a full
+        // ascending sweep propagates changes only 1-2 hops per sweep while the sparse
+        // active-set queue resolves the cascade locally
+        if chain_len >= 4 {
+            for i in 0..chain_len {
+                let u = hub_block + i;
+                if i + 1 < chain_len {
+                    e.push((u, u + 1));
+                }
+                if i + 2 < chain_len {
+                    e.push((u, u + 2));
+                }
+            }
+            // anchor the high end of the chain to hub 0
+            e.push((0, total - 1));
+            e.push((1, total - 1));
+            e.push((2, total - 2));
+        }
+        e.sort_unstable();
+        e.dedup();
+        ugraph(total, &e)
+    }
+
+    /// Many settled disconnected cliques plus one slow-converging reverse-weighted
+    /// cascade component and a few isolated vertices.
+    ///
+    /// Edge weights along the chain strictly increase toward the high-index anchor
+    /// clique, so an ascending full sweep moves nodes forward one hop per sweep while a
+    /// sparse active-set queue resolves the cascade locally in a tiny fraction of visits.
+    fn disconnected_with_slow_component(
+        settled_cliques: u32,
+        clique_size: u32,
+        chain_len: u32,
+        isolated: u32,
+    ) -> Graph {
+        let mut e = Vec::new();
+        for c in 0..settled_cliques {
+            let base = c * clique_size;
+            for a in 0..clique_size {
+                for b in a + 1..clique_size {
+                    e.push((base + a, base + b, 10.0f32));
+                }
+            }
+        }
+        let chain_base = settled_cliques * clique_size;
+        let anchor_size = 6u32;
+        let anchor_base = chain_base + chain_len;
+        let anchor_w = 10.0f32 + chain_len as f32 * 2.0;
+        for a in 0..anchor_size {
+            for b in a + 1..anchor_size {
+                e.push((anchor_base + a, anchor_base + b, anchor_w));
+            }
+        }
+        for i in 0..chain_len {
+            let u = chain_base + i;
+            if i + 1 < chain_len {
+                // Strictly increasing weights toward the high-index anchor ensure each
+                // ascending sweep shifts nodes only one step right before the next node
+                // moves away.
+                e.push((u, u + 1, 1.0 + (i as f32) * 1.5));
+            }
+        }
+        if chain_len >= 1 {
+            e.push((chain_base + chain_len - 1, anchor_base, anchor_w));
+        }
+        let total = anchor_base + anchor_size + isolated;
+        weighted_ugraph(total, &e)
+    }
+
+    #[test]
+    fn confirming_full_sweep_catches_non_adjacent_community_volume_shift() {
+        // Construct a graph where node z = 0 starts in community B (1) and strictly
+        // prefers B over C (2) before any moves:
+        //   - z = 0 (comm B): edges (0,1):10 [to B], (0,2):8 [to C], k[0]=18
+        //   - b_anchor = 1, b_mate = 3 (comm B): edge (1,3):50
+        //   - c_anchor = 2, c_mate = 4 (comm C): edge (2,4):500 -> tot[C]=1008
+        //   - b_hub = 5, b_hub2 = 6 (comm B): edge (5,6):300, (5,7):150, (5,8):150
+        //     -> initial tot[B] = 1028, tot[B] - k[0] = 1010
+        //   - u1 = 7 (comm 7), u2 = 8 (comm 8): NOT adjacent to z = 0!
+        //   - plus 20 settled disjoint 3-cliques (nodes 9..69) so queue stays sparse.
+        //
+        // During sweep 0:
+        //   - At u = 0 (z): gain(B) = 10 - 1010*18/2456 = 2.60 > gain(C) = 8 - 1008*18/2456 = 0.61 -> stays in B!
+        //   - At u = 7, 8: both move into B, raising tot[B] from 1028 to 1328 (+300).
+        // Now z = 0 has gain(B) = 10 - 1310*18/2456 = 0.40 < gain(C) = 0.61 -> z MUST move to C!
+        // Neither neighbour of z (1 or 2) moved, so ONLY the confirming full sweep finds z -> C.
+        let mut edges = vec![
+            (0, 1, 10.0f32),
+            (0, 2, 8.0),
+            (1, 3, 50.0),
+            (2, 4, 500.0),
+            (5, 6, 300.0),
+            (5, 7, 150.0),
+            (5, 8, 150.0),
+        ];
+        let mut init_comm = vec![1u32, 1, 2, 1, 2, 1, 1, 7, 8];
+        for c in 0..20u32 {
+            let b = 9 + c * 3;
+            edges.push((b, b + 1, 1.0));
+            edges.push((b + 1, b + 2, 1.0));
+            edges.push((b, b + 2, 1.0));
+            init_comm.extend([b, b, b]);
+        }
+        let n = init_comm.len() as u32;
+        let g = weighted_ugraph(n, &edges);
+        let ctl = Control::unlimited();
+        let lv = Level::from_csr(&g.weighted_sym(&ctl).unwrap(), &ctl).unwrap();
+
+        let mut comm_sparse = init_comm.clone();
+        let mut stats_sparse = LocalMovingStats::default();
+        let moved_sparse = local_moving_inner(
+            &lv,
+            &mut comm_sparse,
+            1.0,
+            100,
+            &ctl,
+            Some(&mut stats_sparse),
+        )
+        .unwrap();
+
+        let mut comm_base = init_comm;
+        let mut stats_base = LocalMovingStats::default();
+        let moved_base =
+            local_moving_full_baseline(&lv, &mut comm_base, 1.0, 100, &ctl, &mut stats_base)
+                .unwrap();
+
+        assert!(moved_sparse);
+        assert!(moved_base);
+        assert_eq!(
+            comm_sparse[0], 2,
+            "confirming sweep must move z=0 from B(1) to C(2) after non-adjacent volume shift"
+        );
+        assert_eq!(comm_sparse, comm_base);
+        assert!(
+            stats_sparse.confirming_sweeps >= 1,
+            "expected confirming full sweep, got {stats_sparse:?}"
+        );
+        assert_local_optimum(&lv, &comm_sparse, 1.0);
+    }
+
+    #[test]
+    fn same_community_neighbor_volume_penalty_triggers_reactivation() {
+        // High resolution (res = 4.0) where vertex u = 5 joins community B (1) via a light
+        // edge (5, 0) of weight 1.0 while carrying large degree into B, so for its
+        // already-in-B neighbour v = 0, res * k[u] * k[v] / m2 > w(u, v) = 1.0.
+        // That volume penalty pushes v = 0 out of B into C (2).
+        let mut edges = vec![
+            (0, 1, 20.0f32),
+            (0, 2, 19.5),
+            (1, 3, 20.0),
+            (2, 4, 20.0),
+            (0, 5, 1.0),
+            (5, 6, 40.0),
+            (6, 7, 40.0),
+        ];
+        // comm: 0,1,3,6,7 in B(1); 2,4 in C(2); 5 starts alone in 5 and joins B(1) via (5,6)
+        let mut init_comm = vec![1u32, 1, 2, 1, 2, 5, 1, 1];
+        for c in 0..16u32 {
+            let b = 8 + c * 3;
+            edges.push((b, b + 1, 5.0));
+            edges.push((b + 1, b + 2, 5.0));
+            edges.push((b, b + 2, 5.0));
+            init_comm.extend([b, b, b]);
+        }
+        let g = weighted_ugraph(init_comm.len() as u32, &edges);
+        let ctl = Control::unlimited();
+        let lv = Level::from_csr(&g.weighted_sym(&ctl).unwrap(), &ctl).unwrap();
+
+        let res = 4.0;
+        let mut comm_sparse = init_comm.clone();
+        let mut stats_sparse = LocalMovingStats::default();
+        local_moving_inner(
+            &lv,
+            &mut comm_sparse,
+            res,
+            100,
+            &ctl,
+            Some(&mut stats_sparse),
+        )
+        .unwrap();
+
+        let mut comm_base = init_comm;
+        let mut stats_base = LocalMovingStats::default();
+        local_moving_full_baseline(&lv, &mut comm_base, res, 100, &ctl, &mut stats_base).unwrap();
+
+        assert_local_optimum(&lv, &comm_sparse, res);
+        assert_local_optimum(&lv, &comm_base, res);
+        let q_sparse = lv.modularity(&comm_sparse, res, &ctl).unwrap();
+        let q_base = lv.modularity(&comm_base, res, &ctl).unwrap();
+        assert!(
+            (q_sparse - q_base).abs() < 1e-9,
+            "modularity mismatch: sparse={q_sparse} base={q_base}"
+        );
+    }
+
+    #[test]
+    fn differential_matches_baseline_on_skewed_and_disconnected_graphs() {
+        let ctl = Control::unlimited();
+        let graphs: Vec<(&str, Graph, bool)> = vec![
+            ("karate", ugraph(34, &karate()), true),
+            ("planted-200", planted(200, 5, 41), true),
+            ("skewed-hubs", skewed_hub_graph(6, 25, 18, 51), true),
+            (
+                "disconnected-mixed",
+                disconnected_with_slow_component(30, 5, 20, 7),
+                false,
+            ),
+            (
+                "disconnected-unweighted",
+                {
+                    let mut e = Vec::new();
+                    for c in 0..20u32 {
+                        let base = c * 5;
+                        for a in 0..5 {
+                            for b in a + 1..5 {
+                                e.push((base + a, base + b));
+                            }
+                        }
+                    }
+                    // Add a second component from karate shifted by 100
+                    for &(a, b) in &karate() {
+                        e.push((100 + a, 100 + b));
+                    }
+                    ugraph(140, &e)
+                },
+                true,
+            ),
+            (
+                "weighted-skewed",
+                weighted_ugraph(
+                    60,
+                    &(0..60u32)
+                        .flat_map(|u| {
+                            let hub = (u / 15) * 15;
+                            let mut v = Vec::new();
+                            if u != hub {
+                                v.push((hub, u, 3.0 + (u % 5) as f32));
+                            }
+                            if u + 1 < 60 {
+                                v.push((u, u + 1, if u % 15 == 14 { 0.5 } else { 2.0 }));
+                            }
+                            v
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                false,
+            ),
+        ];
+
+        for (name, g, unweighted) in &graphs {
+            let sym = g.weighted_sym(&ctl).unwrap();
+            let lv = Level::from_csr(&sym, &ctl).unwrap();
+            let edge_list = if *unweighted { Some(edges_of(g)) } else { None };
+
+            for res in [0.5, 1.0, 2.0] {
+                // Single-level local_moving differential check
+                let mut comm_sparse: Vec<u32> = (0..lv.n() as u32).collect();
+                let mut stats_sparse = LocalMovingStats::default();
+                let moved_sparse = local_moving_inner(
+                    &lv,
+                    &mut comm_sparse,
+                    res,
+                    100,
+                    &ctl,
+                    Some(&mut stats_sparse),
+                )
+                .unwrap();
+
+                let mut comm_base: Vec<u32> = (0..lv.n() as u32).collect();
+                let mut stats_base = LocalMovingStats::default();
+                let moved_base = local_moving_full_baseline(
+                    &lv,
+                    &mut comm_base,
+                    res,
+                    100,
+                    &ctl,
+                    &mut stats_base,
+                )
+                .unwrap();
+
+                assert_eq!(moved_sparse, moved_base, "{name} res={res}");
+                assert_local_optimum(&lv, &comm_sparse, res);
+                let q_lm_sparse = lv.modularity(&comm_sparse, res, &ctl).unwrap();
+                let q_lm_base = lv.modularity(&comm_base, res, &ctl).unwrap();
+                assert!(
+                    q_lm_sparse >= q_lm_base - 0.015,
+                    "{name} res={res}: local_moving sparse Q={q_lm_sparse} worse than baseline Q={q_lm_base}"
+                );
+
+                // Full multi-level Louvain (deterministic) & Leiden (multi-seed average
+                // to avoid single-seed RNG variance at low resolution).
+                let p_lou = Params {
+                    leiden: false,
+                    resolution: res,
+                    seed: 7,
+                    ..Params::default()
+                };
+                let out_sparse = run(g, &p_lou, &ctl).unwrap();
+                let out_base = run_full_baseline(g, &p_lou, &ctl).unwrap();
+                assert!(!out_sparse.levels.is_empty(), "{name}");
+                for (l, &q) in out_sparse.levels.iter().zip(&out_sparse.modularity) {
+                    let want = if let Some(ref e) = edge_list {
+                        reference_modularity(g.n(), e, l, res)
+                    } else {
+                        lv.modularity(l, res, &ctl).unwrap()
+                    };
+                    assert!(
+                        (q - want).abs() < 1e-9,
+                        "{name} louvain res={res}: {q} vs {want}"
+                    );
+                }
+                let q_top_sparse = *out_sparse.modularity.last().unwrap();
+                let q_top_base = *out_base.modularity.last().unwrap();
+                // Both runs reach exact local optima; at low resolution (0.5) on a small
+                // random graph, merging two coarse groups differently can shift final
+                // greedy Louvain modularity by ~0.02.
+                let tol = if res < 1.0 { 0.025 } else { 0.01 };
+                assert!(
+                    q_top_sparse >= q_top_base - tol,
+                    "{name} louvain res={res}: top Q sparse={q_top_sparse} vs base={q_top_base}"
+                );
+
+                let seeds = [1u64, 3, 7, 11, 19];
+                let mut sum_sparse = 0.0;
+                let mut sum_base = 0.0;
+                for &seed in &seeds {
+                    let p_lei = Params {
+                        leiden: true,
+                        resolution: res,
+                        seed,
+                        ..Params::default()
+                    };
+                    let out_sparse = run(g, &p_lei, &ctl).unwrap();
+                    let out_base = run_full_baseline(g, &p_lei, &ctl).unwrap();
+                    assert!(!out_sparse.levels.is_empty(), "{name}");
+                    for (l, &q) in out_sparse.levels.iter().zip(&out_sparse.modularity) {
+                        let want = if let Some(ref e) = edge_list {
+                            reference_modularity(g.n(), e, l, res)
+                        } else {
+                            lv.modularity(l, res, &ctl).unwrap()
+                        };
+                        assert!(
+                            (q - want).abs() < 1e-9,
+                            "{name} leiden seed={seed} res={res}: {q} vs {want}"
+                        );
+                        assert!(
+                            connected(g, l),
+                            "{name} seed={seed} res={res}: Leiden community disconnected"
+                        );
+                    }
+                    sum_sparse += *out_sparse.modularity.last().unwrap();
+                    sum_base += *out_base.modularity.last().unwrap();
+                }
+                let mean_sparse = sum_sparse / seeds.len() as f64;
+                let mean_base = sum_base / seeds.len() as f64;
+                assert!(
+                    mean_sparse >= mean_base - tol,
+                    "{name} leiden res={res}: mean top Q sparse={mean_sparse} vs base={mean_base}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn active_set_sharply_reduces_late_sweep_vertex_visits() {
+        let ctl = Control::unlimited();
+
+        // Case 1: Many settled disconnected cliques + one slow reverse-indexed cascade.
+        // Baseline rescans all ~950 nodes on every cascade sweep; active-set touches only
+        // the small active neighbourhood and finishes with a confirming full sweep.
+        let disc = disconnected_with_slow_component(180, 5, 40, 10);
+        let lv_disc = Level::from_csr(&disc.weighted_sym(&ctl).unwrap(), &ctl).unwrap();
+        let mut comm_sparse: Vec<u32> = (0..lv_disc.n() as u32).collect();
+        let mut comm_base = comm_sparse.clone();
+        // Start with the 180 cliques already converged and the chain in singletons to
+        // isolate late-sweep behaviour cleanly (as happens after sweep 0 or level 1+).
+        for c in 0..180u32 {
+            let base = c * 5;
+            for k in 0..5 {
+                comm_sparse[(base + k) as usize] = base;
+                comm_base[(base + k) as usize] = base;
+            }
+        }
+        let mut stats_sparse = LocalMovingStats::default();
+        let mut stats_base = LocalMovingStats::default();
+        local_moving_inner(
+            &lv_disc,
+            &mut comm_sparse,
+            1.0,
+            100,
+            &ctl,
+            Some(&mut stats_sparse),
+        )
+        .unwrap();
+        local_moving_full_baseline(&lv_disc, &mut comm_base, 1.0, 100, &ctl, &mut stats_base)
+            .unwrap();
+
+        assert_local_optimum(&lv_disc, &comm_sparse, 1.0);
+        assert!(
+            stats_base.full_sweeps >= 6,
+            "baseline should need many sweeps, got {stats_base:?}"
+        );
+        assert!(
+            stats_sparse.sparse_visits > 0 && stats_sparse.confirming_sweeps >= 1,
+            "expected active-set sparse phase + confirming sweep, got {stats_sparse:?}"
+        );
+        assert!(
+            stats_sparse.late_visits * 3 < stats_base.late_visits,
+            "expected >=3x reduction in late-sweep visits: sparse={stats_sparse:?} base={stats_base:?}"
+        );
+        assert!(
+            stats_sparse.sparse_visits * 10 < stats_base.late_visits,
+            "expected >=10x reduction in active-phase visits vs baseline late visits: sparse={stats_sparse:?} base={stats_base:?}"
+        );
+
+        // Case 2: Cold-start (singleton initial communities) on an unweighted skewed
+        // multi-hub graph where late sweeps only touch a small boundary set.
+        let skewed = skewed_hub_graph(12, 70, 36, 99);
+        let lv_skew = Level::from_csr(&skewed.weighted_sym(&ctl).unwrap(), &ctl).unwrap();
+        let mut comm_sparse: Vec<u32> = (0..lv_skew.n() as u32).collect();
+        let mut comm_base = comm_sparse.clone();
+        let mut stats_sparse = LocalMovingStats::default();
+        let mut stats_base = LocalMovingStats::default();
+        local_moving_inner(
+            &lv_skew,
+            &mut comm_sparse,
+            1.0,
+            100,
+            &ctl,
+            Some(&mut stats_sparse),
+        )
+        .unwrap();
+        local_moving_full_baseline(&lv_skew, &mut comm_base, 1.0, 100, &ctl, &mut stats_base)
+            .unwrap();
+
+        assert_local_optimum(&lv_skew, &comm_sparse, 1.0);
+        let q_sparse = lv_skew.modularity(&comm_sparse, 1.0, &ctl).unwrap();
+        let q_base = lv_skew.modularity(&comm_base, 1.0, &ctl).unwrap();
+        assert!(
+            q_sparse >= q_base - 0.01,
+            "skewed Q regression: sparse={q_sparse} base={q_base}"
+        );
+        assert!(
+            stats_base.full_sweeps >= 5,
+            "baseline should take multiple sweeps on skewed graph, got {stats_base:?}"
+        );
+        assert!(
+            stats_sparse.sparse_visits > 0 && stats_sparse.confirming_sweeps >= 1,
+            "expected sparse phase + confirming sweep on skewed graph, got {stats_sparse:?}"
+        );
+        assert!(
+            stats_sparse.sparse_visits * 20 < stats_base.late_visits,
+            "expected >20x reduction in active-phase visits vs baseline late visits on skewed graph: sparse={stats_sparse:?} base={stats_base:?}"
+        );
+        assert!(
+            stats_sparse.total_visits < stats_base.total_visits,
+            "expected fewer total visits on skewed graph: sparse={stats_sparse:?} base={stats_base:?}"
+        );
+
+        // Case 3: Cold-start skewed multi-hub graph with a reverse-weighted boundary
+        // cascade that forces many late sweeps in baseline while active-set touches only
+        // the chain after the hubs settle.
+        let mut w_edges = Vec::new();
+        let hubs = 10u32;
+        let spokes = 80u32;
+        let hub_block = hubs * (1 + spokes);
+        for h in 0..hubs {
+            let base = h * (1 + spokes);
+            for s in 1..=spokes {
+                w_edges.push((base, base + s, 10.0f32));
+                if s > 1 {
+                    w_edges.push((base + s - 1, base + s, 4.0f32));
+                }
+            }
+            if h + 1 < hubs {
+                w_edges.push((base + spokes, (h + 1) * (1 + spokes) + 1, 0.5f32));
+            }
+        }
+        let chain_len = 24u32;
+        for i in 0..chain_len {
+            let u = hub_block + i;
+            if i + 1 < chain_len {
+                w_edges.push((u, u + 1, 1.0 + (i as f32) * 1.5));
+            }
+        }
+        w_edges.push((hub_block + chain_len - 1, 0, 50.0f32));
+        let skewed_cascade = weighted_ugraph(hub_block + chain_len, &w_edges);
+        let lv_sc = Level::from_csr(&skewed_cascade.weighted_sym(&ctl).unwrap(), &ctl).unwrap();
+        let mut comm_sparse: Vec<u32> = (0..lv_sc.n() as u32).collect();
+        let mut comm_base = comm_sparse.clone();
+        let mut stats_sparse = LocalMovingStats::default();
+        let mut stats_base = LocalMovingStats::default();
+        local_moving_inner(
+            &lv_sc,
+            &mut comm_sparse,
+            1.0,
+            100,
+            &ctl,
+            Some(&mut stats_sparse),
+        )
+        .unwrap();
+        local_moving_full_baseline(&lv_sc, &mut comm_base, 1.0, 100, &ctl, &mut stats_base)
+            .unwrap();
+
+        assert_local_optimum(&lv_sc, &comm_sparse, 1.0);
+        let q_sc_sparse = lv_sc.modularity(&comm_sparse, 1.0, &ctl).unwrap();
+        let q_sc_base = lv_sc.modularity(&comm_base, 1.0, &ctl).unwrap();
+        assert!(
+            q_sc_sparse >= q_sc_base - 0.01,
+            "skewed cascade Q regression: sparse={q_sc_sparse} base={q_sc_base}"
+        );
+        assert!(
+            stats_base.full_sweeps >= 8,
+            "baseline should need >=8 sweeps on skewed cascade, got {stats_base:?}"
+        );
+        assert!(
+            stats_sparse.sparse_visits > 0 && stats_sparse.confirming_sweeps >= 1,
+            "expected sparse phase + confirming sweep on skewed cascade, got {stats_sparse:?}"
+        );
+        assert!(
+            stats_sparse.late_visits * 3 < stats_base.late_visits,
+            "expected >3x reduction in late-sweep visits on skewed cascade: sparse={stats_sparse:?} base={stats_base:?}"
+        );
+        assert!(
+            stats_sparse.total_visits * 2 < stats_base.total_visits,
+            "expected >2x reduction in total visits on skewed cascade: sparse={stats_sparse:?} base={stats_base:?}"
+        );
+    }
+
+    #[test]
+    fn seeded_repeatability_and_max_sweeps_bounds() {
+        let ctl = Control::unlimited();
+        let graphs = [
+            ugraph(34, &karate()),
+            planted(200, 5, 71),
+            skewed_hub_graph(5, 25, 16, 72),
+            disconnected_with_slow_component(25, 4, 16, 5),
+        ];
+
+        for g in &graphs {
+            for leiden in [false, true] {
+                for seed in [0u64, 1, 42] {
+                    let p = Params {
+                        leiden,
+                        seed,
+                        ..Params::default()
+                    };
+                    let a = run(g, &p, &ctl).unwrap();
+                    let b = run(g, &p, &ctl).unwrap();
+                    assert_eq!(a.levels, b.levels, "seeded repeatability failed");
+                    assert_eq!(a.modularity, b.modularity);
+                }
+            }
+
+            // max_sweeps = 1 must have exact bit-for-bit parity with baseline,
+            // including Leiden's seeded RNG refinement sequence.
+            for leiden in [false, true] {
+                let p = Params {
+                    leiden,
+                    seed: 13,
+                    max_sweeps: 1,
+                    ..Params::default()
+                };
+                let sparse = run(g, &p, &ctl).unwrap();
+                let base = run_full_baseline(g, &p, &ctl).unwrap();
+                assert_eq!(sparse.levels, base.levels);
+                assert_eq!(sparse.modularity, base.modularity);
+            }
+        }
+
+        // max_sweeps = 0 performs zero visits and leaves communities unchanged
+        let lv = Level::from_csr(&graphs[0].weighted_sym(&ctl).unwrap(), &ctl).unwrap();
+        let mut comm: Vec<u32> = (0..lv.n() as u32).collect();
+        let orig = comm.clone();
+        let mut stats = LocalMovingStats::default();
+        assert!(!local_moving_inner(&lv, &mut comm, 1.0, 0, &ctl, Some(&mut stats)).unwrap());
+        assert_eq!(comm, orig);
+        assert_eq!(stats.total_visits, 0);
+
+        // max_sweeps = 2 caps full sweeps to <= 2 and stops cleanly
+        let slow = disconnected_with_slow_component(20, 4, 30, 0);
+        let lv_slow = Level::from_csr(&slow.weighted_sym(&ctl).unwrap(), &ctl).unwrap();
+        let mut comm: Vec<u32> = (0..lv_slow.n() as u32).collect();
+        let mut stats = LocalMovingStats::default();
+        local_moving_inner(&lv_slow, &mut comm, 1.0, 2, &ctl, Some(&mut stats)).unwrap();
+        assert!(
+            stats.full_sweeps <= 2,
+            "full sweeps exceeded max_sweeps=2: {stats:?}"
+        );
+
+        // Single-node graph
+        let single = ugraph(1, &[]);
+        let out = run(&single, &Params::default(), &ctl).unwrap();
+        assert_eq!(out.levels, vec![vec![0]]);
+    }
+
+    #[test]
+    fn active_set_memory_admission_and_cancellation() {
+        use super::super::memory::probe;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        let g = disconnected_with_slow_component(60, 5, 30, 0);
+        let sym = g.weighted_sym(&Control::unlimited()).unwrap();
+        let lv = Level::from_csr(&sym, &Control::unlimited()).unwrap();
+        let n = lv.n() as u64;
+
+        // Budget large enough for tot (8n) + acc (8n) + stamp (8n) + cur (4n) = 28n,
+        // but too small to also admit next (4n) + flags (1n) = 5n.
+        let tight_limit = 24 * n + 5 * n;
+        let tight = Control::new(Arc::new(AtomicBool::new(false)), None, tight_limit);
+        let mut comm: Vec<u32> = (0..lv.n() as u32).collect();
+        let err = local_moving(&lv, &mut comm, 1.0, 100, &tight);
+        assert!(
+            matches!(err, Err(crate::Error::BudgetExceeded(_))),
+            "expected BudgetExceeded for active queue allocation, got {err:?}"
+        );
+        assert_eq!(
+            tight.remaining(),
+            tight_limit,
+            "failed active-set allocation leaked memory reservation"
+        );
+
+        // Expired deadline fails immediately
+        let expired = Control::new(
+            Arc::new(AtomicBool::new(false)),
+            Some(Instant::now()),
+            u64::MAX,
+        );
+        assert!(matches!(
+            local_moving(&lv, &mut comm, 1.0, 100, &expired),
+            Err(crate::Error::Timeout)
+        ));
+
+        // Cancellation triggered mid-sparse phase stops within one CHECK_EVERY interval.
+        // Build a graph large enough that the sparse active-set queue processes more than
+        // CHECK_EVERY units of work after sweep 0.
+        let chain = (super::super::CHECK_EVERY as u32) * 2;
+        let big = disconnected_with_slow_component(100, 5, chain, 0);
+        let big_sym = big.weighted_sym(&Control::unlimited()).unwrap();
+        let big_lv = Level::from_csr(&big_sym, &Control::unlimited()).unwrap();
+        // Settle the 100 cliques up front so sweep 0 activates only the chain (< n/2)
+        // and enters the sparse queue immediately.
+        let mut init: Vec<u32> = (0..big_lv.n() as u32).collect();
+        for c in 0..100u32 {
+            let b = c * 5;
+            for k in 0..5 {
+                init[(b + k) as usize] = b;
+            }
+        }
+        // Estimate sweep-0 work units so we fire cancel strictly after sweep 0 finishes,
+        // inside the sparse active-set queue loop.
+        let sweep0_units: usize = (0..big_lv.n()).map(|u| big_lv.row(u).0.len() + 1).sum();
+        let flag = Arc::new(AtomicBool::new(false));
+        let set = flag.clone();
+        let seen = Rc::new(Cell::new(0usize));
+        let cancelled = Rc::new(Cell::new(false));
+        let after = Rc::new(Cell::new(0usize));
+        let (s, c, a) = (seen.clone(), cancelled.clone(), after.clone());
+        let hook = probe::install(
+            move |point| {
+                if let probe::Point::Work("community-local-moving", units) = point {
+                    if c.get() {
+                        a.set(a.get() + units);
+                    } else {
+                        let next = s.get() + units;
+                        s.set(next);
+                        if next > sweep0_units + 512 {
+                            c.set(true);
+                            set.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            },
+            None,
+        );
+        let ctl = Control::new(flag, None, u64::MAX);
+        let res = local_moving(&big_lv, &mut init, 1.0, 100, &ctl);
+        drop(hook);
+        assert!(
+            cancelled.get(),
+            "sparse active-set cancel point not reached"
+        );
+        assert!(matches!(res, Err(crate::Error::Cancelled)), "{res:?}");
+        assert!(
+            after.get() < super::super::CHECK_EVERY,
+            "sparse cancel ran {} units after trigger",
+            after.get()
         );
     }
 }
