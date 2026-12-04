@@ -300,23 +300,101 @@ impl ActiveSet {
         std::mem::swap(&mut self.cur_bit, &mut self.next_bit);
     }
 
-    /// Clear both buffers and all membership flags.
-    fn clear_all(&mut self) {
+    /// Sort `cur` in ascending node-index order while polling cancellation and deadlines
+    /// every `<= CHECK_EVERY` operations. Uses `next` (which must be empty) as scratch
+    /// for bottom-up merges when the wave exceeds `BLOCK`.
+    fn sort_cur(&mut self, work: &mut Work<'_>) -> Result<()> {
+        debug_assert!(self.next.is_empty());
+        let len = self.cur.len();
+        if len <= 1 {
+            return Ok(());
+        }
+        const RUN: usize = super::BLOCK;
+        if len <= RUN {
+            work.tick_n(len, "community-active-sort")?;
+            self.cur.sort_unstable();
+            return Ok(());
+        }
+        for chunk in self.cur.chunks_mut(RUN) {
+            work.tick_n(chunk.len(), "community-active-sort")?;
+            chunk.sort_unstable();
+        }
+        let mut width = RUN;
+        while width < len {
+            self.next.clear();
+            let mut lo = 0;
+            while lo < len {
+                let mid = (lo + width).min(len);
+                let hi = (lo + 2 * width).min(len);
+                let (mut i, mut j) = (lo, mid);
+                while i < mid || j < hi {
+                    let step = super::CHECK_EVERY.min((mid - i) + (hi - j));
+                    work.tick_n(step, "community-active-sort")?;
+                    let mut rem = step;
+                    while rem > 0 && i < mid && j < hi {
+                        if self.cur[i] <= self.cur[j] {
+                            self.next.push_within(self.cur[i]);
+                            i += 1;
+                        } else {
+                            self.next.push_within(self.cur[j]);
+                            j += 1;
+                        }
+                        rem -= 1;
+                    }
+                    if rem > 0 && i < mid {
+                        let take = rem.min(mid - i);
+                        for &x in &self.cur[i..i + take] {
+                            self.next.push_within(x);
+                        }
+                        i += take;
+                        rem -= take;
+                    }
+                    if rem > 0 && j < hi {
+                        let take = rem.min(hi - j);
+                        for &x in &self.cur[j..j + take] {
+                            self.next.push_within(x);
+                        }
+                        j += take;
+                    }
+                }
+                lo = hi;
+            }
+            std::mem::swap(&mut self.cur, &mut self.next);
+            width *= 2;
+        }
+        self.next.clear();
+        debug_assert!(self.cur.windows(2).all(|w| w[0] < w[1]));
+        Ok(())
+    }
+
+    /// Clear both buffers and all membership flags, polling cancellation and deadlines
+    /// in bounded chunks.
+    fn clear_all(&mut self, work: &mut Work<'_>) -> Result<()> {
         if self.cur.is_empty() && self.next.is_empty() {
-            return;
+            return Ok(());
         }
         if (self.cur.len() + self.next.len()) * 4 >= self.flags.len() {
-            self.flags.fill(0);
-        } else {
-            for &u in self.cur.iter() {
-                self.flags[u as usize] = 0;
+            for chunk in self.flags.chunks_mut(super::CHECK_EVERY) {
+                work.tick_n(chunk.len(), "community-active-clear")?;
+                chunk.fill(0);
             }
-            for &u in self.next.iter() {
-                self.flags[u as usize] = 0;
+        } else {
+            for chunk in self.cur.chunks(super::CHECK_EVERY) {
+                work.tick_n(chunk.len(), "community-active-clear")?;
+                for &u in chunk {
+                    self.flags[u as usize] = 0;
+                }
+            }
+            for chunk in self.next.chunks(super::CHECK_EVERY) {
+                work.tick_n(chunk.len(), "community-active-clear")?;
+                for &u in chunk {
+                    self.flags[u as usize] = 0;
+                }
             }
         }
         self.cur.clear();
         self.next.clear();
+        Ok(())
     }
 }
 
@@ -417,16 +495,21 @@ fn enqueue_affected_neighbors(
     if limit == 0 {
         return Ok(());
     }
-    work.tick_n(limit, "community-local-moving")?;
     let vol_scale = res * ku / lv.m2;
-    for i in 0..limit {
-        let v = r[i] as usize;
-        if v == u {
-            continue;
+    let mut start = 0;
+    while start < limit {
+        let end = (start + super::CHECK_EVERY).min(limit);
+        work.tick_n(end - start, "community-local-moving")?;
+        for i in start..end {
+            let v = r[i] as usize;
+            if v == u {
+                continue;
+            }
+            if comm[v] as usize != best || ws[i] <= vol_scale * lv.k[v] + 1e-11 {
+                active.push_next(v);
+            }
         }
-        if comm[v] as usize != best || ws[i] <= vol_scale * lv.k[v] + 1e-11 {
-            active.push_next(v);
-        }
+        start = end;
     }
     Ok(())
 }
@@ -487,6 +570,7 @@ fn local_moving_inner(
     let mut active = ActiveSet::new(if use_sparse { n } else { 0 }, ctl)?;
 
     let visit_budget = (max_sweeps as u64).saturating_mul(n as u64);
+    let n_u64 = n as u64;
     let dense_threshold = (n / 4).max(1);
     let mut visits = 0u64;
     let mut visit_id = 0u64;
@@ -494,7 +578,7 @@ fn local_moving_inner(
     #[cfg(test)]
     let mut after_sparse = false;
 
-    while visits < visit_budget {
+    while visit_budget.saturating_sub(visits) >= n_u64 {
         ctl.check()?;
         debug_assert!(active.cur_is_empty() && active.next_is_empty());
         debug_assert!(active.flags.iter().all(|&f| f == 0));
@@ -550,7 +634,8 @@ fn local_moving_inner(
             break;
         }
         any = true;
-        if visits >= visit_budget {
+        let remaining = visit_budget.saturating_sub(visits);
+        if remaining < n_u64 {
             break;
         }
         if !use_sparse {
@@ -569,7 +654,18 @@ fn local_moving_inner(
         if active.next_len() >= dense_threshold {
             // Most nodes remain active; another dense full sweep avoids draining a
             // near-full wave before confirming.
-            active.clear_all();
+            active.clear_all(&mut work)?;
+            continue;
+        }
+        if remaining < n_u64.saturating_add(active.next_len() as u64) {
+            // Remaining visit budget cannot fit both a sparse wave and the confirming
+            // full sweep; spend the remaining budget directly on a full sweep so total
+            // visits stay strictly within `max_sweeps * n`.
+            active.clear_all(&mut work)?;
+            #[cfg(test)]
+            {
+                after_sparse = true;
+            }
             continue;
         }
 
@@ -578,21 +674,23 @@ fn local_moving_inner(
         {
             after_sparse = true;
         }
-        while !active.cur_is_empty() && visits < visit_budget {
+        while !active.cur_is_empty() {
             if active.cur_len() >= dense_threshold {
-                active.clear_all();
+                active.clear_all(&mut work)?;
                 #[cfg(test)]
                 {
                     after_sparse = false;
                 }
                 break;
             }
-            ctl.check()?;
-            active.cur.sort_unstable();
+            let remaining = visit_budget.saturating_sub(visits);
+            if remaining < n_u64.saturating_add(active.cur_len() as u64) {
+                // Reserve the remaining `>= n` visits for the confirming full sweep.
+                active.clear_all(&mut work)?;
+                break;
+            }
+            active.sort_cur(&mut work)?;
             for i in 0..active.cur.len() {
-                if visits >= visit_budget {
-                    break;
-                }
                 let u = active.cur[i] as usize;
                 active.mark_visited(u);
                 visit_id += 1;
@@ -1551,33 +1649,63 @@ mod tests {
 
     #[test]
     fn same_community_neighbor_volume_penalty_triggers_reactivation() {
-        // High resolution (res = 4.0) where vertex u = 5 joins community B (1) via a light
-        // edge (5, 0) of weight 1.0 while carrying large degree into B, so for its
-        // already-in-B neighbour v = 0, res * k[u] * k[v] / m2 > w(u, v) = 1.0.
-        // That volume penalty pushes v = 0 out of B into C (2).
+        // At resolution = 2.0, vertex 0 starts in B (1) with a positive stay margin
+        // (+1.0) over C (2) before vertex 5 moves into B:
+        //   - 0 (B): (0,1):20 [B], (0,2):19 [C], (0,5):1 [comm 5] -> k[0] = 40
+        //   - 1, 3 (B): (1,3):40 -> k[1] = 60, k[3] = 40
+        //   - 6, 7 (B): (5,6):120, (6,7):120 -> k[5] = 121, k[6] = 240, k[7] = 120
+        //   - initial tot[B] = 500, tot[B] - k[0] = 460
+        //   - 2, 4 (C): (2,4):220.5 -> k[2] = 239.5, k[4] = 220.5, tot[C] = 460
+        //   - plus 20 settled 3-cliques (weight 20 each, +2400 to m2) -> m2 = 3481, n = 68
+        //
+        // Before 5 joins B: gain_0(B) - gain_0(C) = +1.0 > 0, so 0 stays in B during
+        // sweep 0. When 5 moves into B via (5,6), its backward neighbour 0 is already in
+        // B, yet res * k[5] * k[0] / m2 = 2.78 > w(0,5) = 1.0, so 0 is reactivated into
+        // the sparse wave and leaves B for C (gain_0(B) - gain_0(C) = -0.78 < 0).
         let mut edges = vec![
             (0, 1, 20.0f32),
-            (0, 2, 19.5),
-            (1, 3, 20.0),
-            (2, 4, 20.0),
+            (0, 2, 19.0),
+            (1, 3, 40.0),
+            (2, 4, 220.5),
             (0, 5, 1.0),
-            (5, 6, 40.0),
-            (6, 7, 40.0),
+            (5, 6, 120.0),
+            (6, 7, 120.0),
         ];
         // comm: 0,1,3,6,7 in B(1); 2,4 in C(2); 5 starts alone in 5 and joins B(1) via (5,6)
         let mut init_comm = vec![1u32, 1, 2, 1, 2, 5, 1, 1];
-        for c in 0..16u32 {
+        for c in 0..20u32 {
             let b = 8 + c * 3;
-            edges.push((b, b + 1, 5.0));
-            edges.push((b + 1, b + 2, 5.0));
-            edges.push((b, b + 2, 5.0));
+            edges.push((b, b + 1, 20.0));
+            edges.push((b + 1, b + 2, 20.0));
+            edges.push((b, b + 2, 20.0));
             init_comm.extend([b, b, b]);
         }
         let g = weighted_ugraph(init_comm.len() as u32, &edges);
         let ctl = Control::unlimited();
         let lv = Level::from_csr(&g.weighted_sym(&ctl).unwrap(), &ctl).unwrap();
 
-        let res = 4.0;
+        let res = 2.0;
+        // Verify initial stay margin for vertex 0 is strictly positive before 5 joins B,
+        // and becomes strictly negative once 5 joins B.
+        let mut tot = vec![0.0f64; lv.n()];
+        for (u, &c) in init_comm.iter().enumerate() {
+            tot[c as usize] += lv.k[u];
+        }
+        let k0 = lv.k[0];
+        let k5 = lv.k[5];
+        let stay_before =
+            (20.0 - res * (tot[1] - k0) * k0 / lv.m2) - (19.0 - res * tot[2] * k0 / lv.m2);
+        let stay_after =
+            (21.0 - res * (tot[1] + k5 - k0) * k0 / lv.m2) - (19.0 - res * tot[2] * k0 / lv.m2);
+        assert!(
+            stay_before > 0.5,
+            "expected positive stay margin before move: {stay_before}"
+        );
+        assert!(
+            stay_after < -0.5,
+            "expected negative stay margin after move: {stay_after}"
+        );
+
         let mut comm_sparse = init_comm.clone();
         let mut stats_sparse = LocalMovingStats::default();
         local_moving_inner(
@@ -1594,6 +1722,24 @@ mod tests {
         let mut stats_base = LocalMovingStats::default();
         local_moving_full_baseline(&lv, &mut comm_base, res, 100, &ctl, &mut stats_base).unwrap();
 
+        assert_eq!(comm_sparse[5], 1, "vertex 5 should join B(1)");
+        assert_eq!(
+            comm_sparse[0], 2,
+            "vertex 0 should be reactivated and move from B(1) to C(2)"
+        );
+        assert_eq!(comm_sparse, comm_base);
+        assert!(
+            stats_sparse.sparse_visits >= 1,
+            "vertex 0 must be reactivated in a sparse wave: {stats_sparse:?}"
+        );
+        assert_eq!(
+            stats_sparse.moves, 2,
+            "expected exactly two moves (5->B in sweep 0, 0->C in sparse wave): {stats_sparse:?}"
+        );
+        assert_eq!(
+            stats_sparse.full_sweeps, 2,
+            "expected sweep 0 + one zero-move confirming sweep (proving 0 moved in sparse wave): {stats_sparse:?}"
+        );
         assert_local_optimum(&lv, &comm_sparse, res);
         assert_local_optimum(&lv, &comm_base, res);
         let q_sparse = lv.modularity(&comm_sparse, res, &ctl).unwrap();
@@ -1988,7 +2134,8 @@ mod tests {
         assert_eq!(comm, orig);
         assert_eq!(stats.total_visits, 0);
 
-        // max_sweeps = 2 caps full sweeps to <= 2 and stops cleanly
+        // max_sweeps = 2 caps both full sweeps and total vertex visits strictly within
+        // `max_sweeps * n`, including on the 32-vertex sparse-threshold boundary.
         let slow = disconnected_with_slow_component(20, 4, 30, 0);
         let lv_slow = Level::from_csr(&slow.weighted_sym(&ctl).unwrap(), &ctl).unwrap();
         let mut comm: Vec<u32> = (0..lv_slow.n() as u32).collect();
@@ -1997,6 +2144,26 @@ mod tests {
         assert!(
             stats.full_sweeps <= 2,
             "full sweeps exceeded max_sweeps=2: {stats:?}"
+        );
+        assert!(
+            stats.total_visits <= 2 * lv_slow.n() as u64,
+            "total visits exceeded max_sweeps*n: {stats:?}"
+        );
+
+        // 32-vertex boundary fixture: (0,1,6), (1,2,5), (2,3,13) + 28 isolated nodes,
+        // resolution = 1.0, max_sweeps = 2. Confirming sweep must stay <= 2 * 32 visits.
+        let g32 = weighted_ugraph(32, &[(0, 1, 6.0), (1, 2, 5.0), (2, 3, 13.0)]);
+        let lv32 = Level::from_csr(&g32.weighted_sym(&ctl).unwrap(), &ctl).unwrap();
+        let mut comm32: Vec<u32> = (0..32u32).collect();
+        let mut stats32 = LocalMovingStats::default();
+        local_moving_inner(&lv32, &mut comm32, 1.0, 2, &ctl, Some(&mut stats32)).unwrap();
+        assert!(
+            stats32.total_visits <= 2 * 32,
+            "32-vertex fixture exceeded max_sweeps*n (64): {stats32:?}"
+        );
+        assert!(
+            stats32.full_sweeps <= 2,
+            "32-vertex fixture exceeded max_sweeps=2 full sweeps: {stats32:?}"
         );
 
         // Single-node graph
@@ -2020,7 +2187,7 @@ mod tests {
         let n = lv.n() as u64;
 
         // Budget large enough for tot (8n) + acc (8n) + stamp (8n) + cur (4n) = 28n,
-        // but too small to also admit next (4n) + flags (1n) = 5n.
+        // but too small to admit next (4n) + flags (1n).
         let tight_limit = 24 * n + 5 * n;
         let tight = Control::new(Arc::new(AtomicBool::new(false)), None, tight_limit);
         let mut comm: Vec<u32> = (0..lv.n() as u32).collect();
@@ -2035,6 +2202,27 @@ mod tests {
             "failed active-set allocation leaked memory reservation"
         );
 
+        // Budget of exactly 32n admits tot (8n) + acc (8n) + stamp (8n) + cur (4n) +
+        // next (4n), refuses flags (1n), and rolls back all preceding reservations.
+        let flag_limit = 32 * n;
+        let flag_ctl = Control::new(Arc::new(AtomicBool::new(false)), None, flag_limit);
+        let mut comm: Vec<u32> = (0..lv.n() as u32).collect();
+        let err = local_moving(&lv, &mut comm, 1.0, 100, &flag_ctl);
+        assert!(
+            matches!(err, Err(crate::Error::BudgetExceeded(_))),
+            "expected BudgetExceeded for active flags allocation, got {err:?}"
+        );
+        assert_eq!(
+            flag_ctl.peak(),
+            flag_limit,
+            "expected both active queues to be admitted before flags refusal"
+        );
+        assert_eq!(
+            flag_ctl.remaining(),
+            flag_limit,
+            "failed flags allocation leaked preceding reservations"
+        );
+
         // Expired deadline fails immediately
         let expired = Control::new(
             Arc::new(AtomicBool::new(false)),
@@ -2046,60 +2234,177 @@ mod tests {
             Err(crate::Error::Timeout)
         ));
 
-        // Cancellation triggered mid-sparse phase stops within one CHECK_EVERY interval.
-        // Build a graph large enough that the sparse active-set queue processes more than
-        // CHECK_EVERY units of work after sweep 0.
-        let chain = (super::super::CHECK_EVERY as u32) * 2;
-        let big = disconnected_with_slow_component(100, 5, chain, 0);
-        let big_sym = big.weighted_sym(&Control::unlimited()).unwrap();
-        let big_lv = Level::from_csr(&big_sym, &Control::unlimited()).unwrap();
-        // Settle the 100 cliques up front so sweep 0 activates only the chain (< n/2)
-        // and enters the sparse queue immediately.
-        let mut init: Vec<u32> = (0..big_lv.n() as u32).collect();
-        for c in 0..100u32 {
-            let b = c * 5;
-            for k in 0..5 {
-                init[(b + k) as usize] = b;
+        // Build a graph that enters a sparse wave after sweep 0 with > BLOCK vertices and
+        // > CHECK_EVERY local-moving work units inside that single sparse wave:
+        //   - 0..6000: targets in community A, each linked to 15 heavy A-anchors (weight 10)
+        //     and one high-index mover m_u = 6000 + u (weight 1) -> 16 edges each -> 96k units
+        //   - 6000..12000: singleton movers m_u linked to B-anchor (weight 100) and u (weight 1);
+        //     all 6000 move to B in sweep 0, enqueuing 0..6000 (< dense_threshold = 12507)
+        //   - 12000..12015: A-anchor 15-clique (weight 5000)
+        //   - 12015..12030: B-anchor 15-clique (weight 5000)
+        //   - 12030..50030: 38_000 isolated vertices so 6000 < n / 4
+        let wave_n = 6_000u32;
+        let a_base = 2 * wave_n;
+        let b_base = a_base + 15;
+        let total_n = b_base + 15 + 38_000;
+        let mut sp_edges = Vec::with_capacity((wave_n as usize) * 17 + 210);
+        for i in 0..15u32 {
+            for j in i + 1..15 {
+                sp_edges.push((a_base + i, a_base + j, 5000.0f32));
+                sp_edges.push((b_base + i, b_base + j, 5000.0f32));
             }
         }
-        // Estimate sweep-0 work units so we fire cancel strictly after sweep 0 finishes,
-        // inside the sparse active-set queue loop.
-        let sweep0_units: usize = (0..big_lv.n()).map(|u| big_lv.row(u).0.len() + 1).sum();
-        let flag = Arc::new(AtomicBool::new(false));
-        let set = flag.clone();
-        let seen = Rc::new(Cell::new(0usize));
-        let cancelled = Rc::new(Cell::new(false));
-        let after = Rc::new(Cell::new(0usize));
-        let (s, c, a) = (seen.clone(), cancelled.clone(), after.clone());
-        let hook = probe::install(
-            move |point| {
-                if let probe::Point::Work("community-local-moving", units) = point {
-                    if c.get() {
-                        a.set(a.get() + units);
-                    } else {
-                        let next = s.get() + units;
-                        s.set(next);
-                        if next > sweep0_units + 512 {
-                            c.set(true);
+        for u in 0..wave_n {
+            for j in 0..15u32 {
+                sp_edges.push((u, a_base + j, 10.0f32));
+            }
+            let mover = wave_n + u;
+            sp_edges.push((u, mover, 1.0f32));
+            sp_edges.push((mover, b_base, 100.0f32));
+        }
+        let sp_g = weighted_ugraph(total_n, &sp_edges);
+        let sp_sym = sp_g.weighted_sym(&Control::unlimited()).unwrap();
+        let sp_lv = Level::from_csr(&sp_sym, &Control::unlimited()).unwrap();
+        let make_sp_init = || {
+            let mut init = vec![0u32; total_n as usize];
+            for u in 0..wave_n as usize {
+                init[u] = a_base;
+            }
+            for u in wave_n as usize..(2 * wave_n as usize) {
+                init[u] = u as u32;
+            }
+            for u in a_base as usize..(a_base as usize + 15) {
+                init[u] = a_base;
+            }
+            for u in b_base as usize..(b_base as usize + 15) {
+                init[u] = b_base;
+            }
+            for u in (b_base as usize + 15)..total_n as usize {
+                init[u] = u as u32;
+            }
+            init
+        };
+
+        // 1. Trigger cancellation strictly AFTER entering a sparse wave (gated on
+        //    "community-active-sort"), on the first sparse "community-local-moving" count.
+        {
+            let mut init = make_sp_init();
+            let flag = Arc::new(AtomicBool::new(false));
+            let set = flag.clone();
+            let in_sparse = Rc::new(Cell::new(false));
+            let cancelled = Rc::new(Cell::new(false));
+            let after = Rc::new(Cell::new(0usize));
+            let (sp, ca, af) = (in_sparse.clone(), cancelled.clone(), after.clone());
+            let hook = probe::install(
+                move |point| {
+                    if let probe::Point::Work(phase, units) = point {
+                        if ca.get() {
+                            af.set(af.get() + units);
+                        } else if phase == "community-active-sort" {
+                            sp.set(true);
+                        } else if sp.get() && phase == "community-local-moving" {
+                            ca.set(true);
                             set.store(true, Ordering::Relaxed);
                         }
                     }
-                }
-            },
-            None,
-        );
-        let ctl = Control::new(flag, None, u64::MAX);
-        let res = local_moving(&big_lv, &mut init, 1.0, 100, &ctl);
-        drop(hook);
-        assert!(
-            cancelled.get(),
-            "sparse active-set cancel point not reached"
-        );
-        assert!(matches!(res, Err(crate::Error::Cancelled)), "{res:?}");
-        assert!(
-            after.get() < super::super::CHECK_EVERY,
-            "sparse cancel ran {} units after trigger",
-            after.get()
-        );
+                },
+                None,
+            );
+            let ctl = Control::new(flag, None, u64::MAX);
+            let res = local_moving(&sp_lv, &mut init, 1.0, 100, &ctl);
+            drop(hook);
+            assert!(in_sparse.get(), "never entered sparse wave");
+            assert!(
+                cancelled.get(),
+                "sparse-wave local-moving cancel point not reached"
+            );
+            assert!(matches!(res, Err(crate::Error::Cancelled)), "{res:?}");
+            assert!(
+                after.get() < super::super::CHECK_EVERY,
+                "sparse-wave cancel ran {} units after trigger",
+                after.get()
+            );
+        }
+
+        // 2. Trigger cancellation during polled wave sorting ("community-active-sort").
+        {
+            let mut init = make_sp_init();
+            let flag = Arc::new(AtomicBool::new(false));
+            let set = flag.clone();
+            let cancelled = Rc::new(Cell::new(false));
+            let after = Rc::new(Cell::new(0usize));
+            let (ca, af) = (cancelled.clone(), after.clone());
+            let hook = probe::install(
+                move |point| {
+                    if let probe::Point::Work(phase, units) = point {
+                        if ca.get() {
+                            af.set(af.get() + units);
+                        } else if phase == "community-active-sort" {
+                            ca.set(true);
+                            set.store(true, Ordering::Relaxed);
+                        }
+                    }
+                },
+                None,
+            );
+            let ctl = Control::new(flag, None, u64::MAX);
+            let res = local_moving(&sp_lv, &mut init, 1.0, 100, &ctl);
+            drop(hook);
+            assert!(cancelled.get(), "active-sort cancel point not reached");
+            assert!(matches!(res, Err(crate::Error::Cancelled)), "{res:?}");
+            assert!(
+                after.get() < super::super::CHECK_EVERY,
+                "active-sort cancel ran {} units after trigger",
+                after.get()
+            );
+        }
+
+        // 3. Trigger cancellation during polled dense flag clear ("community-active-clear")
+        //    on a graph whose flag array spans multiple CHECK_EVERY chunks.
+        //    Each disjoint 3-path (3i, 3i+1, 1.0) - (3i+1, 3i+2, 5.0) moves 3i->3i+1 then
+        //    3i+1->3i+2, enqueuing 3i (1/3 of all nodes > dense_threshold = n/4) so sweep 0
+        //    hits `active.clear_all` across 3 CHECK_EVERY chunks of `flags`.
+        {
+            let triples = super::super::CHECK_EVERY as u32;
+            let dense_n = triples * 3;
+            let mut dense_edges = Vec::with_capacity((triples as usize) * 2);
+            for i in 0..triples {
+                let b = 3 * i;
+                dense_edges.push((b, b + 1, 1.0f32));
+                dense_edges.push((b + 1, b + 2, 5.0f32));
+            }
+            let dense_g = weighted_ugraph(dense_n, &dense_edges);
+            let dense_sym = dense_g.weighted_sym(&Control::unlimited()).unwrap();
+            let dense_lv = Level::from_csr(&dense_sym, &Control::unlimited()).unwrap();
+            let mut init: Vec<u32> = (0..dense_n).collect();
+            let flag = Arc::new(AtomicBool::new(false));
+            let set = flag.clone();
+            let cancelled = Rc::new(Cell::new(false));
+            let after = Rc::new(Cell::new(0usize));
+            let (ca, af) = (cancelled.clone(), after.clone());
+            let hook = probe::install(
+                move |point| {
+                    if let probe::Point::Work(phase, units) = point {
+                        if ca.get() {
+                            af.set(af.get() + units);
+                        } else if phase == "community-active-clear" {
+                            ca.set(true);
+                            set.store(true, Ordering::Relaxed);
+                        }
+                    }
+                },
+                None,
+            );
+            let ctl = Control::new(flag, None, u64::MAX);
+            let res = local_moving(&dense_lv, &mut init, 1.0, 100, &ctl);
+            drop(hook);
+            assert!(cancelled.get(), "active-clear cancel point not reached");
+            assert!(matches!(res, Err(crate::Error::Cancelled)), "{res:?}");
+            assert!(
+                after.get() < super::super::CHECK_EVERY,
+                "active-clear cancel ran {} units after trigger",
+                after.get()
+            );
+        }
     }
 }
