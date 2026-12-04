@@ -22,7 +22,48 @@ use crate::{GeomRef, Relation};
 use georust::dimensions::Dimensions;
 use georust::relate::IntersectionMatrix;
 use georust::{BoundingRect, Geometry, HasDimensions, Intersects, PreparedGeometry, Rect, Relate};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Pre-parsed static DE-9IM matrices for fast-path cell/interior hits (zero heap
+/// allocation per test).
+fn cached_matrix(cell: &'static OnceLock<IntersectionMatrix>, s: &'static str) -> IntersectionMatrix {
+    cell.get_or_init(|| s.parse().expect("valid static DE-9IM matrix"))
+        .clone()
+}
+
+fn static_inside_matrix(dim: i8, areal: bool, transposed: bool) -> Option<IntersectionMatrix> {
+    static PT_IN: OnceLock<IntersectionMatrix> = OnceLock::new();
+    static AREA_IN: OnceLock<IntersectionMatrix> = OnceLock::new();
+    static PT_IN_T: OnceLock<IntersectionMatrix> = OnceLock::new();
+    static AREA_IN_T: OnceLock<IntersectionMatrix> = OnceLock::new();
+    match (dim, areal, transposed) {
+        (0, _, false) => Some(cached_matrix(&PT_IN, "0F2FF1FF2")),
+        (2, true, false) => Some(cached_matrix(&AREA_IN, "212FF1FF2")),
+        (0, _, true) => Some(cached_matrix(&PT_IN_T, "0FFFFF212")),
+        (2, true, true) => Some(cached_matrix(&AREA_IN_T, "2FF1FF212")),
+        _ => None,
+    }
+}
+
+fn static_outside_matrix(dim: i8, areal: bool) -> Option<IntersectionMatrix> {
+    static PT_OUT: OnceLock<IntersectionMatrix> = OnceLock::new();
+    static AREA_OUT: OnceLock<IntersectionMatrix> = OnceLock::new();
+    match (dim, areal) {
+        (0, _) => Some(cached_matrix(&PT_OUT, "FF2FF10F2")),
+        (2, true) => Some(cached_matrix(&AREA_OUT, "FF2FF1212")),
+        _ => None,
+    }
+}
+
+/// Whether `a` and `b` share internal coordinates (same CRS, or both WGS 84 lon/lat).
+#[inline]
+fn same_frame(a: &Geom, b: &Geom) -> bool {
+    a.crs == b.crs
+        || matches!(
+            (a.crs.known(), b.crs.known()),
+            (Some(x), Some(y)) if x.is_wgs84() && y.is_wgs84()
+        )
+}
 
 /// Whether `r(a, b)` holds (`b` is transformed into `a`'s CRS).
 pub fn relation(a: &Geom, b: &Geom, r: Relation) -> Result<bool, OpError> {
@@ -64,7 +105,7 @@ pub fn pattern_needs_intersection(pattern: &str) -> Result<bool, OpError> {
 }
 
 /// A geometry prepared for many tests against other geometries (an edge index built
-/// once). It is not `Send`: build one per thread.
+/// once). It is not `Send`: build one per thread or per pull.
 pub struct Prepared {
     g: GeomRef,
     /// `None` for an empty geometry, or when preparing failed (tests then use the
@@ -103,6 +144,25 @@ impl Prepared {
         }
     }
 
+    /// Estimated heap bytes retained by this prepared acceleration structure (excluding
+    /// the shared [`GeomRef`] already held by the caller or index column).
+    pub fn mem_size(&self) -> usize {
+        let prep_bytes = if self.prep.is_some() {
+            // `PreparedGeometry` clones the geometry and builds a segment/ring R-tree.
+            self.g.mem_size().saturating_mul(4).saturating_add(256)
+        } else {
+            0
+        };
+        let owned_approx = if self.g.approx.is_none() {
+            self.approx.as_ref().map_or(0, |a| a.mem_size())
+        } else {
+            0
+        };
+        std::mem::size_of::<Prepared>()
+            .saturating_add(prep_bytes)
+            .saturating_add(owned_approx)
+    }
+
     /// The matrix of `(self, b)`, with `b`'s facts `fb`, when the approximation decides
     /// where `b` lies: `b` in the region's interior, or disjoint from it. Only for points
     /// and regions, whose boundaries' dimensions are known without computing them.
@@ -113,12 +173,9 @@ impl Prepared {
     ) -> Option<IntersectionMatrix> {
         let approx = self.approx.as_deref()?;
         let rb = fb.rect?;
-        // b's interior and boundary dimensions
-        let (ib, bb) = match fb.dim {
-            0 => ('0', 'F'),
-            2 if fb.areal => ('2', '1'),
-            _ => return None,
-        };
+        if fb.dim != 0 && !(fb.dim == 2 && fb.areal) {
+            return None;
+        }
         let box_b = rect_arr(rb);
         let side = match approx.grid.side(box_b) {
             Some(s) => Some(s),
@@ -127,11 +184,10 @@ impl Prepared {
             None if b_approx.is_some_and(|ba| !approx.outers_intersect(ba)) => Some(Side::Outside),
             None => None,
         }?;
-        let m = match side {
-            Side::Inside => format!("{ib}{bb}2FF1FF2"),
-            Side::Outside => format!("FF2FF1{ib}{bb}2"),
-        };
-        m.parse().ok()
+        match side {
+            Side::Inside => static_inside_matrix(fb.dim, fb.areal, false),
+            Side::Outside => static_outside_matrix(fb.dim, fb.areal),
+        }
     }
 
     pub fn geom(&self) -> &GeomRef {
@@ -142,6 +198,15 @@ impl Prepared {
         match &self.prep {
             Some(p) => guarded(what, || p.relate(&b.g)),
             None => guarded(what, || self.g.g.relate(&b.g)),
+        }
+    }
+
+    fn matrix_prepared(&self, other: &Prepared, what: &str) -> Result<IntersectionMatrix, OpError> {
+        match (&self.prep, &other.prep) {
+            (Some(pa), Some(pb)) => guarded(what, || pa.relate(pb)),
+            (Some(pa), None) => guarded(what, || pa.relate(&other.g.g)),
+            (None, Some(pb)) => guarded(what, || self.g.g.relate(pb)),
+            (None, None) => guarded(what, || self.g.g.relate(&other.g.g)),
         }
     }
 
@@ -172,6 +237,39 @@ impl Prepared {
         Ok((holds(&im, r, self.facts.dim, fb.dim), false))
     }
 
+    /// `r(self, other)` reusing both prepared geometry graphs when they share a frame.
+    pub fn relation_prepared(&self, other: &Prepared, r: Relation) -> Result<bool, OpError> {
+        self.relation_prepared_tracked(other, r).map(|(ok, _)| ok)
+    }
+
+    /// `r(self, other)` reusing both prepared geometry graphs when they share a frame,
+    /// also reporting whether exact DE-9IM computation was skipped.
+    pub fn relation_prepared_tracked(
+        &self,
+        other: &Prepared,
+        r: Relation,
+    ) -> Result<(bool, bool), OpError> {
+        if !same_frame(&self.g, &other.g) {
+            return self.relation_tracked(&other.g, r);
+        }
+        if let Some(v) = decided(&self.facts, &other.facts, r) {
+            return Ok((v, true));
+        }
+        if let Some(v) = decide_by_approx(
+            &self.g,
+            &self.facts,
+            self.approx.as_deref(),
+            &other.g,
+            &other.facts,
+            other.approx.as_deref(),
+            r,
+        ) {
+            return Ok((v, true));
+        }
+        let im = self.matrix_prepared(other, r.local())?;
+        Ok((holds(&im, r, self.facts.dim, other.facts.dim), false))
+    }
+
     /// The DE-9IM matrix of `(self, b)` against `pattern`.
     pub fn relate(&self, b: &Geom, pattern: &str) -> Result<bool, OpError> {
         self.relate_tracked(b, pattern).map(|(ok, _)| ok)
@@ -185,6 +283,26 @@ impl Prepared {
         match (fb.empty, self.matrix_by_cells(&fb, b.approx.as_deref())) {
             (false, Some(im)) => Ok((matches(&im, pattern)?, true)),
             _ => Ok((matches(&self.matrix(&b, "relate")?, pattern)?, false)),
+        }
+    }
+
+    /// [`Prepared::relate_tracked`] reusing both prepared geometry graphs when they share
+    /// a frame.
+    pub fn relate_prepared_tracked(
+        &self,
+        other: &Prepared,
+        pattern: &str,
+    ) -> Result<(bool, bool), OpError> {
+        if !same_frame(&self.g, &other.g) {
+            return self.relate_tracked(&other.g, pattern);
+        }
+        check_pattern(pattern)?;
+        match (
+            other.facts.empty,
+            self.matrix_by_cells(&other.facts, other.approx.as_deref()),
+        ) {
+            (false, Some(im)) => Ok((matches(&im, pattern)?, true)),
+            _ => Ok((matches(&self.matrix_prepared(other, "relate")?, pattern)?, false)),
         }
     }
 }
@@ -371,17 +489,7 @@ fn decide_by_approx(
 /// DE-9IM matrix when `inner` (point or areal) lies strictly in the interior of an areal
 /// geometry (`transposed == false`: `inner` is `b`, `transposed == true`: `inner` is `a`).
 fn inside_matrix(inner: &Facts, transposed: bool) -> Option<IntersectionMatrix> {
-    let (ii, ib) = match inner.dim {
-        0 => ('0', 'F'),
-        2 if inner.areal => ('2', '1'),
-        _ => return None,
-    };
-    let s = if transposed {
-        format!("{ii}FF{ib}FF212")
-    } else {
-        format!("{ii}{ib}2FF1FF2")
-    };
-    s.parse().ok()
+    static_inside_matrix(inner.dim, inner.areal, transposed)
 }
 
 fn check_pattern(p: &str) -> Result<(), OpError> {
@@ -520,6 +628,62 @@ mod tests {
     const GA: &str = "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))";
     const GB: &str = "POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))";
     const GC: &str = "POLYGON((10 0, 20 0, 20 10, 10 10, 10 0))";
+
+    /// `Prepared::relation_prepared` and `relate_prepared_tracked` reuse both geometry
+    /// graphs and agree with unprepared `relation`/`relate` across all 24 relations and
+    /// DE-9IM patterns, including large polygons with `RegionApprox` and mixed CRSs.
+    #[test]
+    fn prepared_to_prepared_matches_unprepared_across_all_relations() {
+        let make_poly = |cx: f64, cy: f64, r_out: f64, r_in: f64, n: usize| -> String {
+            let mut ring = Vec::with_capacity(n + 1);
+            for i in 0..n {
+                let a = std::f64::consts::TAU * (i as f64) / (n as f64);
+                let r = if i % 2 == 0 { r_out } else { r_in };
+                ring.push(format!("{:.6} {:.6}", cx + r * a.cos(), cy + r * a.sin()));
+            }
+            ring.push(ring[0].clone());
+            format!("POLYGON(({}))", ring.join(", "))
+        };
+        let p1 = make_poly(0.0, 0.0, 5.0, 4.0, 48);
+        let p2 = make_poly(3.0, 0.0, 4.0, 3.0, 48);
+        let p3 = make_poly(0.0, 0.0, 2.0, 1.8, 48);
+        let p4 = make_poly(20.0, 20.0, 2.0, 1.8, 48);
+        let shapes = [
+            GA.to_string(),
+            GB.to_string(),
+            GC.to_string(),
+            p1,
+            p2,
+            p3,
+            p4,
+            "POINT(0 0)".to_string(),
+            "LINESTRING(-10 0, 10 0)".to_string(),
+            "<http://www.opengis.net/def/crs/EPSG/0/4326> POLYGON((0 0, 0 10, 10 10, 10 0, 0 0))"
+                .to_string(),
+            "<http://www.opengis.net/def/crs/EPSG/0/3857> POLYGON((0 0, 100000 0, 100000 100000, 0 100000, 0 0))"
+                .to_string(),
+        ];
+        let geoms: Vec<GeomRef> = shapes.iter().map(|s| Arc::new(g(s))).collect();
+        let preps: Vec<Prepared> = geoms.iter().map(|gr| Prepared::new(gr.clone())).collect();
+        for p in &preps {
+            assert!(p.mem_size() >= std::mem::size_of::<Prepared>());
+        }
+        let patterns = ["212101212", "T*F**F***", "FF*FF****", "F***T****"];
+        for i in 0..geoms.len() {
+            for j in 0..geoms.len() {
+                for r in Relation::ALL {
+                    let exact = relation(&geoms[i], &geoms[j], r).unwrap();
+                    let both = preps[i].relation_prepared(&preps[j], r).unwrap();
+                    assert_eq!(both, exact, "{r:?}({}, {})", i, j);
+                }
+                for pat in patterns {
+                    let exact = relate(&geoms[i], &geoms[j], pat).unwrap();
+                    let (both, _) = preps[i].relate_prepared_tracked(&preps[j], pat).unwrap();
+                    assert_eq!(both, exact, "relate({pat})({}, {})", i, j);
+                }
+            }
+        }
+    }
 
     #[test]
     fn acceptance_relations() {
