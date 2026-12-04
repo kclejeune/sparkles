@@ -8,7 +8,7 @@ use crate::error::{Budget, Error, Result};
 use oxrdf::{NamedNode, Term};
 use rustc_hash::FxHashMap;
 use spargebra::algebra::{
-    AggregateExpression, AggregateFunction, Expression, Function, GraphPattern, OrderExpression,
+    AggregateExpression, AggregateFunction, Expression, Function, GraphPattern,
 };
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -918,99 +918,25 @@ impl ExtensionRegistry {
     }
 
     pub(crate) fn references(&self, p: &GraphPattern) -> bool {
-        use GraphPattern as P;
-        let expr = |e: &Expression| self.references_expr(e);
-        let order = |o: &OrderExpression| match o {
-            OrderExpression::Asc(e) | OrderExpression::Desc(e) => expr(e),
-        };
-        match p {
-            P::Bgp { patterns } => patterns.iter().any(|t| matches!(&t.predicate,
-                spargebra::term::NamedNodePattern::NamedNode(p) if self.properties.contains_key(p.as_str()))),
-            P::Path { .. } | P::Values { .. } => false,
-            P::Join { left, right }
-            | P::Lateral { left, right }
-            | P::Union { left, right }
-            | P::Minus { left, right }
-            | P::SemiJoin { left, right }
-            | P::AntiJoin { left, right } => self.references(left) || self.references(right),
-            P::LeftJoin {
-                left,
-                right,
-                expression,
-            } => {
-                self.references(left)
-                    || self.references(right)
-                    || expression.as_ref().is_some_and(expr)
+        use super::walk::{Algebra, visit_algebra_inline};
+        visit_algebra_inline(Algebra::Pattern(p), |item| match item {
+            Algebra::Pattern(GraphPattern::Bgp { patterns })
+                if patterns.iter().any(|t| matches!(&t.predicate,
+                    spargebra::term::NamedNodePattern::NamedNode(p) if self.properties.contains_key(p.as_str()))) =>
+            {
+                Err(())
             }
-            P::Filter { inner, expr: e } => self.references(inner) || expr(e),
-            P::Extend {
-                inner, expression, ..
+            Algebra::Aggregate(AggregateExpression::FunctionCall {
+                name: AggregateFunction::Custom(n),
+                ..
+            }) if self.aggregates.contains_key(n.as_str()) => Err(()),
+            Algebra::Expr(Expression::FunctionCall(Function::Custom(n), _))
+                if self.scalars.contains_key(n.as_str()) =>
+            {
+                Err(())
             }
-            | P::Assign {
-                inner, expression, ..
-            }
-            | P::Unfold {
-                inner, expression, ..
-            } => self.references(inner) || expr(expression),
-            P::OrderBy { inner, expression } => {
-                self.references(inner) || expression.iter().any(order)
-            }
-            P::Group {
-                inner, aggregates, ..
-            } => {
-                self.references(inner)
-                    || aggregates.iter().any(|(_, a)| match a {
-                        AggregateExpression::CountSolutions { .. } => false,
-                        AggregateExpression::FunctionCall { name, expr: e, .. } => {
-                            matches!(name, AggregateFunction::Custom(n) if self.aggregates.contains_key(n.as_str()))
-                                || expr(e)
-                        }
-                        AggregateExpression::Fold {
-                            expr: e,
-                            value,
-                            order: os,
-                            ..
-                        } => expr(e) || value.iter().any(expr) || os.iter().any(order),
-                    })
-            }
-            P::Graph { inner, .. }
-            | P::Project { inner, .. }
-            | P::Distinct { inner }
-            | P::Reduced { inner }
-            | P::Slice { inner, .. }
-            | P::Service { inner, .. } => self.references(inner),
-        }
-    }
-
-    fn references_expr(&self, e: &Expression) -> bool {
-        use Expression as E;
-        match e {
-            E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
-            E::FunctionCall(f, args) => {
-                matches!(f, Function::Custom(n) if self.scalars.contains_key(n.as_str()))
-                    || args.iter().any(|e| self.references_expr(e))
-            }
-            E::Or(a, b)
-            | E::And(a, b)
-            | E::Equal(a, b)
-            | E::SameTerm(a, b)
-            | E::Greater(a, b)
-            | E::GreaterOrEqual(a, b)
-            | E::Less(a, b)
-            | E::LessOrEqual(a, b)
-            | E::Add(a, b)
-            | E::Subtract(a, b)
-            | E::Multiply(a, b)
-            | E::Divide(a, b) => self.references_expr(a) || self.references_expr(b),
-            E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => self.references_expr(a),
-            E::In(a, list) => {
-                self.references_expr(a) || list.iter().any(|e| self.references_expr(e))
-            }
-            E::If(a, b, c) => {
-                self.references_expr(a) || self.references_expr(b) || self.references_expr(c)
-            }
-            E::Coalesce(list) => list.iter().any(|e| self.references_expr(e)),
-            E::Exists(p) => self.references(p),
-        }
+            _ => Ok(()),
+        })
+        .is_err()
     }
 }

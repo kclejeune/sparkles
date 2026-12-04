@@ -1569,9 +1569,7 @@ fn run_node<'ctx>(
                 Some(c) => *c,
                 None => count_distinct_scan(ctx, spec)?,
             };
-            let mut t = Table::new(vec![*var]);
-            t.push_row(&[Id::from_i64(c as i64).unwrap_or(Id::UNDEF)]);
-            t
+            count_row_table(*var, c)
         }
         Kind::CountFilterScan {
             spec,
@@ -1582,9 +1580,7 @@ fn run_node<'ctx>(
         } => {
             let (c, why) = count_filter_scan(ctx, spec, *key, filter, *distinct)?;
             note = Some(why);
-            let mut t = Table::new(vec![*var]);
-            t.push_row(&[Id::from_i64(c as i64).unwrap_or(Id::UNDEF)]);
-            t
+            count_row_table(*var, c)
         }
         Kind::CountJoin { algo, var, .. } => {
             let l = child(0, infos)?;
@@ -1599,9 +1595,7 @@ fn run_node<'ctx>(
             } else {
                 join_count(ctx, &l, &r, *algo == JoinAlgo::Merge)?
             };
-            let mut t = Table::new(vec![*var]);
-            t.push_row(&[Id::from_i64(c as i64).unwrap_or(Id::UNDEF)]);
-            t
+            count_row_table(*var, c)
         }
         Kind::Unpack { t, parts } => {
             let input = child(0, infos)?;
@@ -1630,7 +1624,7 @@ fn run_node<'ctx>(
             if let Some(e) = expr {
                 let (exists, c) = super::exists::explain(ctx, std::slice::from_ref(e));
                 if let Some(x) = exists {
-                    note = Some(note.map_or(x.clone(), |n| format!("{n} {x}")));
+                    append_note(&mut note, &x);
                 }
                 counters = merge_counters(counters, c);
             }
@@ -1734,7 +1728,7 @@ fn run_node<'ctx>(
             if !exprs.is_empty() {
                 let (exists, c) = super::exists::explain(ctx, &exprs);
                 if let Some(x) = exists {
-                    note = Some(note.map_or(x.clone(), |n| format!("{n} {x}")));
+                    append_note(&mut note, &x);
                 }
                 counters = merge_counters(counters, c);
             }
@@ -1814,7 +1808,7 @@ fn run_node<'ctx>(
             if !exprs.is_empty() {
                 let (exists, c) = super::exists::explain(ctx, &exprs);
                 if let Some(x) = exists {
-                    note = Some(note.map_or(x.clone(), |n| format!("{n} {x}")));
+                    append_note(&mut note, &x);
                 }
                 counters = merge_counters(counters, c);
             }
@@ -1883,15 +1877,12 @@ fn run_node<'ctx>(
             };
             match searched {
                 Some((t, c)) => {
-                    infos.push(describe(ctx, &n.children[0]).skip("the vector index answered"));
+                    infos.push(describe(ctx, &n.children[0]).skip(VECTOR_INDEX_SKIP_REASON));
                     counters = Some(c);
                     t
                 }
                 None => {
-                    note = Some(format!(
-                        "[fewer than {} rows have a score: ran the generic plan]",
-                        spec.k
-                    ));
+                    note = Some(vector_order_fallback_note(spec.k));
                     child(0, infos)?
                 }
             }
@@ -2055,7 +2046,7 @@ fn run_node<'ctx>(
         table.sorted = n.sorted.clone();
     }
     if let Some(x) = expr_report.note() {
-        note = Some(note.map_or(x.clone(), |n| format!("{n} {x}")));
+        append_note(&mut note, &x);
         counters = merge_counters(counters, expr_report.counters());
     }
     ctx.check()?;
@@ -2116,6 +2107,31 @@ fn run_node<'ctx>(
     info.counters = counters;
     *failing = false;
     Ok((output, info))
+}
+
+/// Reason string attached to the skipped generic scan child when the vector index answers
+/// an `ORDER BY DESC(spk:cosine/dot) LIMIT k` directly.
+pub(super) const VECTOR_INDEX_SKIP_REASON: &str = "the vector index answered";
+
+/// Plan note attached when a vector ORDER BY search falls back to its generic scan child.
+pub(super) fn vector_order_fallback_note(k: usize) -> String {
+    format!("[fewer than {k} rows have a score: ran the generic plan]")
+}
+
+/// Build the single-row result table for a count operator (`CountDistinctScan`,
+/// `CountFilterScan`, `CountJoin`).
+pub(super) fn count_row_table(var: VarId, count: u64) -> Table {
+    let mut t = Table::new(vec![var]);
+    t.push_row(&[Id::from_i64(count as i64).unwrap_or(Id::UNDEF)]);
+    t
+}
+
+/// Append `extra` to an optional plan description note, separated by a single space.
+fn append_note(note: &mut Option<String>, extra: &str) {
+    *note = Some(match note.take() {
+        Some(existing) => format!("{existing} {extra}"),
+        None => extra.to_string(),
+    });
 }
 
 /// Both operators' counters (the expression cache's next to those of EXISTS).
@@ -3349,6 +3365,37 @@ pub(super) fn scan_limited<'ctx>(
     Ok((t, truncated))
 }
 
+/// Build a range-scan key bound by placing `v` in the first free slot after `prefix` and
+/// filling the remaining slots with `fill` (`0` for lower, `u64::MAX` for upper).
+#[inline(always)]
+pub(super) fn range_key_bound(prefix: &[u64], v: u64, fill: u64) -> Key {
+    let mut k = pad(prefix, fill);
+    k[prefix.len()] = v;
+    k
+}
+
+/// Whether a scan row `key` passes its graph filter and intra-triple variable equalities.
+#[inline(always)]
+pub(super) fn scan_row_accepts(spec: &ScanSpec, key: &Key) -> bool {
+    spec.graph.accepts(key[spec.graph_col]) && !spec.eqs.iter().any(|&(a, b)| key[a] != key[b])
+}
+
+/// Append rows `start..end` of `block` into `table`, taking each output column from the
+/// corresponding key column index in `cols`.
+#[inline(always)]
+pub(super) fn extend_from_block(
+    table: &mut Table,
+    block: &Block,
+    cols: impl IntoIterator<Item = usize>,
+    start: usize,
+    end: usize,
+) {
+    for (column, source) in table.cols.iter_mut().zip(cols) {
+        column.extend(block.cols[source][start..end].iter().copied().map(Id));
+    }
+    table.len += end - start;
+}
+
 /// A scan restricted to id ranges of its first free column: exact ranges are copied,
 /// the others filtered. The output keeps the scan's order.
 fn range_scan<'ctx>(
@@ -3359,13 +3406,11 @@ fn range_scan<'ctx>(
     sorted: &[VarId],
 ) -> Result<Materialized<'ctx>> {
     let mut t = Materialized::empty_fast(ctx, vars, sorted)?;
-    let bound = |v: u64, fill: u64| {
-        let mut k = pad(&spec.prefix, fill);
-        k[spec.prefix.len()] = v;
-        k
-    };
     for r in &range.ranges {
-        let (lo, hi) = (bound(r.lo, 0), bound(r.hi, u64::MAX));
+        let (lo, hi) = (
+            range_key_bound(&spec.prefix, r.lo, 0),
+            range_key_bound(&spec.prefix, r.hi, u64::MAX),
+        );
         if r.exact {
             scan_into(ctx, spec, lo, hi, None, &mut t)?;
         } else {
@@ -4197,18 +4242,9 @@ fn rest_total(
     Ok(true)
 }
 
-/// The rows that the heap of [`topk_rest_morsels`] holds, a slot of the scan's ids for
-/// each row.
-struct RestSlots {
-    width: usize,
-    ids: Vec<Id>,
-    free: Vec<u32>,
-    key_bytes: u64,
-}
-
 /// The rows of one morsel offered to the heap of [`topk_rest_morsels`].
 struct RestOffer<'a> {
-    slots: &'a mut RestSlots,
+    slots: &'a mut super::sortkey::RowSlots,
     table: &'a Table,
 }
 
@@ -4223,31 +4259,12 @@ impl HeapRows<u32> for RestOffer<'_> {
         keys: &[SortKey],
         _credit: &mut Option<super::ctx::Charge<'_>>,
     ) -> Result<u32> {
-        let s = &mut *self.slots;
-        let slot = match s.free.pop() {
-            Some(slot) => slot,
-            None => {
-                let slot = (s.ids.len() / s.width.max(1)) as u32;
-                s.ids.resize(s.ids.len() + s.width, Id::UNDEF);
-                slot
-            }
-        };
-        let at = slot as usize * s.width;
-        for (j, col) in self.table.cols.iter().enumerate() {
-            s.ids[at + j] = col[i];
-        }
-        s.key_bytes = s
-            .key_bytes
-            .saturating_add(keys.iter().map(SortKey::payload_bytes).sum::<u64>());
-        Ok(slot)
+        let added = keys.iter().map(SortKey::payload_bytes).sum::<u64>();
+        Ok(self.slots.insert_direct(self.table, i, added))
     }
 
     fn release(&mut self, entry: Entry<u32>) -> Result<()> {
-        let s = &mut *self.slots;
-        s.key_bytes = s
-            .key_bytes
-            .saturating_sub(entry.keys.iter().map(SortKey::payload_bytes).sum::<u64>());
-        s.free.push(entry.payload);
+        self.slots.release_entry(entry);
         Ok(())
     }
 }
@@ -4299,18 +4316,16 @@ fn topk_rest_morsels<'ctx>(
     let keys = [(Expr::Var(spec.var), spec.asc)];
     let scan = &spec.scan;
     let perm = ctx.snap.perm(scan.perm);
-    let bound = |v: u64, fill: u64| {
-        let mut k = pad(&scan.prefix, fill);
-        k[scan.prefix.len()] = v;
-        k
-    };
     // The morsels of every piece, in key order. Delta keys between two morsels belong to
     // the one before the gap, so each morsel but a piece's last ends just before the next
     // one's first block, and a piece with no base block is one morsel.
     let mut morsels: Vec<Morsel> = Vec::new();
     let mut morsel_list = ctx.retained_charge(0)?;
     for (piece, p) in pieces.iter().enumerate() {
-        let (lo, hi) = (bound(p.lo, 0), bound(p.hi, u64::MAX));
+        let (lo, hi) = (
+            range_key_bound(&scan.prefix, p.lo, 0),
+            range_key_bound(&scan.prefix, p.hi, u64::MAX),
+        );
         let (b0, b1) = perm.key_block_range(&lo, &hi);
         let mut b = b0;
         loop {
@@ -4362,12 +4377,7 @@ fn topk_rest_morsels<'ctx>(
         h.resize((morsels.capacity() * std::mem::size_of::<Morsel>()) as u64)?;
     }
     let mut heap: TopK<u32> = TopK::new(spec.k, vec![spec.asc]);
-    let mut slots = RestSlots {
-        width: vars.len(),
-        ids: Vec::new(),
-        free: Vec::new(),
-        key_bytes: 0,
-    };
+    let mut slots = super::sortkey::RowSlots::new(vars.len());
     let entry_bytes = std::mem::size_of::<Entry<u32>>() as u64
         + std::mem::size_of::<SortKey>() as u64
         + vars.len() as u64 * 8;
@@ -4428,14 +4438,7 @@ fn topk_rest_morsels<'ctx>(
     ctx.check_output(entries.len(), width)?;
     let mut rest = Materialized::empty_fast(ctx, vars, &[])?;
     rest.reserve_rows(ctx, entries.len())?;
-    for (j, col) in rest.table.cols.iter_mut().enumerate() {
-        col.extend(
-            entries
-                .iter()
-                .map(|e| slots.ids[e.payload as usize * width + j]),
-        );
-    }
-    rest.table.len = entries.len();
+    slots.scatter_into(&entries, &mut rest.table);
     Ok(Some(rest))
 }
 
@@ -4762,10 +4765,7 @@ fn scan_into(
     let mut last: Option<[u64; 4]> = None;
     let mut n = 0usize;
     let mut row = |k: &[u64; 4], t: &mut Materialized<'_>| -> Result<()> {
-        if t.table.len >= limit || !spec.graph.accepts(k[spec.graph_col]) {
-            return Ok(());
-        }
-        if spec.eqs.iter().any(|&(a, b)| k[a] != k[b]) {
+        if t.table.len >= limit || !scan_row_accepts(spec, k) {
             return Ok(());
         }
         if spec.dedup {
@@ -4808,11 +4808,7 @@ fn scan_into(
                         .ok_or_else(|| Error::invalid("scan output rows overflow"))?;
                     ctx.check_output_rows(rows)?;
                     t.reserve_rows(ctx, rows)?;
-                    let table = &mut t.table;
-                    for (c, &(kc, _)) in spec.cols.iter().enumerate() {
-                        table.cols[c].extend(b.cols[kc][s..e].iter().map(|&x| Id(x)));
-                    }
-                    table.len = rows;
+                    extend_from_block(&mut t.table, b, spec.cols.iter().map(|&(kc, _)| kc), s, e);
                     n += e - s;
                 }
                 Chunk::Block(b, s, e) => {
@@ -4855,41 +4851,43 @@ fn join_or_spill(
     join: impl FnOnce(&Table, &Table, &mut Option<String>) -> Result<Table>,
 ) -> Result<Table> {
     match join(&l, &r, note) {
-        Err(error) if hash::spills(ctx, &error) => spilled_join(ctx, n, l, r, note, error),
+        Err(error) if hash::spills(ctx, &error) => run_spilled_in_cursor(
+            ctx,
+            n,
+            [l, r],
+            "[build did not fit: partitioned to disk]",
+            note,
+            error,
+        ),
         other => other,
     }
 }
 
-/// The join `n` of the tables `l` and `r` through the cursor's partitioned hash join,
-/// after the eager join failed with `error`. A context that is not shared, or a join
-/// the cursor cannot run, keeps the eager failure.
-fn spilled_join(
+/// Run an eager operator (`Join` or `Group`) through its cursor spilling twin over its
+/// materialized `inputs`, after the eager attempt failed with `error`. A context that is
+/// not shared, or a node the cursor cannot run, keeps the eager failure.
+fn run_spilled_in_cursor<const N: usize>(
     ctx: &Ctx,
     n: &Node,
-    l: Table,
-    r: Table,
+    inputs: [Table; N],
+    spill_note: &str,
     note: &mut Option<String>,
     error: Error,
 ) -> Result<Table> {
     let Some(shared) = ctx.shared() else {
         return Err(error);
     };
-    let leaf = values_leaf;
     let mut node = Node::leaf(n.kind.clone(), n.vars.clone(), n.est, String::new());
     node.certain.clone_from(&n.certain);
-    node.children = vec![leaf(l), leaf(r)];
+    node.children = inputs.into_iter().map(values_leaf).collect();
     let mut out = Table::new(n.vars.clone());
     match super::cursor::spilled_join(&shared, node, &mut out) {
         Ok(()) => {}
-        // the cursor could not run the join, so the eager failure stands
+        // the cursor could not run the operator, so the eager failure stands
         Err(Error::Unsupported(_)) => return Err(error),
         Err(other) => return Err(other),
     }
-    let spilled = "[build did not fit: partitioned to disk]";
-    *note = Some(match note.take() {
-        Some(note) => format!("{note} {spilled}"),
-        None => spilled.to_string(),
-    });
+    append_note(note, spill_note);
     Ok(out)
 }
 
@@ -9034,24 +9032,14 @@ fn group_or_spill(
     let charged = ctx.spill.is_some() || ctx.mem_limit < u64::MAX || ctx.grant().is_some();
     match super::group::whole(ctx, &t, keys, aggs, charged, true, report) {
         Err(error) if hash::spills(ctx, &error) && super::group::hashable(ctx, aggs) => {
-            let Some(shared) = ctx.shared() else {
-                return Err(error);
-            };
-            let mut node = Node::leaf(n.kind.clone(), n.vars.clone(), n.est, String::new());
-            node.certain.clone_from(&n.certain);
-            node.children = vec![values_leaf(t)];
-            let mut out = Table::new(n.vars.clone());
-            match super::cursor::spilled_join(&shared, node, &mut out) {
-                Ok(()) => {}
-                Err(Error::Unsupported(_)) => return Err(error),
-                Err(other) => return Err(other),
-            }
-            let spilled = "[groups did not fit: partitioned to disk]";
-            *note = Some(match note.take() {
-                Some(note) => format!("{note} {spilled}"),
-                None => spilled.to_string(),
-            });
-            Ok(out)
+            run_spilled_in_cursor(
+                ctx,
+                n,
+                [t],
+                "[groups did not fit: partitioned to disk]",
+                note,
+                error,
+            )
         }
         other => other,
     }
@@ -13977,6 +13965,79 @@ pub(super) fn vector_search_order_charged(
 
 // ---------------------------------------------------------------- service ------
 
+/// Validate SERVICE permission and require a constant endpoint ID.
+pub(super) fn check_service_endpoint(ctx: &Ctx, endpoint: &PathEnd) -> Result<Id> {
+    super::enhancer::check_allowed(ctx)?;
+    let PathEnd::Const(id) = endpoint else {
+        return Err(Error::unsupported("SERVICE with a variable endpoint"));
+    };
+    Ok(*id)
+}
+
+/// Extract the IRI from a decoded SERVICE endpoint term.
+pub(super) fn service_endpoint_url(term: Option<oxrdf::Term>) -> Result<oxrdf::NamedNode> {
+    match term {
+        Some(oxrdf::Term::NamedNode(url)) => Ok(url),
+        _ => Err(Error::Service("invalid SERVICE endpoint".into())),
+    }
+}
+
+/// Cache query text and slice for a SERVICE call without `loop`.
+#[inline]
+pub(super) fn service_cache_spec<'a>(
+    query: &'a str,
+    cache_key: Option<&'a super::svccache::ServiceKey>,
+) -> (&'a str, super::svccache::Slice) {
+    cache_key.map_or((query, super::svccache::Slice::ALL), |k| {
+        (k.text.as_str(), k.slice)
+    })
+}
+
+/// Map output variable names to column positions in a cached SERVICE result.
+pub(super) fn map_service_columns<S: AsRef<str>>(
+    names: impl IntoIterator<Item = S>,
+    row_vars: &[String],
+) -> Vec<Option<usize>> {
+    names
+        .into_iter()
+        .map(|n| row_vars.iter().position(|x| x == n.as_ref()))
+        .collect()
+}
+
+/// Fill one row of IDs from a cached SERVICE result row, interning remote blank nodes
+/// consistently via `bnodes`.
+#[inline]
+pub(super) fn fill_cached_service_row(
+    ctx: &Ctx,
+    cols: &[Option<usize>],
+    cached: &[Option<oxrdf::Term>],
+    bnodes: &mut FxHashMap<String, Id>,
+    dst: &mut [Id],
+) {
+    for (to, c) in dst.iter_mut().zip(cols) {
+        *to = c
+            .and_then(|c| cached[c].as_ref())
+            .map_or(Id::UNDEF, |term| ctx.intern_remote_term(term, bnodes));
+    }
+}
+
+/// Fill one row of IDs from a streamed or local [`ServiceSolution`], interning remote
+/// blank nodes consistently via `bnodes`.
+#[inline]
+pub(super) fn fill_service_solution_row<S: AsRef<str>>(
+    ctx: &Ctx,
+    names: impl IntoIterator<Item = S>,
+    sol: &ServiceSolution<'_>,
+    bnodes: &mut FxHashMap<String, Id>,
+    dst: &mut [Id],
+) {
+    for (to, name) in dst.iter_mut().zip(names) {
+        *to = sol
+            .get(name.as_ref())
+            .map_or(Id::UNDEF, |term| ctx.intern_remote_term(term, bnodes));
+    }
+}
+
 fn service(
     ctx: &Ctx,
     endpoint: &PathEnd,
@@ -13986,14 +14047,9 @@ fn service(
     cache_key: Option<&super::svccache::ServiceKey>,
 ) -> Result<Table> {
     use super::enhancer::CacheMode;
-    super::enhancer::check_allowed(ctx)?;
-    let PathEnd::Const(id) = endpoint else {
-        return Err(Error::unsupported("SERVICE with a variable endpoint"));
-    };
+    let id = check_service_endpoint(ctx, endpoint)?;
     let endpoint_credit = ctx.charge(0)?;
-    let Some(oxrdf::Term::NamedNode(url)) = ctx.term_checked_into(*id, &endpoint_credit)? else {
-        return Err(Error::Service("invalid SERVICE endpoint".into()));
-    };
+    let url = service_endpoint_url(ctx.term_checked_into(id, &endpoint_credit)?)?;
     let store = &ctx.snap.results.service;
     // an in-process call reads the current data, so its answer is never cached
     if matches!(cache, CacheMode::Default | CacheMode::Clear)
@@ -14003,9 +14059,7 @@ fn service(
     {
         // the whole result under one key: a SERVICE without `loop` has one input, and
         // the key leaves out the request's outermost slice, which bounds the entry
-        let (text, slice) = cache_key.map_or((query, super::svccache::Slice::ALL), |k| {
-            (k.text.as_str(), k.slice)
-        });
+        let (text, slice) = service_cache_spec(query, cache_key);
         let key_credit = ctx.charge(0)?;
         let mut key_reserved = 0usize;
         let key = super::svccache::try_key(&ctx.service_scope, url.as_str(), text, &[], |need| {
@@ -14038,25 +14092,16 @@ fn service(
                 rows
             }
         };
-        let cols: Vec<Option<usize>> = vars
-            .iter()
-            .map(|v| {
-                let n = ctx.var_name(*v);
-                rows.vars.iter().position(|x| *x == n)
-            })
-            .collect();
         let mut t = Table::new(vars.to_vec());
-        let mut bnodes = FxHashMap::default();
-        for r in &rows.rows {
-            let row: Vec<Id> = cols
-                .iter()
-                .map(|c| {
-                    c.and_then(|c| r[c].as_ref())
-                        .map_or(Id::UNDEF, |term| ctx.intern_remote_term(term, &mut bnodes))
-                })
-                .collect();
-            ctx.check()?;
-            t.push_row(&row);
+        if !rows.rows.is_empty() {
+            let cols = map_service_columns(vars.iter().map(|v| ctx.var_name(*v)), &rows.vars);
+            let mut bnodes = FxHashMap::default();
+            let mut row = vec![Id::UNDEF; vars.len()];
+            for r in &rows.rows {
+                fill_cached_service_row(ctx, &cols, r, &mut bnodes, &mut row);
+                ctx.check()?;
+                t.push_row(&row);
+            }
         }
         drop((key_credit, fetched));
         return Ok(t);
@@ -14064,14 +14109,18 @@ fn service(
     let mut t = Table::new(vars.to_vec());
     // the endpoint's blank nodes are its own: new ones here, one per label of the result
     let mut bnodes = FxHashMap::default();
+    let mut row = Vec::new();
     fetch(ctx, &url, query, &mut |sol| {
-        let row: Vec<Id> = vars
-            .iter()
-            .map(|v| {
-                sol.get(ctx.var_name(*v).as_str())
-                    .map_or(Id::UNDEF, |term| ctx.intern_remote_term(term, &mut bnodes))
-            })
-            .collect();
+        if row.len() != vars.len() {
+            row.resize(vars.len(), Id::UNDEF);
+        }
+        fill_service_solution_row(
+            ctx,
+            vars.iter().map(|v| ctx.var_name(*v)),
+            &sol,
+            &mut bnodes,
+            &mut row,
+        );
         ctx.check()?;
         t.push_row(&row);
         Ok(())

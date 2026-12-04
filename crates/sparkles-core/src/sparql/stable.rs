@@ -5,9 +5,10 @@
 //! be. A construct missing from it counts as one that may change between runs, so the
 //! comparison of grant sets refuses whatever relies on it.
 
+use super::walk::{Algebra, visit_algebra_inline};
 use spargebra::Query;
 use spargebra::algebra::{
-    AggregateExpression, AggregateFunction, Expression, Function, GraphPattern, OrderExpression,
+    AggregateExpression, AggregateFunction, Expression, Function, GraphPattern,
     PropertyPathExpression,
 };
 use spargebra::term::{NamedNodePattern, TriplePattern};
@@ -30,52 +31,41 @@ fn property_functions() -> Vec<String> {
 }
 
 fn pattern_is_stable(p: &GraphPattern, pfs: &[String]) -> bool {
-    let pattern = |p: &GraphPattern| pattern_is_stable(p, pfs);
-    let expr = |e: &Expression| expr_is_stable(e, pfs);
-    match p {
-        GraphPattern::Bgp { patterns } => bgp_is_stable(patterns, pfs),
-        GraphPattern::Path { path, .. } => path_is_stable(path, pfs),
-        GraphPattern::Join { left, right }
-        | GraphPattern::Union { left, right }
-        | GraphPattern::Minus { left, right } => pattern(left) && pattern(right),
-        GraphPattern::LeftJoin {
-            left,
-            right,
-            expression,
-        } => pattern(left) && pattern(right) && expression.as_ref().is_none_or(expr),
-        GraphPattern::Filter { expr: e, inner } => expr(e) && pattern(inner),
-        GraphPattern::Graph { inner, .. } => pattern(inner),
-        GraphPattern::Extend {
-            inner, expression, ..
-        } => expr(expression) && pattern(inner),
-        GraphPattern::Values { .. } => true,
-        GraphPattern::OrderBy { inner, expression } => {
-            pattern(inner)
-                && expression.iter().all(|k| match k {
-                    OrderExpression::Asc(e) | OrderExpression::Desc(e) => expr(e),
-                })
-        }
-        GraphPattern::Project { inner, .. }
-        | GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner } => pattern(inner),
-        GraphPattern::Group {
-            inner, aggregates, ..
-        } => {
-            pattern(inner)
-                && aggregates.iter().all(|(_, a)| match a {
-                    AggregateExpression::CountSolutions { .. } => true,
-                    AggregateExpression::FunctionCall { name, expr: e, .. } => {
-                        matches!(name, AggregateFunction::Count) && expr(e)
-                    }
-                    // MIN and MAX keep the first-seen lexical spelling on value
-                    // ties, so their result can change when the input order
-                    // changes at an unchanged commit (e.g. after compaction)
-                    _ => false,
-                })
-        }
-        // a SERVICE, a LIMIT or OFFSET, LATERAL, and the extensions
-        _ => false,
-    }
+    visit_algebra_inline(Algebra::Pattern(p), |item| match item {
+        Algebra::Pattern(gp) => match gp {
+            GraphPattern::Bgp { patterns } if bgp_is_stable(patterns, pfs) => Ok(()),
+            GraphPattern::Path { path, .. } if path_is_stable(path, pfs) => Ok(()),
+            GraphPattern::Join { .. }
+            | GraphPattern::Union { .. }
+            | GraphPattern::Minus { .. }
+            | GraphPattern::LeftJoin { .. }
+            | GraphPattern::Filter { .. }
+            | GraphPattern::Graph { .. }
+            | GraphPattern::Extend { .. }
+            | GraphPattern::Values { .. }
+            | GraphPattern::OrderBy { .. }
+            | GraphPattern::Project { .. }
+            | GraphPattern::Distinct { .. }
+            | GraphPattern::Reduced { .. }
+            | GraphPattern::Group { .. } => Ok(()),
+            // a SERVICE, a LIMIT or OFFSET, LATERAL, and the extensions
+            _ => Err(()),
+        },
+        Algebra::Aggregate(a) => match a {
+            AggregateExpression::CountSolutions { .. }
+            | AggregateExpression::FunctionCall {
+                name: AggregateFunction::Count,
+                ..
+            } => Ok(()),
+            // MIN and MAX keep the first-seen lexical spelling on value
+            // ties, so their result can change when the input order
+            // changes at an unchanged commit (e.g. after compaction)
+            _ => Err(()),
+        },
+        Algebra::Expr(Expression::FunctionCall(f, _)) if !function_is_stable(f) => Err(()),
+        Algebra::Expr(_) => Ok(()),
+    })
+    .is_ok()
 }
 
 fn bgp_is_stable(patterns: &[TriplePattern], pfs: &[String]) -> bool {
@@ -100,34 +90,6 @@ fn path_is_stable(p: &PropertyPathExpression, pfs: &[String]) -> bool {
         PP::Range { path, .. } => path_is_stable(path, pfs),
         // a path that picks some of its matches
         _ => false,
-    }
-}
-
-fn expr_is_stable(e: &Expression, pfs: &[String]) -> bool {
-    let expr = |e: &Expression| expr_is_stable(e, pfs);
-    match e {
-        Expression::NamedNode(_)
-        | Expression::Literal(_)
-        | Expression::Variable(_)
-        | Expression::Bound(_) => true,
-        Expression::Or(a, b)
-        | Expression::And(a, b)
-        | Expression::Equal(a, b)
-        | Expression::SameTerm(a, b)
-        | Expression::Greater(a, b)
-        | Expression::GreaterOrEqual(a, b)
-        | Expression::Less(a, b)
-        | Expression::LessOrEqual(a, b)
-        | Expression::Add(a, b)
-        | Expression::Subtract(a, b)
-        | Expression::Multiply(a, b)
-        | Expression::Divide(a, b) => expr(a) && expr(b),
-        Expression::In(a, l) => expr(a) && l.iter().all(expr),
-        Expression::UnaryPlus(a) | Expression::UnaryMinus(a) | Expression::Not(a) => expr(a),
-        Expression::If(a, b, c) => expr(a) && expr(b) && expr(c),
-        Expression::Coalesce(l) => l.iter().all(expr),
-        Expression::Exists(p) => pattern_is_stable(p, pfs),
-        Expression::FunctionCall(f, args) => function_is_stable(f) && args.iter().all(expr),
     }
 }
 

@@ -57,14 +57,7 @@ const PAR_CHUNK_ROWS: usize = 65_536;
 /// Cancellation poll stride in inner loops.
 const CHECK_STRIDE: usize = 4_096;
 
-#[inline]
-fn is_memory_budget_error(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::BudgetExceeded(b)
-            if matches!(b.kind, crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory)
-    )
-}
+use super::ctx::is_memory_refusal as is_memory_budget_error;
 
 #[inline]
 fn alloc_err() -> Error {
@@ -130,7 +123,7 @@ fn find_run_end<F: FnMut() -> Result<()>>(col: &[Id], start: usize, mut check: F
 }
 
 #[inline]
-fn mix64(mut x: u64) -> u64 {
+pub(super) fn mix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

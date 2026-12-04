@@ -68,88 +68,15 @@ thread_local! {
 }
 
 fn pattern_calls(p: &GraphPattern) -> bool {
-    use GraphPattern as P;
-    use spargebra::algebra::{AggregateExpression, OrderExpression};
-    let order = |o: &OrderExpression| match o {
-        OrderExpression::Asc(e) | OrderExpression::Desc(e) => expr_calls(e),
-    };
-    match p {
-        P::Bgp { .. } | P::Path { .. } | P::Values { .. } => false,
-        P::Join { left, right }
-        | P::Lateral { left, right }
-        | P::Union { left, right }
-        | P::Minus { left, right }
-        | P::SemiJoin { left, right }
-        | P::AntiJoin { left, right } => pattern_calls(left) || pattern_calls(right),
-        P::LeftJoin {
-            left,
-            right,
-            expression,
-        } => {
-            pattern_calls(left)
-                || pattern_calls(right)
-                || expression.as_ref().is_some_and(expr_calls)
-        }
-        P::Filter { inner, expr } => pattern_calls(inner) || expr_calls(expr),
-        P::Extend {
-            inner, expression, ..
-        }
-        | P::Assign {
-            inner, expression, ..
-        }
-        | P::Unfold {
-            inner, expression, ..
-        } => pattern_calls(inner) || expr_calls(expression),
-        P::OrderBy { inner, expression } => pattern_calls(inner) || expression.iter().any(order),
-        P::Group {
-            inner, aggregates, ..
-        } => {
-            pattern_calls(inner)
-                || aggregates.iter().any(|(_, a)| match a {
-                    AggregateExpression::CountSolutions { .. } => false,
-                    AggregateExpression::FunctionCall { expr, .. } => expr_calls(expr),
-                    AggregateExpression::Fold {
-                        expr,
-                        value,
-                        order: os,
-                        ..
-                    } => expr_calls(expr) || value.iter().any(expr_calls) || os.iter().any(order),
-                })
-        }
-        P::Service { name, inner, .. } => {
-            matches!(name, NamedNodePattern::NamedNode(n) if n.as_str().starts_with(NS))
-                || pattern_calls(inner)
-        }
-        P::Graph { inner, .. }
-        | P::Project { inner, .. }
-        | P::Distinct { inner }
-        | P::Reduced { inner }
-        | P::Slice { inner, .. } => pattern_calls(inner),
-    }
-}
-
-fn expr_calls(e: &spargebra::algebra::Expression) -> bool {
-    use spargebra::algebra::Expression as E;
-    match e {
-        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
-        E::Exists(p) => pattern_calls(p),
-        E::Or(a, b)
-        | E::And(a, b)
-        | E::Equal(a, b)
-        | E::SameTerm(a, b)
-        | E::Greater(a, b)
-        | E::GreaterOrEqual(a, b)
-        | E::Less(a, b)
-        | E::LessOrEqual(a, b)
-        | E::Add(a, b)
-        | E::Subtract(a, b)
-        | E::Multiply(a, b)
-        | E::Divide(a, b) => expr_calls(a) || expr_calls(b),
-        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expr_calls(a),
-        E::In(a, list) => expr_calls(a) || list.iter().any(expr_calls),
-        E::If(a, b, c) => expr_calls(a) || expr_calls(b) || expr_calls(c),
-        E::Coalesce(list) | E::FunctionCall(_, list) => list.iter().any(expr_calls),
-    }
+    use super::walk::{Algebra, visit_algebra_inline};
+    visit_algebra_inline(Algebra::Pattern(p), |item| match item {
+        Algebra::Pattern(GraphPattern::Service {
+            name: NamedNodePattern::NamedNode(n),
+            ..
+        }) if n.as_str().starts_with(NS) => Err(()),
+        _ => Ok(()),
+    })
+    .is_err()
 }
 
 fn bad(m: impl std::fmt::Display) -> Error {

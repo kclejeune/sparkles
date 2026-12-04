@@ -7,7 +7,7 @@
 //! reads its edge plan into a charged edge relation, which every batch then walks. Its output is charged state that later pulls
 //! resume, so one batch that expands into many solutions leaves the following batches
 //! bounded by the caller's cap. The input demand follows the expansion seen so far.
-use super::{Buffer, CursorOptions, Operator, copy_rows, exec};
+use super::{Buffer, CursorOptions, Operator, PendingBuffer, copy_rows, exec};
 use crate::error::Result;
 use crate::id::Id;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
@@ -106,8 +106,7 @@ pub(super) fn fills(node: &Node) -> Vec<VarId> {
 
 pub(super) struct Expand {
     node: Node,
-    pending: Option<Buffer>,
-    at: usize,
+    pending: PendingBuffer,
     /// Output rows per input row in the batches so far, at least one.
     ratio: f64,
     /// A path's edge relation and its charge, once its edge plan has been read.
@@ -219,8 +218,7 @@ impl Expand {
     pub(super) fn new(node: Node) -> Self {
         Self {
             node,
-            pending: None,
-            at: 0,
+            pending: PendingBuffer::default(),
             ratio: 1.0,
             edges: None,
             counters: None,
@@ -319,7 +317,7 @@ impl Expand {
 
     pub(super) fn done(&self, child_done: bool) -> bool {
         child_done
-            && self.pending.is_none()
+            && self.pending.is_empty()
             && self.remote.as_ref().is_none_or(|r| r.held.is_none())
     }
 
@@ -411,17 +409,8 @@ impl Expand {
         }
         loop {
             ctx.check()?;
-            if let Some(buffer) = &self.pending {
-                if self.at == 0 && buffer.table.len <= cap {
-                    return Ok(self.pending.take());
-                }
-                let batch = copy_rows(ctx, &buffer.table, self.at, cap)?;
-                self.at += batch.as_ref().map_or(0, |b| b.table.len);
-                if self.at >= buffer.table.len {
-                    self.pending = None;
-                    self.at = 0;
-                }
-                return Ok(batch);
+            if !self.pending.is_empty() {
+                return self.pending.take_batch(ctx, cap);
             }
             if child.done && self.remote.as_ref().is_none_or(|r| r.held.is_none()) {
                 return Ok(None);
@@ -432,8 +421,7 @@ impl Expand {
                 if let Some(mut output) = self.remote(ctx, child, options)? {
                     output.project(vars)?;
                     if !output.table.is_empty() {
-                        self.pending = Some(output);
-                        self.at = 0;
+                        self.pending.set(output);
                     }
                 }
                 continue;
@@ -486,8 +474,7 @@ impl Expand {
                 self.ratio = (output.table.len as f64 / rows as f64).max(1.0);
             }
             if !output.table.is_empty() {
-                self.pending = Some(output);
-                self.at = 0;
+                self.pending.set(output);
             }
         }
     }

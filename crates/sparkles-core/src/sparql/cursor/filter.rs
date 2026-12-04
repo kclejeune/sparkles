@@ -5,7 +5,7 @@
 //! scan itself in morsels of whole index blocks. The tasks of a morsel each take a piece
 //! of a block, test each run of the column's values once and copy out the rows that pass,
 //! in parallel, as eager execution filters a whole scan.
-use super::{Buffer, CursorOptions, Operator, State, copy_rows, exec};
+use super::{Buffer, CursorOptions, Operator, PendingBuffer, State, exec};
 use crate::error::{BudgetKind, Error, Result};
 use crate::index::Key;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
@@ -43,8 +43,7 @@ pub(super) fn eligible(node: &Node, children: &[Operator]) -> bool {
 
 pub(super) struct Filter {
     node: Node,
-    pending: Option<Buffer>,
-    at: usize,
+    pending: PendingBuffer,
     /// the rows of the next enlarged read
     input: usize,
     /// Input demand after consecutive batches without a qualifying row. The first
@@ -59,8 +58,7 @@ impl Filter {
     pub(super) fn new(node: Node) -> Self {
         Self {
             node,
-            pending: None,
-            at: 0,
+            pending: PendingBuffer::default(),
             input: INPUT_ROWS,
             empty_demand: 0,
             chosen: false,
@@ -69,7 +67,7 @@ impl Filter {
     }
 
     pub(super) fn done(&self, child_done: bool) -> bool {
-        child_done && self.pending.is_none() && self.morsels.as_ref().is_none_or(|m| m.rows == 0)
+        child_done && self.pending.is_empty() && self.morsels.as_ref().is_none_or(|m| m.rows == 0)
     }
 
     pub(super) fn next(
@@ -81,17 +79,8 @@ impl Filter {
     ) -> Result<Option<Buffer>> {
         loop {
             ctx.check()?;
-            if let Some(buffer) = &self.pending {
-                if self.at == 0 && buffer.table.len <= cap {
-                    return Ok(self.pending.take());
-                }
-                let batch = copy_rows(ctx, &buffer.table, self.at, cap)?;
-                self.at += batch.as_ref().map_or(0, |b| b.table.len);
-                if self.at == buffer.table.len {
-                    self.pending = None;
-                    self.at = 0;
-                }
-                return Ok(batch);
+            if !self.pending.is_empty() {
+                return self.pending.take_batch(ctx, cap);
             }
             if let Some(morsels) = &mut self.morsels
                 && morsels.rows > 0
@@ -170,7 +159,7 @@ impl Filter {
             drop(scratch);
             if !buffer.table.is_empty() {
                 self.empty_demand = 0;
-                self.pending = Some(buffer);
+                self.pending.set(buffer);
             } else if ctx.opt.grow_input && ctx.max_rows_produced == u64::MAX {
                 let next = demand.saturating_mul(4).min(INPUT_ROWS);
                 if ctx.max_rows.saturating_sub(child.rows) >= next

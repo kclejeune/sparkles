@@ -133,121 +133,39 @@ pub(super) fn admit(ctx: &Ctx, e: &spargebra::algebra::Expression) -> Result<()>
 /// of the process's own endpoints plans it as a query of its own without the right to
 /// remove. The walk keeps its own stack, so a deep pattern does not exhaust the thread's.
 fn calls_rm(ctx: &Ctx, root: &spargebra::algebra::GraphPattern) -> Result<bool> {
-    use spargebra::algebra::{
-        AggregateExpression as A, Expression as E, Function, GraphPattern as GP,
-        OrderExpression as O,
-    };
-    enum Item<'a> {
-        P(&'a GP),
-        E(&'a E),
+    use super::walk::{Algebra, Visit, visit_algebra_controlled};
+    use spargebra::algebra::{Expression as E, Function, GraphPattern as GP};
+    enum Stop {
+        Found,
+        Err(Error),
     }
-    fn order(o: &O) -> &E {
-        match o {
-            O::Asc(e) | O::Desc(e) => e,
-        }
-    }
-    let mut stack = vec![Item::P(root)];
-    while let Some(item) = stack.pop() {
-        ctx.check()?;
+    match visit_algebra_controlled(Algebra::Pattern(root), |item| {
+        ctx.check().map_err(Stop::Err)?;
         match item {
-            Item::P(gp) => match gp {
-                GP::Bgp { .. } | GP::Path { .. } | GP::Values { .. } => {}
-                GP::Extend {
-                    inner, expression, ..
+            Algebra::Pattern(GP::Service {
+                name,
+                inner,
+                silent,
+            }) => {
+                if matches!(
+                    super::enhancer::effective(name, inner, *silent),
+                    Ok(Some(e)) if e.target == super::enhancer::Target::SelfDataset
+                ) {
+                    Ok(Visit::Continue)
+                } else {
+                    Ok(Visit::SkipChildren)
                 }
-                | GP::Assign {
-                    inner, expression, ..
-                }
-                | GP::Unfold {
-                    inner, expression, ..
-                } => stack.extend([Item::P(inner), Item::E(expression)]),
-                GP::Join { left, right }
-                | GP::Lateral { left, right }
-                | GP::Union { left, right }
-                | GP::Minus { left, right }
-                | GP::SemiJoin { left, right }
-                | GP::AntiJoin { left, right } => stack.extend([Item::P(left), Item::P(right)]),
-                GP::LeftJoin {
-                    left,
-                    right,
-                    expression,
-                } => {
-                    stack.extend([Item::P(left), Item::P(right)]);
-                    stack.extend(expression.iter().map(Item::E));
-                }
-                GP::Filter { inner, expr } => stack.extend([Item::P(inner), Item::E(expr)]),
-                GP::OrderBy { inner, expression } => {
-                    stack.push(Item::P(inner));
-                    stack.extend(expression.iter().map(|o| Item::E(order(o))));
-                }
-                GP::Group {
-                    inner, aggregates, ..
-                } => {
-                    stack.push(Item::P(inner));
-                    for (_, a) in aggregates {
-                        match a {
-                            A::CountSolutions { .. } => {}
-                            A::FunctionCall { expr, .. } => stack.push(Item::E(expr)),
-                            A::Fold {
-                                expr,
-                                value,
-                                order: o,
-                                ..
-                            } => {
-                                stack.push(Item::E(expr));
-                                stack.extend(value.iter().map(Item::E));
-                                stack.extend(o.iter().map(|o| Item::E(order(o))));
-                            }
-                        }
-                    }
-                }
-                GP::Service {
-                    name,
-                    inner,
-                    silent,
-                } => {
-                    if matches!(
-                        super::enhancer::effective(name, inner, *silent),
-                        Ok(Some(e)) if e.target == super::enhancer::Target::SelfDataset
-                    ) {
-                        stack.push(Item::P(inner));
-                    }
-                }
-                GP::Graph { inner, .. }
-                | GP::Project { inner, .. }
-                | GP::Distinct { inner }
-                | GP::Reduced { inner }
-                | GP::Slice { inner, .. } => stack.push(Item::P(inner)),
-            },
-            Item::E(e) => match e {
-                E::FunctionCall(Function::Custom(n), _) if n.as_str() == CACHE_RM => {
-                    return Ok(true);
-                }
-                E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => {}
-                E::Or(a, b)
-                | E::And(a, b)
-                | E::Equal(a, b)
-                | E::SameTerm(a, b)
-                | E::Greater(a, b)
-                | E::GreaterOrEqual(a, b)
-                | E::Less(a, b)
-                | E::LessOrEqual(a, b)
-                | E::Add(a, b)
-                | E::Subtract(a, b)
-                | E::Multiply(a, b)
-                | E::Divide(a, b) => stack.extend([Item::E(a), Item::E(b)]),
-                E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => stack.push(Item::E(a)),
-                E::In(a, l) => {
-                    stack.push(Item::E(a));
-                    stack.extend(l.iter().map(Item::E));
-                }
-                E::If(a, b, c) => stack.extend([Item::E(a), Item::E(b), Item::E(c)]),
-                E::Coalesce(l) | E::FunctionCall(_, l) => stack.extend(l.iter().map(Item::E)),
-                E::Exists(p) => stack.push(Item::P(p)),
-            },
+            }
+            Algebra::Expr(E::FunctionCall(Function::Custom(n), _)) if n.as_str() == CACHE_RM => {
+                Err(Stop::Found)
+            }
+            _ => Ok(Visit::Continue),
         }
+    }) {
+        Ok(()) => Ok(false),
+        Err(Stop::Found) => Ok(true),
+        Err(Stop::Err(e)) => Err(e),
     }
-    Ok(false)
 }
 
 /// `se:cacheRm()` with `id` `None`, `se:cacheRm(id)` otherwise: the entries removed. A

@@ -5,15 +5,16 @@
 //! both modes end with the same rows in the same order at any batch size. It keeps at
 //! most `k + 1` rows of IDs and their sort keys, charged to the query budget, instead of
 //! the whole input. Output starts once the input is exhausted.
-use super::{Buffer, CursorOptions, CursorPlan, FallbackPolicy, Operator, copy_rows};
+use super::{
+    Buffer, CursorOptions, CursorPlan, FallbackPolicy, Operator, PendingBuffer, copy_rows,
+};
 use crate::error::Result;
-use crate::id::Id;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::exec::{self, HeapRows};
 use crate::sparql::expr::Expr;
 use crate::sparql::exprcache::Report;
 use crate::sparql::plan::{Kind, Node};
-use crate::sparql::sortkey::{Entry, SortKey, TopK as Heap};
+use crate::sparql::sortkey::{Entry, RowSlots, SortKey, TopK as Heap};
 use crate::sparql::table::{Table, VarId};
 use std::sync::Arc;
 
@@ -32,22 +33,16 @@ pub(super) fn eligible(ctx: &Ctx, node: &Node) -> bool {
 /// being offered when the heap is full.
 struct Slots {
     vars: Vec<VarId>,
-    ids: Vec<Id>,
-    free: Vec<u32>,
+    rows: RowSlots,
     /// The batch being offered and its column for each of `vars`.
     batch: Vec<Option<usize>>,
-    key_bytes: u64,
 }
 
 impl Slots {
-    fn width(&self) -> usize {
-        self.vars.len()
-    }
-
     fn bytes(&self, entries: usize, key_slots: u64) -> u64 {
-        (self.ids.capacity() as u64 * 8)
-            .saturating_add(self.free.capacity() as u64 * 4)
-            .saturating_add(self.key_bytes)
+        (self.rows.ids.capacity() as u64 * 8)
+            .saturating_add(self.rows.free.capacity() as u64 * 4)
+            .saturating_add(self.rows.key_bytes)
             .saturating_add(entries as u64 * (std::mem::size_of::<Entry<u32>>() as u64 + key_slots))
     }
 }
@@ -101,31 +96,16 @@ impl HeapRows<u32> for Offer<'_> {
             .saturating_add(added);
         self.charge
             .cover_with(need, self.step.min(need / 4), credit)?;
-        let w = self.slots.width();
-        let slot = match self.slots.free.pop() {
-            Some(slot) => slot,
-            None => {
-                let slot = (self.slots.ids.len() / w.max(1)) as u32;
-                self.slots.ids.resize(self.slots.ids.len() + w, Id::UNDEF);
-                slot
-            }
-        };
-        let at = slot as usize * w;
-        for (j, col) in self.slots.batch.iter().enumerate() {
-            self.slots.ids[at + j] = col.map_or(Id::UNDEF, |c| self.table.cols[c][i]);
-        }
-        self.slots.key_bytes = self.slots.key_bytes.saturating_add(added);
+        let slot = self
+            .slots
+            .rows
+            .insert_mapped(self.table, i, &self.slots.batch, added);
         self.remaining_entries = self.remaining_entries.saturating_sub(1);
         Ok(slot)
     }
 
     fn release(&mut self, entry: Entry<u32>) -> Result<()> {
-        let freed = entry.keys.iter().map(SortKey::payload_bytes).sum::<u64>();
-        let slot = entry.payload;
-        // Drop evicted sort keys before shrinking key_bytes / credit.
-        drop(entry);
-        self.slots.key_bytes = self.slots.key_bytes.saturating_sub(freed);
-        self.slots.free.push(slot);
+        self.slots.rows.release_entry(entry);
         Ok(())
     }
 }
@@ -153,10 +133,8 @@ impl TopK {
             keys: keys.clone(),
             slots: Slots {
                 vars: vars.to_vec(),
-                ids: Vec::new(),
-                free: Vec::new(),
+                rows: RowSlots::new(vars.len()),
                 batch: Vec::new(),
-                key_bytes: 0,
             },
             charge: OwnedCharge::new(ctx, 1024)?,
             loaded: None,
@@ -171,7 +149,6 @@ impl TopK {
     fn offer_batch(&mut self, ctx: &Ctx, table: &Table, report: &mut Report) -> Result<()> {
         let heap = self.heap.as_mut().expect("an unloaded top-k");
         let slots = &mut self.slots;
-        let width = slots.width();
         slots.batch.clear();
         slots
             .batch
@@ -179,9 +156,9 @@ impl TopK {
         // Reserve row IDs including the spare slot, and key storage for the
         // entries the heap can fill. A full heap needs a separate key vector
         // only for a row that passes screening.
-        let used = slots.ids.len() / width.max(1);
+        let used = slots.rows.used_slots();
         let room = (heap.k().saturating_add(1).saturating_sub(used)).min(table.len);
-        slots.ids.reserve(room * width);
+        slots.rows.reserve_slots(room);
         let remaining_entries = (heap.k() - heap.kept()).min(table.len);
         let base_entries = heap.kept() + remaining_entries;
         let key_slots = self.keys.len() as u64 * std::mem::size_of::<SortKey>() as u64;
@@ -238,24 +215,14 @@ impl TopK {
         ctx.check()?;
         let entries = self.heap.take().expect("an unloaded top-k").into_sorted();
         let slots = &mut self.slots;
-        let width = slots.width();
         let mut out = Buffer::new(ctx, &slots.vars, entries.len())?;
-        for (j, col) in out.table.cols.iter_mut().enumerate() {
-            col.extend(
-                entries
-                    .iter()
-                    .map(|e| slots.ids[e.payload as usize * width + j]),
-            );
-        }
-        out.table.len = entries.len();
+        slots.rows.scatter_into(&entries, &mut out.table);
         out.reconcile()?;
         drop(entries);
         *slots = Slots {
             vars: Vec::new(),
-            ids: Vec::new(),
-            free: Vec::new(),
+            rows: RowSlots::new(0),
             batch: Vec::new(),
-            key_bytes: 0,
         };
         self.charge.resize(0)?;
         self.loaded = Some(out);
@@ -371,8 +338,7 @@ pub(super) struct VectorOrder {
     node: Node,
     opened: bool,
     fallback: bool,
-    loaded: Option<Buffer>,
-    at: usize,
+    loaded: PendingBuffer,
     pub(super) counters: Option<serde_json::Map<String, serde_json::Value>>,
     note: Option<String>,
 }
@@ -383,8 +349,7 @@ impl VectorOrder {
             node,
             opened: false,
             fallback: false,
-            loaded: None,
-            at: 0,
+            loaded: PendingBuffer::default(),
             counters: None,
             note: None,
         }
@@ -392,7 +357,7 @@ impl VectorOrder {
 
     pub(super) fn release(&mut self) {
         self.opened = true;
-        self.loaded = None;
+        self.loaded.clear();
     }
 
     pub(super) fn description(&self) -> Option<String> {
@@ -408,7 +373,7 @@ impl VectorOrder {
         if self.fallback {
             children[0].done
         } else {
-            self.loaded.is_none()
+            self.loaded.is_empty()
         }
     }
 
@@ -436,18 +401,15 @@ impl VectorOrder {
             };
             match searched {
                 Some((table, charge, counters)) => {
-                    children[0].mark_skipped("the vector index answered");
+                    children[0].mark_skipped(exec::VECTOR_INDEX_SKIP_REASON);
                     self.counters = Some(counters);
                     if !table.is_empty() {
-                        self.loaded = Some(Buffer { table, charge });
+                        self.loaded.set(Buffer { table, charge });
                     }
                 }
                 None => {
                     self.fallback = true;
-                    self.note = Some(format!(
-                        "[fewer than {} rows have a score: ran the generic plan]",
-                        spec.k
-                    ));
+                    self.note = Some(exec::vector_order_fallback_note(spec.k));
                 }
             }
         }
@@ -460,24 +422,14 @@ impl VectorOrder {
             }
             return Ok(Some(batch));
         }
-        let Some(loaded) = &self.loaded else {
-            return Ok(None);
-        };
-        if self.at == 0 && loaded.table.len <= cap {
-            return Ok(self.loaded.take());
-        }
-        let batch = copy_rows(ctx, &loaded.table, self.at, cap)?;
-        self.at += batch.as_ref().map_or(0, |b| b.table.len);
-        if self.at >= loaded.table.len {
-            self.loaded = None;
-        }
-        Ok(batch)
+        self.loaded.take_batch(ctx, cap)
     }
 }
 
 #[cfg(test)]
 #[test]
 fn topk_cursor_admits_key_slots_once() {
+    use crate::id::Id;
     use crate::sparql::value::Value;
     use std::mem::size_of;
 
@@ -489,10 +441,13 @@ fn topk_cursor_admits_key_slots_once() {
     let keys = vec![(Expr::Var(var), true); 16];
     let mut slots = Slots {
         vars: vec![var],
-        ids: Vec::with_capacity(1),
-        free: Vec::new(),
+        rows: RowSlots {
+            width: 1,
+            ids: Vec::with_capacity(1),
+            free: Vec::new(),
+            key_bytes: 0,
+        },
         batch: vec![Some(0)],
-        key_bytes: 0,
     };
     let key_slots = keys.len() as u64 * size_of::<SortKey>() as u64;
     let reserved = 1024 + slots.bytes(1, key_slots);
@@ -539,6 +494,7 @@ fn topk_cursor_admits_key_slots_once() {
 #[test]
 fn topk_cursor_admits_recycled_key_slots_after_screening() {
     use crate::error::{BudgetKind, Error};
+    use crate::id::Id;
     use crate::sparql::opt_tests::load;
     use crate::sparql::value::Value;
     use oxrdf::NamedNode;
@@ -583,10 +539,13 @@ fn topk_cursor_admits_recycled_key_slots_after_screening() {
         // Model a full heap after its first replacement freed ID slot 0.
         let slots = Slots {
             vars: vars.to_vec(),
-            ids: vec![rank, b, rank, a],
-            free: vec![0],
+            rows: RowSlots {
+                width: vars.len(),
+                ids: vec![rank, b, rank, a],
+                free: vec![0],
+                key_bytes,
+            },
             batch: Vec::new(),
-            key_bytes,
         };
         let reserved = 1024 + slots.bytes(1, key_slots);
         let first_keys = key_size + size_of::<Option<Value>>() as u64 + 256;
