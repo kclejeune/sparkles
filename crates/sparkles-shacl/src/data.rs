@@ -146,7 +146,7 @@ impl DataGraph {
         self.subclasses_checked(class, || Ok(()))
     }
 
-    fn subclasses_checked(
+    pub(crate) fn subclasses_checked(
         &self,
         class: Id,
         check: impl Fn() -> sparkles_core::Result<()>,
@@ -235,6 +235,143 @@ impl DataGraph {
             }
         }
         Ok(out)
+    }
+
+    /// Whether `node` has any `rdf:type` belonging to `classes`, streaming `SPO` without
+    /// allocating a `Vec<Id>` and polling `check` across excluded and deleted rows.
+    pub(crate) fn has_any_type_checked(
+        &self,
+        node: Id,
+        classes: &FxHashSet<Id>,
+        check: impl Fn() -> sparkles_core::Result<()>,
+    ) -> Result<bool> {
+        if matches!(node.tag(), Tag::Local | Tag::Undef)
+            || matches!(self.rdf_type.tag(), Tag::Local | Tag::Undef)
+        {
+            return Ok(false);
+        }
+        let sel = &self.sel;
+        let mut found = false;
+        self.snap
+            .scan_checked(Perm::Spo, &[node.0, self.rdf_type.0], &check, |c| {
+                match c {
+                    Chunk::Block(b, s, e) => {
+                        let objs = &b.cols[2][s..e];
+                        let graphs = &b.cols[3][s..e];
+                        for i in 0..objs.len() {
+                            if i.is_multiple_of(256) {
+                                check()?;
+                            }
+                            if sel.accepts(graphs[i]) && classes.contains(&Id(objs[i])) {
+                                found = true;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    Chunk::Row(k) => {
+                        if sel.accepts(k[3]) && classes.contains(&Id(k[2])) {
+                            found = true;
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            })?;
+        Ok(found)
+    }
+
+    /// Collect distinct objects of `(s, p, ?)` into a caller-reused buffer, polling `check`.
+    pub(crate) fn collect_objects_into(
+        &self,
+        s: Id,
+        p: Id,
+        out: &mut Vec<Id>,
+        check: impl Fn() -> sparkles_core::Result<()>,
+    ) -> sparkles_core::Result<()> {
+        out.clear();
+        if matches!(s.tag(), Tag::Local | Tag::Undef) || matches!(p.tag(), Tag::Local | Tag::Undef)
+        {
+            return Ok(());
+        }
+        let sel = &self.sel;
+        let mut last: Option<Id> = None;
+        self.snap.scan_checked(Perm::Spo, &[s.0, p.0], &check, |c| {
+            match c {
+                Chunk::Block(b, st, en) => {
+                    let objs = &b.cols[2][st..en];
+                    let graphs = &b.cols[3][st..en];
+                    for i in 0..objs.len() {
+                        if i.is_multiple_of(256) {
+                            check()?;
+                        }
+                        if sel.accepts(graphs[i]) {
+                            let id = Id(objs[i]);
+                            if last != Some(id) {
+                                last = Some(id);
+                                out.push(id);
+                            }
+                        }
+                    }
+                }
+                Chunk::Row(k) => {
+                    if sel.accepts(k[3]) {
+                        let id = Id(k[2]);
+                        if last != Some(id) {
+                            last = Some(id);
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    /// Collect distinct subjects of `(?, p, o)` into a caller-reused buffer, polling `check`.
+    pub(crate) fn collect_subjects_into(
+        &self,
+        p: Id,
+        o: Id,
+        out: &mut Vec<Id>,
+        check: impl Fn() -> sparkles_core::Result<()>,
+    ) -> sparkles_core::Result<()> {
+        out.clear();
+        if matches!(p.tag(), Tag::Local | Tag::Undef) || matches!(o.tag(), Tag::Local | Tag::Undef)
+        {
+            return Ok(());
+        }
+        let sel = &self.sel;
+        let mut last: Option<Id> = None;
+        self.snap.scan_checked(Perm::Pos, &[p.0, o.0], &check, |c| {
+            match c {
+                Chunk::Block(b, st, en) => {
+                    let subjs = &b.cols[2][st..en];
+                    let graphs = &b.cols[3][st..en];
+                    for i in 0..subjs.len() {
+                        if i.is_multiple_of(256) {
+                            check()?;
+                        }
+                        if sel.accepts(graphs[i]) {
+                            let id = Id(subjs[i]);
+                            if last != Some(id) {
+                                last = Some(id);
+                                out.push(id);
+                            }
+                        }
+                    }
+                }
+                Chunk::Row(k) => {
+                    if sel.accepts(k[3]) {
+                        let id = Id(k[2]);
+                        if last != Some(id) {
+                            last = Some(id);
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        })
     }
 }
 

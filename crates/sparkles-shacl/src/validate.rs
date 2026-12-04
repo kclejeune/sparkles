@@ -117,7 +117,7 @@ impl ValidationControls {
         }
     }
 
-    fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         self.deadline.is_some() || self.cancel.is_some() || self.cancellation.is_some()
     }
 
@@ -379,7 +379,7 @@ pub(crate) struct Out {
 }
 
 impl Out {
-    fn collect() -> Out {
+    pub(crate) fn collect() -> Out {
         Out {
             collect: true,
             results: Vec::new(),
@@ -415,6 +415,17 @@ pub(crate) struct Cx {
 
 impl Cx {
     #[inline]
+    pub(crate) fn push_frame(&mut self, si: ShapeId, f: Id) {
+        self.stack.push((si, f));
+        self.note_peak_depth(self.stack.len());
+    }
+
+    #[inline]
+    pub(crate) fn pop_frame(&mut self) {
+        self.stack.pop();
+    }
+
+    #[inline]
     fn note_peak_depth(&mut self, depth: usize) {
         if depth > self.peak_stack_len {
             self.peak_stack_len = depth;
@@ -427,13 +438,13 @@ pub(crate) struct Engine<'a> {
     pub data: &'a DataGraph,
     /// store id of each term of the shapes' term table
     pub ids: Vec<Id>,
-    paths: Vec<Option<CPath>>,
+    pub(crate) paths: Vec<Option<CPath>>,
     /// the compiled path of each `shnex:pathValues` expression
     pub expr_paths: Vec<Option<CPath>>,
     strat: ShapeStratification,
     conforms_memo: ConformsMemo,
-    parallel: bool,
-    pool: Option<Arc<rayon::ThreadPool>>,
+    pub(crate) parallel: bool,
+    pub(crate) pool: Option<Arc<rayon::ThreadPool>>,
     pub controls: ValidationControls,
     pub(crate) max_results: Option<usize>,
     /// the most nodes one node expression evaluation may work through
@@ -648,11 +659,13 @@ impl<'a> Engine<'a> {
                 }
             };
             run.focus = focus.len();
-            if focus.len() >= 2 && self.shape_has_batchable_sparql(si) {
+            if focus.len() >= crate::sweep::SWEEP_MIN_FOCUS
+                || (focus.len() >= 2 && self.shape_has_batchable_sparql(si))
+            {
                 let mut sorted_focus = focus;
                 sorted_focus.sort_unstable();
                 sorted_focus.dedup();
-                self.validate_shape_sparql_batch(si, &sorted_focus, false, &mut run.results)?;
+                self.validate_shape_batch(si, &sorted_focus, false, &mut run.results)?;
             } else {
                 run.results = self.run_focus_slice(si, &focus, None, false)?;
             }
@@ -758,7 +771,7 @@ impl<'a> Engine<'a> {
         false
     }
 
-    fn validate_shape_sparql_batch(
+    fn validate_shape_batch(
         &self,
         si: ShapeId,
         sorted_focus: &[Id],
@@ -770,6 +783,12 @@ impl<'a> Engine<'a> {
             results.extend(self.run_focus_slice(si, sorted_focus, None, push_stack)?);
             return Ok(());
         }
+        let sweep_eligible = sorted_focus.len() >= crate::sweep::SWEEP_MIN_FOCUS;
+        let simple_prop = if shape.values.is_none() && shape.default_value.is_none() {
+            self.paths[si].as_ref().and_then(crate::sweep::simple_pred)
+        } else {
+            None
+        };
         let mut remaining: Vec<usize> = Vec::new();
         for (idx, c) in shape.constraints.iter().enumerate() {
             self.check_limits()?;
@@ -812,6 +831,23 @@ impl<'a> Engine<'a> {
                                     buf.clear();
                                 }
                             }
+                        } else if let Some((pred, inverse)) = simple_prop
+                            && sweep_eligible
+                        {
+                            let chunk_cap = session.chunk_size;
+                            self.sweep_simple_property_pairs(
+                                pred,
+                                inverse,
+                                sorted_focus,
+                                |f, v| {
+                                    buf.push((f, v));
+                                    if buf.len() >= chunk_cap {
+                                        session.run_chunk(self, &buf, &mut out)?;
+                                        buf.clear();
+                                    }
+                                    Ok(())
+                                },
+                            )?;
                         } else {
                             for (i, &f) in sorted_focus.iter().enumerate() {
                                 if i.is_multiple_of(256) {
@@ -837,15 +873,47 @@ impl<'a> Engine<'a> {
                 Constraint::Property(ps)
                     if shape.path.is_none()
                         && *ps != si
-                        && self.shape_has_batchable_sparql(*ps) =>
+                        && !self.shapes.shapes[*ps].deactivated
+                        && self.shapes.shapes[*ps].deactivated_expr.is_none()
+                        && (sweep_eligible || self.shape_has_batchable_sparql(*ps)) =>
                 {
-                    self.validate_shape_sparql_batch(*ps, sorted_focus, true, results)?;
+                    self.validate_shape_batch(*ps, sorted_focus, true, results)?;
                 }
                 _ => remaining.push(idx),
             }
         }
         if !remaining.is_empty() {
-            results.extend(self.run_focus_slice(si, sorted_focus, Some(&remaining), push_stack)?);
+            if sweep_eligible {
+                if let Some((pred, inverse)) = simple_prop {
+                    let prepared = self.prepare_constraints(si, &remaining, sorted_focus.len())?;
+                    self.sweep_simple_property(
+                        si,
+                        pred,
+                        inverse,
+                        sorted_focus,
+                        &prepared,
+                        push_stack,
+                        results,
+                    )?;
+                } else if shape.path.is_none() {
+                    let prepared = self.prepare_constraints(si, &remaining, sorted_focus.len())?;
+                    self.sweep_node_constraints(si, sorted_focus, &prepared, push_stack, results)?;
+                } else {
+                    results.extend(self.run_focus_slice(
+                        si,
+                        sorted_focus,
+                        Some(&remaining),
+                        push_stack,
+                    )?);
+                }
+            } else {
+                results.extend(self.run_focus_slice(
+                    si,
+                    sorted_focus,
+                    Some(&remaining),
+                    push_stack,
+                )?);
+            }
         }
         Ok(())
     }
@@ -1232,7 +1300,7 @@ impl<'a> Engine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check(
+    pub(crate) fn check(
         &self,
         si: ShapeId,
         c: &Constraint,

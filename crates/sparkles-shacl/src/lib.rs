@@ -50,6 +50,7 @@ pub mod rules;
 pub mod shapes;
 pub mod sparql;
 pub mod spin;
+mod sweep;
 pub mod syntax;
 mod validate;
 pub mod vocab;
