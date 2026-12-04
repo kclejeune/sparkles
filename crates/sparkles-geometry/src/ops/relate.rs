@@ -147,8 +147,9 @@ impl Prepared {
         }
     }
 
-    /// Conservative pre-build estimate of [`Prepared::mem_size`] for memory admission
-    /// before constructing a [`Prepared`].
+    /// Guaranteed upper bound on [`Prepared::mem_size`] for memory admission before
+    /// constructing a [`Prepared`], covering both `PreparedGeometry` and any on-demand
+    /// [`RegionApprox`] (16 cells/vertex grid, outer rings, and interior rectangles).
     pub fn estimate_mem_size(g: &Geom) -> usize {
         if g.empty {
             return std::mem::size_of::<Prepared>();
@@ -157,15 +158,8 @@ impl Prepared {
             .saturating_mul(g.vertices as usize)
             .saturating_add(160);
         let prep_bytes = geom_bytes.saturating_mul(4).saturating_add(256);
-        let approx_est = if g.approx.is_none()
-            && g.vertices >= super::cells::MIN_VERTICES
-            && matches!(g.g, Geometry::Polygon(_) | Geometry::MultiPolygon(_))
-        {
-            // CellGrid::build picks side up to 256×256 bytes plus outer/interior rects.
-            let side = ((g.vertices as usize).saturating_mul(4))
-                .isqrt()
-                .clamp(8, 256);
-            side.saturating_mul(side).saturating_add(2048)
+        let approx_est = if g.approx.is_none() {
+            RegionApprox::estimate_mem_size(&g.g, g.vertices)
         } else {
             0
         };
@@ -1129,6 +1123,75 @@ mod tests {
         assert!(
             skipped_overlap_env * 2 >= total_overlap_env,
             "expected >=50% exact tests skipped on overlapping envelopes: {skipped_overlap_env}/{total_overlap_env}"
+        );
+    }
+
+    #[test]
+    fn prepared_estimate_mem_size_is_upper_bound_without_precomputed_approx() {
+        // 1. 4,097-vertex circle (the exact Sol r2 reproducer where `CellGrid` hits 256×256 = 65,536 B).
+        let n = 4096usize;
+        let mut ring = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let a = (i % n) as f64 * std::f64::consts::TAU / n as f64;
+            ring.push(format!("{:.8} {:.8}", a.cos() * 10.0, a.sin() * 10.0));
+        }
+        let circle = g(&format!("POLYGON(({}))", ring.join(", ")));
+        assert!(circle.approx.is_none());
+        assert_eq!(circle.vertices, 4097);
+        let est_circle = Prepared::estimate_mem_size(&circle);
+        let actual_circle = Prepared::new(circle.into()).mem_size();
+        assert!(
+            est_circle >= actual_circle,
+            "4097-vertex circle estimate {est_circle} < actual {actual_circle}"
+        );
+
+        // 2. Extreme aspect-ratio ribbon (tests axis clamping MIN_SIDE=8 / MAX_SIDE=256).
+        let mut ribbon_pts = Vec::new();
+        for i in 0..=200 {
+            ribbon_pts.push(format!("{:.4} 0.0", i as f64 * 10.0));
+        }
+        for i in (0..=200).rev() {
+            ribbon_pts.push(format!("{:.4} 0.01", i as f64 * 10.0));
+        }
+        ribbon_pts.push("0.0000 0.0".to_string());
+        let ribbon = g(&format!("POLYGON(({}))", ribbon_pts.join(", ")));
+        assert!(ribbon.approx.is_none());
+        let est_ribbon = Prepared::estimate_mem_size(&ribbon);
+        let actual_ribbon = Prepared::new(ribbon.into()).mem_size();
+        assert!(
+            est_ribbon >= actual_ribbon,
+            "extreme aspect-ratio ribbon estimate {est_ribbon} < actual {actual_ribbon}"
+        );
+
+        // 3. MultiPolygon with 100 polygons of 20 vertices each (tests multi-part outer rings).
+        let mut parts = Vec::new();
+        for p in 0..100 {
+            let cx = (p % 10) as f64 * 3.0;
+            let cy = (p / 10) as f64 * 3.0;
+            let mut pts = Vec::with_capacity(21);
+            for i in 0..=20 {
+                let a = (i % 20) as f64 * std::f64::consts::TAU / 20.0;
+                pts.push(format!("{:.6} {:.6}", cx + a.cos(), cy + a.sin()));
+            }
+            parts.push(format!("(({}))", pts.join(", ")));
+        }
+        let mp = g(&format!("MULTIPOLYGON({})", parts.join(", ")));
+        assert!(mp.approx.is_none());
+        let est_mp = Prepared::estimate_mem_size(&mp);
+        let actual_mp = Prepared::new(mp.into()).mem_size();
+        assert!(
+            est_mp >= actual_mp,
+            "100-part MultiPolygon estimate {est_mp} < actual {actual_mp}"
+        );
+
+        // 4. Small 5-vertex polygon (below RegionApprox threshold).
+        let sq = g("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))");
+        assert!(sq.approx.is_none());
+        let est_sq = Prepared::estimate_mem_size(&sq);
+        let actual_sq = Prepared::new(sq.into()).mem_size();
+        assert!(
+            est_sq >= actual_sq,
+            "small polygon estimate {est_sq} < actual {actual_sq}"
         );
     }
 }

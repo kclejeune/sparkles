@@ -21,7 +21,7 @@ use super::geom::Geom;
 use super::ops::distance;
 use super::ops::relate::{self, Prepared};
 use super::search::{self, Hit, SearchStats};
-use super::tree::PackedTree;
+use super::tree::{PackedTree, SubtreeEvent};
 use crate::error::{Budget, BudgetKind, Error, Result};
 use crate::id::Id;
 use crate::sparql::ctx::{Charge, Ctx};
@@ -29,12 +29,12 @@ use crate::sparql::geojoin::{JoinSide, JoinTest, SpatialJoinSpec};
 use crate::sparql::geopf::ScanShape;
 use crate::sparql::plan::{PathEnd, ScanSpec};
 use crate::sparql::table::{Table, VarId};
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use sparkles_budget::sizes::{table_bytes, table_grown, vec_grown};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// A geometry of one join input: where it came from and its geometry.
 #[derive(Clone)]
@@ -158,15 +158,26 @@ impl PreparedCache {
         Self::new_budget(limit_cap / workers)
     }
 
-    /// Drop all cached prepared geometries.
+    /// Drop all cached prepared geometries and deallocate backing buffers so zero spare
+    /// capacity outlives released query memory credit.
     pub(crate) fn clear(&mut self) {
-        self.map.clear();
-        self.slots.clear();
-        self.free.clear();
-        self.seen.clear();
+        self.map = FxHashMap::default();
+        self.slots = Vec::new();
+        self.free = Vec::new();
+        self.seen = FxHashMap::default();
         self.head = PREP_NIL;
         self.tail = PREP_NIL;
         self.bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backing_capacity(&self) -> (usize, usize, usize, usize) {
+        (
+            self.map.capacity(),
+            self.slots.capacity(),
+            self.free.capacity(),
+            self.seen.capacity(),
+        )
     }
 
     #[inline]
@@ -658,36 +669,42 @@ fn vec_push_charged_or_drop_prep<T>(
 /// Synchronous dual-tree R-tree join over two placed item subsets (`lb` of `left`, `rb`
 /// of `right`), expanding top levels and refining subtree pairs in parallel with per-worker
 /// bounded [`PreparedCache`]s.
+///
+/// Returns `Ok(false)` (without calling `sink` or modifying `st`) if admitting optional
+/// pre-emission dual-tree traversal state exceeds the query memory budget, allowing
+/// [`pairs`] to fall back cleanly to the one-tree probe path.
 #[allow(clippy::too_many_arguments)]
 fn dual_tree_pairs(
     ctx: &Ctx,
     exact: &Exact<'_>,
-    budget: &Candidates<'_>,
     left: &[JoinItem],
     right: &[JoinItem],
     lb: &[usize],
     rb: &[usize],
-    _tree_charge: Charge<'_>,
+    tree_charge: Charge<'_>,
     st: &mut SearchStats,
     sink: &mut dyn FnMut(&[Pair]) -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     ctx.check()?;
     let (Some(tree_l), Some(tree_r)) = (
         PackedTree::pack(lb.iter().map(|&i| round_out(left[i].bbox84))),
         PackedTree::pack(rb.iter().map(|&i| round_out(right[i].bbox84))),
     ) else {
-        return Ok(());
+        return Ok(true);
     };
+    // Settle packing scratch to retained tree storage before admitting traversal state.
+    tree_charge.resize(tree_l.bytes().saturating_add(tree_r.bytes()))?;
     let workers = rayon::current_num_threads().max(1);
     let min_tasks = (workers * 8).clamp(8, 256);
     let queue_charge = ctx.charge(0)?;
     let top_charge = ctx.charge(0)?;
     let mut top_pairs: Vec<(u32, u32)> = Vec::new();
     let mut top_leaf_steps = 0u64;
-    let tasks = tree_l.dual_tree_expand(
+    let mut local_st = SearchStats::default();
+    let tasks = match tree_l.dual_tree_expand(
         &tree_r,
         min_tasks,
-        &mut st.nodes,
+        &mut local_st.nodes,
         &mut |b| queue_charge.resize(b),
         &mut || ctx.check(),
         &mut |ia, ib| {
@@ -697,8 +714,19 @@ fn dual_tree_pairs(
             }
             vec_push_charged(&mut top_pairs, &top_charge, (ia, ib))
         },
-    )?;
+    ) {
+        Ok(tasks) => tasks,
+        Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
 
+    let budget = Candidates {
+        ctx,
+        total: AtomicU64::new(0),
+    };
+    let mut emitted = false;
     if !top_pairs.is_empty() {
         let prep_charge = ctx.charge(0)?;
         let mut prep_charged = 0u64;
@@ -706,10 +734,10 @@ fn dual_tree_pairs(
         let out_charge = ctx.charge(0)?;
         let mut out = Vec::new();
         for &(ia, ib) in &top_pairs {
-            st.candidates += 1;
+            local_st.candidates += 1;
             budget.add(1)?;
-            st.refined += 1;
-            if st.refined.is_multiple_of(CHECK_TESTS) {
+            local_st.refined += 1;
+            if local_st.refined.is_multiple_of(CHECK_TESTS) {
                 ctx.check()?;
             }
             let a = &left[lb[ia as usize]];
@@ -721,17 +749,23 @@ fn dual_tree_pairs(
                 (a.id, &a.geom),
                 (b.id, &b.geom),
             );
-            st.approx_skipped += u64::from(skipped);
+            local_st.approx_skipped += u64::from(skipped);
             if ok {
-                st.matched += 1;
-                vec_push_charged_or_drop_prep(
+                local_st.matched += 1;
+                match vec_push_charged_or_drop_prep(
                     &mut out,
                     &out_charge,
                     &mut cache,
                     &prep_charge,
                     &mut prep_charged,
                     (a.row, b.row),
-                )?;
+                ) {
+                    Ok(()) => {}
+                    Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         drop(cache);
@@ -739,6 +773,9 @@ fn dual_tree_pairs(
         drop(top_pairs);
         drop(top_charge);
         if !out.is_empty() {
+            add_stats(st, &local_st);
+            local_st = SearchStats::default();
+            emitted = true;
             sink(&out)?;
         }
         drop(out);
@@ -750,7 +787,7 @@ fn dual_tree_pairs(
 
     if !tasks.is_empty() {
         let chunk_size = (tasks.len() / (workers * 2)).clamp(1, 16);
-        let parts: Vec<(Vec<Pair>, Charge<'_>, SearchStats)> = tasks
+        let parts_res: Result<Vec<(Vec<Pair>, Charge<'_>, SearchStats)>> = tasks
             .par_chunks(chunk_size)
             .map(|chunk| {
                 ctx.check()?;
@@ -766,36 +803,44 @@ fn dual_tree_pairs(
                         &tree_r,
                         root,
                         &mut wst.nodes,
-                        &mut |b| stack_charge.resize(b),
                         &mut || ctx.check(),
-                        &mut |ia, ib| {
-                            wst.candidates += 1;
-                            budget.add(1)?;
-                            wst.refined += 1;
-                            if wst.refined.is_multiple_of(CHECK_TESTS) {
-                                ctx.check()?;
-                            }
-                            let a = &left[lb[ia as usize]];
-                            let b = &right[rb[ib as usize]];
-                            let (ok, skipped) = exact.holds_cached(
+                        &mut |ev| match ev {
+                            SubtreeEvent::StackBytes(b) => resize_charge_releasing_prep(
+                                &stack_charge,
                                 &mut cache,
                                 &prep_charge,
                                 &mut prep_charged,
-                                (a.id, &a.geom),
-                                (b.id, &b.geom),
-                            );
-                            wst.approx_skipped += u64::from(skipped);
-                            if ok {
-                                vec_push_charged_or_drop_prep(
-                                    &mut out,
-                                    &out_charge,
+                                b,
+                            ),
+                            SubtreeEvent::Leaf(ia, ib) => {
+                                wst.candidates += 1;
+                                budget.add(1)?;
+                                wst.refined += 1;
+                                if wst.refined.is_multiple_of(CHECK_TESTS) {
+                                    ctx.check()?;
+                                }
+                                let a = &left[lb[ia as usize]];
+                                let b = &right[rb[ib as usize]];
+                                let (ok, skipped) = exact.holds_cached(
                                     &mut cache,
                                     &prep_charge,
                                     &mut prep_charged,
-                                    (a.row, b.row),
-                                )?;
+                                    (a.id, &a.geom),
+                                    (b.id, &b.geom),
+                                );
+                                wst.approx_skipped += u64::from(skipped);
+                                if ok {
+                                    vec_push_charged_or_drop_prep(
+                                        &mut out,
+                                        &out_charge,
+                                        &mut cache,
+                                        &prep_charge,
+                                        &mut prep_charged,
+                                        (a.row, b.row),
+                                    )?;
+                                }
+                                Ok::<(), Error>(())
                             }
-                            Ok::<(), Error>(())
                         },
                     )?;
                 }
@@ -805,9 +850,17 @@ fn dual_tree_pairs(
                 drop(stack_charge);
                 Ok((out, out_charge, wst))
             })
-            .collect::<Result<_>>()?;
+            .collect();
+        let parts = match parts_res {
+            Ok(p) => p,
+            Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory && !emitted => {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
         drop(tasks);
         drop(queue_charge);
+        add_stats(st, &local_st);
         for (out, out_charge, s) in parts {
             add_stats(st, &s);
             if !out.is_empty() {
@@ -816,8 +869,10 @@ fn dual_tree_pairs(
             drop(out);
             drop(out_charge);
         }
+    } else {
+        add_stats(st, &local_st);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The pairs `(left.row, right.row)` whose geometries pass `test` (left first), in
@@ -857,19 +912,8 @@ pub fn pairs(
             .saturating_add(PackedTree::estimate_bytes(rb.len()));
         match ctx.charge(tree_est) {
             Ok(tree_charge) => {
-                dual_tree_pairs(
-                    ctx,
-                    &exact,
-                    &budget,
-                    left,
-                    right,
-                    &lb,
-                    &rb,
-                    tree_charge,
-                    st,
-                    sink,
-                )?;
-                ran_dual = true;
+                ran_dual =
+                    dual_tree_pairs(ctx, &exact, left, right, &lb, &rb, tree_charge, st, sink)?;
             }
             Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory => {
                 // Optional second tree did not fit the memory budget: fall back cleanly
@@ -885,8 +929,9 @@ pub fn pairs(
         } else {
             (right, left, rb, lb)
         };
-        let _tree_charge = ctx.charge(PackedTree::estimate_bytes(ib.len()))?;
+        let tree_charge = ctx.charge(PackedTree::estimate_bytes(ib.len()))?;
         if let Some(tree) = PackedTree::pack(ib.iter().map(|&i| round_out(inner[i].bbox84))) {
+            tree_charge.resize(tree.bytes())?;
             let workers = rayon::current_num_threads().max(1);
             let size = (ob.len() / (workers * 4)).clamp(1, 256);
             for wave in ob.chunks(WAVE) {
@@ -1533,16 +1578,125 @@ fn try_dual_tree_index_index(
     vars: &[VarId],
     st: &mut SearchStats,
 ) -> Result<Option<(Table, usize)>> {
-    try_dual_tree_index_index_with_check(ctx, exact, l, r, vars, st, &|| ctx.check())
+    try_dual_tree_index_index_inner(ctx, exact, l, r, vars, st, usize::MAX, &|| ctx.check())
 }
 
-fn try_dual_tree_index_index_with_check(
+/// Internal abort error for `try_dual_tree_index_index_inner`: separates a clean fallback
+/// to the grouped-by-literal probe path from fatal query errors.
+enum DualIndexErr {
+    Fallback,
+    Fatal(Error),
+}
+
+impl From<Error> for DualIndexErr {
+    fn from(e: Error) -> Self {
+        DualIndexErr::Fatal(e)
+    }
+}
+
+/// Sharded shared literal-pair memo that serializes the first refinement of each distinct
+/// `(o_a, o_b)` key across Rayon workers so candidate counting is 100% deterministic
+/// regardless of thread scheduling, and signals fallback if saturated or memory-refused.
+type LitMemoShard = Mutex<FxHashMap<(u64, u64), Arc<OnceLock<bool>>>>;
+
+struct SharedLitMemo<'a> {
+    shards: [LitMemoShard; 64],
+    charge: Mutex<(Charge<'a>, u64)>,
+    entries: AtomicUsize,
+    cap: usize,
+}
+
+enum Claim {
+    Wait(Arc<OnceLock<bool>>),
+    Evaluate(Arc<OnceLock<bool>>),
+    Fallback,
+}
+
+/// RAII guard guaranteeing any claimed [`OnceLock<bool>`] is filled (with `false`) if the
+/// owner returns early on cancellation or error, preventing waiters from blocking.
+struct CellGuard<'a>(&'a OnceLock<bool>);
+
+impl Drop for CellGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.set(false);
+    }
+}
+
+impl<'a> SharedLitMemo<'a> {
+    fn new(ctx: &'a Ctx, cap: usize) -> Result<Self> {
+        Ok(Self {
+            shards: std::array::from_fn(|_| Mutex::new(FxHashMap::default())),
+            charge: Mutex::new((ctx.charge(0)?, 0)),
+            entries: AtomicUsize::new(0),
+            cap,
+        })
+    }
+
+    #[inline]
+    fn shard_idx(key: (u64, u64)) -> usize {
+        let h = key
+            .0
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(key.1.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        ((h ^ (h >> 32)) as usize) & 63
+    }
+
+    fn claim(
+        &self,
+        key: (u64, u64),
+        budget: &Candidates<'_>,
+        cache: &mut PreparedCache,
+        prep_charge: &Charge<'_>,
+        prep_charged: &mut u64,
+    ) -> std::result::Result<Claim, Error> {
+        let mut map = self.shards[Self::shard_idx(key)].lock();
+        if let Some(cell) = map.get(&key) {
+            return Ok(Claim::Wait(cell.clone()));
+        }
+        if self.entries.load(Ordering::Relaxed) >= self.cap {
+            return Ok(Claim::Fallback);
+        }
+        // Admit Arc<OnceLock<bool>> allocation + any hash-table bucket growth before insert.
+        let prev_cap = map.capacity();
+        let next_cap = table_grown(prev_cap, map.len(), 1);
+        let prev_tb = table_bytes(prev_cap, size_of::<((u64, u64), Arc<OnceLock<bool>>)>()) as u64;
+        let next_tb = table_bytes(next_cap, size_of::<((u64, u64), Arc<OnceLock<bool>>)>()) as u64;
+        let cell_overhead = (size_of::<OnceLock<bool>>() + 24) as u64;
+        let delta = next_tb
+            .saturating_sub(prev_tb)
+            .saturating_add(cell_overhead);
+        {
+            let mut cg = self.charge.lock();
+            let target = cg.1.saturating_add(delta);
+            if resize_charge_releasing_prep(&cg.0, cache, prep_charge, prep_charged, target)
+                .is_err()
+            {
+                return Ok(Claim::Fallback);
+            }
+            cg.1 = target;
+        }
+        if let Err(e) = budget.add(1) {
+            let mut cg = self.charge.lock();
+            cg.1 = cg.1.saturating_sub(delta);
+            let _ = cg.0.resize(cg.1);
+            return Err(e);
+        }
+        let cell = Arc::new(OnceLock::new());
+        map.insert(key, cell.clone());
+        self.entries.fetch_add(1, Ordering::Relaxed);
+        Ok(Claim::Evaluate(cell))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_dual_tree_index_index_inner(
     ctx: &Ctx,
     exact: &Exact<'_>,
     l: &IndexSide<'_>,
     r: &IndexSide<'_>,
     vars: &[VarId],
     st: &mut SearchStats,
+    memo_cap: usize,
     on_check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Option<(Table, usize)>> {
     if matches!(exact.test, JoinTest::Within { .. })
@@ -1589,10 +1743,11 @@ fn try_dual_tree_index_index_with_check(
     let top_charge = ctx.charge(0)?;
     let mut top_pairs: Vec<(u32, u32)> = Vec::new();
     let mut top_leaf_steps = 0u64;
-    let tasks = tree.dual_tree_expand(
+    let mut local_st = SearchStats::default();
+    let tasks = match tree.dual_tree_expand(
         tree,
         min_tasks,
-        &mut st.nodes,
+        &mut local_st.nodes,
         &mut |b| queue_charge.resize(b),
         &mut || on_check(),
         &mut |ia, ib| {
@@ -1602,19 +1757,20 @@ fn try_dual_tree_index_index_with_check(
             }
             vec_push_charged(&mut top_pairs, &top_charge, (ia, ib))
         },
-    )?;
+    ) {
+        Ok(tasks) => tasks,
+        Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory => return Ok(None),
+        Err(e) => return Err(e),
+    };
 
-    // Shared bounded literal-pair memo so repeated serializations split across workers
-    // are charged once to `candidates` (matching the probe path).
-    const PAIR_MEMO_CAP: usize = 16_384;
-    let shared_memo: RwLock<FxHashMap<(u64, u64), bool>> = RwLock::new(FxHashMap::default());
-    let shared_memo_charge = parking_lot::Mutex::new(ctx.charge(0)?);
+    const LOCAL_MEMO_CAP: usize = 16_384;
+    let shared_memo = SharedLitMemo::new(ctx, memo_cap)?;
 
-    let insert_opt_memo = |memo: &mut FxHashMap<(u64, u64), bool>,
-                           charge: &Charge<'_>,
-                           key: (u64, u64),
-                           val: bool| {
-        if memo.len() >= PAIR_MEMO_CAP || memo.contains_key(&key) {
+    let insert_local_memo = |memo: &mut FxHashMap<(u64, u64), bool>,
+                             charge: &Charge<'_>,
+                             key: (u64, u64),
+                             val: bool| {
+        if memo.len() >= LOCAL_MEMO_CAP || memo.contains_key(&key) {
             return;
         }
         let next_cap = table_grown(memo.capacity(), memo.len(), 1);
@@ -1639,7 +1795,7 @@ fn try_dual_tree_index_index_with_check(
                       memo_charge: &Charge<'_>,
                       out: &mut Vec<(u32, u32)>,
                       out_charge: &Charge<'_>|
-     -> Result<()> {
+     -> std::result::Result<(), DualIndexErr> {
         *raw_visits += 1;
         if (*raw_visits).is_multiple_of(CHECK_TESTS) {
             on_check()?;
@@ -1655,60 +1811,53 @@ fn try_dual_tree_index_index_with_check(
         let key = (ra.o, rb.o);
         let ok = if let Some(&cached) = pair_memo.get(&key) {
             cached
-        } else if let Some(&cached) = shared_memo.read().get(&key) {
-            insert_opt_memo(pair_memo, memo_charge, key, cached);
-            cached
         } else {
-            wst.candidates += 1;
-            budget.add(1)?;
-            wst.refined += 1;
-            if wst.refined.is_multiple_of(CHECK_TESTS) {
-                ctx.check()?;
-            }
-            let (Some(ea), Some(eb)) = (base.column.base_entry(ra.o), base.column.base_entry(rb.o))
-            else {
-                return Ok(());
-            };
-            let (Ok(ga), Ok(gb)) = (
-                super::memo::noted(ctx, ea.geom(&ctx.snap)),
-                super::memo::noted(ctx, eb.geom(&ctx.snap)),
-            ) else {
-                return Ok(());
-            };
-            let (ok, skipped) = exact.holds_cached(
-                cache,
-                prep_charge,
-                prep_charged,
-                (Id(ra.o), &ga),
-                (Id(rb.o), &gb),
-            );
-            wst.approx_skipped += u64::from(skipped);
-            insert_opt_memo(pair_memo, memo_charge, key, ok);
-            {
-                let mut sm = shared_memo.write();
-                if sm.len() < PAIR_MEMO_CAP && !sm.contains_key(&key) {
-                    let next_cap = table_grown(sm.capacity(), sm.len(), 1);
-                    let admitted = if next_cap > sm.capacity() {
-                        let bytes = table_bytes(next_cap, size_of::<((u64, u64), bool)>()) as u64;
-                        shared_memo_charge.lock().resize(bytes).is_ok()
-                    } else {
-                        true
-                    };
-                    if admitted {
-                        sm.insert(key, ok);
+            match shared_memo.claim(key, &budget, cache, prep_charge, prep_charged)? {
+                Claim::Fallback => return Err(DualIndexErr::Fallback),
+                Claim::Wait(cell) => {
+                    let ok = *cell.wait();
+                    insert_local_memo(pair_memo, memo_charge, key, ok);
+                    ok
+                }
+                Claim::Evaluate(cell) => {
+                    let _guard = CellGuard(&cell);
+                    wst.candidates += 1;
+                    wst.refined += 1;
+                    if wst.refined.is_multiple_of(CHECK_TESTS) {
+                        on_check()?;
                     }
+                    let ok = if let (Some(ea), Some(eb)) =
+                        (base.column.base_entry(ra.o), base.column.base_entry(rb.o))
+                        && let (Ok(ga), Ok(gb)) = (
+                            super::memo::noted(ctx, ea.geom(&ctx.snap)),
+                            super::memo::noted(ctx, eb.geom(&ctx.snap)),
+                        ) {
+                        let (ok, skipped) = exact.holds_cached(
+                            cache,
+                            prep_charge,
+                            prep_charged,
+                            (Id(ra.o), &ga),
+                            (Id(rb.o), &gb),
+                        );
+                        wst.approx_skipped += u64::from(skipped);
+                        ok
+                    } else {
+                        false
+                    };
+                    let _ = cell.set(ok);
+                    insert_local_memo(pair_memo, memo_charge, key, ok);
+                    ok
                 }
             }
-            ok
         };
         if ok {
             let total_out = matched_total.fetch_add(1, Ordering::Relaxed) + 1;
             if total_out > ctx.max_rows as u64 {
-                return Err(Error::BudgetExceeded(Budget {
+                return Err(DualIndexErr::Fatal(Error::BudgetExceeded(Budget {
                     kind: BudgetKind::Rows,
                     limit: ctx.max_rows as u64,
                     requested: total_out,
-                }));
+                })));
             }
             vec_push_charged_or_drop_prep(
                 out,
@@ -1732,11 +1881,11 @@ fn try_dual_tree_index_index_with_check(
         let mut pair_memo = FxHashMap::default();
         let mut raw_visits = 0u64;
         for &(ia, ib) in &top_pairs {
-            refine_one(
+            match refine_one(
                 ia,
                 ib,
                 &mut raw_visits,
-                st,
+                &mut local_st,
                 &mut cache,
                 &prep_charge,
                 &mut prep_charged,
@@ -1744,17 +1893,24 @@ fn try_dual_tree_index_index_with_check(
                 &memo_charge,
                 &mut matched,
                 &matched_charge,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(DualIndexErr::Fallback) => return Ok(None),
+                Err(DualIndexErr::Fatal(e)) => return Err(e),
+            }
         }
     }
     drop(top_pairs);
     drop(top_charge);
     if !tasks.is_empty() {
         let chunk_size = (tasks.len() / (workers * 2)).clamp(1, 16);
-        let parts: Vec<(Vec<Pair>, Charge<'_>, SearchStats)> = tasks
+        let parts_res: std::result::Result<
+            Vec<(Vec<Pair>, Charge<'_>, SearchStats)>,
+            DualIndexErr,
+        > = tasks
             .par_chunks(chunk_size)
             .map(|chunk| {
-                ctx.check()?;
+                on_check()?;
                 let mut wst = SearchStats::default();
                 let out_charge = ctx.charge(0)?;
                 let mut out = Vec::new();
@@ -1771,10 +1927,17 @@ fn try_dual_tree_index_index_with_check(
                         tree,
                         root,
                         &mut nodes,
-                        &mut |b| stack_charge.resize(b),
-                        &mut || on_check(),
-                        &mut |ia, ib| {
-                            refine_one(
+                        &mut || on_check().map_err(DualIndexErr::Fatal),
+                        &mut |ev| match ev {
+                            SubtreeEvent::StackBytes(b) => resize_charge_releasing_prep(
+                                &stack_charge,
+                                &mut cache,
+                                &prep_charge,
+                                &mut prep_charged,
+                                b,
+                            )
+                            .map_err(DualIndexErr::Fatal),
+                            SubtreeEvent::Leaf(ia, ib) => refine_one(
                                 ia,
                                 ib,
                                 &mut raw_visits,
@@ -1786,7 +1949,7 @@ fn try_dual_tree_index_index_with_check(
                                 &memo_charge,
                                 &mut out,
                                 &out_charge,
-                            )
+                            ),
                         },
                     )?;
                 }
@@ -1799,11 +1962,16 @@ fn try_dual_tree_index_index_with_check(
                 drop(stack_charge);
                 Ok((out, out_charge, wst))
             })
-            .collect::<Result<_>>()?;
+            .collect();
+        let parts = match parts_res {
+            Ok(p) => p,
+            Err(DualIndexErr::Fallback) => return Ok(None),
+            Err(DualIndexErr::Fatal(e)) => return Err(e),
+        };
         drop(tasks);
         drop(queue_charge);
         drop(shared_memo);
-        drop(shared_memo_charge);
+        add_stats(st, &local_st);
         for (out, out_charge, s) in parts {
             add_stats(st, &s);
             if !out.is_empty() {
@@ -1822,7 +1990,7 @@ fn try_dual_tree_index_index_with_check(
         drop(tasks);
         drop(queue_charge);
         drop(shared_memo);
-        drop(shared_memo_charge);
+        add_stats(st, &local_st);
     }
 
     ctx.check_output(matched.len(), vars.len())?;
@@ -2358,6 +2526,17 @@ mod tests {
         assert_eq!(ref_charged, ref_cache.live_total_bytes());
         assert!(ctx.check().is_ok());
         drop(held);
+
+        // P1.1 (r2): `clear()` must actually drop backing allocations (zero spare capacity)
+        // so released memory credit cannot outlive retained heap buffers.
+        ref_cache.clear();
+        assert_eq!(ref_cache.len(), 0);
+        assert_eq!(ref_cache.live_total_bytes(), 0);
+        assert_eq!(
+            ref_cache.backing_capacity(),
+            (0, 0, 0, 0),
+            "PreparedCache::clear must deallocate all backing storage"
+        );
     }
 
     /// P1.3: `try_dual_tree_index_index` polls cooperative cancellation mid-traversal on
@@ -2426,13 +2605,14 @@ mod tests {
         };
         let polls = std::sync::atomic::AtomicUsize::new(0);
         let mut st = SearchStats::default();
-        let res = try_dual_tree_index_index_with_check(
+        let res = try_dual_tree_index_index_inner(
             &ctx,
             &exact,
             &side_l,
             &side_r,
             &[0, 1, 2, 3],
             &mut st,
+            usize::MAX,
             &|| {
                 // Allow initial polls so we are strictly mid-traversal, then cancel.
                 if polls.fetch_add(1, Ordering::Relaxed) >= 2 {
@@ -2502,6 +2682,420 @@ mod tests {
         .expect("one-tree fallback should succeed between one-tree and two-tree budgets");
         got.sort_unstable();
         assert_eq!(got, expected);
+    }
+
+    /// P1.2 (r2): 16-copy `sfTouches` reproducer at 1,123 B and 1,124 B memory caps.
+    /// `PackedTree::estimate_bytes(16) == 562`, so `two_est == 1,124`: settling `tree_charge`
+    /// to retained `tree_l.bytes() + tree_r.bytes()` after packing and falling back cleanly to
+    /// one-tree probe on any pre-emission traversal refusal must allow BOTH 1,123 B and 1,124 B
+    /// headroom caps to succeed with exact results.
+    #[test]
+    fn eager_table_join_16_copy_sftouches_at_1123_and_1124_byte_caps() {
+        let store = Store::in_memory(StoreOptions::default());
+        let sq = Arc::new(
+            super::super::parse("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))", WKT_LITERAL).unwrap(),
+        );
+        // Case 1: 16 identical copies of one polygon joined against itself under `sfTouches`.
+        // All 256 leaf pairs overlap in the R-trees, while `sfTouches(A, A) == false` (0 outputs).
+        let copies: Vec<JoinItem> = (0..16u32)
+            .map(|i| JoinItem {
+                row: i,
+                id: Id(1),
+                geom: sq.clone(),
+                bbox84: [0.0, 0.0, 1.0, 1.0],
+            })
+            .collect();
+        assert_eq!(PackedTree::estimate_bytes(16), 562);
+
+        // Case 2: 16 disjoint squares per side with 1 touching boundary pair (`(0, 0)`).
+        let mut sparse_l = Vec::with_capacity(16);
+        let mut sparse_r = Vec::with_capacity(16);
+        for i in 0..16u32 {
+            let x = (i as f64) * 4.0;
+            let wl = format!(
+                "POLYGON(({x} 0, {} 0, {} 1, {x} 1, {x} 0))",
+                x + 1.0,
+                x + 1.0
+            );
+            let xr = if i == 0 { 1.0 } else { x + 2.0 };
+            let wr = format!(
+                "POLYGON(({xr} 0, {} 0, {} 1, {xr} 1, {xr} 0))",
+                xr + 1.0,
+                xr + 1.0
+            );
+            sparse_l.push(JoinItem {
+                row: i,
+                id: Id(10 + i as u64),
+                geom: Arc::new(super::super::parse(&wl, WKT_LITERAL).unwrap()),
+                bbox84: [x, 0.0, x + 1.0, 1.0],
+            });
+            sparse_r.push(JoinItem {
+                row: i,
+                id: Id(100 + i as u64),
+                geom: Arc::new(super::super::parse(&wr, WKT_LITERAL).unwrap()),
+                bbox84: [xr, 0.0, xr + 1.0, 1.0],
+            });
+        }
+
+        let test = JoinTest::Relation(Relation::SfTouches);
+        for (name, left, right, exp_len) in [
+            ("16-copy-self", &copies, &copies, 0usize),
+            ("16-sparse-touch", &sparse_l, &sparse_r, 1usize),
+        ] {
+            let ctx_full = Ctx::new(store.snapshot());
+            let mut st_full = SearchStats::default();
+            let mut expected = Vec::new();
+            pairs(&ctx_full, left, right, &test, &mut st_full, &mut |c| {
+                expected.extend_from_slice(c);
+                Ok(())
+            })
+            .unwrap();
+            expected.sort_unstable();
+            assert_eq!(expected.len(), exp_len, "{name} expected len");
+
+            for cap in [1123u64, 1124u64] {
+                let mut ctx_tight = Ctx::new(store.snapshot());
+                let base_live = ctx_tight.live_bytes_for_tests();
+                ctx_tight.mem_limit = base_live + cap;
+                let mut st_tight = SearchStats::default();
+                let mut got = Vec::new();
+                pairs(&ctx_tight, left, right, &test, &mut st_tight, &mut |c| {
+                    got.extend_from_slice(c);
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("{name} failed at +{cap} B cap: {e:?}"));
+                got.sort_unstable();
+                assert_eq!(got, expected, "{name} mismatch at +{cap} B cap");
+            }
+        }
+    }
+
+    /// P1.2 (r2): Worker DFS stack growth in `dual_tree_pairs` must release optional
+    /// worker-local `PreparedCache` memory before refusing required DFS stack growth.
+    #[test]
+    fn dual_tree_worker_dfs_releases_prep_cache_under_tight_budget() {
+        let store = Store::in_memory(StoreOptions::default());
+        // 256 x 65-vertex county cells (multi-level tree + heavy `Prepared` graphs) so workers
+        // populate `PreparedCache` and also grow their DFS stacks.
+        let polys = make_grid_items(16, 16, 16);
+        let test = JoinTest::Relation(Relation::SfTouches);
+        let ctx_full = Ctx::new(store.snapshot());
+        let mut st_full = SearchStats::default();
+        let mut expected = Vec::new();
+        pairs(&ctx_full, &polys, &polys, &test, &mut st_full, &mut |c| {
+            expected.extend_from_slice(c);
+            Ok(())
+        })
+        .unwrap();
+        expected.sort_unstable();
+        assert!(!expected.is_empty());
+
+        // Fit both packed trees plus a small margin for BFS queue, DFS stacks, and worker chunks,
+        // leaving far less room than a full `PreparedCache` across workers.
+        let two_est = PackedTree::estimate_bytes(polys.len()).saturating_mul(2);
+        let mut ctx_tight = Ctx::new(store.snapshot());
+        let base_live = ctx_tight.live_bytes_for_tests();
+        ctx_tight.mem_limit = base_live + two_est + 64 * 1024;
+        let mut st_tight = SearchStats::default();
+        let mut got = Vec::new();
+        pairs(&ctx_tight, &polys, &polys, &test, &mut st_tight, &mut |c| {
+            got.extend_from_slice(c);
+            Ok(())
+        })
+        .expect("tight dual-tree join must release optional PreparedCache before failing");
+        got.sort_unstable();
+        assert_eq!(got, expected);
+    }
+
+    /// P2.1 (r2): 129 distinct non-intersecting overlapping-bbox lexical forms per side × 2
+    /// subjects each = 16,641 distinct literal pairs (66,564 row pairs) under `max_rows = 16,641`.
+    /// Both eager and streaming `IndexIndexDualTree` paths must succeed with 0 rows (never
+    /// capping memoization at 16,384 and overcounting to 16,642) and still refuse at 16,640.
+    #[test]
+    fn index_index_dual_tree_129x129_literal_pairs_no_overcount() {
+        use crate::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+
+        let mut ttl = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        for i in 0..129usize {
+            // Side A: thin L-shapes hugging x=0 and y=0 with slightly distinct outer tips so
+            // each lexical form is distinct while its bbox covers [0..10+eps, 0..10+eps].
+            let eps = i as f64 * 1e-4;
+            let pa = format!(
+                "POLYGON((0 0, {:.4} 0, {:.4} 0.5, 0.5 0.5, 0.5 {:.4}, 0 {:.4}, 0 0))",
+                10.0 + eps,
+                10.0 + eps,
+                10.0 + eps,
+                10.0 + eps
+            );
+            // Side B: squares strictly inside [2..9+eps, 2..9+eps], disjoint from every L-shape
+            // on side A yet intersecting every side-A bbox.
+            let pb = format!(
+                "POLYGON((2 2, {:.4} 2, {:.4} {:.4}, 2 {:.4}, 2 2))",
+                9.0 + eps,
+                9.0 + eps,
+                9.0 + eps,
+                9.0 + eps
+            );
+            for s in 0..2usize {
+                ttl.push_str(&format!(
+                    "ex:a{i}_{s} ex:gA \"{pa}\"^^geo:wktLiteral .\n\
+                     ex:b{i}_{s} ex:gB \"{pb}\"^^geo:wktLiteral .\n"
+                ));
+            }
+        }
+        let ds = Store::in_memory(StoreOptions::default());
+        ds.load(&[RdfSource::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+        let cfg = GeoConfig {
+            predicates: vec![
+                "http://example.org/gA".into(),
+                "http://example.org/gB".into(),
+            ],
+            ..GeoConfig::default()
+        };
+        ds.enable_geo(cfg).unwrap();
+        ds.wait_geo();
+
+        let q = "PREFIX ex: <http://example.org/>\n\
+                 PREFIX geof: <http://www.opengis.net/def/function/geosparql/>\n\
+                 SELECT ?a ?b WHERE {\n\
+                   ?a ex:gA ?wa .\n\
+                   ?b ex:gB ?wb .\n\
+                   FILTER(geof:sfIntersects(?wa, ?wb))\n\
+                 }";
+
+        let run_both = |max_rows: usize| {
+            let opts = QueryOptions {
+                max_rows: Some(max_rows),
+                no_cache: true,
+                ..QueryOptions::default()
+            };
+            let eager = query(ds.snapshot(), q, &opts).map(|r| r.test_application_rows());
+            let cursor = select_cursor(
+                ds.snapshot(),
+                q,
+                &opts,
+                &CursorOptions {
+                    batch_rows: 32,
+                    fallback: FallbackPolicy::RejectMaterialization,
+                    ..Default::default()
+                },
+            )
+            .and_then(|mut cur| {
+                let mut rows = Vec::new();
+                while let Some(batch) = cur.next_batch()? {
+                    for i in 0..batch.len() {
+                        rows.push(batch.row(i).unwrap().values().to_vec());
+                    }
+                }
+                Ok(rows)
+            });
+            (eager, cursor)
+        };
+
+        // Exactly 129 * 129 = 16,641 distinct literal pairs: must succeed with 0 rows.
+        let (eager_ok, cursor_ok) = run_both(16_641);
+        assert_eq!(
+            eager_ok
+                .expect("eager 129x129 must not overcount past 16,641")
+                .len(),
+            0
+        );
+        assert_eq!(
+            cursor_ok
+                .expect("cursor 129x129 must not overcount past 16,641")
+                .len(),
+            0
+        );
+
+        // One below distinct literal-pair count: both must still enforce the row budget.
+        let (eager_err, cursor_err) = run_both(16_640);
+        assert!(matches!(
+            eager_err,
+            Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows
+        ));
+        assert!(matches!(
+            cursor_err,
+            Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows
+        ));
+    }
+
+    /// P2.1 (r2):
+    /// 1) Forced memo-cap saturation in `try_dual_tree_index_index_inner` returns `Ok(None)`
+    ///    so `spatial_join` falls back cleanly to the grouped-by-literal probe path without
+    ///    overcounting candidates.
+    /// 2) Concurrent same-key misses across multiple Rayon chunks count the shared literal pair
+    ///    `(A, B)` exactly once (`st.candidates == 1`) under `max_rows = 1`.
+    #[test]
+    fn index_index_dual_tree_memo_saturation_fallback_and_concurrent_same_key_dedup() {
+        // Part 1: Concurrent same-key miss dedup — 64 subjects share poly A and 64 share poly B
+        // (4,096 overlapping row pairs across multiple Rayon chunks, 1 distinct literal pair).
+        let poly_a = "POLYGON((0 0, 10 0, 10 1, 1 1, 1 10, 0 10, 0 0))";
+        let poly_b = "POLYGON((2 2, 10 2, 10 10, 2 10, 2 2))";
+        let mut ttl_same = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        for i in 0..64usize {
+            ttl_same.push_str(&format!(
+                "ex:a{i} ex:gA \"{poly_a}\"^^geo:wktLiteral .\n\
+                 ex:b{i} ex:gB \"{poly_b}\"^^geo:wktLiteral .\n"
+            ));
+        }
+        let ds_same = Store::in_memory(StoreOptions::default());
+        ds_same
+            .load(&[RdfSource::from_bytes(
+                ttl_same.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let cfg = GeoConfig {
+            predicates: vec![
+                "http://example.org/gA".into(),
+                "http://example.org/gB".into(),
+            ],
+            ..GeoConfig::default()
+        };
+        ds_same.enable_geo(cfg.clone()).unwrap();
+        ds_same.wait_geo();
+
+        let snap = ds_same.snapshot();
+        let pa = snap.lookup_iri("http://example.org/gA").unwrap();
+        let pb = snap.lookup_iri("http://example.org/gB").unwrap();
+        let make_scan = |pred: Id| ScanSpec {
+            perm: crate::index::Perm::Pso,
+            prefix: vec![pred.0],
+            cols: vec![(1, 0), (2, 1)],
+            eqs: Vec::new(),
+            graph: crate::sparql::plan::GraphFilter::Default,
+            graph_col: 3,
+            dedup: false,
+            src: None,
+        };
+        let scan_a = make_scan(pa);
+        let scan_b = make_scan(pb);
+        let side_l = IndexSide {
+            scan: &scan_a,
+            pred: pa,
+            subj: None,
+            graph: crate::sparql::plan::GraphFilter::Default,
+            vars: vec![0, 1],
+            cols: vec![0, 1],
+        };
+        let side_r = IndexSide {
+            scan: &scan_b,
+            pred: pb,
+            subj: None,
+            graph: crate::sparql::plan::GraphFilter::Default,
+            vars: vec![2, 3],
+            cols: vec![0, 1],
+        };
+        let test = JoinTest::Relation(Relation::SfIntersects);
+        for iter in 0..10usize {
+            let mut ctx = Ctx::new(snap.clone());
+            ctx.max_rows = 1;
+            let exact = Exact::new(&ctx, &test);
+            let mut st = SearchStats::default();
+            let res =
+                try_dual_tree_index_index(&ctx, &exact, &side_l, &side_r, &[0, 1, 2, 3], &mut st)
+                    .unwrap_or_else(|e| {
+                        panic!("iter {iter}: concurrent same-key miss overcounted: {e:?}")
+                    });
+            let (tbl, npairs) = res.expect("must stay on dual-tree path");
+            assert_eq!(npairs, 0);
+            assert!(tbl.is_empty());
+            assert_eq!(
+                st.candidates, 1,
+                "iter {iter}: concurrent workers must charge shared literal pair exactly once"
+            );
+        }
+
+        // Part 2: Forced memo-cap saturation returns `Ok(None)` so caller falls back cleanly.
+        let mut ttl_sat = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        for i in 0..6usize {
+            let eps = i as f64 * 1e-3;
+            let wa = format!(
+                "POLYGON((0 0, {:.4} 0, {:.4} 0.5, 0.5 0.5, 0.5 {:.4}, 0 {:.4}, 0 0))",
+                10.0 + eps,
+                10.0 + eps,
+                10.0 + eps,
+                10.0 + eps
+            );
+            let wb = format!(
+                "POLYGON((2 2, {:.4} 2, {:.4} {:.4}, 2 {:.4}, 2 2))",
+                9.0 + eps,
+                9.0 + eps,
+                9.0 + eps,
+                9.0 + eps
+            );
+            ttl_sat.push_str(&format!(
+                "ex:a{i}_0 ex:gA \"{wa}\"^^geo:wktLiteral .\n\
+                 ex:a{i}_1 ex:gA \"{wa}\"^^geo:wktLiteral .\n\
+                 ex:b{i}_0 ex:gB \"{wb}\"^^geo:wktLiteral .\n\
+                 ex:b{i}_1 ex:gB \"{wb}\"^^geo:wktLiteral .\n"
+            ));
+        }
+        let ds_sat = Store::in_memory(StoreOptions::default());
+        ds_sat
+            .load(&[RdfSource::from_bytes(
+                ttl_sat.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        ds_sat.enable_geo(cfg).unwrap();
+        ds_sat.wait_geo();
+        let snap_sat = ds_sat.snapshot();
+        let pa_s = snap_sat.lookup_iri("http://example.org/gA").unwrap();
+        let pb_s = snap_sat.lookup_iri("http://example.org/gB").unwrap();
+        let scan_as = make_scan(pa_s);
+        let scan_bs = make_scan(pb_s);
+        let side_ls = IndexSide {
+            scan: &scan_as,
+            pred: pa_s,
+            subj: None,
+            graph: crate::sparql::plan::GraphFilter::Default,
+            vars: vec![0, 1],
+            cols: vec![0, 1],
+        };
+        let side_rs = IndexSide {
+            scan: &scan_bs,
+            pred: pb_s,
+            subj: None,
+            graph: crate::sparql::plan::GraphFilter::Default,
+            vars: vec![2, 3],
+            cols: vec![0, 1],
+        };
+        let mut ctx_sat = Ctx::new(snap_sat);
+        ctx_sat.max_rows = 36;
+        let exact_sat = Exact::new(&ctx_sat, &test);
+        let mut st_sat = SearchStats::default();
+        let res_sat = try_dual_tree_index_index_inner(
+            &ctx_sat,
+            &exact_sat,
+            &side_ls,
+            &side_rs,
+            &[0, 1, 2, 3],
+            &mut st_sat,
+            8, // cap below 36 distinct literal pairs -> triggers clean fallback
+            &|| ctx_sat.check(),
+        )
+        .expect("forced memo cap must not return BudgetExceeded(Rows)");
+        assert!(
+            res_sat.is_none(),
+            "forced memo cap saturation must return Ok(None) to fall back to probe path"
+        );
     }
 
     /// P2.1: Direct index self-join must not charge literal-pair memo hits for repeated

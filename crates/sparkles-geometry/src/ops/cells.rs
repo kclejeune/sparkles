@@ -73,17 +73,15 @@ pub struct RegionApprox {
 }
 
 impl CellGrid {
-    /// The grid of a polygon or multipolygon with at least [`MIN_VERTICES`] vertices
-    /// (`None` for other geometries, or a degenerate envelope).
-    pub fn build(g: &Geometry<f64>, vertices: u32) -> Option<CellGrid> {
+    /// Grid dimensions `(nx, ny)` chosen by [`CellGrid::build`] for `g` and `vertices`,
+    /// or `None` when no cell grid would be built.
+    fn dims(g: &Geometry<f64>, vertices: u32) -> Option<(usize, usize)> {
         if vertices < MIN_VERTICES {
             return None;
         }
-        let polys: Vec<&Polygon<f64>> = match g {
-            Geometry::Polygon(p) => vec![p],
-            Geometry::MultiPolygon(m) => m.0.iter().collect(),
-            _ => return None,
-        };
+        if !matches!(g, Geometry::Polygon(_) | Geometry::MultiPolygon(_)) {
+            return None;
+        }
         let rect = georust::BoundingRect::bounding_rect(g)?;
         let (min, max) = (rect.min(), rect.max());
         let (dx, dy) = (max.x - min.x, max.y - min.y);
@@ -96,6 +94,21 @@ impl CellGrid {
         let aspect = dx / dy;
         let nx = ((n * aspect).sqrt().round() as usize).clamp(MIN_SIDE, MAX_SIDE);
         let ny = ((n / aspect).sqrt().round() as usize).clamp(MIN_SIDE, MAX_SIDE);
+        Some((nx, ny))
+    }
+
+    /// The grid of a polygon or multipolygon with at least [`MIN_VERTICES`] vertices
+    /// (`None` for other geometries, or a degenerate envelope).
+    pub fn build(g: &Geometry<f64>, vertices: u32) -> Option<CellGrid> {
+        let (nx, ny) = Self::dims(g, vertices)?;
+        let polys: Vec<&Polygon<f64>> = match g {
+            Geometry::Polygon(p) => vec![p],
+            Geometry::MultiPolygon(m) => m.0.iter().collect(),
+            _ => return None,
+        };
+        let rect = georust::BoundingRect::bounding_rect(g)?;
+        let (min, max) = (rect.min(), rect.max());
+        let (dx, dy) = (max.x - min.x, max.y - min.y);
         let mut grid = CellGrid {
             min,
             w: dx / nx as f64,
@@ -402,6 +415,33 @@ impl RegionApprox {
             outer,
             interior_rects,
         })
+    }
+
+    /// Guaranteed upper bound on [`RegionApprox::mem_size`] for `g` and `vertices`,
+    /// covering `CellGrid::build`'s 16 cells/vertex grid (with axis clamps), outer rings,
+    /// and interior rectangles.
+    pub fn estimate_mem_size(g: &Geometry<f64>, vertices: u32) -> usize {
+        let Some((nx, ny)) = CellGrid::dims(g, vertices) else {
+            return 0;
+        };
+        let grid_bytes = nx
+            .saturating_mul(ny)
+            .saturating_add(std::mem::size_of::<CellGrid>());
+        let max_polys = match g {
+            Geometry::Polygon(_) => 1usize,
+            Geometry::MultiPolygon(mp) if mp.0.is_empty() => 0,
+            Geometry::MultiPolygon(mp) if mp.0.len() <= 4 => mp.0.len(),
+            Geometry::MultiPolygon(_) => 1,
+            _ => 0,
+        };
+        let outer_bytes = MAX_OUTER_VERTICES
+            .saturating_add(max_polys)
+            .saturating_mul(16)
+            .saturating_add(max_polys.saturating_mul(64));
+        let rects_bytes = MAX_INTERIOR_RECTS.saturating_mul(32);
+        grid_bytes
+            .saturating_add(outer_bytes)
+            .saturating_add(rects_bytes)
     }
 
     /// Estimated heap bytes of this approximation.

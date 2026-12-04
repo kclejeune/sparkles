@@ -4081,6 +4081,8 @@ enum JoinMode {
         dual: DualTreeCursor,
         pending_pairs: VecDeque<(u32, u32)>,
         lit_pair_memo: FxHashMap<(u64, u64), bool>,
+        #[cfg(test)]
+        lit_memo_cap: usize,
     },
     /// Two index sides, streaming outer via `WindowIter` and probing inner via `WindowIter`.
     IndexIndexProbe {
@@ -4188,6 +4190,8 @@ impl SpatialJoinEngine {
                         dual,
                         pending_pairs: VecDeque::new(),
                         lit_pair_memo: FxHashMap::default(),
+                        #[cfg(test)]
+                        lit_memo_cap: usize::MAX,
                     },
                     pending_out: VecDeque::new(),
                     st,
@@ -5163,6 +5167,8 @@ impl SpatialJoinEngine {
                     dual,
                     pending_pairs,
                     lit_pair_memo,
+                    #[cfg(test)]
+                    lit_memo_cap,
                 } => {
                     let Some((_, base)) =
                         search::indexed(&ctx.snap, &[left_ix.pred, right_ix.pred])
@@ -5203,6 +5209,7 @@ impl SpatialJoinEngine {
                     let memo_bytes = |m: &FxHashMap<(u64, u64), bool>| {
                         table_bytes(m.capacity(), size_of::<((u64, u64), bool)>()) as u64
                     };
+                    let mut fallback_to_probe = false;
                     let mut ticks = 0usize;
                     while self.pending_out.len() < cap {
                         if pending_pairs.is_empty() {
@@ -5287,6 +5294,47 @@ impl SpatialJoinEngine {
                         let ok = if let Some(&cached) = lit_pair_memo.get(&(ra.o, rb.o)) {
                             cached
                         } else {
+                            // Admit the memo slot before counting the candidate so a later
+                            // refusal can never leave a counted key unmemoized and overcount
+                            // `candidates` on subsequent subjects sharing `(ra.o, rb.o)`.
+                            #[cfg(test)]
+                            let at_cap = lit_pair_memo.len() >= *lit_memo_cap;
+                            #[cfg(not(test))]
+                            let at_cap = false;
+                            let add = hash_growth::<((u64, u64), bool)>(
+                                lit_pair_memo.capacity(),
+                                lit_pair_memo.len(),
+                            );
+                            let admit_err = if at_cap {
+                                Some(Error::BudgetExceeded(Budget {
+                                    kind: BudgetKind::Memory,
+                                    limit: ctx.mem_limit,
+                                    requested: memo_bytes(lit_pair_memo).saturating_add(add.max(1)),
+                                }))
+                            } else if add != 0 {
+                                let projected = out_bytes(&self.pending_out)
+                                    .saturating_add(dual.retained_bytes())
+                                    .saturating_add(pairs_bytes(pending_pairs))
+                                    .saturating_add(memo_bytes(lit_pair_memo))
+                                    .saturating_add(add);
+                                resize_or_release_prep(
+                                    &mut self.charge,
+                                    &mut prep_cache,
+                                    &mut prep_charge,
+                                    &mut prep_charged,
+                                    projected,
+                                )
+                                .err()
+                            } else {
+                                None
+                            };
+                            if let Some(err) = admit_err {
+                                if self.npairs == 0 && self.pending_out.is_empty() {
+                                    fallback_to_probe = true;
+                                    break;
+                                }
+                                return Err(err);
+                            }
                             self.st.candidates += 1;
                             if self.st.candidates > ctx.max_rows as u64 {
                                 return Err(Error::BudgetExceeded(Budget {
@@ -5299,54 +5347,45 @@ impl SpatialJoinEngine {
                             if self.st.refined.is_multiple_of(CHECK_EVERY as u64) {
                                 ctx.check()?;
                             }
-                            let (Some(ea), Some(eb)) =
+                            let ok = if let (Some(ea), Some(eb)) =
                                 (base.column.base_entry(ra.o), base.column.base_entry(rb.o))
-                            else {
-                                continue;
-                            };
-                            let (Ok(ga), Ok(gb)) = (
-                                noted(ctx, ea.geom(&ctx.snap)),
-                                noted(ctx, eb.geom(&ctx.snap)),
-                            ) else {
-                                continue;
-                            };
-                            let (ok, skipped) = if let Some(pc) = prep_charge.as_ref() {
-                                self.exact.holds_cached(
-                                    &mut prep_cache,
-                                    pc,
-                                    &mut prep_charged,
-                                    (Id(ra.o), &ga),
-                                    (Id(rb.o), &gb),
-                                )
-                            } else {
-                                self.exact.holds(&ga, &gb)
-                            };
-                            self.st.approx_skipped += u64::from(skipped);
-                            if lit_pair_memo.len() < 16_384 {
-                                let add = hash_growth::<((u64, u64), bool)>(
-                                    lit_pair_memo.capacity(),
-                                    lit_pair_memo.len(),
-                                );
-                                let admitted = if add != 0 {
-                                    let projected = out_bytes(&self.pending_out)
-                                        .saturating_add(dual.retained_bytes())
-                                        .saturating_add(pairs_bytes(pending_pairs))
-                                        .saturating_add(memo_bytes(lit_pair_memo))
-                                        .saturating_add(add);
-                                    self.charge.resize(projected).is_ok()
+                            {
+                                if let (Ok(ga), Ok(gb)) = (
+                                    noted(ctx, ea.geom(&ctx.snap)),
+                                    noted(ctx, eb.geom(&ctx.snap)),
+                                ) {
+                                    let (ok, skipped) = if let Some(pc) = prep_charge.as_ref() {
+                                        self.exact.holds_cached(
+                                            &mut prep_cache,
+                                            pc,
+                                            &mut prep_charged,
+                                            (Id(ra.o), &ga),
+                                            (Id(rb.o), &gb),
+                                        )
+                                    } else {
+                                        self.exact.holds(&ga, &gb)
+                                    };
+                                    self.st.approx_skipped += u64::from(skipped);
+                                    ok
                                 } else {
-                                    true
-                                };
-                                if admitted {
-                                    lit_pair_memo.insert((ra.o, rb.o), ok);
-                                    if add != 0 {
-                                        let settled = out_bytes(&self.pending_out)
-                                            .saturating_add(dual.retained_bytes())
-                                            .saturating_add(pairs_bytes(pending_pairs))
-                                            .saturating_add(memo_bytes(lit_pair_memo));
-                                        let _ = self.charge.resize(settled);
-                                    }
+                                    false
                                 }
+                            } else {
+                                false
+                            };
+                            lit_pair_memo.insert((ra.o, rb.o), ok);
+                            if add != 0 {
+                                let settled = out_bytes(&self.pending_out)
+                                    .saturating_add(dual.retained_bytes())
+                                    .saturating_add(pairs_bytes(pending_pairs))
+                                    .saturating_add(memo_bytes(lit_pair_memo));
+                                resize_or_release_prep(
+                                    &mut self.charge,
+                                    &mut prep_cache,
+                                    &mut prep_charge,
+                                    &mut prep_charged,
+                                    settled,
+                                )?;
                             }
                             ok
                         };
@@ -5383,6 +5422,66 @@ impl SpatialJoinEngine {
                             }
                             self.pending_out.push_back(out_row.clone());
                         }
+                    }
+                    if fallback_to_probe {
+                        let prev = std::mem::replace(&mut self.mode, JoinMode::Done);
+                        if let JoinMode::IndexIndexDualTree {
+                            left_ix, right_ix, ..
+                        } = prev
+                        {
+                            // Release dual-tree state and its charge before opening the
+                            // grouped-by-literal probe path.
+                            let _ = self.charge.resize(0);
+                            self.st.candidates = 0;
+                            self.st.refined = 0;
+                            self.st.approx_skipped = 0;
+                            self.st.nodes = 0;
+                            self.st.rechecked = 0;
+                            let outer_is_left = left_ix.rows(ctx) <= right_ix.rows(ctx);
+                            let (outer_ix, inner_ix) = if outer_is_left {
+                                (left_ix, right_ix)
+                            } else {
+                                (right_ix, left_ix)
+                            };
+                            let map = if outer_is_left {
+                                OutputMap::new(&self.vars, &outer_ix.vars, &inner_ix.vars)
+                            } else {
+                                OutputMap::new(&self.vars, &inner_ix.vars, &outer_ix.vars)
+                            };
+                            let outer_iter = WindowIter::open(
+                                ctx,
+                                vec![outer_ix.pred],
+                                vec![JOIN_WORLD],
+                                outer_ix.graph.clone(),
+                                outer_ix.scan.dedup,
+                                &mut |b| {
+                                    resize_or_release_prep(
+                                        &mut self.charge,
+                                        &mut prep_cache,
+                                        &mut prep_charge,
+                                        &mut prep_charged,
+                                        b,
+                                    )
+                                },
+                            )?;
+                            self.mode = JoinMode::IndexIndexProbe {
+                                outer_ix,
+                                inner_ix,
+                                outer_is_left,
+                                map,
+                                outer_iter: Some(Box::new(outer_iter)),
+                                wave: None,
+                                active: None,
+                                next_item: 0,
+                            };
+                            self.probes = true;
+                        }
+                        self.update_charge_releasing_prep(
+                            &mut prep_cache,
+                            &mut prep_charge,
+                            &mut prep_charged,
+                        )?;
+                        continue;
                     }
                     self.update_charge_releasing_prep(
                         &mut prep_cache,
@@ -6687,5 +6786,134 @@ mod tests {
             .next(&ctx_cancel, &mut second, 64, &mut |_| Ok(None))
             .unwrap_err();
         assert!(matches!(err, Error::Cancelled));
+    }
+
+    /// P2.1 (r2): Streaming `IndexIndexDualTree` cursor transitions cleanly to
+    /// `IndexIndexProbe` when pre-emission `lit_pair_memo` saturates (forced via
+    /// `lit_memo_cap`), never dropping deduplication and never overcounting `candidates`.
+    #[test]
+    fn streaming_dual_tree_cursor_falls_back_to_probe_on_memo_cap() {
+        use crate::io::{RdfFormat, Source};
+
+        // 5 distinct non-intersecting overlapping-bbox lexical forms per side × 2 subjects each
+        // -> 25 distinct literal pairs (100 row pairs), 0 matches.
+        let mut ttl = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        for i in 0..5usize {
+            let eps = i as f64 * 1e-3;
+            let wa = format!(
+                "POLYGON((0 0, {:.4} 0, {:.4} 0.5, 0.5 0.5, 0.5 {:.4}, 0 {:.4}, 0 0))",
+                10.0 + eps,
+                10.0 + eps,
+                10.0 + eps,
+                10.0 + eps
+            );
+            let wb = format!(
+                "POLYGON((2 2, {:.4} 2, {:.4} {:.4}, 2 {:.4}, 2 2))",
+                9.0 + eps,
+                9.0 + eps,
+                9.0 + eps,
+                9.0 + eps
+            );
+            for s in 0..2usize {
+                ttl.push_str(&format!(
+                    "ex:a{i}_{s} ex:gA \"{wa}\"^^geo:wktLiteral .\n\
+                     ex:b{i}_{s} ex:gB \"{wb}\"^^geo:wktLiteral .\n"
+                ));
+            }
+        }
+        let ds = Store::in_memory(StoreOptions::default());
+        ds.load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+        let cfg = super::super::GeoConfig {
+            predicates: vec![
+                "http://example.org/gA".into(),
+                "http://example.org/gB".into(),
+            ],
+            ..super::super::GeoConfig::default()
+        };
+        ds.enable_geo(cfg).unwrap();
+        ds.wait_geo();
+
+        let snap = ds.snapshot();
+        let pa = snap.lookup_iri("http://example.org/gA").unwrap();
+        let pb = snap.lookup_iri("http://example.org/gB").unwrap();
+        let scan_a = ScanSpec {
+            perm: Perm::Pso,
+            prefix: vec![pa.0],
+            cols: vec![(1, 0), (2, 1)],
+            eqs: Vec::new(),
+            graph: GraphFilter::Default,
+            graph_col: 3,
+            dedup: false,
+            src: None,
+        };
+        let scan_b = ScanSpec {
+            perm: Perm::Pso,
+            prefix: vec![pb.0],
+            cols: vec![(1, 2), (2, 3)],
+            eqs: Vec::new(),
+            graph: GraphFilter::Default,
+            graph_col: 3,
+            dedup: false,
+            src: None,
+        };
+        let spec = SpatialJoinSpec {
+            left: JoinSide::Index {
+                scan: scan_a,
+                pred: pa,
+                geom_var: 1,
+                subj_var: Some(0),
+                graph_var: None,
+            },
+            right: JoinSide::Index {
+                scan: scan_b,
+                pred: pb,
+                geom_var: 3,
+                subj_var: Some(2),
+                graph_var: None,
+            },
+            test: JoinTest::Relation(Relation::SfIntersects),
+            filter: Vec::new(),
+            key: 0,
+        };
+
+        let mut ctx = Ctx::new(snap);
+        ctx.max_rows = 25;
+        let ctx = Arc::new(ctx);
+        let mut eng = SpatialJoinEngine::open_no_children(&ctx, &spec, &[0, 1, 2, 3]).unwrap();
+        match &mut eng.mode {
+            JoinMode::IndexIndexDualTree { lit_memo_cap, .. } => *lit_memo_cap = 8,
+            other => panic!(
+                "expected IndexIndexDualTree, got {:?}",
+                std::mem::discriminant(other)
+            ),
+        }
+        let mut rows = 0usize;
+        loop {
+            let mut out = Table::new(vec![0, 1, 2, 3]);
+            let done = eng
+                .next(&ctx, &mut out, 32, &mut |_| Ok(None))
+                .expect("pre-emission memo-cap fallback to IndexIndexProbe must succeed");
+            rows += out.len();
+            if done {
+                break;
+            }
+        }
+        assert_eq!(rows, 0);
+        assert!(
+            eng.probes,
+            "engine must have transitioned to IndexIndexProbe on pre-emission memo saturation"
+        );
+        assert_eq!(
+            eng.st.candidates, 25,
+            "fallback probe must count exactly 25 distinct literal pairs"
+        );
     }
 }

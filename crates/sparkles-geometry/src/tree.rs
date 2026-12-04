@@ -138,6 +138,17 @@ fn next_vec_cap(len: usize, cap: usize) -> usize {
     }
 }
 
+/// Event emitted by [`PackedTree::dual_tree_subtree`] so callers can share mutable state
+/// (such as releasing optional caches before refusing required DFS stack growth) across
+/// both stack admission and leaf refinement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtreeEvent {
+    /// Projected DFS stack capacity in bytes, emitted before growing the stack.
+    StackBytes(u64),
+    /// One overlapping `(item_a, item_b)` leaf pair.
+    Leaf(u32, u32),
+}
+
 enum DualEmit {
     Leaf(u32, u32),
     Internal(usize, usize),
@@ -513,10 +524,11 @@ impl PackedTree {
             other,
             (ra, rb),
             nodes,
-            &mut |_| Ok(()),
             &mut || Ok(()),
-            &mut |ia, ib| {
-                out.push((ia, ib));
+            &mut |ev| {
+                if let SubtreeEvent::Leaf(ia, ib) = ev {
+                    out.push((ia, ib));
+                }
                 Ok(())
             },
         );
@@ -579,21 +591,22 @@ impl PackedTree {
 
     /// Traverse one `(root_a, root_b)` subtree pair of a dual-tree join using DFS with
     /// intersection-box pruning and X-axis plane sweep, polling `check` every
-    /// [`DUAL_POLL_STEPS`] expansions, calling `on_stack_bytes` before growing the DFS
-    /// stack, and invoking `on_leaf_pair` for each overlapping `(item_a, item_b)` pair.
+    /// [`DUAL_POLL_STEPS`] expansions and delivering stack-growth byte budgets and
+    /// overlapping `(item_a, item_b)` leaf pairs through `on_event`.
     pub fn dual_tree_subtree<E>(
         &self,
         other: &PackedTree,
         root: (usize, usize),
         nodes: &mut u64,
-        on_stack_bytes: &mut impl FnMut(u64) -> Result<(), E>,
         check: &mut impl FnMut() -> Result<(), E>,
-        on_leaf_pair: &mut impl FnMut(u32, u32) -> Result<(), E>,
+        on_event: &mut impl FnMut(SubtreeEvent) -> Result<(), E>,
     ) -> Result<(), E> {
         let ta = self.tree();
         let tb = other.tree();
         let init_cap = 8usize;
-        on_stack_bytes((init_cap * std::mem::size_of::<(usize, usize)>()) as u64)?;
+        on_event(SubtreeEvent::StackBytes(
+            (init_cap * std::mem::size_of::<(usize, usize)>()) as u64,
+        ))?;
         let mut stack = Vec::with_capacity(init_cap);
         stack.push(root);
         let mut steps = 0u64;
@@ -603,11 +616,13 @@ impl PackedTree {
                 check()?;
             }
             expand_dual_pair(&ta, &tb, a, b, nodes, &mut |ev| match ev {
-                DualEmit::Leaf(ia, ib) => on_leaf_pair(ia, ib),
+                DualEmit::Leaf(ia, ib) => on_event(SubtreeEvent::Leaf(ia, ib)),
                 DualEmit::Internal(pa, pb) => {
                     if stack.len() == stack.capacity() {
                         let next_cap = next_vec_cap(stack.len(), stack.capacity());
-                        on_stack_bytes((next_cap * std::mem::size_of::<(usize, usize)>()) as u64)?;
+                        on_event(SubtreeEvent::StackBytes(
+                            (next_cap * std::mem::size_of::<(usize, usize)>()) as u64,
+                        ))?;
                         stack.reserve_exact(next_cap - stack.len());
                     }
                     stack.push((pa, pb));
@@ -849,10 +864,11 @@ mod tests {
                     &tb,
                     root,
                     &mut exp_nodes,
-                    &mut |_| Ok(()),
                     &mut || Ok(()),
-                    &mut |ia, ib| {
-                        expanded.push((ia, ib));
+                    &mut |ev| {
+                        if let SubtreeEvent::Leaf(ia, ib) = ev {
+                            expanded.push((ia, ib));
+                        }
                         Ok(())
                     },
                 )
@@ -908,12 +924,11 @@ mod tests {
             &tb,
             (ta.tree().root(), tb.tree().root()),
             &mut nodes,
-            &mut |_| Ok(()),
             &mut || {
                 polls += 1;
                 if polls >= 2 { Err("cancelled") } else { Ok(()) }
             },
-            &mut |_, _| Ok(()),
+            &mut |_| Ok(()),
         );
         assert_eq!(res, Err("cancelled"));
         assert!(polls >= 2);

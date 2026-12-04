@@ -151,8 +151,9 @@ impl EntryMeta {
         }
     }
 
-    /// Strict validation of persisted `column.spkg` v3 metadata at open.
-    pub(crate) fn is_valid(&self, is_geom: bool) -> bool {
+    /// Strict validation of persisted `column.spkg` v3 metadata at open, including
+    /// consistency between `metric_model` and the entry's stored CRS.
+    pub(crate) fn is_valid(&self, is_geom: bool, crs: Option<&CrsRef>) -> bool {
         if !is_geom {
             return self.declared == DECLARED_NONE
                 && self.metric_model == METRIC_MODEL_NONE
@@ -207,6 +208,24 @@ impl EntryMeta {
                         || self.perimeter_m != 0.0)
                 {
                     return false;
+                }
+                if let Some(crs) = crs {
+                    match crs.known().map(|id| id.is_geographic()) {
+                        None => return false,
+                        Some(false) => {
+                            if self.metric_model != METRIC_MODEL_PLANAR {
+                                return false;
+                            }
+                        }
+                        Some(true) => {
+                            if !self.is_empty()
+                                && self.dim > 0
+                                && self.metric_model == METRIC_MODEL_PLANAR
+                            {
+                                return false;
+                            }
+                        }
+                    }
                 }
                 true
             }
@@ -1033,7 +1052,7 @@ impl Column {
                 return Err("column entries out of order".into());
             }
             last = Some(e.o);
-            if e.reserved != 0 || !e.meta.is_valid(e.kind == KIND_GEOM) {
+            if e.reserved != 0 {
                 return Err("damaged column entry metadata".into());
             }
             let slot = match e.kind {
@@ -1042,6 +1061,10 @@ impl Column {
                     if e.off != off || file.record(i).is_none() || e.crs as usize >= file.crs.len()
                     {
                         return Err("column entry out of bounds".into());
+                    }
+                    let crs = &file.crs[e.crs as usize];
+                    if !e.meta.is_valid(true, Some(crs)) {
+                        return Err("damaged column entry metadata".into());
                     }
                     off += u64::from(e.len);
                     Slot::Geom(Arc::new(ColumnEntry {
@@ -1053,15 +1076,30 @@ impl Column {
                         },
                     }))
                 }
-                KIND_UNKNOWN_CRS => match file.crs.get(e.crs as usize) {
-                    Some(c) => Slot::Skipped(Skip::UnknownCrs(match c {
-                        CrsRef::Unknown(iri) => iri.clone(),
-                        c => c.iri().into(),
-                    })),
-                    None => return Err("column entry out of bounds".into()),
-                },
-                KIND_OTHER => Slot::Other,
-                k => Slot::Skipped(skip_of(k).ok_or("unknown column entry kind")?),
+                KIND_UNKNOWN_CRS => {
+                    if !e.meta.is_valid(false, None) {
+                        return Err("damaged column entry metadata".into());
+                    }
+                    match file.crs.get(e.crs as usize) {
+                        Some(c) => Slot::Skipped(Skip::UnknownCrs(match c {
+                            CrsRef::Unknown(iri) => iri.clone(),
+                            c => c.iri().into(),
+                        })),
+                        None => return Err("column entry out of bounds".into()),
+                    }
+                }
+                KIND_OTHER => {
+                    if !e.meta.is_valid(false, None) {
+                        return Err("damaged column entry metadata".into());
+                    }
+                    Slot::Other
+                }
+                k => {
+                    if !e.meta.is_valid(false, None) {
+                        return Err("damaged column entry metadata".into());
+                    }
+                    Slot::Skipped(skip_of(k).ok_or("unknown column entry kind")?)
+                }
             };
             // points of W3C Basic Geo pairs are no literals
             if !wgs84::is_pair(e.o) {
@@ -1466,6 +1504,8 @@ ex:fLine geo:hasDefaultGeometry ex:gLine .
 ex:gLine geo:asWKT "LINESTRING(0 0, 1 0, 1 1)"^^geo:wktLiteral .
 ex:fPt geo:hasDefaultGeometry ex:gPt .
 ex:gPt geo:asWKT "POINT Z(2 3 4)"^^geo:wktLiteral .
+ex:fEmpty geo:hasDefaultGeometry ex:gEmpty .
+ex:gEmpty geo:asWKT "POLYGON EMPTY"^^geo:wktLiteral .
 ex:fBad geo:hasDefaultGeometry ex:gBad .
 ex:gBad geo:asWKT "NOT WKT"^^geo:wktLiteral .
 "#;
@@ -1688,17 +1728,64 @@ PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/>
         let orig_map = Arc::new(Mapped::open(&col_path, FileKind::Column, None, true).unwrap());
         let orig_file = ColumnFile::new(orig_map).unwrap();
         let mut poly_idx = None;
+        let mut geo_line_idx = None;
+        let mut proj_poly_idx = None;
+        let mut geo_point_planar_ok = false;
         let mut non_geom_idx = None;
         for i in 0..orig_file.n {
             let e = orig_file.entry(i);
-            if e.kind == KIND_GEOM && e.meta.dim == 2 && poly_idx.is_none() {
-                poly_idx = Some(i);
-            } else if e.kind != KIND_GEOM && non_geom_idx.is_none() {
+            if e.kind == KIND_GEOM {
+                let crs = &orig_file.crs[e.crs as usize];
+                match crs.known().map(|id| id.is_geographic()) {
+                    Some(true) => {
+                        if e.meta.dim == 2 && !e.meta.is_empty() && poly_idx.is_none() {
+                            poly_idx = Some(i);
+                        } else if e.meta.dim == 1 && !e.meta.is_empty() && geo_line_idx.is_none() {
+                            geo_line_idx = Some(i);
+                        } else if e.meta.dim == 0 && e.meta.metric_model == METRIC_MODEL_PLANAR {
+                            geo_point_planar_ok = true;
+                        }
+                    }
+                    Some(false)
+                        if e.meta.dim == 2 && !e.meta.is_empty() && proj_poly_idx.is_none() =>
+                    {
+                        proj_poly_idx = Some(i);
+                    }
+                    Some(false) | None => {}
+                }
+            } else if non_geom_idx.is_none() {
                 non_geom_idx = Some(i);
             }
         }
-        let poly_idx = poly_idx.expect("polygon entry");
+        let poly_idx = poly_idx.expect("geographic polygon entry");
+        let geo_line_idx = geo_line_idx.expect("geographic linestring entry");
+        let proj_poly_idx = proj_poly_idx.expect("projected polygon entry");
         let non_geom_idx = non_geom_idx.expect("non-geometry entry");
+        assert!(
+            geo_point_planar_ok,
+            "geographic point must keep METRIC_MODEL_PLANAR"
+        );
+        // Also verify `EntryMeta::is_valid` directly for geographic empty polygons and unknown CRS.
+        let empty_geo_poly = EntryMeta {
+            area_m2: 0.0,
+            length_m: 0.0,
+            perimeter_m: 0.0,
+            dim: 2,
+            metric_model: METRIC_MODEL_PLANAR,
+            flags: META_FLAG_EMPTY,
+            declared: persist::type_code(GeomType::Polygon),
+        };
+        assert!(empty_geo_poly.is_valid(true, Some(&CrsRef::from_iri(None))));
+        let unknown_crs = CrsRef::from_iri(Some("http://example.org/unknown-crs"));
+        assert!(!empty_geo_poly.is_valid(true, Some(&unknown_crs)));
+        let unknown_crs_none = EntryMeta {
+            area_m2: METRIC_UNAVAILABLE,
+            length_m: METRIC_UNAVAILABLE,
+            perimeter_m: METRIC_UNAVAILABLE,
+            metric_model: METRIC_MODEL_NONE,
+            ..empty_geo_poly
+        };
+        assert!(unknown_crs_none.is_valid(true, Some(&unknown_crs)));
         let entries_start = orig_file.entries;
 
         let check_refused = |label: &str, entry_i: usize, mutate: &dyn Fn(&mut [u8])| {
@@ -1738,6 +1825,18 @@ PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/>
         });
         check_refused("finite_with_none_model", poly_idx, &|e| {
             e[73] = METRIC_MODEL_NONE;
+        });
+        check_refused("geo_poly_with_planar_model", poly_idx, &|e| {
+            e[73] = METRIC_MODEL_PLANAR;
+        });
+        check_refused("geo_line_with_planar_model", geo_line_idx, &|e| {
+            e[73] = METRIC_MODEL_PLANAR;
+        });
+        check_refused("proj_poly_with_geodesic_model", proj_poly_idx, &|e| {
+            e[73] = METRIC_MODEL_GEODESIC;
+        });
+        check_refused("proj_poly_with_haversine_model", proj_poly_idx, &|e| {
+            e[73] = METRIC_MODEL_HAVERSINE;
         });
         check_refused("geom_with_declared_none", poly_idx, &|e| {
             e[75] = DECLARED_NONE;
