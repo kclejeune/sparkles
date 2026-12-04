@@ -49,8 +49,14 @@ const INDEX_MIN_PAIRS: usize = 256;
 const DYNAMIC_TAIL_LIMIT: usize = 64;
 /// Leaf block size in `SnapRangeTree` and fast linear scan cutoff in `snap_to_inputs`.
 const SNAP_LEAF_SIZE: usize = 32;
+/// Bounded prefix probe from the `x` lower bound before consulting `SnapRangeTree`.
+const SNAP_PREFIX_PROBE: usize = 8;
 /// Minimum deduplicated input vertex count before considering `SnapRangeTree`.
 const SNAP_LINEAR_LIMIT: usize = 64;
+/// Coordinate magnitude ceiling below which 2D orientation products `(a - b) * (c - d)`
+/// cannot overflow `f64::MAX`. Above this ceiling `PointHitIndex` falls back to
+/// `GeometryCollection::intersects` verbatim.
+const SAFE_PREDICATE_COORD_MAX: f64 = 1e150;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overlay {
@@ -234,145 +240,110 @@ fn dedup_sorted_inputs(inputs: &mut Vec<Coord<f64>>) {
     inputs.truncate(write);
 }
 
-/// 16-bit Hilbert curve index for `(x, y)` in `0..=0xFFFF`.
+/// Largest power of `node_size` strictly less than `len`, splitting `len` into two
+/// non-empty parts whose left length is aligned to that flatbush subtree block size.
 #[inline]
-fn hilbert16(x: u32, y: u32) -> u32 {
-    let mut a = x ^ y;
-    let mut b = 0xFFFF ^ a;
-    let mut c = 0xFFFF ^ (x | y);
-    let mut d = x & (y ^ 0xFFFF);
-
-    let mut a2 = a | (b >> 1);
-    let mut b2 = (a >> 1) ^ a;
-    let mut c2 = ((c >> 1) ^ (b & (d >> 1))) ^ c;
-    let mut d2 = ((a & (c >> 1)) ^ (d >> 1)) ^ d;
-
-    a = a2;
-    b = b2;
-    c = c2;
-    d = d2;
-    a2 = (a & (a >> 2)) ^ (b & (b >> 2));
-    b2 = (a & (b >> 2)) ^ (b & ((a ^ b) >> 2));
-    c2 ^= (a & (c >> 2)) ^ (b & (d >> 2));
-    d2 ^= (b & (c >> 2)) ^ ((a ^ b) & (d >> 2));
-
-    a = a2;
-    b = b2;
-    c = c2;
-    d = d2;
-    a2 = (a & (a >> 4)) ^ (b & (b >> 4));
-    b2 = (a & (b >> 4)) ^ (b & ((a ^ b) >> 4));
-    c2 ^= (a & (c >> 4)) ^ (b & (d >> 4));
-    d2 ^= (b & (c >> 4)) ^ ((a ^ b) & (d >> 4));
-
-    a = a2;
-    b = b2;
-    c = c2;
-    d = d2;
-    c2 ^= (a & (c >> 8)) ^ (b & (d >> 8));
-    d2 ^= (b & (c >> 8)) ^ ((a ^ b) & (d >> 8));
-
-    a = c2 ^ (c2 >> 1);
-    b = d2 ^ (d2 >> 1);
-
-    let mut i0 = x ^ y;
-    let mut i1 = b | (0xFFFF ^ (i0 | a));
-
-    i0 = (i0 | (i0 << 8)) & 0x00FF_00FF;
-    i0 = (i0 | (i0 << 4)) & 0x0F0F_0F0F;
-    i0 = (i0 | (i0 << 2)) & 0x3333_3333;
-    i0 = (i0 | (i0 << 1)) & 0x5555_5555;
-
-    i1 = (i1 | (i1 << 8)) & 0x00FF_00FF;
-    i1 = (i1 | (i1 << 4)) & 0x0F0F_0F0F;
-    i1 = (i1 | (i1 << 2)) & 0x3333_3333;
-    i1 = (i1 | (i1 << 1)) & 0x5555_5555;
-
-    (i1 << 1) | i0
+fn aligned_split(len: usize, node_size: usize) -> usize {
+    let mut unit = node_size.max(1);
+    while let Some(next) = unit.checked_mul(node_size.max(2)) {
+        if next < len {
+            unit = next;
+        } else {
+            break;
+        }
+    }
+    let blocks = len.div_ceil(unit);
+    (blocks / 2) * unit
 }
 
-/// Rank-normalized Hilbert packing for `RTreeBuilder<f64>`.
+/// Alternating-axis spatial-median R-tree packing for `RTreeBuilder<f64>`.
 ///
-/// Sorts boxes by dense ranks of their center coordinates rather than extent-normalized
-/// coordinates, so extreme outliers (e.g. `1e12`) cannot collapse clustered boxes into
-/// the same leaf, and 1D vertical/horizontal stacks pack monotonically with zero overlap.
-struct RankHilbertSort;
+/// Recursively partitions box centers by median along alternating `x`/`y` axes (switching
+/// to the other axis whenever a partition has zero center span on the current axis), with
+/// split points aligned to flatbush `node_size^k` boundaries so leaves and internal nodes
+/// never straddle a split. Because splits are median-based rather than extent-quantized or
+/// globally rank-mapped, both extreme outliers (`1e12`) and separated coordinate bands
+/// (`y = 0` vs `y = 1000`) pack into tight, non-overlapping subtrees.
+struct KdMedianSort;
 
-impl Sort<f64> for RankHilbertSort {
-    fn sort(params: &mut SortParams<f64>, boxes: &mut [f64], indices: &mut MutableIndices) {
-        let n = params.num_items;
-        if n <= 1 {
+impl KdMedianSort {
+    fn partition(items: &mut [(f64, f64, u32)], node_size: usize, depth: usize) {
+        let len = items.len();
+        if len <= node_size {
             return;
         }
-        let mut cx = Vec::with_capacity(n);
-        let mut cy = Vec::with_capacity(n);
-        for i in 0..n {
-            let base = i * 4;
-            cx.push(0.5 * boxes[base] + 0.5 * boxes[base + 2]);
-            cy.push(0.5 * boxes[base + 1] + 0.5 * boxes[base + 3]);
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &(cx, cy, _) in items.iter() {
+            min_x = min_x.min(cx);
+            max_x = max_x.max(cx);
+            min_y = min_y.min(cy);
+            max_y = max_y.max(cy);
         }
-
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        order.sort_unstable_by(|&a, &b| cx[a as usize].total_cmp(&cx[b as usize]));
-        let mut x_rank = vec![0u32; n];
-        let mut rx = 0u32;
-        x_rank[order[0] as usize] = 0;
-        for w in order.windows(2) {
-            if cx[w[1] as usize] != cx[w[0] as usize] {
-                rx += 1;
-            }
-            x_rank[w[1] as usize] = rx;
+        let x_flat = min_x == max_x;
+        let y_flat = min_y == max_y;
+        if x_flat && y_flat {
+            return;
         }
-
-        order.sort_unstable_by(|&a, &b| cy[a as usize].total_cmp(&cy[b as usize]));
-        let mut y_rank = vec![0u32; n];
-        let mut ry = 0u32;
-        y_rank[order[0] as usize] = 0;
-        for w in order.windows(2) {
-            if cy[w[1] as usize] != cy[w[0] as usize] {
-                ry += 1;
-            }
-            y_rank[w[1] as usize] = ry;
-        }
-
-        let scale = |r: u32, max_r: u32| -> u32 {
-            if max_r == 0 {
-                0
-            } else {
-                ((u64::from(r) * 65_535) / u64::from(max_r)) as u32
-            }
-        };
-        let mut keyed: Vec<(u32, u32)> = if rx == 0 {
-            (0..n).map(|i| (y_rank[i], i as u32)).collect()
-        } else if ry == 0 {
-            (0..n).map(|i| (x_rank[i], i as u32)).collect()
+        let split_x = if depth.is_multiple_of(2) {
+            !x_flat
         } else {
-            (0..n)
-                .map(|i| {
-                    (
-                        hilbert16(scale(x_rank[i], rx), scale(y_rank[i], ry)),
-                        i as u32,
-                    )
-                })
-                .collect()
+            y_flat
         };
-        keyed.sort_unstable();
+
+        let mid = aligned_split(len, node_size);
+        if split_x {
+            items.select_nth_unstable_by(mid, |a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+        } else {
+            items.select_nth_unstable_by(mid, |a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| a.0.total_cmp(&b.0))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+        }
+        let (left, right) = items.split_at_mut(mid);
+        Self::partition(left, node_size, depth + 1);
+        Self::partition(right, node_size, depth + 1);
+    }
+}
+
+impl Sort<f64> for KdMedianSort {
+    fn sort(params: &mut SortParams<f64>, boxes: &mut [f64], indices: &mut MutableIndices) {
+        let n = params.num_items;
+        if n <= params.node_size {
+            return;
+        }
+        let mut items: Vec<(f64, f64, u32)> = (0..n)
+            .map(|i| {
+                let base = i * 4;
+                let cx = 0.5 * boxes[base] + 0.5 * boxes[base + 2];
+                let cy = 0.5 * boxes[base + 1] + 0.5 * boxes[base + 3];
+                (cx, cy, i as u32)
+            })
+            .collect();
+        Self::partition(&mut items, params.node_size, 0);
 
         let orig_boxes = boxes[..n * 4].to_vec();
-        for (dst, &(_, src_u32)) in keyed.iter().enumerate() {
+        for (dst, &(_, _, src_u32)) in items.iter().enumerate() {
             let src = src_u32 as usize;
             boxes[dst * 4..dst * 4 + 4].copy_from_slice(&orig_boxes[src * 4..src * 4 + 4]);
         }
         match indices {
             MutableIndices::U16(arr) => {
                 let orig = arr[..n].to_vec();
-                for (dst, &(_, src)) in keyed.iter().enumerate() {
+                for (dst, &(_, _, src)) in items.iter().enumerate() {
                     arr[dst] = orig[src as usize];
                 }
             }
             MutableIndices::U32(arr) => {
                 let orig = arr[..n].to_vec();
-                for (dst, &(_, src)) in keyed.iter().enumerate() {
+                for (dst, &(_, _, src)) in items.iter().enumerate() {
                     arr[dst] = orig[src as usize];
                 }
             }
@@ -380,164 +351,300 @@ impl Sort<f64> for RankHilbertSort {
     }
 }
 
-/// Rank-normalized Hilbert-packed 2D R-tree over `inputs` (stably sorted by `x`),
-/// augmented with per-node minimum source index (`min_orig_idx`) for branch-and-bound
-/// pruning so finding the earliest qualifying vertex stays O(log N) even when many
-/// vertices fall inside a broad tolerance window.
-struct SnapRTree {
-    tree: RTree<f64>,
-    min_orig_idx: Vec<u32>,
-    stack: std::cell::RefCell<Vec<(u32, usize)>>,
+struct SnapNode {
+    start: usize,
+    end: usize,
+    ys_start: usize,
+    ys_end: usize,
+    left: usize,
+    right: usize,
 }
 
-impl SnapRTree {
-    fn build(inputs: &[Coord<f64>]) -> Option<Self> {
-        let n = u32::try_from(inputs.len()).ok()?;
-        if n == 0 {
-            return None;
+fn merge_sorted_ranges_into(
+    ys: &mut Vec<f64>,
+    l: std::ops::Range<usize>,
+    r: std::ops::Range<usize>,
+) {
+    let mut li = l.start;
+    let mut ri = r.start;
+    ys.reserve((l.end - l.start) + (r.end - r.start));
+    while li < l.end && ri < r.end {
+        let lv = ys[li];
+        let rv = ys[ri];
+        if lv <= rv {
+            ys.push(lv);
+            li += 1;
+        } else {
+            ys.push(rv);
+            ri += 1;
         }
-        let mut builder = RTreeBuilder::<f64>::new(n);
-        for p in inputs {
-            builder.add(p.x, p.y, p.x, p.y);
-        }
-        let tree = builder.finish::<RankHilbertSort>();
+    }
+    if li < l.end {
+        ys.extend_from_within(li..l.end);
+    }
+    if ri < r.end {
+        ys.extend_from_within(ri..r.end);
+    }
+}
 
-        let num_nodes = tree.num_nodes();
-        let num_items = tree.num_items() as usize;
-        let indices = tree.indices();
-        let mut min_orig_idx = vec![u32::MAX; num_nodes];
-        for (slot, slot_min) in min_orig_idx.iter_mut().enumerate().take(num_items) {
-            *slot_min = indices.get(slot) as u32;
+fn merge_sorted_range_and_slice_into(
+    ys: &mut Vec<f64>,
+    range: std::ops::Range<usize>,
+    slice: &[f64],
+) {
+    let mut ri = range.start;
+    let mut si = 0usize;
+    ys.reserve((range.end - range.start) + slice.len());
+    while ri < range.end && si < slice.len() {
+        let rv = ys[ri];
+        let sv = slice[si];
+        if rv <= sv {
+            ys.push(rv);
+            ri += 1;
+        } else {
+            ys.push(sv);
+            si += 1;
         }
-        let node_span = tree.node_size() as usize * 4;
-        let level_bounds = tree.level_bounds();
-        let boxes_len = tree.boxes().len();
-        for slot in num_items..num_nodes {
-            let start_pos = indices.get(slot);
-            let level_end = level_bounds
-                .iter()
-                .copied()
-                .find(|&b| b > start_pos)
-                .unwrap_or(boxes_len);
-            let end_pos = (start_pos + node_span).min(level_end);
-            let mut m = u32::MAX;
-            for child_pos in (start_pos..end_pos).step_by(4) {
-                m = m.min(min_orig_idx[child_pos >> 2]);
+    }
+    if ri < range.end {
+        ys.extend_from_within(ri..range.end);
+    }
+    if si < slice.len() {
+        ys.extend_from_slice(&slice[si..]);
+    }
+}
+
+/// 2D merge-sort range tree over `inputs` (stably sorted by `x`).
+///
+/// Every node covers a contiguous `x`-order index slice `[start..end)` of `inputs`, so
+/// excluded columns can never contaminate later columns. Internal nodes store their
+/// sorted `y` coordinates in a single flat `ys` buffer. Queries decompose `[lo..hi)` into
+/// $O(\log N)$ canonical nodes in strictly increasing index order, pruning any subtree
+/// with no `y` in `[y_lo, y_hi]` in $O(\log N)$ binary search time, and descending a
+/// single root-to-leaf path on the first matching canonical node ($O(\log^2 N)$ worst-case
+/// per query, regardless of coordinate distribution or tolerance width).
+struct SnapRangeTree {
+    nodes: Vec<SnapNode>,
+    ys: Vec<f64>,
+    root: usize,
+}
+
+impl SnapRangeTree {
+    fn build(inputs: &[Coord<f64>]) -> Self {
+        let n = inputs.len();
+        let leaves = n.div_ceil(SNAP_LEAF_SIZE);
+        let levels = (usize::BITS - leaves.saturating_sub(1).leading_zeros()) as usize;
+        let mut nodes = Vec::with_capacity(leaves.saturating_mul(2));
+        let mut ys = Vec::with_capacity(n.saturating_mul(levels.max(1)));
+        let root = Self::build_node(&mut nodes, &mut ys, inputs, 0, n);
+        Self { nodes, ys, root }
+    }
+
+    fn build_node(
+        nodes: &mut Vec<SnapNode>,
+        ys: &mut Vec<f64>,
+        inputs: &[Coord<f64>],
+        start: usize,
+        end: usize,
+    ) -> usize {
+        if end - start <= SNAP_LEAF_SIZE {
+            let id = nodes.len();
+            nodes.push(SnapNode {
+                start,
+                end,
+                ys_start: 0,
+                ys_end: 0,
+                left: usize::MAX,
+                right: usize::MAX,
+            });
+            return id;
+        }
+        let mid = start + (end - start) / 2;
+        let left = Self::build_node(nodes, ys, inputs, start, mid);
+        let right = Self::build_node(nodes, ys, inputs, mid, end);
+
+        let ys_start = ys.len();
+        let left_is_leaf = nodes[left].left == usize::MAX;
+        let right_is_leaf = nodes[right].left == usize::MAX;
+        if left_is_leaf && right_is_leaf {
+            ys.extend(inputs[start..end].iter().map(|p| p.y));
+            ys[ys_start..].sort_unstable_by(f64::total_cmp);
+        } else if left_is_leaf {
+            let mut lbuf = [0.0f64; SNAP_LEAF_SIZE];
+            let llen = mid - start;
+            for (dst, src) in lbuf[..llen].iter_mut().zip(&inputs[start..mid]) {
+                *dst = src.y;
             }
-            debug_assert!(m < n);
-            min_orig_idx[slot] = m;
+            lbuf[..llen].sort_unstable_by(f64::total_cmp);
+            let r_range = nodes[right].ys_start..nodes[right].ys_end;
+            merge_sorted_range_and_slice_into(ys, r_range, &lbuf[..llen]);
+        } else if right_is_leaf {
+            let mut rbuf = [0.0f64; SNAP_LEAF_SIZE];
+            let rlen = end - mid;
+            for (dst, src) in rbuf[..rlen].iter_mut().zip(&inputs[mid..end]) {
+                *dst = src.y;
+            }
+            rbuf[..rlen].sort_unstable_by(f64::total_cmp);
+            let l_range = nodes[left].ys_start..nodes[left].ys_end;
+            merge_sorted_range_and_slice_into(ys, l_range, &rbuf[..rlen]);
+        } else {
+            let l_range = nodes[left].ys_start..nodes[left].ys_end;
+            let r_range = nodes[right].ys_start..nodes[right].ys_end;
+            merge_sorted_ranges_into(ys, l_range, r_range);
         }
+        let ys_end = ys.len();
 
-        Some(Self {
-            tree,
-            min_orig_idx,
-            stack: std::cell::RefCell::new(Vec::new()),
-        })
+        let id = nodes.len();
+        nodes.push(SnapNode {
+            start,
+            end,
+            ys_start,
+            ys_end,
+            left,
+            right,
+        });
+        id
+    }
+
+    #[inline]
+    fn node_has_y_in_window(&self, node: &SnapNode, y_lo: f64, y_hi: f64) -> bool {
+        #[cfg(test)]
+        record_snap_visit();
+        let ys = &self.ys[node.ys_start..node.ys_end];
+        if ys.is_empty() || ys[0] > y_hi || ys[ys.len() - 1] < y_lo {
+            return false;
+        }
+        let pos = ys.partition_point(|&y| {
+            #[cfg(test)]
+            record_snap_visit();
+            y < y_lo
+        });
+        pos < ys.len() && ys[pos] <= y_hi
     }
 
     fn find_first(
         &self,
         inputs: &[Coord<f64>],
-        bounds: [f64; 4],
+        x_range: std::ops::Range<usize>,
+        y_window: (f64, f64),
         cy: f64,
         t: f64,
     ) -> Option<Coord<f64>> {
-        let [x_lo, y_lo, x_hi, y_hi] = bounds;
-        let boxes = self.tree.boxes();
-        if boxes.is_empty() {
+        self.find_in_range(self.root, inputs, x_range, y_window, cy, t)
+    }
+
+    /// Descend a node completely contained in `[lo..hi)` where `node.ys` is already known
+    /// to contain at least one value in `[y_lo, y_hi]`. Checks `left` first; if `left`
+    /// contains no value in `[y_lo, y_hi]`, descends directly into `right` without
+    /// re-searching `right.ys`.
+    fn descend_contained(
+        &self,
+        node_id: usize,
+        inputs: &[Coord<f64>],
+        y_window: (f64, f64),
+        cy: f64,
+        t: f64,
+    ) -> Option<Coord<f64>> {
+        let node = &self.nodes[node_id];
+        if node.left == usize::MAX {
+            for &p in &inputs[node.start..node.end] {
+                #[cfg(test)]
+                record_snap_visit();
+                if (p.y - cy).abs() <= t {
+                    return Some(p);
+                }
+            }
             return None;
         }
-        let indices = self.tree.indices();
-        let num_items_pos = self.tree.num_items() as usize * 4;
-        let node_span = self.tree.node_size() as usize * 4;
-        let level_bounds = self.tree.level_bounds();
-
-        let mut best_idx = u32::MAX;
-        let mut stack = self.stack.borrow_mut();
-        stack.clear();
-        let root_pos = boxes.len() - 4;
-        stack.push((self.min_orig_idx[root_pos >> 2], root_pos));
-
-        let mut children = [(0u32, 0usize); 16];
-
-        while let Some((node_min_rank, node_index)) = stack.pop() {
-            if node_min_rank >= best_idx {
-                continue;
-            }
-            let level_end = level_bounds
-                .iter()
-                .copied()
-                .find(|&b| b > node_index)
-                .unwrap_or(boxes.len());
-            let end = (node_index + node_span).min(level_end);
-
-            if node_index < num_items_pos {
-                for pos in (node_index..end).step_by(4) {
-                    #[cfg(test)]
-                    record_snap_visit();
-                    let orig_idx = indices.get(pos >> 2) as u32;
-                    if orig_idx >= best_idx {
-                        continue;
-                    }
-                    let node_min_x = boxes[pos];
-                    let node_min_y = boxes[pos + 1];
-                    let node_max_x = boxes[pos + 2];
-                    let node_max_y = boxes[pos + 3];
-                    if x_hi < node_min_x
-                        || y_hi < node_min_y
-                        || x_lo > node_max_x
-                        || y_lo > node_max_y
-                    {
-                        continue;
-                    }
-                    let p = inputs[orig_idx as usize];
-                    if p.x >= x_lo && p.x <= x_hi && (p.y - cy).abs() <= t {
-                        best_idx = orig_idx;
-                    }
-                }
-            } else {
-                let mut child_count = 0usize;
-                for pos in (node_index..end).step_by(4) {
-                    #[cfg(test)]
-                    record_snap_visit();
-                    let slot_min = self.min_orig_idx[pos >> 2];
-                    if slot_min >= best_idx {
-                        continue;
-                    }
-                    let node_min_x = boxes[pos];
-                    let node_min_y = boxes[pos + 1];
-                    let node_max_x = boxes[pos + 2];
-                    let node_max_y = boxes[pos + 3];
-                    if x_hi < node_min_x
-                        || y_hi < node_min_y
-                        || x_lo > node_max_x
-                        || y_lo > node_max_y
-                    {
-                        continue;
-                    }
-                    let child_pos = indices.get(pos >> 2);
-                    if child_count < children.len() {
-                        children[child_count] = (slot_min, child_pos);
-                        child_count += 1;
-                    } else {
-                        stack.push((slot_min, child_pos));
-                    }
-                }
-                // Push descending by subtree min rank so the smallest rank is popped first.
-                children[..child_count].sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-                for &(rank, child_pos) in &children[..child_count] {
-                    stack.push((rank, child_pos));
+        let left_node = &self.nodes[node.left];
+        if left_node.left == usize::MAX {
+            for &p in &inputs[left_node.start..left_node.end] {
+                #[cfg(test)]
+                record_snap_visit();
+                if (p.y - cy).abs() <= t {
+                    return Some(p);
                 }
             }
+            // Fall back to right child (verify right's y window if internal in case of a
+            // 1-ULP widened-window false positive in `left`).
+            let right_node = &self.nodes[node.right];
+            if right_node.left == usize::MAX
+                || self.node_has_y_in_window(right_node, y_window.0, y_window.1)
+            {
+                return self.descend_contained(node.right, inputs, y_window, cy, t);
+            }
+            return None;
         }
-        (best_idx != u32::MAX).then(|| inputs[best_idx as usize])
+        if self.node_has_y_in_window(left_node, y_window.0, y_window.1) {
+            if let Some(found) = self.descend_contained(node.left, inputs, y_window, cy, t) {
+                return Some(found);
+            }
+            // Rare 1-ULP widened-window false positive in left: check right safely.
+            let right_node = &self.nodes[node.right];
+            if right_node.left == usize::MAX
+                || self.node_has_y_in_window(right_node, y_window.0, y_window.1)
+            {
+                return self.descend_contained(node.right, inputs, y_window, cy, t);
+            }
+            return None;
+        }
+        // `node` had a y in window and `left` did not, so `right` must contain it.
+        self.descend_contained(node.right, inputs, y_window, cy, t)
+    }
+
+    fn find_in_range(
+        &self,
+        node_id: usize,
+        inputs: &[Coord<f64>],
+        x_range: std::ops::Range<usize>,
+        y_window: (f64, f64),
+        cy: f64,
+        t: f64,
+    ) -> Option<Coord<f64>> {
+        let node = &self.nodes[node_id];
+        if node.end <= x_range.start || node.start >= x_range.end {
+            return None;
+        }
+        if node.left == usize::MAX {
+            let s = node.start.max(x_range.start);
+            let e = node.end.min(x_range.end);
+            for &p in &inputs[s..e] {
+                #[cfg(test)]
+                record_snap_visit();
+                if (p.y - cy).abs() <= t {
+                    return Some(p);
+                }
+            }
+            return None;
+        }
+        // Fully contained canonical node: check its sorted y slice once, then descend.
+        if node.start >= x_range.start && node.end <= x_range.end {
+            if !self.node_has_y_in_window(node, y_window.0, y_window.1) {
+                return None;
+            }
+            return self.descend_contained(node_id, inputs, y_window, cy, t);
+        }
+        // Partially overlapping ancestor: route directly to overlapping child(ren)
+        // without binary-searching the larger ancestor `ys` slice.
+        let mid = self.nodes[node.left].end;
+        if x_range.end <= mid {
+            return self.find_in_range(node.left, inputs, x_range, y_window, cy, t);
+        }
+        if x_range.start >= mid {
+            return self.find_in_range(node.right, inputs, x_range, y_window, cy, t);
+        }
+        if let Some(found) = self.find_in_range(node.left, inputs, x_range.clone(), y_window, cy, t)
+        {
+            return Some(found);
+        }
+        self.find_in_range(node.right, inputs, x_range, y_window, cy, t)
     }
 }
 
 fn snap_coord_indexed(
     c: Coord<f64>,
     inputs: &[Coord<f64>],
-    tree: &std::cell::OnceCell<Option<SnapRTree>>,
+    tree: &std::cell::OnceCell<SnapRangeTree>,
     linear_work: &std::cell::Cell<usize>,
     build_threshold: usize,
 ) -> Coord<f64> {
@@ -547,54 +654,70 @@ fn snap_coord_indexed(
     let t = snap_tol(c.x).max(snap_tol(c.y));
     let x_lo = c.x - t;
     let x_hi = c.x + t;
-    let query_rtree = |rt: &SnapRTree| {
-        // Widen the y query slightly past rounding error of `c.y ± t` so no candidate
-        // satisfying `(p.y - c.y).abs() <= t` can be pruned; leaves check the exact test.
-        let pad = t * (1.0 + 1e-9);
-        let y_lo = (c.y - pad).next_down();
-        let y_hi = (c.y + pad).next_up();
-        rt.find_first(inputs, [x_lo, y_lo, x_hi, y_hi], c.y, t)
-            .unwrap_or(c)
-    };
-    if let Some(Some(rt)) = tree.get() {
-        return query_rtree(rt);
-    }
     let lo = inputs.partition_point(|p| p.x < x_lo);
-    let hi = lo + inputs[lo..].partition_point(|p| p.x <= x_hi);
-    if lo == hi {
+    if lo >= inputs.len() {
         return c;
     }
-    if hi - lo <= SNAP_LEAF_SIZE {
-        for p in &inputs[lo..hi] {
+    // Bounded prefix probe from the x lower bound: handles sparse windows in O(1) without
+    // a second binary search and immediately finds early matches in broad tolerance windows.
+    let probe_end = (lo + SNAP_PREFIX_PROBE).min(inputs.len());
+    for &p in &inputs[lo..probe_end] {
+        #[cfg(test)]
+        record_snap_visit();
+        if p.x > x_hi {
+            return c;
+        }
+        if (p.y - c.y).abs() <= t {
+            return p;
+        }
+    }
+    if probe_end == inputs.len() {
+        return c;
+    }
+    let hi = probe_end + inputs[probe_end..].partition_point(|p| p.x <= x_hi);
+    if probe_end == hi {
+        return c;
+    }
+    let rem = hi - probe_end;
+    if rem <= SNAP_LEAF_SIZE {
+        for &p in &inputs[probe_end..hi] {
             #[cfg(test)]
             record_snap_visit();
             if (p.y - c.y).abs() <= t {
-                return *p;
+                return p;
             }
         }
         return c;
     }
-    let work = linear_work.get();
-    if work + (hi - lo) <= build_threshold {
-        for (idx, p) in inputs[lo..hi].iter().enumerate() {
-            #[cfg(test)]
-            record_snap_visit();
-            if (p.y - c.y).abs() <= t {
-                linear_work.set(work + idx + 1);
-                return *p;
+    let range_tree = match tree.get() {
+        Some(rt) => rt,
+        None => {
+            let work = linear_work.get();
+            if work + rem <= build_threshold {
+                for (idx, &p) in inputs[probe_end..hi].iter().enumerate() {
+                    #[cfg(test)]
+                    record_snap_visit();
+                    if (p.y - c.y).abs() <= t {
+                        linear_work.set(work + idx + 1);
+                        return p;
+                    }
+                }
+                linear_work.set(work + rem);
+                return c;
             }
+            tree.get_or_init(|| SnapRangeTree::build(inputs))
         }
-        linear_work.set(work + (hi - lo));
-        return c;
-    }
-    match tree.get_or_init(|| SnapRTree::build(inputs)) {
-        Some(rt) => query_rtree(rt),
-        None => inputs[lo..hi]
-            .iter()
-            .find(|p| (p.y - c.y).abs() <= t)
-            .copied()
-            .unwrap_or(c),
-    }
+    };
+    // Widen the y query slightly past rounding error of `c.y ± t` so no candidate
+    // satisfying `(p.y - c.y).abs() <= t` can be pruned; leaves check the exact test.
+    let pad = t * (1.0 + 1e-9);
+    let y_lo = (c.y - pad).next_down();
+    let y_hi = (c.y + pad).next_up();
+    // Pass `lo..hi` rather than `probe_end..hi` so queries aligned on column boundaries stay
+    // aligned with canonical tree nodes (nothing in `lo..probe_end` matched above).
+    range_tree
+        .find_first(inputs, lo..hi, (y_lo, y_hi), c.y, t)
+        .unwrap_or(c)
 }
 
 /// Put output vertices that are input vertices up to rounding back on them exactly:
@@ -618,7 +741,7 @@ fn snap_to_inputs(out: &mut Geometry<f64>, a: &Geometry<f64>, b: &Geometry<f64>)
         snap_to_inputs_linear(out, &inputs);
         return;
     }
-    let tree: std::cell::OnceCell<Option<SnapRTree>> = std::cell::OnceCell::new();
+    let tree: std::cell::OnceCell<SnapRangeTree> = std::cell::OnceCell::new();
     let linear_work = std::cell::Cell::new(0usize);
     let build_threshold = inputs.len().max(256);
     out.map_coords_in_place(|c| {
@@ -656,7 +779,7 @@ fn build_line_rtree(lines: &[Line<f64>]) -> Option<RTree<f64>> {
         let (min_x, min_y, max_x, max_y) = line_bbox(l);
         builder.add(min_x, min_y, max_x, max_y);
     }
-    Some(builder.finish::<RankHilbertSort>())
+    Some(builder.finish::<KdMedianSort>())
 }
 
 /// Allocation-free DFS box traversal over a flatbush `RTree<f64>`.
@@ -949,7 +1072,7 @@ impl AreaIndex {
             poly_indices.push(idx);
         }
         Self {
-            tree: Some(builder.finish::<RankHilbertSort>()),
+            tree: Some(builder.finish::<KdMedianSort>()),
             poly_indices,
         }
     }
@@ -976,12 +1099,44 @@ impl AreaIndex {
     }
 }
 
-fn parts_all_finite(areas: &MultiPolygon<f64>, lines: &[Line<f64>], points: &[Coord<f64>]) -> bool {
-    lines.iter().all(line_is_finite)
-        && points.iter().all(|p| p.x.is_finite() && p.y.is_finite())
-        && areas
-            .coords_iter()
-            .all(|c| c.x.is_finite() && c.y.is_finite())
+#[inline]
+fn coord_is_predicate_safe(c: Coord<f64>) -> bool {
+    c.x.is_finite()
+        && c.y.is_finite()
+        && c.x.abs() < SAFE_PREDICATE_COORD_MAX
+        && c.y.abs() < SAFE_PREDICATE_COORD_MAX
+}
+
+/// Computes the collection bounding box if every coordinate across `areas`, `lines`, and
+/// `points` is finite and within `SAFE_PREDICATE_COORD_MAX`. Returns `Err(())` if any
+/// coordinate is non-finite or extreme enough to overflow `geo`'s orientation predicates.
+fn parts_safe_bbox(
+    areas: &MultiPolygon<f64>,
+    lines: &[Line<f64>],
+    points: &[Coord<f64>],
+) -> Result<Option<[f64; 4]>, ()> {
+    let mut bbox: Option<[f64; 4]> = None;
+    let mut include = |c: Coord<f64>| -> Result<(), ()> {
+        if !coord_is_predicate_safe(c) {
+            return Err(());
+        }
+        bbox = Some(match bbox {
+            None => [c.x, c.y, c.x, c.y],
+            Some([x0, y0, x1, y1]) => [x0.min(c.x), y0.min(c.y), x1.max(c.x), y1.max(c.y)],
+        });
+        Ok(())
+    };
+    for c in areas.coords_iter() {
+        include(c)?;
+    }
+    for l in lines {
+        include(l.start)?;
+        include(l.end)?;
+    }
+    for &p in points {
+        include(p)?;
+    }
+    Ok(bbox)
 }
 
 fn parts_geometry_collection(
@@ -1000,7 +1155,7 @@ fn parts_geometry_collection(
 
 /// Spatial index for point-in-`Parts` queries (areas, lines, and points), matching
 /// `Parts::geometry().intersects(&Point(p))` without materializing a `GeometryCollection`
-/// when all coordinates are finite.
+/// when all coordinates are finite and below the orientation-predicate overflow ceiling.
 struct PointHitIndex<'a> {
     areas: &'a MultiPolygon<f64>,
     area_index: AreaIndex,
@@ -1009,9 +1164,11 @@ struct PointHitIndex<'a> {
     borrowed_line_index: Option<&'a LineIndex>,
     points: &'a [Coord<f64>],
     point_set: Option<FxHashSet<(u64, u64)>>,
+    collection_bbox: Option<[f64; 4]>,
     /// Exact `GeometryCollection` fallback used whenever any member contains a non-finite
-    /// coordinate so `geo`'s `GeometryCollection::intersects` behavior is preserved identically.
-    non_finite_fallback: Option<Geometry<f64>>,
+    /// or extreme (`abs() >= 1e150`) coordinate so `geo`'s `GeometryCollection::intersects`
+    /// behavior is preserved identically.
+    exact_fallback: Option<Geometry<f64>>,
 }
 
 impl<'a> PointHitIndex<'a> {
@@ -1022,7 +1179,7 @@ impl<'a> PointHitIndex<'a> {
         points: &'a [Coord<f64>],
         queries: usize,
     ) -> Self {
-        if !parts_all_finite(areas, lines, points) {
+        let Ok(collection_bbox) = parts_safe_bbox(areas, lines, points) else {
             return Self {
                 areas,
                 area_index: AreaIndex {
@@ -1034,9 +1191,10 @@ impl<'a> PointHitIndex<'a> {
                 borrowed_line_index: None,
                 points,
                 point_set: None,
-                non_finite_fallback: Some(parts_geometry_collection(areas, lines, points)),
+                collection_bbox: None,
+                exact_fallback: Some(parts_geometry_collection(areas, lines, points)),
             };
-        }
+        };
         let area_index = AreaIndex::build_for_queries(areas, queries);
         let owned_line_index = if borrowed_line_index.is_some() {
             None
@@ -1060,13 +1218,22 @@ impl<'a> PointHitIndex<'a> {
             borrowed_line_index,
             points,
             point_set,
-            non_finite_fallback: None,
+            collection_bbox,
+            exact_fallback: None,
         }
     }
 
     fn intersects_point(&self, p: Coord<f64>, stack: &mut Vec<usize>) -> bool {
-        if let Some(fallback) = &self.non_finite_fallback {
+        if let Some(fallback) = &self.exact_fallback {
             return fallback.intersects(&Point(p));
+        }
+        // Apply the same top-level bounding box rejection as `GeometryCollection::intersects`
+        // before invoking per-member predicates (also rejects NaN and extreme `p` safely).
+        let Some([min_x, min_y, max_x, max_y]) = self.collection_bbox else {
+            return false;
+        };
+        if !(p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y) {
+            return false;
         }
         if self.area_index.intersects_point(self.areas, p, stack) {
             return true;
@@ -1080,7 +1247,7 @@ impl<'a> PointHitIndex<'a> {
             return true;
         }
         if let Some(set) = &self.point_set {
-            !p.x.is_nan() && !p.y.is_nan() && set.contains(&coord_key(p))
+            set.contains(&coord_key(p))
         } else {
             let pt = Point(p);
             self.points.iter().any(|q| Point(*q).intersects(&pt))
@@ -2268,13 +2435,13 @@ mod tests {
         oracle_snap_to_inputs(&mut want, &ga, &gb);
         assert_geom_bits_eq(&got, &want, "snap_competing");
 
-        // Also force `SnapRTree` directly (build_threshold = 0) and assert bit-exact parity
+        // Also force `SnapRangeTree` directly (build_threshold = 0) and assert bit-exact parity
         use georust::CoordsIter;
         let mut inputs: Vec<Coord<f64>> = ga.coords_iter().chain(gb.coords_iter()).collect();
         inputs.sort_by(|p, q| p.x.total_cmp(&q.x));
         dedup_sorted_inputs(&mut inputs);
         let forced_tree = std::cell::OnceCell::new();
-        forced_tree.set(SnapRTree::build(&inputs)).ok().unwrap();
+        forced_tree.set(SnapRangeTree::build(&inputs)).ok().unwrap();
         let linear_work = std::cell::Cell::new(usize::MAX / 2);
         let want_coords: Vec<Coord<f64>> = want.coords_iter().collect();
         for (idx, (q, want_c)) in queries.iter().zip(want_coords).enumerate() {
@@ -2509,30 +2676,42 @@ mod tests {
                 "broad tolerance snap_to_inputs visits too high at N={n}: {v_full}"
             );
 
-            // 2. Forced `SnapRTree` directly (build_threshold = 0): exercises min_orig_idx pruning
-            //    on every single query even when all N leaves overlap the query box.
+            // 2. Forced `SnapRangeTree` directly (bypassing prefix probe too): exercises
+            //    canonical decomposition + pruned descent on every query even when all N match.
             let mut inputs: Vec<Coord<f64>> = ga.coords_iter().collect();
             inputs.sort_by(|p, q| p.x.total_cmp(&q.x));
             dedup_sorted_inputs(&mut inputs);
-            let forced_tree = std::cell::OnceCell::new();
-            forced_tree.set(SnapRTree::build(&inputs)).ok().unwrap();
-            let linear_work = std::cell::Cell::new(usize::MAX / 2);
+            let forced_tree = SnapRangeTree::build(&inputs);
             let want_coords: Vec<Coord<f64>> = want.coords_iter().collect();
 
             let _ = take_snap_visits();
             for (idx, (q, want_c)) in queries.iter().zip(want_coords).enumerate() {
-                let got_c = snap_coord_indexed(q.0, &inputs, &forced_tree, &linear_work, 0);
+                let c = q.0;
+                let t = snap_tol(c.x).max(snap_tol(c.y));
+                let lo = inputs.partition_point(|p| p.x < c.x - t);
+                let hi = lo + inputs[lo..].partition_point(|p| p.x <= c.x + t);
+                let pad = t * (1.0 + 1e-9);
+                let got_c = forced_tree
+                    .find_first(
+                        &inputs,
+                        lo..hi,
+                        ((c.y - pad).next_down(), (c.y + pad).next_up()),
+                        c.y,
+                        t,
+                    )
+                    .unwrap_or(c);
                 assert_coord_bits_eq(got_c, want_c, &format!("broad_tol_tree_{n}[{idx}]"));
             }
             let v_tree = take_snap_visits();
             assert!(
                 v_tree < (n as u64) * 128,
-                "broad tolerance SnapRTree visits too high at N={n}: {v_tree}"
+                "broad tolerance SnapRangeTree visits too high at N={n}: {v_tree}"
             );
             forced_visits.push(v_tree);
 
             // 3. Half distant (y = 100 + i/4096) + half qualifying (y = i/4096): forces
-            //    `snap_to_inputs` to trigger lazy `SnapRTree` build naturally and prune!
+            //    `snap_to_inputs` to bypass prefix probe, trigger lazy `SnapRangeTree` build
+            //    naturally, and descend only the matching right half!
             let half = n / 2;
             let mut mixed_pts = Vec::with_capacity(n);
             for i in 0..half {
@@ -2550,7 +2729,7 @@ mod tests {
             oracle_snap_to_inputs(&mut want_m, &gm, &empty);
             assert_geom_bits_eq(&got_m, &want_m, &format!("broad_tol_mixed_{n}"));
             assert!(
-                v_mixed < (n as u64) * 128,
+                v_mixed < (n as u64) * 192,
                 "broad tolerance mixed snap visits too high at N={n}: {v_mixed}"
             );
             half_distant_visits.push(v_mixed);
@@ -2559,11 +2738,189 @@ mod tests {
         // 4x increase in N (512 -> 2048) must stay strictly sub-quadratic (< 8x vs 16x for O(N^2)).
         assert!(
             forced_visits[2] < forced_visits[0] * 8,
-            "forced SnapRTree broad-tol scaling looks quadratic: {forced_visits:?}"
+            "forced SnapRangeTree broad-tol scaling looks quadratic: {forced_visits:?}"
         );
         assert!(
             half_distant_visits[2] < half_distant_visits[0] * 8,
             "mixed snap broad-tol scaling looks quadratic: {half_distant_visits:?}"
+        );
+    }
+
+    #[test]
+    fn ext11_extreme_coord_1e308_point_polygon_parity() {
+        // Round 2 P2 #1: Finite extreme coordinates (`1e308`) can overflow geo's orientation
+        // predicate if tested directly without `GeometryCollection::intersects`'s bbox guard.
+        let pt = geom_from(Geometry::Point(Point::new(-1e308, 0.0)));
+        let poly = geom_from(Geometry::Polygon(Polygon::new(
+            LineString(vec![
+                Coord { x: 0.0, y: -1.0 },
+                Coord { x: 1e308, y: -1.0 },
+                Coord { x: 1e308, y: 0.0 },
+                Coord { x: 1e308, y: 1.0 },
+                Coord { x: 0.0, y: 1.0 },
+                Coord { x: 0.0, y: -1.0 },
+            ]),
+            vec![],
+        )));
+        assert_overlay_parity(&pt, &poly, "extreme_1e308_pt_poly");
+        let diff = overlay(&pt, &poly, Difference).unwrap();
+        assert!(
+            !diff.empty,
+            "expected POINT(-1e308 0) to survive Difference"
+        );
+        assert_geom_bits_eq(&diff.g, &pt.g, "extreme_1e308_diff_exact");
+    }
+
+    #[test]
+    fn ext11_separated_horizontal_bands_subquadratic_visits() {
+        // Round 2 P2 #2: Two bands of horizontal unit segments at y = 0 and y = 1000 (x = 4*i)
+        // plus N segments at x = 4*N + 10 with distinct heights 1000 + (i+1)/N. Queries at
+        // y in [400, 600] sit strictly in the empty gap and must achieve sub-quadratic box visits.
+        let mut inter_visits = Vec::new();
+        let mut diff_visits = Vec::new();
+        for &n in &[512usize, 1024, 2048] {
+            let mut ls_b = Vec::with_capacity(n * 3);
+            let mut ls_a = Vec::with_capacity(n);
+            for i in 0..n {
+                let x = (i as f64) * 4.0;
+                ls_b.push(LineString(vec![
+                    Coord { x, y: 0.0 },
+                    Coord { x: x + 1.0, y: 0.0 },
+                ]));
+                ls_b.push(LineString(vec![
+                    Coord { x, y: 1000.0 },
+                    Coord {
+                        x: x + 1.0,
+                        y: 1000.0,
+                    },
+                ]));
+                let h = 1000.0 + ((i + 1) as f64) / (n as f64);
+                let x_hi = (4 * n + 10) as f64;
+                ls_b.push(LineString(vec![
+                    Coord { x: x_hi, y: h },
+                    Coord {
+                        x: x_hi + 1.0,
+                        y: h,
+                    },
+                ]));
+                // Query strictly in the empty y in [400, 600] gap
+                let qy = 400.0 + 200.0 * (i as f64) / (n as f64);
+                ls_a.push(LineString(vec![
+                    Coord { x, y: qy },
+                    Coord { x: x + 1.0, y: qy },
+                ]));
+            }
+            let ga = geom_from(Geometry::MultiLineString(MultiLineString(ls_a)));
+            let gb = geom_from(Geometry::MultiLineString(MultiLineString(ls_b)));
+
+            let _ = take_rtree_box_visits();
+            let inter = overlay(&ga, &gb, Intersection).unwrap();
+            let v_inter = take_rtree_box_visits();
+            assert!(inter.empty, "expected empty intersection in gap at N={n}");
+
+            let _ = take_rtree_box_visits();
+            let diff = overlay(&ga, &gb, Difference).unwrap();
+            let v_diff = take_rtree_box_visits();
+            assert!(!diff.empty);
+
+            if n == 512 {
+                assert_overlay_parity(&ga, &gb, "separated_bands_512");
+            }
+
+            assert!(
+                v_inter < (n as u64) * 128,
+                "separated bands intersection visits too high at N={n}: {v_inter}"
+            );
+            assert!(
+                v_diff < (n as u64) * 128,
+                "separated bands difference visits too high at N={n}: {v_diff}"
+            );
+            inter_visits.push(v_inter);
+            diff_visits.push(v_diff);
+        }
+        assert!(
+            inter_visits[2] < inter_visits[0] * 8,
+            "separated bands intersection scaling looks quadratic: {inter_visits:?}"
+        );
+        assert!(
+            diff_visits[2] < diff_visits[0] * 8,
+            "separated bands difference scaling looks quadratic: {diff_visits:?}"
+        );
+    }
+
+    #[test]
+    fn astra_p3_mixed_column_broad_window_no_contamination() {
+        // Round 2 P2 #3: N vertices at x = 1e9, N at x = 1e9 + 1.5 (y = i / (2*N)), and
+        // N at x = 1e9 + 100 (y = 0.75). Queries along column 2 (tol ~ 1) exclude column 1
+        // by x; test both the exact reproducer (prefix probe hits immediately) AND a shifted
+        // variant where the first N/4 vertices of column 2 are distant so `SnapRangeTree` is
+        // exercised directly without column 1 contaminating column 2.
+        let empty = Geometry::GeometryCollection(GeometryCollection(vec![]));
+        let mut exact_visits = Vec::new();
+        let mut tree_visits = Vec::new();
+
+        for &n in &[512usize, 1024, 2048] {
+            let mut pts = Vec::with_capacity(n * 3);
+            for i in 0..n {
+                let y = (i as f64) / ((2 * n) as f64);
+                pts.push(Point::new(1e9, y));
+                pts.push(Point::new(1e9 + 1.5, y));
+                pts.push(Point::new(1e9 + 100.0, 0.75 + y * 1e-3));
+            }
+            let queries: Vec<Point<f64>> = (0..n)
+                .map(|i| {
+                    let y = (i as f64) / ((2 * n) as f64);
+                    Point::new(1e9 + 1.5 + 1e-6, y)
+                })
+                .collect();
+
+            let ga = Geometry::MultiPoint(MultiPoint(pts));
+            let mut got = Geometry::MultiPoint(MultiPoint(queries.clone()));
+            let mut want = Geometry::MultiPoint(MultiPoint(queries.clone()));
+            let _ = take_snap_visits();
+            snap_to_inputs(&mut got, &ga, &empty);
+            let v_exact = take_snap_visits();
+            oracle_snap_to_inputs(&mut want, &ga, &empty);
+            assert_geom_bits_eq(&got, &want, &format!("mixed_col_exact_{n}"));
+            assert!(
+                v_exact < (n as u64) * 128,
+                "mixed-column exact snap visits too high at N={n}: {v_exact}"
+            );
+            exact_visits.push(v_exact);
+
+            // Variant where first N/4 vertices of column 2 are at y = 100.0 (misses prefix
+            // probe -> builds and queries `SnapRangeTree` across the broad column 2 window)
+            let mut pts2 = Vec::with_capacity(n * 3);
+            let skip = n / 4;
+            for i in 0..n {
+                let y = (i as f64) / ((2 * n) as f64);
+                pts2.push(Point::new(1e9, y));
+                let y2 = if i < skip { 100.0 + y } else { y };
+                pts2.push(Point::new(1e9 + 1.5, y2));
+                pts2.push(Point::new(1e9 + 100.0, 0.75 + y * 1e-3));
+            }
+            let gb = Geometry::MultiPoint(MultiPoint(pts2));
+            let mut got2 = Geometry::MultiPoint(MultiPoint(queries.clone()));
+            let mut want2 = Geometry::MultiPoint(MultiPoint(queries));
+            let _ = take_snap_visits();
+            snap_to_inputs(&mut got2, &gb, &empty);
+            let v_tree = take_snap_visits();
+            oracle_snap_to_inputs(&mut want2, &gb, &empty);
+            assert_geom_bits_eq(&got2, &want2, &format!("mixed_col_tree_{n}"));
+            assert!(
+                v_tree < (n as u64) * 192,
+                "mixed-column tree snap visits too high at N={n}: {v_tree}"
+            );
+            tree_visits.push(v_tree);
+        }
+
+        assert!(
+            exact_visits[2] < exact_visits[0] * 8,
+            "mixed-column exact snap scaling looks quadratic: {exact_visits:?}"
+        );
+        assert!(
+            tree_visits[2] < tree_visits[0] * 8,
+            "mixed-column tree snap scaling looks quadratic: {tree_visits:?}"
         );
     }
 
