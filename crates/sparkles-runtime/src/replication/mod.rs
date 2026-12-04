@@ -5,8 +5,6 @@ pub mod cli;
 pub mod config;
 pub mod follower;
 pub mod primary;
-#[cfg(test)]
-mod tests;
 
 use crate::state::AppState;
 use arc_swap::ArcSwap;
@@ -126,7 +124,7 @@ pub struct FollowerSnapshot {
     pub last_error: Option<String>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub type BlockingHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Shared state & control handle for one dataset's follower task.
@@ -157,7 +155,7 @@ pub struct FollowerHandle {
     /// capture adoption (defaults to 64 MiB; P1-7).
     pub max_stream_body_bytes: AtomicU64,
     /// Optional test hook invoked inside blocking follower mutations (for barrier tests).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub blocking_hook: Mutex<Option<BlockingHook>>,
 }
 
@@ -184,12 +182,12 @@ impl FollowerHandle {
             task_handle: Mutex::new(None),
             work_lock: Arc::new(tokio::sync::Mutex::new(())),
             max_stream_body_bytes: AtomicU64::new(follower::DEFAULT_MAX_STREAM_BODY_BYTES as u64),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             blocking_hook: Mutex::new(None),
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn run_blocking_hook(&self, phase: &str) {
         let hook = self.blocking_hook.lock().clone();
         if let Some(h) = hook {
@@ -743,10 +741,10 @@ pub struct DatasetReplicationReadiness {
     pub last_contact_age_ms: Option<u64>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub type CaptureBuildHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub type CommitsBeforeCacheHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
 
 /// Process-wide replication coordinator mounted on [`AppState`].
@@ -765,21 +763,21 @@ pub struct ReplicationManager {
     startup_fenced: RwLock<BTreeSet<String>>,
     pub metrics: ReplicationMetrics,
     auth_policy_digest: ArcSwap<String>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub capture_build_hook: Mutex<Option<CaptureBuildHook>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub capture_before_publish_hook: Mutex<Option<CaptureBuildHook>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub commits_before_cache_hook: Mutex<Option<CommitsBeforeCacheHook>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub commits_before_publish_hook: Mutex<Option<CommitsBeforeCacheHook>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub commits_before_hash_reconstruct_hook: Mutex<Option<CommitsBeforeCacheHook>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub commits_before_history_gone_hook: Mutex<Option<CommitsBeforeCacheHook>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub commits_before_history_gone_publish_hook: Mutex<Option<CommitsBeforeCacheHook>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub commits_before_metrics_hook: Mutex<Option<CommitsBeforeCacheHook>>,
 }
 
@@ -797,26 +795,26 @@ impl ReplicationManager {
             startup_fenced: RwLock::new(BTreeSet::new()),
             metrics: ReplicationMetrics::default(),
             auth_policy_digest: ArcSwap::from_pointee(String::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             capture_build_hook: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             capture_before_publish_hook: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             commits_before_cache_hook: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             commits_before_publish_hook: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             commits_before_hash_reconstruct_hook: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             commits_before_history_gone_hook: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             commits_before_history_gone_publish_hook: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             commits_before_metrics_hook: Mutex::new(None),
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn run_capture_build_hook(&self, capture_id: &str) {
         let hook = self.capture_build_hook.lock().clone();
         if let Some(h) = hook {
@@ -824,7 +822,7 @@ impl ReplicationManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn run_capture_before_publish_hook(&self, capture_id: &str) {
         let hook = self.capture_before_publish_hook.lock().clone();
         if let Some(h) = hook {
@@ -832,7 +830,7 @@ impl ReplicationManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn run_commits_before_cache_hook(&self, ds: &str, seq: u64) {
         let hook = self.commits_before_cache_hook.lock().clone();
         if let Some(h) = hook {
@@ -840,7 +838,7 @@ impl ReplicationManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn run_commits_before_publish_hook(&self, ds: &str, seq: u64) {
         let hook = self.commits_before_publish_hook.lock().clone();
         if let Some(h) = hook {
@@ -848,7 +846,7 @@ impl ReplicationManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn run_commits_before_hash_reconstruct_hook(&self, ds: &str, seq: u64) {
         let hook = self.commits_before_hash_reconstruct_hook.lock().clone();
         if let Some(h) = hook {
@@ -856,7 +854,7 @@ impl ReplicationManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn run_commits_before_history_gone_hook(&self, ds: &str, seq: u64) {
         let hook = self.commits_before_history_gone_hook.lock().clone();
         if let Some(h) = hook {
@@ -864,7 +862,7 @@ impl ReplicationManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn run_commits_before_history_gone_publish_hook(&self, ds: &str, seq: u64) {
         let hook = self.commits_before_history_gone_publish_hook.lock().clone();
         if let Some(h) = hook {
@@ -872,7 +870,7 @@ impl ReplicationManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn run_commits_before_metrics_hook(&self, ds: &str, seq: u64) {
         let hook = self.commits_before_metrics_hook.lock().clone();
         if let Some(h) = hook {

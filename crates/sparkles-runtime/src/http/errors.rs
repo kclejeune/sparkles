@@ -163,44 +163,9 @@ impl ApiError {
 #[derive(Clone)]
 pub struct ErrorJson(pub J);
 
-/// Headers of every response: `nosniff`, and never in a frame. A response without a
-/// policy of its own (all but the UI's pages, [`crate::ui::page_csp`]) also gets
-/// `default-src 'none'`: API responses are data, never a page that runs anything.
-pub(super) async fn security_headers(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    use header::HeaderValue;
-    // Outside authentication/admission too: an availability read can change at
-    // the same data commit, including a previously denied or failed request. An axiom
-    // or entity read that names `classification` reads the kept result too, and its
-    // refusals by authentication, the rate limiter and the pool are not cached either,
-    // while the asserted reads of those routes keep their own caching.
-    let kept_read = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .is_some_and(|p| kept_route(p.as_str(), req.method(), req.uri()));
-    let mut resp = next.run(req).await;
-    let h = resp.headers_mut();
-    if kept_read {
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    h.entry(header::X_FRAME_OPTIONS)
-        .or_insert(HeaderValue::from_static("DENY"));
-    h.entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert(HeaderValue::from_static(
-            "default-src 'none'; frame-ancestors 'none'",
-        ));
-    resp
-}
-
 /// Whether a request to `route`, a route such as `/$/ontology/{ds}/axioms`, reads the
 /// kept classification, whose answers and refusals are never cached.
-fn kept_route(route: &str, method: &Method, uri: &Uri) -> bool {
+pub fn kept_route(route: &str, method: &Method, uri: &Uri) -> bool {
     match route {
         "/$/ontology/{ds}/classification" => true,
         "/$/ontology/{ds}/axioms" | "/$/ontology/{ds}/entity" => {
@@ -254,7 +219,7 @@ pub async fn error_request_id(
 
 /// Finalize error bodies before a body-owned admission permit is installed. Once
 /// consumed, the markers make later outer formatting calls leave that body intact.
-pub(super) fn finalize_error_response(resp: &mut Response, id: Option<String>, turtle: bool) {
+pub fn finalize_error_response(resp: &mut Response, id: Option<String>, turtle: bool) {
     if let Some(validation::RejectionTurtle(t)) = resp.extensions_mut().remove()
         && turtle
     {
@@ -269,102 +234,6 @@ pub(super) fn finalize_error_response(resp: &mut Response, id: Option<String>, t
         return;
     }
     add_request_id(resp, id);
-}
-
-/// The route of graph algorithm runs, which has its own admission and restore guard.
-const ALGO_RUN: &str = "/$/algo/{ds}/run";
-
-/// [`restoring_guard`] for every route but [`ALGO_RUN`], which has its own.
-pub(super) async fn global_restoring_guard(
-    st: St,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    if req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .is_some_and(|m| m.as_str() == ALGO_RUN)
-    {
-        return next.run(req).await;
-    }
-    restoring_guard(st, req, next).await
-}
-
-/// Answer `503` with `Retry-After: 5` to any request whose `{ds}` is being replaced in
-/// place (an in-place restore takes the dataset out of service for the swap), so
-/// clients see the old state, the new one, or a retryable error, never a 404.
-///
-/// A request that passes holds the dataset until its handler answers: the swap waits
-/// for such requests before it takes the dataset out of the map, so a handler never
-/// looks up a dataset that went missing after this check.
-pub(super) async fn restoring_guard(
-    State(st): St,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let route = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map(|m| m.as_str());
-    let Some(ds) = crate::obs::ds_param(route, req.uri()) else {
-        return next.run(req).await;
-    };
-    // A rename, delete or replication reseed must close/replace the dataset, so this
-    // request cannot retain its handle. The catalog checks reservations and live handles
-    // atomically.
-    if route == Some("/$/datasets/{ds}/rename")
-        || route == Some("/$/replication/{ds}/reseed")
-        || (route == Some("/$/datasets/{ds}") && req.method() == axum::http::Method::DELETE)
-    {
-        // a dataset that is opening or failed to open cannot be renamed or deleted
-        if let crate::state::Lookup::Unavailable(u) = st.lookup(&ds) {
-            return unavailable_error(&ds, &u).into_response();
-        }
-        return next.run(req).await;
-    }
-    #[cfg(test)]
-    algo::probe::event(req.extensions(), "restore");
-    let checked = st
-        .catalog
-        .get_for_request(&ds)
-        .map(|held| (st.get(&ds), held));
-    match checked {
-        // a dataset taken offline (Fuseki's `?state=offline`) refuses its services, not
-        // the admin routes that name it
-        Ok((Some(d), _))
-            if d.offline.load(std::sync::atomic::Ordering::Relaxed)
-                && route.is_some_and(|r| r.starts_with("/{ds}")) =>
-        {
-            fuseki::offline_response(&ds)
-        }
-        // a dataset that startup has not opened, or that failed to open, answers 503
-        // (its readiness route reports the state itself)
-        Ok((None, _))
-            if route != Some("/$/ready/{ds}")
-                && let crate::state::Lookup::Unavailable(u) = st.lookup(&ds) =>
-        {
-            unavailable_error(&ds, &u).into_response()
-        }
-        Ok(held) => {
-            let resp = next.run(req).await;
-            drop(held);
-            resp
-        }
-        Err(task) => {
-            let body = json!({
-                "error": format!("dataset /{ds} is being restored (task {task})"),
-                "code": "dataset-restoring",
-            });
-            let mut r = (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(header::RETRY_AFTER, "5")],
-                Json(body.clone()),
-            )
-                .into_response();
-            r.extensions_mut().insert(ErrorJson(body));
-            r
-        }
-    }
 }
 
 /// Put `requestId` into a response's [`ErrorJson`] body (also used by the auth layer,
@@ -527,7 +396,7 @@ impl From<Error> for ApiError {
 /// "SPARQL syntax error: error at 3:14: expected one of …" and the list of expected
 /// tokens can run to several hundred characters, so `error` gets a short summary and
 /// the full text goes to `detail`.
-pub(super) fn syntax_error_body(msg: &str) -> J {
+pub fn syntax_error_body(msg: &str) -> J {
     static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?s)error at (\d+):(\d+):\s*(.*)").unwrap()
     });
@@ -647,13 +516,13 @@ pub async fn blocking<T: Send + 'static>(
 ) -> ApiResult<T> {
     let span = tracing::Span::current();
     let held = crate::ratelimit::hold();
-    #[cfg(test)]
-    let probe = algo::probe::current();
+    #[cfg(any(test, feature = "failpoints"))]
+    let probe = probe::current();
     tokio::task::spawn_blocking(move || {
-        #[cfg(test)]
-        let _completion = probe.blocking.clone().map(algo::probe::Completion);
+        #[cfg(any(test, feature = "failpoints"))]
+        let _completion = probe.blocking.clone().map(probe::Completion);
         let _held = held;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         if let Some(gate) = probe.blocking {
             gate.wait();
         }

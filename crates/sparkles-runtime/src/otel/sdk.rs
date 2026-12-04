@@ -51,7 +51,7 @@ const MAX_QUERY_TEXT: usize = 2048;
 
 // ----------------------------------------------------------------- providers ------
 
-pub(super) struct Providers {
+pub struct Providers {
     traces: Option<SdkTracerProvider>,
     metrics: Option<SdkMeterProvider>,
     logs: Option<SdkLoggerProvider>,
@@ -138,7 +138,7 @@ fn resource() -> Resource {
 impl Providers {
     /// Build the exporters that `settings` and the environment ask for; `None` when OTel
     /// stays off.
-    pub(super) fn from_env(settings: &Settings) -> anyhow::Result<Option<Providers>> {
+    pub fn from_env(settings: &Settings) -> anyhow::Result<Option<Providers>> {
         if env("OTEL_SDK_DISABLED").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) {
             return Ok(None);
         }
@@ -256,11 +256,9 @@ impl Providers {
     }
 
     /// Providers around given exporters (tests).
-    #[cfg(test)]
-    pub(super) fn with(
-        traces: Option<SdkTracerProvider>,
-        metrics: Option<SdkMeterProvider>,
-    ) -> Providers {
+    #[cfg(any(test, feature = "failpoints"))]
+    #[doc(hidden)]
+    pub fn with(traces: Option<SdkTracerProvider>, metrics: Option<SdkMeterProvider>) -> Providers {
         let p = Providers {
             traces,
             metrics,
@@ -296,11 +294,11 @@ impl Providers {
         }
     }
 
-    pub(super) fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         self.description.clone()
     }
 
-    pub(super) fn layers<S>(&self) -> Option<Box<dyn tracing_subscriber::Layer<S> + Send + Sync>>
+    pub fn layers<S>(&self) -> Option<Box<dyn tracing_subscriber::Layer<S> + Send + Sync>>
     where
         S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + Send + Sync,
     {
@@ -337,7 +335,7 @@ impl Providers {
 
     /// Flush and shut down every provider within `timeout` in all (a stuck collector
     /// cannot hold up the process exit).
-    pub(super) fn shutdown(self, timeout: Duration) {
+    pub fn shutdown(self, timeout: Duration) {
         let (tx, rx) = std::sync::mpsc::channel();
         let Providers {
             traces,
@@ -396,7 +394,7 @@ impl Extractor for Headers<'_> {
 
 // ------------------------------------------------------------------ requests ------
 
-pub(super) struct ReqInfo {
+pub struct ReqInfo {
     method: &'static str,
     route: Option<String>,
     /// trace and span id of a sampled request
@@ -419,7 +417,7 @@ fn method_name(m: &axum::http::Method) -> &'static str {
     }
 }
 
-pub(super) fn on_request(span: &Span, req: &Request, route: Option<&str>, id: &str) -> ReqInfo {
+pub fn on_request(span: &Span, req: &Request, route: Option<&str>, id: &str) -> ReqInfo {
     let parent = TraceContextPropagator::new().extract(&Headers(req.headers()));
     if parent.span().span_context().is_valid() {
         let _ = span.set_parent(parent);
@@ -476,7 +474,7 @@ pub(super) fn on_request(span: &Span, req: &Request, route: Option<&str>, id: &s
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn on_response(
+pub fn on_response(
     info: &ReqInfo,
     span: &Span,
     st: &AppState,
@@ -532,7 +530,7 @@ pub(super) fn on_response(
     }
 }
 
-pub(super) fn response_headers(info: &ReqInfo, headers: &mut HeaderMap) {
+pub fn response_headers(info: &ReqInfo, headers: &mut HeaderMap) {
     if let Some(sc) = &info.sampled
         && let Ok(v) = HeaderValue::from_str(&format!(
             "00-{}-{}-{:02x}",
@@ -545,7 +543,7 @@ pub(super) fn response_headers(info: &ReqInfo, headers: &mut HeaderMap) {
     }
 }
 
-pub(super) fn query_text(span: &Span, text: &str) {
+pub fn query_text(span: &Span, text: &str) {
     let cut = text
         .char_indices()
         .nth(MAX_QUERY_TEXT)
@@ -553,7 +551,7 @@ pub(super) fn query_text(span: &Span, text: &str) {
     span.set_attribute("db.query.text", cut.to_string());
 }
 
-pub(super) fn rate_limited(span: &Span, class: &'static str, reason: &'static str) {
+pub fn rate_limited(span: &Span, class: &'static str, reason: &'static str) {
     span.set_attribute("sparkles.rate_limit.class", class);
     span.add_event(
         "rate_limited",
@@ -564,13 +562,13 @@ pub(super) fn rate_limited(span: &Span, class: &'static str, reason: &'static st
     );
 }
 
-pub(super) fn commit(span: &Span, r: &sparkles::commit::Receipt) {
+pub fn commit(span: &Span, r: &sparkles::commit::Receipt) {
     span.set_attribute("sparkles.commit.seq", r.commit.seq as i64);
     span.set_attribute("sparkles.commit.committed", r.committed);
     span.set_attribute("sparkles.dataset.id", r.dataset_id.to_string());
 }
 
-pub(super) fn link_current(span: &Span) {
+pub fn link_current(span: &Span) {
     let cx = Span::current().context();
     let sc = cx.span().span_context().clone();
     if sc.is_valid() {
@@ -615,7 +613,7 @@ fn sampled(span: &Span) -> Option<(&'static SdkTracer, Context)> {
         .then_some((tracer, cx))
 }
 
-pub(super) fn query_done(
+pub fn query_done(
     span: &Span,
     t0: SystemTime,
     r: &sparkles::sparql::QueryResult,
@@ -638,7 +636,7 @@ pub(super) fn query_done(
 
 /// Phase spans of an answer written from a cursor. A cursor's plan changes shape as the
 /// answer is produced, so these answers have the phases but no operator spans.
-pub(super) fn cursor_done(
+pub fn cursor_done(
     span: &Span,
     t0: SystemTime,
     kind: sparkles::sparql::QueryKind,
@@ -749,7 +747,7 @@ fn plan_tree(
     }
 }
 
-pub(super) fn update_done(span: &Span, t0: SystemTime, s: &sparkles::sparql::update::UpdateStats) {
+pub fn update_done(span: &Span, t0: SystemTime, s: &sparkles::sparql::update::UpdateStats) {
     let Some((tracer, cx)) = sampled(span) else {
         return;
     };
@@ -782,7 +780,7 @@ const MAX_OTLP_CARDINALITY_LIMIT: usize = 250_000;
 /// Per-stream cardinality limit required to avoid `otel.metric.overflow` within
 /// `--metrics-max-datasets` (`+2` for `$other` and `$none`), or `None` when the SDK
 /// default (2000) already suffices.
-pub(super) fn stream_cardinality_limit(name: &str, max_datasets: usize) -> Option<usize> {
+pub fn stream_cardinality_limit(name: &str, max_datasets: usize) -> Option<usize> {
     let ds_labels = max_datasets.saturating_add(2);
     let per_ds = match name {
         "sparkles.rebuild.duration.bucket" => {
@@ -810,7 +808,7 @@ pub(super) fn stream_cardinality_limit(name: &str, max_datasets: usize) -> Optio
 
 /// Build an [`SdkMeterProvider`] with Sparkles' per-stream cardinality views sized for
 /// `max_datasets`. Used by both [`Providers::from_env`] and the OTLP test harness.
-pub(super) fn meter_provider_builder(max_datasets: usize) -> MeterProviderBuilder {
+pub fn meter_provider_builder(max_datasets: usize) -> MeterProviderBuilder {
     SdkMeterProvider::builder().with_view(move |inst: &Instrument| {
         let limit = stream_cardinality_limit(inst.name(), max_datasets)?;
         Stream::builder().with_cardinality_limit(limit).build().ok()
@@ -837,7 +835,7 @@ struct RebuildMonotonic {
     duration: Option<RebuildDurMonotonic>,
 }
 
-pub(super) struct DatasetMonotonic {
+pub struct DatasetMonotonic {
     series_id: u64,
     instance_id: u64,
     rows_offset: u64,
@@ -989,7 +987,7 @@ fn combine_rebuild(
 /// zero to match Prometheus and JSON; under Cumulative temporality `opentelemetry_sdk`
 /// retains the instrument-level start time without emitting a `NO_RECORDED_VALUE` gap
 /// point, while Delta starts a fresh accumulation interval.
-pub(super) fn apply_monotonic_continuation(
+pub fn apply_monotonic_continuation(
     snap: &mut crate::obs::OtelMetricsSnapshot,
     monotonic: &mut BTreeMap<String, DatasetMonotonic>,
 ) {
@@ -1100,13 +1098,13 @@ struct SnapshotState {
 /// Uses a per-cycle seen-bitmask so callbacks refresh once per collection regardless of
 /// callback execution order or SDK views that drop individual instruments (including index 0).
 /// Designed for a single-reader `SdkMeterProvider`, matching [`Providers::from_env`].
-pub(super) struct Snapshot {
+pub struct Snapshot {
     st: Arc<AppState>,
     state: Mutex<SnapshotState>,
 }
 
 impl Snapshot {
-    pub(super) fn new(st: Arc<AppState>) -> Self {
+    pub fn new(st: Arc<AppState>) -> Self {
         Self {
             st,
             state: Mutex::new(SnapshotState {
@@ -1117,7 +1115,7 @@ impl Snapshot {
         }
     }
 
-    pub(super) fn get(&self, idx: usize) -> Arc<J> {
+    pub fn get(&self, idx: usize) -> Arc<J> {
         debug_assert!(idx < 64);
         let bit = 1u64 << idx;
         let mut g = self.state.lock();
@@ -1143,14 +1141,14 @@ enum Observe {
 }
 
 /// The registry's series (from its JSON snapshot) as OTel instruments.
-pub(super) fn register_metrics(st: Arc<AppState>) {
+pub fn register_metrics(st: Arc<AppState>) {
     let Some(meter) = globals().and_then(|g| g.meter.clone()) else {
         return;
     };
     register_metrics_on(&meter, st);
 }
 
-pub(super) fn register_metrics_on(meter: &Meter, st: Arc<AppState>) {
+pub fn register_metrics_on(meter: &Meter, st: Arc<AppState>) {
     let snap = Arc::new(Snapshot::new(st));
     // (name, unit, description, kind, observe)
     enum Kind {

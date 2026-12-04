@@ -759,7 +759,7 @@ fn plan_install(st: &AppState, target: &crate::state::Dataset, id: &str) -> ApiR
 }
 
 /// Test hooks that run once between an install's plan and its write, by dataset.
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub static BEFORE_INSTALL_WRITE: parking_lot::Mutex<BTreeMap<String, Box<dyn FnOnce() + Send>>> =
     parking_lot::Mutex::new(BTreeMap::new());
 
@@ -812,7 +812,7 @@ async fn install(
             .map(|(p, i)| (p.clone(), Value::String(i.clone())))
             .collect();
         let bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_default();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         {
             let hook = BEFORE_INSTALL_WRITE.lock().remove(&target.name);
             if let Some(hook) = hook {

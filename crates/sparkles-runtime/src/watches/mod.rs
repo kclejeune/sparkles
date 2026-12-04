@@ -16,8 +16,6 @@
 pub mod deliver;
 pub mod follow;
 pub mod http;
-#[cfg(all(test, feature = "auth"))]
-mod tests;
 
 #[cfg(feature = "auth")]
 use crate::auth::EmailClaim;
@@ -54,7 +52,8 @@ const VOUCH_SAVE: Duration = Duration::from_secs(3600);
 /// recorded on their watches, and the ones of identities without watches, are
 /// forgotten.
 #[cfg(feature = "auth")]
-const VOUCHED_MAX: usize = 10_000;
+#[doc(hidden)]
+pub const VOUCHED_MAX: usize = 10_000;
 
 /// What a watch covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,14 +294,16 @@ struct Body {
 pub type Snapshot = (Vec<Watch>, BTreeMap<uuid::Uuid, u64>, u64);
 
 /// What a provider or proxy last vouched for about one owner.
-struct Vouch {
-    owner: Owner,
+#[doc(hidden)]
+pub struct Vouch {
+    pub owner: Owner,
     /// when it was last recorded on the owner's watches
     #[cfg(feature = "auth")]
-    written: Option<Instant>,
+    pub written: Option<Instant>,
     /// it changed since, or recording it failed
     #[cfg(feature = "auth")]
-    pending: bool,
+    #[doc(hidden)]
+    pub pending: bool,
 }
 
 /// The watches of the server (`AppState::watches`).
@@ -316,17 +317,30 @@ pub struct Watches {
     /// the matches that wait to be mailed to their owners
     pub batches: deliver::Batches,
     /// runs in `create` after the owner's vouched word is read (tests)
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     #[allow(clippy::type_complexity)]
     pub before_create: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// runs in [`follow::locate`] after its first checks (tests)
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     #[allow(clippy::type_complexity)]
     pub before_scan: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// wakes the follower when the watches change
     wake: Condvar,
     /// counts every change of the set of watches, so the follower knows to rebuild
     version: AtomicU64,
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+impl Watches {
+    #[doc(hidden)]
+    pub fn test_reset_inner(&self) {
+        *self.inner.lock() = Inner::default();
+    }
+
+    #[doc(hidden)]
+    pub fn test_vouched(&self) -> &Mutex<std::collections::HashMap<String, Vouch>> {
+        &self.vouched
+    }
 }
 
 #[derive(Default)]
@@ -603,7 +617,7 @@ impl Watches {
         // lock is held until the watch is saved, so a vouching cannot come between
         let m = self.vouched.lock();
         let vouched = m.get(&owner.key()).map(|v| v.owner.clone());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         if let Some(f) = self.before_create.lock().as_mut() {
             f();
         }

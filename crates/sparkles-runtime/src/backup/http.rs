@@ -45,8 +45,17 @@ use uuid::Uuid;
 
 type St = State<Arc<AppState>>;
 
-/// The routes, merged into `http::router` before its layers.
-pub fn routes() -> Router<Arc<AppState>> {
+/// The routes, merged into `sparkles_http::router` before its layers.
+///
+/// `dump_fallback` handles `POST /$/backups/{ds}` when the request is not a JSON repository
+/// backup (Fuseki's alias for `POST /$/backup/{ds}`). Accepting it as a callback keeps
+/// `sparkles-runtime` decoupled from `sparkles-http` instead of calling back into the
+/// downstream HTTP handler crate.
+pub fn routes<F, Fut>(dump_fallback: F) -> Router<Arc<AppState>>
+where
+    F: Fn(St, Path<String>, Uri) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response> + Send + 'static,
+{
     Router::new()
         .route(
             "/$/repositories",
@@ -71,7 +80,22 @@ pub fn routes() -> Router<Arc<AppState>> {
             Router::new()
                 .route(
                     "/$/backups/{ds}",
-                    get(dataset_backups).post(create_backup_or_dump),
+                    get(dataset_backups).post(
+                        move |st: St,
+                              ds: Path<String>,
+                              uri: Uri,
+                              headers: axum::http::HeaderMap,
+                              body: Bytes| {
+                            let dump_fallback = dump_fallback.clone();
+                            async move {
+                                if repository_request(&headers, &body) {
+                                    create_backup(st, ds, body).await.into_response()
+                                } else {
+                                    dump_fallback(st, ds, uri).await
+                                }
+                            }
+                        },
+                    ),
                 )
                 .route(
                     "/$/backups/{ds}/{repo}/{backup}",
@@ -933,25 +957,6 @@ async fn dataset_backups(
         backups: out,
     })
     .into_response())
-}
-
-/// `POST /$/backups/{ds}`: a backup into a repository when the body is JSON (an
-/// `application/json` content type, or a body that is a JSON object), else Fuseki's
-/// alias of `POST /$/backup/{ds}`, an N-Quads dump. Fuseki clients send no body.
-async fn create_backup_or_dump(
-    st: St,
-    Path(ds_name): Path<String>,
-    uri: Uri,
-    headers: axum::http::HeaderMap,
-    body: Bytes,
-) -> Response {
-    if repository_request(&headers, &body) {
-        create_backup(st, Path(ds_name), body).await.into_response()
-    } else {
-        crate::http::backup(st, Path(ds_name), uri)
-            .await
-            .into_response()
-    }
 }
 
 /// Whether a `POST /$/backups/{ds}` is for the repository API.

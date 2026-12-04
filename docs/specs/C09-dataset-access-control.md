@@ -2264,7 +2264,7 @@ limits. The NixOS VM test gained an authentication node later (`b149524`).
 The new principals are documented in
 [API: Authentication](../API.md#authentication-and-access-control), and TLS in
 [Usage: TLS](../USAGE.md#tls). Router tests in
-`crates/sparkles-runtime/src/http/router_tests/auth/idp.rs` run them against the
+`crates/sparkles-http/src/router_tests/auth/idp.rs` run them against the
 in-process mock provider. They cover tokens with a bad signature, another issuer or
 audience, an issuer list, no or an expired `exp`, a future `nbf` or `iat`, a missing
 scope or account claim, an unknown key id, `alg: none` with and without a signature,

@@ -407,7 +407,7 @@ reported as satisfied, without the fact, only when the protection's `inferences`
 | `crates/sparkles-core/src/access/triples.rs` | The `inferences` protection field and the supported-visibility mask from F13 provenance. |
 | `crates/sparkles/src/reasoning/` | `Dataset::reasoning().explain`, `.diff`, `.justify`. |
 | `crates/sparkles-runtime/src/reasoning.rs`, `http.rs` | The routes of §2. |
-| `crates/sparkles-runtime/src/http/branches*`, preview code | The `entailments` member of merge and write previews. |
+| `crates/sparkles-http/src/branches*`, preview code | The `entailments` member of merge and write previews. |
 | `crates/sparkles-mcp/src/mcp/tools.rs` | `explain_inference`, `entailment_diff`, the `why_empty` step. |
 | `crates/sparkles-mcp/src/ask/http.rs` | `reviewedOnly` over inferences. |
 | `ui/src/routes/explore/+page.svelte`, `ui/src/routes/query/+page.svelte`, `ui/src/routes/datasets/[name]/…` | Badge, Why? and Why not panels, justifications, merge and review diffs. |

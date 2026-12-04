@@ -18,16 +18,16 @@ impl Params {
                 .unwrap_or_default(),
         )
     }
-    pub(super) fn extend_form(&mut self, body: &[u8]) {
+    pub fn extend_form(&mut self, body: &[u8]) {
         self.0.extend(form_urlencoded::parse(body).into_owned());
     }
     pub fn get(&self, k: &str) -> Option<&str> {
         self.0.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
     }
-    pub(super) fn has(&self, k: &str) -> bool {
+    pub fn has(&self, k: &str) -> bool {
         self.0.iter().any(|(a, _)| a == k)
     }
-    pub(super) fn all(&self, k: &str) -> Vec<String> {
+    pub fn all(&self, k: &str) -> Vec<String> {
         self.0
             .iter()
             .filter(|(a, _)| a == k)
@@ -36,7 +36,7 @@ impl Params {
     }
 }
 
-pub(super) fn content_type(h: &HeaderMap) -> String {
+pub fn content_type(h: &HeaderMap) -> String {
     h.get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
@@ -95,14 +95,14 @@ const SOLUTION_OFFERS: [&str; 8] = [
 ];
 
 /// The response format parameter: `format`, or Fuseki's `output` or `results`.
-pub(super) fn format_param(params: &Params) -> Option<&str> {
+pub fn format_param(params: &Params) -> Option<&str> {
     params
         .get("format")
         .or_else(|| params.get("output"))
         .or_else(|| params.get("results"))
 }
 
-pub(super) fn solutions_format(params: &Params, headers: &HeaderMap) -> SolutionsFormat {
+pub fn solutions_format(params: &Params, headers: &HeaderMap) -> SolutionsFormat {
     // Fuseki's short name `sparql` is the XML format
     let named = format_param(params)
         .map(|f| {
@@ -127,7 +127,7 @@ pub(super) fn solutions_format(params: &Params, headers: &HeaderMap) -> Solution
 
 /// Whether SELECT results go out in SPARQL Results Thrift (`format=thrift`, or the
 /// `Accept` header prefers it): what `RDFConnectionFuseki` asks for.
-pub(super) fn results_thrift(params: &Params, headers: &HeaderMap) -> bool {
+pub fn results_thrift(params: &Params, headers: &HeaderMap) -> bool {
     match format_param(params) {
         Some(f) => f == "thrift" || f == jena_formats::RESULTS_THRIFT,
         None => negotiate(accept_header(headers), &SOLUTION_OFFERS) == Some(7),
@@ -150,21 +150,21 @@ pub enum OutFormat {
 }
 
 impl OutFormat {
-    pub(super) fn format(self) -> results::Format {
+    pub fn format(self) -> results::Format {
         match self {
             OutFormat::Rdf(f) => results::Format::Rdf(f),
             OutFormat::Jena(j) => results::Format::Jena(j),
         }
     }
 
-    pub(super) fn file_extension(self) -> &'static str {
+    pub fn file_extension(self) -> &'static str {
         match self {
             OutFormat::Rdf(f) => f.file_extension(),
             OutFormat::Jena(j) => j.file_extension(),
         }
     }
 
-    pub(super) fn media_type(self) -> &'static str {
+    pub fn media_type(self) -> &'static str {
         match self {
             OutFormat::Rdf(f) => results::rdf_media_type(f),
             OutFormat::Jena(j) => j.media_type(),
@@ -172,7 +172,7 @@ impl OutFormat {
     }
 }
 
-pub(super) fn rdf_format(params: &Params, headers: &HeaderMap, quads: bool) -> OutFormat {
+pub fn rdf_format(params: &Params, headers: &HeaderMap, quads: bool) -> OutFormat {
     use jena_formats::JenaFormat;
     if let Some(f) = format_param(params) {
         // Fuseki's short names for graphs, then Sparkles' and the media types
@@ -240,7 +240,7 @@ pub(super) fn rdf_format(params: &Params, headers: &HeaderMap, quads: bool) -> O
     )
 }
 
-pub(super) fn truthy(v: &str) -> bool {
+pub fn truthy(v: &str) -> bool {
     matches!(
         v.trim().to_ascii_lowercase().as_str(),
         "" | "true" | "1" | "yes" | "on"
@@ -266,7 +266,7 @@ pub fn timeout_param(st: &AppState, params: &Params) -> Duration {
 
 /// The `timeout` parameter of an update, capped at `--max-timeout`, else the server's
 /// update timeout (none by default).
-pub(super) fn update_timeout(st: &AppState, params: &Params) -> Option<Duration> {
+pub fn update_timeout(st: &AppState, params: &Params) -> Option<Duration> {
     timeout_secs(params)
         .map(|t| st.limits.cap_timeout(t, st.limits.update_timeout))
         .or(st.limits.update_timeout)
@@ -276,9 +276,9 @@ pub(super) fn update_timeout(st: &AppState, params: &Params) -> Option<Duration>
 /// future, it stops the engine work of a request whose client disconnected.
 /// A streamed response body that holds its request's cancel guard, so that the
 /// producer keeps running while the body is read and stops once the body is dropped.
-pub(super) struct CancelBody {
-    pub(super) inner: axum::body::Body,
-    pub(super) _cancel: CancelOnDrop,
+pub struct CancelBody {
+    pub inner: axum::body::Body,
+    pub _cancel: CancelOnDrop,
 }
 
 impl http_body::Body for CancelBody {
@@ -346,7 +346,7 @@ pub fn author(p: &Principal) -> Option<Arc<str>> {
 
 /// Write options whose deadline is not set yet (see [`body_write_options`]).
 pub struct WriteDeadline {
-    pub(super) opts: sparkles::guard::WriteOptions,
+    pub opts: sparkles::guard::WriteOptions,
     timeout: Option<Duration>,
 }
 
@@ -368,11 +368,11 @@ pub fn with_timeout(mut e: ApiError, timeout: Option<Duration>) -> ApiError {
 }
 
 /// The options of a query request (see [`caller::request_options`]).
-pub(super) fn query_options(st: &AppState, ds: &Dataset, params: &Params) -> QueryOptions {
+pub fn query_options(st: &AppState, ds: &Dataset, params: &Params) -> QueryOptions {
     caller::request_options(st, ds, params)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub fn query_options_for_test(st: &AppState, ds: &Dataset) -> (QueryOptions, CancelOnDrop) {
     let params = Params(Vec::new());
     let mut options = query_options(st, ds, &params);
@@ -415,7 +415,7 @@ pub fn aggregate_errors_param(
 /// names, else the dataset's query-time setting's or the last materialization's, and at
 /// most `maxDerived` derived facts, else the setting's budget, never more than the
 /// server's `--reason-max-derived`.
-pub(super) fn query_reasoning(
+pub fn query_reasoning(
     st: &AppState,
     ds: &Dataset,
     params: &Params,

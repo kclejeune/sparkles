@@ -209,7 +209,7 @@ async fn metadata_is_404_unless_the_endpoint_is_a_protected_resource() {
 }
 
 /// OAuth discovery derives from the router composition serving the request rather than
-/// shared `AppState`: a core-only runtime router (`sparkles_runtime::http::router`) must
+/// shared `AppState`: a core-only HTTP router (`sparkles_http::router`) must
 /// answer `404` on both metadata paths even when the same `AppState` has a bound `HttpConf`
 /// and a composed MCP router (`s.app`) serving `/$/mcp`.
 #[tokio::test]
@@ -217,7 +217,7 @@ async fn core_only_router_does_not_advertise_mcp_on_shared_state() {
     let (s, m) = server(Some(vec![]), true).await;
     // Build a core-only router sharing the exact same AppState after the composed router
     // has bound and sealed MCP on `s.state`.
-    let core_only = sparkles_runtime::http::router(s.state.clone());
+    let core_only = sparkles_http::router(s.state.clone());
 
     for path in [
         "/.well-known/oauth-protected-resource",

@@ -194,7 +194,7 @@ pub fn resolve_canonical_hash_for_epoch(
         store,
         target_seq,
         expected_epoch,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         None,
     )
 }
@@ -203,7 +203,7 @@ fn resolve_canonical_hash_for_epoch_inner(
     store: &sparkles::store::Store,
     target_seq: u64,
     expected_epoch: sparkles::store::HistoryEpoch,
-    #[cfg(test)] hook: Option<(&super::ReplicationManager, &str)>,
+    #[cfg(any(test, feature = "failpoints"))] hook: Option<(&super::ReplicationManager, &str)>,
 ) -> Result<[u8; 32], Error> {
     if !store.check_history_epoch(expected_epoch) {
         return Err(Error::Conflict(
@@ -249,7 +249,7 @@ fn resolve_canonical_hash_for_epoch_inner(
         .unwrap_or((0, [0u8; 32]));
 
     for seq in (start_seq + 1)..=target_seq {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         if let Some((mgr, ds)) = hook {
             mgr.run_commits_before_hash_reconstruct_hook(ds, seq);
         }
@@ -525,12 +525,12 @@ fn prepare_history_gone_for_epoch(
     start_epoch: sparkles::store::HistoryEpoch,
     head: u64,
     seq: u64,
-    #[cfg(test)] hook: Option<(&super::ReplicationManager, &str)>,
+    #[cfg(any(test, feature = "failpoints"))] hook: Option<(&super::ReplicationManager, &str)>,
 ) -> Result<ApiError, ApiError> {
     if !store.check_history_epoch(start_epoch) {
         return Err(history_superseded_error());
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     if let Some((mgr, ds)) = hook {
         mgr.run_commits_before_history_gone_hook(ds, seq);
     }
@@ -686,7 +686,7 @@ pub async fn commits(
         },
         HistoryGone {
             err: ApiError,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             seq: u64,
             start_epoch: sparkles::store::HistoryEpoch,
         },
@@ -709,7 +709,7 @@ pub async fn commits(
                     store,
                     q.after,
                     start_epoch,
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "failpoints"))]
                     Some((&rep_mgr_metrics, &ds_metrics_name)),
                 ) {
                     Ok(h) => h,
@@ -722,12 +722,12 @@ pub async fn commits(
                             start_epoch,
                             head,
                             q.after,
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "failpoints"))]
                             Some((&rep_mgr_metrics, &ds_metrics_name)),
                         )?;
                         return Ok(PreparedCommitsOutcome::HistoryGone {
                             err,
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "failpoints"))]
                             seq: q.after,
                             start_epoch,
                         });
@@ -755,12 +755,12 @@ pub async fn commits(
                             start_epoch,
                             head,
                             seq,
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "failpoints"))]
                             Some((&rep_mgr_metrics, &ds_metrics_name)),
                         )?;
                         return Ok(PreparedCommitsOutcome::HistoryGone {
                             err,
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "failpoints"))]
                             seq,
                             start_epoch,
                         });
@@ -779,12 +779,12 @@ pub async fn commits(
                                 start_epoch,
                                 head,
                                 seq,
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "failpoints"))]
                                 Some((&rep_mgr_metrics, &ds_metrics_name)),
                             )?;
                             return Ok(PreparedCommitsOutcome::HistoryGone {
                                 err,
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "failpoints"))]
                                 seq,
                                 start_epoch,
                             });
@@ -821,7 +821,7 @@ pub async fn commits(
                     }
                     body.extend_from_slice(&tmp);
                     parent_hash = env.record_hash;
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "failpoints"))]
                     rep_mgr_metrics.run_commits_before_cache_hook(&ds_metrics_name, seq);
                     if !store.note_canonical_record_hash_for_epoch(
                         seq,
@@ -853,12 +853,12 @@ pub async fn commits(
                                 start_epoch,
                                 head,
                                 seq,
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "failpoints"))]
                                 Some((&rep_mgr_metrics, &ds_metrics_name)),
                             )?;
                             return Ok(PreparedCommitsOutcome::HistoryGone {
                                 err,
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "failpoints"))]
                                 seq,
                                 start_epoch,
                             });
@@ -892,7 +892,7 @@ pub async fn commits(
                 }
                 body.extend_from_slice(&tmp);
                 parent_hash = env.record_hash;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "failpoints"))]
                 rep_mgr_metrics.run_commits_before_cache_hook(&ds_metrics_name, seq);
                 if !store.note_canonical_record_hash_for_epoch(
                     seq,
@@ -920,7 +920,7 @@ pub async fn commits(
             }
 
             let settings = collect_followed_settings(store, store.root());
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             rep_mgr_metrics.run_commits_before_metrics_hook(&ds_metrics_name, last_seq);
             // Resolve the metrics handle inside the blocking worker BEFORE the final epoch
             // fence so contention on `metrics.per_dataset` neither blocks an async worker nor
@@ -950,7 +950,7 @@ pub async fn commits(
     match result {
         PreparedCommitsOutcome::HistoryGone {
             err,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             seq,
             start_epoch,
         } => {
@@ -958,7 +958,7 @@ pub async fn commits(
             // neither the spawn_blocking join handoff nor response serialization can
             // publish a superseded 410 after a concurrent same-head cutover (P2-1).
             let resp = err.into_response();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             {
                 let mgr = Arc::clone(&st.replication);
                 let ds_h = ds.clone();
@@ -1002,7 +1002,7 @@ pub async fn commits(
                 h.insert(SPARKLES_SETTINGS_TAG, v);
             }
 
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             {
                 let mgr = Arc::clone(&st.replication);
                 let ds_h = ds.clone();
@@ -1053,7 +1053,7 @@ pub async fn create_capture(
     let ds_name = ds.clone();
     let id_clone = id.clone();
     let ttl = cfg.capture_ttl;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     let rep_mgr_hook = Arc::clone(&st.replication);
 
     // Move `reservation` INTO the blocking builder job so HTTP cancellation cannot drop the
@@ -1082,7 +1082,7 @@ pub async fn create_capture(
                     return Err(e.into());
                 }
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             rep_mgr_hook.run_capture_build_hook(&id_clone);
             let now_ms = chrono::Utc::now().timestamp_millis();
             let expires_ms = now_ms.saturating_add(ttl.as_millis().min(i64::MAX as u128) as i64);
@@ -1093,7 +1093,7 @@ pub async fn create_capture(
                     &ds_handle.store,
                     cap.commit.seq,
                     start_epoch,
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "failpoints"))]
                     Some((&rep_mgr_hook, &ds_name)),
                 ) {
                     Ok(h) => h,
@@ -1205,7 +1205,7 @@ pub async fn create_capture(
     .map_err(|e| ApiError::internal(&format!("capture creation task failed: {e}")))??;
 
     let manifest = active_cap.manifest.clone();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     {
         let mgr = Arc::clone(&st.replication);
         let id_h = active_cap.id.clone();

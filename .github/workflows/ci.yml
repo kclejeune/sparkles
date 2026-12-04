@@ -356,9 +356,10 @@ jobs:
       # root file system, or zram where the root is on device mapper, since swap writes to
       # a file on a device-mapper snapshot can hang the VM. The test build sets 2. Splitting
       # the server across `sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`,
-      # `sparkles-mcp` and `sparkles-server` broke up the monolithic compile, though the
-      # `--lib` pass still compiles ordinary upstream libraries alongside library
-      # `cfg(test)` harnesses so `sparkles-runtime` and `sparkles-mcp` compiles can overlap.
+      # `sparkles-http`, `sparkles-mcp` and `sparkles-server` broke up the monolithic
+      # compile, though the `--lib` pass still compiles ordinary upstream libraries alongside
+      # library `cfg(test)` harnesses so `sparkles-runtime`, `sparkles-http` and `sparkles-mcp`
+      # compiles can overlap.
       # A large swap lets overlapping compiles thrash for the whole job limit instead of
       # ending sooner with an out-of-memory kill and its log, while the archive step's RSS
       # sampler (`scripts/ci-memory.sh`) records peak memory across the split graph. The
@@ -407,8 +408,9 @@ jobs:
       # commands and the copy of the server binary. Without it Boxington collects the
       # target after the first command, and the next rebuilds the workspace.
       #
-      # The server implementation is split across `sparkles-runtime` (core HTTP/SPARQL
-      # runtime, auth, replication, backup and observability), `sparkles-mcp` (MCP,
+      # The server implementation is split across `sparkles-runtime` (core runtime state,
+      # auth, replication, backup, settings and observability), `sparkles-http` (HTTP router,
+      # middleware, SPARQL/GSP/Fuseki endpoints and handlers), `sparkles-mcp` (MCP,
       # ingest, GraphRAG, Ask and Explain), `sparkles-openapi`, `sparkles-lsp`, and
       # `sparkles-server` (CLI, UI and the thin `sparkles` binary). Running
       # `mbx nextest archive --locked --workspace` directly avoids an artificial barrier
@@ -618,7 +620,8 @@ jobs:
         run: sudo rm -f "$CI_WORKSPACE_LINK" || true
 
   # The split server crates' unit and integration tests (`sparkles-openapi`, `sparkles-lsp`,
-  # `sparkles-runtime`, `sparkles-server`, and `sparkles-mcp` when MCP features are active)
+  # `sparkles-runtime`, `sparkles-http`, `sparkles-server`, and `sparkles-mcp` when MCP
+  # features are active)
   # with default features off and one feature set on (scripts/test-features.sh,
   # mise run test:features). The archive above builds the default features only, so a test
   # that assumes a feature's routes, or their absence, would pass there and fail here. Each

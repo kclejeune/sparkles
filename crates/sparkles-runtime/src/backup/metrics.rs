@@ -566,7 +566,7 @@ mod tests {
         assert_eq!(st.metrics.named_dataset_count(), 0);
 
         st.set_phase(crate::obs::Phase::Ready);
-        let app = crate::http::router(st.clone());
+        let app = crate::obs::metrics_router(st.clone());
         let resp = app
             .oneshot(
                 Request::builder()

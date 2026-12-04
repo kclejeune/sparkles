@@ -394,7 +394,7 @@ async fn login(
                 );
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         auth.run_hook(|h| &mut h.after_issue);
         // The token was revoked after its lookup. Revocation and this check take
         // the token store's mutex, so a later revocation is ordered after this
@@ -667,7 +667,7 @@ async fn oidc_callback(
             return fail(Failure::NotAllowed, "not_allowed");
         }
         let expires = now + policy.session_ttl;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         auth.run_hook(|h| &mut h.before_issue);
         match auth.sessions.create_oidc(
             Method::Oidc,

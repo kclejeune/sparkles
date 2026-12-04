@@ -35,7 +35,7 @@ and the container health check.
 | `SPARKLES_STREAM_IDLE_TIMEOUT` | `60` | Finite positive seconds yielding a representable nonzero duration and monotonic deadline | `crates/sparkles-server/src/lib.rs` | Limits how long ready streamed HTTP response bytes or EOF may remain unread before closing. |
 | `SPARKLES_STREAM_TRANSFER_TIMEOUT` | Unset, with no absolute cap | Finite positive seconds yielding a representable nonzero duration and monotonic deadline | `crates/sparkles-server/src/lib.rs` | Sets an optional absolute transfer deadline for streamed HTTP responses. |
 | `SPARKLES_UI_DIR` | Unset, using embedded UI assets | Non-empty directory path | `crates/sparkles-server/src/ui.rs` | Serves web UI static assets from disk instead of the build-time embedded bundle. |
-| `SPARKLES_NO_IN_PLACE` | Unset, enabled on multi-threaded runtimes | Any value disables in-place runs | `crates/sparkles-runtime/src/http/inline.rs` | Routes all blocking HTTP request work to the blocking thread pool instead of running quick requests in place. |
+| `SPARKLES_NO_IN_PLACE` | Unset, enabled on multi-threaded runtimes | Any value disables in-place runs | `crates/sparkles-http/src/inline.rs` | Routes all blocking HTTP request work to the blocking thread pool instead of running quick requests in place. |
 | `SPARKLES_HEALTHCHECK_PORT` | `3030` | TCP port number | `scripts/docker-healthcheck.sh` | Sets the loopback port probed by the container health check against `/$/ready`. |
 | `SPARKLES_HEALTHCHECK_URL` | `127.0.0.1:$SPARKLES_HEALTHCHECK_PORT` | URL or `HOST:PORT` | `scripts/docker-healthcheck.sh` | Overrides the full target address probed by the container health check. |
 

@@ -19,7 +19,6 @@ sparkles-shacl = { workspace = true, optional = true }
 sparkles-shex = { workspace = true, optional = true }
 sparkles-alloc = { workspace = true, optional = true }
 sparkles-backup = { workspace = true, optional = true }
-sparkles-fmt = { workspace = true, optional = true }
 sparkles-graphql = { workspace = true, optional = true }
 sparkles-client = { workspace = true, optional = true }
 sparkles-modelstore.workspace = true
@@ -27,10 +26,7 @@ sparkles-embed = { workspace = true, optional = true }
 sparkles-memory-import = { workspace = true, optional = true }
 oxrdf.workspace = true
 oxrdfio.workspace = true
-spargebra.workspace = true
-sparesults.workspace = true
 oxiri.workspace = true
-oxilangtag.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -44,10 +40,7 @@ parking_lot.workspace = true
 tempfile.workspace = true
 percent-encoding.workspace = true
 url.workspace = true
-flate2.workspace = true
 regex.workspace = true
-aho-corasick.workspace = true
-mime_guess.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
 httpdate.workspace = true
@@ -64,10 +57,8 @@ opentelemetry_sdk = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry-appender-tracing = { workspace = true, optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
-sha1.workspace = true
 uuid.workspace = true
 sha2.workspace = true
-quick-xml.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
 tokio-rustls = { workspace = true, optional = true }
@@ -90,7 +81,6 @@ tower.workspace = true
 reqwest = { workspace = true, features = ["http2"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 aws-lc-rs = "1"
-sparkles-fmt = { workspace = true, features = ["fault-injection"] }
 
 [features]
 default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "backup", "backup-encryption", "fmt", "tls", "graphql", "embed-local", "mapping-sqlite", "mapping-parquet"]
@@ -124,7 +114,7 @@ tls = ["dep:tokio-rustls"]
 embed-local = ["dep:sparkles-embed"]
 backup = ["dep:sparkles-backup", "dep:toml", "dep:zeroize", "sparkles/backup"]
 backup-encryption = ["backup", "sparkles/backup-encryption", "sparkles-backup/encryption"]
-fmt = ["sparkles/fmt", "dep:sparkles-fmt", "dep:sparkles-lsp"]
+fmt = ["sparkles/fmt", "dep:sparkles-lsp"]
 graphql = ["dep:sparkles-graphql", "sparkles/graphql"]
 mimalloc = ["dep:sparkles-alloc"]
 otel = [

@@ -141,17 +141,17 @@ impl<'a> HtmlWriter<'a> {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn capacity(&self) -> usize {
         self.buf.capacity()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn len(&self) -> usize {
         self.buf.len()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }

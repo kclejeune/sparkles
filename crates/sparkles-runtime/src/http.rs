@@ -1,742 +1,83 @@
-//! HTTP layer: SPARQL 1.1 Protocol, Graph Store Protocol, Fuseki `/$/` admin API.
+//! Shared HTTP request/response substrate used by `sparkles-runtime` domain routes and
+//! re-exported by `sparkles-http`.
+//!
+//! To keep the workspace crate graph strictly acyclic (`sparkles-runtime` -> `sparkles-http`
+//! -> `sparkles-mcp` / `sparkles-server`), the HTTP server router (`router`,
+//! `router_with_extra`, `ExtraRoutes`), SPARQL/GSP/Fuseki protocol handlers, query runner
+//! (`run_query`), and cache warming (`warm`) live in the downstream `sparkles_http` crate
+//! rather than being re-exported here.
 
-use crate::auth::{Level, Principal, ServerPerm};
-use crate::obs::{CancelOnDrop, Op, Outcome, RequestReport};
-use crate::state::{AppState, Dataset, DbType, now, uptime_secs};
+use crate::auth::{Level, Principal};
+use crate::obs::{CancelOnDrop, Outcome, RequestReport};
+use crate::state::{AppState, Dataset, DbType};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post, put};
-use axum::{Json, Router};
-use caller::CallerContext;
-use oxrdfio::{RdfFormat, RdfSerializer};
+use axum::{Json, extract::State};
+use oxrdfio::RdfFormat;
 use serde_json::{Value as J, json};
 use sparkles::BudgetKind;
+use sparkles::Error;
 use sparkles::index::Perm;
 use sparkles::io::Source;
-use sparkles::sparql::results::{self, LimitedWriter, SolutionsFormat};
-use sparkles::sparql::{QueryKind, QueryOptions};
-use sparkles::store::{Chunk, ReplaceTarget};
-use sparkles::{Error, id::Id};
+use sparkles::sparql::QueryOptions;
+use sparkles::sparql::results::{self, SolutionsFormat};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-mod aggerrors;
-pub mod algo;
-pub mod branches;
-mod budgets;
+pub mod body;
+pub mod branch_ctx;
 pub mod caller;
-mod changes;
-mod commit_graph;
-mod conditional;
-pub mod cursor;
-pub mod describe;
-mod diff;
-mod dry_run;
-pub use dry_run::preview_json;
-mod entailments;
-mod explain;
-#[cfg(feature = "fmt")]
-mod format;
-#[cfg(feature = "shacl")]
-mod forms;
-pub mod fuseki;
-mod graph;
-#[cfg(feature = "graphql")]
-mod graphql;
-mod hist;
-pub mod history;
-pub mod inline;
-pub use sparkles::jena_formats;
-mod gsp_csv;
-#[cfg(feature = "fmt")]
-pub mod lint;
-mod live;
-mod mappings;
 #[cfg(feature = "ontology")]
-pub mod ontology;
-#[cfg(not(feature = "ontology"))]
-mod ontology {
-    use super::*;
-
-    fn not_built() -> ApiResult {
-        Err(err(
-            StatusCode::NOT_IMPLEMENTED,
-            "built without the `ontology` feature",
-        ))
-    }
-
-    pub(super) async fn summary() -> ApiResult {
-        not_built()
-    }
-
-    pub(super) use self::summary as classify;
-    pub(super) use self::summary as dl_query;
-    pub(super) use self::summary as entities;
-    pub(super) use self::summary as entity;
-    pub(super) use self::summary as hierarchy;
-    pub(super) use self::summary as individuals;
-    pub(super) use self::summary as kept_classification;
-    pub(super) use self::summary as parse;
-    pub(super) use self::summary as remove_entity;
-    pub(super) use self::summary as search;
-    pub(super) use self::summary as term;
-    pub(super) use self::summary as imports_catalog;
-    pub(super) use self::summary as imports_fetch;
-    pub(super) use self::summary as imports_get;
-    pub(super) use self::summary as imports_patch;
-    pub(super) use self::summary as patterns_apply;
-    pub(super) use self::summary as patterns_preview;
-    pub(super) use self::summary as coedit_presence_get;
-    pub(super) use self::summary as coedit_presence_post;
-    pub(super) use self::summary as coedit_presence_delete;
-    pub(super) use self::summary as coedit_stream;
-
-    pub(super) async fn axioms() -> ApiResult {
-        not_built()
-    }
-
-    pub(super) async fn check() -> ApiResult {
-        not_built()
-    }
-
-    pub(super) async fn edit() -> ApiResult {
-        not_built()
-    }
-
-    pub(super) async fn diff() -> ApiResult {
-        not_built()
-    }
-}
-mod patch;
-pub mod queries;
-pub mod views;
-pub use views::start as start_views;
-pub mod schema;
-pub use schema::constraints::ShapesRequest;
-#[cfg(test)]
-mod router_tests;
-pub mod sd;
+pub mod coedit;
+pub mod conditional;
+pub mod describe_ctx;
+pub mod dry_run_ctx;
+pub mod errors;
+pub mod history_ctx;
+pub mod params;
+#[cfg(any(test, feature = "failpoints"))]
+pub mod probe;
+pub mod queries_ctx;
 pub mod self_service;
-mod shex;
-mod sparql_diff;
-pub mod stream;
-pub use stream::Abort as StreamAbort;
+pub mod stream_abort;
+pub mod tasks_ctx;
+pub mod validation_ctx;
+pub mod views_ctx;
 
-fn stream_timeouts(st: &AppState) -> stream::Timeouts {
-    stream::Timeouts {
-        idle: st.stream_idle_timeout,
-        transfer: st.stream_transfer_timeout,
-    }
-}
-mod tabular;
-mod timeline;
-mod validation;
-
-pub use sparkles::reasoning::INFERRED_GRAPH;
-
-type St = State<Arc<AppState>>;
-
-mod body;
-mod commits;
-mod datasets;
-mod errors;
-mod gsp;
-mod params;
-mod reasoning;
-mod shacl;
-mod sparql;
-mod tasks;
-mod text;
-
-#[cfg(test)]
-use body::SPOOL_AFTER;
-pub use body::{AdminBody, BodyBudget, QueryBody, UpdateBody, read_admin_body_capped};
-use body::{DISK_CHECK_EVERY, Spooled, free_disk_bytes, read_body, spool, spool_after};
-
-#[cfg(feature = "ontology")]
-use commits::write_response_with_receipt_map;
-use commits::{
-    SPARKLES_COMMIT, get_commit, list_commits, receipt_wanted, with_commit, write_response,
+pub use body::{
+    AdminBody, BodyBudget, DISK_CHECK_EVERY, QueryBody, SPOOL_AFTER, Spooled, UpdateBody,
+    free_disk_bytes, read_admin_body_capped, read_body, spool, spool_after,
 };
-pub use commits::{SPARKLES_DATASET_ID, commit_message_header, redact_commit_json, write_error};
-
-pub use datasets::redact_dataset_info;
-use datasets::{
-    clear_cache, clone_dataset, compact, create_dataset, dataset_prefixes, delete_dataset,
-    get_dataset, list_datasets, ping, prefixes, rename_dataset, server_info, server_memory, stats,
-};
-
+pub use branch_ctx as branches;
+pub use branch_ctx::{SPARKLES_BRANCH, SPARKLES_BRANCH_ID, SPARKLES_DATASET_ID};
+pub use caller::CallerContext;
+pub use conditional::Target;
+pub use describe_ctx as describe;
+pub use dry_run_ctx as dry_run;
 pub use errors::{
     ApiError, ApiResult, ErrorJson, add_request_id, blocking, dataset, err, err_body, err_code,
-    error_request_id, json_depth, kept_request, main_dataset, selected_dataset, unavailable_error,
+    error_request_id, finalize_error_response, json_depth, kept_request, kept_route, main_dataset,
+    selected_dataset, syntax_error_body, unavailable_error,
 };
-use errors::{
-    finalize_error_response, global_restoring_guard, restoring_guard, security_headers,
-    syntax_error_body,
-};
-
-use gsp::{Target, gsp, gsp_on, upload, write_report};
-pub(super) use gsp::{lookup_param, tabular_lookup};
-
-#[cfg(test)]
+pub use history_ctx as history;
+#[cfg(any(test, feature = "failpoints"))]
 pub use params::query_options_for_test;
-use params::{
-    CancelBody, content_type, format_param, query_options, query_reasoning, rdf_format,
-    results_thrift, solutions_format, truthy, update_timeout,
-};
 pub use params::{
-    OutFormat, Params, SPARKLES_REASONING, WriteDeadline, aggregate_errors_param, author,
-    body_write_options, cancel_on_drop, dataset_write_precondition, demand_view, negotiate,
-    reasoning_mode, timeout_param, with_reasoning, with_timeout,
+    CancelBody, OutFormat, Params, SPARKLES_REASONING, WriteDeadline, aggregate_errors_param,
+    author, body_write_options, cancel_on_drop, content_type, dataset_write_precondition,
+    demand_view, format_param, negotiate, query_options, query_reasoning, rdf_format,
+    reasoning_mode, results_thrift, solutions_format, timeout_param, truthy, update_timeout,
+    with_reasoning, with_timeout,
 };
+pub use queries_ctx as queries;
+pub use sparkles::jena_formats;
+pub use sparkles::reasoning::INFERRED_GRAPH;
+pub use stream_abort::Abort as StreamAbort;
+pub use tasks_ctx::{redact_json_paths, redact_paths, task_start_check};
+pub use validation_ctx as validation;
+pub use views_ctx as views;
+pub use views_ctx::start as start_views;
 
-pub use reasoning::with_historical_stale_read;
-use reasoning::{
-    reason, reason_auto_clear, reason_auto_set, reason_diagnostics, reason_query_clear,
-    reason_query_get, reason_query_set, reason_status, unreason, with_inferences,
-};
-
-pub use shacl::MAX_FOCUS_NODES;
-use shacl::{forms_check, forms_model, forms_save, shacl, skos_shapes};
-
-pub use sparql::{
-    QUICK, TrialClaim, execute_update, io_profile, one_request, run_query, warm_up_query,
-};
-use sparql::{
-    Ran, dataset_root, explain, outgrew_memory, params_wants_sparkles, query_endpoint,
-    serialize_result, stream_end_log, update_endpoint,
-};
-
-pub use tasks::{algo_view_metrics, backup, redact_json_paths, redact_paths, task_start_check};
-use tasks::{cancel_task, get_task, list_tasks};
-
-use text::{text_create_option, text_disable, text_enable, text_rebuild, text_search, text_status};
-
-/// Additional routes merged into the core runtime router during server assembly.
-#[derive(Default)]
-pub struct ExtraRoutes {
-    pub router: Router<Arc<AppState>>,
-    /// True only when this router composition mounts the `/$/mcp` endpoint.
-    /// OAuth protected-resource discovery (`/.well-known/oauth-protected-resource*`)
-    /// derives from this router-level flag rather than shared [`AppState`] so a
-    /// core-only router sharing the same state never advertises an absent MCP route.
-    pub mcp_mounted: bool,
-}
-
-impl ExtraRoutes {
-    pub fn new(router: Router<Arc<AppState>>) -> Self {
-        Self {
-            router,
-            mcp_mounted: false,
-        }
-    }
-
-    pub fn merge(self, other: Self) -> Self {
-        Self {
-            router: self.router.merge(other.router),
-            mcp_mounted: self.mcp_mounted || other.mcp_mounted,
-        }
-    }
-}
-
-pub fn router(state: Arc<AppState>) -> Router {
-    router_with_extra(state, ExtraRoutes::default())
-}
-
-pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
-    let mcp_mounted = extra.mcp_mounted;
-    #[cfg_attr(not(feature = "fmt"), allow(unused_mut))]
-    let mut exposed = vec![
-        header::HeaderName::from_static(SPARKLES_COMMIT),
-        header::HeaderName::from_static(SPARKLES_DATASET_ID),
-        header::HeaderName::from_static(branches::SPARKLES_BRANCH),
-        header::HeaderName::from_static(branches::SPARKLES_BRANCH_ID),
-        crate::obs::X_REQUEST_ID.clone(),
-        header::HeaderName::from_static(crate::reasoning::SPARKLES_INFERENCES),
-        SPARKLES_REASONING,
-        header::HeaderName::from_static(history::SPARKLES_AT),
-        header::HeaderName::from_static(validation::SPARKLES_VALIDATION),
-        header::HeaderName::from_static(dry_run::SPARKLES_DRY_RUN),
-        header::HeaderName::from_static(dry_run::SPARKLES_DRY_RUN_OUTCOME),
-        header::HeaderName::from_static(history::SPARKLES_HEAD),
-        header::HeaderName::from_static("memento-datetime"),
-        header::HeaderName::from_static("sparkles-diff-from"),
-        header::HeaderName::from_static("sparkles-diff-to"),
-        header::HeaderName::from_static("sparkles-diff-added"),
-        header::HeaderName::from_static("sparkles-diff-removed"),
-        header::HeaderName::from_static(changes::SPARKLES_CHANGES_NEXT),
-        header::HeaderName::from_static(crate::replication::SPARKLES_REPLICATION),
-        header::HeaderName::from_static(crate::replication::SPARKLES_REPLICATION_NEXT),
-        header::HeaderName::from_static(crate::replication::SPARKLES_SETTINGS_TAG),
-        header::HeaderName::from_static(queries::SPARKLES_QUERY_VERSION),
-        header::HeaderName::from_static(describe::SPARKLES_DESCRIBE_TRUNCATED),
-        header::HeaderName::from_static(crate::resources::export::WARNING_HEADER),
-        header::CONTENT_LOCATION,
-        header::VARY,
-        header::LINK,
-        header::ETAG,
-        header::RETRY_AFTER,
-        header::HeaderName::from_static("ratelimit"),
-        header::HeaderName::from_static("ratelimit-policy"),
-        header::HeaderName::from_static("traceresponse"),
-        header::HeaderName::from_static("mcp-session-id"),
-    ];
-    #[cfg(feature = "fmt")]
-    exposed.push(header::HeaderName::from_static(
-        format::SPARKLES_FORMAT_CHANGED,
-    ));
-    let cors = crate::auth::cors_layer(&state, exposed);
-    let app = Router::new()
-        .route("/$/ping", get(ping).post(ping))
-        .route("/$/openapi.json", get(crate::openapi::serve_json))
-        .route("/$/openapi.yaml", get(crate::openapi::serve_yaml))
-        .merge(crate::auth::routes(mcp_mounted))
-        .route("/$/server", get(server_info).post(server_info))
-        .route("/$/server/memory", get(server_memory))
-        .route("/$/metrics", get(crate::obs::metrics_endpoint))
-        .route("/$/ready", get(crate::obs::ready_endpoint))
-        .route("/$/ready/{ds}", get(crate::obs::ready_dataset))
-        .route("/$/datasets", get(list_datasets).post(create_dataset))
-        .route(
-            "/$/datasets/{ds}",
-            get(get_dataset)
-                .post(fuseki::set_state)
-                .delete(delete_dataset),
-        )
-        .route("/$/datasets/{ds}/clone", post(clone_dataset))
-        .route("/$/datasets/{ds}/rename", post(rename_dataset))
-        .route("/$/stats/{ds}", get(stats).post(stats))
-        .route("/$/schema/{ds}", get(schema::summary))
-        .route("/$/schema/{ds}/classes", get(schema::classes))
-        .route("/$/schema/{ds}/predicates", get(schema::predicates))
-        .route("/$/schema/{ds}/shapes", get(schema::shapes))
-        .route("/$/schema/{ds}/constraints", get(schema::constraints))
-        .route("/$/schema/{ds}/profiles", get(schema::profiles))
-        .route("/$/schema/{ds}/diff", get(schema::diff))
-        .route("/$/ontology/{ds}", get(ontology::summary))
-        .route(
-            "/$/ontology/{ds}/axioms",
-            get(ontology::axioms).post(ontology::edit),
-        )
-        .route("/$/ontology/{ds}/entities", get(ontology::entities))
-        .route(
-            "/$/ontology/{ds}/entity",
-            get(ontology::entity).delete(ontology::remove_entity),
-        )
-        .route("/$/ontology/{ds}/check", post(ontology::check))
-        .route("/$/ontology/{ds}/classify", post(ontology::classify))
-        .route("/$/ontology/{ds}/parse", post(ontology::parse))
-        .route("/$/ontology/{ds}/dl-query", post(ontology::dl_query))
-        .route("/$/ontology/{ds}/diff", get(ontology::diff))
-        .route("/$/ontology/{ds}/search", get(ontology::search))
-        .route("/$/ontology/{ds}/hierarchy", get(ontology::hierarchy))
-        .route("/$/ontology/{ds}/individuals", get(ontology::individuals))
-        .route(
-            "/$/ontology/{ds}/classification",
-            get(ontology::kept_classification),
-        )
-        .route("/$/ontology/{ds}/term", get(ontology::term))
-        .route(
-            "/$/ontology/{ds}/imports",
-            get(ontology::imports_get).patch(ontology::imports_patch),
-        )
-        .route(
-            "/$/ontology/{ds}/imports/catalog",
-            post(ontology::imports_catalog),
-        )
-        .route(
-            "/$/ontology/{ds}/imports/fetch",
-            post(ontology::imports_fetch),
-        )
-        .route(
-            "/$/ontology/{ds}/patterns/preview",
-            post(ontology::patterns_preview),
-        )
-        .route(
-            "/$/ontology/{ds}/patterns/apply",
-            post(ontology::patterns_apply),
-        )
-        .route(
-            "/$/ontology/{ds}/coedit/presence",
-            get(ontology::coedit_presence_get)
-                .post(ontology::coedit_presence_post)
-                .delete(ontology::coedit_presence_delete),
-        )
-        .route(
-            "/$/ontology/{ds}/coedit/stream",
-            get(ontology::coedit_stream),
-        )
-        .route("/$/graph/{ds}/groups", post(graph::groups))
-        .route("/$/graph/{ds}/facets", post(graph::facets))
-        .route("/$/skos/shapes", get(skos_shapes))
-        .route("/$/forms/{ds}", get(forms_model))
-        .route("/$/forms/{ds}/check", post(forms_check))
-        .route("/$/forms/{ds}/save", post(forms_save))
-        .route("/$/compact/{ds}", post(compact))
-        .route("/$/backup/{ds}", post(backup))
-        .route(
-            "/$/reason/{ds}",
-            get(reason_status).post(reason).delete(unreason),
-        )
-        .route(
-            "/$/reason/{ds}/auto",
-            axum::routing::put(reason_auto_set).delete(reason_auto_clear),
-        )
-        .route(
-            "/$/reason/{ds}/query",
-            get(reason_query_get)
-                .put(reason_query_set)
-                .delete(reason_query_clear),
-        )
-        .route("/$/reason/{ds}/diagnostics", get(reason_diagnostics))
-        .route("/$/reason/{ds}/explain", post(explain::explain))
-        .route("/$/reason/{ds}/diff", get(entailments::diff))
-        .route("/$/reason/{ds}/justify", post(entailments::justify))
-        .route("/$/tasks", get(list_tasks))
-        .route("/$/tasks/{id}", get(get_task).delete(cancel_task))
-        .route("/$/prefixes/{ds}", get(prefixes))
-        .route("/$/cache/clear/{ds}", post(clear_cache))
-        .route(
-            "/$/text/{ds}",
-            get(text_status).put(text_enable).delete(text_disable),
-        )
-        .route("/$/text/{ds}/rebuild", post(text_rebuild))
-        .route(
-            "/$/quota/{ds}",
-            get(budgets::get_quota)
-                .put(budgets::put_quota)
-                .delete(budgets::delete_quota),
-        )
-        // Body-aware run admission wraps this route's restore guard, and only this
-        // route pays for it (the global restore guard skips it, see `ALGO_RUN`).
-        .route(
-            "/$/algo/{ds}/run",
-            post(algo::run)
-                .layer(axum::middleware::from_fn_with_state(
-                    state.clone(),
-                    restoring_guard,
-                ))
-                .layer(axum::middleware::from_fn_with_state(
-                    state.clone(),
-                    algo::admit_run,
-                )),
-        )
-        .route("/$/algo/{ds}/projections", get(algo::list))
-        .route(
-            "/$/algo/{ds}/projections/{name}",
-            get(algo::get_one)
-                .put(algo::put_one)
-                .delete(algo::delete_one),
-        )
-        .route("/$/queries/{ds}", get(queries::list))
-        .route(
-            "/$/queries/{ds}/{name}",
-            get(queries::get_query)
-                .put(queries::put_query)
-                .delete(queries::delete_query),
-        )
-        .route("/$/queries/{ds}/{name}/versions", get(queries::versions))
-        .route("/$/mappings/{ds}", get(mappings::list))
-        .route(
-            "/$/mappings/{ds}/{name}",
-            get(mappings::get_mapping)
-                .put(mappings::put_mapping)
-                .delete(mappings::delete_mapping),
-        )
-        .route("/$/mappings/{ds}/{name}/versions", get(mappings::versions))
-        .route(
-            "/{ds}/mappings/{name}/run",
-            post(mappings::run).layer(DefaultBodyLimit::max(
-                state
-                    .limits
-                    .max_upload_bytes
-                    .map_or(usize::MAX, |b| b as usize),
-            )),
-        )
-        .route("/{ds}/queries/{name}", get(queries::run).post(queries::run))
-        .route("/$/views/{ds}", get(views::list))
-        .route(
-            "/$/views/{ds}/{name}",
-            get(views::get_view)
-                .put(views::put_view)
-                .delete(views::delete_view),
-        )
-        .route("/$/views/{ds}/{name}/rebuild", post(views::rebuild))
-        .route("/{ds}/live", get(live::live))
-        .route("/$/commits/{ds}", get(list_commits))
-        .route("/$/commits/{ds}/timeline", get(timeline::timeline))
-        .route("/$/commits/{ds}/{reference}", get(get_commit))
-        .route(
-            "/$/branches/{ds}",
-            get(branches::list)
-                .post(branches::create)
-                .patch(branches::patch_settings),
-        )
-        .route(
-            "/$/branches/{ds}/{name}",
-            get(branches::get_branch)
-                .patch(branches::patch_branch)
-                .delete(branches::delete_branch),
-        )
-        .route("/$/branches/{ds}/{name}/relink", post(branches::relink))
-        .route(
-            "/$/gate/{ds}/{name}",
-            get(branches::get_gate).put(branches::put_gate),
-        )
-        .route("/$/gate/{ds}/{name}/runs", get(branches::gate_runs))
-        .route(
-            "/$/merge/{ds}",
-            get(branches::preview).post(branches::merge),
-        )
-        .route(
-            "/$/revert/{ds}",
-            get(branches::preview_revert).post(branches::revert),
-        )
-        .route(
-            "/$/cherry-pick/{ds}",
-            get(branches::preview_cherry_pick).post(branches::cherry_pick),
-        )
-        .route("/$/commit-graph/{ds}", get(commit_graph::get))
-        .route("/{ds}", any(dataset_root))
-        .route("/{ds}/sparql", any(query_endpoint))
-        .route("/{ds}/query", any(query_endpoint))
-        .route("/{ds}/sparql/diff", post(sparql_diff::sparql_diff))
-        .route("/{ds}/update", post(update_endpoint))
-        .route("/{ds}/data", any(gsp))
-        .route("/{ds}/get", get(gsp).head(gsp))
-        .route(
-            "/{ds}/upload",
-            post(upload).layer(DefaultBodyLimit::max(
-                state
-                    .limits
-                    .max_upload_bytes
-                    .map_or(usize::MAX, |b| b as usize),
-            )),
-        )
-        .route(
-            "/{ds}/patch",
-            any(patch::patch).layer(DefaultBodyLimit::max(
-                state
-                    .limits
-                    .max_upload_bytes
-                    .map_or(usize::MAX, |b| b as usize),
-            )),
-        )
-        .route("/{ds}/explain", get(explain).post(explain))
-        .route("/{ds}/text", get(text_search).post(text_search))
-        .route("/{ds}/diff", get(diff::diff))
-        .route("/{ds}/changes", get(changes::changes))
-        .route("/{ds}/history", get(hist::history))
-        .route("/{ds}/shacl", post(shacl))
-        .route("/{ds}/shex", post(shex::shex))
-        .route("/{ds}/prefixes", any(dataset_prefixes))
-        .route(
-            "/$/snapshots/{ds}",
-            get(history::list_snapshots).post(history::create_snapshot),
-        )
-        .route(
-            "/$/snapshots/{ds}/{name}",
-            get(history::get_snapshot).delete(history::delete_snapshot),
-        )
-        .route(
-            "/$/snapshots/{ds}/{name}/text",
-            put(history::rebuild_snapshot_text).delete(history::drop_snapshot_text),
-        )
-        .route(
-            "/$/history/{ds}",
-            get(history::get_history).put(history::put_history),
-        )
-        .route(
-            "/$/validation/{ds}",
-            get(validation::get_validation)
-                .put(validation::put_validation)
-                .delete(validation::delete_validation),
-        );
-    // the spatial index (`/$/geo`)
-    let app = app.merge(crate::geo::routes());
-    // evidence-profile settings (`/$/evidence`)
-    let app = app.merge(crate::evidence::routes());
-    // durable jobs (`/$/jobs`)
-    let app = app.merge(crate::jobs::routes());
-    // git ref sync and inbound webhooks (`/$/git-sync`, F25 Phase 3)
-    let app = app.merge(crate::git_sync::routes());
-    // the GraphQL endpoint (`/{ds}/graphql`, `/$/graphql`)
-    #[cfg(feature = "graphql")]
-    let app = app.merge(graphql::routes());
-    // Fuseki's admin routes that Sparkles has no route of its own for
-    let app = app.merge(fuseki::routes());
-    // automatic compaction (`/$/compaction`)
-    let app = app.merge(crate::compaction::routes());
-    // F10 Phase 2a replication (`/$/replication/*`, `/$/health/*`)
-    let app = app.merge(crate::replication::routes());
-    // vector indexes (`/$/vector`)
-    let app = app.merge(crate::vector::routes());
-    // RDFS on read (`/$/rdfs`)
-    let app = app.merge(crate::rdfs::routes());
-    // DESCRIBE settings (`/$/describe`)
-    let app = app.merge(describe::routes());
-    let app = app.merge(aggerrors::routes());
-    // model providers, memory settings and suggested examples (C18)
-    let app = app.merge(crate::models::http::routes());
-    let app = app.merge(crate::assist::routes());
-    let app = app.merge(crate::settings::http::routes());
-    let app = app.merge(crate::resources::http::routes());
-    let app = app.merge(crate::linked_data::http::routes());
-    // outbound notifications: status and test sends (C21)
-    let app = app.merge(crate::notify::http::routes());
-    let app = app.merge(crate::watches::http::routes());
-    let app = app.merge(crate::governance::http::routes());
-    // assistant settings, ask history and usage (C18 §3.5, §5.5, §6.4)
-    let app = app.merge(crate::assistant::routes());
-    // backup repositories, per-dataset backups and backup policies
-    #[cfg(feature = "backup")]
-    let app = app.merge(crate::backup::http::routes());
-    // the formatter, with its own body limit
-    #[cfg(feature = "fmt")]
-    let app = app.merge(format::routes(&state));
-    // extension routes supplied by the caller (web UI, MCP, Ask, Explain, Ingest, GraphRAG)
-    let app = app.merge(extra.router);
-    let app = app
-        // replication fencing, minCommit wait and Sparkles-Replication header (inside auth
-        // so hidden datasets stay 404)
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            crate::replication::admin::replication_middleware,
-        ))
-        // a dataset being replaced in place answers 503 (inside the auth layer, so a
-        // hidden dataset stays a 404)
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            global_restoring_guard,
-        ))
-        .layer(axum::middleware::from_fn(error_request_id))
-        // for extractors without a ceiling of their own (see `limited_body!`)
-        .layer(DefaultBodyLimit::max(
-            state
-                .limits
-                .max_admin_body_bytes
-                .map_or(usize::MAX, |b| b as usize),
-        ))
-        .layer(state.http_compression.layer())
-        // compressed request bodies: marked (outermost), decompressed, then capped
-        .layer(axum::middleware::from_fn_with_state(
-            state.limits.max_decompressed_bytes,
-            crate::compress::limit_decompressed,
-        ))
-        .layer(tower_http::decompression::RequestDecompressionLayer::new())
-        .layer(axum::middleware::from_fn(crate::compress::mark_encoded));
-    // admission to the query memory pool, inside the rate limiter so that its
-    // concurrency caps answer first
-    let app = app.layer(axum::middleware::from_fn_with_state(
-        state.clone(),
-        crate::server_memory::admit,
-    ));
-    // inside `observe` (limited requests are logged and counted) and CORS (browsers
-    // can read the 429); inside the auth layer, which puts the principal in the request
-    let app = match &state.rate_limit {
-        Some(rl) => app.layer(axum::middleware::from_fn_with_state(
-            rl.clone(),
-            crate::ratelimit::limit,
-        )),
-        None => app,
-    };
-    let app: Router = app
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            crate::auth::middleware,
-        ))
-        .layer(axum::Extension(crate::auth::McpEndpointMounted(
-            mcp_mounted,
-        )))
-        // outside the auth layer: names the client, and charges its failed credential checks
-        // to it (an address that failed too often has its password checks refused)
-        .layer(axum::middleware::from_fn_with_state(
-            state.rate_limit.clone(),
-            crate::ratelimit::admit,
-        ))
-        .layer(cors)
-        .layer(axum::middleware::from_fn(security_headers))
-        .layer(
-            tower_http::trace::TraceLayer::new_for_http()
-                .make_span_with(crate::obs::MakeSpan)
-                .on_request(())
-                // the access log is written by `obs::observe`
-                .on_response(()),
-        )
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            crate::obs::observe,
-        ))
-        .layer(axum::middleware::map_request(authority_host))
-        .with_state(state.clone());
-    // the branch a request chooses, before the routes above see it: the path form
-    // `/{ds}@{branch}/…` is routed as `/{ds}/…` (an outer router sends every request
-    // through this layer to them)
-    Router::new()
-        .fallback_service(app)
-        .layer(axum::middleware::from_fn_with_state(
-            state,
-            branches::select,
-        ))
-        // outermost, so that a request counts as active from its first byte to the end
-        // of its response body (see `alloc`)
-        .layer(axum::middleware::from_fn(
-            crate::resources::manager::no_store,
-        ))
-        .layer(axum::middleware::from_fn(crate::alloc::track))
-}
-
-/// HTTP/2 requests carry their host as the `:authority` pseudo-header, not `Host`: it is
-/// copied into `Host` when that is absent, so that the checks that read `Host` (the
-/// server's own origin, the names an open server answers) see it for both versions.
-async fn authority_host(mut req: axum::extract::Request) -> axum::extract::Request {
-    if !req.headers().contains_key(header::HOST)
-        && let Some(v) = req
-            .uri()
-            .authority()
-            .and_then(|a| header::HeaderValue::from_str(a.as_str()).ok())
-    {
-        req.headers_mut().insert(header::HOST, v);
-    }
-    req
-}
-
-#[cfg(test)]
-mod budgets_tests;
-#[cfg(test)]
-mod compress_tests;
-#[cfg(test)]
-mod diff_tests;
-#[cfg(test)]
-mod dry_run_tests;
-#[cfg(all(test, feature = "shacl"))]
-mod forms_tests;
-#[cfg(test)]
-mod history_tests;
-#[cfg(test)]
-mod limits_tests;
-#[cfg(test)]
-mod managed_tests;
-
-#[cfg(test)]
-mod obs_tests;
-#[cfg(test)]
-mod patch_tests;
-#[cfg(test)]
-mod pool_tests;
-#[cfg(all(test, feature = "reasoning"))]
-mod reason_limit_tests;
-
-#[cfg(test)]
-mod self_service_tests;
-#[cfg(test)]
-mod stream_idle_tests;
-#[cfg(all(test, feature = "text"))]
-mod text_tests;
-#[cfg(all(test, feature = "shacl"))]
-mod validation_tests;
-#[cfg(test)]
-mod writer_goldens_tests;
+pub type St = State<Arc<AppState>>;

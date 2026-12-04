@@ -10,20 +10,85 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod audit;
-mod branches;
-#[cfg(feature = "reasoning")]
-mod derived_table_cache;
 mod evidence;
-#[cfg(feature = "reasoning")]
-mod explain;
-#[cfg(feature = "shacl")]
-mod forms;
-#[cfg(feature = "graphql")]
-mod graphql;
 mod graphrag;
-pub(super) mod graphs;
+pub(super) mod graphs {
+    use super::user_pw;
+
+    pub(crate) const DATA: &str = r#"@prefix ex: <http://ex/> .
+ex:d ex:p "default fox" .
+<http://ex/a/1> { ex:a1 ex:p "alpha fox" . ex:a1 ex:q ex:d . }
+<http://ex/a/2> { ex:a2 ex:p "alpha two" . }
+<http://ex/b/1> { ex:b1 ex:p "secret fox" . ex:b1 ex:q ex:a1 . ex:a1 ex:q ex:b1 . }
+"#;
+
+    pub(crate) fn users() -> String {
+        format!(
+            r#"
+[[users]]
+name = "gfull"
+password = "{gfull}"
+datasets = {{ graphs = "write" }}
+
+[[users]]
+name = "gra"
+password = "{gra}"
+[[users.grants]]
+dataset = "graphs"
+level = "read"
+graphs = ["http://ex/a/*"]
+
+[[users]]
+name = "grad"
+password = "{grad}"
+[[users.grants]]
+dataset = "graphs"
+level = "read"
+graphs = ["urn:x-arq:DefaultGraph", "http://ex/a/*"]
+[[users.grants]]
+dataset = "graphs"
+level = "write"
+graphs = ["http://ex/a/1"]
+
+[[users]]
+name = "gep"
+password = "{gep}"
+[[users.grants]]
+dataset = "graphs"
+level = "read"
+endpoints = ["gsp-r"]
+
+[[users]]
+name = "gupd"
+password = "{gupd}"
+[[users.grants]]
+dataset = "graphs"
+level = "write"
+endpoints = ["update"]
+
+[[users]]
+name = "gmix"
+password = "{gmix}"
+[[users.grants]]
+dataset = "graphs"
+level = "read"
+endpoints = ["query"]
+[[users.grants]]
+dataset = "graphs"
+level = "read"
+graphs = ["http://ex/a/1"]
+endpoints = ["gsp-r", "info"]
+"#,
+            gfull = user_pw("gfull"),
+            gra = user_pw("gra"),
+            grad = user_pw("grad"),
+            gep = user_pw("gep"),
+            gupd = user_pw("gupd"),
+            gmix = user_pw("gmix"),
+        )
+    }
+}
 mod helpers;
-mod io_profile;
 use helpers::*;
 #[cfg(feature = "mcp")]
 mod mcp_oauth;
@@ -138,19 +203,16 @@ mod oidc {
         m
     }
 }
-#[cfg(feature = "ontology")]
-mod ontology;
-mod overview;
-mod paths;
-mod proxy;
-mod refused;
-mod rename;
 mod server_settings;
-mod sessions;
-mod stored_queries;
-mod tasks;
-mod tokens;
-pub(super) mod triples;
+mod tokens {
+    use super::*;
+
+    pub(super) async fn mint_as(app: &Router, creds: &[(&str, &str)], body: &str) -> R {
+        let mut h = vec![("content-type", "application/json")];
+        h.extend_from_slice(creds);
+        call(app, "POST", "/$/auth/tokens", &h, body).await
+    }
+}
 
 /// Fast argon2id hash for in-process test fixtures (avoids exposing weak-cost hashing
 /// from `sparkles-runtime` outside `#[cfg(test)]`).
@@ -310,6 +372,7 @@ impl AuthServer {
     }
 
     /// A new server state from the same data directory and configuration (a restart).
+    #[allow(dead_code)]
     pub fn restart(self) -> AuthServer {
         let AuthServer {
             dir,
@@ -591,6 +654,7 @@ pub(super) async fn csrf_of(app: &Router, cookie: &str) -> String {
 }
 
 /// The value of an `sparkles_auth_*` or other metric line.
+#[allow(dead_code)]
 pub(super) async fn metric(app: &Router, line_prefix: &str) -> u64 {
     let m = get_as(app, "/$/metrics", Some(&bearer(&t_prom())))
         .await
@@ -1817,10 +1881,10 @@ async fn whoami_reports_permissions() {
 fn route_coverage() {
     // the routers: `http::router` up to its layers, and the auth routes
     let routers = [
-        include_str!("../../../../../sparkles-runtime/src/http.rs"),
+        include_str!("../../../../../sparkles-http/src/lib.rs"),
         include_str!("../../../ui.rs"),
-        include_str!("../../../../../sparkles-runtime/src/http/format.rs"),
-        include_str!("../../../../../sparkles-runtime/src/http/fuseki.rs"),
+        include_str!("../../../../../sparkles-http/src/format.rs"),
+        include_str!("../../../../../sparkles-http/src/fuseki.rs"),
         include_str!("../../../../../sparkles-runtime/src/geo.rs"),
         include_str!("../../../../../sparkles-runtime/src/auth/api.rs"),
         include_str!("../../../../../sparkles-runtime/src/auth/handlers.rs"),

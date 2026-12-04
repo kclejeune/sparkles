@@ -29,13 +29,20 @@ use std::time::{Duration, SystemTime};
 use tracing::Span;
 
 #[cfg(feature = "otel")]
-mod sdk;
-#[cfg(all(test, feature = "otel"))]
-mod tests;
+#[doc(hidden)]
+pub mod sdk;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static QUERY_TEXT: AtomicBool = AtomicBool::new(false);
 static PLAN_SPANS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(test, feature = "failpoints"))]
+#[doc(hidden)]
+pub fn enable_for_tests(query_text: bool, plan_spans: bool) {
+    QUERY_TEXT.store(query_text, Ordering::Relaxed);
+    PLAN_SPANS.store(plan_spans, Ordering::Relaxed);
+    ON.store(true, Ordering::Relaxed);
+}
 
 /// Whether OpenTelemetry is exporting.
 #[inline]

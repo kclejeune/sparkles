@@ -21,14 +21,14 @@ pub use sparkles_runtime::{
     validation_common,
 };
 
-/// Re-exports `sparkles_runtime::http` while overriding `router` so intra-crate tests and
+/// Re-exports `sparkles_http` while overriding `router` so intra-crate tests and
 /// `memory_cmd --loc` get the core server router with all MCP/Ask/Explain/Ingest/GraphRAG
 /// routes merged and hooks registered.
 #[cfg(test)]
 pub(crate) mod router_tests;
 
 pub mod http {
-    pub use sparkles_runtime::http::*;
+    pub use sparkles_http::*;
 
     pub fn router(state: std::sync::Arc<crate::state::AppState>) -> axum::Router {
         crate::router(state)
@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 /// All HTTP routes provided by `sparkles-mcp` (Ask, Explain, MCP REST/review/streamable-HTTP,
 /// Ingest, Memory maintenance, and GraphRAG), together with whether `/$/mcp` was mounted.
-pub fn routes(state: &Arc<AppState>) -> sparkles_runtime::http::ExtraRoutes {
+pub fn routes(state: &Arc<AppState>) -> sparkles_http::ExtraRoutes {
     install_hooks(state);
     let app = Router::new()
         .merge(ask::http::routes())
@@ -55,11 +55,11 @@ pub fn routes(state: &Arc<AppState>) -> sparkles_runtime::http::ExtraRoutes {
         .merge(ingest::maintain::routes())
         .merge(graphrag::http::routes());
     match mcp::http::route(state) {
-        Some(r) => sparkles_runtime::http::ExtraRoutes {
+        Some(r) => sparkles_http::ExtraRoutes {
             router: app.route("/$/mcp", r),
             mcp_mounted: true,
         },
-        None => sparkles_runtime::http::ExtraRoutes::new(app),
+        None => sparkles_http::ExtraRoutes::new(app),
     }
 }
 
@@ -92,7 +92,7 @@ pub fn install_hooks(state: &AppState) {
 pub fn router(state: Arc<AppState>) -> Router {
     install_hooks(&state);
     let extra = routes(&state);
-    sparkles_runtime::http::router_with_extra(state, extra)
+    sparkles_http::router_with_extra(state, extra)
 }
 
 #[cfg(test)]
@@ -370,7 +370,7 @@ mod integration_hook_tests {
         crate::mcp::http::set_conf(&bound_state, Some(dummy_conf.clone())).unwrap();
         assert!(crate::mcp::http::set_conf(&bound_state, Some(dummy_conf)).is_err());
         assert!(crate::routes(&bound_state).mcp_mounted);
-        assert!(!sparkles_runtime::http::ExtraRoutes::default().mcp_mounted);
+        assert!(!sparkles_http::ExtraRoutes::default().mcp_mounted);
 
         // An unrelated extension type stored on AppState cannot collide with or panic ingest::runtime.
         core_only

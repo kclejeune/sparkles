@@ -3,17 +3,17 @@
 use super::*;
 
 /// Request bodies up to this size are kept in memory; larger ones go to a temp file.
-pub(super) const SPOOL_AFTER: usize = 16 << 20;
+pub const SPOOL_AFTER: usize = 16 << 20;
 
 /// A request body: in memory, or spooled to a temporary file that lives as long as this.
-pub(super) enum Spooled {
+pub enum Spooled {
     Memory(Vec<u8>),
     File(tempfile::NamedTempFile),
 }
 
 impl Spooled {
     /// The body as an RDF source, and the temporary file to keep until it is read.
-    pub(super) fn into_source(
+    pub fn into_source(
         self,
         format: impl Into<sparkles::io::RdfSyntax>,
         graph: Option<oxrdf::NamedNode>,
@@ -50,11 +50,7 @@ fn body_error(e: axum::Error) -> ApiError {
 /// Read a whole request body of at most `limit` bytes (`flag` names the setting): `413`
 /// before more than that is held. This runs inside the decompression layer, so the
 /// limit counts decompressed bytes.
-pub(super) async fn read_body(
-    body: axum::body::Body,
-    limit: Option<u64>,
-    flag: &str,
-) -> ApiResult<Bytes> {
+pub async fn read_body(body: axum::body::Body, limit: Option<u64>, flag: &str) -> ApiResult<Bytes> {
     use futures_util::StreamExt;
     use http_body::Body as _;
     let max = limit.unwrap_or(u64::MAX);
@@ -150,14 +146,14 @@ limited_body!(
 );
 
 /// How often, in bytes written, a spooled body re-checks the free disk space.
-pub(super) const DISK_CHECK_EVERY: u64 = 64 << 20;
+pub const DISK_CHECK_EVERY: u64 = 64 << 20;
 
 /// The ceilings of a streamed request body (Graph Store writes, uploads): its size
 /// after decoding (`--max-upload-mb`), and the free space its temporary files leave on
 /// disk (`--min-free-disk-mb`).
 pub struct BodyBudget {
     max: Option<u64>,
-    pub(super) reserve: Option<u64>,
+    pub reserve: Option<u64>,
     read: u64,
     /// bytes written since the last free-space check (`None`: not checked yet)
     unchecked: Option<u64>,
@@ -221,16 +217,16 @@ impl BodyBudget {
 }
 
 /// Free space for an unprivileged user on the file system of a directory.
-pub(super) use sparkles::disk::free_bytes as free_disk_bytes;
+pub use sparkles::disk::free_bytes as free_disk_bytes;
 
 /// Read a request body, spooling it to a temporary file once it passes
 /// [`SPOOL_AFTER`] bytes, so a large upload is never held in memory whole. Large
 /// sources then take the bulk path, which parses them as a stream.
-pub(super) async fn spool(body: axum::body::Body, budget: &mut BodyBudget) -> ApiResult<Spooled> {
+pub async fn spool(body: axum::body::Body, budget: &mut BodyBudget) -> ApiResult<Spooled> {
     spool_after(body, SPOOL_AFTER, budget).await
 }
 
-pub(super) async fn spool_after(
+pub async fn spool_after(
     body: axum::body::Body,
     limit: usize,
     budget: &mut BodyBudget,

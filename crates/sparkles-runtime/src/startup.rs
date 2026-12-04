@@ -19,7 +19,7 @@ use std::time::Instant;
 pub const DEFAULT_OPEN_THREADS: usize = 4;
 
 /// A test's hook that runs before a dataset opens.
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub type Hook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// How startup opens the datasets.
@@ -30,7 +30,7 @@ pub struct Options {
     /// a dataset that fails to open stops the server (`--require-all-datasets`)
     pub require_all: bool,
     /// runs on the opening thread just before each dataset opens
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub before_open: Option<Hook>,
 }
 
@@ -41,7 +41,7 @@ impl Default for Options {
                 .map_or(1, |n| n.get())
                 .min(DEFAULT_OPEN_THREADS),
             require_all: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             before_open: None,
         }
     }
@@ -204,12 +204,12 @@ pub fn step_dataset(spec: &str) -> &str {
 
 /// Hooks that run in [`AppState::lookup`] between its first miss and the state checks,
 /// by dataset name (each test uses names of its own).
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub static LOOKUP_HOOKS: parking_lot::Mutex<
     std::collections::BTreeMap<String, Arc<dyn Fn() + Send + Sync>>,
 > = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub fn lookup_hook(name: &str) {
     let hook = LOOKUP_HOOKS.lock().get(name).cloned();
     if let Some(h) = hook {
@@ -219,12 +219,12 @@ pub fn lookup_hook(name: &str) {
 
 /// Hooks that run at the end of a startup step for a dataset, by dataset name: so far
 /// after each data load of `--fuseki-config`.
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub static STEP_HOOKS: parking_lot::Mutex<
     std::collections::BTreeMap<String, Arc<dyn Fn() + Send + Sync>>,
 > = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub fn step_hook(name: &str) {
     let hook = STEP_HOOKS.lock().get(name).cloned();
     if let Some(h) = hook {
@@ -286,7 +286,7 @@ fn open_all(
                         let Some(name) = queue.lock().pop_front() else {
                             break;
                         };
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "failpoints"))]
                         if let Some(hook) = &options.before_open {
                             hook(&name);
                         }
@@ -319,7 +319,7 @@ fn open_all(
 
 /// A hook for [`Options::before_open`] that holds the opening of chosen datasets until
 /// the test releases them.
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub mod gate {
     use parking_lot::{Condvar, Mutex};
     use std::collections::BTreeSet;

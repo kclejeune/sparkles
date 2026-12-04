@@ -27,8 +27,6 @@ use axum::routing::{get, post};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use sparkles_backup::RunRetention;
 use sparkles_backup::policy::{self, NameCtx, Schedule, Tz};
 use sparkles_backup::{
     BackupError, BackupSummary, Code, ConfigSource, CreateOptions, DatasetRunResult, GcOptions,
@@ -45,11 +43,13 @@ pub const MAX_RUNS: usize = 1000;
 /// `gcAfterRetention` collects a repository at most this often.
 const GC_INTERVAL: TimeDelta = TimeDelta::hours(24);
 
-fn fmt_time(t: DateTime<Utc>) -> String {
+#[doc(hidden)]
+pub fn fmt_time(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+#[doc(hidden)]
+pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s).ok().map(|t| t.to_utc())
 }
 
@@ -234,23 +234,30 @@ impl Engine for ServerEngine {
 /// The persisted scheduler state of one policy.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Persisted {
+#[doc(hidden)]
+pub struct Persisted {
     #[serde(default)]
-    last_scheduled_for: Option<String>,
+    #[doc(hidden)]
+    pub last_scheduled_for: Option<String>,
     #[serde(default)]
-    last_success: Option<String>,
+    #[doc(hidden)]
+    pub last_success: Option<String>,
     #[serde(default)]
-    consecutive_failures: u32,
+    #[doc(hidden)]
+    pub consecutive_failures: u32,
 }
 
 /// `policy-state.json`
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct StateFile {
+#[doc(hidden)]
+pub struct StateFile {
     #[serde(default)]
-    policies: BTreeMap<String, Persisted>,
+    #[doc(hidden)]
+    pub policies: BTreeMap<String, Persisted>,
     /// repository → the last `gcAfterRetention` start
     #[serde(default)]
-    gc: BTreeMap<String, String>,
+    #[doc(hidden)]
+    pub gc: BTreeMap<String, String>,
 }
 
 /// `policies.json`
@@ -260,10 +267,13 @@ struct PoliciesFile {
     policies: Vec<PolicyConfig>,
 }
 
-struct Inner {
-    state: StateFile,
+#[doc(hidden)]
+pub struct Inner {
+    #[doc(hidden)]
+    pub state: StateFile,
     /// newest first
-    runs: VecDeque<PolicyRun>,
+    #[doc(hidden)]
+    pub runs: VecDeque<PolicyRun>,
     /// policy → its running `backup-policy` task
     running: BTreeMap<String, String>,
     /// `sparkles_backup_policy_runs_total` by (policy, result)
@@ -281,10 +291,19 @@ pub struct Policies {
     read_only_logged: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(any(test, feature = "failpoints"))]
+impl Policies {
+    #[doc(hidden)]
+    pub fn test_inner(&self) -> &Mutex<Inner> {
+        &self.inner
+    }
+}
+
 /// Read a JSON file (the default when it does not exist). A file registered in
 /// `formats::SETTINGS` is checked for a version that this build does not read. None of
 /// the types read here deny unknown members, so the member stays in the value.
-fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &FsPath) -> anyhow::Result<T> {
+#[doc(hidden)]
+pub fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &FsPath) -> anyhow::Result<T> {
     match std::fs::read(path) {
         Ok(b) => {
             let v: serde_json::Value = serde_json::from_slice(&b)
@@ -306,7 +325,8 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &FsPath) -> anyhow::R
 }
 
 /// Write a JSON file. A file registered in `formats::SETTINGS` gets its version member.
-fn write_json<T: Serialize>(dir: &FsPath, file: &str, v: &T) -> anyhow::Result<()> {
+#[doc(hidden)]
+pub fn write_json<T: Serialize>(dir: &FsPath, file: &str, v: &T) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(file);
     let bytes = if sparkles::formats::settings_file(file).is_some() {
@@ -380,7 +400,7 @@ impl Policies {
     }
 
     /// Replace the engine (tests).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn set_engine(&self, engine: Arc<dyn Engine>) {
         *self.engine.write() = engine;
     }
@@ -405,7 +425,8 @@ impl Policies {
     }
 
     /// Add a finished (or skipped) run to the history and count it.
-    fn record(&self, inner: &mut Inner, run: PolicyRun) {
+    #[doc(hidden)]
+    pub fn record(&self, inner: &mut Inner, run: PolicyRun) {
         *inner
             .counts
             .entry((run.policy.clone(), result_str(run.result)))
@@ -611,7 +632,8 @@ impl Policies {
     /// `backup.overdue` for each policy (spec C21): an enabled policy that has missed
     /// two scheduled instants since its last success while no run of it goes on. The
     /// conditions of policies that are gone are cleared.
-    fn check_overdue(&self, st: &Arc<AppState>, policies: &[PolicyConfig], now: DateTime<Utc>) {
+    #[doc(hidden)]
+    pub fn check_overdue(&self, st: &Arc<AppState>, policies: &[PolicyConfig], now: DateTime<Utc>) {
         for p in policies {
             let (last, running) = {
                 let inner = self.inner.lock();
@@ -1479,7 +1501,3 @@ async fn list_runs(State(st): St, Path(name): Path<String>, Query(q): Query<Runs
         .runs(&name, q.limit.unwrap_or(50).clamp(1, MAX_RUNS));
     Ok(Json(PolicyRunList { runs }).into_response())
 }
-
-#[cfg(test)]
-#[path = "policies_tests.rs"]
-mod tests;

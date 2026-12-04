@@ -72,6 +72,10 @@ run "sparkles-runtime [no features]" -p sparkles-runtime --all-targets
 run "sparkles-runtime [auth]" -p sparkles-runtime --all-targets --features auth
 run "sparkles-runtime [backup]" -p sparkles-runtime --all-targets --features backup
 run "sparkles-runtime [mcp]" -p sparkles-runtime --all-targets --features mcp
+run "sparkles-http [no features]" -p sparkles-http --all-targets
+run "sparkles-http [auth]" -p sparkles-http --all-targets --features auth
+run "sparkles-http [backup]" -p sparkles-http --all-targets --features backup
+run "sparkles-http [mcp]" -p sparkles-http --all-targets --features mcp
 run "sparkles-mcp [no features]" -p sparkles-mcp --all-targets
 run "sparkles-mcp [auth]" -p sparkles-mcp --all-targets --features auth
 run "sparkles-mcp [backup]" -p sparkles-mcp --all-targets --features backup

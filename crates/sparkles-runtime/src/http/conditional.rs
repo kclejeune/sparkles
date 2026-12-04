@@ -19,7 +19,17 @@ use sparkles::guard::Precondition;
 use sparkles::store::Snapshot;
 
 /// Request header: a message recorded with the write's commit.
-pub(super) const SPARKLES_COMMIT_MESSAGE: &str = "sparkles-commit-message";
+/// Graph Store Protocol target graph selection.
+#[derive(Clone, Debug)]
+pub enum Target {
+    Default,
+    Named(String),
+    /// Fuseki's `?graph=union`: the union of the named graphs, read-only
+    Union,
+    Dataset,
+}
+
+pub const SPARKLES_COMMIT_MESSAGE: &str = "sparkles-commit-message";
 
 /// The serializations a tag can name, `owl`, the tag of the ontology summary
 /// (`GET /$/ontology/{ds}`), and `owl-head`, the tag of its head (`view=head`), which an
@@ -40,7 +50,7 @@ const FORMATS: [&str; 11] = [
 ];
 
 /// The entity tag of a Graph Store representation read at commit `seq`.
-pub(super) fn etag(dataset_id: DatasetId, seq: u64, ext: &str) -> String {
+pub fn etag(dataset_id: DatasetId, seq: u64, ext: &str) -> String {
     format!("W/\"{dataset_id}:{seq}:{ext}\"")
 }
 
@@ -106,7 +116,7 @@ fn names_commit(opaque: &str, id: DatasetId, seq: u64) -> bool {
 
 /// Extract the commit number from a single-tag `If-Match` header naming dataset `id`.
 #[cfg(feature = "ontology")]
-pub(super) fn if_match_commit(headers: &HeaderMap, id: DatasetId) -> Option<u64> {
+pub fn if_match_commit(headers: &HeaderMap, id: DatasetId) -> Option<u64> {
     let Tags::List(list) = tags(headers, header::IF_MATCH)? else {
         return None;
     };
@@ -165,7 +175,7 @@ fn failed(msg: &str) -> ApiError {
 
 /// An explicit authoring expectation, unlike a replication patch's foreign `prev`,
 /// must retain both the source UUID and its commit number.
-pub(super) fn expected_commit(text: &str) -> ApiResult<(DatasetId, u64)> {
+pub fn expected_commit(text: &str) -> ApiResult<(DatasetId, u64)> {
     let bad = || {
         err(
             StatusCode::BAD_REQUEST,
@@ -183,7 +193,7 @@ pub(super) fn expected_commit(text: &str) -> ApiResult<(DatasetId, u64)> {
 }
 
 /// What a conditional `GET`/`HEAD` gets instead of the representation.
-pub(super) enum ReadOutcome {
+pub enum ReadOutcome {
     /// send the representation
     Send,
     /// `304 Not Modified`
@@ -192,7 +202,7 @@ pub(super) enum ReadOutcome {
 
 /// Evaluate `If-Match` and `If-None-Match` for a read of a representation tagged `tag`
 /// at commit `seq` (RFC 9110 §13.2.2). `If-Match` fails with `412`.
-pub(super) fn check_read(
+pub fn check_read(
     headers: &HeaderMap,
     dataset_id: DatasetId,
     seq: u64,
@@ -218,7 +228,7 @@ pub(super) fn check_read(
 }
 
 /// The `304` of a conditional read: the headers the `200` would have had, no body.
-pub(super) fn not_modified(tag: &str) -> Response {
+pub fn not_modified(tag: &str) -> Response {
     let mut r = StatusCode::NOT_MODIFIED.into_response();
     if let Ok(v) = header::HeaderValue::from_str(tag) {
         r.headers_mut().insert(header::ETAG, v);
@@ -227,7 +237,7 @@ pub(super) fn not_modified(tag: &str) -> Response {
 }
 
 /// Add the tag (and `Vary: Accept` when the format was negotiated) to a response.
-pub(super) fn with_etag(mut r: Response, tag: &str, negotiated: bool) -> Response {
+pub fn with_etag(mut r: Response, tag: &str, negotiated: bool) -> Response {
     let h = r.headers_mut();
     if let Ok(v) = header::HeaderValue::from_str(tag) {
         h.insert(header::ETAG, v);
@@ -240,7 +250,7 @@ pub(super) fn with_etag(mut r: Response, tag: &str, negotiated: bool) -> Respons
 
 /// The precondition of a Graph Store write from its `If-Match` and `If-None-Match`
 /// fields, checked by the store with the writer lock held. `None` without either field.
-pub(super) fn write_precondition(
+pub fn write_precondition(
     headers: &HeaderMap,
     dataset_id: DatasetId,
     target: &Target,
@@ -293,7 +303,7 @@ pub(super) fn write_precondition(
 /// pattern preview entity tags (`owl-patterns.<hex>`), using the `(import_digest,
 /// pattern_digest)` pair computed by `expected_digests`.
 #[cfg(feature = "ontology")]
-pub(super) fn write_precondition_with_pattern_context(
+pub fn write_precondition_with_pattern_context(
     headers: &HeaderMap,
     dataset_id: DatasetId,
     target: &Target,
@@ -362,7 +372,7 @@ pub(super) fn write_precondition_with_pattern_context(
 /// The `Sparkles-Commit-Message` of a write: UTF-8, or an RFC 8187 extended value
 /// (`UTF-8''caf%C3%A9`) for clients that can only send ASCII. Checked with
 /// [`sparkles::annotations::validate_user_message`].
-pub(super) fn commit_message(headers: &HeaderMap) -> ApiResult<Option<Arc<str>>> {
+pub fn commit_message(headers: &HeaderMap) -> ApiResult<Option<Arc<str>>> {
     let Some(v) = headers.get(SPARKLES_COMMIT_MESSAGE) else {
         return Ok(None);
     };
@@ -382,10 +392,6 @@ pub(super) fn commit_message(headers: &HeaderMap) -> ApiResult<Option<Arc<str>>>
     };
     Ok(sparkles::annotations::validate_user_message(&text)?)
 }
-
-#[cfg(test)]
-#[path = "conditional_tests.rs"]
-mod http_tests;
 
 #[cfg(test)]
 mod tests {

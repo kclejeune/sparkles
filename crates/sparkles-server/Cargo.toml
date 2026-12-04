@@ -18,6 +18,7 @@ test = false
 [dependencies]
 sparkles = { workspace = true, features = ["zstd", "brotli"] }
 sparkles-runtime.workspace = true
+sparkles-http.workspace = true
 sparkles-openapi.workspace = true
 sparkles-lsp = { workspace = true, optional = true }
 sparkles-mcp = { workspace = true, optional = true }
@@ -108,32 +109,33 @@ sparkles-client = { workspace = true, features = ["blocking"] }
 default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "memory", "backup", "backup-encryption", "fmt", "tls", "graphql", "pdf", "pdf-ocr", "office", "embed-local", "mapping-sqlite", "mapping-parquet"]
 # SQLite connections of R2RML and RML mappings (`sparkles map`, `--connection`, the
 # `connections` settings kind); bundles SQLite's C sources
-mapping-sqlite = ["sparkles/mapping-sqlite", "sparkles-runtime/mapping-sqlite"]
+mapping-sqlite = ["sparkles/mapping-sqlite", "sparkles-runtime/mapping-sqlite", "sparkles-http/mapping-sqlite"]
 # Parquet files as sources of RML and YARRRML mappings
-mapping-parquet = ["sparkles/mapping-parquet", "sparkles-runtime/mapping-parquet"]
+mapping-parquet = ["sparkles/mapping-parquet", "sparkles-runtime/mapping-parquet", "sparkles-http/mapping-parquet"]
 # RDFS / OWL RL / Jena-rules materialization (`/$/reason`, `sparkles infer`)
-reasoning = ["dep:sparkles-reasoner", "sparkles/reasoning", "sparkles-runtime/reasoning", "sparkles-mcp?/reasoning"]
+reasoning = ["dep:sparkles-reasoner", "sparkles/reasoning", "sparkles-runtime/reasoning", "sparkles-http/reasoning", "sparkles-mcp?/reasoning"]
 # the OWL 2 ontology of a dataset (`/$/ontology`, `sparkles ontology`, spec F21)
-ontology = ["reasoning", "sparkles/ontology", "sparkles-runtime/ontology", "sparkles-mcp?/ontology"]
+ontology = ["reasoning", "sparkles/ontology", "sparkles-runtime/ontology", "sparkles-http/ontology", "sparkles-mcp?/ontology"]
 # SHACL validation (`/{ds}/shacl`, `sparkles shacl`)
-shacl = ["dep:sparkles-shacl", "sparkles/shacl", "sparkles-runtime/shacl", "sparkles-mcp?/shacl"]
+shacl = ["dep:sparkles-shacl", "sparkles/shacl", "sparkles-runtime/shacl", "sparkles-http/shacl", "sparkles-mcp?/shacl"]
 # ShEx validation (`/{ds}/shex`, `sparkles shex`)
-shex = ["dep:sparkles-shex", "sparkles/shex", "sparkles-runtime/shex", "sparkles-mcp?/shex"]
+shex = ["dep:sparkles-shex", "sparkles/shex", "sparkles-runtime/shex", "sparkles-http/shex", "sparkles-mcp?/shex"]
 # full-text search (`text:query`, `/$/text`, `sparkles text-index`)
-text = ["sparkles/text", "sparkles-runtime/text", "sparkles-mcp?/text"]
+text = ["sparkles/text", "sparkles-runtime/text", "sparkles-http/text", "sparkles-mcp?/text"]
 # the ja-dict, zh-dict and ko-dict analyzers and `sparkles text-dict`, which installs their
 # dictionaries; the binary carries no dictionary
-text-cjk-dict = ["text", "sparkles/text-cjk-dict", "sparkles-runtime/text-cjk-dict"]
+text-cjk-dict = ["text", "sparkles/text-cjk-dict", "sparkles-runtime/text-cjk-dict", "sparkles-http/text-cjk-dict"]
 # GeoSPARQL (`geof:` functions, `spatial:` property functions, `/$/geo`, `sparkles geo-index`),
 # with projected CRSs an operator defines by proj4 strings (`--geo-crs`)
-geo = ["sparkles/geo", "sparkles/geo-proj4", "sparkles-runtime/geo", "sparkles-mcp?/geo"]
+geo = ["sparkles/geo", "sparkles/geo-proj4", "sparkles-runtime/geo", "sparkles-http/geo", "sparkles-mcp?/geo"]
 # GeoSPARQL: resolve EPSG codes through the EPSG-derived proj4 table of crs-definitions.
 # On by default; the binary then carries EPSG-derived data under the EPSG terms of use
 # (see THIRD_PARTY_LICENSES.md)
-geo-epsg = ["geo", "sparkles/geo-epsg", "sparkles-runtime/geo-epsg"]
+geo-epsg = ["geo", "sparkles/geo-epsg", "sparkles-runtime/geo-epsg", "sparkles-http/geo-epsg"]
 # authentication and dataset-level authorization (`serve --auth-config`, `sparkles auth`)
 auth = [
     "sparkles-runtime/auth",
+    "sparkles-http/auth",
     "sparkles-lsp?/auth",
     "sparkles-mcp?/auth",
     "dep:toml",
@@ -143,9 +145,9 @@ auth = [
     "dep:sparkles-client",
 ]
 # native TLS: `serve --tls-cert FILE --tls-key FILE`
-tls = ["dep:tokio-rustls", "sparkles-runtime/tls"]
+tls = ["dep:tokio-rustls", "sparkles-runtime/tls", "sparkles-http/tls"]
 # Model Context Protocol server for LLM agents (`sparkles mcp` on stdio, `serve --mcp`)
-mcp = ["dep:sparkles-mcp", "sparkles-runtime/mcp"]
+mcp = ["dep:sparkles-mcp", "sparkles-runtime/mcp", "sparkles-http/mcp"]
 # `sparkles memory`: import coding agents' memory and instruction files, sync them, and
 # print the brief (C18 §10.1); `--loc` serves the database in the process
 memory = ["mcp", "auth", "sparkles-mcp/memory", "dep:tower"]
@@ -163,28 +165,30 @@ pdf-ocr = ["pdf", "sparkles-mcp/pdf-ocr"]
 # local embedding models run in the process with Candle (spec F12): the `local` provider
 # kind of the model configuration. Included by default; no model is loaded without
 # a configured local provider. Custom builds can omit the runtime.
-embed-local = ["dep:sparkles-embed", "sparkles-runtime/embed-local"]
+embed-local = ["dep:sparkles-embed", "sparkles-runtime/embed-local", "sparkles-http/embed-local"]
 # backup repositories on a filesystem or S3: `/$/repositories`, `/$/backups/{ds}`,
 # `/$/backup-policies`, `sparkles repo …`, `sparkles backup create|list|restore|…`
-backup = ["dep:sparkles-backup", "dep:toml", "dep:zeroize", "sparkles/backup", "sparkles-runtime/backup", "sparkles-mcp?/backup"]
-backup-encryption = ["backup", "sparkles/backup-encryption", "sparkles-backup/encryption", "sparkles-runtime/backup-encryption"]
+backup = ["dep:sparkles-backup", "dep:toml", "dep:zeroize", "sparkles/backup", "sparkles-runtime/backup", "sparkles-http/backup", "sparkles-mcp?/backup"]
+backup-encryption = ["backup", "sparkles/backup-encryption", "sparkles-backup/encryption", "sparkles-runtime/backup-encryption", "sparkles-http/backup-encryption"]
 # the formatter: `sparkles fmt`, `sparkles lsp` and `POST /$/format`
 fmt = [
     "sparkles/fmt",
     "dep:sparkles-fmt",
     "dep:sparkles-lsp",
     "sparkles-runtime/fmt",
+    "sparkles-http/fmt",
     "sparkles-mcp?/fmt",
 ]
 # the read-only GraphQL adapter: `/{ds}/graphql`, `/$/graphql/{ds}`, `sparkles graphql`
-graphql = ["dep:sparkles-graphql", "sparkles/graphql", "sparkles-runtime/graphql", "sparkles-mcp?/graphql"]
+graphql = ["dep:sparkles-graphql", "sparkles/graphql", "sparkles-runtime/graphql", "sparkles-http/graphql", "sparkles-mcp?/graphql"]
 # mimalloc as the global allocator (faster joins than glibc malloc under concurrency);
 # without it, glibc's malloc_trim releases idle heap memory instead
-mimalloc = ["dep:sparkles-alloc", "sparkles-runtime/mimalloc"]
+mimalloc = ["dep:sparkles-alloc", "sparkles-runtime/mimalloc", "sparkles-http/mimalloc"]
 # OpenTelemetry: OTLP traces, metrics and logs (`serve --otel`, `OTEL_*`; off at run time
 # unless enabled)
 otel = [
     "sparkles-runtime/otel",
+    "sparkles-http/otel",
     "sparkles-mcp?/otel",
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",

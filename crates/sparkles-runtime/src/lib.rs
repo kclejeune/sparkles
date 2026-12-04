@@ -59,7 +59,6 @@ pub mod tls;
 pub mod tools;
 pub mod validation_common;
 pub mod vector;
-pub mod warm;
 pub mod watches;
 pub mod write_validation;
 

@@ -571,7 +571,7 @@ async fn bootstrap_dataset(
         if *fh_b.stopped.lock() {
             bail!("follower stopped before bootstrap publication");
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         fh_b.run_blocking_hook("bootstrap-publish");
         let published = publish_staged_new(&st_clone, &ds_name, staging.path())?;
         let _ = staging.disarm();
@@ -702,7 +702,7 @@ async fn bootstrap_from_f05_backup(
         if *fh_b.stopped.lock() {
             bail!("follower stopped before F05 backup bootstrap");
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         fh_b.run_blocking_hook("backup-bootstrap-publish");
         let staging_path = staging.path().to_path_buf();
         let req = sparkles_backup::RestoreRequest {
@@ -992,7 +992,7 @@ async fn sync_settings_if_changed(
         if *fh_b.paused.lock() {
             return Ok(());
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         fh_b.run_blocking_hook("apply-settings");
         apply_followed_settings(&ds_clone, &payload, Some(&expected))
     })
@@ -1040,7 +1040,7 @@ async fn fetch_and_apply_settings(
             if *h.paused.lock() {
                 return Ok(());
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             h.run_blocking_hook("apply-settings");
         }
         apply_followed_settings(&ds_clone, &payload, None)
@@ -1073,7 +1073,7 @@ async fn catch_up_via_capture(
         if *fh_b.stopped.lock() || *fh_b.paused.lock() {
             bail!("follower stopped or paused before generation adoption");
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         fh_b.run_blocking_hook("adopt-generation");
         let adopted = ds_handle
             .store
@@ -1668,12 +1668,12 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         if *fh_b.stopped.lock() {
                             return Ok(false);
                         }
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "failpoints"))]
                         fh_b.run_blocking_hook("adopt-lineage");
                         let prev_id = ds_c.store.dataset_id();
                         latch_if_diverged(&fh_b, ds_c.store.adopt_lineage(nid, &lineage))?;
                         let changed = ds_c.store.dataset_id() != prev_id;
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "failpoints"))]
                         fh_b.run_blocking_hook("after-adopt-lineage");
                         if changed {
                             fh_b.reset_observations();
@@ -2013,7 +2013,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             if *fh_b.stopped.lock() {
                                 return Ok(ds_c.store.head_commit().seq);
                             }
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "failpoints"))]
                             fh_b.run_blocking_hook("apply-batch");
                             latch_if_diverged(&fh_b, ds_c.store.apply_replicated_envelopes(&chunk))
                         })
@@ -2079,7 +2079,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             if *fh_b.stopped.lock() {
                                 return Ok(ds_c.store.head_commit().seq);
                             }
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "failpoints"))]
                             fh_b.run_blocking_hook("apply-batch");
                             latch_if_diverged(&fh_b, ds_c.store.apply_replicated_envelopes(&chunk))
                         })
@@ -2196,7 +2196,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         if *fh_b.stopped.lock() {
                             return Ok(ds_c.store.head_commit().seq);
                         }
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "failpoints"))]
                         fh_b.run_blocking_hook("apply-batch");
                         latch_if_diverged(&fh_b, ds_c.store.apply_replicated_envelopes(&chunk))
                     })
@@ -2260,7 +2260,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     if *fh_b.stopped.lock() {
                         return Ok(ds_c.store.head_commit().seq);
                     }
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "failpoints"))]
                     fh_b.run_blocking_hook("apply-batch");
                     latch_if_diverged(&fh_b, ds_c.store.apply_replicated_envelopes(&data_batch))
                 })

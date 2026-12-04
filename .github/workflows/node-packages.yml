@@ -31,6 +31,7 @@ on:
       - 'crates/sparkles-fmt/**'
       - 'crates/sparkles-geometry/**'
       - 'crates/sparkles-graphql/**'
+      - 'crates/sparkles-http/**'
       - 'crates/sparkles-incremental/**'
       - 'crates/sparkles-io/**'
       - 'crates/sparkles-lsp/**'

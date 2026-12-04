@@ -53,6 +53,14 @@ pub struct AutoCompact {
     states: Mutex<HashMap<String, DsState>>,
 }
 
+#[cfg(any(test, feature = "failpoints"))]
+impl AutoCompact {
+    #[doc(hidden)]
+    pub fn test_states(&self) -> &Mutex<HashMap<String, DsState>> {
+        &self.states
+    }
+}
+
 impl Default for AutoCompact {
     fn default() -> Self {
         AutoCompact {
@@ -73,7 +81,8 @@ pub fn default_threads() -> usize {
 
 /// What the scheduler knows of one dataset.
 #[derive(Default)]
-struct DsState {
+#[doc(hidden)]
+pub struct DsState {
     /// the running compaction task, and whether the scheduler started it
     task: Option<(String, bool)>,
     /// when the last compaction ended
@@ -84,7 +93,8 @@ struct DsState {
     /// what the last pass of the scheduler saw
     seen: Seen,
     last: Option<J>,
-    automatic_runs: u64,
+    #[doc(hidden)]
+    pub automatic_runs: u64,
     /// compactions by (mode, outcome)
     outcomes: BTreeMap<(&'static str, &'static str), u64>,
     seconds_sum: f64,
@@ -111,7 +121,7 @@ enum Decision {
 }
 
 impl AutoCompact {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn seed_test_published(&self, name: &str) {
         let mut states = self.states.lock();
         let s = states.entry(name.to_string()).or_default();
@@ -679,10 +689,6 @@ pub fn metrics(st: &AppState, out: &mut String) {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "compaction_tests.rs"]
-mod tests;
 
 /// The `serve` flags of automatic compaction.
 #[derive(clap::Args, Debug, Clone)]
