@@ -173,7 +173,8 @@ mod macos_tests {
                 before.rlim_cur = 0;
                 assert_ne!(before.rlim_max, 0);
                 assert_eq!(
-                    // SAFETY: only this child changes its own soft limit.
+                    // SAFETY: `&before` points to a valid, initialized, readable `libc::rlimit`,
+                    // and only this isolated child process lowers its own soft limit.
                     unsafe { libc::setrlimit(libc::RLIMIT_CORE, &before) },
                     0
                 );
@@ -199,7 +200,8 @@ mod macos_tests {
                 rlim_max: 0,
             };
             assert_ne!(
-                // SAFETY: this invalid request must fail; it cannot raise the hard ceiling.
+                // SAFETY: `&raised` points to a valid, initialized, readable `libc::rlimit`;
+                // this invalid request must fail and cannot raise the hard ceiling.
                 unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) },
                 0
             );
