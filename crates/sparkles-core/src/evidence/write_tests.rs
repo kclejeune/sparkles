@@ -2771,7 +2771,7 @@ fn publish_quads_refuses_projection_only_graph() {
         &[],
     )
     .unwrap_err();
-    assert_eq!(err.code(), "unsupported-profile");
+    assert_eq!(Error::from(err).code(), "unsupported-profile");
 }
 
 /// On a compacted disk-backed snapshot where preceding graphs are ordered before the

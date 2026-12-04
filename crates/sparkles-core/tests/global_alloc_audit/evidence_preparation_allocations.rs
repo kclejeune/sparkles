@@ -228,7 +228,7 @@ fn oversized_escaped_settings_iris_and_field_names_refuse_before_serde_scratch_c
         let (result, largest, _) =
             measure(|| sparkles_core::evidence::Settings::from_slice(json.as_bytes(), &control));
         let budget = matches!(
-            result,
+            result.map_err(Error::from),
             Err(Error::BudgetExceeded(Budget {
                 kind: BudgetKind::DecompressedBytes,
                 ..

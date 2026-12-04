@@ -13,6 +13,8 @@ repository = "https://github.com/kclejeune/sparkles"
 [workspace.dependencies]
 sparkles = { path = "crates/sparkles" }
 sparkles-core = { path = "crates/sparkles-core" }
+sparkles-evidence = { path = "crates/sparkles-evidence" }
+sparkles-io = { path = "crates/sparkles-io", default-features = false }
 sparkles-budget = { path = "crates/sparkles-budget" }
 sparkles-reasoner = { path = "crates/sparkles-reasoner" }
 sparkles-shacl = { path = "crates/sparkles-shacl" }

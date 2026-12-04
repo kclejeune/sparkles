@@ -3,7 +3,7 @@
 //!
 //! This table is the one place these aliases are declared. File names
 //! ([`crate::io::format_for_path`]), media types ([`crate::io::format_for_media_type`]),
-//! result format names ([`crate::sparql::results::rdf_format_from_name`]), Jena-style
+//! result format names, Jena-style
 //! syntax names ([`crate::io::DataSyntax::from_name`]) and the readers of the other
 //! crates look a syntax up here, so that an alias that one of them accepts is accepted by
 //! all of them. A caller that cannot handle a syntax, such as a writer and N3, leaves it

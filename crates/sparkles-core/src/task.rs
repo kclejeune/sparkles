@@ -218,6 +218,17 @@ impl Control {
     }
 }
 
+impl sparkles_evidence::ControlCheck for Control {
+    fn check(&self) -> sparkles_evidence::Result<()> {
+        match Control::check(self) {
+            Ok(()) => Ok(()),
+            Err(Error::Cancelled) => Err(sparkles_evidence::Error::Cancelled),
+            Err(Error::Timeout) => Err(sparkles_evidence::Error::Timeout),
+            Err(other) => Err(sparkles_evidence::Error::Invalid(other.to_string())),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

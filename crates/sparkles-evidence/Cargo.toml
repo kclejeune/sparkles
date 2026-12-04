@@ -1,0 +1,19 @@
+[package]
+name = "sparkles-evidence"
+description = "Pure evidence input model, canonical hashing, deterministic preparation, settings, JSON selection, and record/receipt encoding for Sparkles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sparkles-io = { workspace = true, default-features = false }
+base64.workspace = true
+oxiri.workspace = true
+oxrdf.workspace = true
+oxsdatatypes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

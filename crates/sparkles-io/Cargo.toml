@@ -1,0 +1,43 @@
+[package]
+name = "sparkles-io"
+description = "RDF/SPARQL syntax registry, compression codecs, nesting guards, Jena binary/XML formats, and parallel/streaming RDF I/O for Sparkles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sparkles-ontology.workspace = true
+oxiri.workspace = true
+oxrdf.workspace = true
+oxrdfio.workspace = true
+oxttl.workspace = true
+spargebra.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tempfile.workspace = true
+flate2.workspace = true
+bzip2.workspace = true
+liblzma.workspace = true
+lz4_flex.workspace = true
+quick-xml.workspace = true
+zstd = { workspace = true, optional = true }
+brotli = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[features]
+default = []
+# zstd inputs, dumps and backups (libzstd, a C build)
+zstd = ["dep:zstd"]
+# brotli inputs, dumps and backups (pure Rust)
+brotli = ["dep:brotli"]
+# test hooks (`parse_lines_in_blocks`) for downstream tests
+failpoints = []

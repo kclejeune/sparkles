@@ -7,12 +7,12 @@ license.workspace = true
 
 [dependencies]
 sparkles-budget.workspace = true
+sparkles-evidence.workspace = true
+sparkles-io = { workspace = true, default-features = false }
 sparkles-geometry = { workspace = true, default-features = false }
 sparkles-text = { workspace = true, default-features = false }
 sparkles-graph.workspace = true
 oxrdf.workspace = true
-# the OWL 2 functional-style syntax reader (spec F21 Phase 3)
-sparkles-ontology.workspace = true
 oxrdfio.workspace = true
 oxttl.workspace = true
 oxiri.workspace = true
@@ -55,15 +55,10 @@ flate2.workspace = true
 # AES-256-GCM for `--spill encrypted`. reqwest's rustls already brings it into the tree,
 # and sparkles-backup pins the same version.
 aws-lc-rs = "=1.18.1"
-bzip2.workspace = true
-liblzma.workspace = true
 zstd = { workspace = true, optional = true }
-brotli = { workspace = true, optional = true }
 quick_cache.workspace = true
 # Portable identity of the locked file across offline directory publication.
 same-file = "1.0.6"
-# TriX XML parser/writer (the version oxrdfxml and sparesults already use)
-quick-xml.workspace = true
 tantivy = { version = "0.26.2", default-features = false, features = ["mmap", "stemmer", "stopwords", "lz4-compression"], optional = true }
 tempfile.workspace = true
 
@@ -76,6 +71,7 @@ libc.workspace = true
 # as `Store::set_clock`, whichever packages a test run selects.
 sparkles-core = { workspace = true, features = ["failpoints"] }
 sparkles-graph = { workspace = true, features = ["failpoints"] }
+sparkles-io = { workspace = true, features = ["failpoints"] }
 # temporary until store/geo.rs test switches to sparkles_geometry::georust post-F10
 georust.workspace = true
 # the server's allocator, for the examples that measure memory
@@ -101,8 +97,8 @@ geo-epsg = ["geo-proj4", "sparkles-geometry/epsg"]
 # `ko-dict` analyzers, which read dictionaries that are installed separately
 text-cjk-dict = ["text", "sparkles-text/cjk-dict"]
 # zstd inputs, dumps and backups (libzstd, a C build), and zstd for the text doc store
-zstd = ["dep:zstd", "tantivy?/zstd-compression"]
+zstd = ["dep:zstd", "sparkles-io/zstd", "tantivy?/zstd-compression"]
 # brotli inputs, dumps and backups (pure Rust)
-brotli = ["dep:brotli"]
+brotli = ["sparkles-io/brotli"]
 # test hooks at named points of the store (`Store::set_failpoint`), for other crates' tests
-failpoints = ["sparkles-graph/failpoints"]
+failpoints = ["sparkles-graph/failpoints", "sparkles-io/failpoints"]

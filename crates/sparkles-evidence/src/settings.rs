@@ -2,8 +2,9 @@
 //! an authoritative configuration revision or grant managed graph ownership.
 
 use super::{ClaimKind, Sha256Digest};
-use crate::{Budget, BudgetKind, Error, Result, nesting, task::Control};
+use crate::{Budget, BudgetKind, ControlCheck, Error, Result};
 use serde::{Deserialize, Deserializer, Serialize, de};
+use sparkles_io::nesting;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -196,7 +197,7 @@ impl CanonicalSettings {
 impl Settings {
     /// Decode a complete effective object with a version preflight, preserving
     /// duplicate-field refusal rather than first collapsing it into a JSON map.
-    pub fn from_slice(bytes: &[u8], control: &Control) -> Result<Self> {
+    pub fn from_slice(bytes: &[u8], control: &dyn ControlCheck) -> Result<Self> {
         control.check()?;
         input_bound(bytes.len())?;
         let mut scanner = nesting::Scanner::new(nesting::Syntax::Json, nesting::MAX_ELEMENTS);
@@ -226,7 +227,7 @@ impl Settings {
 
     /// Validate syntax, roles and policies. Collision with another owner, branch
     /// origins, caller grants and admission are deliberately not proved here.
-    pub fn validate(&self, control: &Control) -> Result<()> {
+    pub fn validate(&self, control: &dyn ControlCheck) -> Result<()> {
         control.check()?;
         versions(self.format, self.profile)?;
         if self.enabled && (self.source_records.is_empty() || self.proposals.is_empty()) {
@@ -441,7 +442,7 @@ impl Settings {
     /// Version 1 uses sorted graph sets and lexically ordered JSON object keys.
     /// Every field is explicit, including disabled/empty settings. IRI lexical
     /// values are preserved; cross-role overlap does not duplicate ownership.
-    pub fn canonical(&self, control: &Control) -> Result<CanonicalSettings> {
+    pub fn canonical(&self, control: &dyn ControlCheck) -> Result<CanonicalSettings> {
         self.validate(control)?;
         fn sorted(graphs: &[String]) -> Vec<&str> {
             let mut out: Vec<_> = graphs.iter().map(String::as_str).collect();

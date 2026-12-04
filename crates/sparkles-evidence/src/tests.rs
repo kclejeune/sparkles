@@ -1,5 +1,6 @@
 use super::*;
-use crate::{Error, task::Control};
+use crate::Error;
+use crate::test_control::Control;
 use oxrdf::{BlankNode, Literal, NamedNode, Term, Triple, vocab::xsd};
 use std::collections::BTreeMap;
 use uuid::Uuid;

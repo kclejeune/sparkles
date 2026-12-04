@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_control::Control;
 
 fn enabled() -> Settings {
     Settings {

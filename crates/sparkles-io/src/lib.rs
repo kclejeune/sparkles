@@ -1,0 +1,51 @@
+//! Standalone RDF/SPARQL format parsing, serialization, compression codecs, nesting
+//! depth guards, Jena binary/XML formats, and streaming/parallel RDF I/O.
+
+pub mod codec;
+pub mod io;
+pub mod jena_formats;
+pub mod nesting;
+pub mod syntaxes;
+pub mod trix;
+
+#[doc(hidden)]
+pub use sparkles_ontology;
+
+/// Errors produced by compression codecs, nesting guards, Jena formats, and RDF I/O.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("RDF parse error: {0}")]
+    RdfParse(String),
+    #[error("decompressed byte budget exceeded: requested {requested} bytes (limit {limit})")]
+    DecompressedBytesExceeded { limit: u64, requested: u64 },
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("query timed out")]
+    Timeout,
+    #[error("query cancelled")]
+    Cancelled,
+}
+
+impl Error {
+    #[cold]
+    #[inline(never)]
+    pub fn invalid(msg: impl Into<String>) -> Self {
+        Error::Invalid(msg.into())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Conversion from an [`std::io::Error`] that may carry a typed engine or I/O error
+/// inside [`std::io::Error::other`], preserving the original error across crate boundaries.
+pub trait FromIoError: From<Error> + Send + 'static {
+    fn from_io_error(e: std::io::Error) -> Self {
+        Self::from(codec::io_error(e))
+    }
+}
+
+impl FromIoError for Error {}

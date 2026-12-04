@@ -5727,8 +5727,6 @@ dependencies = [
  "arc-swap",
  "aws-lc-rs",
  "base64 0.23.1",
- "brotli",
- "bzip2",
  "flate2",
  "fsst-rs",
  "geo",
@@ -5737,7 +5735,6 @@ dependencies = [
  "ipnet",
  "json-event-parser",
  "libc",
- "liblzma",
  "lz4_flex 0.14.0",
  "md-5",
  "memchr",
@@ -5750,7 +5747,6 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "proptest",
- "quick-xml 0.37.5",
  "quick_cache",
  "rand 0.10.3",
  "rayon",
@@ -5768,9 +5764,10 @@ dependencies = [
  "sparkles-alloc",
  "sparkles-budget",
  "sparkles-core",
+ "sparkles-evidence",
  "sparkles-geometry",
  "sparkles-graph",
- "sparkles-ontology",
+ "sparkles-io",
  "sparkles-text",
  "stacker",
  "tantivy",
@@ -5801,6 +5798,23 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokenizers",
+]
+
+[[package]]
+name = "sparkles-evidence"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "oxiri",
+ "oxrdf",
+ "oxsdatatypes",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "sparkles-io",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -5913,6 +5927,36 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "sparkles-io"
+version = "0.1.0"
+dependencies = [
+ "brotli",
+ "bzip2",
+ "flate2",
+ "liblzma",
+ "lz4_flex 0.14.0",
+ "memchr",
+ "memmap2",
+ "oxiri",
+ "oxrdf",
+ "oxrdfio",
+ "oxttl",
+ "parking_lot",
+ "proptest",
+ "quick-xml 0.37.5",
+ "rayon",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "spargebra",
+ "sparkles-ontology",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "zstd 0.14.3",
 ]
 
 [[package]]

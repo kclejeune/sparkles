@@ -74,9 +74,9 @@ impl std::fmt::Display for TrixError {
 
 impl std::error::Error for TrixError {}
 
-impl From<TrixError> for crate::error::Error {
+impl From<TrixError> for crate::Error {
     fn from(e: TrixError) -> Self {
-        crate::error::Error::RdfParse(e.to_string())
+        crate::Error::RdfParse(e.to_string())
     }
 }
 

@@ -6,7 +6,7 @@ use super::{
     model::{BoundaryInput, NormalizationInput, NormalizationStatus, ValidityInput},
     primitives::validate_iri,
 };
-use crate::{Error, Result, task::Control};
+use crate::{ControlCheck, Error, Result};
 use oxrdf::{Literal, NamedOrBlankNode, Term, Triple, vocab::xsd};
 use oxsdatatypes::{DateTime, TimezoneOffset};
 use std::collections::BTreeMap;
@@ -108,7 +108,10 @@ impl<'a> PreparedInput<'a> {
 
 /// Validate the candidate's local structure and hash its versioned data encoding.
 /// Existing records, snapshots and structured values still require runtime resolution.
-pub fn prepare_input<'a>(input: &'a EvidenceInput, control: &Control) -> Result<PreparedInput<'a>> {
+pub fn prepare_input<'a>(
+    input: &'a EvidenceInput,
+    control: &dyn ControlCheck,
+) -> Result<PreparedInput<'a>> {
     control.check()?;
     if input.claims.len() > MAX_CLAIMS || input.links.len() > MAX_LINKS {
         return Err(Error::invalid(
@@ -481,7 +484,7 @@ struct Preparation<'a> {
     frame: FrameHash<'a>,
     aliases: BTreeMap<&'a str, LocalRecord>,
     requirements: Vec<ResolutionRequirement>,
-    control: &'a Control,
+    control: &'a dyn ControlCheck,
 }
 
 impl Preparation<'_> {
@@ -903,7 +906,7 @@ std::thread_local! {
 fn verify_local_structured(
     input: &EvidenceInput,
     groups: BTreeMap<usize, Vec<usize>>,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<()> {
     for (revision, references) in groups {
         control.check()?;
@@ -950,7 +953,7 @@ struct PassageGroup {
 fn verify_local_passages(
     input: &EvidenceInput,
     groups: BTreeMap<usize, PassageGroup>,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<()> {
     for (rendition, mut group) in groups {
         control.check()?;
@@ -994,10 +997,11 @@ fn verify_local_passages(
     Ok(())
 }
 
-pub(super) fn locate_boundaries(
+#[doc(hidden)]
+pub fn locate_boundaries(
     text: &str,
     offsets: &[u64],
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<Vec<usize>> {
     let mut positions = Vec::with_capacity(offsets.len());
     let mut count = 0u64;
@@ -1027,7 +1031,8 @@ pub(super) fn locate_boundaries(
     Ok(positions)
 }
 
-pub(super) fn has_blank(triple: &Triple) -> bool {
+#[doc(hidden)]
+pub fn has_blank(triple: &Triple) -> bool {
     if matches!(triple.subject, NamedOrBlankNode::BlankNode(_)) {
         return true;
     }

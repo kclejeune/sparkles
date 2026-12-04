@@ -18,7 +18,7 @@ use super::write::{
     record_digest, string,
 };
 use super::{ConflictMode, IdentityNamespace, RecordKey, RecordKind, Sha256Digest};
-use crate::task::Control;
+use crate::ControlCheck;
 use crate::{Error, Result};
 use oxrdf::{NamedNode, Quad, Term, Triple};
 use uuid::Uuid;
@@ -119,7 +119,7 @@ pub fn review_payload_digest(
     policy: &str,
     version: u32,
     decisions: &[DecisionInput],
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<Sha256Digest> {
     let mut frame = FrameHash::new(b"sparkles-evidence-review-v1", control)?;
     frame.field(1, policy.as_bytes())?;
@@ -141,7 +141,7 @@ pub fn review_payload_digest(
 /// The payload digest of a withdrawal request.
 pub fn withdrawal_payload_digest(
     withdrawals: &[WithdrawalInput],
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<Sha256Digest> {
     let mut frame = FrameHash::new(b"sparkles-evidence-withdrawal-v1", control)?;
     for w in withdrawals {
@@ -158,7 +158,7 @@ pub fn withdrawal_payload_digest(
 pub fn rebuild_map_payload_digest(
     policy: &str,
     version: Option<u32>,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<Sha256Digest> {
     let mut frame = FrameHash::new(b"sparkles-evidence-map-rebuild-v1", control)?;
     frame.field(1, policy.as_bytes())?;
@@ -172,7 +172,7 @@ pub fn rebuild_map_payload_digest(
 pub fn reconcile_payload_digest(
     policy: &str,
     version: Option<u32>,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<Sha256Digest> {
     let mut frame = FrameHash::new(b"sparkles-evidence-reconcile-projection-v1", control)?;
     frame.field(1, policy.as_bytes())?;
@@ -187,7 +187,7 @@ fn planned(
     kind: RecordKind,
     r: Record,
     graph: &NamedNode,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
     let digest = record_digest(kind, &r.triples, control)?;
     Ok(PlannedRecord {
@@ -206,7 +206,7 @@ fn mint(
     kind: RecordKind,
     scope: &str,
     occurrence: &str,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<NamedNode> {
     IdentityNamespace::new(dataset, agent.clone())?.record_id(
         kind,
@@ -230,7 +230,7 @@ pub fn decision_record(
     d: &DecisionInput,
     projection_note: Option<&str>,
     graph: &NamedNode,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
     let iri = mint(
         dataset,
@@ -271,7 +271,7 @@ pub fn support_record(
     triple: &Triple,
     conflicts: &[NamedNode],
     graph: &NamedNode,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
     no_blank("supportedTriple", &Term::Triple(Box::new(triple.clone())))?;
     let iri = mint(
@@ -302,7 +302,7 @@ pub fn support_iri(
     dataset: Uuid,
     principal: &NamedNode,
     decision: &NamedNode,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<NamedNode> {
     mint(
         dataset,
@@ -322,7 +322,7 @@ pub fn withdrawal_record(
     operation: Uuid,
     w: &WithdrawalInput,
     graph: &NamedNode,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
     let iri = mint(
         dataset,
@@ -540,7 +540,7 @@ pub fn projection_record(
     mode: ConflictMode,
     nonces: ProjectionNonces,
     graph: &NamedNode,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
     let iri = projection_iri(dataset, policy, version, control)?;
     let mut r = Record::new(&iri, RecordKind::Projection);
@@ -568,7 +568,7 @@ pub fn projection_iri(
     dataset: Uuid,
     policy: &str,
     version: u32,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<NamedNode> {
     mint(
         dataset,
@@ -590,7 +590,7 @@ pub fn reconciled_projection_iri(
     version: u32,
     nonces: ProjectionNonces,
     operation: Uuid,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<NamedNode> {
     mint(
         dataset,
@@ -619,7 +619,7 @@ pub fn reconciled_projection_record(
     operation: Uuid,
     supersedes: &[NamedNode],
     graph: &NamedNode,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
     let iri = reconciled_projection_iri(dataset, policy, version, nonces, operation, control)?;
     let mut r = Record::new(&iri, RecordKind::Projection);
@@ -667,7 +667,12 @@ pub const MAP_NONCE_PREDICATES: [&str; 3] = [
 /// The identity of revision `number` of the resolution map of the matching policy
 /// `policy`. It is minted in the policy's own namespace from the number, so two
 /// operations that would publish the same revision mint the same identity.
-pub fn map_iri(dataset: Uuid, policy: &str, number: u64, control: &Control) -> Result<NamedNode> {
+pub fn map_iri(
+    dataset: Uuid,
+    policy: &str,
+    number: u64,
+    control: &dyn ControlCheck,
+) -> Result<NamedNode> {
     mint(
         dataset,
         &policy_iri(policy),
@@ -706,7 +711,7 @@ pub fn map_record(
     dataset: Uuid,
     m: &MapRevision<'_>,
     graph: &NamedNode,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<PlannedRecord> {
     let iri = map_iri(dataset, m.policy, m.number, control)?;
     let mut r = Record::new(&iri, RecordKind::ResolutionMap);

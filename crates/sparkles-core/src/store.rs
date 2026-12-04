@@ -11642,10 +11642,15 @@ fn control_streams(sources: &[Source], o: &crate::guard::WriteOptions) -> Result
     for s in sources {
         if let crate::io::SourceData::Reader(r) = &s.data {
             if r.decoded() {
-                r.decode(crate::codec::Codec::None, s.max_decompressed, o)?;
+                crate::io::decode_reader_source(
+                    r,
+                    crate::codec::Codec::None,
+                    s.max_decompressed,
+                    o,
+                )?;
             } else {
                 r.read_ahead(crate::codec::Codec::MAGIC_LEN, &|| o.check())?;
-                r.decode(s.codec()?, s.max_decompressed, o)?;
+                crate::io::decode_reader_source(r, s.codec()?, s.max_decompressed, o)?;
             }
         }
     }

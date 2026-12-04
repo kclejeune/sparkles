@@ -379,8 +379,8 @@ fn already(t: &Target, principal: &NamedNode, key: &str) -> Result<Option<NamedN
 }
 
 /// Map an engine/resolution failure during predecessor lookup to the task error contract.
-fn resolve_err(e: sparkles::Error) -> Failed {
-    match e {
+fn resolve_err(e: impl Into<sparkles::Error>) -> Failed {
+    match e.into() {
         sparkles::Error::Cancelled => Failed::new("cancelled", "the ingestion was cancelled"),
         sparkles::Error::Timeout => Failed::new("timeout", "the ingestion's deadline passed"),
         sparkles::Error::BudgetExceeded(_) | sparkles::Error::Unsupported(_) => failed(

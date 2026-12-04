@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_control::Control;
 
 fn selected<'a>(source: &'a str, pointer: &str) -> SelectedJsonValue<'a> {
     select_json_lexical_utf8(source, pointer, &Control::none()).unwrap()

@@ -152,7 +152,7 @@ pub(super) fn creation_digest(
     if bytes.capacity() > 16 << 10 {
         return Err(preparation.exhausted());
     }
-    Sha256Digest::of_bytes(&bytes, preparation.control())
+    Ok(Sha256Digest::of_bytes(&bytes, preparation.control())?)
 }
 
 #[cfg(test)]

@@ -165,14 +165,16 @@ impl ProjectionConfig {
     ) -> Result<EvidenceConfig> {
         let settings = match Settings::from_slice(settings_bytes, control) {
             Ok(settings) => settings,
-            Err(e @ (Error::Cancelled | Error::Timeout | Error::BudgetExceeded(_))) => {
-                return Err(e);
-            }
-            Err(e) => {
-                return Ok(EvidenceConfig::Unavailable(format!(
-                    "evidence settings cannot be parsed: {e}"
-                )));
-            }
+            Err(e) => match Error::from(e) {
+                e @ (Error::Cancelled | Error::Timeout | Error::BudgetExceeded(_)) => {
+                    return Err(e);
+                }
+                other => {
+                    return Ok(EvidenceConfig::Unavailable(format!(
+                        "evidence settings cannot be parsed: {other}"
+                    )));
+                }
+            },
         };
         if !settings.enabled || settings.policies.is_empty() {
             return Ok(EvidenceConfig::None);
