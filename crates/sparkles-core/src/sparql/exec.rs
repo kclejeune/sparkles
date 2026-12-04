@@ -1,6 +1,6 @@
 //! Physical operator execution (column-at-a-time, fully materialized results).
 
-use super::ctx::Ctx;
+use super::ctx::{Charge, Ctx, OwnedCharge};
 use super::expr::{Expr, Row, Val, ebv, eval};
 use super::exprcache::Report as ExprReport;
 use super::join::hash::{
@@ -1750,7 +1750,7 @@ fn run_node<'ctx>(
                 }
             }
         }
-        Kind::Distinct => distinct_of(ctx, n, child(0, infos)?)?,
+        Kind::Distinct => super::distinct::distinct_of(ctx, n, child(0, infos)?, &mut note)?,
         Kind::PatternCount(spec) => {
             let input = if n.children.is_empty() {
                 None
@@ -3134,7 +3134,7 @@ fn apply_unary_noted(
         }
         Kind::Project(vars) => t.project(vars),
         Kind::Unpack { t: tv, parts } => unpack(ctx, t, *tv, parts, &n.vars)?,
-        Kind::Distinct => distinct_of(ctx, n, t)?,
+        Kind::Distinct => super::distinct::distinct_of(ctx, n, t, note)?,
         Kind::IndexJoin(spec) => {
             let (t, stats) = super::indexjoin::run(ctx, spec, &t, &n.vars)?;
             *note = Some(stats.note());
@@ -4895,7 +4895,7 @@ fn spilled_join(
 
 /// A VALUES leaf that holds the table `t`, with the order and the bound variables it has,
 /// for an eager operator that falls back to its cursor twin over its input tables.
-fn values_leaf(t: Table) -> Node {
+pub(super) fn values_leaf(t: Table) -> Node {
     let certain: Vec<VarId> = t
         .vars
         .iter()
@@ -9016,55 +9016,6 @@ fn order_by_rows(
     Ok(t.take_rows(&idx))
 }
 
-/// The rows of `t` that DISTINCT keeps, each value's first, in input order.
-fn distinct_rows(t: &Table) -> Vec<usize> {
-    if t.width() == 1 {
-        let mut seen = FxHashSet::default();
-        return (0..t.len())
-            .filter(|&i| seen.insert(t.cols[0][i]))
-            .collect();
-    }
-    if t.width() == 0 {
-        return (0..t.len().min(1)).collect();
-    }
-    let mut seen: FxHashSet<Vec<Id>> = FxHashSet::default();
-    (0..t.len()).filter(|&i| seen.insert(t.row(i))).collect()
-}
-
-fn distinct(t: Table) -> Table {
-    if t.width() == 0 {
-        let mut t = t;
-        t.len = t.len.min(1);
-        return t;
-    }
-    let idx = distinct_rows(&t);
-    let sorted = t.sorted.clone();
-    let mut out = t.take_rows(&idx);
-    out.sorted = sorted;
-    out
-}
-
-/// The DISTINCT `n` over `t`. A numbered DISTINCT below an ORDER BY (item 85) adds to
-/// each row it keeps the number of that row's first occurrence in its input, as the
-/// cursor's DISTINCT does, and the sort above orders ties on it.
-fn distinct_of(ctx: &Ctx, n: &Node, t: Table) -> Result<Table> {
-    if !super::demand::numbered_distinct(n) {
-        return Ok(distinct(t));
-    }
-    let number = *n.vars.last().expect("a numbered DISTINCT's number");
-    let idx = distinct_rows(&t);
-    ctx.check_output(idx.len(), t.width() + 1)?;
-    let column = idx
-        .iter()
-        .map(|&i| Id::from_i64(i as i64).ok_or_else(|| Error::invalid("too many DISTINCT rows")))
-        .collect::<Result<Vec<Id>>>()?;
-    let mut out = t.take_rows(&idx);
-    out.sorted.clear();
-    out.vars.push(number);
-    out.cols.push(column);
-    Ok(out)
-}
-
 // ------------------------------------------------------------------ group ------
 
 /// GROUP BY over the whole input `t`, through the grouping operator. A query that may
@@ -11207,7 +11158,7 @@ struct Graph<'a> {
 struct Growth<'a> {
     ctx: &'a Ctx,
     held: super::ctx::Charge<'a>,
-    charged: usize,
+    base: usize,
     scanned: usize,
 }
 
@@ -11219,20 +11170,56 @@ impl<'a> Growth<'a> {
         Ok(Self {
             ctx,
             held: ctx.charge(0)?,
-            charged: out.capacity(),
+            base: out.capacity(),
             scanned: 0,
         })
     }
 
-    // the capacity, which a slice does not have
-    #[allow(clippy::ptr_arg)]
-    fn track(&mut self, out: &Vec<u64>) -> Result<()> {
-        if out.capacity() >= self.charged.saturating_add(4096) {
-            self.held.add((out.capacity() - self.charged) as u64 * 8)?;
-            self.charged = out.capacity();
-            self.ctx.check()?;
+    /// Admit destination capacity and reallocation overlap (`old + new`) before growing
+    /// `out` by at least `more` entries, reconciling to exact physical capacity after.
+    #[inline]
+    fn reserve(&mut self, out: &mut Vec<u64>, more: usize) -> Result<()> {
+        if out.capacity() - out.len() >= more {
+            return Ok(());
         }
-        Ok(())
+        self.reserve_slow(out, more)
+    }
+
+    #[cold]
+    fn reserve_slow(&mut self, out: &mut Vec<u64>, more: usize) -> Result<()> {
+        let old_cap = out.capacity();
+        let need = out
+            .len()
+            .checked_add(more)
+            .ok_or_else(|| Error::invalid("property path neighbour buffer overflow"))?;
+        let target = need.max(old_cap.saturating_mul(2)).max(64);
+        let old_bytes = (old_cap as u64).saturating_mul(8);
+        let base_bytes = (self.base as u64).saturating_mul(8);
+        let try_grow = |this: &mut Self, out: &mut Vec<u64>, cap: usize| -> Result<()> {
+            let new_bytes = (cap as u64).saturating_mul(8);
+            let peak = old_bytes
+                .saturating_sub(base_bytes)
+                .saturating_add(new_bytes);
+            this.held.resize(peak)?;
+            out.try_reserve_exact(cap - out.len())
+                .map_err(|_| Error::invalid("property path could not allocate neighbours"))?;
+            let actual = (out.capacity() as u64).saturating_mul(8);
+            this.held.resize(actual.saturating_sub(base_bytes))?;
+            Ok(())
+        };
+        match try_grow(self, out, target) {
+            Err(Error::BudgetExceeded(b))
+                if target > need
+                    && matches!(
+                        b.kind,
+                        crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                    ) =>
+            {
+                try_grow(self, out, need)?;
+            }
+            res => res?,
+        }
+        self.ctx.check()
     }
 
     /// Count `rows` index rows read, and check the deadline every 65,536.
@@ -11294,18 +11281,30 @@ impl Graph<'_> {
     fn expand(&self, frontier: &[u64], forward: bool, out: &mut Vec<u64>) -> Result<()> {
         // one charge for the buffer's growth over the whole expansion
         let mut grown = Growth::new(self.ctx, out)?;
+        self.expand_with(frontier, forward, out, &mut grown)
+    }
+
+    /// Like [`Self::expand`], carrying the caller's [`Growth`] charge across the
+    /// expansion boundary so `out`'s allocation remains charged while callers inspect it.
+    fn expand_with(
+        &self,
+        frontier: &[u64],
+        forward: bool,
+        out: &mut Vec<u64>,
+        grown: &mut Growth<'_>,
+    ) -> Result<()> {
         if let Some((p, rev)) = self.spec.simple {
-            return self.expand_pred(p, rev, frontier, forward, out, &mut grown);
+            return self.expand_pred(p, rev, frontier, forward, out, grown);
         }
         if let Some(preds) = &self.spec.preds {
             // each predicate of an alternative as a simple path would expand it, so a
             // wide frontier takes one sweep per predicate rather than a lookup per node
             for &(p, rev) in preds {
-                self.expand_pred(p, rev, frontier, forward, out, &mut grown)?;
+                self.expand_pred(p, rev, frontier, forward, out, grown)?;
             }
             return Ok(());
         }
-        self.expand_each(frontier, forward, out, &mut grown)
+        self.expand_each(frontier, forward, out, grown)
     }
 
     /// [`Graph::expand`] over predicate `p` (`rev`: its inverse) alone.
@@ -11336,11 +11335,12 @@ impl Graph<'_> {
         let gc = perm.col_of(crate::index::G);
         let (first, last) = (frontier[0], frontier[frontier.len() - 1]);
         let mut j = 0;
-        self.ctx.snap.scan_between_cols(
+        self.ctx.snap.scan_between_cols_checked(
             perm,
             [p, first, 0, 0],
             [p, last, u64::MAX, u64::MAX],
             (1 << 1) | (1 << 2) | (1 << gc),
+            || self.ctx.check(),
             |c| {
                 match c {
                     Chunk::Block(b, s, e) => {
@@ -11360,6 +11360,7 @@ impl Graph<'_> {
                                 // once a larger key is seen
                                 while i < keys.len() && keys[i] == f {
                                     if self.graph.accepts(gs[i]) {
+                                        grown.reserve(out, 1)?;
                                         out.push(vals[i]);
                                     }
                                     i += 1;
@@ -11371,11 +11372,11 @@ impl Graph<'_> {
                         grown.scan(1)?;
                         j += frontier[j..].partition_point(|&x| x < k[1]);
                         if j < frontier.len() && frontier[j] == k[1] && self.graph.accepts(k[gc]) {
+                            grown.reserve(out, 1)?;
                             out.push(k[2]);
                         }
                     }
                 }
-                grown.track(out)?;
                 Ok(j < frontier.len())
             },
         )?;
@@ -11430,8 +11431,8 @@ impl Graph<'_> {
         }
         let m = if forward { self.fwd } else { self.bwd };
         if let Some(ys) = m.and_then(|m| m.get(&x)) {
+            grown.reserve(out, ys.len())?;
             out.extend_from_slice(ys);
-            grown.track(out)?;
         }
         Ok(())
     }
@@ -11456,29 +11457,40 @@ impl Graph<'_> {
         let mask = (1 << 2) | (1 << gc);
         let (lo, hi) = (pad(&[p, x], 0), pad(&[p, x], u64::MAX));
         let from = out.len();
-        self.ctx.snap.scan_between_cols(perm, lo, hi, mask, |c| {
-            match c {
-                Chunk::Block(b, s, e) => {
-                    grown.scan(e - s)?;
-                    for i in s..e {
-                        if self.graph.accepts(b.cols[gc][i]) {
-                            out.push(b.cols[2][i]);
+        self.ctx.snap.scan_between_cols_checked(
+            perm,
+            lo,
+            hi,
+            mask,
+            || self.ctx.check(),
+            |c| {
+                match c {
+                    Chunk::Block(b, s, e) => {
+                        grown.scan(e - s)?;
+                        for i in s..e {
+                            if self.graph.accepts(b.cols[gc][i]) {
+                                grown.reserve(out, 1)?;
+                                out.push(b.cols[2][i]);
+                            }
+                        }
+                    }
+                    Chunk::Row(k) => {
+                        grown.scan(1)?;
+                        if self.graph.accepts(k[gc]) {
+                            grown.reserve(out, 1)?;
+                            out.push(k[2]);
                         }
                     }
                 }
-                Chunk::Row(k) => {
-                    grown.scan(1)?;
-                    if self.graph.accepts(k[gc]) {
-                        out.push(k[2]);
-                    }
-                }
-            }
-            grown.track(out)?;
-            Ok(true)
-        })?;
+                Ok(true)
+            },
+        )?;
         // the same neighbour in several graphs of the active graph, once
         let mut w = from;
         for r in from..out.len() {
+            if (r - from).is_multiple_of(4_096) {
+                self.ctx.check()?;
+            }
             if w == from || out[r] != out[w - 1] {
                 out[w] = out[r];
                 w += 1;
@@ -11555,6 +11567,362 @@ impl Graph<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// Estimated degree of `x` in direction `forward`, used to pick the smaller side on
+    /// single-node frontiers during bidirectional reachability checks.
+    fn est_degree(&self, x: u64, forward: bool) -> u64 {
+        if let Some((p, rev)) = self.spec.simple {
+            let perm = if forward != rev { Perm::Pso } else { Perm::Pos };
+            return self.ctx.snap.estimate(perm, &[p, x]);
+        }
+        if let Some(preds) = &self.spec.preds {
+            return preds
+                .iter()
+                .map(|&(p, rev)| {
+                    let perm = if forward != rev { Perm::Pso } else { Perm::Pos };
+                    self.ctx.snap.estimate(perm, &[p, x])
+                })
+                .fold(0u64, u64::saturating_add);
+        }
+        let m = if forward { self.fwd } else { self.bwd };
+        m.and_then(|m| m.get(&x)).map_or(0, |v| v.len() as u64)
+    }
+
+    /// Check whether a single direct edge `s -> o` exists in the active graph.
+    fn has_direct_edge(&self, s: u64, o: u64) -> Result<bool> {
+        const DIRECT_CHECK_STRIDE: usize = 4_096;
+        let check_pred = |p: u64, rev: bool| -> Result<bool> {
+            let (sub, obj) = if rev { (o, s) } else { (s, o) };
+            let gc = Perm::Pso.col_of(crate::index::G);
+            let (lo, hi) = (pad(&[p, sub, obj], 0), pad(&[p, sub, obj], u64::MAX));
+            let mut hit = false;
+            let mut scanned = 0usize;
+            self.ctx.snap.scan_between_cols_checked(
+                Perm::Pso,
+                lo,
+                hi,
+                1 << gc,
+                || self.ctx.check(),
+                |c| {
+                    match c {
+                        Chunk::Block(b, lo, hi) => {
+                            let gs = &b.cols[gc][lo..hi];
+                            for &g in gs {
+                                if self.graph.accepts(g) {
+                                    hit = true;
+                                    break;
+                                }
+                                scanned += 1;
+                                if scanned.is_multiple_of(DIRECT_CHECK_STRIDE) {
+                                    self.ctx.check()?;
+                                }
+                            }
+                        }
+                        Chunk::Row(k) => {
+                            if self.graph.accepts(k[gc]) {
+                                hit = true;
+                            } else {
+                                scanned += 1;
+                                if scanned.is_multiple_of(DIRECT_CHECK_STRIDE) {
+                                    self.ctx.check()?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(!hit)
+                },
+            )?;
+            Ok(hit)
+        };
+        if let Some((p, rev)) = self.spec.simple {
+            return check_pred(p, rev);
+        }
+        if let Some(preds) = &self.spec.preds {
+            for &(p, rev) in preds {
+                self.ctx.check()?;
+                if check_pred(p, rev)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let fwd_len = self.fwd.and_then(|m| m.get(&s)).map_or(0, Vec::len);
+        let bwd_len = self.bwd.and_then(|m| m.get(&o)).map_or(0, Vec::len);
+        if fwd_len == 0 || bwd_len == 0 {
+            return Ok(false);
+        }
+        let (list, target) = if fwd_len <= bwd_len {
+            (self.fwd.and_then(|m| m.get(&s)), o)
+        } else {
+            (self.bwd.and_then(|m| m.get(&o)), s)
+        };
+        if let Some(v) = list {
+            for (i, &x) in v.iter().enumerate() {
+                if i.is_multiple_of(DIRECT_CHECK_STRIDE) {
+                    self.ctx.check()?;
+                }
+                if x == target {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Bidirectional frontier-balanced BFS with immediate early termination for
+    /// `(Const(s), Const(o))` non-counted property paths (`p+`, `p*`, `p?`).
+    ///
+    /// Carries the neighbor-buffer charge across every expansion and admits `seen` and
+    /// `frontier` capacity before each growth so an early match cannot allocate uncharged
+    /// state past the query or server memory budget.
+    fn reaches(&self, s: u64, o: u64) -> Result<bool> {
+        debug_assert!(self.spec.count.is_none());
+        if self.spec.min == 0 && s == o {
+            return Ok(true);
+        }
+        if self.spec.max_one {
+            return self.has_direct_edge(s, o);
+        }
+        const BFS_CHECK_STRIDE: usize = 4_096;
+        type Visited = hashbrown::HashSet<u64, rustc_hash::FxBuildHasher>;
+
+        fn set_growth_bound(set: &Visited) -> u64 {
+            let target = set.capacity().saturating_add(1).max(16);
+            let buckets = if target < 4 {
+                4usize
+            } else if target < 8 {
+                8usize
+            } else {
+                (target.saturating_mul(8) / 7).next_power_of_two()
+            };
+            (buckets as u64).saturating_mul(9).saturating_add(32)
+        }
+
+        fn bfs_live_bytes(
+            fwd_seen: &Visited,
+            bwd_seen: &Visited,
+            fwd_frontier: &[u64],
+            fwd_cap: usize,
+            bwd_cap: usize,
+            next_cap: usize,
+        ) -> u64 {
+            let _ = fwd_frontier;
+            (fwd_seen.allocation_size() as u64)
+                .saturating_add(bwd_seen.allocation_size() as u64)
+                .saturating_add((fwd_cap as u64).saturating_mul(8))
+                .saturating_add((bwd_cap as u64).saturating_mul(8))
+                .saturating_add((next_cap as u64).saturating_mul(8))
+        }
+
+        fn insert_seen(
+            seen: &mut Visited,
+            y: u64,
+            held: &super::ctx::Charge<'_>,
+            other_bytes: u64,
+        ) -> Result<bool> {
+            if seen.contains(&y) {
+                return Ok(false);
+            }
+            if seen.len() == seen.capacity() {
+                let old = seen.allocation_size() as u64;
+                let bound = set_growth_bound(seen);
+                held.resize(other_bytes.saturating_add(old).saturating_add(bound))?;
+                seen.try_reserve(1)
+                    .map_err(|_| Error::invalid("property path BFS could not allocate state"))?;
+                held.resize(other_bytes.saturating_add(seen.allocation_size() as u64))?;
+            }
+            Ok(seen.insert(y))
+        }
+
+        fn push_frontier(
+            vec: &mut Vec<u64>,
+            y: u64,
+            held: &super::ctx::Charge<'_>,
+            other_bytes: u64,
+        ) -> Result<()> {
+            if vec.len() == vec.capacity() {
+                let old = (vec.capacity() as u64).saturating_mul(8);
+                let need = vec
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(|| Error::invalid("property path frontier overflow"))?;
+                let target = need.max(vec.capacity().saturating_mul(2)).max(16);
+                let try_grow = |vec: &mut Vec<u64>, cap: usize| -> Result<()> {
+                    let new_bytes = (cap as u64).saturating_mul(8);
+                    held.resize(other_bytes.saturating_add(old).saturating_add(new_bytes))?;
+                    vec.try_reserve_exact(cap - vec.len()).map_err(|_| {
+                        Error::invalid("property path BFS could not allocate frontier")
+                    })?;
+                    held.resize(
+                        other_bytes.saturating_add((vec.capacity() as u64).saturating_mul(8)),
+                    )?;
+                    Ok(())
+                };
+                match try_grow(vec, target) {
+                    Err(Error::BudgetExceeded(b))
+                        if target > need
+                            && matches!(
+                                b.kind,
+                                crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                            ) =>
+                    {
+                        try_grow(vec, need)?;
+                    }
+                    res => res?,
+                }
+            }
+            vec.push(y);
+            Ok(())
+        }
+
+        let held = self.ctx.charge(64)?;
+        let mut fwd_seen = Visited::default();
+        let mut bwd_seen = Visited::default();
+        let mut fwd_frontier: Vec<u64> = Vec::new();
+        let mut bwd_frontier: Vec<u64> = Vec::new();
+        let mut next: Vec<u64> = Vec::new();
+        let mut found: Vec<u64> = Vec::new();
+        // Persistent neighbor-buffer charge carried across every expansion boundary.
+        let mut found_growth = Growth::new(self.ctx, &found)?;
+        let mut fwd_whole = false;
+        let mut bwd_whole = false;
+
+        if s == o {
+            // `min == 1`: need a non-empty cycle of length >= 1 returning to `s`.
+            // Take one step from the lower-degree side first so `fwd_seen` and `bwd_seen`
+            // remain disjoint and any subsequent intersection guarantees length >= 2.
+            self.ctx.check()?;
+            let init_fwd = self.est_degree(s, true) <= self.est_degree(s, false);
+            self.expand_with(&[s], init_fwd, &mut found, &mut found_growth)?;
+            let (seen, frontier, other_seen, other_frontier) = if init_fwd {
+                (
+                    &mut fwd_seen,
+                    &mut fwd_frontier,
+                    &mut bwd_seen,
+                    &mut bwd_frontier,
+                )
+            } else {
+                (
+                    &mut bwd_seen,
+                    &mut bwd_frontier,
+                    &mut fwd_seen,
+                    &mut fwd_frontier,
+                )
+            };
+            for (i, &y) in found.iter().enumerate() {
+                if i.is_multiple_of(BFS_CHECK_STRIDE) {
+                    self.ctx.check()?;
+                }
+                if y == s {
+                    return Ok(true);
+                }
+                let other_for_seen = (other_seen.allocation_size() as u64)
+                    .saturating_add((frontier.capacity() as u64).saturating_mul(8))
+                    .saturating_add((other_frontier.capacity() as u64).saturating_mul(8))
+                    .saturating_add((next.capacity() as u64).saturating_mul(8));
+                if insert_seen(seen, y, &held, other_for_seen)? {
+                    let other_for_vec = (seen.allocation_size() as u64)
+                        .saturating_add(other_seen.allocation_size() as u64)
+                        .saturating_add((other_frontier.capacity() as u64).saturating_mul(8))
+                        .saturating_add((next.capacity() as u64).saturating_mul(8));
+                    push_frontier(frontier, y, &held, other_for_vec)?;
+                }
+            }
+            if frontier.is_empty() {
+                return Ok(false);
+            }
+            let other_for_seen = (seen.allocation_size() as u64)
+                .saturating_add((frontier.capacity() as u64).saturating_mul(8))
+                .saturating_add((other_frontier.capacity() as u64).saturating_mul(8))
+                .saturating_add((next.capacity() as u64).saturating_mul(8));
+            insert_seen(other_seen, s, &held, other_for_seen)?;
+            let other_for_vec = (seen.allocation_size() as u64)
+                .saturating_add(other_seen.allocation_size() as u64)
+                .saturating_add((frontier.capacity() as u64).saturating_mul(8))
+                .saturating_add((next.capacity() as u64).saturating_mul(8));
+            push_frontier(other_frontier, s, &held, other_for_vec)?;
+        } else {
+            insert_seen(&mut fwd_seen, s, &held, 0)?;
+            push_frontier(
+                &mut fwd_frontier,
+                s,
+                &held,
+                fwd_seen.allocation_size() as u64,
+            )?;
+            let other = (fwd_seen.allocation_size() as u64)
+                .saturating_add((fwd_frontier.capacity() as u64).saturating_mul(8));
+            insert_seen(&mut bwd_seen, o, &held, other)?;
+            let other = other.saturating_add(bwd_seen.allocation_size() as u64);
+            push_frontier(&mut bwd_frontier, o, &held, other)?;
+        }
+
+        while !fwd_frontier.is_empty() && !bwd_frontier.is_empty() {
+            self.ctx.check()?;
+            let go_forward = if fwd_frontier.len() != bwd_frontier.len() {
+                fwd_frontier.len() < bwd_frontier.len()
+            } else if fwd_frontier.len() == 1 {
+                self.est_degree(fwd_frontier[0], true) <= self.est_degree(bwd_frontier[0], false)
+            } else {
+                true
+            };
+            let (frontier, other_frontier_cap, seen, other_seen, whole) = if go_forward {
+                (
+                    &mut fwd_frontier,
+                    bwd_frontier.capacity(),
+                    &mut fwd_seen,
+                    &bwd_seen,
+                    &mut fwd_whole,
+                )
+            } else {
+                (
+                    &mut bwd_frontier,
+                    fwd_frontier.capacity(),
+                    &mut bwd_seen,
+                    &fwd_seen,
+                    &mut bwd_whole,
+                )
+            };
+            if !*whole {
+                *whole = self.read_walk_whole(go_forward, seen.len());
+            }
+            if frontier.len() > 1 {
+                frontier.sort_unstable();
+            }
+            found.clear();
+            self.expand_with(frontier, go_forward, &mut found, &mut found_growth)?;
+            next.clear();
+            for (i, &y) in found.iter().enumerate() {
+                if i.is_multiple_of(BFS_CHECK_STRIDE) {
+                    self.ctx.check()?;
+                }
+                if other_seen.contains(&y) {
+                    return Ok(true);
+                }
+                let other_for_seen = (other_seen.allocation_size() as u64)
+                    .saturating_add((frontier.capacity() as u64).saturating_mul(8))
+                    .saturating_add((other_frontier_cap as u64).saturating_mul(8))
+                    .saturating_add((next.capacity() as u64).saturating_mul(8));
+                if insert_seen(seen, y, &held, other_for_seen)? {
+                    let other_for_next = (seen.allocation_size() as u64)
+                        .saturating_add(other_seen.allocation_size() as u64)
+                        .saturating_add((frontier.capacity() as u64).saturating_mul(8))
+                        .saturating_add((other_frontier_cap as u64).saturating_mul(8));
+                    push_frontier(&mut next, y, &held, other_for_next)?;
+                }
+            }
+            std::mem::swap(frontier, &mut next);
+            let live = bfs_live_bytes(
+                &fwd_seen,
+                &bwd_seen,
+                &fwd_frontier,
+                fwd_frontier.capacity(),
+                bwd_frontier.capacity(),
+                next.capacity(),
+            );
+            held.resize(live)?;
+        }
+        Ok(false)
     }
 
     /// The ends of an ARQ path range from `start`, once per way (see
@@ -11700,21 +12068,7 @@ impl Graph<'_> {
 
     /// Does the term occur as subject or object in the active graph?
     fn is_node(&self, x: u64) -> Result<bool> {
-        for perm in [Perm::Spo, Perm::Osp] {
-            let gc = perm.col_of(crate::index::G);
-            let mut found = false;
-            self.ctx.snap.scan(perm, &[x], |c| {
-                found = match c {
-                    Chunk::Block(b, s, e) => (s..e).any(|i| self.graph.accepts(b.cols[gc][i])),
-                    Chunk::Row(k) => self.graph.accepts(k[gc]),
-                };
-                Ok(!found)
-            })?;
-            if found {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        is_node_in_graph(self.ctx, &self.graph, x)
     }
 
     /// Call `f` with every start node of a path with two unbound ends, in order: the
@@ -11723,26 +12077,82 @@ impl Graph<'_> {
     /// so that the start nodes are never all held at once.
     fn each_start(&self, f: &mut dyn FnMut(u64) -> Result<()>) -> Result<()> {
         if self.spec.min > 0 && self.spec.simple.is_none() {
-            let held = self.ctx.charge(0)?;
-            let mut starts: Vec<u64> = self
-                .fwd
-                .map(|m| m.keys().copied().collect())
-                .unwrap_or_default();
-            held.add(starts.capacity() as u64 * 8)?;
+            let count = self.fwd.map_or(0, FxHashMap::len);
+            let held = self.ctx.charge((count as u64).saturating_mul(8))?;
+            let mut starts: Vec<u64> = Vec::new();
+            starts
+                .try_reserve_exact(count)
+                .map_err(|_| Error::invalid("property path could not allocate start nodes"))?;
+            if let Some(m) = self.fwd {
+                starts.extend(m.keys().copied());
+            }
+            held.resize((starts.capacity() as u64).saturating_mul(8))?;
             starts.sort_unstable();
             for x in starts {
                 f(x)?;
             }
             return Ok(());
         }
+        let sides_charge = self.ctx.charge(0)?;
         let mut starts = StartNodes::new(self.spec);
-        while let Some(chunk) = starts.next(self.ctx, &self.graph)? {
+        while let Some((chunk, _chunk_charge)) =
+            starts.next_admitted(self.ctx, &self.graph, &sides_charge)?
+        {
             for x in chunk {
                 f(x)?;
             }
         }
         Ok(())
     }
+}
+
+/// Does `x` occur as a subject or object in `graph`?
+pub(super) fn is_node_in_graph(ctx: &Ctx, graph: &GraphFilter, x: u64) -> Result<bool> {
+    const NODE_CHECK_STRIDE: usize = 4_096;
+    for perm in [Perm::Spo, Perm::Osp] {
+        let gc = perm.col_of(crate::index::G);
+        let (lo, hi) = (pad(&[x], 0), pad(&[x], u64::MAX));
+        let mut found = false;
+        let mut scanned = 0usize;
+        ctx.snap.scan_between_cols_checked(
+            perm,
+            lo,
+            hi,
+            1 << gc,
+            || ctx.check(),
+            |c| {
+                match c {
+                    Chunk::Block(b, s, e) => {
+                        for &g in &b.cols[gc][s..e] {
+                            if graph.accepts(g) {
+                                found = true;
+                                break;
+                            }
+                            scanned += 1;
+                            if scanned.is_multiple_of(NODE_CHECK_STRIDE) {
+                                ctx.check()?;
+                            }
+                        }
+                    }
+                    Chunk::Row(k) => {
+                        if graph.accepts(k[gc]) {
+                            found = true;
+                        } else {
+                            scanned += 1;
+                            if scanned.is_multiple_of(NODE_CHECK_STRIDE) {
+                                ctx.check()?;
+                            }
+                        }
+                    }
+                }
+                Ok(!found)
+            },
+        )?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The variables of a path's own solutions: its variable ends, then its graph
@@ -11846,31 +12256,21 @@ fn path_graph(
 ) -> Result<()> {
     let (ctx, spec) = (g.ctx, g.spec);
     let _ = pvars;
-    let push = |s: u64, o: u64, out: &mut Table| {
-        if sv.is_some() && sv == ov && s != o {
-            return;
-        }
-        let mut row = [Id::UNDEF; 3];
-        let mut len = 0;
-        if sv.is_some() {
-            row[len] = Id(s);
-            len += 1;
-        }
-        if ov.is_some() && ov != sv {
-            row[len] = Id(o);
-            len += 1;
-        }
-        if let Some(g) = gid {
-            row[len] = g;
-            len += 1;
-        }
-        out.push_row(&row[..len]);
+    let emit = super::path_tc::EmitTarget { sv, ov, gid };
+    let push = |s: u64, o: u64, out: &mut Table| -> Result<()> {
+        super::path_tc::push_pair_admitted(ctx, emit, s, o, out)
     };
     match (&spec.subj, &spec.obj) {
         (PathEnd::Const(s), PathEnd::Const(o)) => {
-            // once, or once per way for a range
-            for _ in g.reach(s.0, true)?.into_iter().filter(|y| *y == o.0) {
-                push(s.0, o.0, out);
+            if spec.count.is_none() {
+                if g.reaches(s.0, o.0)? {
+                    push(s.0, o.0, out)?;
+                }
+            } else {
+                // once per way for a range
+                for _ in g.reach(s.0, true)?.into_iter().filter(|y| *y == o.0) {
+                    push(s.0, o.0, out)?;
+                }
             }
         }
         (PathEnd::Const(s), PathEnd::Var(_)) if gid.is_none() => {
@@ -11881,7 +12281,7 @@ fn path_graph(
         }
         (PathEnd::Const(s), PathEnd::Var(_)) => {
             for o in g.reach(s.0, true)? {
-                push(s.0, o, out);
+                push(s.0, o, out)?;
             }
         }
         (PathEnd::Var(_), PathEnd::Const(o)) if gid.is_none() => {
@@ -11892,16 +12292,23 @@ fn path_graph(
         }
         (PathEnd::Var(_), PathEnd::Const(o)) => {
             for s in g.reach(o.0, false)? {
-                push(s, o.0, out);
+                push(s, o.0, out)?;
             }
         }
         (PathEnd::Var(a), PathEnd::Var(b)) => {
             let Some(l) = left else {
+                if super::path_tc::try_eval_var_var(ctx, spec, &g.graph, gid, None, (sv, ov), out)?
+                {
+                    return Ok(());
+                }
+                #[cfg(test)]
+                VAR_VAR_BFS_FALLBACKS.with(|n| n.set(n.get() + 1));
+                let out_charge = ctx.charge(super::path_tc::table_cap_bytes(out))?;
                 return g.each_start(&mut |x| {
                     for y in g.reach(x, true)? {
-                        push(x, y, out);
+                        super::path_tc::push_pair_charged(ctx, emit, x, y, out, &out_charge)?;
                     }
-                    ctx.check_output(out.len(), out.width())
+                    ctx.check_output_rows(out.len())
                 });
             };
             let (col, forward) = match (l.col_of(*a), l.col_of(*b)) {
@@ -11916,6 +12323,20 @@ fn path_graph(
                 .collect();
             s.sort_unstable();
             s.dedup();
+            if super::path_tc::try_eval_var_var(
+                ctx,
+                spec,
+                &g.graph,
+                gid,
+                Some((&s, forward)),
+                (sv, ov),
+                out,
+            )? {
+                return Ok(());
+            }
+            #[cfg(test)]
+            VAR_VAR_BFS_FALLBACKS.with(|n| n.set(n.get() + 1));
+            let out_charge = ctx.charge(super::path_tc::table_cap_bytes(out))?;
             for x in s {
                 // variable–variable paths range over graph nodes only: a zero-length
                 // match needs the start term to occur in the graph
@@ -11925,12 +12346,12 @@ fn path_graph(
                         continue;
                     }
                     if forward {
-                        push(x, y, out)
+                        super::path_tc::push_pair_charged(ctx, emit, x, y, out, &out_charge)?;
                     } else {
-                        push(y, x, out)
+                        super::path_tc::push_pair_charged(ctx, emit, y, x, out, &out_charge)?;
                     }
                 }
-                ctx.check_output(out.len(), out.width())?;
+                ctx.check_output_rows(out.len())?;
             }
         }
     }
@@ -12092,8 +12513,14 @@ impl PathWalk {
     }
 
     /// The solutions of the next start node with any, or None when every graph has
-    /// been walked. A constant end is walked in one step.
-    pub(super) fn next(&mut self, ctx: &Ctx) -> Result<Option<Table>> {
+    /// been walked. A constant end is walked in one step. Maintains `starts_charge` to
+    /// cover the live merged chunk plus any buffered [`StartNodes`] sides without
+    /// double-counting surviving sides across chunk refills.
+    pub(super) fn next(
+        &mut self,
+        ctx: &std::sync::Arc<Ctx>,
+        starts_charge: &mut Option<OwnedCharge>,
+    ) -> Result<Option<Table>> {
         let spec = &self.spec;
         let (sv, ov) = (
             match spec.subj {
@@ -12117,6 +12544,9 @@ impl PathWalk {
         loop {
             ctx.check()?;
             let Some((gf, gid)) = self.graphs.get(self.graph).cloned() else {
+                if let Some(charge) = starts_charge.as_mut() {
+                    charge.resize(0)?;
+                }
                 return Ok(None);
             };
             let (fwd, bwd) = match &self.edges {
@@ -12157,8 +12587,14 @@ impl PathWalk {
             };
             match (&spec.subj, &spec.obj) {
                 (PathEnd::Const(s), PathEnd::Const(o)) => {
-                    for _ in g.reach(s.0, true)?.into_iter().filter(|y| *y == o.0) {
-                        push(s.0, o.0, &mut out);
+                    if spec.count.is_none() {
+                        if g.reaches(s.0, o.0)? {
+                            push(s.0, o.0, &mut out);
+                        }
+                    } else {
+                        for _ in g.reach(s.0, true)?.into_iter().filter(|y| *y == o.0) {
+                            push(s.0, o.0, &mut out);
+                        }
                     }
                     self.graph += 1;
                 }
@@ -12179,9 +12615,20 @@ impl PathWalk {
                         // As [`Graph::each_start`] finds them: the sources of the edge
                         // relation when the path has no zero-length match, otherwise
                         // the nodes of the next chunk.
+                        let charge = match starts_charge.as_mut() {
+                            Some(c) => c,
+                            None => starts_charge.insert(OwnedCharge::new(ctx, 0)?),
+                        };
                         let starts = match g.fwd {
                             Some(f) if spec.min > 0 => {
-                                let mut starts: Vec<u64> = f.keys().copied().collect();
+                                let count = f.len();
+                                charge.resize((count as u64).saturating_mul(8))?;
+                                let mut starts: Vec<u64> = Vec::new();
+                                starts.try_reserve_exact(count).map_err(|_| {
+                                    Error::invalid("property path could not allocate start nodes")
+                                })?;
+                                starts.extend(f.keys().copied());
+                                charge.resize((starts.capacity() as u64).saturating_mul(8))?;
                                 starts.sort_unstable();
                                 self.last_chunk = true;
                                 starts
@@ -12189,7 +12636,7 @@ impl PathWalk {
                             _ => {
                                 let cursor =
                                     self.cursor.get_or_insert_with(|| StartNodes::new(spec));
-                                match cursor.next(ctx, &g.graph)? {
+                                match cursor.next_admitted_owned(ctx, &g.graph, charge)? {
                                     Some(chunk) => chunk,
                                     None => {
                                         self.last_chunk = true;
@@ -12208,6 +12655,9 @@ impl PathWalk {
                             self.cursor = None;
                             self.last_chunk = false;
                             self.graph += 1;
+                        }
+                        if let Some(charge) = starts_charge.as_mut() {
+                            charge.resize((self.retained() as u64).saturating_mul(8))?;
                         }
                         continue;
                     };
@@ -12231,6 +12681,8 @@ const START_CHUNK: usize = 4096;
 thread_local! {
     /// Index rows that start-node reads have visited on this thread.
     static START_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Count of `(Var, Var)` path evaluations that entered the eager BFS fallback after SCC declined.
+    pub(super) static VAR_VAR_BFS_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The start nodes of a path with two variable ends, in order, a chunk at a time: the
@@ -12253,6 +12705,23 @@ struct StartSide {
     done: bool,
 }
 
+/// Either a scoped [`Charge`] (eager paths) or a persistent [`OwnedCharge`] (cursor
+/// walks) updated in place during [`StartNodes`] refills so surviving buffered sides are
+/// never charged twice.
+enum StartChargeMut<'a, 'ctx> {
+    Borrowed(&'a Charge<'ctx>),
+    Owned(&'a mut OwnedCharge),
+}
+
+impl StartChargeMut<'_, '_> {
+    fn resize(&mut self, bytes: u64) -> Result<()> {
+        match self {
+            Self::Borrowed(c) => c.resize(bytes),
+            Self::Owned(c) => c.resize(bytes),
+        }
+    }
+}
+
 impl StartSide {
     fn new(perm: Perm, prefix: Option<u64>) -> Self {
         Self {
@@ -12269,12 +12738,29 @@ impl StartSide {
         &self.held[self.at..]
     }
 
-    /// Read the next chunk once the held nodes are used up.
-    fn fill(&mut self, ctx: &Ctx, graph: &GraphFilter) -> Result<()> {
+    /// Read the next chunk once the held nodes are used up, admitting all buffer growth
+    /// against `charge` before allocation.
+    fn fill(
+        &mut self,
+        ctx: &Ctx,
+        graph: &GraphFilter,
+        max_chunk: usize,
+        charge: &mut StartChargeMut<'_, '_>,
+        other_bytes: u64,
+    ) -> Result<()> {
         if self.at < self.held.len() || self.done {
             return Ok(());
         }
-        let (held, next) = distinct_from(ctx, self.perm, self.prefix, self.from, graph)?;
+        let (held, next) = distinct_from(
+            ctx,
+            self.perm,
+            self.prefix,
+            self.from,
+            graph,
+            max_chunk,
+            charge,
+            other_bytes,
+        )?;
         self.held = held;
         self.at = 0;
         match next {
@@ -12311,113 +12797,297 @@ impl StartNodes {
         self.sides.iter().map(|s| s.held.capacity()).sum()
     }
 
-    /// The next start nodes in order, or `None` after the last.
-    pub(super) fn next(&mut self, ctx: &Ctx, graph: &GraphFilter) -> Result<Option<Vec<u64>>> {
-        for side in &mut self.sides {
-            side.fill(ctx, graph)?;
+    fn retained_bytes(&self) -> u64 {
+        (self.retained() as u64).saturating_mul(std::mem::size_of::<u64>() as u64)
+    }
+
+    fn refill_sides(
+        &mut self,
+        ctx: &Ctx,
+        graph: &GraphFilter,
+        charge: &mut StartChargeMut<'_, '_>,
+    ) -> Result<(u64, usize)> {
+        let num_sides = self.sides.len().max(1);
+        let room = ctx.memory_room();
+        let bytes_per_slot = ((num_sides * 2 + 1) * std::mem::size_of::<u64>()) as u64;
+        let max_chunk = ((room / 8) / bytes_per_slot).clamp(1, START_CHUNK as u64) as usize;
+
+        for i in 0..self.sides.len() {
+            if self.sides[i].at < self.sides[i].held.len() || self.sides[i].done {
+                continue;
+            }
+            // Release consumed storage before admitting and allocating the replacement chunk.
+            self.sides[i].held = Vec::new();
+            self.sides[i].at = 0;
+            let other_bytes = self.retained_bytes();
+            charge.resize(other_bytes)?;
+            self.sides[i].fill(ctx, graph, max_chunk, charge, other_bytes)?;
         }
         // Up to the smallest last node of a side with more to read, every side holds
         // every node it has.
-        let bound = self
+        let mut bound = self
             .sides
             .iter()
             .filter(|s| !s.done)
             .filter_map(|s| s.pending().last().copied())
             .min()
             .unwrap_or(u64::MAX);
-        let mut out: Vec<u64> = Vec::new();
+        let mut total_take: usize = self
+            .sides
+            .iter()
+            .map(|s| s.pending().partition_point(|&x| x <= bound))
+            .sum();
+        // If remaining room shrank since a buffered side was filled, cap `bound` so the
+        // merged chunk stays within `max_chunk` without duplicating a large retained side.
+        if total_take > max_chunk {
+            let active_sides = self
+                .sides
+                .iter()
+                .filter(|s| !s.pending().is_empty())
+                .count();
+            if let Some(q) = max_chunk.checked_div(active_sides) {
+                let side_cap = q.max(1);
+                for side in &self.sides {
+                    let pending = side.pending();
+                    if pending.len() > side_cap {
+                        bound = bound.min(pending[side_cap - 1]);
+                    }
+                }
+                total_take = self
+                    .sides
+                    .iter()
+                    .map(|s| s.pending().partition_point(|&x| x <= bound))
+                    .sum();
+            }
+        }
+        Ok((bound, total_take))
+    }
+
+    fn drain_into_chunk(&mut self, bound: u64, out: &mut Vec<u64>) {
         for side in &mut self.sides {
             let take = side.pending().partition_point(|&x| x <= bound);
             out.extend_from_slice(&side.pending()[..take]);
             side.at += take;
-        }
-        if out.is_empty() {
-            return Ok(None);
+            if side.at >= side.held.len() {
+                side.held = Vec::new();
+                side.at = 0;
+            }
         }
         out.sort_unstable();
         out.dedup();
+    }
+
+    /// The next start nodes in order, or `None` after the last, dynamically bounding chunk
+    /// size to fit remaining memory room and holding live physical-capacity charges for
+    /// both the side buffers (`sides_charge`) and the returned merged chunk.
+    pub(super) fn next_admitted<'a>(
+        &mut self,
+        ctx: &'a Ctx,
+        graph: &GraphFilter,
+        sides_charge: &Charge<'a>,
+    ) -> Result<Option<(Vec<u64>, Charge<'a>)>> {
+        let mut charge = StartChargeMut::Borrowed(sides_charge);
+        let (bound, total_take) = self.refill_sides(ctx, graph, &mut charge)?;
+        if total_take == 0 {
+            return Ok(None);
+        }
+        let chunk_charge = ctx.charge((total_take as u64).saturating_mul(8))?;
+        let mut out: Vec<u64> = Vec::new();
+        out.try_reserve_exact(total_take)
+            .map_err(|_| Error::invalid("property path could not allocate start chunk"))?;
+        chunk_charge.resize((out.capacity() as u64).saturating_mul(8))?;
+        self.drain_into_chunk(bound, &mut out);
+        sides_charge.resize(self.retained_bytes())?;
+        Ok(Some((out, chunk_charge)))
+    }
+
+    /// Cursor variant of [`Self::next_admitted`] that updates the caller's persistent
+    /// `total_charge` in place (initially holding `self.retained_bytes()`), leaving it
+    /// equal to `self.retained_bytes() + chunk.capacity() * 8` on return without ever
+    /// charging a surviving buffered side twice.
+    fn next_admitted_owned(
+        &mut self,
+        ctx: &Ctx,
+        graph: &GraphFilter,
+        total_charge: &mut OwnedCharge,
+    ) -> Result<Option<Vec<u64>>> {
+        let (bound, total_take) = {
+            let mut charge = StartChargeMut::Owned(total_charge);
+            self.refill_sides(ctx, graph, &mut charge)?
+        };
+        if total_take == 0 {
+            total_charge.resize(self.retained_bytes())?;
+            return Ok(None);
+        }
+        let sides_bytes = self.retained_bytes();
+        total_charge.resize(sides_bytes.saturating_add((total_take as u64).saturating_mul(8)))?;
+        let mut out: Vec<u64> = Vec::new();
+        if out.try_reserve_exact(total_take).is_err() {
+            let _ = total_charge.resize(sides_bytes);
+            return Err(Error::invalid(
+                "property path could not allocate start chunk",
+            ));
+        }
+        self.drain_into_chunk(bound, &mut out);
+        let next_bytes = self
+            .retained_bytes()
+            .saturating_add((out.capacity() as u64).saturating_mul(8));
+        total_charge.resize(next_bytes)?;
         Ok(Some(out))
+    }
+
+    /// The next start nodes in order, or `None` after the last.
+    #[cfg(test)]
+    pub(super) fn next(&mut self, ctx: &Ctx, graph: &GraphFilter) -> Result<Option<Vec<u64>>> {
+        let sides_charge = ctx.charge(0)?;
+        let res = self.next_admitted(ctx, graph, &sides_charge)?;
+        Ok(res.map(|(chunk, _chunk_charge)| chunk))
     }
 }
 
+/// Admit growth (including moving reallocation overlap) of a `Vec<u64>` capped at
+/// `max_cap` against `charge` before reserving, with an exact-size retry on memory refusal.
+fn grow_u64_admitted(
+    vec: &mut Vec<u64>,
+    add: usize,
+    max_cap: usize,
+    charge: &mut StartChargeMut<'_, '_>,
+    other_bytes: u64,
+) -> Result<()> {
+    let need = vec
+        .len()
+        .checked_add(add)
+        .ok_or_else(|| Error::invalid("property path start buffer overflow"))?;
+    let old_cap = vec.capacity();
+    if need <= old_cap {
+        return Ok(());
+    }
+    let target = need
+        .max(old_cap.saturating_mul(2))
+        .max(16)
+        .min(max_cap.max(need));
+    let peak_bytes = |cap: usize| {
+        other_bytes.saturating_add((old_cap.saturating_add(cap) as u64).saturating_mul(8))
+    };
+    let chosen = match charge.resize(peak_bytes(target)) {
+        Ok(()) => target,
+        Err(ref e)
+            if target > need
+                && matches!(
+                    e,
+                    Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory
+                ) =>
+        {
+            charge.resize(peak_bytes(need))?;
+            need
+        }
+        Err(e) => return Err(e),
+    };
+    vec.try_reserve_exact(chosen - vec.len())
+        .map_err(|_| Error::invalid("property path could not allocate start nodes"))?;
+    charge.resize(other_bytes.saturating_add((vec.capacity() as u64).saturating_mul(8)))?;
+    Ok(())
+}
+
 /// The distinct values from `from` on of the key column after `prefix` in `perm`,
-/// in order, of the quads in `graph`: at most [`START_CHUNK`] of them, and the value
+/// in order, of the quads in `graph`: at most `max_chunk` of them, and the value
 /// the next read starts from, `None` when the scan reached the end of the range. The rows of a value already taken are
 /// skipped by a new seek past them once they run long, so a value with millions of
 /// quads, such as a common class, costs a seek rather than a read of its rows. The
 /// deadline is checked as rows are read.
+#[allow(clippy::too_many_arguments)]
 fn distinct_from(
     ctx: &Ctx,
     perm: Perm,
     prefix: Option<u64>,
     mut from: u64,
     graph: &GraphFilter,
+    max_chunk: usize,
+    charge: &mut StartChargeMut<'_, '_>,
+    other_bytes: u64,
 ) -> Result<(Vec<u64>, Option<u64>)> {
     /// Rows of a value already taken that are read before seeking past it.
     const RUN: usize = 512;
+    let max_chunk = max_chunk.max(1);
     let col = usize::from(prefix.is_some());
     let gc = perm.col_of(crate::index::G);
     let mask = (1 << col) | (1 << gc);
-    let mut out: Vec<u64> = Vec::with_capacity(START_CHUNK.min(1024));
-    let mut rows = 0usize;
-    loop {
-        let (lo, hi) = match prefix {
-            Some(p) => ([p, from, 0, 0], [p, u64::MAX, u64::MAX, u64::MAX]),
-            None => ([from, 0, 0, 0], [u64::MAX; 4]),
-        };
-        // `Some(v)`: seek to v, past a long run; `cut`: the chunk is full at value v
-        let mut resume: Option<u64> = None;
-        let mut cut: Option<u64> = None;
-        let mut run = 0usize;
-        let mut take = |v: u64, g: u64, out: &mut Vec<u64>| -> Result<bool> {
-            rows += 1;
-            #[cfg(test)]
-            START_ROWS.with(|n| n.set(n.get() + 1));
-            if rows.is_multiple_of(65_536) {
-                ctx.check()?;
-            }
-            if out.last() == Some(&v) {
-                run += 1;
-                if run >= RUN && v < u64::MAX {
-                    resume = Some(v + 1);
-                    return Ok(false);
+    let res = (|| -> Result<(Vec<u64>, Option<u64>)> {
+        let mut out: Vec<u64> = Vec::new();
+        let mut rows = 0usize;
+        loop {
+            let (lo, hi) = match prefix {
+                Some(p) => ([p, from, 0, 0], [p, u64::MAX, u64::MAX, u64::MAX]),
+                None => ([from, 0, 0, 0], [u64::MAX; 4]),
+            };
+            // `Some(v)`: seek to v, past a long run; `cut`: the chunk is full at value v
+            let mut resume: Option<u64> = None;
+            let mut cut: Option<u64> = None;
+            let mut run = 0usize;
+            let mut take = |v: u64, g: u64, out: &mut Vec<u64>| -> Result<bool> {
+                rows += 1;
+                #[cfg(test)]
+                START_ROWS.with(|n| n.set(n.get() + 1));
+                if rows.is_multiple_of(65_536) {
+                    ctx.check()?;
                 }
-                return Ok(true);
-            }
-            run = 0;
-            if graph.accepts(g) {
-                if out.len() == START_CHUNK {
-                    cut = Some(v);
-                    return Ok(false);
-                }
-                out.push(v);
-            }
-            Ok(true)
-        };
-        ctx.snap.scan_between_cols(perm, lo, hi, mask, |c| {
-            match c {
-                Chunk::Block(b, s, e) => {
-                    let vals = &b.cols[col][s..e];
-                    let gs = &b.cols[gc][s..e];
-                    let mut i = 0;
-                    while i < vals.len() {
-                        if !take(vals[i], gs[i], &mut out)? {
-                            return Ok(false);
-                        }
-                        i += 1;
+                if out.last() == Some(&v) {
+                    run += 1;
+                    if run >= RUN && v < u64::MAX {
+                        resume = Some(v + 1);
+                        return Ok(false);
                     }
+                    return Ok(true);
                 }
-                Chunk::Row(k) => return take(k[col], k[gc], &mut out),
+                run = 0;
+                if graph.accepts(g) {
+                    if out.len() == max_chunk {
+                        cut = Some(v);
+                        return Ok(false);
+                    }
+                    if out.len() == out.capacity() {
+                        grow_u64_admitted(out, 1, max_chunk, charge, other_bytes)?;
+                    }
+                    out.push(v);
+                }
+                Ok(true)
+            };
+            ctx.snap.scan_between_cols_checked(
+                perm,
+                lo,
+                hi,
+                mask,
+                || ctx.check(),
+                |c| {
+                    match c {
+                        Chunk::Block(b, s, e) => {
+                            let vals = &b.cols[col][s..e];
+                            let gs = &b.cols[gc][s..e];
+                            let mut i = 0;
+                            while i < vals.len() {
+                                if !take(vals[i], gs[i], &mut out)? {
+                                    return Ok(false);
+                                }
+                                i += 1;
+                            }
+                        }
+                        Chunk::Row(k) => return take(k[col], k[gc], &mut out),
+                    }
+                    Ok(true)
+                },
+            )?;
+            ctx.check()?;
+            match (cut, resume) {
+                (Some(v), _) => return Ok((out, Some(v))),
+                (None, Some(next)) => from = next,
+                (None, None) => return Ok((out, None)),
             }
-            Ok(true)
-        })?;
-        ctx.check()?;
-        match (cut, resume) {
-            (Some(v), _) => return Ok((out, Some(v))),
-            (None, Some(next)) => from = next,
-            (None, None) => return Ok((out, None)),
         }
+    })();
+    if res.is_err() {
+        let _ = charge.resize(other_bytes);
     }
+    res
 }
 
 // ----------------------------------------------------------------- vectors ------
@@ -14025,6 +14695,106 @@ mod path_lookup_tests {
         assert_eq!(nodes.len(), 20_001);
         // each of the 70,000 quads once in SPO and once in OSP, and a row per chunk
         assert!(read <= 2 * 70_000 + 64, "{read} rows read");
+    }
+
+    /// Cursor refills in `PathWalk` must release the consumed merged chunk immediately and
+    /// count a surviving buffered `StartNodes` side only once, so a refill still fits when
+    /// another operator holds query memory leaving less free room than the retained side.
+    #[test]
+    fn walk_cursor_skewed_refill_charges_retained_side_once() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut data = String::new();
+        for i in 0..1_000usize {
+            data.push_str(&format!("<urn:a_subj:{i:04}> <urn:q> <urn:m_common> .\n"));
+        }
+        for i in 0..600usize {
+            data.push_str(&format!("<urn:m_common> <urn:r> <urn:z_obj:{i:04}> .\n"));
+        }
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let mut raw_ctx = Ctx::new(store.snapshot());
+        raw_ctx.mem_limit = 163_840;
+        let sv = raw_ctx.var("s");
+        let ov = raw_ctx.var("o");
+        let p_id = raw_ctx
+            .intern_term(&oxrdf::Term::NamedNode(
+                oxrdf::NamedNode::new("urn:p").unwrap(),
+            ))
+            .0;
+        let ctx = raw_ctx.into_shared();
+        let spec = PathSpec {
+            subj: PathEnd::Var(sv),
+            obj: PathEnd::Var(ov),
+            min: 0,
+            max_one: false,
+            simple: Some((p_id, false)),
+            preds: None,
+            graph: GraphFilter::Default,
+            graph_var: None,
+            edge_vars: None,
+            count: None,
+            src: None,
+        };
+        let mut walk = PathWalk::new(&ctx, &spec, &[sv, ov]).unwrap();
+        let mut starts_charge: Option<OwnedCharge> = None;
+
+        // First pull loads chunk 1 (512 low-ID subjects from SPO) while retaining a full
+        // buffered OSP side (512 high-ID objects = 4,096 B) across the refill boundary.
+        let mut yielded = 0usize;
+        let first = walk.next(&ctx, &mut starts_charge).unwrap().unwrap();
+        yielded += first.len();
+        let side_retained = walk.cursor.as_ref().unwrap().retained_bytes();
+        assert!(
+            side_retained >= 3_500,
+            "expected skewed merge to retain >= 3,500 B on OSP side, got {side_retained}"
+        );
+
+        // Charge other query memory leaving only 1,500 B free while chunk 1 + retained
+        // side are live, then drain chunk 1 and trigger chunk 2 refill.
+        let mut other = OwnedCharge::new(&ctx, ctx.memory_room().saturating_sub(1_500)).unwrap();
+        let chunk1_len = walk.starts.as_ref().unwrap().len();
+        for _ in 1..chunk1_len {
+            let t = walk.next(&ctx, &mut starts_charge).unwrap().unwrap();
+            yielded += t.len();
+        }
+        // This pull drops chunk 1, releases chunk 1's charge, and refills chunk 2 with a
+        // small dynamic chunk while OSP's retained side is still buffered.
+        let t2 = walk.next(&ctx, &mut starts_charge).unwrap().unwrap();
+        yielded += t2.len();
+        let side_after_c2 = walk.cursor.as_ref().unwrap().retained_bytes();
+        let chunk2_bytes = (walk.starts.as_ref().unwrap().capacity() as u64) * 8;
+        assert!(
+            side_after_c2 >= 3_500 && chunk2_bytes < side_after_c2 / 2,
+            "expected retained OSP side ({side_after_c2} B) to exceed chunk 2 ({chunk2_bytes} B)"
+        );
+
+        // Tighten `other` again so that even AFTER chunk 2 drops, free room (< 2,000 B) is
+        // strictly less than `side_after_c2` (>= 4,096 B). Double-charging the surviving
+        // side would fail with BudgetExceeded; charging it once succeeds cleanly.
+        let new_other = other
+            .bytes()
+            .saturating_add(ctx.memory_room().saturating_sub(1_500));
+        other.resize(new_other).unwrap();
+        assert!(
+            ctx.memory_room().saturating_add(chunk2_bytes) < side_after_c2,
+            "test must leave less post-drop room than retained side to catch double-charging"
+        );
+
+        while let Some(t) = walk.next(&ctx, &mut starts_charge).unwrap() {
+            yielded += t.len();
+        }
+        assert_eq!(yielded, 1_601);
+        assert!(
+            ctx.mem_peak() <= ctx.mem_limit,
+            "cursor walk peak {} exceeded mem_limit {}",
+            ctx.mem_peak(),
+            ctx.mem_limit
+        );
     }
 
     /// A lookup that reads many index rows checks the deadline even when the active

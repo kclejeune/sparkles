@@ -4016,7 +4016,7 @@ fn ranked(kind: &Kind) -> bool {
 /// not pass rows to a later pass, which would emit them after rows that come after them.
 /// A join is followed into every input whose order its output may keep, whichever way
 /// the cursor runs it, so the answer errs on the side of keeping rows in memory.
-fn value_ordered(node: &Node) -> bool {
+pub(super) fn value_ordered(node: &Node) -> bool {
     if ranked(&node.kind) {
         return true;
     }

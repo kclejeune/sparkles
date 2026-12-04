@@ -113,12 +113,7 @@ impl Walk {
             if self.finished {
                 return Ok(None);
             }
-            let next = self.walk.next(ctx)?;
-            let starts = self.walk.retained() as u64 * 8;
-            match &mut self.starts {
-                Some(charge) => charge.resize(starts)?,
-                None => self.starts = Some(OwnedCharge::new(ctx, starts)?),
-            }
+            let next = self.walk.next(ctx, &mut self.starts)?;
             let Some(table) = next else {
                 self.finished = true;
                 return Ok(None);
