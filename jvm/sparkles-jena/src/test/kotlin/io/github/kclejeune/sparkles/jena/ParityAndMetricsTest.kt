@@ -314,6 +314,17 @@ class ParityAndMetricsTest {
                 assertEquals(setOf(iri("n1"), iri("n2")), rows.map { it.get(Var.alloc("s")) }.toSet())
             }
 
+            // Valid IRIs containing Unicode whitespace (U+00A0) stay opaque through `>`
+            ds.prepare("BASE <http://example.org/a\u00a0b/> ASK { ?s <p> ?v }").use { nbspAsk ->
+                assertEquals(PreparedQueryKind.ASK, nbspAsk.kind)
+                assertFalse(nbspAsk.executeAsk())
+            }
+            ds.prepare("SELECT ?s WHERE { ?s <http://example.org/p\u00a0?ghost)> ?v }").use { nbspSel ->
+                assertEquals(PreparedQueryKind.SELECT, nbspSel.kind)
+                assertEquals(listOf("s"), nbspSel.variables)
+                assertFalse(nbspSel.parameters.contains("ghost"))
+            }
+
             // Intentionally leave a prepared query unclosed when ds closes
             leakedPrepared = ds.prepare("ASK { ?s <http://ex.org/name> ?o }")
         }
@@ -426,23 +437,34 @@ class ParityAndMetricsTest {
             val afterExplicitFail = ds.metrics(false)
             assertEquals(1L, afterExplicitFail.queryFailures)
 
-            // 2. Auto streaming failure AFTER a successful first batch (native timeout during fetch())
+            // 2. Auto streaming native later-pull failure AFTER a successful first batch:
+            //    Use QueryEngineSparkles.factory directly so no Jena AlarmClock or cancelSignal
+            //    is installed; ARQ.queryTimeout="1" gives a 1001ms native backstop deadline that
+            //    expires strictly inside native fetch() (`q.nextBatch`) after batch 1 succeeds.
             var autoRowsBeforeFail = 0
-            assertThrows(org.apache.jena.query.QueryCancelledException::class.java) {
-                QueryExec.dataset(ds)
-                    .query("SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }")
-                    .set(org.apache.jena.query.ARQ.queryTimeout, "80")
-                    .build()
-                    .use { qe ->
-                        val rs = qe.select()
-                        while (rs.hasNext()) {
-                            rs.next()
-                            autoRowsBeforeFail++
-                            if (autoRowsBeforeFail == 256) {
-                                Thread.sleep(150)
-                            }
+            var timeAfterFirstBatch = 0L
+            val autoCtx = org.apache.jena.sparql.util.Context()
+                .set(org.apache.jena.query.ARQ.queryTimeout, "1")
+            val autoPlan = io.github.kclejeune.sparkles.jena.engine.QueryEngineSparkles.factory.create(
+                QueryFactory.create("SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }"),
+                ds,
+                BindingFactory.empty(),
+                autoCtx,
+            )
+            val autoIter = autoPlan.iterator()
+            try {
+                assertThrows(org.apache.jena.query.QueryCancelledException::class.java) {
+                    while (autoIter.hasNext()) {
+                        autoIter.next()
+                        autoRowsBeforeFail++
+                        if (autoRowsBeforeFail == 256) {
+                            timeAfterFirstBatch = ds.metrics(false).totalQueryTimeNanos
+                            Thread.sleep(1150)
                         }
                     }
+                }
+            } finally {
+                autoIter.close()
             }
             assertTrue(
                 autoRowsBeforeFail >= 256,
@@ -450,6 +472,10 @@ class ParityAndMetricsTest {
             )
             val afterAutoFail = ds.metrics(false)
             assertEquals(2L, afterAutoFail.queryFailures)
+            assertTrue(
+                afterAutoFail.totalQueryTimeNanos > timeAfterFirstBatch,
+                "expected native fetch() to accumulate queryTimeNanos on later-pull failure",
+            )
 
             // 3. Forbidden-fallback error counts in queryFailures
             val customStage = org.apache.jena.sparql.util.Context()

@@ -167,6 +167,24 @@ test('prepared queries parse once, validate bindings, and execute across forms a
       'http://ex.org/n2',
     ]);
 
+    // Valid IRIs containing Unicode whitespace (U+00A0) stay opaque through `>`
+    const nbspAsk = await ds.prepare('BASE <http://example.org/a\u00a0b/> ASK { ?s <p> ?v }');
+    assert.equal(nbspAsk.kind, 'ask');
+    assert.equal(await nbspAsk.ask(), false);
+
+    const nbspSel = await ds.prepare(
+      'SELECT ?s WHERE { ?s <http://example.org/p\u00a0?ghost)> ?v }',
+    );
+    assert.equal(nbspSel.kind, 'select');
+    assert.deepEqual(
+      nbspSel.variables.map((v) => v.value),
+      ['s'],
+    );
+    assert.equal(
+      nbspSel.parameters.some((p) => p.value === 'ghost'),
+      false,
+    );
+
     await sel.close();
     await assert.rejects(() => sel.select({ person: ex('alice') }), InvalidInputError);
     await askPq.close();
@@ -177,6 +195,8 @@ test('prepared queries parse once, validate bindings, and execute across forms a
     await subPq.close();
     await ltPq.close();
     await lePq.close();
+    await nbspAsk.close();
+    await nbspSel.close();
   } finally {
     await ds.close();
   }

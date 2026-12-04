@@ -1020,8 +1020,14 @@ export class Dataset extends Queryable {
     return task;
   }
   /**
-   * Parse and validate a SPARQL query once so it can be executed repeatedly with
-   * different variable bindings without re-parsing on eager executions.
+   * Parse and validate a SPARQL query once for repeated parameterized execution.
+   *
+   * Eager `SELECT`, `ASK`, and unbound `CONSTRUCT`/`DESCRIBE` executions (as well as
+   * bound `SELECT`/`ASK` `auto` executions when materialization is allowed) reuse the
+   * retained parsed AST (`timing.parseMs === 0`) while planning per execution against
+   * the target snapshot. Scalar-bound `CONSTRUCT`/`DESCRIBE` executions, streaming
+   * cursors, and unbound or strict `auto` executions re-parse from the prepared text
+   * with the `baseIri` and `prefixes` fixed here.
    */
   async prepare(text: string, options: PrepareOptions = {}): Promise<PreparedQuery> {
     const handle = await this.run<NativePreparedQuery>(options, () =>
@@ -1482,11 +1488,11 @@ export type PreparedQueryOptions = Omit<QueryOptions, 'baseIri' | 'prefixes'>;
  * A SPARQL query parsed and validated once for repeated parameterized execution.
  *
  * Eager `SELECT`, `ASK`, and unbound `CONSTRUCT`/`DESCRIBE` executions (as well as
- * bound `Auto` executions when materialization is allowed) reuse the retained parsed AST
- * (`timing.parseMs === 0`) while planning per execution against the target snapshot.
- * Scalar-bound `CONSTRUCT`/`DESCRIBE` executions, streaming cursors, and unbound or
- * strict `Auto` executions re-parse from the prepared text with the `baseIri` and
- * `prefixes` fixed at `Dataset.prepare()` time.
+ * bound `SELECT`/`ASK` `auto` executions when materialization is allowed) reuse the
+ * retained parsed AST (`timing.parseMs === 0`) while planning per execution against the
+ * target snapshot. Scalar-bound `CONSTRUCT`/`DESCRIBE` executions, streaming cursors,
+ * and unbound or strict `auto` executions re-parse from the prepared text with the
+ * `baseIri` and `prefixes` fixed at `Dataset.prepare()` time.
  */
 export class PreparedQuery {
   readonly kind: 'select' | 'ask' | 'construct' | 'describe';

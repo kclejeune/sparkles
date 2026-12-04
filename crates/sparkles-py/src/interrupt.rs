@@ -627,6 +627,19 @@ pub fn controlled_write<T: Send + 'static>(
     )
 }
 
+/// Like [`controlled_write`], reusing a pre-parsed cancellation flag, additional
+/// cancellation sources, and absolute deadline so multi-phase operations share one budget.
+pub fn controlled_write_with_deadline<T: Send + 'static>(
+    py: Python<'_>,
+    cancel: Arc<AtomicBool>,
+    extra: Option<sparkles::task::Cancellation>,
+    callback: Option<&Bound<'_, PyAny>>,
+    deadline: Option<std::time::Instant>,
+    f: impl FnOnce(sparkles::task::Control) -> sparkles::Result<T> + Send + 'static,
+) -> PyResult<T> {
+    controlled_inner(py, cancel, extra, None, callback, deadline, true, f)
+}
+
 /// Like [`controlled_write`], run by [`run_stream`] when the operation reads a Python
 /// stream with `signals`.
 pub fn controlled_write_stream<T: Send + 'static>(

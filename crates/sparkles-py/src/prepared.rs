@@ -73,13 +73,19 @@ fn tokenize_sse(sse: &str) -> Vec<SseTok> {
             ')' => out.push(SseTok::RParen),
             '<' => {
                 let rest = &sse[idx..];
-                let op_len = if rest.starts_with("<=")
-                    && rest[2..].starts_with(|c: char| c.is_whitespace() || c == '(' || c == ')')
-                {
-                    Some(2)
-                } else if rest[1..].starts_with(|c: char| c.is_whitespace() || c == '(' || c == ')')
-                {
-                    Some(1)
+                let op_len = if out.last() == Some(&SseTok::LParen) {
+                    if rest.starts_with("<=")
+                        && rest[2..]
+                            .starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')')
+                    {
+                        Some(2)
+                    } else if rest[1..]
+                        .starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')')
+                    {
+                        Some(1)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -90,11 +96,7 @@ fn tokenize_sse(sse: &str) -> Vec<SseTok> {
                     out.push(SseTok::Atom(sse[idx..idx + len].to_owned()));
                 } else {
                     let mut end = idx + ch.len_utf8();
-                    while let Some(&(j, c)) = chars.peek() {
-                        if c.is_whitespace() {
-                            break;
-                        }
-                        chars.next();
+                    for (j, c) in chars.by_ref() {
                         end = j + c.len_utf8();
                         if c == '>' {
                             break;

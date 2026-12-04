@@ -71,17 +71,24 @@ fn tokenize_sse(sse: &str) -> Vec<SseTok> {
             '(' => out.push(SseTok::LParen),
             ')' => out.push(SseTok::RParen),
             '<' => {
-                // Distinguish SSE comparison operators `(< ...)` / `(<= ...)` from `<iri>`.
-                // Valid IRIs never contain whitespace, while comparison operators are always
-                // immediately followed by whitespace or a delimiter.
+                // Distinguish SSE comparison operators `(< ...)` / `(<= ...)` (always in
+                // operator position immediately after `(` and followed by ASCII space or a
+                // delimiter) from `<iri>` tokens. Valid IRIs may contain non-ASCII Unicode
+                // whitespace such as U+00A0 and must be consumed opaquely through `>`.
                 let rest = &sse[idx..];
-                let op_len = if rest.starts_with("<=")
-                    && rest[2..].starts_with(|c: char| c.is_whitespace() || c == '(' || c == ')')
-                {
-                    Some(2)
-                } else if rest[1..].starts_with(|c: char| c.is_whitespace() || c == '(' || c == ')')
-                {
-                    Some(1)
+                let op_len = if out.last() == Some(&SseTok::LParen) {
+                    if rest.starts_with("<=")
+                        && rest[2..]
+                            .starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')')
+                    {
+                        Some(2)
+                    } else if rest[1..]
+                        .starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')')
+                    {
+                        Some(1)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -92,11 +99,7 @@ fn tokenize_sse(sse: &str) -> Vec<SseTok> {
                     out.push(SseTok::Atom(sse[idx..idx + len].to_owned()));
                 } else {
                     let mut end = idx + ch.len_utf8();
-                    while let Some(&(j, c)) = chars.peek() {
-                        if c.is_whitespace() {
-                            break;
-                        }
-                        chars.next();
+                    for (j, c) in chars.by_ref() {
                         end = j + c.len_utf8();
                         if c == '>' {
                             break;
@@ -684,5 +687,21 @@ mod tests {
                 meta_cmp.parameters
             );
         }
+
+        // Valid IRIs containing Unicode whitespace (U+00A0) stay opaque through `>`
+        let nbsp_ask = "BASE <http://example.org/a\u{00a0}b/> ASK { ?s <p> ?v }";
+        let parsed_nbsp_ask = sparkles::sparql::parse_query(nbsp_ask, None, &[]).unwrap();
+        let meta_nbsp_ask = inspect_sse(&parsed_nbsp_ask.to_sse(), nbsp_ask);
+        assert_eq!(meta_nbsp_ask.kind, "ask");
+        assert!(meta_nbsp_ask.variables.is_empty());
+        assert_eq!(meta_nbsp_ask.parameters, vec!["s", "v"]);
+
+        let nbsp_sel = "SELECT ?s WHERE { ?s <http://example.org/p\u{00a0}?ghost)> ?v }";
+        let parsed_nbsp_sel = sparkles::sparql::parse_query(nbsp_sel, None, &[]).unwrap();
+        let meta_nbsp_sel = inspect_sse(&parsed_nbsp_sel.to_sse(), nbsp_sel);
+        assert_eq!(meta_nbsp_sel.kind, "select");
+        assert_eq!(meta_nbsp_sel.variables, vec!["s"]);
+        assert_eq!(meta_nbsp_sel.parameters, vec!["s", "v"]);
+        assert!(!meta_nbsp_sel.parameters.contains(&"ghost".to_string()));
     }
 }

@@ -1148,7 +1148,7 @@ impl PyDataset {
                 .py(py);
         }
         let write_extra = extra.clone();
-        interrupt::controlled_write(py, cancel, None, timeout, move |ctl| {
+        interrupt::controlled_write_with_deadline(py, flag, extra, None, deadline, move |ctl| {
             let opts = sparkles::guard::WriteOptions {
                 cancel: Some(ctl.cancel.flag()),
                 cancellation: write_extra.clone(),

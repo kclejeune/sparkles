@@ -1139,6 +1139,26 @@ fn prepared_plan_unicode_keywords_subquery_and_weak_dataset_release() {
         );
     }
 
+    // Valid IRIs containing Unicode whitespace (U+00A0) stay opaque through `>`
+    let nbsp_ask = ds
+        .prepare_plan(
+            "BASE <http://example.org/a\u{00a0}b/> ASK { ?s <p> ?v }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(nbsp_ask.kind(), FfiQueryKind::Ask);
+    assert!(nbsp_ask.variables().is_empty());
+
+    let nbsp_sel = ds
+        .prepare_plan(
+            "SELECT ?s WHERE { ?s <http://example.org/p\u{00a0}?ghost)> ?v }".into(),
+            qopts(),
+        )
+        .unwrap();
+    assert_eq!(nbsp_sel.kind(), FfiQueryKind::Select);
+    assert_eq!(nbsp_sel.variables(), vec!["s".to_owned()]);
+    assert!(!nbsp_sel.parameters().contains(&"ghost".to_owned()));
+
     // Holding an unclosed FfiPlan must NOT pin the persistent store lock once FfiDataset drops
     drop(ds);
     assert_eq!(

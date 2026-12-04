@@ -70,7 +70,8 @@ impl Default for Limits {
     }
 }
 
-/// A timeout or cancellation check, called every 65,536 rows.
+/// A timeout or cancellation check, called periodically across conversion, template
+/// batches, and post-EOF key validation.
 pub type Check = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
 #[derive(Clone)]
@@ -1233,7 +1234,15 @@ pub fn convert(
     let mut warned = vec![0usize; width];
     let mut key_warned = 0usize;
     let mut row = 0u64;
+    let mut emitted = 0u64;
+    let check_ref = opts.check.as_deref();
     let mut emit = |t: &Triple, stats: &mut Stats| -> Result<()> {
+        emitted += 1;
+        if emitted.is_multiple_of(1_024)
+            && let Some(c) = check_ref
+        {
+            c()?;
+        }
         stats.triples += u64::from(!quiet);
         sink(t)
     };
@@ -1244,8 +1253,8 @@ pub fn convert(
             continue;
         }
         row += 1;
-        if row.is_multiple_of(65_536)
-            && let Some(c) = &opts.check
+        if row.is_multiple_of(1_024)
+            && let Some(c) = check_ref
         {
             c()?;
         }
@@ -1346,6 +1355,9 @@ pub fn convert(
                 values.push(Some(GroundTerm::Literal(Literal::from(row as i64))));
                 batch.push(values);
                 if batch.len() >= opts.limits.batch_rows.max(1) {
+                    if let Some(c) = check_ref {
+                        c()?;
+                    }
                     let rows = std::mem::take(&mut batch);
                     run_batch(run, &vars, rows, batch_start, row, &name, &mut |t| {
                         emit(t, &mut stats)
@@ -1356,6 +1368,9 @@ pub fn convert(
         }
         pending = recs.next(&mut rec)?;
     }
+    if let Some(c) = check_ref {
+        c()?;
+    }
     if let Some(run) = &mut runner
         && !batch.is_empty()
     {
@@ -1365,7 +1380,10 @@ pub fn convert(
     }
     if let Some(k) = keys {
         // strict mode needs only the first violation, and CSVW's rules cap the listing
-        let (violations, total) = k.finish(if opts.lenient { WARNINGS_PER_COLUMN } else { 1 });
+        let (violations, total) = k.finish(
+            if opts.lenient { WARNINGS_PER_COLUMN } else { 1 },
+            check_ref,
+        )?;
         if let Some(m) = violations.first()
             && !opts.lenient
         {
@@ -1377,6 +1395,9 @@ pub fn convert(
         }
         key_warned += total - listed;
         note_unlisted_key_violations(&mut stats.warnings, &name, key_warned);
+    }
+    if let Some(c) = check_ref {
+        c()?;
     }
     stats.rows = row;
     if template.is_some() {
@@ -1643,15 +1664,29 @@ impl KeyCheck {
     /// the tables that reference them. Returns the first `limit` violations of the own
     /// keys, formatted, and how many there are, so that a large table does not format a
     /// message for each of its rows.
-    fn finish(self, limit: usize) -> (Vec<String>, usize) {
+    fn finish(
+        self,
+        limit: usize,
+        check: Option<&(dyn Fn() -> Result<()> + Send + Sync)>,
+    ) -> Result<(Vec<String>, usize)> {
+        if let Some(c) = check {
+            c()?;
+        }
         let mut listed = Vec::new();
         let mut total = 0;
+        let mut checked = 0usize;
         for o in &self.own {
             let Some((_, _, set)) = self.collect.iter().find(|(n, _, _)| *n == o.ref_columns)
             else {
                 continue;
             };
             for (key, row, col) in &o.pending {
+                checked += 1;
+                if checked.is_multiple_of(1_024)
+                    && let Some(c) = check
+                {
+                    c()?;
+                }
                 if set.contains(key) {
                     continue;
                 }
@@ -1668,11 +1703,14 @@ impl KeyCheck {
                 }
             }
         }
+        if let Some(c) = check {
+            c()?;
+        }
         let mut sets = self.reg.sets.lock();
         for (names, _, set) in self.collect {
             sets.insert((self.table, names), Arc::new(set));
         }
-        (listed, total)
+        Ok((listed, total))
     }
 }
 
@@ -2558,5 +2596,112 @@ impl TypedColumns {
                 .map(|lex| c.datatype.literal(lex, c.lang.as_deref()))
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod post_eof_control_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CancelAtEofReader {
+        data: std::io::Cursor<Vec<u8>>,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl Read for CancelAtEofReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.data.read(buf)?;
+            if n == 0 {
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn post_eof_template_batch_observes_check_cancellation() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let csv = b"id,name\n1,Alice\n2,Bob\n".to_vec();
+        let reader = CancelAtEofReader {
+            data: std::io::Cursor::new(csv),
+            cancel,
+        };
+        let tmpl = Arc::new(
+            Template::parse(
+                "CONSTRUCT { ?s <http://ex.org/name> ?name } WHERE { BIND(IRI(CONCAT(\"http://ex.org/\", ?id)) AS ?s) }",
+                None,
+            )
+            .unwrap(),
+        );
+        let mut opts = Options::new(
+            Mapping::Template {
+                template: tmpl,
+                metadata: None,
+            },
+            "test.csv",
+        );
+        opts.check = Some(Arc::new(move || {
+            if flag.load(Ordering::SeqCst) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        }));
+        let err = to_ntriples_file(reader, &opts, None).unwrap_err();
+        assert!(
+            matches!(err, Error::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn post_eof_self_referencing_fk_finish_observes_check_cancellation() {
+        let meta_json = r#"{
+            "@context": "http://www.w3.org/ns/csvw",
+            "tables": [{
+                "url": "nodes.csv",
+                "tableSchema": {
+                    "columns": [
+                        {"name": "id", "datatype": "string"},
+                        {"name": "parent", "datatype": "string"}
+                    ],
+                    "primaryKey": "id",
+                    "foreignKeys": [{
+                        "columnReference": "parent",
+                        "reference": {"resource": "nodes.csv", "columnReference": "id"}
+                    }]
+                }
+            }]
+        }"#;
+        let meta =
+            Arc::new(csvw::parse(meta_json, Some("file:///nodes.csv-metadata.json")).unwrap());
+        let mut csv = String::from("id,parent\n");
+        for i in 0..1500 {
+            let parent = if i == 0 { 0 } else { i - 1 };
+            csv.push_str(&format!("n{i},n{parent}\n"));
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let mut opts = Options::new(Mapping::Csvw(meta), "nodes.csv");
+        opts.keys = Some(Arc::new(KeyRegistry::default()));
+        // Allow the row loop (1500 rows -> 1 check at row 1024) and the pre-finish check,
+        // then cancel inside KeyCheck::finish's pending FK loop at entry 1024!
+        opts.check = Some(Arc::new(move || {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+            if n >= 3 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        }));
+        let err =
+            to_ntriples_file(std::io::Cursor::new(csv.into_bytes()), &opts, None).unwrap_err();
+        assert!(
+            matches!(err, Error::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(calls.load(Ordering::SeqCst) >= 4);
     }
 }

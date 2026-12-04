@@ -453,6 +453,18 @@ def test_prepared_query_unicode_keywords_subquery_and_base_prefix_consistency() 
         for r in le_q.select({"ceiling": Literal("20", datatype=xsd_int)})
     ) == ["http://ex.org/n1", "http://ex.org/n2"]
 
+    # Valid IRIs containing Unicode whitespace (U+00A0) stay opaque through `>`
+    nbsp_ask = ds.prepare("BASE <http://example.org/a\u00a0b/> ASK { ?s <p> ?v }")
+    assert nbsp_ask.kind == "ask"
+    assert nbsp_ask.ask() is False
+
+    nbsp_sel = ds.prepare(
+        "SELECT ?s WHERE { ?s <http://example.org/p\u00a0?ghost)> ?v }"
+    )
+    assert nbsp_sel.kind == "select"
+    assert nbsp_sel.variables == [Variable("s")]
+    assert Variable("ghost") not in nbsp_sel.parameters
+
 
 def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
     import time
@@ -560,6 +572,52 @@ def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
             await ds.clear()
             assert await ds.count() == 0
 
+            # 4b. Post-EOF CSV conversion cancellation (after reader returns EOF)
+            #     cancels inside tabular converter checkpoints and commits 0 quads.
+            tmpl_path = tmp_path / "post_eof.rq"
+            tmpl_path.write_text(
+                'CONSTRUCT { ?s <http://ex.org/name> ?name } WHERE { BIND(IRI(CONCAT("http://ex.org/", ?id)) AS ?s) }\n',
+                encoding="utf-8",
+            )
+            big_csv = (
+                "id,name\n"
+                + "".join(f"{i},row{i}\n" for i in range(4000))
+            ).encode("utf-8")
+            tok_post_eof = CancelToken()
+            eof_seen = threading.Event()
+
+            class EofThenCancelCsvStream:
+                def __init__(self) -> None:
+                    self._pos = 0
+
+                def read(self, n: int = -1) -> bytes:
+                    if self._pos >= len(big_csv):
+                        eof_seen.set()
+                        return b""
+                    end = len(big_csv) if n < 0 else min(len(big_csv), self._pos + n)
+                    chunk = big_csv[self._pos : end]
+                    self._pos = end
+                    return chunk
+
+            def cancel_after_eof() -> None:
+                if eof_seen.wait(timeout=5.0):
+                    tok_post_eof.cancel()
+
+            canceller = threading.Thread(target=cancel_after_eof)
+            canceller.start()
+            try:
+                with pytest.raises(sparkles.CancelledError):
+                    await ds.load(
+                        EofThenCancelCsvStream(),
+                        "csv",
+                        template=tmpl_path,
+                        cancel=tok_post_eof,
+                    )
+            finally:
+                canceller.join(timeout=5.0)
+            assert eof_seen.is_set()
+            assert await ds.count() == 0
+
             # 5. Failed aio.Transaction.extend after >64 items caught inside transaction
             #    stages ZERO partial rows while retaining prior unrelated writes.
             prior = Quad(ex("prior"), ex("p"), Literal("keep"))
@@ -643,6 +701,33 @@ def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
                     assert not worker.is_alive()
                 assert len(errors) == 1
                 assert isinstance(errors[0], sparkles.CancelledError)
+                assert len(lock_ds) == 0
+
+                # 7b. Single absolute deadline spans BOTH iterable consumption AND writer wait
+                #     (65ms iterable + 70ms writer wait > 100ms total, even though each phase < 100ms).
+                deadline_errors: list[BaseException] = []
+                iter_done = threading.Event()
+
+                def slow_gen_65ms():
+                    time.sleep(0.065)
+                    yield Quad(ex("dl0"), ex("p"), Literal("v"))
+                    iter_done.set()
+
+                def run_deadline_extend() -> None:
+                    try:
+                        lock_ds.extend(slow_gen_65ms(), timeout=0.10)
+                    except BaseException as exc:
+                        deadline_errors.append(exc)
+
+                with lock_ds.transaction():
+                    worker2 = threading.Thread(target=run_deadline_extend)
+                    worker2.start()
+                    assert iter_done.wait(timeout=2.0)
+                    time.sleep(0.070)
+                worker2.join(timeout=5.0)
+                assert not worker2.is_alive()
+                assert len(deadline_errors) == 1
+                assert isinstance(deadline_errors[0], sparkles.QueryTimeoutError)
                 assert len(lock_ds) == 0
             finally:
                 lock_ds.close()

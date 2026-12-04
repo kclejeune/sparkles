@@ -949,6 +949,20 @@ pub fn load_table(
             if let Some(extra) = &read_extra {
                 extra.check()?;
             }
+            let ctl_check = ctl.clone();
+            let check_extra = read_extra.clone();
+            opts.check = Some(Arc::new(move || {
+                ctl_check.check()?;
+                if let Some(extra) = &check_extra {
+                    extra.check()?;
+                }
+                Ok(())
+            }));
+            opts.query.cancel = Some(ctl.cancel.flag());
+            opts.query.cancellation = read_extra.clone();
+            opts.query.timeout = ctl
+                .deadline
+                .map(|d| d.saturating_duration_since(std::time::Instant::now()));
             let reader: Box<dyn Read + Send> = match table_input {
                 TableInput::Reader(inner) => Box::new(ControlledReader {
                     inner,
