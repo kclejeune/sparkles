@@ -706,9 +706,10 @@ fn buffer_stream(src: &Source, codec: Codec, raw: Box<dyn Read + Send>) -> Resul
     drop(head);
     std::io::copy(&mut decoded, &mut spill).map_err(crate::codec::io_error)?;
     spill.flush()?;
-    // SAFETY: `spill` is a private temporary file (unlinked on Unix; exclusive
-    // delete-on-close on Windows) written and flushed by this process before mapping with
-    // no further writes while mapped, assuming no external modification or truncation.
+    // SAFETY: `spill` is a private temporary file (unlinked on Unix when supported;
+    // exclusive delete-on-close on Windows) written and flushed by this process before
+    // mapping with no further writes while mapped; relies on the no-external-mutation
+    // assumption while the mapping is live.
     Ok(Loaded::Map(unsafe { Mmap::map(&spill)? }))
 }
 

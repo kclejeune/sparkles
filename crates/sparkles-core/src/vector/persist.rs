@@ -98,8 +98,9 @@ impl<T: Pod> std::ops::Deref for Slice<T> {
             // non-empty mapping and little-endian support (`SUPPORTED`), and `Mapped::slice`
             // validated `T` alignment and byte-length divisibility by `size_of::<T>()`.
             // `T: Pod` is sealed to plain numeric types/arrays with no invalid bit patterns,
-            // and the mapping lives as long as `mapped.map` (assuming no external process
-            // modifies or truncates the file while mapped).
+            // and the mapping lives as long as `mapped.map`; relies on the standard `memmap2`
+            // assumption that neither external writers nor other writers in this process
+            // modify or truncate the backing file while the mapping is live.
             Slice::Mapped(mapped) => unsafe {
                 std::slice::from_raw_parts(
                     mapped.map.as_ptr().add(mapped.off).cast::<T>(),
@@ -300,9 +301,11 @@ impl Mapped {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Problem::Missing),
             Err(e) => return Err(Problem::Unusable(format!("cannot be read: {e}"))),
         };
-        // SAFETY: Sparkles writes vector files to a temporary path, renames them into
-        // place, and never mutates them in place afterward; this read-only mapping assumes
-        // no external process modifies or truncates the file while mapped.
+        // SAFETY: read-only mapping relying on the standard `memmap2` assumption that
+        // neither external writers nor other writers in this process modify or truncate
+        // the backing file while the mapping is live (`Mapped::open` does not prevent
+        // concurrent modification; Sparkles-managed vector files satisfy its side by
+        // staging to a temporary path and renaming once without in-place mutation).
         let map = unsafe { memmap2::Mmap::map(&f) }
             .map_err(|e| Problem::Unusable(format!("cannot be mapped: {e}")))?;
         let n = map.len();

@@ -639,9 +639,11 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     txn: jlong,
 ) {
     call(env, (), || {
-        // SAFETY: Kotlin's clean action (triggered on explicit close or GC collection)
-        // hands ownership of the live UniFFI `FfiReadTxn` handle (or 0) over once, after
-        // all active borrowers have finished.
+        // SAFETY: Kotlin's clean action hands ownership of the live UniFFI `FfiReadTxn`
+        // handle (or 0) over once. Explicit `close()` is serialized with active borrows
+        // by the call counter; GC-triggered cleanup assumes the JVM caller keeps the
+        // wrapper reachable across each native borrow (e.g., via `Reference.reachabilityFence`
+        // or active call-counter protection).
         unsafe { free::<FfiReadTxn>(txn) };
         Ok(())
     })
@@ -655,9 +657,11 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     query: jlong,
 ) {
     call(env, (), || {
-        // SAFETY: Kotlin's clean action (triggered on explicit close or GC collection)
-        // hands ownership of the live UniFFI `FfiQuery` handle (or 0) over once, after
-        // all active borrowers have finished.
+        // SAFETY: Kotlin's clean action hands ownership of the live UniFFI `FfiQuery`
+        // handle (or 0) over once. Explicit `close()` is serialized with active borrows
+        // by the call counter; GC-triggered cleanup assumes the JVM caller keeps the
+        // wrapper reachable across each native borrow (e.g., via `Reference.reachabilityFence`
+        // or active call-counter protection).
         unsafe { free::<FfiQuery>(query) };
         Ok(())
     })
@@ -671,9 +675,11 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     cursor: jlong,
 ) {
     call(env, (), || {
-        // SAFETY: Kotlin's clean action (triggered on explicit close or GC collection)
-        // hands ownership of the live UniFFI `FfiCursor` handle (or 0) over once, after
-        // all active borrowers have finished.
+        // SAFETY: Kotlin's clean action hands ownership of the live UniFFI `FfiCursor`
+        // handle (or 0) over once. Explicit `close()` is serialized with active borrows
+        // by the call counter; GC-triggered cleanup assumes the JVM caller keeps the
+        // wrapper reachable across each native borrow (e.g., via `Reference.reachabilityFence`
+        // or active call-counter protection).
         unsafe { free::<FfiCursor>(cursor) };
         Ok(())
     })
