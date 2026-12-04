@@ -942,47 +942,81 @@ fn max_inferred_on_expand_derived_and_cache_cap_on_base_expansion() {
     );
 }
 
-/// P2 #6: Tight memory budgets charge old/new overlap sets during compressed rematerialization
-/// and large extracted equality edge batches before allocation.
+/// P2 #6 & r2 P2 #4: Tight memory budgets charge old/new overlap sets during compressed
+/// rematerialization and large extracted equality edge batches before allocation.
 #[test]
 fn tight_memory_budget_charges_overlap_rematerialization_and_equality_batch() {
-    // 1. Repeated materialization with substantial overlap under a tight memory cap.
+    // 1. Repeated materialization with substantial overlap: the second write must charge
+    //    `old` + `old_set` + `new_set` simultaneously, so its peak strictly exceeds the
+    //    first write's peak, and a cap strictly between the two peaks fails specifically in
+    //    the inferred-graph write phase.
     let mut ttl = String::from("ex:n0 ex:p ex:v .\n");
-    for i in 0..59 {
+    for i in 0..89 {
         ttl += &format!("ex:n{i} owl:sameAs ex:n{} .\n", i + 1);
     }
     let s = store(&ttl);
-    // First materialize cleanly with generous memory so the inferred graph has ~3,600 triples.
-    materialize(&s, &Profile::OwlRl, &opts_compressed()).unwrap();
-    // Second materialization has ~100% old/new overlap; a tight budget that cannot hold both
-    // `new_set` and `old_set` must refuse cleanly with `MemoryLimitExceeded`.
+    let r1 = materialize(&s, &Profile::OwlRl, &opts_compressed()).unwrap();
+    let r2 = materialize(&s, &Profile::OwlRl, &opts_compressed()).unwrap();
+    assert!(
+        r2.peak_bytes > r1.peak_bytes,
+        "overlapping rematerialization peak ({}) must exceed first write peak ({})",
+        r2.peak_bytes,
+        r1.peak_bytes
+    );
+    let mid_cap = ((r1.peak_bytes + r2.peak_bytes) / 2) as usize;
     let tight = ReasonOptions {
-        max_memory: Some(128 * 1024),
+        max_memory: Some(mid_cap),
         ..opts_compressed()
     };
     let err = materialize(&s, &Profile::OwlRl, &tight)
-        .expect_err("tight memory cap must refuse overlapping rematerialization");
+        .expect_err("mid-point cap must refuse overlapping rematerialization");
     assert!(
         err.downcast_ref::<MemoryLimitExceeded>().is_some(),
         "expected MemoryLimitExceeded, got {err:#}"
     );
+    assert!(
+        err.to_string().contains("writing the inferred graph"),
+        "expected write-phase refusal, got: {err:#}"
+    );
 
-    // 2. Large dynamically derived equality edge batch under a tight memory cap.
+    // 2. Large dynamically derived equality edge batch (`prp-fp` produces O(m^2) candidate
+    //    merge edges in iteration 1): a cap above setup cost (measured on a single FP value)
+    //    but below the large batch's peak must refuse specifically inside iteration 1.
+    let small_fp = store("ex:fp a owl:FunctionalProperty . ex:hub ex:fp ex:v0 .");
+    let small_closed =
+        infer_compressed(small_fp.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
+
     let mut fp_ttl = String::from("ex:fp a owl:FunctionalProperty .\n");
     for i in 0..250 {
         fp_ttl += &format!("ex:hub ex:fp ex:v{i} .\n");
     }
     let s2 = store(&fp_ttl);
-    let tiny = ReasonOptions {
-        max_memory: Some(64 * 1024),
+    let full_fp = infer_compressed(s2.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
+    assert!(
+        full_fp.peak_bytes() > small_closed.peak_bytes(),
+        "large FP equality batch peak ({}) must exceed small baseline ({})",
+        full_fp.peak_bytes(),
+        small_closed.peak_bytes()
+    );
+    // Setting the cap just below `full_fp.peak_bytes()` lets `prp-fp` evaluation complete
+    // and exercises the charged edge-extraction buffer in iteration 1.
+    let iter_cap = (full_fp.peak_bytes() as usize).saturating_sub(128 * 1024);
+    assert!(iter_cap > small_closed.peak_bytes() as usize);
+    let bounded = ReasonOptions {
+        max_memory: Some(iter_cap),
         ..opts_compressed()
     };
-    let err2 = infer_compressed(s2.snapshot(), &Profile::OwlRl, &tiny)
+    let err2 = infer_compressed(s2.snapshot(), &Profile::OwlRl, &bounded)
         .err()
-        .expect("tiny memory cap must refuse large equality edge batch");
+        .expect("cap just below peak must refuse large equality edge batch during iteration");
     assert!(
         err2.downcast_ref::<MemoryLimitExceeded>().is_some(),
         "expected MemoryLimitExceeded, got {err2:#}"
+    );
+    let msg2 = err2.to_string();
+    assert!(
+        msg2.contains("in iteration") || msg2.contains("prp-fp"),
+        "expected iteration/prp-fp refusal, got: {msg2}"
     );
 }
 
@@ -1063,6 +1097,141 @@ fn many_disjoint_sameas_pairs_scale_linearly() {
     assert!(closed.same_as(&ex_term("a0"), &ex_term("b0")));
     assert!(closed.same_as(&ex_term("a1999"), &ex_term("b1999")));
     assert!(!closed.same_as(&ex_term("a0"), &ex_term("b1")));
+}
+
+// ================================================== Sol review r2 regressions ===
+
+/// r2 P1 #1: A mixed constant/variable `owl:sameAs` head (`(ex:a owl:sameAs ?x)`) or a
+/// builtin-constrained diagonal head (`notEqual(?x, ex:a) -> (?x owl:sameAs ?x)`) must not
+/// widen diagonals to the entire equivalence class.
+#[test]
+fn mixed_endpoint_and_constrained_diagonal_sameas_head_parity() {
+    let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+    let ttl = "
+        ex:a owl:sameAs ex:b .
+        ex:a ex:p ex:o .
+    ";
+
+    // 1. Mixed constant/variable endpoint: derives ONLY `ex:a owl:sameAs ex:a`.
+    let fixed_end_rules =
+        format!("{FIVE_EQ_RULES}\n[fixed-end: (?x ex:p ex:o) -> (ex:a owl:sameAs ?x)]\n");
+    assert_custom_rules_parity(&fixed_end_rules, ttl, "fixed-end-mixed-sameas-head");
+    let s1 = store(ttl);
+    let c1 = infer_compressed(
+        s1.snapshot(),
+        &Profile::Rules(fixed_end_rules),
+        &opts_compressed(),
+    )
+    .unwrap();
+    assert!(
+        !c1.is_compressed(),
+        "mixed constant/variable sameAs head falls back"
+    );
+    assert!(
+        c1.entails(&Triple::new(ex_iri("a"), same_as.clone(), ex_term("a")))
+            .unwrap()
+    );
+    assert!(
+        !c1.entails(&Triple::new(ex_iri("b"), same_as.clone(), ex_term("b")))
+            .unwrap(),
+        "ex:b owl:sameAs ex:b must not be derived"
+    );
+
+    // 2. Variable diagonal head constrained by `notEqual(?x, ex:a)`: derives ONLY
+    //    `ex:b owl:sameAs ex:b`.
+    let constrained_rules = format!(
+        "{FIVE_EQ_RULES}\n[constrained-diag: (?x ex:p ex:o), notEqual(?x, ex:a) -> (?x owl:sameAs ?x)]\n"
+    );
+    assert_custom_rules_parity(&constrained_rules, ttl, "constrained-diagonal-sameas-head");
+    let s2 = store(ttl);
+    let c2 = infer_compressed(
+        s2.snapshot(),
+        &Profile::Rules(constrained_rules),
+        &opts_compressed(),
+    )
+    .unwrap();
+    assert!(
+        !c2.is_compressed(),
+        "constrained diagonal sameAs head falls back"
+    );
+    assert!(
+        !c2.entails(&Triple::new(ex_iri("a"), same_as.clone(), ex_term("a")))
+            .unwrap(),
+        "ex:a owl:sameAs ex:a must not be derived"
+    );
+    assert!(
+        c2.entails(&Triple::new(ex_iri("b"), same_as, ex_term("b")))
+            .unwrap()
+    );
+}
+
+/// r2 P1 #2: An unfiltered unary equality reader (`(?x owl:sameAs ?y), (?x ex:p ex:o) -> (?x ex:q ?y)`)
+/// must not be intercepted into plural-only evaluation and must fire on asserted singleton
+/// diagonals (`ex:solo owl:sameAs ex:solo`).
+#[test]
+fn unfiltered_unary_equality_rule_reads_singleton_diagonal() {
+    let rules = format!(
+        "{FIVE_EQ_RULES}\n[read-self: (?x owl:sameAs ?y), (?x ex:p ex:o) -> (?x ex:q ?y)]\n"
+    );
+    let ttl = "
+        ex:solo owl:sameAs ex:solo .
+        ex:solo ex:p ex:o .
+    ";
+    assert_custom_rules_parity(&rules, ttl, "unfiltered-unary-eq-singleton-diagonal");
+    let s = store(ttl);
+    let c = infer_compressed(s.snapshot(), &Profile::Rules(rules), &opts_compressed()).unwrap();
+    assert!(
+        !c.is_compressed(),
+        "unfiltered unary equality rule must fall back rather than skip singleton diagonals"
+    );
+    assert!(
+        c.entails(&Triple::new(ex_iri("solo"), ex_iri("q"), ex_term("solo")))
+            .unwrap(),
+        "ex:solo ex:q ex:solo must be derived"
+    );
+}
+
+/// r2 P1 #3: Datatype builtin admission must be independent of textual builtin order so
+/// `isDType(?v, ?d), notDType(?v, ?e), equal(?d, ?e)` falls back regardless of where `equal`
+/// appears and never derives contradictory conclusions.
+#[test]
+fn datatype_builtin_admission_is_order_independent() {
+    let ttl = r#"
+        ex:Code owl:sameAs ex:Other .
+        ex:s ex:dt ex:Code ; ex:value "hello"^^ex:Code .
+    "#;
+    let rules_equal_after = format!(
+        "{FIVE_EQ_RULES}
+         [correlated: (ex:s ex:dt ?d), (ex:s ex:dt ?e), (ex:s ex:value ?v),
+                      isDType(?v, ?d), notDType(?v, ?e), equal(?d, ?e)
+                      -> (ex:marker ex:hit ex:yes)]
+        "
+    );
+    let rules_equal_before = format!(
+        "{FIVE_EQ_RULES}
+         [correlated: (ex:s ex:dt ?d), (ex:s ex:dt ?e), (ex:s ex:value ?v),
+                      equal(?d, ?e), isDType(?v, ?d), notDType(?v, ?e)
+                      -> (ex:marker ex:hit ex:yes)]
+        "
+    );
+    for (label, rules) in [
+        ("equal-after-dtype", rules_equal_after),
+        ("equal-before-dtype", rules_equal_before),
+    ] {
+        assert_custom_rules_parity(&rules, ttl, label);
+        let s = store(ttl);
+        let c = infer_compressed(s.snapshot(), &Profile::Rules(rules), &opts_compressed()).unwrap();
+        assert!(!c.is_compressed(), "{label}: must fall back");
+        assert!(
+            !c.entails(&Triple::new(
+                ex_iri("marker"),
+                ex_iri("hit"),
+                ex_term("yes")
+            ))
+            .unwrap(),
+            "{label}: contradictory datatype conjunction must not fire"
+        );
+    }
 }
 
 #[test]

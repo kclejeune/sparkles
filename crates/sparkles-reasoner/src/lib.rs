@@ -2797,16 +2797,19 @@ fn write_full(
         new_triples.push(store_ids(txn, &d.terms, &mut w.stored, &t)?);
         Ok(true)
     })?;
+    let overlap_bound = old.len().min(new_triples.len());
     if compressed_non_empty {
-        let overlap_bound = old.len().min(new_triples.len());
         let new_set_bytes = budget::table_bytes(budget::table_capacity(new_triples.len()), fact);
         let old_set_bytes = budget::table_bytes(budget::table_capacity(overlap_bound), fact);
         held.try_grow(new_set_bytes.saturating_add(old_set_bytes))
             .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
     }
 
-    let new_set: FxHashSet<[Id; 3]> = new_triples.iter().copied().collect();
-    let mut old_set: FxHashSet<[Id; 3]> = FxHashSet::default();
+    let mut new_set: FxHashSet<[Id; 3]> =
+        FxHashSet::with_capacity_and_hasher(new_triples.len(), Default::default());
+    new_set.extend(new_triples.iter().copied());
+    let mut old_set: FxHashSet<[Id; 3]> =
+        FxHashSet::with_capacity_and_hasher(overlap_bound, Default::default());
     for t in old {
         if !new_set.contains(&t) {
             let g = old_graph.expect("present");

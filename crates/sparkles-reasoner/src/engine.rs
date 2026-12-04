@@ -2938,9 +2938,11 @@ pub(crate) fn run_from_with_dirty(
                     crate::tier::join::BinaryJoinSpec::detect(gr, r, p, list_head_skip)
             {
                 let (slices, slices_held) = spec
-                    .slices(gr, &limits.budget)
+                    .slices(gr, &limits.budget, &cancelled)
                     .map_err(|e| memory(e, iteration))?;
-                split_held.absorb(slices_held);
+                if cancelled() {
+                    return Err(limits.stop_error());
+                }
                 if !slices.is_empty() {
                     let add = slices.len();
                     if work.len() + add > work.capacity() {
@@ -2959,6 +2961,9 @@ pub(crate) fn run_from_with_dirty(
                         slice,
                     }));
                 }
+                // Release the temporary slice vector's charge as soon as its iterator is
+                // consumed, rather than holding it across subsequent tasks.
+                drop(slices_held);
                 continue;
             }
             let first = shares(gr, r, p, 0, &vec![0; r.nvars])?;
@@ -3383,10 +3388,14 @@ fn setup_same_as_compression(
     else {
         return Ok(None);
     };
-    if let Some(base) = g.base()
-        && guard.base_has_custom(base)?
-    {
-        return Ok(None);
+    if let Some(base) = g.base() {
+        let custom = guard.base_has_custom(base, &|| limits.stopped())?;
+        if limits.stopped() {
+            return Err(limits.stop_error());
+        }
+        if custom {
+            return Ok(None);
+        }
     }
     let mut equiv = crate::equiv::EquivTable::new(
         plan.same_as,

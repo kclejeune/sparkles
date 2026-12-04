@@ -246,32 +246,47 @@ impl EquivTable {
 
     /// Derived diagonal `owl:sameAs` terms (`(x, owl:sameAs, x)` not asserted in `base`
     /// and not already emitted by a reflexive `!irreflexive` plural class), sorted and
-    /// deduplicated, charged to `budget`.
+    /// deduplicated, charged to `budget`, polling `cancel` during class walks.
     pub(crate) fn try_extra_derived_selfs(
         &self,
         budget: &Arc<Budget>,
-    ) -> Result<(Vec<u64>, Held), BudgetFailure> {
-        let cap = self.derived_self_exact.len()
-            + self
-                .derived_self_classes
-                .iter()
-                .map(|&r| self.classes.get(&r).map_or(1, Vec::len))
-                .sum::<usize>();
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> anyhow::Result<(Vec<u64>, Held)> {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        if is_cancelled() {
+            anyhow::bail!("reasoning cancelled");
+        }
+        let mut ticks = 0usize;
+        let mut check_cancel = || -> anyhow::Result<()> {
+            ticks += 1;
+            if ticks & 0x3FF == 0 && is_cancelled() {
+                anyhow::bail!("reasoning cancelled");
+            }
+            Ok(())
+        };
+        let mut cap = self.derived_self_exact.len();
+        for &r in &self.derived_self_classes {
+            check_cancel()?;
+            cap = cap.saturating_add(self.classes.get(&r).map_or(1, Vec::len));
+        }
         let held = Held::try_new(budget, cap * size_of::<u64>())?;
         let mut out = Vec::with_capacity(cap);
         for &x in &self.derived_self_exact {
+            check_cancel()?;
             let covered_by_plural = !self.irreflexive && self.is_plural(x);
             if !covered_by_plural && !self.base_self_same_as.contains(&x) {
                 out.push(x);
             }
         }
         for &r in &self.derived_self_classes {
+            check_cancel()?;
             let covered_by_plural = !self.irreflexive && self.is_plural_root(r);
             if covered_by_plural {
                 continue;
             }
             if let Some(ms) = self.classes.get(&r) {
                 for &m in ms {
+                    check_cancel()?;
                     if !self.base_self_same_as.contains(&m) {
                         out.push(m);
                     }
@@ -279,6 +294,9 @@ impl EquivTable {
             } else if !self.base_self_same_as.contains(&r) {
                 out.push(r);
             }
+        }
+        if is_cancelled() {
+            anyhow::bail!("reasoning cancelled");
         }
         out.sort_unstable();
         out.dedup();
@@ -736,7 +754,7 @@ impl SameAsPlan {
             if !rule_builtins_safe(r) {
                 return Ok(None);
             }
-            let Some(mode) = rule_same_as_self_mode(r, same_as) else {
+            let Some(mode) = rule_same_as_self_mode(r, same_as, &guard, sym_prop) else {
                 return Ok(None);
             };
             self_mode[i] = mode;
@@ -891,6 +909,54 @@ fn is_prp_symp(r: &CRule, rdf_type: u64, sym_prop: u64) -> bool {
         .all(|b| b.kind == BuiltinKind::NotLiteral && b.args.as_slice() == [Slot::Var(y)])
 }
 
+/// Whether variable `pv` is guaranteed never to bind to `owl:sameAs` in `r` given
+/// `SameAsSchemaGuard` (via an explicit `notEqual(pv, sameAs)`, a schema-guarded body
+/// atom, or a `listMember` builtin).
+fn var_pred_excluded_from_same_as(
+    r: &CRule,
+    pv: usize,
+    same_as: u64,
+    guard: &SameAsSchemaGuard,
+) -> bool {
+    if has_not_equal_slots(r, Slot::Var(pv), Slot::Const(same_as)) {
+        return true;
+    }
+    let atom_guards = r.atoms.iter().any(|g| {
+        let Slot::Const(gp) = g.p else {
+            return false;
+        };
+        if gp == same_as {
+            return false;
+        }
+        if g.s == Slot::Var(pv) {
+            if gp == guard.rdf_type {
+                return matches!(g.o, Slot::Const(c) if !guard.allowed_types.contains(&c));
+            }
+            if gp == guard.sub_prop || gp == guard.eq_prop {
+                return matches!(g.o, Slot::Const(c) if c != same_as)
+                    || has_not_equal_slots(r, Slot::Var(pv), g.o);
+            }
+            // `SameAsSchemaGuard::is_custom` rejects `(sameAs, gp, _)` for all other `gp`.
+            return true;
+        }
+        if g.o == Slot::Var(pv) {
+            if gp == guard.sub_prop || gp == guard.eq_prop {
+                return matches!(g.s, Slot::Const(c) if c != same_as)
+                    || has_not_equal_slots(r, Slot::Var(pv), g.s);
+            }
+            // `SameAsSchemaGuard::is_custom` rejects `(_, gp, sameAs)` for all other `gp`.
+            return true;
+        }
+        false
+    });
+    if atom_guards {
+        return true;
+    }
+    r.builtins.iter().any(|b| {
+        b.kind == BuiltinKind::ListMember && b.args.len() >= 2 && b.args[1] == Slot::Var(pv)
+    })
+}
+
 /// Verify that every variable-predicate body atom in `r` cannot silently miss `owl:sameAs`
 /// triples hidden from the base/derived scans.
 fn rule_var_predicates_safe(
@@ -909,44 +975,7 @@ fn rule_var_predicates_safe(
             Slot::Any => return false,
             Slot::Var(pv) => pv,
         };
-        // Explicit `notEqual(?p, owl:sameAs)` excludes `owl:sameAs`.
-        if has_not_equal_slots(r, Slot::Var(pv), Slot::Const(same_as)) {
-            continue;
-        }
-        // Check whether another body atom or list builtin binds `pv` in a way that
-        // `SameAsSchemaGuard` forbids for `owl:sameAs`.
-        let atom_guards = r.atoms.iter().any(|g| {
-            let Slot::Const(gp) = g.p else {
-                return false;
-            };
-            if gp == same_as {
-                return false;
-            }
-            if g.s == Slot::Var(pv) {
-                if gp == guard.rdf_type {
-                    return matches!(g.o, Slot::Const(c) if !guard.allowed_types.contains(&c));
-                }
-                if gp == guard.sub_prop || gp == guard.eq_prop {
-                    return matches!(g.o, Slot::Const(c) if c != same_as)
-                        || has_not_equal_slots(r, Slot::Var(pv), g.o);
-                }
-                // `SameAsSchemaGuard::is_custom` rejects `(sameAs, gp, _)` for all other `gp`.
-                return true;
-            }
-            if g.o == Slot::Var(pv) {
-                if gp == guard.sub_prop || gp == guard.eq_prop {
-                    return matches!(g.s, Slot::Const(c) if c != same_as)
-                        || has_not_equal_slots(r, Slot::Var(pv), g.s);
-                }
-                // `SameAsSchemaGuard::is_custom` rejects `(_, gp, sameAs)` for all other `gp`.
-                return true;
-            }
-            false
-        });
-        let list_guards = r.builtins.iter().any(|b| {
-            b.kind == BuiltinKind::ListMember && b.args.len() >= 2 && b.args[1] == Slot::Var(pv)
-        });
-        if !atom_guards && !list_guards {
+        if !var_pred_excluded_from_same_as(r, pv, same_as, guard) {
             return false;
         }
     }
@@ -954,11 +983,13 @@ fn rule_var_predicates_safe(
 }
 
 /// Verify that `r`'s `NotEqual` / `Equal` / `IsDType` / `NotDType` builtins are mutually
-/// independent per equivalence class (no variable participates in >1 `NotEqual` builtin or
-/// overlaps across inequality / equality / datatype builtins).
+/// independent per equivalence class regardless of builtin textual order: no variable may
+/// participate in >1 `NotEqual` builtin, >1 datatype builtin, or overlap across
+/// `NotEqual`, `Equal`, and `IsDType`/`NotDType`.
 fn rule_builtins_safe(r: &CRule) -> bool {
     let mut ne_vars: FxHashSet<usize> = FxHashSet::default();
-    let mut other_sensitive_vars: FxHashSet<usize> = FxHashSet::default();
+    let mut equal_vars: FxHashSet<usize> = FxHashSet::default();
+    let mut dtype_vars: FxHashSet<usize> = FxHashSet::default();
     for b in &r.builtins {
         match b.kind {
             BuiltinKind::NotEqual => {
@@ -976,14 +1007,14 @@ fn rule_builtins_safe(r: &CRule) -> bool {
             BuiltinKind::Equal => {
                 for &s in &b.args {
                     if let Slot::Var(v) = s {
-                        other_sensitive_vars.insert(v);
+                        equal_vars.insert(v);
                     }
                 }
             }
             BuiltinKind::IsDType | BuiltinKind::NotDType => {
                 if b.args.len() >= 2
                     && let Slot::Var(v) = b.args[1]
-                    && !other_sensitive_vars.insert(v)
+                    && !dtype_vars.insert(v)
                 {
                     return false;
                 }
@@ -991,41 +1022,73 @@ fn rule_builtins_safe(r: &CRule) -> bool {
             _ => {}
         }
     }
+    // Order-independent cross-category overlap checks.
+    for v in &dtype_vars {
+        if equal_vars.contains(v) || ne_vars.contains(v) {
+            return false;
+        }
+    }
     for v in &ne_vars {
-        if other_sensitive_vars.contains(v) {
+        if equal_vars.contains(v) {
             return false;
         }
     }
     true
 }
 
-/// Classify how `r` can emit diagonal `(x, owl:sameAs, x)` triples. Returns `None` if a
-/// single rule mixes incompatible ground and variable `owl:sameAs` heads (triggering
-/// fallback).
-fn rule_same_as_self_mode(r: &CRule, same_as: u64) -> Option<SameAsSelfMode> {
+/// Classify how `r` can emit diagonal `(x, owl:sameAs, x)` triples. Returns `None` if `r`
+/// has a mixed constant/variable `owl:sameAs` head, a variable diagonal head constrained by
+/// a builtin filter, an unguarded variable-predicate head, or mixed ground+variable
+/// `owl:sameAs` heads (triggering clean fallback to explicit evaluation).
+fn rule_same_as_self_mode(
+    r: &CRule,
+    same_as: u64,
+    guard: &SameAsSchemaGuard,
+    sym_prop: u64,
+) -> Option<SameAsSelfMode> {
+    let is_symp = is_prp_symp(r, guard.rdf_type, sym_prop);
+    let var_constrained_by_builtin = |v: usize| -> bool {
+        r.builtins.iter().any(|b| {
+            matches!(
+                b.kind,
+                BuiltinKind::NotEqual
+                    | BuiltinKind::Equal
+                    | BuiltinKind::IsDType
+                    | BuiltinKind::NotDType
+            ) && b.args.contains(&Slot::Var(v))
+        })
+    };
     let mut mode = SameAsSelfMode::None;
     for h in &r.head {
         let CHead::Triple(hs, hp, ho) = *h else {
             continue;
         };
-        let can_be_same_as = match hp {
-            Slot::Const(p) => p == same_as,
-            Slot::Var(_) | Slot::Any => true,
-        };
-        if !can_be_same_as {
-            continue;
+        match hp {
+            Slot::Const(p) if p != same_as => continue,
+            Slot::Const(_) => {}
+            Slot::Var(pv) => {
+                if is_symp || var_pred_excluded_from_same_as(r, pv, same_as, guard) {
+                    continue;
+                }
+                return None;
+            }
+            Slot::Any => return None,
         }
         if has_not_equal_slots(r, hs, ho) {
             continue;
         }
-        let head_mode = match (hs, hp, ho) {
-            (Slot::Const(a), Slot::Const(p), Slot::Const(b)) if p == same_as && a == b => {
-                SameAsSelfMode::Exact
+        let head_mode = match (hs, ho) {
+            (Slot::Const(a), Slot::Const(b)) if a == b => SameAsSelfMode::Exact,
+            (Slot::Const(_), Slot::Const(_)) => SameAsSelfMode::None,
+            (Slot::Var(vs), Slot::Var(vo)) => {
+                if var_constrained_by_builtin(vs) || var_constrained_by_builtin(vo) {
+                    return None;
+                }
+                SameAsSelfMode::Class
             }
-            (Slot::Const(a), Slot::Const(p), Slot::Const(b)) if p == same_as && a != b => {
-                SameAsSelfMode::None
-            }
-            _ => SameAsSelfMode::Class,
+            // Mixed `(Const, Var)` / `(Var, Const)` or `Slot::Any` endpoint: fall back so
+            // exact diagonal endpoints are preserved without widening to the entire class.
+            _ => return None,
         };
         if head_mode == SameAsSelfMode::None {
             continue;
@@ -1178,8 +1241,9 @@ fn match_unary_eq(r: &CRule, same_as: u64) -> Option<UnaryEqRule> {
     if guard_atom.s != Slot::Var(x) && guard_atom.s != Slot::Var(y) {
         return None;
     }
+    // Require the `notEqual(?x, ?y)` guard so unfiltered rules that can fire on asserted
+    // singleton diagonals `(solo, owl:sameAs, solo)` are never intercepted.
     match r.builtins.as_slice() {
-        [] => {}
         [b] if is_not_equal_vars(b, x, y) => {}
         _ => return None,
     }
@@ -1306,20 +1370,40 @@ impl SameAsSchemaGuard {
         false
     }
 
-    /// Verify that `base` has no non-standard schema axioms on `owl:sameAs`.
-    pub(crate) fn base_has_custom(&self, base: &crate::facts::Base) -> anyhow::Result<bool> {
+    /// Verify that `base` has no non-standard schema axioms on `owl:sameAs`, polling
+    /// `stopped` periodically (including across skipped `(sameAs, sameAs, _)` rows).
+    pub(crate) fn base_has_custom(
+        &self,
+        base: &crate::facts::Base,
+        stopped: &dyn Fn() -> bool,
+    ) -> anyhow::Result<bool> {
+        if stopped() {
+            return Ok(false);
+        }
         let mut custom = false;
+        let mut aborted = false;
+        let mut ticks = 0usize;
         base.for_each(Some(self.same_as), None, None, |t| {
+            ticks += 1;
+            if ticks & 0x3FF == 0 && stopped() {
+                aborted = true;
+                return false;
+            }
             if t[1] != self.same_as && self.is_custom(&t) {
                 custom = true;
                 return false;
             }
             true
         })?;
-        if custom {
-            return Ok(true);
+        if custom || aborted || stopped() {
+            return Ok(custom);
         }
         base.for_each(None, None, Some(self.same_as), |t| {
+            ticks += 1;
+            if ticks & 0x3FF == 0 && stopped() {
+                aborted = true;
+                return false;
+            }
             if t[1] != self.same_as && self.is_custom(&t) {
                 custom = true;
                 return false;
@@ -1556,7 +1640,7 @@ pub(crate) fn stream_derived_ids(
             }
         }
         if !stopped {
-            let (extra_selfs, _selfs_held) = eq.try_extra_derived_selfs(g.budget())?;
+            let (extra_selfs, _selfs_held) = eq.try_extra_derived_selfs(g.budget(), cancel)?;
             for x in extra_selfs {
                 check_cancel()?;
                 let cand = [x, same_as, x];
@@ -2382,5 +2466,59 @@ mod tests {
             elapsed.as_secs() < 5,
             "10k disjoint pairs took {elapsed:?} (should be linear)"
         );
+    }
+
+    #[test]
+    fn preprocessing_scans_poll_cancellation_mid_walk() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. `SameAsSchemaGuard::base_has_custom` polls `stopped` while skipping a long run
+        //    of `(owl:sameAs, owl:sameAs, ?o)` rows.
+        let store = sparkles_core::store::Store::in_memory(Default::default());
+        let mut ttl = String::from(
+            "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             @prefix ex: <http://ex.org/> .\n",
+        );
+        for i in 0..3_000 {
+            ttl += &format!("owl:sameAs owl:sameAs ex:o{i} .\n");
+        }
+        store
+            .load(&[sparkles_core::io::Source::from_bytes(
+                ttl.into_bytes(),
+                sparkles_core::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let terms = Terms::new(snap.clone());
+        let same_as = terms
+            .id_for(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                OWL_SAME_AS,
+            )))
+            .unwrap();
+        let guard = SameAsSchemaGuard::new(same_as, &terms).unwrap();
+        let base = crate::facts::Base::new(snap, &[sparkles_core::id::Id::DEFAULT_GRAPH]).unwrap();
+
+        let polls = AtomicUsize::new(0);
+        let stopped = || polls.fetch_add(1, Ordering::Relaxed) >= 2;
+        let custom = guard.base_has_custom(&base, &stopped).unwrap();
+        assert!(!custom);
+        assert!(
+            polls.load(Ordering::Relaxed) >= 2,
+            "base_has_custom must poll stopped during skipped (sameAs, sameAs, ?o) scan"
+        );
+
+        // 2. `EquivTable::try_extra_derived_selfs` polls `cancel` mid-walk on a large class.
+        let budget = Budget::unlimited();
+        let mut uf = EquivTable::new(1, true, FxHashSet::default(), &budget).unwrap();
+        for i in 0..3_000u64 {
+            uf.union(10_000 + i, 10_001 + i).unwrap();
+        }
+        uf.record_derived_self_class(10_000).unwrap();
+        let cancel = AtomicBool::new(true);
+        let err = uf
+            .try_extra_derived_selfs(&budget, Some(&cancel))
+            .expect_err("try_extra_derived_selfs must honor cancellation");
+        assert!(err.to_string().contains("cancelled"), "{err:#}");
     }
 }

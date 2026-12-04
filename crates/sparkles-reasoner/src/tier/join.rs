@@ -339,13 +339,17 @@ impl BinaryJoinSpec {
 
     /// Partition the overlapping sorted runs of the outer relation into key-group-aligned
     /// slices of roughly [`JOIN_CHUNK`] entries for parallel Rayon execution, charging the
-    /// slice buffer to `budget` before growth.
+    /// slice buffer to `budget` before growth and polling `stopped` during slicing.
     pub(crate) fn slices(
         &self,
         g: &Graph,
         budget: &Arc<Budget>,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<(Vec<JoinSlice>, Held), BudgetFailure> {
         let mut held = Held::new(budget);
+        if stopped() {
+            return Ok((Vec::new(), held));
+        }
         let tier = g.tier();
         let Some(outer_rel) = tier.rel(self.outer_p) else {
             return Ok((Vec::new(), held));
@@ -359,21 +363,27 @@ impl BinaryJoinSpec {
         let col = self.outer_col;
         let runs = col.order(outer_rel).runs();
         let mut out: Vec<JoinSlice> = Vec::new();
+        let mut ticks = 0usize;
         for (run_idx, run) in runs.iter().enumerate() {
+            if stopped() {
+                return Ok((Vec::new(), held));
+            }
             if !run.overlaps(self.outer_lo, self.outer_hi) || run.len() == 0 {
                 continue;
             }
             let ids = run.ids();
             let mut pos = 0;
             while pos < ids.len() {
+                ticks += 1;
+                if ticks & 0x3FF == 0 && stopped() {
+                    return Ok((Vec::new(), held));
+                }
                 let mut end = (pos + JOIN_CHUNK).min(ids.len());
                 if end < ids.len() {
+                    // Use exponential galloping (`group_end`) in O(log G) instead of a
+                    // linear scan across a hot join key.
                     let boundary_key = col.of_row(&rows[(ids[end - 1] - off) as usize]);
-                    while end < ids.len()
-                        && col.of_row(&rows[(ids[end] - off) as usize]) == boundary_key
-                    {
-                        end += 1;
-                    }
+                    end = group_end(ids, end - 1, boundary_key, rows, off, col);
                 }
                 if out.len() == out.capacity() {
                     let old = out.capacity();
@@ -1114,7 +1124,7 @@ mod tests {
             let spec = BinaryJoinSpec::detect(&g, &rule, &steps, None).expect("eligible");
             let abort = AtomicBool::new(false);
             let mut got: Vec<Triple> = Vec::new();
-            let (slices, _slices_held) = spec.slices(&g, &budget).unwrap();
+            let (slices, _slices_held) = spec.slices(&g, &budget, &|| false).unwrap();
             for slice in slices {
                 let (out, _held, err) =
                     spec.execute_slice(&g, &terms, slice, &abort, None, None, usize::MAX, &budget);
@@ -1144,5 +1154,74 @@ mod tests {
             assert_eq!(got, want, "ranges={ranges:?}");
             assert!(!got.is_empty());
         }
+    }
+
+    #[test]
+    fn slices_aligns_hot_key_in_log_time_and_polls_cancellation() {
+        let store = sparkles_core::store::Store::in_memory(Default::default());
+        let snap = store.snapshot();
+        let budget = Budget::unlimited();
+        let base = Arc::new(
+            crate::facts::Base::new(snap.clone(), &[sparkles_core::id::Id::DEFAULT_GRAPH]).unwrap(),
+        );
+        let terms = Terms::new_in(snap, &budget).unwrap();
+        let p0 = terms
+            .id_for(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                "http://ex.org/p0",
+            )))
+            .unwrap();
+        let p1 = terms
+            .id_for(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                "http://ex.org/p1",
+            )))
+            .unwrap();
+        let mut g = Graph::with_base_in(base, &budget).unwrap();
+        let ds = g.len();
+        // 5,000 rows all sharing a single hot join key `100` on `p0`, plus 1 row on `p1`.
+        let mut batch: Vec<Triple> = (0..5_000u64).map(|i| [100, p0, 10_000 + i]).collect();
+        batch.push([100, p1, 20_000]);
+        g.try_add_batch(batch).unwrap();
+        let de = g.len();
+
+        let rule = CRule {
+            name: "hot".into(),
+            nvars: 3,
+            atoms: vec![
+                Atom {
+                    s: Slot::Var(0),
+                    p: Slot::Const(p0),
+                    o: Slot::Var(1),
+                },
+                Atom {
+                    s: Slot::Var(0),
+                    p: Slot::Const(p1),
+                    o: Slot::Var(2),
+                },
+            ],
+            builtins: vec![],
+            head: vec![CHead::Triple(Slot::Var(1), Slot::Const(p1), Slot::Var(2))],
+        };
+        let steps = vec![
+            Step::Atom {
+                atom: 0,
+                lo: ds,
+                hi: de,
+            },
+            Step::Atom {
+                atom: 1,
+                lo: 0,
+                hi: de,
+            },
+        ];
+        let spec = BinaryJoinSpec::detect(&g, &rule, &steps, None).expect("eligible");
+        // Verify hot key produces a single key-group-aligned slice.
+        let (slices, _) = spec.slices(&g, &budget, &|| false).unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].start, 0);
+        assert_eq!(slices[0].end, 5_000);
+
+        // Verify `stopped` aborts `slices` promptly.
+        let (stopped_slices, _) = spec.slices(&g, &budget, &|| true).unwrap();
+        assert!(stopped_slices.is_empty());
     }
 }
