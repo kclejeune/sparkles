@@ -34,11 +34,6 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX platforms
     fcntl = None  # type: ignore[assignment]
 
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover - POSIX platforms
-    msvcrt = None  # type: ignore[assignment]
-
 ORACLE_SUFFIXES = (".hermit.ofn", ".konclude.ofn")
 MANIFEST_NAME = "oracles.sha256"
 MANIFEST_HEADER = "# sparkles-oracle-store v1"
@@ -144,45 +139,24 @@ def write_bytes_atomic(dest: Path, data: bytes) -> None:
 
 @contextmanager
 def lock_corpus(corpus_dir: Path):
-    """Acquire an exclusive advisory lock for `corpus_dir`.
+    """Acquire an exclusive POSIX advisory lock on `corpus_dir` itself.
 
-    On POSIX, locks the corpus directory descriptor directly with `fcntl.flock` so no
-    lockfile is created inside the tracked tree. On Windows, locks a persistent temp-dir
-    lockfile keyed by the canonical corpus path with `msvcrt.locking`. Refuses to run
-    unlocked if neither locking primitive is available.
+    Locking the corpus directory descriptor with `fcntl.flock` serializes concurrent
+    writers per corpus without creating lockfiles inside the tracked tree. Refuses to
+    run unlocked when `fcntl` is unavailable.
     """
-    if fcntl is not None:
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        dir_fd = os.open(corpus_dir, flags)
+    if fcntl is None:
+        raise RuntimeError("corpus packing requires POSIX fcntl directory locking")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(corpus_dir, flags)
+    try:
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
         try:
-            fcntl.flock(dir_fd, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+            yield
         finally:
-            os.close(dir_fd)
-        return
-
-    if msvcrt is not None:
-        key = sha256_bytes(os.path.realpath(corpus_dir).encode("utf-8"))
-        lock_path = Path(tempfile.gettempdir()) / f"sparkles-owl-oracles-{key}.lock"
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        finally:
-            os.close(fd)
-        return
-
-    raise RuntimeError("corpus packing requires fcntl or msvcrt file locking")
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(dir_fd)
 
 
 def pack_corpus(corpus_dir: Path, remove_names: list[str] | None = None) -> None:
@@ -268,13 +242,15 @@ def pack_corpus(corpus_dir: Path, remove_names: list[str] | None = None) -> None
 
             manifest_bytes = format_manifest(candidate_mapping)
             parse_manifest_bytes(manifest_bytes, f"{manifest_path} (candidate)")
-
-            # Publish the replacement manifest atomically before deleting loose files or old blobs.
-            write_bytes_atomic(manifest_path, manifest_bytes)
         except BaseException:
             for path in newly_staged:
                 path.unlink(missing_ok=True)
             raise
+
+        # Publish the replacement manifest atomically before deleting loose files or old blobs.
+        # Staging rollback stops before manifest publication begins so an interrupt during or
+        # after `os.replace` never deletes blobs referenced by the live manifest.
+        write_bytes_atomic(manifest_path, manifest_bytes)
 
         for name in loose_names:
             (corpus_dir / name).unlink()
