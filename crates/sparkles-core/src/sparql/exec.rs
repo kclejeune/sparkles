@@ -12052,36 +12052,20 @@ fn path_graph(
 ) -> Result<()> {
     let (ctx, spec) = (g.ctx, g.spec);
     let _ = pvars;
-    let push = |s: u64, o: u64, out: &mut Table| {
-        if sv.is_some() && sv == ov && s != o {
-            return;
-        }
-        let mut row = [Id::UNDEF; 3];
-        let mut len = 0;
-        if sv.is_some() {
-            row[len] = Id(s);
-            len += 1;
-        }
-        if ov.is_some() && ov != sv {
-            row[len] = Id(o);
-            len += 1;
-        }
-        if let Some(g) = gid {
-            row[len] = g;
-            len += 1;
-        }
-        out.push_row(&row[..len]);
+    let emit = super::path_tc::EmitTarget { sv, ov, gid };
+    let push = |s: u64, o: u64, out: &mut Table| -> Result<()> {
+        super::path_tc::push_pair_admitted(ctx, emit, s, o, out)
     };
     match (&spec.subj, &spec.obj) {
         (PathEnd::Const(s), PathEnd::Const(o)) => {
             if spec.count.is_none() {
                 if g.reaches(s.0, o.0)? {
-                    push(s.0, o.0, out);
+                    push(s.0, o.0, out)?;
                 }
             } else {
                 // once per way for a range
                 for _ in g.reach(s.0, true)?.into_iter().filter(|y| *y == o.0) {
-                    push(s.0, o.0, out);
+                    push(s.0, o.0, out)?;
                 }
             }
         }
@@ -12093,7 +12077,7 @@ fn path_graph(
         }
         (PathEnd::Const(s), PathEnd::Var(_)) => {
             for o in g.reach(s.0, true)? {
-                push(s.0, o, out);
+                push(s.0, o, out)?;
             }
         }
         (PathEnd::Var(_), PathEnd::Const(o)) if gid.is_none() => {
@@ -12104,7 +12088,7 @@ fn path_graph(
         }
         (PathEnd::Var(_), PathEnd::Const(o)) => {
             for s in g.reach(o.0, false)? {
-                push(s, o.0, out);
+                push(s, o.0, out)?;
             }
         }
         (PathEnd::Var(a), PathEnd::Var(b)) => {
@@ -12115,7 +12099,7 @@ fn path_graph(
                 }
                 return g.each_start(&mut |x| {
                     for y in g.reach(x, true)? {
-                        push(x, y, out);
+                        push(x, y, out)?;
                     }
                     ctx.check_output(out.len(), out.width())
                 });
@@ -12152,9 +12136,9 @@ fn path_graph(
                         continue;
                     }
                     if forward {
-                        push(x, y, out)
+                        push(x, y, out)?;
                     } else {
-                        push(y, x, out)
+                        push(y, x, out)?;
                     }
                 }
                 ctx.check_output(out.len(), out.width())?;

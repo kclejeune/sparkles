@@ -198,10 +198,10 @@ fn alloc_cap_budgeted<T>(
 
 /// Output column configuration for emitting `(s, o)` pairs from a property path.
 #[derive(Clone, Copy)]
-struct EmitTarget {
-    sv: Option<VarId>,
-    ov: Option<VarId>,
-    gid: Option<Id>,
+pub(super) struct EmitTarget {
+    pub(super) sv: Option<VarId>,
+    pub(super) ov: Option<VarId>,
+    pub(super) gid: Option<Id>,
 }
 
 #[inline]
@@ -230,7 +230,13 @@ fn push_pair(emit: EmitTarget, s: u64, o: u64, out: &mut Table) {
 /// old_cap`) and row limits before pushing a row into `out`, then reserve exact capacity
 /// on each column so `push_pair` never triggers an unpredicted reallocation.
 #[inline]
-fn push_pair_admitted(ctx: &Ctx, emit: EmitTarget, s: u64, o: u64, out: &mut Table) -> Result<()> {
+pub(super) fn push_pair_admitted(
+    ctx: &Ctx,
+    emit: EmitTarget,
+    s: u64,
+    o: u64,
+    out: &mut Table,
+) -> Result<()> {
     if emit.sv.is_some() && emit.sv == emit.ov && s != o {
         return Ok(());
     }
@@ -242,13 +248,19 @@ fn push_pair_admitted(ctx: &Ctx, emit: EmitTarget, s: u64, o: u64, out: &mut Tab
         let old_cap = out.cols.iter().map(Vec::capacity).max().unwrap_or(0);
         let doubled = next_len.max(old_cap.saturating_mul(2)).max(64);
         let peak_ids = |cap: usize| cap.saturating_mul(w).saturating_add(old_cap);
-        let chosen_cap = match ctx.check_output_bytes(peak_ids(doubled), 1) {
-            Ok(()) => doubled,
-            Err(e) if doubled > next_len && is_memory_budget_error(&e) => {
-                ctx.check_output_bytes(peak_ids(next_len), 1)?;
-                next_len
+        let doubled_bytes = (peak_ids(doubled) as u64).saturating_mul(8);
+        let chosen_cap = if doubled > next_len && doubled_bytes > ctx.memory_room() {
+            ctx.check_output_bytes(peak_ids(next_len), 1)?;
+            next_len
+        } else {
+            match ctx.check_output_bytes(peak_ids(doubled), 1) {
+                Ok(()) => doubled,
+                Err(e) if doubled > next_len && is_memory_budget_error(&e) => {
+                    ctx.check_output_bytes(peak_ids(next_len), 1)?;
+                    next_len
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         for col in &mut out.cols {
             if col.capacity() < chosen_cap {
@@ -2090,25 +2102,77 @@ mod tests {
         assert_eq!(out_two.len(), 0);
         assert!(out_two.cols.iter().all(|c| c.capacity() == 0));
 
-        // Non-memory errors (cancellation) must still propagate as `Err(Error::Cancelled)`.
-        let ctx_cancel = Ctx::new(snap);
-        ctx_cancel
-            .cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        let mut out_cancel = Table::new(vec![0]);
-        let err = try_eval_var_var(
-            &ctx_cancel,
-            &spec_same,
-            &GraphFilter::Default,
-            None,
-            None,
-            (Some(0), Some(0)),
-            &mut out_cancel,
-        )
-        .unwrap_err();
+        // Exercise the shared emission/rollback error classifier directly with
+        // `Error::Cancelled` and a non-memory error so propagation is verified inside the
+        // rollback handler itself (not masked by an early scan check).
+        let ctx_cls = Ctx::new(snap);
+        let mut out_cls = Table::new(vec![0]);
+        let cancel_err =
+            rollback_on_mem_err(&ctx_cls, &mut out_cls, 0, Error::Cancelled).unwrap_err();
         assert!(
-            matches!(err, Error::Cancelled),
-            "expected Error::Cancelled to propagate, got {err:?}"
+            matches!(cancel_err, Error::Cancelled),
+            "expected rollback_on_mem_err to propagate Error::Cancelled, got {cancel_err:?}"
+        );
+        let invalid_err =
+            rollback_on_mem_err(&ctx_cls, &mut out_cls, 0, Error::invalid("non-memory"))
+                .unwrap_err();
+        assert!(
+            matches!(invalid_err, Error::Invalid(_)),
+            "expected rollback_on_mem_err to propagate non-memory errors, got {invalid_err:?}"
+        );
+    }
+
+    #[test]
+    fn eager_bfs_fallback_admits_output_growth_under_tight_budget() {
+        // Regression test for P2: when same-variable `p*` rolls back and falls back from
+        // SCC to the eager BFS loop in `exec::path_graph`, the fallback must admit column
+        // capacity + moving overlap (with exact-size retry) before growing output columns.
+        // With 1 predicate edge and 4,203 active-graph nodes at 60,000 B, both SCC
+        // (65,560 B) and the eager BFS fallback (65,544 B) must refuse row 4,097 with
+        // `BudgetExceeded` instead of allocating an 8,192-entry (65,536 B) column.
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        ttl.push_str("ex:a ex:p ex:b .\n");
+        for i in 0..4_200usize {
+            ttl.push_str(&format!("ex:iso{i} ex:q ex:o .\n"));
+        }
+        let store = load_trig(&ttl);
+
+        let tight = QueryOptions {
+            max_memory_bytes: Some(60_000),
+            ..QueryOptions::default()
+        };
+        let err = query(
+            store.snapshot(),
+            "PREFIX ex: <http://ex.org/> SELECT ?x WHERE { ?x ex:p* ?x }",
+            &tight,
+        )
+        .err()
+        .expect("expected BudgetExceeded when fallback column growth exceeds 60,000 B");
+        assert!(
+            matches!(
+                err,
+                Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory
+            ),
+            "expected memory BudgetExceeded from eager BFS fallback, got {err:?}"
+        );
+
+        // With 80,000 B available, exact-size retry in output growth fits and returns
+        // all 4,203 active-graph nodes (`ex:a`, `ex:b`, `ex:o`, and `ex:iso0..ex:iso4199`).
+        let fits = QueryOptions {
+            max_memory_bytes: Some(80_000),
+            ..QueryOptions::default()
+        };
+        let res = query(
+            store.snapshot(),
+            "PREFIX ex: <http://ex.org/> SELECT ?x WHERE { ?x ex:p* ?x }",
+            &fits,
+        )
+        .unwrap();
+        assert_eq!(res.test_table().len(), 4_203);
+        assert!(
+            res.mem_peak_bytes <= 80_000,
+            "expected mem_peak_bytes {} <= 80_000",
+            res.mem_peak_bytes
         );
     }
 }
