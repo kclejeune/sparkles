@@ -424,6 +424,7 @@ fn patch_commits_survive_restarts_and_torn_tails() {
     }
     let path = wal(&root);
     let good = std::fs::read(&path).unwrap();
+    let good_catalog = std::fs::read(root.join("commits.bin")).unwrap();
     {
         let s = Store::open(&root, StoreOptions::default()).unwrap();
         assert_eq!(s.head_commit().seq, 2);
@@ -434,9 +435,10 @@ fn patch_commits_survive_restarts_and_torn_tails() {
         apply(&s, "A _:x <urn:p> 3 .").unwrap();
         assert!(!ask(&s, "ASK { ?b <urn:p> 1, 3 }"));
     }
-    // commit 3 torn half-way: dropped, and the next commit takes its number
+    // commit 3 torn half-way before publication: dropped, and the next commit takes its number
     let full = std::fs::read(&path).unwrap();
     std::fs::write(&path, &full[..good.len() + (full.len() - good.len()) / 2]).unwrap();
+    std::fs::write(root.join("commits.bin"), &good_catalog).unwrap();
     {
         let s = Store::open(&root, StoreOptions::default()).unwrap();
         assert_eq!(s.head_commit().seq, 2);

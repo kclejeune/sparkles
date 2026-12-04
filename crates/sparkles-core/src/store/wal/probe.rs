@@ -2,6 +2,113 @@
 use super::*;
 use crate::store::cold::ColdBudget;
 
+fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut idx = 0usize;
+    while vec != 0 {
+        if vec & 1 != 0 {
+            sum ^= mat[idx];
+        }
+        vec >>= 1;
+        idx += 1;
+    }
+    sum
+}
+
+fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
+    for (n, slot) in square.iter_mut().enumerate() {
+        *slot = gf2_matrix_times(mat, mat[n]);
+    }
+}
+
+/// Combine `crc1 = crc32(a)` and `crc2 = crc32(b)` into `crc32(a || b)` where `len2 = b.len()`.
+pub(crate) fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: u64) -> u32 {
+    if len2 == 0 {
+        return crc1;
+    }
+    let mut odd = [0u32; 32];
+    let mut even = [0u32; 32];
+    odd[0] = 0xedb8_8320;
+    let mut row = 1u32;
+    for slot in odd.iter_mut().skip(1) {
+        *slot = row;
+        row <<= 1;
+    }
+    gf2_matrix_square(&mut even, &odd);
+    gf2_matrix_square(&mut odd, &even);
+    while len2 != 0 {
+        gf2_matrix_square(&mut even, &odd);
+        if len2 & 1 != 0 {
+            crc1 = gf2_matrix_times(&even, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+        gf2_matrix_square(&mut odd, &even);
+        if len2 & 1 != 0 {
+            crc1 = gf2_matrix_times(&odd, crc1);
+        }
+        len2 >>= 1;
+    }
+    crc1 ^ crc2
+}
+
+pub(crate) fn is_data_record(tag: u8) -> bool {
+    matches!(
+        tag,
+        WAL_INSERT | WAL_DELETE | WAL_CONFIGURATION | WAL_CONTROL
+    )
+}
+
+/// Whether `rec` is a version-2 `WAL_COMMIT` whose `seq - 1 - unfenced >= seq` claim could
+/// prove `seq` durable once its CRC verifies over its transaction's data records.
+pub(crate) fn commit_record_claims_durable(rec: &[u8], seq: u64) -> bool {
+    if rec.len() < WAL_REC || rec[0] != WAL_COMMIT || rec[26] != commit::WAL_COMMIT_V2 {
+        return false;
+    }
+    let s = u64::from_le_bytes(rec[9..17].try_into().unwrap());
+    s.checked_sub(1 + commit::wal_commit_unfenced(rec))
+        .is_some_and(|d| d >= seq)
+}
+
+fn record_crc32(bytes: &[u8]) -> u32 {
+    let mut c = flate2::Crc::new();
+    c.update(bytes);
+    c.sum()
+}
+
+/// Whether `recs[at]` itself is a valid checksummed commit record over a strict suffix of the
+/// contiguous data-record run immediately preceding `at`, proving `seq` durable.
+///
+/// This catches corruption that flips an earlier durable commit's `WAL_COMMIT` tag byte into a
+/// data record tag (merging its records into the next commit's CRC window) even when that later
+/// commit is the final record in the log.
+pub(crate) fn commit_at_proves_durable(recs: &[[u8; WAL_REC]], at: usize, seq: u64) -> bool {
+    let Some(rec) = recs.get(at) else {
+        return false;
+    };
+    if !commit_record_claims_durable(rec, seq) {
+        return false;
+    }
+    let expected = u32::from_le_bytes(rec[29..33].try_into().unwrap());
+    let mut tail_crc = record_crc32(&rec[..29]);
+    let mut tail_len = 29u64;
+    let mut pending_match = tail_crc == expected;
+    for prev in recs[..at].iter().rev() {
+        if !is_data_record(prev[0]) {
+            break;
+        }
+        if pending_match {
+            return true;
+        }
+        tail_crc = crc32_combine(record_crc32(prev), tail_crc, tail_len);
+        tail_len += WAL_REC as u64;
+        pending_match = tail_crc == expected;
+    }
+    false
+}
+
 /// The same durability evidence as `wal_torn_from`, without retaining the log or
 /// materializing any data transaction. The caller owns this exact file descriptor
 /// and its captured extent; a path replacement cannot select another log.
@@ -15,6 +122,40 @@ fn durable_after<R: Read + Seek>(
     budget.check()?;
     let resume = reader.stream_position()?;
     let result = (|| {
+        let total_recs = (extent / WAL_REC as u64) as usize;
+        // First check whether record `at` itself is an intact later commit whose CRC
+        // failed only because an earlier durable commit's `WAL_COMMIT` tag flipped into
+        // a data record tag.
+        if at < total_recs {
+            let at_off = at
+                .checked_mul(WAL_REC)
+                .ok_or_else(|| Error::Corrupt("WAL record offset overflow".into()))?
+                as u64;
+            reader.seek(SeekFrom::Start(at_off))?;
+            let mut rec_at = [0; WAL_REC];
+            reader.read_exact(&mut rec_at)?;
+            if commit_record_claims_durable(&rec_at, seq) {
+                let expected = u32::from_le_bytes(rec_at[29..33].try_into().unwrap());
+                let mut tail_crc = record_crc32(&rec_at[..29]);
+                let mut tail_len = 29u64;
+                let mut pending_match = tail_crc == expected;
+                let mut prev = [0; WAL_REC];
+                for index in (0..at).rev() {
+                    budget.key_step("WAL durability record", index)?;
+                    reader.seek(SeekFrom::Start(index as u64 * WAL_REC as u64))?;
+                    reader.read_exact(&mut prev)?;
+                    if !is_data_record(prev[0]) {
+                        break;
+                    }
+                    if pending_match {
+                        return Ok(true);
+                    }
+                    tail_crc = crc32_combine(record_crc32(&prev), tail_crc, tail_len);
+                    tail_len += WAL_REC as u64;
+                    pending_match = tail_crc == expected;
+                }
+            }
+        }
         let start = at
             .checked_add(1)
             .and_then(|n| n.checked_mul(WAL_REC))
@@ -23,7 +164,7 @@ fn durable_after<R: Read + Seek>(
         reader.seek(SeekFrom::Start(start))?;
         let mut record = [0; WAL_REC];
         let mut crc = flate2::Crc::new();
-        for index in at.saturating_add(1)..(extent / WAL_REC as u64) as usize {
+        for index in at.saturating_add(1)..total_recs {
             budget.key_step("WAL durability record", index)?;
             reader.read_exact(&mut record)?;
             match record[0] {

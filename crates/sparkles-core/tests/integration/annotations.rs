@@ -133,7 +133,8 @@ fn annotations_of_commits_that_did_not_survive_are_dropped() {
         upd_with(&s, "INSERT DATA { <urn:a> <urn:p> 1 }", with_message("one")).unwrap();
         upd_with(&s, "INSERT DATA { <urn:b> <urn:p> 2 }", with_message("two")).unwrap();
     }
-    // lose commit 2 from the WAL (one data record and the commit record)
+    // lose commit 2 from the WAL (one data record and the commit record) before it was
+    // published to commits.bin
     let wal = root.join("gen-0001/wal.log");
     let len = std::fs::metadata(&wal).unwrap().len();
     std::fs::OpenOptions::new()
@@ -141,6 +142,12 @@ fn annotations_of_commits_that_did_not_survive_are_dropped() {
         .open(&wal)
         .unwrap()
         .set_len(len - 66)
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("commits.bin"))
+        .unwrap()
+        .set_len((1 + 2) * 64)
         .unwrap();
     {
         let s = Store::open(&root, StoreOptions::default()).unwrap();
@@ -169,6 +176,13 @@ fn annotations_of_commits_that_did_not_survive_are_dropped() {
         .open(&side)
         .unwrap()
         .set_len(len - 1)
+        .unwrap();
+    // Rewind commits.bin to commit 2 so commit 3 represents an unacknowledged crash-torn tail.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("commits.bin"))
+        .unwrap()
+        .set_len((2 + 2) * 64)
         .unwrap();
     let s = Store::open(&root, StoreOptions::default()).unwrap();
     assert_eq!(s.head_commit().seq, 2);

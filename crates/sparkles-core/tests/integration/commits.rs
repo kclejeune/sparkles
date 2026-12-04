@@ -135,6 +135,18 @@ fn wal(root: &Path) -> std::path::PathBuf {
     root.join(cur.trim()).join("wal.log")
 }
 
+/// Rewind `commits.bin` to `0..=last_seq` (64-byte header + one 64-byte record per commit)
+/// so commits past `last_seq` represent an unacknowledged crash-torn tail.
+fn rewind_catalog(root: &Path, last_seq: u64) {
+    let len = (last_seq + 2) * 64;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("commits.bin"))
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+}
+
 #[test]
 fn torn_wal_tails_are_dropped_and_damage_before_them_is_detected() {
     let dir = tempfile::tempdir().unwrap();
@@ -156,12 +168,13 @@ fn torn_wal_tails_are_dropped_and_damage_before_them_is_detected() {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), good.len() as u64);
         assert_eq!(upd(&s, "INSERT DATA { <urn:c> <urn:p> 3 }").commit.seq, 3);
     }
-    // a damaged last transaction is a torn tail too
+    // a damaged unacknowledged last transaction is a torn tail too
     let good = std::fs::read(&path).unwrap();
     let mut bad = good.clone();
     let n = bad.len();
     bad[n - 40] ^= 0x55; // inside the last transaction's data record
     std::fs::write(&path, &bad).unwrap();
+    rewind_catalog(&root, 2);
     {
         let s = Store::open(&root, StoreOptions::default()).unwrap();
         assert_eq!(s.head_commit().seq, 2);
@@ -290,6 +303,7 @@ fn zeros_inside_the_last_transaction_are_a_torn_tail() {
         let mut v = full.clone();
         v[zeroed.start * 33..zeroed.end * 33].fill(0);
         std::fs::write(&path, &v).unwrap();
+        rewind_catalog(&root, 2);
         let s = Store::open(&root, StoreOptions::default()).unwrap();
         assert_eq!(s.head_commit().seq, 2, "records {zeroed:?} zeroed");
         assert_eq!(s.snapshot().len(), 6);
@@ -549,6 +563,7 @@ fn a_last_commit_whose_new_terms_were_lost_is_a_torn_tail() {
     for (what, v) in &damaged {
         std::fs::write(&wal_path, &wal_full).unwrap();
         std::fs::write(&vocab, v).unwrap();
+        rewind_catalog(&root, 1);
         {
             let s = Store::open(&root, StoreOptions::default()).unwrap();
             assert_eq!(s.head_commit().seq, 1, "{what}");
@@ -572,6 +587,7 @@ fn a_last_commit_whose_new_terms_were_lost_is_a_torn_tail() {
     std::fs::write(&wal_path, &wal_full).unwrap();
     std::fs::write(&vocab, &vocab_full).unwrap();
     truncate(&wal_path, wal_one);
+    rewind_catalog(&root, 1);
     {
         let s = Store::open(&root, StoreOptions::default()).unwrap();
         assert_eq!(s.head_commit().seq, 1);

@@ -3948,6 +3948,7 @@ mod tests {
             ));
             return;
         }
+        rewind_catalog(&case, prefix);
         assert_eq!(wal_check(&case), crate::check::Status::Warning);
         let store = Store::open(&case, Default::default()).unwrap();
         assert_eq!(store.snapshot().commit, prefix);
@@ -4082,6 +4083,7 @@ mod tests {
             assert!(Store::open(&root, options()).is_err());
             assert_eq!(std::fs::read(wal_path(&root)).unwrap(), bad);
         }
+        rewind_catalog(&root, 0);
         std::fs::write(wal_path(&root), [0u8; WAL_REC]).unwrap();
         let (status, issues) = check("wal");
         assert_ne!(status, crate::check::Status::Error, "{issues:?}");
@@ -4110,12 +4112,25 @@ mod tests {
         bad.resize(bad.len() + WAL_REC - 3, 0);
         let case = dir.path().join("case");
         copy_dir(&root, &case);
+        rewind_catalog(&case, 1);
         std::fs::write(wal_path(&case), &bad).unwrap();
         assert_eq!(wal_check(&case), crate::check::Status::Warning);
         let store = Store::open(&case, Default::default()).unwrap();
         assert_eq!(store.snapshot().commit, 1);
         drop(store);
         assert_eq!(wal_check(&case), crate::check::Status::Ok);
+    }
+
+    /// Rewind `commits.bin` to `0..=last_seq` so commits past `last_seq` model an
+    /// unacknowledged crash-torn tail rather than post-publication corruption.
+    fn rewind_catalog(root: &Path, last_seq: u64) {
+        let len = (last_seq + 2) * crate::commit::REC as u64;
+        OpenOptions::new()
+            .write(true)
+            .open(root.join("commits.bin"))
+            .unwrap()
+            .set_len(len)
+            .unwrap();
     }
 
     /// What `sparkles check` says about a WAL, which must agree with open.
@@ -4180,6 +4195,7 @@ mod tests {
         for (what, damage) in damages {
             let case = dir.path().join(what.replace(' ', "-"));
             copy_dir(&crashed, &case);
+            rewind_catalog(&case, 1);
             let mut bad = buf.clone();
             let third = &txns[2];
             damage(&mut bad[third.start * WAL_REC..third.end * WAL_REC]);
@@ -4289,6 +4305,7 @@ mod tests {
         }
         // damage in the last commit is a torn tail
         let torn = case("direct", 5);
+        rewind_catalog(&torn, 5);
         assert_eq!(wal_check(&torn), crate::check::Status::Warning);
         let s = Store::open(&torn, Default::default()).unwrap();
         assert_eq!(s.snapshot().commit, 5);
@@ -4943,6 +4960,7 @@ mod tests {
                     .unwrap()
                     .set_len(end as u64 - 17)
                     .unwrap();
+                rewind_catalog(&root, 1);
                 assert_eq!(
                     wal_check(&root),
                     crate::check::Status::Warning,
