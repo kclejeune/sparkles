@@ -16,7 +16,6 @@
   import { ClassifyOptionsState } from '$lib/explicit-classification.svelte';
   import type { InferredPins } from '$lib/inferred-read';
   import type { PrefixMap } from '$lib/rdf';
-  import JustificationPanel from './JustificationPanel.svelte';
   import MaterializedFrame from './MaterializedFrame.svelte';
 
   let {
@@ -51,7 +50,6 @@
     (result) => pins?.acceptClassification(result.resultId) ?? true,
   );
   let materialized = $state(false);
-  let explainUnsat = $state(false);
   const opts = new ClassifyOptionsState(
     untrack(() => target),
     untrack(() => graph),
@@ -82,7 +80,6 @@
             languages: [...iriForm.languages],
           };
     materialized = false;
-    explainUnsat = false;
     untrack(() => void model.reset(view));
   });
   $effect(() => () => model.drop());
@@ -260,35 +257,9 @@
         The ontology is inconsistent. Normal superclass and equivalence clauses are not displayed.
       </p>
     {:else}
-      {#if model.reply?.entity?.unsatisfiable}
-        <div class="unsat-row">
-          <p class="note error">This class is unsatisfiable.</p>
-          {#if result.justifications === 'available'}
-            <button
-              type="button"
-              class="btn sm ghost"
-              aria-expanded={explainUnsat}
-              onclick={() => (explainUnsat = !explainUnsat)}
-              >{explainUnsat ? 'Hide justification' : 'Explain unsatisfiability'}</button
-            >
-          {/if}
-        </div>
-        {#if explainUnsat && result.justifications === 'available'}
-          <div
-            class="unsat-justification"
-            role="region"
-            aria-label="Unsatisfiability justification"
-          >
-            <JustificationPanel
-              ds={target}
-              classIri={iri}
-              commit={result.classifiedCommit}
-              {prefixes}
-              {onopen}
-            />
-          </div>
-        {/if}
-      {/if}
+      {#if model.reply?.entity?.unsatisfiable}<p class="note error">
+          This class is unsatisfiable.
+        </p>{/if}
       {#if outcome.consistency === 'unknown'}<p class="note warn" role="status">
           {outcome.partial
             ? 'Consistency is unknown because the classification stopped before deciding it.'
@@ -596,21 +567,6 @@
     color: var(--text-2);
     border: 1px solid var(--border);
     background: transparent;
-  }
-  .unsat-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.5rem;
-    margin: 0.35rem 0;
-  }
-  .unsat-row > p {
-    margin: 0;
-  }
-  .unsat-justification {
-    margin: 0.4rem 0 0.75rem;
-    border: 1px solid var(--border);
-    border-radius: var(--r-sm, 6px);
   }
   .source {
     display: grid;

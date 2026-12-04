@@ -43,8 +43,15 @@
   const model = new MaterializedFrame();
   let revision = $state(0);
   let hideAsserted = $state(false);
-  let explaining = $state<{ key: string; ofn: string; triple: WhyTriple } | null>(null);
+  let explaining = $state<{
+    key: string;
+    ofn: string;
+    triple: WhyTriple;
+    alsoAsserted: boolean;
+  } | null>(null);
   let explainTrigger: HTMLElement | null = null;
+  let frameHeading: HTMLHeadingElement | undefined = $state();
+  let drawerEl: HTMLDivElement | undefined = $state();
   $effect(() => {
     const view =
       commit == null
@@ -63,6 +70,13 @@
     untrack(() => model.reset(view, capturedPins));
   });
   $effect(() => () => model.drop());
+  $effect(() => {
+    if (hideAsserted && explaining?.alsoAsserted) {
+      const focusInside =
+        typeof document !== 'undefined' && !!drawerEl?.contains(document.activeElement);
+      untrack(() => closeExplain(focusInside));
+    }
+  });
   const asserted = $derived(
     new Set(items.filter((item) => item.graph !== INFERRED_GRAPH).map((item) => item.ofn)),
   );
@@ -100,9 +114,10 @@
     const trigger = explainTrigger;
     explaining = null;
     explainTrigger = null;
-    if (restoreFocus && trigger?.isConnected) {
+    if (restoreFocus) {
       void tick().then(() => {
-        if (trigger.isConnected) trigger.focus();
+        if (trigger?.isConnected) trigger.focus();
+        else frameHeading?.focus();
       });
     }
   }
@@ -113,7 +128,12 @@
       return;
     }
     explainTrigger = trigger;
-    explaining = { key: rowKey, ofn: row.ofn, triple: row.whyTriple };
+    explaining = {
+      key: rowKey,
+      ofn: row.ofn,
+      triple: row.whyTriple,
+      alsoAsserted: row.alsoAsserted,
+    };
   }
 </script>
 
@@ -132,7 +152,7 @@
 
 <section class="materialized-frame" aria-label="Materialized inferred axioms" aria-live="polite">
   <div class="heading">
-    <h3>Materialized inferred axioms</h3>
+    <h3 tabindex="-1" bind:this={frameHeading}>Materialized inferred axioms</h3>
     <button
       class="btn sm ghost"
       disabled={commit == null || model.loading}
@@ -227,12 +247,18 @@
       </div>
     {/if}
     {#if explaining}
-      <div class="explain-drawer" role="region" aria-label="Materialized derivation explanation">
+      <div
+        class="explain-drawer"
+        role="region"
+        aria-label="Materialized derivation explanation"
+        bind:this={drawerEl}
+      >
         <WhyPanel
           ds={target}
           triple={explaining.triple}
           {prefixes}
           pinnedMaterialization={{
+            sourceId: model.page.inferenceSource.sourceId,
             commit: model.page.inferenceSource.commit,
             producerCommit: model.page.inferenceSource.producerCommit,
             profile: model.page.inferenceSource.profile,
@@ -278,6 +304,11 @@
   }
   h3 {
     margin: 0;
+    outline: none;
+  }
+  h3:focus-visible {
+    box-shadow: var(--focus);
+    border-radius: var(--r-sm, 4px);
   }
   .provenance-bar {
     display: grid;

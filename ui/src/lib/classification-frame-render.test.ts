@@ -345,7 +345,7 @@ describe('ClassificationFrame partial classification rendering', () => {
     expect(body).toContain('Classification justifications are unavailable.');
   });
 
-  it('offers an unsatisfiability justification toggle when justifications are available', () => {
+  it('keeps unbound unsatisfiability probes suppressed even when justifications are advertised, while reporting availability and badges', () => {
     fixture.reply = {
       ...availableReply(
         {
@@ -371,7 +371,7 @@ describe('ClassificationFrame partial classification rendering', () => {
     };
     const body = renderFrame();
     expect(body).toContain('This class is unsatisfiable.');
-    expect(body).toContain('Explain unsatisfiability');
+    expect(body).not.toContain('Explain unsatisfiability');
     expect(body).toContain('Classification justifications are available.');
     expect(body).toContain('>Inferred<');
     expect(body).toContain('>Asserted<');

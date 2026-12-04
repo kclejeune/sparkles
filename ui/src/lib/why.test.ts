@@ -277,36 +277,91 @@ describe('explainTriple', () => {
 });
 
 describe('matchesPinnedMaterialization', () => {
-  const pin: MaterializationPin = { commit: 7, producerCommit: 6, profile: 'owl-rl' };
+  const sourceId = `sha256:${'a'.repeat(64)}`;
+  const otherSourceId = `sha256:${'b'.repeat(64)}`;
+  const pin: MaterializationPin = { sourceId, commit: 7, producerCommit: 6, profile: 'owl-rl' };
 
-  it('accepts a fresh materialized explanation matching the pinned commit and producerCommit', () => {
+  it('accepts a fresh materialized explanation matching the pinned sourceId, commit and producerCommit', () => {
     expect(
       matchesPinnedMaterialization(
-        explanation({ source: 'materialized', commit: 6, stale: false, commitsSince: 1 }),
+        explanation({
+          source: 'materialized',
+          sourceId,
+          commit: 6,
+          stale: false,
+          commitsSince: 1,
+        }),
         pin,
       ),
     ).toEqual({ ok: true });
     expect(
       matchesPinnedMaterialization(
-        explanation({ source: 'materialized', commit: 7, stale: false, commitsSince: 0 }),
-        { commit: 7, producerCommit: 7, profile: 'rdfs' },
+        explanation({
+          source: 'materialized',
+          sourceId,
+          commit: 7,
+          stale: false,
+          commitsSince: 0,
+        }),
+        { sourceId, commit: 7, producerCommit: 7, profile: 'rdfs' },
       ),
     ).toEqual({ ok: true });
   });
 
+  it('rejects explanations without a matching sourceId, including same-commit replacement materializations', () => {
+    const missingSourceId = matchesPinnedMaterialization(
+      explanation({ source: 'materialized', commit: 6, stale: false, commitsSince: 1 }),
+      pin,
+    );
+    expect(missingSourceId.ok).toBe(false);
+    if (!missingSourceId.ok) expect(missingSourceId.message).toContain('sourceId');
+
+    const replacedAtSameCommit = matchesPinnedMaterialization(
+      explanation({
+        source: 'materialized',
+        sourceId: otherSourceId,
+        commit: 6,
+        stale: false,
+        commitsSince: 1,
+      }),
+      pin,
+    );
+    expect(replacedAtSameCommit.ok).toBe(false);
+    if (!replacedAtSameCommit.ok)
+      expect(replacedAtSameCommit.message).toContain('materialization source changed');
+  });
+
   it('rejects explanations when the head moves between frame load and explanation', () => {
     const movedHead = matchesPinnedMaterialization(
-      explanation({ source: 'materialized', commit: 6, stale: false, commitsSince: 2 }),
+      explanation({
+        source: 'materialized',
+        sourceId,
+        commit: 6,
+        stale: false,
+        commitsSince: 2,
+      }),
       pin,
     );
     expect(movedHead.ok).toBe(false);
     const becameStale = matchesPinnedMaterialization(
-      explanation({ source: 'materialized', commit: 6, stale: true, commitsSince: 1 }),
+      explanation({
+        source: 'materialized',
+        sourceId,
+        commit: 6,
+        stale: true,
+        commitsSince: 1,
+      }),
       pin,
     );
     expect(becameStale.ok).toBe(false);
     const rematerialized = matchesPinnedMaterialization(
-      explanation({ source: 'materialized', commit: 8, stale: false, commitsSince: 0 }),
+      explanation({
+        source: 'materialized',
+        sourceId,
+        commit: 8,
+        stale: false,
+        commitsSince: 0,
+      }),
       pin,
     );
     expect(rematerialized.ok).toBe(false);
@@ -315,7 +370,7 @@ describe('matchesPinnedMaterialization', () => {
   it('rejects non-materialized, history-fallback or unverifiable explanations', () => {
     expect(
       matchesPinnedMaterialization(
-        explanation({ source: 'demand', commit: 6, stale: false, commitsSince: 1 }),
+        explanation({ source: 'demand', sourceId, commit: 6, stale: false, commitsSince: 1 }),
         pin,
       ).ok,
     ).toBe(false);
@@ -323,6 +378,7 @@ describe('matchesPinnedMaterialization', () => {
       matchesPinnedMaterialization(
         explanation({
           source: 'materialized',
+          sourceId,
           commit: 6,
           readAtHead: true,
           stale: false,
@@ -333,7 +389,13 @@ describe('matchesPinnedMaterialization', () => {
     ).toBe(false);
     expect(
       matchesPinnedMaterialization(
-        explanation({ source: 'materialized', commit: 6, stale: false, commitsSince: undefined }),
+        explanation({
+          source: 'materialized',
+          sourceId,
+          commit: 6,
+          stale: false,
+          commitsSince: undefined,
+        }),
         pin,
       ).ok,
     ).toBe(false);

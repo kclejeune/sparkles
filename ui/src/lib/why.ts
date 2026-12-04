@@ -45,6 +45,8 @@ export type Explanation = {
   entailed: true;
   commit: number;
   source: 'materialized' | 'rdfsOnRead' | 'demand';
+  /** Optional SHA-256 identity of the materialization that produced this derivation. */
+  sourceId?: string | null;
   partial?: boolean;
   reason?: string;
   trees: Derivation[];
@@ -254,8 +256,10 @@ export function sameRead(a: ReadContext, b: ReadContext): boolean {
   return a.commit === b.commit && a.source === b.source && !!a.readAtHead === !!b.readAtHead;
 }
 
-/** Revision identity of a materialized frame whose rows are being explained. */
+/** Revision and source identity of a materialized frame whose rows are being explained. */
 export type MaterializationPin = {
+  /** SHA-256 identity of the pinned materialization source. */
+  sourceId: string;
   /** Displayed branch commit of the pinned materialized frame. */
   commit: number;
   /** Commit at which the pinned materialization was produced. */
@@ -266,7 +270,8 @@ export type MaterializationPin = {
 
 /**
  * Verify that an explanation returned by `POST /$/reason/{ds}/explain` came from the
- * exact pinned materialization and that the branch head has not moved since `pin.commit`.
+ * exact pinned materialization (`sourceId` + `producerCommit`) and that the branch head
+ * has not moved since `pin.commit`.
  */
 export function matchesPinnedMaterialization(
   explanation: Explanation,
@@ -277,6 +282,20 @@ export function matchesPinnedMaterialization(
       ok: false,
       message:
         'The server did not explain this triple from a materialized closure, so it cannot verify the pinned frame.',
+    };
+  }
+  if (!explanation.sourceId) {
+    return {
+      ok: false,
+      message:
+        'The explanation response did not include a materialization sourceId, so it cannot be verified against the pinned frame.',
+    };
+  }
+  if (explanation.sourceId !== pin.sourceId) {
+    return {
+      ok: false,
+      message:
+        'The active materialization source changed at this commit, so this derivation does not match the pinned frame. Read the frame again.',
     };
   }
   if (explanation.readAtHead) {

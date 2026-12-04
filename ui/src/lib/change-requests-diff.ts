@@ -129,8 +129,8 @@ export function filterDiffQuads(
       if (rowGraph !== targetGraph) return false;
     }
     if (q) {
-      const hay =
-        `${row.subject} ${row.predicate} ${row.object} ${rowGraph ?? 'default'}`.toLowerCase();
+      const graphHay = row.graph ? `${row.graph} ${rowGraph ?? ''}` : 'default';
+      const hay = `${row.subject} ${row.predicate} ${row.object} ${graphHay}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
