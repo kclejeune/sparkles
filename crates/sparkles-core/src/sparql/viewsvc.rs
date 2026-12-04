@@ -890,6 +890,93 @@ pub(super) fn view_leaf(p: &Planner<'_>, inner: &GraphPattern) -> Result<Node> {
     Ok(n)
 }
 
+/// Return the dataset's view source or the standard `view-not-found` error.
+pub(super) fn require_source<'a>(ctx: &'a Ctx, spec: &ViewSpec) -> Result<&'a Arc<dyn ViewSource>> {
+    ctx.views.as_ref().ok_or_else(|| {
+        crate::incr::error(
+            "view-not-found",
+            format!("no view {:?}: views are not available here", spec.name),
+        )
+    })
+}
+
+/// Build a [`ViewRead`] request from the active query context and view specification.
+pub(super) fn build_read<'a>(
+    ctx: &'a Ctx,
+    spec: &'a ViewSpec,
+    memory_parent: MemoryParentFn<'a>,
+) -> ViewRead<'a> {
+    ViewRead {
+        name: &spec.name,
+        at: ctx.snap.commit,
+        snap: Some(&ctx.snap),
+        allow_stale: spec.allow_stale,
+        caller: ctx.graphs.as_ref(),
+        deadline: ctx.current_deadline(),
+        aggregate_errors: Some(ctx.aggregate_errors),
+        memory_parent: Some(memory_parent),
+        memory_pool: ctx.grant().map(|g| g.pool()),
+        max_memory_bytes: (ctx.mem_limit != u64::MAX).then_some(ctx.mem_limit),
+    }
+}
+
+/// Verify that every column named in `spec.bind` exists in `view_columns` and return the
+/// view column index for each output variable in `vars`.
+pub(super) fn validate_and_map_columns(
+    spec: &ViewSpec,
+    vars: &[VarId],
+    view_columns: &[String],
+) -> Result<Vec<Option<usize>>> {
+    for (name, _) in &spec.bind {
+        if !view_columns.iter().any(|c| c == name) {
+            return Err(bad(format!(
+                "the view {:?} has no column ?{name} (its columns: {})",
+                spec.name,
+                view_columns
+                    .iter()
+                    .map(|c| format!("?{c}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )));
+        }
+    }
+    Ok(vars
+        .iter()
+        .map(|v| {
+            spec.bind
+                .iter()
+                .find(|b| b.1 == *v)
+                .and_then(|b| view_columns.iter().position(|c| *c == b.0))
+        })
+        .collect())
+}
+
+/// Encode a view's commit number as an inline integer ID.
+#[inline]
+pub(super) fn commit_id(commit: u64) -> Id {
+    Id::from_i64(commit as i64).unwrap_or(Id::UNDEF)
+}
+
+/// Intern one decoded view row's terms into `dst`, filling `commit_var` with `commit_id`.
+#[inline]
+pub(super) fn fill_row_from_terms(
+    ctx: &Ctx,
+    vars: &[VarId],
+    cols: &[Option<usize>],
+    commit_var: Option<VarId>,
+    commit_id: Id,
+    terms: &[Option<Term>],
+    dst: &mut [Id],
+) {
+    for ((out, v), col) in dst.iter_mut().zip(vars).zip(cols) {
+        *out = match col {
+            Some(i) => terms[*i].as_ref().map_or(Id::UNDEF, |t| ctx.intern_term(t)),
+            None if Some(*v) == commit_var => commit_id,
+            None => Id::UNDEF,
+        };
+    }
+}
+
 /// Read the view's rows into a table of `vars`.
 pub(super) fn run(ctx: &Ctx, spec: &ViewSpec, vars: &[VarId]) -> Result<Table> {
     if ctx
@@ -901,15 +988,8 @@ pub(super) fn run(ctx: &Ctx, spec: &ViewSpec, vars: &[VarId]) -> Result<Table> {
             "view providers are not supported on a scoped transaction view".into(),
         ));
     }
-    let Some(source) = ctx.views.as_ref() else {
-        return Err(crate::incr::error(
-            "view-not-found",
-            format!("no view {:?}: views are not available here", spec.name),
-        ));
-    };
+    let source = require_source(ctx, spec)?;
     let get_parent = || ctx.memory_parent();
-    let memory_pool = ctx.grant().map(|g| g.pool());
-    let max_memory_bytes = (ctx.mem_limit != u64::MAX).then_some(ctx.mem_limit);
     let cancellation = || {
         let primary = crate::task::Cancellation::from_flags([ctx.cancel.clone()]);
         match &ctx.cancellation {
@@ -917,61 +997,18 @@ pub(super) fn run(ctx: &Ctx, spec: &ViewSpec, vars: &[VarId]) -> Result<Table> {
             None => primary,
         }
     };
-    let rows = source.read_view_with_check(
-        &ViewRead {
-            name: &spec.name,
-            at: ctx.snap.commit,
-            snap: Some(&ctx.snap),
-            allow_stale: spec.allow_stale,
-            caller: ctx.graphs.as_ref(),
-            deadline: ctx.current_deadline(),
-            aggregate_errors: Some(ctx.aggregate_errors),
-            memory_parent: Some(&get_parent),
-            memory_pool,
-            max_memory_bytes,
-        },
-        &|| ctx.check(),
-        &cancellation,
-    )?;
+    let read = build_read(ctx, spec, &get_parent);
+    let rows = source.read_view_with_check(&read, &|| ctx.check(), &cancellation)?;
     if let Some(m) = rows.evaluated_under {
         ctx.warn(evaluated(&spec.name, m));
     }
-    let cols: Vec<Option<usize>> = vars
-        .iter()
-        .map(|v| {
-            spec.bind
-                .iter()
-                .find(|b| b.1 == *v)
-                .map(|b| rows.columns.iter().position(|c| *c == b.0))
-                .unwrap_or(None)
-        })
-        .collect();
-    for (name, _) in &spec.bind {
-        if !rows.columns.iter().any(|c| c == name) {
-            return Err(bad(format!(
-                "the view {:?} has no column ?{name} (its columns: {})",
-                spec.name,
-                rows.columns
-                    .iter()
-                    .map(|c| format!("?{c}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )));
-        }
-    }
-    let commit = Id::from_i64(rows.commit as i64).unwrap_or(Id::UNDEF);
+    let cols = validate_and_map_columns(spec, vars, &rows.columns)?;
+    let commit = commit_id(rows.commit);
     let mut t = Table::new(vars.to_vec());
+    let mut ids = vec![Id::UNDEF; vars.len()];
     for (row, n) in &rows.rows {
         ctx.check()?;
-        let ids: Vec<Id> = vars
-            .iter()
-            .zip(&cols)
-            .map(|(v, c)| match c {
-                Some(i) => row[*i].as_ref().map_or(Id::UNDEF, |t| ctx.intern_term(t)),
-                None if Some(*v) == spec.commit => commit,
-                None => Id::UNDEF,
-            })
-            .collect();
+        fill_row_from_terms(ctx, vars, &cols, spec.commit, commit, row, &mut ids);
         for _ in 0..(*n).max(0) {
             t.push_row(&ids);
         }

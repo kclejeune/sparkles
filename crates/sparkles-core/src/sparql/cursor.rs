@@ -2097,96 +2097,14 @@ fn pattern_has(
     pattern: &spargebra::algebra::GraphPattern,
     call: &dyn Fn(&spargebra::algebra::Function) -> bool,
 ) -> bool {
-    use spargebra::algebra::{AggregateExpression, GraphPattern as P, OrderExpression};
-    let order = |keys: &[OrderExpression]| {
-        keys.iter().any(|k| match k {
-            OrderExpression::Asc(e) | OrderExpression::Desc(e) => expr_has(e, call),
-        })
-    };
-    match pattern {
-        P::Service { .. } => true,
-        P::Bgp { .. } | P::Path { .. } | P::Values { .. } => false,
-        P::Join { left, right }
-        | P::Union { left, right }
-        | P::Minus { left, right }
-        | P::SemiJoin { left, right }
-        | P::AntiJoin { left, right }
-        | P::Lateral { left, right } => pattern_has(left, call) || pattern_has(right, call),
-        P::LeftJoin {
-            left,
-            right,
-            expression,
-        } => {
-            pattern_has(left, call)
-                || pattern_has(right, call)
-                || expression.as_ref().is_some_and(|e| expr_has(e, call))
-        }
-        P::Filter { expr, inner } => expr_has(expr, call) || pattern_has(inner, call),
-        P::Extend {
-            inner, expression, ..
-        }
-        | P::Assign {
-            inner, expression, ..
-        }
-        | P::Unfold {
-            inner, expression, ..
-        } => expr_has(expression, call) || pattern_has(inner, call),
-        P::OrderBy { inner, expression } => order(expression) || pattern_has(inner, call),
-        P::Group {
-            inner, aggregates, ..
-        } => {
-            pattern_has(inner, call)
-                || aggregates.iter().any(|(_, agg)| match agg {
-                    AggregateExpression::CountSolutions { .. } => false,
-                    AggregateExpression::FunctionCall { expr, .. } => expr_has(expr, call),
-                    AggregateExpression::Fold {
-                        expr,
-                        value,
-                        order: keys,
-                        ..
-                    } => {
-                        expr_has(expr, call)
-                            || value.as_ref().is_some_and(|e| expr_has(e, call))
-                            || order(keys)
-                    }
-                })
-        }
-        P::Graph { inner, .. }
-        | P::Project { inner, .. }
-        | P::Distinct { inner }
-        | P::Reduced { inner }
-        | P::Slice { inner, .. } => pattern_has(inner, call),
-    }
-}
-
-/// Whether `expr` calls a function that `call` accepts, or holds an EXISTS whose pattern
-/// holds a SERVICE or such a call.
-fn expr_has(
-    expr: &spargebra::algebra::Expression,
-    call: &dyn Fn(&spargebra::algebra::Function) -> bool,
-) -> bool {
-    use spargebra::algebra::Expression as E;
-    match expr {
-        E::Exists(pattern) => pattern_has(pattern, call),
-        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
-        E::Or(a, b)
-        | E::And(a, b)
-        | E::Equal(a, b)
-        | E::SameTerm(a, b)
-        | E::Greater(a, b)
-        | E::GreaterOrEqual(a, b)
-        | E::Less(a, b)
-        | E::LessOrEqual(a, b)
-        | E::Add(a, b)
-        | E::Subtract(a, b)
-        | E::Multiply(a, b)
-        | E::Divide(a, b) => expr_has(a, call) || expr_has(b, call),
-        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expr_has(a, call),
-        E::In(a, list) => expr_has(a, call) || list.iter().any(|e| expr_has(e, call)),
-        E::If(a, b, c) => expr_has(a, call) || expr_has(b, call) || expr_has(c, call),
-        E::Coalesce(list) => list.iter().any(|e| expr_has(e, call)),
-        E::FunctionCall(function, list) => call(function) || list.iter().any(|e| expr_has(e, call)),
-    }
+    use super::walk::{Algebra, visit_algebra_ordinary};
+    use spargebra::algebra::{Expression as E, GraphPattern as P};
+    visit_algebra_ordinary(Algebra::Pattern(pattern), |item| match item {
+        Algebra::Pattern(P::Service { .. }) => Err(()),
+        Algebra::Expr(E::FunctionCall(function, _)) if call(function) => Err(()),
+        _ => Ok(()),
+    })
+    .is_err()
 }
 
 /// Select execution without parsing or planning twice in automatic mode.
@@ -3731,8 +3649,7 @@ struct SingletonGraph {
 struct Ahead {
     /// The rows of the next read, or 0 for the consumer's demand.
     demand: usize,
-    pending: Option<Buffer>,
-    at: usize,
+    pending: PendingBuffer,
 }
 
 fn reserve_graph_branch_copy(ctx: &Arc<Ctx>, plan: &Node, header: usize) -> Result<OwnedCharge> {
@@ -4917,8 +4834,7 @@ impl Operator {
             reuse.release();
         }
         if let Some(ahead) = &mut self.ahead {
-            ahead.pending = None;
-            ahead.at = 0;
+            ahead.pending.clear();
         }
         for child in &mut self.children {
             child.release_finished();
@@ -5750,22 +5666,12 @@ impl Operator {
                                 input
                             }
                             None => {
-                                let mut input = Buffer::new(ctx, &self.children[0].vars, 0)?;
-                                // The concatenated input keeps the child's order, which
-                                // lets a sort on a prefix of it skip reordering.
-                                input.set_order(&self.children[0].order)?;
                                 // Blocking input demand is independent of the requested
-                                // output prefix.
-                                while let Some(batch) =
-                                    self.children[0].next(ctx, options, options.batch_rows)?
-                                {
-                                    merge::append(
-                                        ctx,
-                                        &mut input,
-                                        &batch.table,
-                                        0..batch.table.len,
-                                    )?;
-                                }
+                                // output prefix. The concatenated input keeps the child's
+                                // order, which lets a sort on a prefix of it skip reordering.
+                                let mut input =
+                                    collect_operator(ctx, &mut self.children[0], options)?;
+                                input.set_order(&self.children[0].order)?;
                                 Some(input)
                             }
                         };
@@ -5855,17 +5761,11 @@ impl Operator {
                     if self
                         .ahead
                         .as_ref()
-                        .is_some_and(|ahead| ahead.pending.is_some()) =>
+                        .is_some_and(|ahead| !ahead.pending.is_empty()) =>
                 {
                     let ahead = self.ahead.as_mut().expect("a read-ahead");
-                    let pending = ahead.pending.as_ref().expect("rows read ahead");
-                    let batch = copy_rows(ctx, &pending.table, ahead.at, cap)?;
-                    ahead.at += batch.as_ref().map_or(0, |b| b.table.len);
-                    if ahead.at >= pending.table.len {
-                        ahead.pending = None;
-                        ahead.at = 0;
-                    }
-                    self.done = ahead.pending.is_none() && self.children[0].done;
+                    let batch = ahead.pending.take_batch(ctx, cap)?;
+                    self.done = ahead.pending.is_empty() && self.children[0].done;
                     batch
                 }
                 State::Unary(node) => {
@@ -5976,8 +5876,9 @@ impl Operator {
                             if b.table.len > cap {
                                 // The rows past the demand wait for the next pulls.
                                 let first = copy_rows(ctx, &b.table, 0, cap)?;
-                                ahead.at = cap;
-                                ahead.pending = out.take();
+                                ahead
+                                    .pending
+                                    .set_at(out.take().expect("a filtered batch"), cap);
                                 self.done = false;
                                 out = first;
                             }
@@ -6039,6 +5940,133 @@ impl Operator {
     }
 }
 
+/// A charged buffer awaiting batch-by-batch delivery, handing itself off zero-copy when
+/// the entire buffer fits in one pull and otherwise slicing via [`copy_rows`].
+#[derive(Default)]
+struct PendingBuffer {
+    buf: Option<Buffer>,
+    at: usize,
+}
+
+impl PendingBuffer {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.buf.is_none()
+    }
+
+    #[inline]
+    fn set(&mut self, buf: Buffer) {
+        self.buf = Some(buf);
+        self.at = 0;
+    }
+
+    #[inline]
+    fn set_at(&mut self, buf: Buffer, at: usize) {
+        if at >= buf.table.len {
+            self.clear();
+        } else {
+            self.buf = Some(buf);
+            self.at = at;
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.buf = None;
+        self.at = 0;
+    }
+
+    #[inline]
+    fn take_batch(&mut self, ctx: &Arc<Ctx>, cap: usize) -> Result<Option<Buffer>> {
+        let Some(buffer) = &self.buf else {
+            return Ok(None);
+        };
+        if self.at == 0 && buffer.table.len <= cap {
+            return Ok(self.buf.take());
+        }
+        let batch = copy_rows(ctx, &buffer.table, self.at, cap)?;
+        self.at += batch.as_ref().map_or(0, |b| b.table.len);
+        if self.at >= buffer.table.len {
+            self.clear();
+        }
+        Ok(batch)
+    }
+}
+
+/// Read every batch of `child` into one charged buffer.
+fn collect_operator(
+    ctx: &Arc<Ctx>,
+    child: &mut Operator,
+    options: &CursorOptions,
+) -> Result<Buffer> {
+    let mut input = Buffer::new(ctx, &child.vars, 0)?;
+    while let Some(batch) = child.next(ctx, options, options.batch_rows)? {
+        merge::append(ctx, &mut input, &batch.table, 0..batch.table.len)?;
+    }
+    Ok(input)
+}
+
+/// Pull up to `cap` rows from a resumable reader into a charged [`Buffer`], doubling
+/// column capacity from `min(cap, 64)` as rows arrive so small results avoid over-reserving.
+/// Returns `(buffer, ended)`.
+fn pull_growing_batch(
+    ctx: &Arc<Ctx>,
+    vars: &[VarId],
+    cap: usize,
+    checked_reconcile: bool,
+    mut step: impl FnMut(&mut Table, usize) -> Result<bool>,
+) -> Result<(Buffer, bool)> {
+    let want = cap.max(1);
+    let width = vars.len();
+    let mut b = Buffer::new(ctx, vars, want.min(64))?;
+    let mut ended = false;
+    while b.table.len < want {
+        let target = if b.table.len == 0 {
+            want.min(64)
+        } else {
+            b.table.len.saturating_mul(2).min(want)
+        };
+        if target > b.table.cols.first().map_or(target, Vec::capacity) {
+            let new_bytes = (target as u64)
+                .saturating_mul(width as u64 * 8)
+                .max(target as u64 * 8 * u64::from(width == 0))
+                .saturating_add(width as u64 * 4);
+            b.charge
+                .resize(b.charge.bytes().saturating_add(new_bytes))?;
+            if checked_reconcile {
+                for (chunk_idx, chunk) in b.table.cols.chunks_mut(4096).enumerate() {
+                    if chunk_idx > 0 {
+                        ctx.check()?;
+                    }
+                    for col in chunk {
+                        if col.capacity() < target {
+                            col.reserve_exact(target - col.len());
+                        }
+                    }
+                }
+                b.reconcile_checked(ctx)?;
+            } else {
+                for col in &mut b.table.cols {
+                    if col.capacity() < target {
+                        col.reserve_exact(target - col.len());
+                    }
+                }
+                b.reconcile()?;
+            }
+        }
+        ended = step(&mut b.table, target)?;
+        if ended {
+            break;
+        }
+    }
+    if checked_reconcile {
+        b.reconcile_checked(ctx)?;
+    } else {
+        b.reconcile()?;
+    }
+    Ok((b, ended))
+}
+
 /// Collect a child cursor's output as the input table of an eager operator. The table
 /// keeps the order of its operator, and its charge passes to the eager operator, which
 /// holds its input tables while it runs.
@@ -6047,11 +6075,7 @@ fn collect_input(
     child: &mut Operator,
     options: &CursorOptions,
 ) -> Result<(super::table::Materialized<'static>, PlanInfo)> {
-    let mut input = Buffer::new(ctx, &child.vars, 0)?;
-    input.set_order(&child.order)?;
-    while let Some(batch) = child.next(ctx, options, options.batch_rows)? {
-        merge::append(ctx, &mut input, &batch.table, 0..batch.table.len)?;
-    }
+    let mut input = collect_operator(ctx, child, options)?;
     input.set_order(&child.order)?;
     let info = child.info.clone();
     Ok((
@@ -6203,6 +6227,59 @@ impl BaseScan {
         });
         Ok(())
     }
+    /// Ensure a block (or active shared block) is loaded for `[lo, hi]`. Returns `false`
+    /// when `[lo, hi]` has no more blocks, resetting the range cursor for the next range.
+    fn ensure_block(
+        &mut self,
+        ctx: &Ctx,
+        index: &crate::index::PermIndex,
+        lo: Key,
+        hi: Key,
+        mask: crate::index::ColMask,
+    ) -> Result<bool> {
+        if self.next == 0 && self.end == 0 && self.block.is_none() {
+            (self.next, self.end) = index.key_block_range(&lo, &hi);
+        }
+        if self.block.is_none() && self.shared.is_none() {
+            if self.next == self.end {
+                self.next = 0;
+                self.end = 0;
+                self.ahead = Default::default();
+                return Ok(false);
+            }
+            let metadata = &index.blocks[self.next];
+            let whole = metadata.first >= lo && metadata.last <= hi;
+            let columns = |b: usize| {
+                let m = &index.blocks[b];
+                if m.first >= lo && m.last <= hi {
+                    mask
+                } else {
+                    mask | crate::index::bound_cols(&lo, &hi)
+                }
+            };
+            let wanted = columns(self.next);
+            let block = match ctx.snap.cache.get_cols_cached(index, self.next, wanted) {
+                Some(block) => block,
+                None => {
+                    let hint =
+                        self.ahead
+                            .before(index, &ctx.snap.cache, self.next, self.end, &columns);
+                    ctx.snap
+                        .cache
+                        .get_cols_hinted(index, self.next, wanted, hint)?
+                }
+            };
+            (self.row, self.row_end) = if whole {
+                (0, block.len())
+            } else {
+                block.key_range(&lo, &hi)
+            };
+            self.next += 1;
+            self.wanted = wanted;
+            self.set_block(block);
+        }
+        Ok(true)
+    }
 }
 
 impl Scan {
@@ -6213,11 +6290,11 @@ impl Scan {
                 .ranges
                 .iter()
                 .map(|r| {
-                    let mut lo = pad(&spec.prefix, 0);
-                    let mut hi = pad(&spec.prefix, u64::MAX);
-                    lo[spec.prefix.len()] = r.lo;
-                    hi[spec.prefix.len()] = r.hi;
-                    (lo, hi, r.exact)
+                    (
+                        exec::range_key_bound(&spec.prefix, r.lo, 0),
+                        exec::range_key_bound(&spec.prefix, r.hi, u64::MAX),
+                        r.exact,
+                    )
                 })
                 .collect(),
         };
@@ -6309,51 +6386,9 @@ impl Scan {
         while *at < ranges.len() {
             ctx.check()?;
             let (lo, hi, _) = ranges[*at];
-            if base.next == 0 && base.end == 0 && base.block.is_none() {
-                (base.next, base.end) = index.key_block_range(&lo, &hi);
-            }
-            if base.block.is_none() && base.shared.is_none() {
-                if base.next == base.end {
-                    *at += 1;
-                    base.next = 0;
-                    base.end = 0;
-                    base.ahead = Default::default();
-                    continue;
-                }
-                let metadata = &index.blocks[base.next];
-                let whole = metadata.first >= lo && metadata.last <= hi;
-                let columns = |b: usize| {
-                    let m = &index.blocks[b];
-                    if m.first >= lo && m.last <= hi {
-                        mask
-                    } else {
-                        mask | crate::index::bound_cols(&lo, &hi)
-                    }
-                };
-                let wanted = columns(base.next);
-                let block = match ctx.snap.cache.get_cols_cached(index, base.next, wanted) {
-                    Some(block) => block,
-                    None => {
-                        let hint = base.ahead.before(
-                            index,
-                            &ctx.snap.cache,
-                            base.next,
-                            base.end,
-                            &columns,
-                        );
-                        ctx.snap
-                            .cache
-                            .get_cols_hinted(index, base.next, wanted, hint)?
-                    }
-                };
-                (base.row, base.row_end) = if whole {
-                    (0, block.len())
-                } else {
-                    block.key_range(&lo, &hi)
-                };
-                base.next += 1;
-                base.wanted = wanted;
-                base.set_block(block);
+            if !base.ensure_block(ctx, index, lo, hi, mask)? {
+                *at += 1;
+                continue;
             }
             if base.row == base.row_end {
                 base.clear_block();
@@ -6452,9 +6487,7 @@ impl Scan {
             ctx.check()?;
         }
         step.next = successor(key);
-        if !self.spec.graph.accepts(key[self.spec.graph_col])
-            || self.spec.eqs.iter().any(|&(a, b)| key[a] != key[b])
-        {
+        if !exec::scan_row_accepts(&self.spec, &key) {
             return Ok(true);
         }
         let mut projection = [0u64; 4];
@@ -6487,9 +6520,6 @@ impl Scan {
     ) -> Result<Option<Buffer>> {
         let (lo, hi, exact) = self.ranges[self.at];
         let index = ctx.snap.perm(self.spec.perm);
-        if base.next == 0 && base.end == 0 && base.block.is_none() {
-            (base.next, base.end) = index.key_block_range(&lo, &hi);
-        }
         let columns = vars
             .iter()
             .map(|v| self.spec.cols.iter().find(|(_, x)| x == v).unwrap().0)
@@ -6499,56 +6529,20 @@ impl Scan {
         let mut step = ScanStep::default();
         while out.table.len < cap {
             ctx.check()?;
-            if base.block.is_none() {
-                if base.next == base.end {
-                    self.at += 1;
-                    base.next = 0;
-                    base.end = 0;
-                    base.ahead = Default::default();
-                    break;
-                }
-                let metadata = &index.blocks[base.next];
-                let whole = metadata.first >= lo && metadata.last <= hi;
-                let columns = |b: usize| {
-                    let m = &index.blocks[b];
-                    if m.first >= lo && m.last <= hi {
-                        mask
-                    } else {
-                        mask | crate::index::bound_cols(&lo, &hi)
-                    }
-                };
-                let wanted = columns(base.next);
-                let block = match ctx.snap.cache.get_cols_cached(index, base.next, wanted) {
-                    Some(block) => block,
-                    None => {
-                        let hint = base.ahead.before(
-                            index,
-                            &ctx.snap.cache,
-                            base.next,
-                            base.end,
-                            &columns,
-                        );
-                        ctx.snap
-                            .cache
-                            .get_cols_hinted(index, base.next, wanted, hint)?
-                    }
-                };
-                (base.row, base.row_end) = if whole {
-                    (0, block.len())
-                } else {
-                    block.key_range(&lo, &hi)
-                };
-                base.next += 1;
-                base.wanted = wanted;
-                base.set_block(block);
+            if !base.ensure_block(ctx, index, lo, hi, mask)? {
+                self.at += 1;
+                break;
             }
             let block = base.block.as_ref().unwrap();
             let end = base.row_end.min(base.row + cap - out.table.len);
             if !self.spec.dedup && exec::block_passes(&self.spec, block, base.row, end) {
-                for (column, &source) in out.table.cols.iter_mut().zip(&columns) {
-                    column.extend(block.cols[source][base.row..end].iter().copied().map(Id));
-                }
-                out.table.len += end - base.row;
+                exec::extend_from_block(
+                    &mut out.table,
+                    block,
+                    columns.iter().copied(),
+                    base.row,
+                    end,
+                );
                 base.row = end;
             } else {
                 while base.row < base.row_end && out.table.len < cap {
@@ -6609,11 +6603,13 @@ impl Scan {
                     if !self.spec.dedup && exec::block_passes(&self.spec, block, start, end) {
                         let end = end.min(start + cap - b.table.len);
                         if end > start {
-                            for (column, &source) in b.table.cols.iter_mut().zip(&columns) {
-                                column
-                                    .extend(block.cols[source][start..end].iter().copied().map(Id));
-                            }
-                            b.table.len += end - start;
+                            exec::extend_from_block(
+                                &mut b.table,
+                                block,
+                                columns.iter().copied(),
+                                start,
+                                end,
+                            );
                             step.visited += end - start;
                             step.next = successor(block.key(end - 1)).filter(|key| *key <= hi);
                             ctx.check()?;

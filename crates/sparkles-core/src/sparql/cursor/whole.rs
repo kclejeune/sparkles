@@ -12,7 +12,7 @@
 //! input has ended it calls the kernel once, charges the answer and serves it batch by
 //! batch. It calls the kernel functions itself rather than the eager executor's node
 //! dispatch.
-use super::{Buffer, CursorOptions, Operator, capacity_bytes, copy_rows, merge};
+use super::{Buffer, CursorOptions, Operator, PendingBuffer, capacity_bytes, collect_operator};
 use crate::error::Result;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::plan::{Kind, Node};
@@ -74,8 +74,7 @@ pub(super) fn bound(node: &Node) -> Option<String> {
 
 pub(super) struct Whole {
     node: Node,
-    answer: Option<Buffer>,
-    at: usize,
+    answer: PendingBuffer,
     /// The kernel's counters and the note of its plan node, once it has run.
     pub(super) counters: Option<serde_json::Map<String, serde_json::Value>>,
     note: Option<String>,
@@ -85,8 +84,7 @@ impl Whole {
     pub(super) fn new(node: Node) -> Self {
         Self {
             node,
-            answer: None,
-            at: 0,
+            answer: PendingBuffer::default(),
             counters: None,
             note: None,
         }
@@ -100,7 +98,7 @@ impl Whole {
     }
 
     pub(super) fn done(&self) -> bool {
-        self.answer.is_none() && self.counters.is_some()
+        self.answer.is_empty() && self.counters.is_some()
     }
 
     pub(super) fn next(
@@ -123,7 +121,7 @@ impl Whole {
                     inputs.push(Buffer::new(ctx, &child.vars, 0)?);
                     continue;
                 }
-                let mut input = read(ctx, child, options)?;
+                let mut input = collect_operator(ctx, child, options)?;
                 // The count merges its inputs when they are sorted on a shared key, as
                 // the eager tables say they are.
                 if count {
@@ -146,21 +144,10 @@ impl Whole {
             }
             answer.project(vars)?;
             if !answer.table.is_empty() {
-                self.answer = Some(answer);
+                self.answer.set(answer);
             }
         }
-        let Some(answer) = &self.answer else {
-            return Ok(None);
-        };
-        if self.at == 0 && answer.table.len <= cap {
-            return Ok(self.answer.take());
-        }
-        let batch = copy_rows(ctx, &answer.table, self.at, cap)?;
-        self.at += batch.as_ref().map_or(0, |b| b.table.len);
-        if self.at >= answer.table.len {
-            self.answer = None;
-        }
-        Ok(batch)
+        self.answer.take_batch(ctx, cap)
     }
 
     /// Run the kernel once over the charged input tables, which it takes.
@@ -207,9 +194,11 @@ impl Whole {
                         *algo == crate::sparql::plan::JoinAlgo::Merge,
                     )?,
                 };
-                let mut t = Table::new(vec![*var]);
-                t.push_row(&[crate::id::Id::from_i64(c as i64).unwrap_or(crate::id::Id::UNDEF)]);
-                (t, serde_json::Map::new(), None)
+                (
+                    crate::sparql::exec::count_row_table(*var, c),
+                    serde_json::Map::new(),
+                    None,
+                )
             }
             #[cfg(feature = "geo")]
             Kind::SpatialKnnJoin(spec) => {
@@ -227,13 +216,4 @@ impl Whole {
         };
         Ok(Buffer { table, charge })
     }
-}
-
-/// Read every batch of `child` into one charged table.
-fn read(ctx: &Arc<Ctx>, child: &mut Operator, options: &CursorOptions) -> Result<Buffer> {
-    let mut input = Buffer::new(ctx, &child.vars, 0)?;
-    while let Some(batch) = child.next(ctx, options, options.batch_rows)? {
-        merge::append(ctx, &mut input, &batch.table, 0..batch.table.len)?;
-    }
-    Ok(input)
 }

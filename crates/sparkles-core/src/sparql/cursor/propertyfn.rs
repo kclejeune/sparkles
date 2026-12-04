@@ -10,7 +10,7 @@
 //!
 //! Nothing runs before the first pull, because operators are also built only to test
 //! whether an EXISTS pattern streams.
-use super::Buffer;
+use super::{Buffer, pull_growing_batch};
 use crate::error::Result;
 use crate::sparql::arqpf::LeafReader;
 use crate::sparql::ctx::Ctx;
@@ -66,39 +66,12 @@ impl PropertyFn {
         let Some(reader) = &mut self.reader else {
             return Ok(None);
         };
-        let want = cap.max(1);
-        let mut b = Buffer::new(ctx, &self.node.vars, want.min(64))?;
-        let mut ended = false;
-        while b.table.len < want {
-            let target = if b.table.len == 0 {
-                want.min(64)
-            } else {
-                b.table.len.saturating_mul(2).min(want)
-            };
-            let width = self.node.vars.len();
-            if target > b.table.cols.first().map_or(target, Vec::capacity) {
-                let new_bytes = (target as u64)
-                    .saturating_mul(width as u64 * 8)
-                    .max(target as u64 * 8 * u64::from(width == 0))
-                    .saturating_add(width as u64 * 4);
-                b.charge
-                    .resize(b.charge.bytes().saturating_add(new_bytes))?;
-                for col in &mut b.table.cols {
-                    if col.capacity() < target {
-                        col.reserve_exact(target - col.len());
-                    }
-                }
-                b.reconcile()?;
-            }
-            ended = reader.next(ctx, &mut b.table, target)?;
-            if ended {
-                break;
-            }
-        }
+        let (b, ended) = pull_growing_batch(ctx, &self.node.vars, cap, false, |table, target| {
+            reader.next(ctx, table, target)
+        })?;
         if ended {
             self.reader = None;
         }
-        b.reconcile()?;
         Ok((b.table.len > 0).then_some(b))
     }
 }

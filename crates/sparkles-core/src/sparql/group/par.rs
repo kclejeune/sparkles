@@ -50,22 +50,8 @@ const HASH_PART_CHUNK_ROWS: usize = 4_096;
 const MIN_HASH_PARTS: usize = 4;
 const MAX_HASH_PARTS: usize = 64;
 
-#[inline]
-fn is_memory_budget_error(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::BudgetExceeded(b)
-            if matches!(b.kind, crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory)
-    )
-}
-
-#[inline]
-fn mix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
+use crate::sparql::ctx::is_memory_refusal as is_memory_budget_error;
+use crate::sparql::distinct::mix64;
 
 fn sample_distinct_keys(table: &Table, key_cols: &[Option<usize>], limit: usize) -> usize {
     let step = (table.len / SAMPLE_ROWS).max(1);

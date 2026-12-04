@@ -3,7 +3,7 @@
 //! of the graph being walked are charged while they are kept. A path over a sequence
 //! or alternative first reads its edge plan's batches into a charged edge relation,
 //! which it keeps while it walks.
-use super::{Buffer, CursorOptions, Operator, copy_rows, exec};
+use super::{Buffer, CursorOptions, Operator, PendingBuffer, exec};
 use crate::error::Result;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::plan::{Kind, Node};
@@ -52,8 +52,7 @@ pub(super) fn order(node: &Node) -> Vec<VarId> {
 
 pub(super) struct Walk {
     walk: exec::PathWalk,
-    pending: Option<Buffer>,
-    at: usize,
+    pending: PendingBuffer,
     finished: bool,
     starts: Option<OwnedCharge>,
     /// The edge relation's charge, once its edge plan has been read.
@@ -68,8 +67,7 @@ impl Walk {
         };
         Ok(Self {
             walk: exec::PathWalk::new(ctx, spec, &node.vars)?,
-            pending: None,
-            at: 0,
+            pending: PendingBuffer::default(),
             finished: false,
             starts: None,
             edges: None,
@@ -78,7 +76,7 @@ impl Walk {
     }
 
     pub(super) fn done(&self) -> bool {
-        self.finished && self.pending.is_none()
+        self.finished && self.pending.is_empty()
     }
 
     pub(super) fn next(
@@ -98,17 +96,8 @@ impl Walk {
         }
         loop {
             ctx.check()?;
-            if let Some(buffer) = &self.pending {
-                if self.at == 0 && buffer.table.len <= cap {
-                    return Ok(self.pending.take());
-                }
-                let batch = copy_rows(ctx, &buffer.table, self.at, cap)?;
-                self.at += batch.as_ref().map_or(0, |b| b.table.len);
-                if self.at >= buffer.table.len {
-                    self.pending = None;
-                    self.at = 0;
-                }
-                return Ok(batch);
+            if !self.pending.is_empty() {
+                return self.pending.take_batch(ctx, cap);
             }
             if self.finished {
                 return Ok(None);
@@ -123,8 +112,7 @@ impl Walk {
                 table,
             };
             output.project(vars)?;
-            self.pending = Some(output);
-            self.at = 0;
+            self.pending.set(output);
         }
     }
 }

@@ -22,7 +22,7 @@ use super::Buffer;
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::sparql::charged::{Charged, Rows};
-use crate::sparql::ctx::{Ctx, RetainedCharge};
+use crate::sparql::ctx::{Ctx, RetainedCharge, is_memory_refusal};
 use crate::sparql::table::VarId;
 use crate::spill::{QuerySpill, SpillKind, SpillReader, SpillRun, SpillWriter};
 use rustc_hash::FxBuildHasher;
@@ -76,16 +76,6 @@ pub(super) struct Distinct {
     /// What the plan reports.
     pub(super) spilled: u64,
     pub(super) passes: usize,
-}
-
-/// Whether `error` is a refusal of the query's or the server's memory, which a spilling
-/// DISTINCT meets by holding less.
-fn memory_refusal(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::BudgetExceeded(b)
-            if matches!(b.kind, crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory)
-    )
 }
 
 /// The spill files one pass divides the rows it passes on among.
@@ -389,7 +379,7 @@ impl Distinct {
             Ok(()) => Ok(true),
             // A set that holds rows stops growing when it no longer fits, and a refusal
             // left its buffers as they were.
-            Err(error) if spills && memory_refusal(&error) => {
+            Err(error) if spills && is_memory_refusal(&error) => {
                 self.frozen = true;
                 Ok(false)
             }
@@ -456,7 +446,7 @@ impl Distinct {
             let end = start + step.min(len - start);
             match self.freeze_range(ctx, buffer, start..end) {
                 Ok(()) => start = end,
-                Err(error) if end - start > 1 && memory_refusal(&error) => {
+                Err(error) if end - start > 1 && is_memory_refusal(&error) => {
                     step = (end - start) / 2;
                 }
                 Err(error) => return Err(error),

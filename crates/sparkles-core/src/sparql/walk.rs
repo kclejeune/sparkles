@@ -17,7 +17,7 @@ pub fn visit_graph_patterns<E>(
             if let Algebra::Pattern(pattern) = item {
                 visit(pattern)?;
             }
-            Ok(())
+            Ok(Visit::Continue)
         },
         |_| unreachable!("ordinary walk"),
     )
@@ -44,6 +44,12 @@ pub(super) enum Algebra<'a> {
     Aggregate(&'a AggregateExpression),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Visit {
+    Continue,
+    SkipChildren,
+}
+
 pub(super) fn visit_algebra<'a>(
     root: Algebra<'a>,
     preparation: &Preparation,
@@ -54,7 +60,8 @@ pub(super) fn visit_algebra<'a>(
         Some(preparation),
         |item| {
             preparation.check()?;
-            visit(item)
+            visit(item)?;
+            Ok(Visit::Continue)
         },
         |e| e,
     )
@@ -62,7 +69,22 @@ pub(super) fn visit_algebra<'a>(
 
 pub(super) fn visit_algebra_ordinary<'a, E>(
     root: Algebra<'a>,
-    visit: impl FnMut(Algebra<'a>) -> std::result::Result<(), E>,
+    mut visit: impl FnMut(Algebra<'a>) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    walk(
+        root,
+        None,
+        |item| {
+            visit(item)?;
+            Ok(Visit::Continue)
+        },
+        |_| unreachable!("ordinary walk"),
+    )
+}
+
+pub(super) fn visit_algebra_controlled<'a, E>(
+    root: Algebra<'a>,
+    visit: impl FnMut(Algebra<'a>) -> std::result::Result<Visit, E>,
 ) -> std::result::Result<(), E> {
     walk(root, None, visit, |_| unreachable!("ordinary walk"))
 }
@@ -70,7 +92,7 @@ pub(super) fn visit_algebra_ordinary<'a, E>(
 fn walk<'a, E>(
     root: Algebra<'a>,
     preparation: Option<&Preparation>,
-    mut visit: impl FnMut(Algebra<'a>) -> std::result::Result<(), E>,
+    mut visit: impl FnMut(Algebra<'a>) -> std::result::Result<Visit, E>,
     error: impl Fn(Error) -> E,
 ) -> std::result::Result<(), E> {
     use Expression as Expr;
@@ -98,7 +120,9 @@ fn walk<'a, E>(
         Some(stack) => stack.pop(),
         None => plain.pop(),
     } {
-        visit(next)?;
+        if visit(next)? == Visit::SkipChildren {
+            continue;
+        }
         match next {
             Algebra::Pattern(gp) => match gp {
                 GP::Extend {

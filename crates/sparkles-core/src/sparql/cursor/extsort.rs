@@ -12,9 +12,9 @@
 //! input than every later run, and the merge takes the earliest run on a tie. An input
 //! that fits never touches the disk and sorts as before.
 use super::{Buffer, capacity_bytes, merge};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::id::Id;
-use crate::sparql::ctx::{Ctx, OwnedCharge};
+use crate::sparql::ctx::{Ctx, OwnedCharge, is_memory_refusal};
 use crate::sparql::exec;
 use crate::sparql::expr::Expr;
 use crate::sparql::exprcache::Report;
@@ -228,11 +228,9 @@ impl External {
             let n = piece.min(table.len - at);
             match self.sort_piece(ctx, &table, at..at + n, &mut report) {
                 Ok(()) => at += n,
-                Err(Error::BudgetExceeded(b))
-                    if matches!(
-                        b.kind,
-                        crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
-                    ) && n > MIN_PIECE_ROWS
+                Err(error)
+                    if is_memory_refusal(&error)
+                        && n > MIN_PIECE_ROWS
                         && ctx.check_memory_failure().is_ok() =>
                 {
                     piece = (n / 2).max(MIN_PIECE_ROWS);
@@ -689,12 +687,7 @@ pub(super) fn load(
             Ok(()) => {}
             // A charge that fails for want of memory writes what the buffer holds and
             // starts a new one.
-            Err(Error::BudgetExceeded(b))
-                if matches!(
-                    b.kind,
-                    crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
-                ) && !input.table.is_empty() =>
-            {
+            Err(error) if is_memory_refusal(&error) && !input.table.is_empty() => {
                 let full = std::mem::replace(&mut input, Buffer::new(ctx, &child.vars, 0)?);
                 // Later runs aim lower, since something else holds the memory.
                 external.threshold = (external.threshold / 2).max(MIN_RUN_BYTES);
@@ -703,12 +696,7 @@ pub(super) fn load(
             }
             // With nothing buffered, the batch itself, which its charge already holds,
             // becomes a run (item 85).
-            Err(Error::BudgetExceeded(b))
-                if matches!(
-                    b.kind,
-                    crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
-                ) && ctx.spill.is_some() =>
-            {
+            Err(error) if is_memory_refusal(&error) && ctx.spill.is_some() => {
                 external.threshold = (external.threshold / 2).max(MIN_RUN_BYTES);
                 external.write_run(ctx, batch)?;
                 continue;
@@ -731,6 +719,7 @@ pub(super) fn load(
 #[cfg(test)]
 mod head_reload_tests {
     use super::*;
+    use crate::error::Error;
     use crate::spill::{Spill, SpillOptions};
     use crate::store::{Store, StoreOptions};
 
@@ -972,7 +961,7 @@ fn spill_merge_head_admits_wide_order_keys_incrementally() {
     };
     assert!(matches!(
         Merger::new(&ctx, vec![run], &keys, 1),
-        Err(Error::BudgetExceeded(_))
+        Err(crate::error::Error::BudgetExceeded(_))
     ));
     assert!(ctx.mem_peak() >= 640 << 10, "peak {}", ctx.mem_peak());
     assert_eq!(ctx.live_bytes(), 0);

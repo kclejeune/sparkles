@@ -40,14 +40,7 @@ const MAX_STRIPES: usize = 256;
 /// Cancellation poll stride in inner loops (rows, edges, or bitset words).
 const CHECK_STRIDE: usize = 4_096;
 
-#[inline]
-fn is_memory_budget_error(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::BudgetExceeded(b)
-            if matches!(b.kind, crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory)
-    )
-}
+use super::ctx::is_memory_refusal as is_memory_budget_error;
 
 #[inline]
 fn vec_bytes<T>(v: &Vec<T>) -> u64 {

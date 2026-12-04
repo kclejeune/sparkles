@@ -19,7 +19,7 @@ use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::plan::{Kind, Node};
 use crate::sparql::table::VarId;
 use crate::sparql::viewsvc::{
-    self, OpenedView, RewoundView, ViewOpen, ViewRead, ViewRebuild, ViewRows, ViewSpec, ViewVersion,
+    self, OpenedView, RewoundView, ViewOpen, ViewRebuild, ViewRows, ViewVersion,
 };
 use oxrdf::Term;
 use std::sync::Arc;
@@ -216,35 +216,6 @@ fn subtract_added(
     Ok(weight - take)
 }
 
-fn validate_and_map_columns(
-    spec: &ViewSpec,
-    vars: &[VarId],
-    view_columns: &[String],
-) -> Result<Vec<Option<usize>>> {
-    for (name, _) in &spec.bind {
-        if !view_columns.iter().any(|c| c == name) {
-            return Err(viewsvc::bad(format!(
-                "the view {:?} has no column ?{name} (its columns: {})",
-                spec.name,
-                view_columns
-                    .iter()
-                    .map(|c| format!("?{c}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )));
-        }
-    }
-    Ok(vars
-        .iter()
-        .map(|v| {
-            spec.bind
-                .iter()
-                .find(|b| b.1 == *v)
-                .and_then(|b| view_columns.iter().position(|c| *c == b.0))
-        })
-        .collect())
-}
-
 impl View {
     pub(super) fn new(node: Node) -> Self {
         Self {
@@ -307,12 +278,7 @@ impl View {
             unreachable!("a ViewRead node")
         };
         ctx.check()?;
-        let Some(source) = ctx.views.as_ref() else {
-            return Err(crate::incr::error(
-                "view-not-found",
-                format!("no view {:?}: views are not available here", spec.name),
-            ));
-        };
+        let source = viewsvc::require_source(ctx, spec)?;
         let scratch = (self.node.vars.len()
             * (std::mem::size_of::<Option<usize>>() + std::mem::size_of::<Id>()))
             as u64;
@@ -320,21 +286,8 @@ impl View {
         // comes before the query's memory budget is asked for anything.
         let mut admitted: Option<OwnedCharge> = None;
         let get_parent = || ctx.memory_parent();
-        let memory_pool = ctx.grant().map(|g| g.pool());
-        let max_memory_bytes = (ctx.mem_limit != u64::MAX).then_some(ctx.mem_limit);
         let open = ViewOpen {
-            read: ViewRead {
-                name: &spec.name,
-                at: ctx.snap.commit,
-                snap: Some(&ctx.snap),
-                allow_stale: spec.allow_stale,
-                caller: ctx.graphs.as_ref(),
-                deadline: ctx.current_deadline(),
-                aggregate_errors: Some(ctx.aggregate_errors),
-                memory_parent: Some(&get_parent),
-                memory_pool,
-                max_memory_bytes,
-            },
+            read: viewsvc::build_read(ctx, spec, &get_parent),
         };
         let opened =
             source.open_view(&open, &|| ctx.check(), &mut |bytes| match &mut admitted {
@@ -359,8 +312,9 @@ impl View {
                 if let Some(m) = version.evaluated_under {
                     ctx.warn(viewsvc::evaluated(&spec.name, m));
                 }
-                self.cols = validate_and_map_columns(spec, &self.node.vars, &version.columns)?;
-                self.commit_id = Id::from_i64(version.commit as i64).unwrap_or(Id::UNDEF);
+                self.cols =
+                    viewsvc::validate_and_map_columns(spec, &self.node.vars, &version.columns)?;
+                self.commit_id = viewsvc::commit_id(version.commit);
                 let remaining_rows = version.table.total_rows;
                 self.charge = Some(charge);
                 if remaining_rows > 0 {
@@ -374,9 +328,12 @@ impl View {
                 }
             }
             OpenedView::Rewound(rewound) => {
-                self.cols =
-                    validate_and_map_columns(spec, &self.node.vars, &rewound.version.columns)?;
-                self.commit_id = Id::from_i64(rewound.commit as i64).unwrap_or(Id::UNDEF);
+                self.cols = viewsvc::validate_and_map_columns(
+                    spec,
+                    &self.node.vars,
+                    &rewound.version.columns,
+                )?;
+                self.commit_id = viewsvc::commit_id(rewound.commit);
                 self.charge = Some(charge);
                 if !rewound.version.table.is_empty() || !rewound.removed.is_empty() {
                     self.source = Some(Source::Rewound {
@@ -392,8 +349,9 @@ impl View {
                 if let Some(m) = rebuild.evaluated_under {
                     ctx.warn(viewsvc::evaluated(&spec.name, m));
                 }
-                self.cols = validate_and_map_columns(spec, &self.node.vars, &rebuild.columns)?;
-                self.commit_id = Id::from_i64(rebuild.commit as i64).unwrap_or(Id::UNDEF);
+                self.cols =
+                    viewsvc::validate_and_map_columns(spec, &self.node.vars, &rebuild.columns)?;
+                self.commit_id = viewsvc::commit_id(rebuild.commit);
                 let paused = ctx.deadline_pause.load(Ordering::Relaxed);
                 let (cursor, graph) = Self::open_rebuild(ctx, options, &rebuild)?;
                 let source = if let Some(graph) = graph {
@@ -406,8 +364,11 @@ impl View {
                         paused,
                     }
                 } else {
-                    self.cols =
-                        validate_and_map_columns(spec, &self.node.vars, cursor.variables())?;
+                    self.cols = viewsvc::validate_and_map_columns(
+                        spec,
+                        &self.node.vars,
+                        cursor.variables(),
+                    )?;
                     Source::Rebuild {
                         cursor: Box::new(cursor),
                         batch: None,
@@ -425,8 +386,9 @@ impl View {
                 if let Some(m) = rows.evaluated_under {
                     ctx.warn(viewsvc::evaluated(&spec.name, m));
                 }
-                self.cols = validate_and_map_columns(spec, &self.node.vars, &rows.columns)?;
-                self.commit_id = Id::from_i64(rows.commit as i64).unwrap_or(Id::UNDEF);
+                self.cols =
+                    viewsvc::validate_and_map_columns(spec, &self.node.vars, &rows.columns)?;
+                self.commit_id = viewsvc::commit_id(rows.commit);
                 let remaining_rows: u64 = rows
                     .rows
                     .iter()
@@ -566,13 +528,15 @@ impl View {
     }
 
     fn fill_ids_from_terms(&mut self, ctx: &Ctx, terms: &[Option<Term>]) {
-        for ((dst, v), col) in self.pending.iter_mut().zip(&self.node.vars).zip(&self.cols) {
-            *dst = match col {
-                Some(i) => terms[*i].as_ref().map_or(Id::UNDEF, |t| ctx.intern_term(t)),
-                None if Some(*v) == self.commit_var => self.commit_id,
-                None => Id::UNDEF,
-            };
-        }
+        viewsvc::fill_row_from_terms(
+            ctx,
+            &self.node.vars,
+            &self.cols,
+            self.commit_var,
+            self.commit_id,
+            terms,
+            &mut self.pending,
+        );
     }
 
     fn batch_capacity(&self, cap: usize) -> usize {

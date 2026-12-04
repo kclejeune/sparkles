@@ -425,6 +425,108 @@ impl<P> TopK<P> {
     }
 }
 
+/// Flat row-ID storage for bounded top-k heaps that outlive their input batches.
+///
+/// Each kept row occupies one fixed-width slot in `ids`; evicted slots are returned to
+/// `free` and reused on later inserts. Both eager ordered-top-k morsel merging and the
+/// streaming `TopK` cursor share this storage layout and payload-byte accounting.
+pub(super) struct RowSlots {
+    pub(super) width: usize,
+    pub(super) ids: Vec<crate::id::Id>,
+    pub(super) free: Vec<u32>,
+    pub(super) key_bytes: u64,
+}
+
+impl RowSlots {
+    #[inline]
+    pub(super) fn new(width: usize) -> Self {
+        Self {
+            width,
+            ids: Vec::new(),
+            free: Vec::new(),
+            key_bytes: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn used_slots(&self) -> usize {
+        self.ids.len() / self.width.max(1)
+    }
+
+    #[inline]
+    pub(super) fn reserve_slots(&mut self, extra: usize) {
+        self.ids.reserve(extra * self.width);
+    }
+
+    #[inline]
+    fn alloc_slot(&mut self) -> u32 {
+        match self.free.pop() {
+            Some(slot) => slot,
+            None => {
+                let slot = (self.ids.len() / self.width.max(1)) as u32;
+                self.ids
+                    .resize(self.ids.len() + self.width, crate::id::Id::UNDEF);
+                slot
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn insert_direct(
+        &mut self,
+        table: &super::table::Table,
+        row: usize,
+        added_key_bytes: u64,
+    ) -> u32 {
+        let slot = self.alloc_slot();
+        let at = slot as usize * self.width;
+        for (j, col) in table.cols.iter().enumerate() {
+            self.ids[at + j] = col[row];
+        }
+        self.key_bytes = self.key_bytes.saturating_add(added_key_bytes);
+        slot
+    }
+
+    #[inline]
+    pub(super) fn insert_mapped(
+        &mut self,
+        table: &super::table::Table,
+        row: usize,
+        cols: &[Option<usize>],
+        added_key_bytes: u64,
+    ) -> u32 {
+        let slot = self.alloc_slot();
+        let at = slot as usize * self.width;
+        for (j, col) in cols.iter().enumerate() {
+            self.ids[at + j] = col.map_or(crate::id::Id::UNDEF, |c| table.cols[c][row]);
+        }
+        self.key_bytes = self.key_bytes.saturating_add(added_key_bytes);
+        slot
+    }
+
+    #[inline]
+    pub(super) fn release_entry(&mut self, entry: Entry<u32>) {
+        let freed = entry.keys.iter().map(SortKey::payload_bytes).sum::<u64>();
+        let slot = entry.payload;
+        // Drop evicted sort keys before shrinking key_bytes / credit.
+        drop(entry);
+        self.key_bytes = self.key_bytes.saturating_sub(freed);
+        self.free.push(slot);
+    }
+
+    pub(super) fn scatter_into(&self, entries: &[Entry<u32>], table: &mut super::table::Table) {
+        let width = self.width;
+        for (j, col) in table.cols.iter_mut().enumerate() {
+            col.extend(
+                entries
+                    .iter()
+                    .map(|e| self.ids[e.payload as usize * width + j]),
+            );
+        }
+        table.len = entries.len();
+    }
+}
+
 #[cfg(test)]
 #[path = "sortkey_tests.rs"]
 mod tests;

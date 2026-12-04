@@ -8,7 +8,7 @@
 //! pattern, those inputs are read under the memory budget on first pull before streaming
 //! matching paths batch by batch. All retained search state is pre-admitted through the
 //! query's memory budget and released on completion, error or early stop.
-use super::{Buffer, CursorOptions, Operator, merge};
+use super::{Buffer, CursorOptions, Operator, collect_operator, pull_growing_batch};
 use crate::error::Result;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::pathsearch::{self, ChargedPatternEdges, Reader};
@@ -77,10 +77,7 @@ impl PathSearch {
             self.opened = true;
             let reads_group = super::leaf::reads_group(&self.node);
             let input = if reads_group {
-                let mut buf = Buffer::new(ctx, &children[0].vars, 0)?;
-                while let Some(batch) = children[0].next(ctx, options, options.batch_rows)? {
-                    merge::append(ctx, &mut buf, &batch.table, 0..batch.table.len)?;
-                }
+                let buf = collect_operator(ctx, &mut children[0], options)?;
                 Some((buf.table, buf.charge))
             } else {
                 None
@@ -101,45 +98,14 @@ impl PathSearch {
         let Some(reader) = &mut self.reader else {
             return Ok(None);
         };
-        let want = cap.max(1);
-        let width = self.node.vars.len();
-        let mut b = Buffer::new(ctx, &self.node.vars, want.min(64))?;
-        let mut ended = false;
-        while b.table.len < want {
-            let target = if b.table.len == 0 {
-                want.min(64)
-            } else {
-                b.table.len.saturating_mul(2).min(want)
-            };
-            if target > b.table.cols.first().map_or(target, Vec::capacity) {
-                let new_bytes = (target as u64)
-                    .saturating_mul(width as u64 * 8)
-                    .max(target as u64 * 8 * u64::from(width == 0))
-                    .saturating_add(width as u64 * 4);
-                b.charge
-                    .resize(b.charge.bytes().saturating_add(new_bytes))?;
-                for (chunk_idx, chunk) in b.table.cols.chunks_mut(4096).enumerate() {
-                    if chunk_idx > 0 {
-                        ctx.check()?;
-                    }
-                    for col in chunk {
-                        if col.capacity() < target {
-                            col.reserve_exact(target - col.len());
-                        }
-                    }
-                }
-                b.reconcile_checked(ctx)?;
-            }
-            ended = reader.next(ctx, spec, &self.node.vars, &mut b.table, target)?;
-            if ended {
-                break;
-            }
-        }
+        let vars = &self.node.vars;
+        let (b, ended) = pull_growing_batch(ctx, vars, cap, true, |table, target| {
+            reader.next(ctx, spec, vars, table, target)
+        })?;
         self.counters = Some(reader.counters(spec));
         if ended {
             self.reader = None;
         }
-        b.reconcile_checked(ctx)?;
         Ok((b.table.len > 0).then_some(b))
     }
 }
