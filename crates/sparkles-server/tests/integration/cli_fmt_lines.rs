@@ -4,8 +4,8 @@
 //! endpoint on a running server.
 
 use crate::common::{
-    self, expect_fmt as expect, expect_fmt_env as expect_env, read_file as read, stderr, stdout,
-    write_file as write,
+    self, expect_fmt_allow_broken_pipe as expect, expect_fmt_env_allow_broken_pipe as expect_env,
+    read_file as read, stderr, stdout, write_file as write,
 };
 
 use std::io::Write;

@@ -54,9 +54,26 @@ pub fn run_local(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// Spawn `cmd` with piped stdin/stdout/stderr, write `stdin` bytes, and collect its [`Output`].
+/// Spawn `cmd` with piped stdin/stdout/stderr, strictly assert all `stdin` bytes are written,
+/// and collect its [`Output`].
 #[allow(dead_code)]
 pub fn run_with_stdin(cmd: &mut Command, stdin: &[u8]) -> Output {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(stdin).expect("write stdin");
+    drop(input);
+    child.wait_with_output().unwrap()
+}
+
+/// Spawn `cmd` with piped stdin/stdout/stderr, tolerating early stdin close by children that
+/// do not read stdin (e.g. streaming formatter runs on file paths or early-exit errors).
+#[allow(dead_code)]
+pub fn run_with_stdin_allow_broken_pipe(cmd: &mut Command, stdin: &[u8]) -> Output {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -93,6 +110,23 @@ pub fn run_fmt_env<V: AsRef<OsStr>>(
         cmd.env(k, v);
     }
     run_with_stdin(&mut cmd, stdin.unwrap_or("").as_bytes())
+}
+
+/// Like [`run_fmt_env`], but tolerates early stdin close when the formatter exits before
+/// draining stdin.
+#[allow(dead_code)]
+pub fn run_fmt_env_allow_broken_pipe<V: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    env: &[(&str, V)],
+) -> Output {
+    let mut cmd = cli_isolated_in(dir);
+    cmd.arg("fmt").args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    run_with_stdin_allow_broken_pipe(&mut cmd, stdin.unwrap_or("").as_bytes())
 }
 
 /// Run `sparkles fmt <args>` in `dir` with isolated `HOME`/`XDG_CONFIG_HOME` and optional `stdin`.
@@ -184,6 +218,33 @@ pub fn expect_fmt(dir: &Path, args: &[&str], stdin: Option<&str>, code: i32) -> 
     let o = run_fmt(dir, args, stdin);
     assert_exit_code(&o, code, args);
     o
+}
+
+/// Like [`expect_fmt_env`], tolerating early stdin close.
+#[allow(dead_code)]
+#[track_caller]
+pub fn expect_fmt_env_allow_broken_pipe<V: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    env: &[(&str, V)],
+    code: i32,
+) -> Output {
+    let o = run_fmt_env_allow_broken_pipe(dir, args, stdin, env);
+    assert_exit_code(&o, code, args);
+    o
+}
+
+/// Like [`expect_fmt`], tolerating early stdin close.
+#[allow(dead_code)]
+#[track_caller]
+pub fn expect_fmt_allow_broken_pipe(
+    dir: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    code: i32,
+) -> Output {
+    expect_fmt_env_allow_broken_pipe::<&str>(dir, args, stdin, &[], code)
 }
 
 /// Write `text` to `dir.join(rel)`, creating parent directories as needed.

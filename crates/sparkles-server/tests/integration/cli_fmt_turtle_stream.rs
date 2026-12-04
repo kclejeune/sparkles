@@ -18,7 +18,7 @@ fn fmt_env(dir: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, &str)])
     for (k, v) in env {
         c.env(k, v);
     }
-    common::run_with_stdin(&mut c, stdin.unwrap_or("").as_bytes())
+    common::run_with_stdin_allow_broken_pipe(&mut c, stdin.unwrap_or("").as_bytes())
 }
 
 /// Run and expect exit status `code`.

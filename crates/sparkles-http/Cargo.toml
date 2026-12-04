@@ -76,7 +76,7 @@ clap = { workspace = true, features = ["env"] }
 default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "backup", "backup-encryption", "fmt", "tls", "graphql", "embed-local", "mapping-sqlite", "mapping-parquet"]
 mcp = ["sparkles-runtime/mcp"]
 failpoints = ["sparkles-runtime/failpoints"]
-# Router auth test fixtures and request/response helpers for downstream crate dev-dependencies.
+# Dev-only test fixture feature (opt-in via downstream `[dev-dependencies]`, never in default/production builds).
 test-support = [
     "sparkles-runtime/failpoints",
     "dep:base64",
