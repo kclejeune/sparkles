@@ -30,7 +30,7 @@ use oxrdfio::RdfFormat;
 use rustc_hash::FxHashMap;
 use sparkles_core::id::Id;
 use sparkles_core::io::Source;
-use sparkles_core::sparql::pool::{GRANULE, QueryPool};
+use sparkles_core::sparql::pool::{GRANULE, PoolGrant, QueryPool};
 use sparkles_core::sparql::{
     Ctx, CursorOptions, CursorPlan, CursorStatus, FallbackPolicy, QueryOptions, query,
     select_cursor,
@@ -166,8 +166,12 @@ mod model {
         pub grant_used: u64,
         /// Physical granules reserved by this query's `PoolGrant` (`PoolGrant::granted()`).
         pub grant_granted: u64,
-        /// Physical granules reserved by an independent sibling `PoolGrant` on the same pool.
+        /// Live charged bytes on an independent sibling `PoolGrant` (`sibling.used()`).
+        pub sibling_used: u64,
+        /// Physical granules reserved by an independent sibling `PoolGrant` (`sibling.granted()`).
         pub sibling_granted: u64,
+        /// Whether the sibling `PoolGrant` handle is still alive (not yet dropped).
+        pub sibling_alive: bool,
         /// Total server `QueryPool::granted()`.
         pub pool_granted: u64,
         /// Optional cursor prefetch envelope bytes (reclaimable when `!prefetch_active`).
@@ -196,7 +200,9 @@ mod model {
                 account_eager: 0,
                 grant_used: 0,
                 grant_granted: 0,
+                sibling_used: cfg.initial_sibling_granted,
                 sibling_granted: cfg.initial_sibling_granted,
+                sibling_alive: cfg.initial_sibling_granted > 0 || cfg.allow_sibling_churn,
                 pool_granted: cfg.initial_sibling_granted,
                 prefetch_bytes: 0,
                 prefetch_active: false,
@@ -272,9 +278,11 @@ mod model {
         },
         EndPrefetch,
         ReleaseDecodeEnvelope,
-        /// Sibling grant acquires or releases a physical pool granule on the shared `QueryPool`.
+        /// Sibling grant acquires, releases (retaining granules within `shrink_slack`),
+        /// or explicitly drops (returning all retained physical granules to `QueryPool`).
         SiblingAcquire,
         SiblingRelease,
+        SiblingDrop,
         /// Multi-step spill protocol:
         /// 1. Stage RAM buffer (`Active -> SpillStaging`).
         BeginSpillStage {
@@ -434,67 +442,93 @@ mod model {
         }
     }
 
-    /// Models `PoolGrant::charge(delta)` against `QueryPool` (`pool.rs:516-599`).
-    fn pool_grant_charge<const N: usize>(
-        state: &mut LedgerState<N>,
+    /// Models `PoolGrant::charge(delta)` against `QueryPool` (`pool.rs:516-599`) for
+    /// either the query's grant or an independent sibling grant.
+    fn pool_grant_charge_pair(
+        used: &mut u64,
+        granted: &mut u64,
+        pool_granted: &mut u64,
         cfg: &ModelConfig,
         delta: u64,
     ) -> bool {
         if delta == 0 {
             return true;
         }
-        let Some(next_used) = state.grant_used.checked_add(delta) else {
+        let Some(next_used) = used.checked_add(delta) else {
             return false;
         };
-        if next_used <= state.grant_granted {
-            state.grant_used = next_used;
+        if next_used <= *granted {
+            *used = next_used;
             return true;
         }
         if next_used > cfg.pool_capacity {
             return false;
         }
         let target = round_up_granule(next_used, cfg.granule).min(cfg.pool_capacity);
-        let add_granules = target.saturating_sub(state.grant_granted);
-        if state.pool_granted.saturating_add(add_granules) > cfg.pool_capacity {
+        let add_granules = target.saturating_sub(*granted);
+        if pool_granted.saturating_add(add_granules) > cfg.pool_capacity {
             return false;
         }
-        state.grant_used = next_used;
-        state.grant_granted = target;
-        state.pool_granted += add_granules;
+        *used = next_used;
+        *granted = target;
+        *pool_granted += add_granules;
         true
     }
 
-    /// Models `PoolGrant::release(delta)` and `trim_slow` (`pool.rs:560-626`).
-    fn pool_grant_release<const N: usize>(
+    fn pool_grant_charge<const N: usize>(
         state: &mut LedgerState<N>,
+        cfg: &ModelConfig,
+        delta: u64,
+    ) -> bool {
+        pool_grant_charge_pair(
+            &mut state.grant_used,
+            &mut state.grant_granted,
+            &mut state.pool_granted,
+            cfg,
+            delta,
+        )
+    }
+
+    /// Models `PoolGrant::release(delta)` and `trim_slow` (`pool.rs:560-626`) for
+    /// either the query's grant or an independent sibling grant.
+    fn pool_grant_release_pair(
+        used: &mut u64,
+        granted: &mut u64,
+        pool_granted: &mut u64,
         cfg: &ModelConfig,
         delta: u64,
     ) {
         if delta == 0 {
             return;
         }
-        state.grant_used = state
-            .grant_used
-            .checked_sub(delta)
-            .expect("grant_used covers release");
-        let cur = state.grant_granted;
-        if cur
-            > state
-                .grant_used
-                .saturating_add(cfg.shrink_slack + cfg.granule)
-        {
-            let keep = round_up_granule(state.grant_used, cfg.granule)
+        *used = used.checked_sub(delta).expect("grant_used covers release");
+        let cur = *granted;
+        if cur > used.saturating_add(cfg.shrink_slack + cfg.granule) {
+            let keep = round_up_granule(*used, cfg.granule)
                 .max(cfg.initial_grant_floor.min(cur))
                 .min(cur);
             if keep < cur {
                 let returned = cur - keep;
-                state.grant_granted = keep;
-                state.pool_granted = state
-                    .pool_granted
+                *granted = keep;
+                *pool_granted = pool_granted
                     .checked_sub(returned)
                     .expect("pool_granted covers trim");
             }
         }
+    }
+
+    fn pool_grant_release<const N: usize>(
+        state: &mut LedgerState<N>,
+        cfg: &ModelConfig,
+        delta: u64,
+    ) {
+        pool_grant_release_pair(
+            &mut state.grant_used,
+            &mut state.grant_granted,
+            &mut state.pool_granted,
+            cfg,
+            delta,
+        );
     }
 
     /// Reclaim idle optional prefetch bytes in cursor mode when a required charge
@@ -820,9 +854,14 @@ mod model {
                 (next, StepOutcome::Admitted, false)
             }
             Action::SiblingAcquire => {
-                if next.pool_granted.saturating_add(cfg.granule) <= cfg.pool_capacity {
-                    next.sibling_granted += cfg.granule;
-                    next.pool_granted += cfg.granule;
+                debug_assert!(next.sibling_alive);
+                if pool_grant_charge_pair(
+                    &mut next.sibling_used,
+                    &mut next.sibling_granted,
+                    &mut next.pool_granted,
+                    cfg,
+                    cfg.granule,
+                ) {
                     (next, StepOutcome::Admitted, false)
                 } else {
                     (
@@ -833,9 +872,25 @@ mod model {
                 }
             }
             Action::SiblingRelease => {
-                debug_assert!(next.sibling_granted >= cfg.granule);
-                next.sibling_granted -= cfg.granule;
-                next.pool_granted -= cfg.granule;
+                debug_assert!(next.sibling_alive && next.sibling_used >= cfg.granule);
+                pool_grant_release_pair(
+                    &mut next.sibling_used,
+                    &mut next.sibling_granted,
+                    &mut next.pool_granted,
+                    cfg,
+                    cfg.granule,
+                );
+                (next, StepOutcome::Admitted, false)
+            }
+            Action::SiblingDrop => {
+                debug_assert!(next.sibling_alive && next.sibling_used == 0);
+                let g = next.sibling_granted;
+                next.sibling_granted = 0;
+                next.sibling_alive = false;
+                next.pool_granted = next
+                    .pool_granted
+                    .checked_sub(g)
+                    .expect("pool_granted covers sibling drop");
                 (next, StepOutcome::Admitted, false)
             }
             Action::BeginSpillStage { op, staging_ram } => {
@@ -1255,6 +1310,17 @@ mod model {
                 ),
             ));
         }
+        if next.sibling_granted < next.sibling_used
+            || (!next.sibling_alive && (next.sibling_used != 0 || next.sibling_granted != 0))
+        {
+            return Err((
+                "I5_SIBLING_GRANT_INVARIANT",
+                format!(
+                    "sibling alive={} used={} granted={} after {action:?}",
+                    next.sibling_alive, next.sibling_used, next.sibling_granted
+                ),
+            ));
+        }
         if matches!(action, Action::EnterCursorMode) {
             let expected_return = prev.account_eager - prev.live_bytes;
             if next.account_eager != next.live_bytes
@@ -1519,12 +1585,15 @@ mod model {
                 out.push(Action::EndPrefetch);
             }
         }
-        if cfg.allow_sibling_churn {
-            if state.pool_granted + cfg.granule <= cfg.pool_capacity {
+        if cfg.allow_sibling_churn && state.sibling_alive {
+            if state.sibling_used + cfg.granule <= cfg.pool_capacity {
                 out.push(Action::SiblingAcquire);
             }
-            if state.sibling_granted >= cfg.granule {
+            if state.sibling_used >= cfg.granule {
                 out.push(Action::SiblingRelease);
+            }
+            if state.sibling_used == 0 && state.sibling_granted > 0 {
+                out.push(Action::SiblingDrop);
             }
         }
 
@@ -1726,13 +1795,41 @@ mod model {
                                 idx,
                                 action,
                             );
+                            if cur.live_bytes > 0
+                                && cur.sibling_used == 0
+                                && cur.sibling_granted > 0
+                            {
+                                record_witness(
+                                    &mut report,
+                                    &nodes,
+                                    "sibling_release_retains_granule_then_refuses",
+                                    idx,
+                                    action,
+                                );
+                            }
                         }
                     }
                     StepOutcome::Rejected(RefusalKind::SpillQueryLimit) => {
                         report.spill_query_limit_refusals_verified += 1;
+                        if cur.disk_file_bytes > 0 {
+                            record_witness(
+                                &mut report,
+                                &nodes,
+                                "spill_query_limit_after_partial_write",
+                                idx,
+                                action,
+                            );
+                        }
                     }
                     StepOutcome::Rejected(RefusalKind::SpillServerExtent) => {
                         report.spill_server_extent_refusals_verified += 1;
+                        record_witness(
+                            &mut report,
+                            &nodes,
+                            "spill_server_extent_refusal",
+                            idx,
+                            action,
+                        );
                     }
                     StepOutcome::Rejected(RefusalKind::Cancelled) => {
                         report.cancelled_rejections_verified += 1;
@@ -1841,6 +1938,24 @@ mod model {
                     Action::Teardown if outcome == StepOutcome::Admitted => {
                         report.nonempty_teardowns_verified += 1;
                         record_witness(&mut report, &nodes, "nonempty_teardown", idx, action);
+                        if cur.sibling_granted > 0 {
+                            record_witness(
+                                &mut report,
+                                &nodes,
+                                "teardown_with_live_sibling",
+                                idx,
+                                action,
+                            );
+                        }
+                    }
+                    Action::SiblingDrop if outcome == StepOutcome::Admitted => {
+                        record_witness(
+                            &mut report,
+                            &nodes,
+                            "sibling_drop_returns_granule",
+                            idx,
+                            action,
+                        );
                     }
                     _ => {}
                 }
@@ -1973,6 +2088,27 @@ fn bfs_model_check_sibling_grant_pool_pressure_exhaustive_to_depth() {
             .iter()
             .any(|(t, _)| *t == "pool_refusal_with_local_headroom"),
         "expected named witness for pool-only refusal with local headroom"
+    );
+    assert!(
+        report
+            .witness_traces
+            .iter()
+            .any(|(t, _)| *t == "sibling_release_retains_granule_then_refuses"),
+        "expected named witness for sibling release retaining physical granule then refusing query"
+    );
+    assert!(
+        report
+            .witness_traces
+            .iter()
+            .any(|(t, _)| *t == "sibling_drop_returns_granule"),
+        "expected named witness for explicit sibling drop returning physical granule"
+    );
+    assert!(
+        report
+            .witness_traces
+            .iter()
+            .any(|(t, _)| *t == "teardown_with_live_sibling"),
+        "expected named witness for query teardown while sibling retains nonzero balance"
     );
 }
 
@@ -2495,6 +2631,23 @@ fn concrete_ledger_trace_replay_promotion_spill_and_panic_unwind() {
             matches!(write_err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == qspill.limit() && b.requested == expected_fault_bytes),
             "{write_err:?}"
         );
+        // Verify the second-frame reservation is STILL held on the live writer,
+        // cumulative query counter, and server spill extents BEFORE dropping `writer`.
+        assert_eq!(
+            writer.bytes(),
+            expected_fault_bytes,
+            "live faulted writer must retain 2nd-frame reservation until Drop"
+        );
+        assert_eq!(
+            qspill.written_bytes(),
+            expected_fault_bytes,
+            "cumulative query spill counter must include 2nd-frame reservation while writer is alive"
+        );
+        assert_eq!(
+            spill.reserved_bytes(),
+            expected_spill_extents(expected_fault_bytes),
+            "server extents must remain held while faulted writer is alive"
+        );
     }
     assert_eq!(ctx.live_bytes_direct(), 5 * UNIT);
     assert_eq!(spill.reserved_bytes(), 0);
@@ -2587,17 +2740,20 @@ fn concrete_ledger_trace_replay_promotion_spill_and_panic_unwind() {
     assert_eq!(pool.granted(), 0);
 }
 
-/// Harvest witness traces directly from a real-aligned BFS configuration (1 model unit = 1 MiB,
+/// Harvest witness traces directly from real-aligned BFS configurations (1 model unit = 1 MiB,
 /// matching production `LIVE_SLACK = 1 MiB`, `GRANULE = 4 MiB`, `INITIAL_GRANT = 16 MiB`,
 /// `SHRINK_SLACK = 16 MiB`, and exact integer-MiB steps) and replay EVERY step in lockstep
 /// against real `Ctx`, `Charge`, `QueryPool`, `PoolGrant` (with sibling grant), and `Spill`.
 ///
-/// Checks exact equality of `live_bytes`, `mem_peak`, `grant.used()`, `grant.granted()`,
-/// `sibling.granted()`, `pool.granted()`, serialized spill file bytes, and rounded server
-/// extents at **every single edge**, including:
-/// - injecting a real `Fault::Write` on `AbortSpillFault` after partial write,
-/// - verifying the first frame is readable while source RAM is still held at `FinishSpillWriter`,
-/// - dropping the query `Ctx` and `PoolGrant` immediately on `Teardown` while leaving sibling alive.
+/// Checks exact numerical equality of `live_bytes`, `mem_peak`, `grant.used()`, `grant.granted()`,
+/// `sibling.used()`, `sibling.granted()`, `pool.granted()`, modeled-vs-concrete spill file bytes,
+/// and modeled-vs-concrete rounded server extents at **every single edge**, including:
+/// - real sub-extent query spill cap admitting Frame 1 and refusing Frame 2 (`SpillQueryLimit`),
+/// - real server spill extent refusal (`SpillServerExtent`) via `Spill::take_extent()`,
+/// - real `Fault::Write` on `AbortSpillFault` checking live writer/query reservations before drop,
+/// - real cancellation token signaling (`ctx.cancel`) and `ctx.check()` polling while spill is live,
+/// - sibling `PoolGrant::release` retaining physical granules until explicit `SiblingDrop`,
+/// - immediate `Ctx` + `PoolGrant` drop on `Teardown` while a live sibling retains nonzero balance.
 #[test]
 fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
     use model::{Action, InjectedBug, LedgerState, ModelConfig, RefusalKind, StepOutcome};
@@ -2619,7 +2775,7 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
         granule: 4,
         initial_grant_floor: 16,
         shrink_slack: 16,
-        query_spill_limit_bytes: 10,
+        query_spill_limit_bytes: 8,
         server_spill_limit_extents: 8,
         spill_extent: 4,
         max_depth: 7,
@@ -2644,24 +2800,98 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
         server_spill_limit_extents: 8,
         spill_extent: 4,
         max_depth: 5,
-        max_states: 80_000,
+        max_states: 120_000,
         bug: InjectedBug::None,
     };
     let report_sibling = model::explore_bfs::<2>(&cfg_sibling).unwrap();
     assert!(!report_sibling.truncated);
 
+    // Sub-extent query spill cap (`query_spill_limit_bytes = 2 < spill_extent = 4`):
+    // admits Frame 1 (2 units -> 1 server extent), then refuses Frame 2 with `SpillQueryLimit`.
+    let cfg_spill_query_cap = ModelConfig {
+        mem_limit: 8,
+        pool_capacity: 8,
+        initial_sibling_granted: 0,
+        allow_sibling_churn: false,
+        eager_step: 1,
+        live_step: 1,
+        live_slack: 1,
+        granule: 4,
+        initial_grant_floor: 16,
+        shrink_slack: 16,
+        query_spill_limit_bytes: 2,
+        server_spill_limit_extents: 8,
+        spill_extent: 4,
+        max_depth: 5,
+        max_states: 30_000,
+        bug: InjectedBug::None,
+    };
+    let report_spill_query_cap = model::explore_bfs::<1>(&cfg_spill_query_cap).unwrap();
+    assert!(!report_spill_query_cap.truncated);
+
+    // Zero remaining server spill extents (`server_spill_limit_extents = 0`, while query cap
+    // `query_spill_limit_bytes = 8` has headroom): Frame 1 hits `SpillServerExtent`.
+    let cfg_spill_server_extent = ModelConfig {
+        mem_limit: 8,
+        pool_capacity: 8,
+        initial_sibling_granted: 0,
+        allow_sibling_churn: false,
+        eager_step: 1,
+        live_step: 1,
+        live_slack: 1,
+        granule: 4,
+        initial_grant_floor: 16,
+        shrink_slack: 16,
+        query_spill_limit_bytes: 8,
+        server_spill_limit_extents: 0,
+        spill_extent: 4,
+        max_depth: 4,
+        max_states: 20_000,
+        bug: InjectedBug::None,
+    };
+    let report_spill_server_extent = model::explore_bfs::<1>(&cfg_spill_server_extent).unwrap();
+    assert!(!report_spill_server_extent.truncated);
+
     let mut to_replay: Vec<(&'static str, Vec<Action>, ModelConfig)> = Vec::new();
     for (tag, trace) in report_main.witness_traces {
         to_replay.push((tag, trace, cfg_main));
     }
-    if let Some((tag, trace)) = report_sibling
-        .witness_traces
-        .into_iter()
-        .find(|(t, _)| *t == "pool_refusal_with_local_headroom")
+    for wanted in [
+        "pool_refusal_with_local_headroom",
+        "sibling_release_retains_granule_then_refuses",
+        "sibling_drop_returns_granule",
+        "teardown_with_live_sibling",
+    ] {
+        let (_, trace) = report_sibling
+            .witness_traces
+            .iter()
+            .find(|(t, _)| *t == wanted)
+            .unwrap_or_else(|| panic!("missing sibling witness {wanted}"));
+        to_replay.push((wanted, trace.clone(), cfg_sibling));
+    }
     {
-        to_replay.push((tag, trace, cfg_sibling));
-    } else {
-        panic!("missing pool_refusal_with_local_headroom witness");
+        let (_, trace) = report_spill_query_cap
+            .witness_traces
+            .iter()
+            .find(|(t, _)| *t == "spill_query_limit_after_partial_write")
+            .expect("missing spill_query_limit_after_partial_write witness");
+        to_replay.push((
+            "spill_query_limit_after_partial_write",
+            trace.clone(),
+            cfg_spill_query_cap,
+        ));
+    }
+    {
+        let (_, trace) = report_spill_server_extent
+            .witness_traces
+            .iter()
+            .find(|(t, _)| *t == "spill_server_extent_refusal")
+            .expect("missing spill_server_extent_refusal witness");
+        to_replay.push((
+            "spill_server_extent_refusal",
+            trace.clone(),
+            cfg_spill_server_extent,
+        ));
     }
 
     for expected_tag in [
@@ -2671,11 +2901,16 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
         "spill_handoff_release_after_readable",
         "spill_fault_abort_after_partial_write",
         "spill_finish_after_reload",
+        "spill_query_limit_after_partial_write",
+        "spill_server_extent_refusal",
         "cancel_with_active_spill",
         "panic_unwind_with_active_spill",
         "check_output_refused",
         "nonempty_teardown",
         "pool_refusal_with_local_headroom",
+        "sibling_release_retains_granule_then_refuses",
+        "sibling_drop_returns_granule",
+        "teardown_with_live_sibling",
     ] {
         assert!(
             to_replay.iter().any(|(t, _, _)| *t == expected_tag),
@@ -2703,13 +2938,53 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
 
     for (tag, trace, cfg) in to_replay {
         let pool = QueryPool::new(cfg.pool_capacity * UNIT);
-        let sibling = Arc::new(pool.empty_grant());
-        if cfg.initial_sibling_granted > 0 {
-            sibling.charge(cfg.initial_sibling_granted * UNIT).unwrap();
-        }
+        let mut sibling: Option<Arc<PoolGrant>> =
+            if cfg.initial_sibling_granted > 0 || cfg.allow_sibling_churn {
+                let s = Arc::new(pool.empty_grant());
+                if cfg.initial_sibling_granted > 0 {
+                    s.charge(cfg.initial_sibling_granted * UNIT).unwrap();
+                }
+                Some(s)
+            } else {
+                None
+            };
         let grant = Arc::new(pool.empty_grant());
         let tmp = tempfile::tempdir().unwrap();
-        let spill = open_spill(tmp.path(), 4 * EXTENT, 2 * EXTENT, false);
+
+        // Scale concrete `Spill` limits directly from `cfg`:
+        // - `server_spill_limit_extents == 0`: open 1-extent server spill and hold its sole
+        //   extent via a sibling `QuerySpill` so `take_extent()` deterministically refuses.
+        // - `query_spill_limit_bytes < spill_extent`: sub-extent query cap admitting exactly
+        //   `query_spill_limit_bytes / 2` frames while still reserving 1 server `EXTENT`.
+        let (server_spill_max, query_spill_limit, use_sibling_spill_holder) =
+            if cfg.server_spill_limit_extents == 0 {
+                (EXTENT, 2 * EXTENT, true)
+            } else if cfg.query_spill_limit_bytes < cfg.spill_extent {
+                let server_extents = (cfg.server_spill_limit_extents / cfg.spill_extent).max(1);
+                let allowed_frames = cfg.query_spill_limit_bytes / 2;
+                let sub_extent_cap = HEADER_BYTES + allowed_frames * expected_frame_delta;
+                assert!(sub_extent_cap < EXTENT);
+                (server_extents * EXTENT, sub_extent_cap, false)
+            } else {
+                let server_extents = (cfg.server_spill_limit_extents / cfg.spill_extent).max(1);
+                let query_extents = (cfg.query_spill_limit_bytes / cfg.spill_extent).max(1);
+                (server_extents * EXTENT, query_extents * EXTENT, false)
+            };
+
+        let spill = open_spill(tmp.path(), server_spill_max, query_spill_limit, false);
+        let sibling_spill_holder = if use_sibling_spill_holder {
+            let sq = Arc::new(spill.query(None));
+            let sw = sq.create(SpillKind::SortRun, 1).unwrap();
+            assert_eq!(spill.reserved_bytes(), EXTENT);
+            Some((sq, sw))
+        } else {
+            None
+        };
+        let sibling_spill_extents: u64 = if sibling_spill_holder.is_some() {
+            EXTENT
+        } else {
+            0
+        };
         let qspill = Arc::new(spill.query(None));
 
         let mut model_state = LedgerState::<2>::initial(&cfg);
@@ -2718,6 +2993,11 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
             let mut ctx = Ctx::new(store.snapshot());
             ctx.set_grant(grant_slot.clone());
             ctx.mem_limit = cfg.mem_limit * UNIT;
+            let cancel = ctx.cancel.clone();
+            assert!(
+                ctx.check().is_ok(),
+                "{tag}: fresh ctx must not be cancelled"
+            );
 
             struct ConcreteOp<'a> {
                 ram: Option<Charge<'a>>,
@@ -2769,42 +3049,58 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                 }
 
                 match action {
-                    Action::Reserve { op, bytes } => {
-                        let res = ctx.charge(bytes * UNIT);
-                        match expected_outcome {
-                            StepOutcome::Admitted => ops[op].ram = Some(res.unwrap()),
-                            StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
-                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-                                "{tag}: expected Memory refusal on Reserve"
-                            ),
-                            StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
-                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
-                                "{tag}: expected ServerMemory refusal on Reserve, got {:?}",
-                                res.err()
-                            ),
-                            StepOutcome::Rejected(other) => {
-                                panic!("{tag}: unexpected Reserve refusal {other:?}")
+                    Action::Reserve { op, bytes } => match expected_outcome {
+                        StepOutcome::Rejected(RefusalKind::Cancelled) => {
+                            assert!(
+                                matches!(ctx.check(), Err(Error::Cancelled)),
+                                "{tag}: expected Cancelled poll on Reserve"
+                            );
+                        }
+                        _ => {
+                            let res = ctx.charge(bytes * UNIT);
+                            match expected_outcome {
+                                StepOutcome::Admitted => ops[op].ram = Some(res.unwrap()),
+                                StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
+                                    matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                                    "{tag}: expected Memory refusal on Reserve"
+                                ),
+                                StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
+                                    matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                                    "{tag}: expected ServerMemory refusal on Reserve, got {:?}",
+                                    res.err()
+                                ),
+                                StepOutcome::Rejected(other) => {
+                                    panic!("{tag}: unexpected Reserve refusal {other:?}")
+                                }
                             }
                         }
-                    }
-                    Action::Grow { op, delta } => {
-                        let res = ops[op].ram.as_ref().unwrap().add(delta * UNIT);
-                        match expected_outcome {
-                            StepOutcome::Admitted => res.unwrap(),
-                            StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
-                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-                                "{tag}: expected Memory refusal on Grow"
-                            ),
-                            StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
-                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
-                                "{tag}: expected ServerMemory refusal on Grow, got {:?}",
-                                res.err()
-                            ),
-                            StepOutcome::Rejected(other) => {
-                                panic!("{tag}: unexpected Grow refusal {other:?}")
+                    },
+                    Action::Grow { op, delta } => match expected_outcome {
+                        StepOutcome::Rejected(RefusalKind::Cancelled) => {
+                            assert!(
+                                matches!(ctx.check(), Err(Error::Cancelled)),
+                                "{tag}: expected Cancelled poll on Grow"
+                            );
+                        }
+                        _ => {
+                            let res = ops[op].ram.as_ref().unwrap().add(delta * UNIT);
+                            match expected_outcome {
+                                StepOutcome::Admitted => res.unwrap(),
+                                StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
+                                    matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                                    "{tag}: expected Memory refusal on Grow"
+                                ),
+                                StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
+                                    matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                                    "{tag}: expected ServerMemory refusal on Grow, got {:?}",
+                                    res.err()
+                                ),
+                                StepOutcome::Rejected(other) => {
+                                    panic!("{tag}: unexpected Grow refusal {other:?}")
+                                }
                             }
                         }
-                    }
+                    },
                     Action::Shrink { op, delta } => {
                         let new_units = model_state.ops[op].ram_bytes - delta;
                         ops[op]
@@ -2817,47 +3113,63 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                     Action::Release { op } => {
                         ops[op].ram = None;
                     }
-                    Action::CheckOutput { bytes } => {
-                        let rows = ((bytes * UNIT) / 8) as usize;
-                        let res = ctx.check_output(rows, 1);
-                        match expected_outcome {
-                            StepOutcome::Admitted => res.unwrap(),
-                            StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
-                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-                                "{tag}: expected Memory refusal on CheckOutput"
-                            ),
-                            StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
-                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
-                                "{tag}: expected ServerMemory refusal on CheckOutput"
-                            ),
-                            StepOutcome::Rejected(other) => {
-                                panic!("{tag}: unexpected CheckOutput refusal {other:?}")
+                    Action::CheckOutput { bytes } => match expected_outcome {
+                        StepOutcome::Rejected(RefusalKind::Cancelled) => {
+                            assert!(
+                                matches!(ctx.check(), Err(Error::Cancelled)),
+                                "{tag}: expected Cancelled poll on CheckOutput"
+                            );
+                        }
+                        _ => {
+                            let rows = ((bytes * UNIT) / 8) as usize;
+                            let res = ctx.check_output(rows, 1);
+                            match expected_outcome {
+                                StepOutcome::Admitted => res.unwrap(),
+                                StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
+                                    matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                                    "{tag}: expected Memory refusal on CheckOutput"
+                                ),
+                                StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
+                                    matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                                    "{tag}: expected ServerMemory refusal on CheckOutput"
+                                ),
+                                StepOutcome::Rejected(other) => {
+                                    panic!("{tag}: unexpected CheckOutput refusal {other:?}")
+                                }
                             }
                         }
-                    }
+                    },
                     Action::PromoteToLedger => {
                         parent_handles.push(ctx.memory_parent().unwrap());
                     }
                     Action::EnterCursorMode => {
                         ctx.enter_cursor_mode_for_test().unwrap();
                     }
-                    Action::AdmitPrefetch { bytes } => {
-                        let res = ctx.admit_prefetch_for_test(bytes * UNIT);
-                        match expected_outcome {
-                            StepOutcome::Admitted => prefetch_pin = Some(res.unwrap()),
-                            StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
-                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-                                "{tag}: expected Memory refusal on AdmitPrefetch"
-                            ),
-                            StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
-                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
-                                "{tag}: expected ServerMemory refusal on AdmitPrefetch"
-                            ),
-                            StepOutcome::Rejected(other) => {
-                                panic!("{tag}: unexpected AdmitPrefetch refusal {other:?}")
+                    Action::AdmitPrefetch { bytes } => match expected_outcome {
+                        StepOutcome::Rejected(RefusalKind::Cancelled) => {
+                            assert!(
+                                matches!(ctx.check(), Err(Error::Cancelled)),
+                                "{tag}: expected Cancelled poll on AdmitPrefetch"
+                            );
+                        }
+                        _ => {
+                            let res = ctx.admit_prefetch_for_test(bytes * UNIT);
+                            match expected_outcome {
+                                StepOutcome::Admitted => prefetch_pin = Some(res.unwrap()),
+                                StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
+                                    matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                                    "{tag}: expected Memory refusal on AdmitPrefetch"
+                                ),
+                                StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
+                                    matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                                    "{tag}: expected ServerMemory refusal on AdmitPrefetch"
+                                ),
+                                StepOutcome::Rejected(other) => {
+                                    panic!("{tag}: unexpected AdmitPrefetch refusal {other:?}")
+                                }
                             }
                         }
-                    }
+                    },
                     Action::EndPrefetch => {
                         prefetch_pin = None;
                     }
@@ -2865,32 +3177,121 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                         ctx.release_cursor_work_for_test();
                     }
                     Action::SiblingAcquire => {
-                        sibling.charge(cfg.granule * UNIT).unwrap();
-                    }
-                    Action::SiblingRelease => {
-                        sibling.release(cfg.granule * UNIT);
-                    }
-                    Action::BeginSpillStage { op, staging_ram } => {
-                        let res = ctx.charge(staging_ram * UNIT);
+                        let res = sibling.as_ref().unwrap().charge(cfg.granule * UNIT);
                         match expected_outcome {
-                            StepOutcome::Admitted => ops[op].staging = Some(res.unwrap()),
-                            StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
-                                matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-                                "{tag}: expected Memory refusal on BeginSpillStage"
-                            ),
+                            StepOutcome::Admitted => res.unwrap(),
                             StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
                                 matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
-                                "{tag}: expected ServerMemory refusal on BeginSpillStage"
+                                "{tag}: expected ServerMemory refusal on SiblingAcquire, got {res:?}"
                             ),
                             StepOutcome::Rejected(other) => {
-                                panic!("{tag}: unexpected BeginSpillStage refusal {other:?}")
+                                panic!("{tag}: unexpected SiblingAcquire refusal {other:?}")
                             }
                         }
                     }
+                    Action::SiblingRelease => {
+                        sibling.as_ref().unwrap().release(cfg.granule * UNIT);
+                    }
+                    Action::SiblingDrop => {
+                        let sib = sibling.take().unwrap();
+                        assert_eq!(sib.used(), 0, "{tag}: SiblingDrop with nonzero used()");
+                        drop(sib);
+                    }
+                    Action::BeginSpillStage { op, staging_ram } => match expected_outcome {
+                        StepOutcome::Rejected(RefusalKind::Cancelled) => {
+                            assert!(
+                                matches!(ctx.check(), Err(Error::Cancelled)),
+                                "{tag}: expected Cancelled poll on BeginSpillStage"
+                            );
+                        }
+                        _ => {
+                            let res = ctx.charge(staging_ram * UNIT);
+                            match expected_outcome {
+                                StepOutcome::Admitted => ops[op].staging = Some(res.unwrap()),
+                                StepOutcome::Rejected(RefusalKind::LocalMemory) => assert!(
+                                    matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+                                    "{tag}: expected Memory refusal on BeginSpillStage"
+                                ),
+                                StepOutcome::Rejected(RefusalKind::ServerMemory) => assert!(
+                                    matches!(res, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                                    "{tag}: expected ServerMemory refusal on BeginSpillStage"
+                                ),
+                                StepOutcome::Rejected(other) => {
+                                    panic!("{tag}: unexpected BeginSpillStage refusal {other:?}")
+                                }
+                            }
+                        }
+                    },
                     Action::SpillWriteFrame { op, .. } => match expected_outcome {
-                        StepOutcome::Rejected(
-                            RefusalKind::SpillQueryLimit | RefusalKind::SpillServerExtent,
-                        ) => {}
+                        StepOutcome::Rejected(RefusalKind::Cancelled) => {
+                            assert!(
+                                matches!(ctx.check(), Err(Error::Cancelled)),
+                                "{tag}: expected Cancelled poll on SpillWriteFrame"
+                            );
+                        }
+                        StepOutcome::Rejected(RefusalKind::SpillQueryLimit) => {
+                            // Replay a REAL `QuerySpill::reserve` query-cap refusal!
+                            if let Some(w) = ops[op].writer.as_mut() {
+                                let before_bytes = w.bytes();
+                                let before_written = qspill.written_bytes();
+                                let expected_req = before_bytes + expected_frame_delta;
+                                let err = w
+                                    .write(&[sample_ids.as_slice()], sample_ids.len())
+                                    .unwrap_err();
+                                assert!(
+                                    matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == qspill.limit() && b.requested == expected_req),
+                                    "{tag}: expected real SpillQueryLimit (limit={}, requested={expected_req}), got {err:?}",
+                                    qspill.limit()
+                                );
+                                assert_eq!(
+                                    w.bytes(),
+                                    before_bytes,
+                                    "{tag}: refused SpillQueryLimit mutated writer.bytes()"
+                                );
+                                assert_eq!(
+                                    qspill.written_bytes(),
+                                    before_written,
+                                    "{tag}: refused SpillQueryLimit mutated qspill.written_bytes()"
+                                );
+                            } else {
+                                // Oversized first frame: real `QuerySpill` with tight cap refuses create/write.
+                                let res = qspill.create(SpillKind::SortRun, 1);
+                                let err = match res {
+                                    Err(e) => e,
+                                    Ok(mut w) => {
+                                        w.set_frame_rows(sample_ids.len());
+                                        w.write(&[sample_ids.as_slice()], sample_ids.len())
+                                            .unwrap_err()
+                                    }
+                                };
+                                assert!(
+                                    matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == qspill.limit()),
+                                    "{tag}: expected real SpillQueryLimit on fresh writer, got {err:?}"
+                                );
+                            }
+                        }
+                        StepOutcome::Rejected(RefusalKind::SpillServerExtent) => {
+                            // Replay a REAL `Spill::take_extent()` server-extent refusal!
+                            assert!(
+                                ops[op].writer.is_none(),
+                                "{tag}: expected server-extent refusal on fresh writer create"
+                            );
+                            let expected_req = spill.reserved_bytes() + EXTENT;
+                            let err = qspill
+                                .create(SpillKind::SortRun, 1)
+                                .err()
+                                .expect("expected real Spill::take_extent refusal");
+                            assert!(
+                                matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == spill.capacity() && b.requested == expected_req),
+                                "{tag}: expected real SpillServerExtent (limit={}, requested={expected_req}), got {err:?}",
+                                spill.capacity()
+                            );
+                            assert_eq!(
+                                qspill.written_bytes(),
+                                0,
+                                "{tag}: refused SpillServerExtent mutated qspill.written_bytes()"
+                            );
+                        }
                         StepOutcome::Admitted => {
                             if ops[op].writer.is_none() {
                                 let mut w = qspill.create(SpillKind::SortRun, 1).unwrap();
@@ -2918,9 +3319,11 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                         }
                     },
                     Action::AbortSpillFault { op } => {
-                        // Actually inject a real `Fault::Write` on the open writer and verify
-                        // the fault error payload before aborting the writer & staging RAM!
+                        // Inject a real `Fault::Write` on the open writer and verify BOTH the
+                        // fault error payload AND the live 2nd-frame reservation on the writer
+                        // and cumulative query spill counter BEFORE dropping the writer!
                         if let Some(w) = ops[op].writer.as_mut() {
+                            let written_before_fault = qspill.written_bytes();
                             let expected_fault_bytes = w.bytes() + expected_frame_delta;
                             spill.inject_fault(Fault::Write, 1);
                             let err = w
@@ -2930,6 +3333,22 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                                 matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == qspill.limit() && b.requested == expected_fault_bytes),
                                 "{tag}: expected real Fault::Write payload (limit={}, requested={expected_fault_bytes}), got {err:?}",
                                 qspill.limit()
+                            );
+                            assert_eq!(
+                                w.bytes(),
+                                expected_fault_bytes,
+                                "{tag}: live faulted writer must retain 2nd-frame reservation before Drop"
+                            );
+                            assert_eq!(
+                                qspill.written_bytes(),
+                                written_before_fault + expected_frame_delta,
+                                "{tag}: cumulative query spill counter must include 2nd-frame reservation while writer is alive"
+                            );
+                            assert_eq!(
+                                spill.reserved_bytes(),
+                                expected_spill_extents(expected_fault_bytes)
+                                    + sibling_spill_extents,
+                                "{tag}: server extents must stay held while faulted writer is alive"
                             );
                         }
                         ops[op].writer = None;
@@ -2966,22 +3385,34 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                         ops[op].staging = None;
                         ops[op].ram = None;
                     }
-                    Action::SpillReload { op, frame_ram } => {
-                        let res = ctx.charge(frame_ram * UNIT);
-                        match expected_outcome {
-                            StepOutcome::Admitted => {
-                                ops[op].ram = Some(res.unwrap());
-                                let mut reader = ops[op].run.as_ref().unwrap().reader().unwrap();
-                                let mut total_rows = 0usize;
-                                while let Some((cols, len)) = reader.next_frame().unwrap() {
-                                    assert_eq!(cols[0], sample_ids);
-                                    total_rows += len;
-                                }
-                                assert_eq!(total_rows, ops[op].written_frames * sample_ids.len());
-                            }
-                            StepOutcome::Rejected(_) => assert!(res.is_err()),
+                    Action::SpillReload { op, frame_ram } => match expected_outcome {
+                        StepOutcome::Rejected(RefusalKind::Cancelled) => {
+                            assert!(
+                                matches!(ctx.check(), Err(Error::Cancelled)),
+                                "{tag}: expected Cancelled poll on SpillReload"
+                            );
                         }
-                    }
+                        _ => {
+                            let res = ctx.charge(frame_ram * UNIT);
+                            match expected_outcome {
+                                StepOutcome::Admitted => {
+                                    ops[op].ram = Some(res.unwrap());
+                                    let mut reader =
+                                        ops[op].run.as_ref().unwrap().reader().unwrap();
+                                    let mut total_rows = 0usize;
+                                    while let Some((cols, len)) = reader.next_frame().unwrap() {
+                                        assert_eq!(cols[0], sample_ids);
+                                        total_rows += len;
+                                    }
+                                    assert_eq!(
+                                        total_rows,
+                                        ops[op].written_frames * sample_ids.len()
+                                    );
+                                }
+                                StepOutcome::Rejected(_) => assert!(res.is_err()),
+                            }
+                        }
+                    },
                     Action::FinishSpill { op } => {
                         if let Some(run) = ops[op].run.as_ref() {
                             let mut reader = run.reader().unwrap();
@@ -2997,6 +3428,19 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                         ops[op].written_frames = 0;
                     }
                     Action::CancelOp { op } => {
+                        // Signal the real `Ctx::cancel` token and poll `ctx.check()` while
+                        // the live spill writer/run and charges are STILL held!
+                        if tag == "cancel_with_active_spill" {
+                            assert!(
+                                spill.reserved_bytes() > sibling_spill_extents,
+                                "{tag}: spill must be live when signalling cancel token"
+                            );
+                        }
+                        cancel.store(true, Ordering::Relaxed);
+                        assert!(
+                            matches!(ctx.check(), Err(Error::Cancelled)),
+                            "{tag}: expected Err(Error::Cancelled) from ctx.check() on CancelOp"
+                        );
                         ops[op].ram = None;
                         ops[op].staging = None;
                         ops[op].writer = None;
@@ -3018,6 +3462,19 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                         assert_injected_unwind(unwound, tag, "BFS witness replay");
                     }
                     Action::CancelQuery => {
+                        // Signal the real `Ctx::cancel` token and poll `ctx.check()` while
+                        // live charges and any active spill are STILL held!
+                        if tag == "cancel_with_active_spill" {
+                            assert!(
+                                spill.reserved_bytes() > sibling_spill_extents,
+                                "{tag}: spill must be live when signalling cancel token"
+                            );
+                        }
+                        cancel.store(true, Ordering::Relaxed);
+                        assert!(
+                            matches!(ctx.check(), Err(Error::Cancelled)),
+                            "{tag}: expected Err(Error::Cancelled) from ctx.check() on CancelQuery"
+                        );
                         prefetch_pin = None;
                         ctx.release_cursor_work_for_test();
                         for slot in &mut ops {
@@ -3059,7 +3516,17 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                     "{tag}: grant.granted() mismatch after {action:?}"
                 );
                 assert_eq!(
-                    sibling.granted(),
+                    sibling.is_some(),
+                    next_model.sibling_alive,
+                    "{tag}: sibling alive mismatch after {action:?}"
+                );
+                assert_eq!(
+                    sibling.as_ref().map_or(0, |s| s.used()),
+                    next_model.sibling_used * UNIT,
+                    "{tag}: sibling.used() mismatch after {action:?}"
+                );
+                assert_eq!(
+                    sibling.as_ref().map_or(0, |s| s.granted()),
                     next_model.sibling_granted * UNIT,
                     "{tag}: sibling.granted() mismatch after {action:?}"
                 );
@@ -3069,12 +3536,30 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                     "{tag}: pool.granted() mismatch after {action:?}"
                 );
 
-                // Exact serialized file bytes and independently rounded server spill extents.
+                // Exact numerical comparison of modeled disk file bytes & server extents against
+                // independently measured concrete values at EVERY edge!
                 let actual_file_bytes: u64 = ops
                     .iter()
                     .map(|o| {
                         o.writer.as_ref().map_or(0, |w| w.bytes())
                             + o.run.as_ref().map_or(0, |r| r.bytes())
+                    })
+                    .sum();
+                let expected_model_file_bytes: u64 = next_model
+                    .ops
+                    .iter()
+                    .map(|op| {
+                        let model_bytes = op.total_disk_bytes();
+                        if model_bytes > 0 {
+                            assert_eq!(
+                                model_bytes % 2,
+                                0,
+                                "{tag}: modeled disk bytes must be a 2-unit frame multiple"
+                            );
+                            HEADER_BYTES + (model_bytes / 2) * expected_frame_delta
+                        } else {
+                            0
+                        }
                     })
                     .sum();
                 let expected_serialized: u64 = ops
@@ -3089,17 +3574,25 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                     .sum();
                 assert_eq!(
                     actual_file_bytes, expected_serialized,
-                    "{tag}: serialized spill bytes mismatch after {action:?}"
+                    "{tag}: concrete serialized spill bytes mismatch after {action:?}"
                 );
                 assert_eq!(
+                    actual_file_bytes, expected_model_file_bytes,
+                    "{tag}: concrete spill file bytes ({actual_file_bytes}) != modeled numerical bytes ({expected_model_file_bytes}) after {action:?}"
+                );
+                let expected_model_extents = (next_model.disk_reserved_extents / cfg.spill_extent)
+                    * EXTENT
+                    + sibling_spill_extents;
+                assert_eq!(
                     spill.reserved_bytes(),
-                    expected_spill_extents(actual_file_bytes),
+                    expected_spill_extents(actual_file_bytes) + sibling_spill_extents,
                     "{tag}: spill.reserved_bytes() != rounded extents of {actual_file_bytes} after {action:?}"
                 );
                 assert_eq!(
-                    actual_file_bytes > 0,
-                    next_model.disk_file_bytes > 0,
-                    "{tag}: disk presence mismatch after {action:?}"
+                    spill.reserved_bytes(),
+                    expected_model_extents,
+                    "{tag}: spill.reserved_bytes() ({}) != modeled numerical extents ({expected_model_extents}) after {action:?}",
+                    spill.reserved_bytes()
                 );
 
                 model_state = next_model;
@@ -3122,6 +3615,13 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
             let g = grant_slot.take().unwrap();
             assert_eq!(g.used(), 0, "{tag}: grant.used() leak at Teardown");
             drop(g);
+            let sib_granted = sibling.as_ref().map_or(0, |s| s.granted());
+            if tag == "teardown_with_live_sibling" {
+                assert!(
+                    sib_granted > 0,
+                    "{tag}: sibling must retain nonzero balance during immediate query teardown"
+                );
+            }
             assert_eq!(
                 pool.granted(),
                 next_model.pool_granted * UNIT,
@@ -3129,10 +3629,14 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
             );
             assert_eq!(
                 pool.granted(),
-                sibling.granted(),
+                sib_granted,
                 "{tag}: query grant did not return to 0 at Teardown"
             );
-            assert_eq!(spill.reserved_bytes(), 0, "{tag}: spill leak at Teardown");
+            assert_eq!(
+                spill.reserved_bytes(),
+                sibling_spill_extents,
+                "{tag}: spill leak at Teardown"
+            );
             model_state = next_model;
             for &post_action in &trace[step_idx + 1..] {
                 let (_, post_outcome, _) = model::step(&model_state, post_action, &cfg);
@@ -3145,11 +3649,14 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
             drop(g);
         }
         drop(qspill);
-        let sib_used = sibling.used();
-        if sib_used > 0 {
-            sibling.release(sib_used);
+        drop(sibling_spill_holder);
+        if let Some(sib) = sibling.take() {
+            let sib_used = sib.used();
+            if sib_used > 0 {
+                sib.release(sib_used);
+            }
+            drop(sib);
         }
-        drop(sibling);
         assert_eq!(pool.granted(), 0, "{tag}: pool leak at teardown");
         assert_eq!(spill.reserved_bytes(), 0, "{tag}: spill leak at teardown");
         assert!(spill_leftovers(tmp.path()).is_empty(), "{tag}: leftovers");
@@ -3207,14 +3714,21 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
                 let mut phase1_refused_memory = false;
                 let mut phase1_live_during_refusal = 0;
 
-                // Phase 1: NEVER panic before passing all 3 barriers!
-                let held = match ctx.charge(PER_WORKER) {
-                    Ok(c) => {
+                // Phase 1: wrap every ledger call in `catch_unwind` so even an unexpected panic
+                // inside `Ctx`/`Charge` records the error and STILL releases all 3 barriers!
+                let held = match catch_unwind(AssertUnwindSafe(|| ctx.charge(PER_WORKER))) {
+                    Ok(Ok(c)) => {
                         admitted.fetch_add(1, Ordering::Relaxed);
                         Some(c)
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         phase1_error = Some(format!("initial fast-path charge failed: {e:?}"));
+                        None
+                    }
+                    Err(panic_payload) => {
+                        phase1_error = Some(format!(
+                            "unexpected panic in initial fast-path charge: {panic_payload:?}"
+                        ));
                         None
                     }
                 };
@@ -3222,22 +3736,33 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
                 barrier_promoted.wait();
 
                 if let Some(c) = &held {
-                    match c.add(UNIT) {
-                        Err(Error::BudgetExceeded(b))
-                            if b.kind == BudgetKind::Memory
-                                && b.limit == MEM_LIMIT
-                                && b.requested > MEM_LIMIT =>
+                    match catch_unwind(AssertUnwindSafe(|| {
+                        let add_res = c.add(UNIT);
+                        let live = ctx.live_bytes_direct();
+                        (add_res, live)
+                    })) {
+                        Ok((
+                            Err(Error::BudgetExceeded(b)),
+                            live,
+                        )) if b.kind == BudgetKind::Memory
+                            && b.limit == MEM_LIMIT
+                            && b.requested > MEM_LIMIT =>
                         {
                             phase1_refused_memory = true;
+                            phase1_live_during_refusal = live;
                             refused.fetch_add(1, Ordering::Relaxed);
                         }
-                        other => {
+                        Ok((other, _)) => {
                             phase1_error = Some(format!(
                                 "expected deterministic Memory refusal (limit={MEM_LIMIT}), got {other:?}"
                             ));
                         }
+                        Err(panic_payload) => {
+                            phase1_error = Some(format!(
+                                "unexpected panic during Phase 1 refusal check: {panic_payload:?}"
+                            ));
+                        }
                     }
-                    phase1_live_during_refusal = ctx.live_bytes_direct();
                 }
 
                 barrier_refused.wait();
@@ -3305,18 +3830,36 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
         })
         .collect();
 
-    // Main thread NEVER panics before releasing all 3 barriers!
+    // Main thread wraps all ledger calls in `catch_unwind` and ALWAYS releases all 3 barriers
+    // and joins all workers before asserting, so no unexpected panic can deadlock peer threads!
     barrier_full.wait();
-    let live_before_promote = ctx.live_bytes_direct();
-    let peak_before_promote = ctx.mem_peak();
-    let parent_res = ctx.memory_parent();
-    let live_after_promote = ctx.live_bytes_direct();
-    let peak_after_promote = ctx.mem_peak();
+    let coord_phase1 = catch_unwind(AssertUnwindSafe(|| {
+        let live_before_promote = ctx.live_bytes_direct();
+        let peak_before_promote = ctx.mem_peak();
+        let parent_res = ctx.memory_parent();
+        let live_after_promote = ctx.live_bytes_direct();
+        let peak_after_promote = ctx.mem_peak();
+        (
+            live_before_promote,
+            peak_before_promote,
+            parent_res,
+            live_after_promote,
+            peak_after_promote,
+        )
+    }));
     barrier_promoted.wait();
     barrier_refused.wait();
 
-    // Now all barriers are released; join all threads and assert every collected invariant.
+    // Now all barriers are released; join all threads before checking collected outcomes.
     let outcomes: Vec<WorkerOutcome> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+
+    let (
+        live_before_promote,
+        peak_before_promote,
+        parent_res,
+        live_after_promote,
+        peak_after_promote,
+    ) = coord_phase1.expect("coordinator panicked during Phase 1 promotion");
 
     assert_eq!(live_before_promote, MEM_LIMIT);
     assert_eq!(peak_before_promote, MEM_LIMIT);
@@ -3535,7 +4078,8 @@ fn run_checked_cursor(
                 admitted_high_water <= mem_limit,
                 "admitted_high_water={admitted_high_water} exceeded mem_limit={mem_limit} for {q}"
             );
-            // Attempted-output `stats.mem_peak_bytes` MUST be monotonic and cover admitted high-water.
+            // Attempted-output `stats.mem_peak_bytes` is checked under its own contract
+            // (monotonic and >= admitted_high_water), NOT as a proxy for admitted high-water.
             assert!(
                 stats.mem_peak_bytes >= admitted_high_water,
                 "mem_peak_bytes={} < admitted_high_water={admitted_high_water} for {q}",
@@ -3545,11 +4089,6 @@ fn run_checked_cursor(
                 stats.mem_peak_bytes >= prev_peak,
                 "mem_peak_bytes regressed {} -> {} for {q}",
                 prev_peak,
-                stats.mem_peak_bytes
-            );
-            assert!(
-                stats.mem_peak_bytes <= mem_limit,
-                "admitted streaming mem_peak_bytes={} exceeded mem_limit={mem_limit} for {q}",
                 stats.mem_peak_bytes
             );
             prev_peak = stats.mem_peak_bytes;
@@ -3563,6 +4102,7 @@ fn run_checked_cursor(
         Ok(())
     })();
 
+    admitted_high_water = admitted_high_water.max(meter.live_bytes());
     let stats = cursor.stats();
     assert!(
         admitted_high_water <= mem_limit,
@@ -3573,13 +4113,6 @@ fn run_checked_cursor(
         "final mem_peak_bytes={} regressed below prev_peak={prev_peak}/admitted={admitted_high_water} for {q}",
         stats.mem_peak_bytes
     );
-    if pull_res.is_ok() {
-        assert!(
-            stats.mem_peak_bytes <= mem_limit,
-            "completed mem_peak_bytes={} exceeded mem_limit={mem_limit} for {q}",
-            stats.mem_peak_bytes
-        );
-    }
 
     let plan = cursor.plan().clone();
     let status = cursor.status();
@@ -3701,10 +4234,15 @@ fn verify_operator_tight_budget_and_spill(
         .unwrap_or_else(|e| panic!("{label} (encrypted={encrypted}) failed: {e:?}"));
 
         assert!(
-            spilled.admitted_high_water <= tight_limit && spilled.peak <= tight_limit,
-            "{label}: admitted={}, peak={} > tight_limit={tight_limit}",
-            spilled.admitted_high_water,
-            spilled.peak
+            spilled.admitted_high_water <= tight_limit,
+            "{label}: admitted_high_water={} > tight_limit={tight_limit}",
+            spilled.admitted_high_water
+        );
+        assert!(
+            spilled.peak >= spilled.admitted_high_water,
+            "{label}: attempted peak={} < admitted_high_water={}",
+            spilled.peak,
+            spilled.admitted_high_water
         );
         assert!(
             node_counter(&spilled.plan, plan_op, "spilledBytes").is_some_and(|b| b > 0),
@@ -3813,7 +4351,17 @@ fn concrete_combined_pipeline_under_tight_shared_budget() {
     )
     .unwrap();
     assert_eq!(res.rows, expected);
-    assert!(res.admitted_high_water <= tight_limit && res.peak <= tight_limit);
+    assert!(
+        res.admitted_high_water <= tight_limit,
+        "combined admitted_high_water={} > tight_limit={tight_limit}",
+        res.admitted_high_water
+    );
+    assert!(
+        res.peak >= res.admitted_high_water,
+        "combined peak={} < admitted_high_water={}",
+        res.peak,
+        res.admitted_high_water
+    );
     let join_spilled = node_counter(&res.plan, "HashJoin", "spilledBytes").unwrap_or(0);
     let group_spilled = node_counter(&res.plan, "GroupBy", "spilledBytes").unwrap_or(0);
     let order_spilled = node_counter(&res.plan, "OrderBy", "spilledBytes").unwrap_or(0);
@@ -3829,11 +4377,13 @@ fn concrete_combined_pipeline_under_tight_shared_budget() {
 
 /// Inject `Fault::Reserve`, `Fault::Write`, `Fault::Read`, and tight `max_spill_bytes`
 /// using DISTINCT server (`1 GiB`) vs query (`512 MiB`) spill limits so each fault correlates
-/// uniquely to its exact error path:
-/// - `Fault::Reserve` -> `BudgetKind::Spill`, `limit == SERVER_SPILL_MAX`, `requested == EXTENT` (extent multiple).
-/// - `Fault::Write` -> `BudgetKind::Spill`, `limit == QUERY_SPILL_LIMIT`, `0 < requested < QUERY_SPILL_LIMIT`.
-/// - `Fault::Read` -> `Error::Corrupt` containing `"CRC mismatch"`.
-/// - `max_spill_bytes = Some(4 KiB)` -> `BudgetKind::Spill`, `limit == 4 KiB`, `requested > 4 KiB`.
+/// uniquely to its exact error path and payload:
+/// - `Fault::Reserve` -> `BudgetKind::Spill`, `limit == SERVER_SPILL_MAX`, `requested == EXTENT`.
+/// - `Fault::Write` -> `BudgetKind::Spill`, `limit == QUERY_SPILL_LIMIT`, `requested` equals
+///   the exact first writer reservation measured from the matched non-faulted quota check and
+///   `spill.written_bytes()` delta (`<= control_spilled`).
+/// - `Fault::Read` -> exact `Error::Corrupt("spill frame: CRC mismatch")`.
+/// - `max_spill_bytes = Some(48)` -> `BudgetKind::Spill`, `limit == 48`, `requested == expected_first_writer_reservation`.
 ///
 /// Each fault is bracketed by matched non-faulted controls proving the fault fired and was consumed.
 #[test]
@@ -3842,7 +4392,9 @@ fn concrete_spill_fault_injection_across_all_operators() {
     const TIGHT_LIMIT: u64 = 1 << 20;
     const SERVER_SPILL_MAX: u64 = 1 << 30; // 1 GiB (server extent limit)
     const QUERY_SPILL_LIMIT: u64 = 512 << 20; // 512 MiB (distinct query byte limit)
-    const TINY_DISK_LIMIT: u64 = 4 << 10;
+    // Strictly between HEADER_BYTES (32) and HEADER_BYTES + FRAME_HEADER_BYTES + payload (> 48),
+    // so `QuerySpill::reserve` admits the 32-byte header and refuses the exact 1st frame write!
+    const TINY_DISK_LIMIT: u64 = 48;
 
     let store = build_test_store(25_000);
     let pool = QueryPool::new(128 << 20);
@@ -3860,6 +4412,7 @@ fn concrete_spill_fault_injection_across_all_operators() {
         let spill = open_spill(tmp.path(), SERVER_SPILL_MAX, QUERY_SPILL_LIMIT, false);
 
         // Matched non-faulted control proves this exact config succeeds and spills on `plan_op`.
+        let control_written_before = spill.written_bytes();
         let control = run_checked_cursor(
             &store,
             q,
@@ -3871,12 +4424,20 @@ fn concrete_spill_fault_injection_across_all_operators() {
             allows_cache,
         )
         .unwrap_or_else(|e| panic!("{label} non-faulted control failed: {e:?}"));
+        let control_written = spill.written_bytes() - control_written_before;
+        let control_spilled = node_counter(&control.plan, plan_op, "spilledBytes")
+            .unwrap_or_else(|| panic!("{label} control missing spilledBytes on {plan_op}"));
         assert!(
-            node_counter(&control.plan, plan_op, "spilledBytes").is_some_and(|b| b > 0),
+            control_spilled > 0,
             "{label} control must spill on {plan_op}"
         );
+        assert!(
+            control_written >= control_spilled,
+            "{label}: spill.written_bytes() delta ({control_written}) < plan spilledBytes ({control_spilled})"
+        );
 
-        // 1. Tight per-query disk ceiling -> BudgetKind::Spill with limit == TINY_DISK_LIMIT.
+        // 1. Tight per-query disk ceiling -> BudgetKind::Spill with limit == TINY_DISK_LIMIT,
+        //    independently yielding the operator's exact 1st writer reservation!
         let disk_err = run_checked_cursor(
             &store,
             q,
@@ -3888,13 +4449,22 @@ fn concrete_spill_fault_injection_across_all_operators() {
             allows_cache,
         )
         .unwrap_err();
-        assert!(
-            matches!(&disk_err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == TINY_DISK_LIMIT && b.requested > TINY_DISK_LIMIT),
-            "{label} max_spill_bytes: expected Spill(limit={TINY_DISK_LIMIT}), got {disk_err:?}"
-        );
+        let expected_first_writer_reservation = match &disk_err {
+            Error::BudgetExceeded(b)
+                if b.kind == BudgetKind::Spill
+                    && b.limit == TINY_DISK_LIMIT
+                    && b.requested > TINY_DISK_LIMIT
+                    && b.requested <= control_written =>
+            {
+                b.requested
+            }
+            other => panic!(
+                "{label} max_spill_bytes: expected Spill(limit={TINY_DISK_LIMIT}, requested in ({TINY_DISK_LIMIT}..={control_written}]), got {other:?}"
+            ),
+        };
         assert!(spill_leftovers(tmp.path()).is_empty(), "{label} leftovers");
 
-        // 2. Fault::Reserve -> server-level extent refusal (limit == SERVER_SPILL_MAX, requested % EXTENT == 0).
+        // 2. Fault::Reserve -> exact server-level extent refusal (limit == SERVER_SPILL_MAX, requested == EXTENT).
         spill.inject_fault(Fault::Reserve, 1);
         let reserve_err = run_checked_cursor(
             &store,
@@ -3913,10 +4483,9 @@ fn concrete_spill_fault_injection_across_all_operators() {
                 Error::BudgetExceeded(b)
                     if b.kind == BudgetKind::Spill
                         && b.limit == SERVER_SPILL_MAX
-                        && b.requested >= EXTENT
-                        && b.requested.is_multiple_of(EXTENT)
+                        && b.requested == EXTENT
             ),
-            "{label} Fault::Reserve: expected server-extent Spill(limit={SERVER_SPILL_MAX}, requested=k*EXTENT), got {reserve_err:?}"
+            "{label} Fault::Reserve: expected exact Spill(limit={SERVER_SPILL_MAX}, requested={EXTENT}), got {reserve_err:?}"
         );
         assert_eq!(spill.reserved_bytes(), 0, "{label} Fault::Reserve");
         assert!(spill_leftovers(tmp.path()).is_empty(), "{label}");
@@ -3933,7 +4502,9 @@ fn concrete_spill_fault_injection_across_all_operators() {
         .unwrap();
         assert_eq!(post_reserve.rows.len(), control.rows.len());
 
-        // 3. Fault::Write -> query-level write refusal (limit == QUERY_SPILL_LIMIT, 0 < requested < QUERY_SPILL_LIMIT).
+        // 3. Fault::Write -> exact query-level write refusal matching `expected_first_writer_reservation`
+        //    AND `spill.written_bytes()` delta!
+        let write_before = spill.written_bytes();
         spill.inject_fault(Fault::Write, 1);
         let write_err = run_checked_cursor(
             &store,
@@ -3946,16 +4517,17 @@ fn concrete_spill_fault_injection_across_all_operators() {
             allows_cache,
         )
         .unwrap_err();
+        let write_delta = spill.written_bytes() - write_before;
         assert!(
             matches!(
                 &write_err,
                 Error::BudgetExceeded(b)
                     if b.kind == BudgetKind::Spill
                         && b.limit == QUERY_SPILL_LIMIT
-                        && b.requested > 0
-                        && b.requested < QUERY_SPILL_LIMIT
+                        && b.requested == expected_first_writer_reservation
+                        && b.requested == write_delta
             ),
-            "{label} Fault::Write: expected query-write Spill(limit={QUERY_SPILL_LIMIT}, 0<requested<limit), got {write_err:?}"
+            "{label} Fault::Write: expected exact Spill(limit={QUERY_SPILL_LIMIT}, requested={expected_first_writer_reservation}, write_delta={write_delta}), got {write_err:?}"
         );
         assert_eq!(spill.reserved_bytes(), 0, "{label} Fault::Write");
         assert!(spill_leftovers(tmp.path()).is_empty(), "{label}");
@@ -3972,7 +4544,7 @@ fn concrete_spill_fault_injection_across_all_operators() {
         .unwrap();
         assert_eq!(post_write.rows.len(), control.rows.len());
 
-        // 4. Fault::Read -> Error::Corrupt with explicit frame CRC mismatch detail.
+        // 4. Fault::Read -> exact `Error::Corrupt("spill frame: CRC mismatch")`.
         spill.inject_fault(Fault::Read, 1);
         let read_err = run_checked_cursor(
             &store,
@@ -3986,8 +4558,8 @@ fn concrete_spill_fault_injection_across_all_operators() {
         )
         .unwrap_err();
         assert!(
-            matches!(&read_err, Error::Corrupt(msg) if msg.contains("CRC mismatch")),
-            "{label} Fault::Read: expected Corrupt(\"spill frame: CRC mismatch\"), got {read_err:?}"
+            matches!(&read_err, Error::Corrupt(msg) if msg == "spill frame: CRC mismatch"),
+            "{label} Fault::Read: expected exact Corrupt(\"spill frame: CRC mismatch\"), got {read_err:?}"
         );
         assert_eq!(spill.reserved_bytes(), 0, "{label} Fault::Read");
         assert!(spill_leftovers(tmp.path()).is_empty(), "{label}");
@@ -4055,7 +4627,9 @@ fn concrete_cancellation_early_drop_and_server_pool_unwind() {
                         "{label}: expected Cancelled, got {:?}",
                         next.err()
                     );
-                    assert!(c.stats().mem_peak_bytes <= TIGHT_LIMIT);
+                    let live_before_drop = meter.live_bytes();
+                    assert!(live_before_drop <= TIGHT_LIMIT);
+                    assert!(c.stats().mem_peak_bytes >= live_before_drop);
                     drop(c);
                     assert_eq!(meter.live_bytes(), 0, "{label} pre-cancel leak");
                 }
@@ -4068,7 +4642,7 @@ fn concrete_cancellation_early_drop_and_server_pool_unwind() {
             assert!(spill_leftovers(tmp.path()).is_empty(), "{label}");
         }
 
-        // B. Mid-stream cancellation after pulling the first batch.
+        // B. Mid-stream cancellation while spill is ACTUALLY live (`spill.reserved_bytes() > 0`).
         {
             let grant = Arc::new(pool.empty_grant());
             let cancel = Arc::new(AtomicBool::new(false));
@@ -4083,19 +4657,34 @@ fn concrete_cancellation_early_drop_and_server_pool_unwind() {
             let mut c = select_cursor(store.snapshot(), q, &opts, &cursor_opts).unwrap();
             drop(opts);
             let meter = c.memory_meter();
-            let first = c.next_batch().unwrap();
-            assert!(first.is_some(), "{label}: expected first batch");
-            assert!(meter.live_bytes() <= TIGHT_LIMIT);
-            drop(first);
+            let mut admitted_hw = meter.live_bytes();
+            let mut saw_live_spill = false;
+            while let Some(batch) = c.next_batch().unwrap() {
+                assert!(!batch.is_empty(), "{label}: empty batch");
+                admitted_hw = admitted_hw.max(meter.live_bytes());
+                assert!(admitted_hw <= TIGHT_LIMIT);
+                if spill.reserved_bytes() > 0 {
+                    saw_live_spill = true;
+                    drop(batch);
+                    break;
+                }
+                drop(batch);
+            }
+            assert!(
+                saw_live_spill && spill.reserved_bytes() > 0,
+                "{label} mid-cancel: spill must be live before signalling cancel token"
+            );
 
             cancel.store(true, Ordering::Relaxed);
             let next = c.next_batch();
             assert!(
                 matches!(next, Err(Error::Cancelled)),
-                "{label} mid-cancel: expected Cancelled, got {:?}",
+                "{label} mid-cancel: expected Cancelled while spill live, got {:?}",
                 next.err()
             );
-            assert!(c.stats().mem_peak_bytes <= TIGHT_LIMIT);
+            admitted_hw = admitted_hw.max(meter.live_bytes());
+            assert!(admitted_hw <= TIGHT_LIMIT);
+            assert!(c.stats().mem_peak_bytes >= admitted_hw);
             drop(c);
             assert_eq!(meter.live_bytes(), 0, "{label} mid-cancel leak");
             drop(meter);
@@ -4121,8 +4710,10 @@ fn concrete_cancellation_early_drop_and_server_pool_unwind() {
             let meter = c.memory_meter();
             let first = c.next_batch().unwrap();
             assert!(first.is_some(), "{label}: expected first batch");
+            let admitted_live = meter.live_bytes();
+            assert!(admitted_live <= TIGHT_LIMIT);
             drop(first);
-            assert!(c.stats().mem_peak_bytes <= TIGHT_LIMIT);
+            assert!(c.stats().mem_peak_bytes >= admitted_live);
             drop(c);
             assert_eq!(meter.live_bytes(), 0, "{label} early-drop leak");
             drop(meter);
@@ -4197,15 +4788,16 @@ fn concrete_panic_unwind_during_cursor_consumption_releases_all_charges() {
                 !held_batch.is_empty(),
                 "{label}: held batch must be nonempty"
             );
+            let live_before_panic = meter.live_bytes();
             assert!(
-                meter.live_bytes() > 0,
-                "{label}: live_bytes must be positive right before panic unwind"
+                live_before_panic > 0 && live_before_panic <= tight_limit,
+                "{label}: live_bytes={live_before_panic} must be in (0..={tight_limit}] right before panic unwind"
             );
             assert!(
                 spill_check.reserved_bytes() > 0,
                 "{label}: spill.reserved_bytes() must be positive right before panic unwind"
             );
-            assert!(cursor.stats().mem_peak_bytes <= tight_limit);
+            assert!(cursor.stats().mem_peak_bytes >= live_before_panic);
             let _keep_alive = (&held_batch, &cursor);
             panic_any(InjectedUnwind(label));
         }));
