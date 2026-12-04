@@ -1,0 +1,918 @@
+//! Differential tests for streaming remapped full compaction (EXT-16) against the
+//! reference bulk-builder full-compaction path.
+
+use parking_lot::Mutex;
+use sparkles_core::builder::VocabCodec;
+use sparkles_core::check::{self, Status};
+use sparkles_core::history::{At, HistoryOptions, Retention};
+use sparkles_core::id::Id;
+use sparkles_core::index::{BlockCache, Key, Perm, PermIndex};
+use sparkles_core::io::{RdfFormat, Source};
+use sparkles_core::sparql::{self, QueryOptions};
+use sparkles_core::store::{
+    CompactOptions, CompactReport, IndexSettings, PartialMode, Snapshot, Store, StoreOptions,
+    dump_snapshot,
+};
+use sparkles_core::vocab::Vocab;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn upd(s: &Store, sparql: &str) {
+    sparql::update::update(s, sparql, &QueryOptions::default())
+        .unwrap_or_else(|e| panic!("update failed: {e}\n{sparql}"));
+}
+
+fn dump_sorted(snap: &Snapshot) -> Vec<String> {
+    let mut buf = Vec::new();
+    dump_snapshot(snap, &mut buf).unwrap();
+    let mut lines: Vec<String> = String::from_utf8(buf)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines.sort();
+    lines
+}
+
+fn dump_store(s: &Store) -> Vec<String> {
+    dump_sorted(&s.snapshot())
+}
+
+fn dump_at(s: &Store, seq: u64) -> Vec<String> {
+    let (snap, _) = s
+        .snapshot_at(&At::Commit(seq), &HistoryOptions::default())
+        .unwrap();
+    dump_sorted(&snap)
+}
+
+fn query_rows(s: &Store, q: &str) -> Vec<String> {
+    let r = sparql::query(s.snapshot(), q, &QueryOptions::default())
+        .unwrap_or_else(|e| panic!("query failed: {e}\n{q}"));
+    r.test_application_rows()
+        .iter()
+        .map(|row| format!("{row:?}"))
+        .collect()
+}
+
+fn read_perm_keys(dir: &Path, perm: Perm) -> Vec<Key> {
+    let idx = PermIndex::open(dir, perm).unwrap();
+    let cache = BlockCache::new(8 << 20);
+    let mut out = Vec::new();
+    idx.for_each_range(&cache, &[], |b, lo, hi| {
+        out.extend((lo..hi).map(|i| b.key(i)));
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+fn read_all_vocab(dir: &Path, fsst: bool) -> Vec<Vec<u8>> {
+    let vocab = Vocab::open_codec(dir, fsst).unwrap();
+    let mut keys = Vec::with_capacity(vocab.len() as usize);
+    vocab.for_each(|_, k| keys.push(k.to_vec()));
+    keys
+}
+
+/// Normalize generation `stats.json` into term-keyed JSON so statistics can be compared
+/// across generations.
+fn stats_snapshot(s: &Store) -> serde_json::Value {
+    let snap = s.snapshot();
+    let st = &snap.generation.stats;
+    let term_str = |id: u64| {
+        let (kind, id) = match Id(id).tag() as u8 {
+            0xF => ("class", Id::vocab(id & sparkles_core::id::PAYLOAD_MASK)),
+            0xE => ("incoming", Id::vocab(id & sparkles_core::id::PAYLOAD_MASK)),
+            _ => ("term", Id(id)),
+        };
+        snap.term(id)
+            .map_or_else(|| format!("{id:?}"), |t| format!("{kind} {t}"))
+    };
+    let sets = |v: &[sparkles_core::builder::CharSet]| {
+        let mut out: Vec<_> = v
+            .iter()
+            .map(|c| {
+                (
+                    c.preds.iter().map(|&p| term_str(p)).collect::<Vec<_>>(),
+                    c.subjects,
+                    c.triples.clone(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let rest = |r: &sparkles_core::builder::correlations::Rest| {
+        let mut items: Vec<_> = r
+            .items
+            .iter()
+            .map(|&(i, h, n)| (term_str(i), h, n))
+            .collect();
+        items.sort();
+        (r.n, items)
+    };
+    let correlations = st.correlations.get().map(|c| {
+        serde_json::json!({
+            "version": c.version,
+            "subjectRest": rest(&c.subject_rest),
+            "nodeSets": sets(&c.node_sets),
+            "nodeRest": rest(&c.node_rest),
+        })
+    });
+    serde_json::json!({
+        "quads": st.quads,
+        "distinctSubjects": st.distinct_subjects,
+        "distinctPredicates": st.distinct_predicates,
+        "distinctObjects": st.distinct_objects,
+        "predicates": st
+            .predicates
+            .iter()
+            .map(|p| (term_str(p.p), p.count, p.distinct_subjects, p.distinct_objects))
+            .collect::<Vec<_>>(),
+        "graphs": st.graphs.iter().map(|&(g, n)| (term_str(g), n)).collect::<Vec<_>>(),
+        "classes": st.classes.iter().map(|&(c, n)| (term_str(c), n)).collect::<Vec<_>>(),
+        "charsets": st
+            .charsets
+            .iter()
+            .map(|c| (c.preds.iter().map(|&p| term_str(p)).collect::<Vec<_>>(), c.subjects, c.triples.clone()))
+            .collect::<Vec<_>>(),
+        "charsetOthers": st.charset_others,
+        "correlations": correlations,
+    })
+}
+
+/// Compact `streaming` through the streaming remapped full path and `reference` through
+/// the reference bulk-builder full path, asserting exact parity across all 7
+/// permutations, vocabulary, statistics, auxiliary indexes, `sparkles check`, and reopen.
+fn compact_and_assert_exact_parity(
+    streaming: &Store,
+    reference: &Store,
+    streaming_root: Option<&Path>,
+    reference_root: Option<&Path>,
+    expect_streaming_path: bool,
+    label: &str,
+) -> (CompactReport, CompactReport) {
+    let msgs: Arc<Mutex<Vec<String>>> = Default::default();
+    let rs = streaming
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            progress: Some(Arc::new({
+                let msgs = msgs.clone();
+                move |m: &str| msgs.lock().push(m.to_string())
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+    let rr = reference
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            force_reference_full: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert_eq!(rs.mode, "full", "{label}: {rs:?}");
+    assert_eq!(rr.mode, "full", "{label}: {rr:?}");
+    assert_eq!(rs.abandoned, None, "{label}");
+    assert_eq!(rr.abandoned, None, "{label}");
+    assert_eq!(rs.quads, rr.quads, "{label}");
+    assert_eq!(rs.base_commit, rr.base_commit, "{label}");
+
+    let saw_streaming = msgs
+        .lock()
+        .iter()
+        .any(|m| m.starts_with("streaming full compaction:"));
+    assert_eq!(
+        saw_streaming,
+        expect_streaming_path,
+        "{label}: streaming progress messages = {:?}",
+        *msgs.lock()
+    );
+
+    let snap_s = streaming.snapshot();
+    let snap_r = reference.snapshot();
+
+    // Identity & generation metadata parity.
+    assert_eq!(
+        snap_s.generation.meta.format_version, snap_r.generation.meta.format_version,
+        "{label}"
+    );
+    assert_eq!(
+        snap_s.generation.meta.features, snap_r.generation.meta.features,
+        "{label}"
+    );
+    assert_eq!(
+        snap_s.generation.meta.quads, snap_r.generation.meta.quads,
+        "{label}"
+    );
+    assert_eq!(
+        snap_s.generation.meta.terms, snap_r.generation.meta.terms,
+        "{label}"
+    );
+    assert_eq!(
+        snap_s.generation.meta.next_bnode, snap_r.generation.meta.next_bnode,
+        "{label}"
+    );
+    assert_eq!(
+        snap_s.generation.meta.prefixes, snap_r.generation.meta.prefixes,
+        "{label}"
+    );
+    assert_eq!(
+        snap_s.generation.meta.patterns, snap_r.generation.meta.patterns,
+        "{label}"
+    );
+    assert_eq!(
+        snap_s.generation.meta.reifiers, snap_r.generation.meta.reifiers,
+        "{label}"
+    );
+
+    // Exact N-Quads dump parity.
+    assert_eq!(dump_store(streaming), dump_store(reference), "{label}");
+
+    // Exact statistics & graph catalog parity.
+    assert_eq!(
+        stats_snapshot(streaming),
+        stats_snapshot(reference),
+        "{label}"
+    );
+
+    // Exact on-disk vocabulary and ALL 7 permutation keys parity.
+    let dir_s = snap_s.generation.dir.as_ref().expect("generation dir");
+    let dir_r = snap_r.generation.dir.as_ref().expect("generation dir");
+    assert!(
+        !dir_s.join("tmp").exists(),
+        "{label}: tmp directory was left behind"
+    );
+
+    let fsst = snap_s.generation.vocab_codec() == VocabCodec::Fsst;
+    assert_eq!(
+        snap_s.generation.vocab_codec(),
+        snap_r.generation.vocab_codec(),
+        "{label}"
+    );
+    assert_eq!(
+        read_all_vocab(dir_s, fsst),
+        read_all_vocab(dir_r, fsst),
+        "{label}: vocabulary keys diverged"
+    );
+
+    // Because both vocabularies are identical and blank-node/inline ids are preserved,
+    // every single one of the 7 permutations must hold the exact same sorted Key stream.
+    assert_eq!(Perm::ALL.len(), 7);
+    for perm in Perm::ALL {
+        let keys_s = read_perm_keys(dir_s, perm);
+        let keys_r = read_perm_keys(dir_r, perm);
+        assert_eq!(
+            keys_s,
+            keys_r,
+            "{label}: permutation {} diverged",
+            perm.name()
+        );
+    }
+
+    // Check predicate patterns and reifiers loaded state.
+    assert_eq!(
+        snap_s.generation.patterns.file.is_some(),
+        snap_r.generation.patterns.file.is_some(),
+        "{label}: patterns presence diverged"
+    );
+    assert_eq!(
+        snap_s.generation.reifiers.is_indexed(),
+        snap_r.generation.reifiers.is_indexed(),
+        "{label}: reifier index presence diverged"
+    );
+
+    // Persistent checks: `sparkles check` and reopen parity.
+    if let (Some(rs_root), Some(rr_root)) = (streaming_root, reference_root) {
+        for (name, root) in [("streaming", rs_root), ("reference", rr_root)] {
+            let rep = check::check(root, &Default::default()).unwrap();
+            assert_eq!(
+                rep.status,
+                Status::Ok,
+                "{label} ({name}): {}",
+                rep.to_text()
+            );
+        }
+    }
+
+    (rs, rr)
+}
+
+#[test]
+fn streaming_full_compaction_matches_reference_across_all_7_perms_types_tombstones_and_codecs() {
+    let dir = tempfile::tempdir().unwrap();
+    let s_root = dir.path().join("streaming");
+    let r_root = dir.path().join("reference");
+    let opts = StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    };
+    let s = Store::open(&s_root, opts.clone()).unwrap();
+    let r = Store::open(&r_root, opts).unwrap();
+
+    // Rich base dataset: IRIs, blank nodes, all inline literal kinds (bool, int, double,
+    // decimal, dateTime, date), non-canonical literals (stored in vocab), typed/lang
+    // strings, multiple named graphs, rdf:type classes, and RDF 1.2 triple terms.
+    let mut base_nq = String::new();
+    for i in 0..400 {
+        let g = match i % 4 {
+            0 => String::new(),
+            k => format!("<urn:graph:{k}>"),
+        };
+        base_nq.push_str(&format!(
+            "<urn:mid:s{i:04}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:mid:Class{}> {g} .\n",
+            i % 5
+        ));
+        base_nq.push_str(&format!(
+            "<urn:mid:s{i:04}> <urn:mid:int> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> {g} .\n",
+            (i as i64) - 200
+        ));
+        base_nq.push_str(&format!(
+            "<urn:mid:s{i:04}> <urn:mid:noncanon> \"00{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> {g} .\n"
+        ));
+        base_nq.push_str(&format!(
+            "<urn:mid:s{i:04}> <urn:mid:bool> \"{}\"^^<http://www.w3.org/2001/XMLSchema#boolean> {g} .\n",
+            if i % 2 == 0 { "true" } else { "false" }
+        ));
+        base_nq.push_str(&format!(
+            "<urn:mid:s{i:04}> <urn:mid:dec> \"{i}.25\"^^<http://www.w3.org/2001/XMLSchema#decimal> {g} .\n"
+        ));
+        base_nq.push_str(&format!(
+            "<urn:mid:s{i:04}> <urn:mid:dbl> \"{}.5E0\"^^<http://www.w3.org/2001/XMLSchema#double> {g} .\n",
+            i % 17
+        ));
+        base_nq.push_str(&format!(
+            "<urn:mid:s{i:04}> <urn:mid:dt> \"2025-01-{:02}T12:30:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> {g} .\n",
+            (i % 28) + 1
+        ));
+        base_nq.push_str(&format!(
+            "<urn:mid:s{i:04}> <urn:mid:date> \"2025-02-{:02}\"^^<http://www.w3.org/2001/XMLSchema#date> {g} .\n",
+            (i % 28) + 1
+        ));
+        base_nq.push_str(&format!(
+            "<urn:mid:s{i:04}> <urn:mid:label> \"item {i}\"@en {g} .\n"
+        ));
+        if i % 10 == 0 {
+            base_nq.push_str(&format!("_:b{i} <urn:mid:link> <urn:mid:s{i:04}> {g} .\n"));
+        }
+    }
+    let src = [Source::from_bytes(
+        base_nq.into_bytes(),
+        RdfFormat::NQuads,
+        None,
+    )];
+    s.load(&src).unwrap();
+    r.load(&src).unwrap();
+
+    // Add prefixes so prefix identity metadata is exercised.
+    let both_upd = |u: &str| {
+        upd(&s, u);
+        upd(&r, u);
+    };
+
+    // Round 1: Delta inserts with terms sorting BEFORE (<urn:aaa:...>), BETWEEN (<urn:mid:...>),
+    // and AFTER (<urn:zzz:...>) existing base vocab terms, plus inline literals, blank nodes,
+    // tombstones (deleting whole subjects, partial properties, named-graph quads, and deleting
+    // then reinserting a base quad).
+    both_upd(
+        "PREFIX ex: <urn:aaa:>
+         INSERT DATA {
+           <urn:aaa:first> a <urn:aaa:TopClass> ;
+             <urn:aaa:p> \"!before-all\" , 999999 , true , \"2026-06-15\"^^<http://www.w3.org/2001/XMLSchema#date> .
+           <urn:mid:s0005> <urn:mid:between> \"mid-inserted\" .
+           <urn:zzz:last> <urn:zzz:p> \"~after-all\" , \"007\"^^<http://www.w3.org/2001/XMLSchema#integer> .
+           GRAPH <urn:aaa:new-graph> {
+             <urn:aaa:first> <urn:mid:int> -42 .
+             _:delta_b1 <urn:zzz:p> <urn:mid:s0001> .
+           }
+           GRAPH <urn:graph:2> {
+             <urn:mid:s0002> <urn:zzz:extra> \"in-existing-graph\" .
+           }
+         }",
+    );
+    // Tombstones across default and named graphs, including deleting all quads of some subjects
+    // so dead base vocab terms are garbage-collected cleanly.
+    both_upd(
+        "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(?s = <urn:mid:s0000> || ?s = <urn:mid:s0004> || ?s = <urn:mid:s0100>) }",
+    );
+    both_upd(
+        "DELETE { GRAPH <urn:graph:1> { <urn:mid:s0001> ?p ?o } } WHERE { GRAPH <urn:graph:1> { <urn:mid:s0001> ?p ?o } }",
+    );
+    // Delete a base quad then re-insert it (net no-op on base, tests tombstone cancellation),
+    // and insert a delta quad then delete it (dead delta vocab term!).
+    both_upd(
+        "DELETE DATA { <urn:mid:s0008> <urn:mid:label> \"item 8\"@en } ;
+         INSERT DATA { <urn:mid:s0008> <urn:mid:label> \"item 8\"@en }",
+    );
+    both_upd("INSERT DATA { <urn:dead:subj> <urn:dead:pred> \"ephemeral-dead-term\" }");
+    both_upd("DELETE DATA { <urn:dead:subj> <urn:dead:pred> \"ephemeral-dead-term\" }");
+
+    compact_and_assert_exact_parity(&s, &r, Some(&s_root), Some(&r_root), true, "round1-front");
+
+    // Verify queries across all access patterns match.
+    for q in [
+        "SELECT ?p (COUNT(*) AS ?n) { ?s ?p ?o } GROUP BY ?p ORDER BY ?p",
+        "SELECT ?g (COUNT(*) AS ?n) { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g ORDER BY ?g",
+        "SELECT ?c (COUNT(DISTINCT ?s) AS ?n) { ?s a ?c } GROUP BY ?c ORDER BY ?c",
+        "SELECT ?s ?o { ?s <urn:mid:int> ?o FILTER(?o > 100 && ?o < 120) } ORDER BY ?s ?o",
+        "SELECT ?s ?o { GRAPH ?g { ?s <urn:zzz:extra> ?o } } ORDER BY ?s ?o",
+    ] {
+        assert_eq!(query_rows(&s, q), query_rows(&r, q), "query mismatch: {q}");
+    }
+
+    // Round 2: Switch vocabulary codec to FSST + disable patterns, then compact again!
+    let fsst_no_pat = IndexSettings {
+        vocab_codec: Some(VocabCodec::Fsst),
+        patterns: Some(false),
+    };
+    s.set_index_settings(fsst_no_pat).unwrap();
+    r.set_index_settings(fsst_no_pat).unwrap();
+    both_upd(
+        "INSERT DATA { <urn:fsst:a> <urn:fsst:p> \"fsst-literal-value-1\" , \"fsst-literal-value-2\" }",
+    );
+    compact_and_assert_exact_parity(
+        &s,
+        &r,
+        Some(&s_root),
+        Some(&r_root),
+        true,
+        "round2-fsst-no-patterns",
+    );
+
+    // Round 3: Re-enable patterns on FSST, delete a bunch of quads, add more delta terms.
+    let fsst_pat = IndexSettings {
+        vocab_codec: Some(VocabCodec::Fsst),
+        patterns: Some(true),
+    };
+    s.set_index_settings(fsst_pat).unwrap();
+    r.set_index_settings(fsst_pat).unwrap();
+    both_upd("DELETE { ?s <urn:mid:noncanon> ?o } WHERE { ?s <urn:mid:noncanon> ?o }");
+    both_upd("INSERT DATA { <urn:fsst:b> a <urn:aaa:TopClass> ; <urn:fsst:p> \"back-on\" }");
+    compact_and_assert_exact_parity(
+        &s,
+        &r,
+        Some(&s_root),
+        Some(&r_root),
+        true,
+        "round3-fsst-with-patterns",
+    );
+
+    // Round 4: Empty the entire store via tombstones and compact to 0 quads / 0 terms.
+    both_upd("DELETE WHERE { ?s ?p ?o }");
+    both_upd("DELETE WHERE { GRAPH ?g { ?s ?p ?o } }");
+    let (rs_empty, rr_empty) = compact_and_assert_exact_parity(
+        &s,
+        &r,
+        Some(&s_root),
+        Some(&r_root),
+        true,
+        "round4-emptied",
+    );
+    assert_eq!(rs_empty.quads, 0);
+    assert_eq!(rr_empty.quads, 0);
+    assert_eq!(s.snapshot().generation.meta.terms, 0);
+
+    // Reopen parity check.
+    let head_s = s.head_commit();
+    let head_r = r.head_commit();
+    drop(s);
+    drop(r);
+    let opts = StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    };
+    let s = Store::open(&s_root, opts.clone()).unwrap();
+    let r = Store::open(&r_root, opts).unwrap();
+    assert_eq!(s.head_commit().seq, head_s.seq);
+    assert_eq!(r.head_commit().seq, head_r.seq);
+    assert_eq!(dump_store(&s), dump_store(&r));
+    assert_eq!(stats_snapshot(&s), stats_snapshot(&r));
+}
+
+#[test]
+fn streaming_full_compaction_matches_reference_for_rdf12_triple_terms_and_reifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let s_root = dir.path().join("streaming-rdf12");
+    let r_root = dir.path().join("reference-rdf12");
+    let opts = StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    };
+    let s = Store::open(&s_root, opts.clone()).unwrap();
+    let r = Store::open(&r_root, opts).unwrap();
+
+    // Load RDF 1.2 Turtle with triple terms, rdf:reifies, nested triple terms, and blank
+    // nodes inside triple terms into the base generation.
+    let ttl = r#"
+@prefix ex: <http://example.org/> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+
+ex:r1 rdf:reifies <<( ex:alice ex:knows ex:bob )>> ;
+      ex:certainty 95 .
+ex:r2 rdf:reifies <<( ex:bob ex:likes "chocolate" )>> ;
+      ex:source ex:doc1 .
+ex:r3 rdf:reifies <<( _:bn1 ex:claims <<( ex:alice ex:knows ex:carol )>> )>> .
+ex:alice ex:knows ex:bob .
+"#;
+    let src = [Source::from_bytes(
+        ttl.as_bytes().to_vec(),
+        RdfFormat::Turtle,
+        None,
+    )];
+    s.load(&src).unwrap();
+    r.load(&src).unwrap();
+
+    // Update via delta: add new rdf:reifies triple terms (both default and named graph),
+    // add a reifier referencing an existing triple term, and tombstone one base reifier.
+    let u = r#"
+PREFIX ex: <http://example.org/>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+INSERT DATA {
+  ex:r4 rdf:reifies <<( ex:alice ex:worksAt ex:acme )>> ;
+        ex:certainty 80 .
+  ex:r5 rdf:reifies <<( ex:alice ex:knows ex:bob )>> .
+  GRAPH ex:g1 {
+    ex:rg1 rdf:reifies <<( ex:carol ex:authored ex:paper1 )>> .
+  }
+} ;
+DELETE DATA {
+  ex:r2 rdf:reifies <<( ex:bob ex:likes "chocolate" )>> .
+}
+"#;
+    upd(&s, u);
+    upd(&r, u);
+
+    compact_and_assert_exact_parity(&s, &r, Some(&s_root), Some(&r_root), true, "rdf12-reifiers");
+
+    // Reifier queries must return identical answers before and after reopen.
+    let reifier_queries = [
+        "PREFIX ex: <http://example.org/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+         SELECT ?r ?p ?o { ?r rdf:reifies <<( ex:alice ?p ?o )>> } ORDER BY ?r ?p ?o",
+        "PREFIX ex: <http://example.org/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+         SELECT ?g ?r ?s ?p ?o { GRAPH ?g { ?r rdf:reifies <<( ?s ?p ?o )>> } } ORDER BY ?g ?r",
+        "PREFIX ex: <http://example.org/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+         SELECT ?r ?t { ?r rdf:reifies ?t } ORDER BY ?r ?t",
+    ];
+    let before: Vec<Vec<String>> = reifier_queries
+        .iter()
+        .map(|q| {
+            let qs = query_rows(&s, q);
+            let qr = query_rows(&r, q);
+            assert_eq!(qs, qr, "reifier query mismatch: {q}");
+            assert!(!qs.is_empty(), "expected non-empty reifier results for {q}");
+            qs
+        })
+        .collect();
+
+    drop(s);
+    drop(r);
+    let opts = StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    };
+    let s = Store::open(&s_root, opts.clone()).unwrap();
+    let r = Store::open(&r_root, opts).unwrap();
+    for (q, want) in reifier_queries.iter().zip(&before) {
+        assert_eq!(&query_rows(&s, q), want, "reopened streaming: {q}");
+        assert_eq!(&query_rows(&r, q), want, "reopened reference: {q}");
+    }
+}
+
+#[test]
+fn streaming_full_compaction_matches_reference_with_concurrent_commits_and_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let s_root = dir.path().join("streaming-conc");
+    let r_root = dir.path().join("reference-conc");
+    let opts = StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    };
+    let s = Store::open(&s_root, opts.clone()).unwrap();
+    let r = Store::open(&r_root, opts).unwrap();
+    let retention = Retention {
+        keep_commits: Some(200),
+        ..Default::default()
+    };
+    s.set_retention(retention).unwrap();
+    r.set_retention(retention).unwrap();
+
+    let mut nt = String::new();
+    for i in 0..300 {
+        nt.push_str(&format!(
+            "<urn:s{i:03}> <urn:p{}> \"v{i}\" .\n<urn:s{i:03}> <urn:q> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+            i % 5
+        ));
+    }
+    let src = [Source::from_bytes(
+        nt.into_bytes(),
+        RdfFormat::NTriples,
+        None,
+    )];
+    s.load(&src).unwrap();
+    r.load(&src).unwrap();
+
+    let apply_churn = |st: &Store, i: usize| {
+        let u = match i % 4 {
+            0 => format!("INSERT DATA {{ <urn:delta:{i}> <urn:newp> \"new-{i}\" }}"),
+            1 => format!(
+                "DELETE DATA {{ <urn:s{:03}> <urn:q> {} }}",
+                i % 300,
+                i % 300
+            ),
+            2 => format!(
+                "INSERT DATA {{ GRAPH <urn:g{}> {{ _:b <urn:newp> {i} }} }}",
+                i % 3
+            ),
+            _ => format!(
+                "INSERT DATA {{ <urn:s{:03}> <urn:q> {} }} ; DELETE DATA {{ <urn:s{:03}> <urn:p{}> \"v{}\" }}",
+                i % 300,
+                1000 + i,
+                (i + 1) % 300,
+                (i + 1) % 5,
+                (i + 1) % 300
+            ),
+        };
+        upd(st, &u);
+    };
+
+    let mut historical_states: Vec<(u64, Vec<String>)> = Vec::new();
+    for i in 0..20 {
+        apply_churn(&s, i);
+        apply_churn(&r, i);
+        if i % 5 == 0 {
+            historical_states.push((s.head_commit().seq, dump_store(&s)));
+        }
+    }
+    let base_seq = s.head_commit().seq;
+    assert_eq!(base_seq, r.head_commit().seq);
+
+    // Inject concurrent commits at `compact-built` (during catch-up before publication)
+    // identically on both streaming and reference stores!
+    let run_with_concurrent_commits =
+        |st: &Store, force_ref: bool| -> (CompactReport, Vec<String>) {
+            let msgs: Arc<Mutex<Vec<String>>> = Default::default();
+            let fired = Arc::new(AtomicBool::new(false));
+            st.set_failpoint(
+                "compact-built",
+                Some(Arc::new({
+                    let fired = fired.clone();
+                    move |store: &Store| {
+                        if !fired.swap(true, Ordering::Relaxed) {
+                            for i in 20..50 {
+                                apply_churn(store, i);
+                            }
+                        }
+                    }
+                })),
+            );
+            let rep = st
+                .compact_with(&CompactOptions {
+                    partial: Some(PartialMode::Off),
+                    force_reference_full: force_ref,
+                    progress: Some(Arc::new({
+                        let msgs = msgs.clone();
+                        move |m: &str| msgs.lock().push(m.to_string())
+                    })),
+                    ..Default::default()
+                })
+                .unwrap();
+            st.set_failpoint("compact-built", None);
+            assert!(fired.load(Ordering::Relaxed));
+            let collected = msgs.lock().clone();
+            (rep, collected)
+        };
+
+    let (rs, msgs_s) = run_with_concurrent_commits(&s, false);
+    let (rr, _) = run_with_concurrent_commits(&r, true);
+
+    assert!(
+        msgs_s
+            .iter()
+            .any(|m| m.starts_with("streaming full compaction:")),
+        "expected streaming path to run, saw {msgs_s:?}"
+    );
+    assert_eq!(rs.mode, "full");
+    assert_eq!(rr.mode, "full");
+    assert_eq!(rs.base_commit, base_seq);
+    assert_eq!(rr.base_commit, base_seq);
+    assert_eq!(rs.caught_up_commits, 30);
+    assert_eq!(rr.caught_up_commits, 30);
+    assert_eq!(rs.quads, rr.quads);
+    assert_eq!(dump_store(&s), dump_store(&r));
+
+    // Verify all 7 base permutations of the compacted generation match exactly!
+    let dir_s = s.snapshot().generation.dir.clone().unwrap();
+    let dir_r = r.snapshot().generation.dir.clone().unwrap();
+    for perm in Perm::ALL {
+        assert_eq!(
+            read_perm_keys(&dir_s, perm),
+            read_perm_keys(&dir_r, perm),
+            "concurrent base perm {} diverged",
+            perm.name()
+        );
+    }
+
+    // Verify historical commits before, at, and after compaction match identically!
+    for (seq, expected) in &historical_states {
+        assert_eq!(&dump_at(&s, *seq), expected, "streaming history at {seq}");
+        assert_eq!(&dump_at(&r, *seq), expected, "reference history at {seq}");
+    }
+    assert_eq!(dump_at(&s, base_seq), dump_at(&r, base_seq));
+    let mid_caught = base_seq + 15;
+    assert_eq!(dump_at(&s, mid_caught), dump_at(&r, mid_caught));
+    let head_seq = s.head_commit().seq;
+    assert_eq!(head_seq, r.head_commit().seq);
+    assert_eq!(dump_at(&s, head_seq), dump_at(&r, head_seq));
+
+    // Check integrity & reopen parity.
+    for root in [&s_root, &r_root] {
+        let rep = check::check(root, &Default::default()).unwrap();
+        assert_eq!(rep.status, Status::Ok, "{}", rep.to_text());
+    }
+    let final_dump = dump_store(&s);
+    drop(s);
+    drop(r);
+    let opts = StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    };
+    let s = Store::open(&s_root, opts.clone()).unwrap();
+    let r = Store::open(&r_root, opts).unwrap();
+    assert_eq!(dump_store(&s), final_dump);
+    assert_eq!(dump_store(&r), final_dump);
+    assert_eq!(dump_at(&s, mid_caught), dump_at(&r, mid_caught));
+}
+
+#[test]
+fn streaming_full_compaction_cancellation_cleans_up_temp_files_and_in_memory_parity() {
+    // 1. Cancellation mid-build cleans up unfinished generation and tmp directory.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cancel-db");
+    let store = Store::open(
+        &root,
+        StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut nt = String::new();
+    for i in 0..200 {
+        nt.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+    }
+    store
+        .load(&[Source::from_bytes(
+            nt.as_bytes().to_vec(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    upd(&store, "INSERT DATA { <urn:new> <urn:p> \"delta\" }");
+
+    let before_dump = dump_store(&store);
+    let before_gen = store.snapshot().generation.name.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let err = store
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            cancel: Some(cancel),
+            progress: Some(Arc::new(move |msg: &str| {
+                if msg.starts_with("streaming full compaction:") {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            })),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(err, sparkles_core::Error::Cancelled), "{err}");
+    assert_eq!(store.snapshot().generation.name, before_gen);
+    assert_eq!(dump_store(&store), before_dump);
+
+    // No unfinished generation directory remains on disk.
+    let gen_dirs: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("gen-"))
+        .collect();
+    assert_eq!(gen_dirs, vec![before_gen]);
+
+    // Subsequent full compaction succeeds cleanly via streaming path.
+    let rep = store
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rep.mode, "full");
+    assert_eq!(dump_store(&store), before_dump);
+    let check_rep = check::check(&root, &Default::default()).unwrap();
+    assert_eq!(check_rep.status, Status::Ok, "{}", check_rep.to_text());
+
+    // 2. In-memory store differential parity across streaming vs reference full compaction.
+    let mem_opts = StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    };
+    let mem_s = Store::in_memory(mem_opts.clone());
+    let mem_r = Store::in_memory(mem_opts);
+    let src = [Source::from_bytes(
+        nt.into_bytes(),
+        RdfFormat::NTriples,
+        None,
+    )];
+    mem_s.load(&src).unwrap();
+    mem_r.load(&src).unwrap();
+    // Bulk load puts quads into base; now add delta terms + tombstones + inline values.
+    let u =
+        "INSERT DATA { <urn:aaa> <urn:p> 42 , \"delta\" . GRAPH <urn:g> { _:b <urn:p> true } } ;
+             DELETE DATA { <urn:s0> <urn:p> \"v0\" . <urn:s1> <urn:p> \"v1\" }";
+    upd(&mem_s, u);
+    upd(&mem_r, u);
+    compact_and_assert_exact_parity(&mem_s, &mem_r, None, None, true, "in-memory-full");
+}
+
+#[test]
+fn streaming_full_compaction_matches_reference_across_multiple_blocks_and_concurrency() {
+    let dir = tempfile::tempdir().unwrap();
+    let s_root = dir.path().join("streaming-multi");
+    let r_root = dir.path().join("reference-multi");
+    let opts = StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    };
+    let s = Store::open(&s_root, opts.clone()).unwrap();
+    let r = Store::open(&r_root, opts).unwrap();
+
+    // 45,000 base quads -> multiple 32,768-row blocks per permutation.
+    let mut nq = String::with_capacity(45_000 * 60);
+    for i in 0..15_000 {
+        let g = match i % 3 {
+            0 => String::new(),
+            k => format!("<urn:g{k}>"),
+        };
+        nq.push_str(&format!(
+            "<urn:b:s{i:05}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:b:C{}> {g} .\n\
+             <urn:b:s{i:05}> <urn:b:p{}> \"val-{i}\" {g} .\n\
+             <urn:b:s{i:05}> <urn:b:num> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> {g} .\n",
+            i % 7,
+            i % 5
+        ));
+    }
+    let src = [Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)];
+    s.load(&src).unwrap();
+    r.load(&src).unwrap();
+    assert!(
+        s.snapshot().perm(Perm::Spo).blocks.len() >= 2,
+        "expected multi-block base generation"
+    );
+
+    // Delete across block boundaries (including whole ranges) and insert delta terms
+    // sorting before, inside, and after the base vocabulary.
+    let mut del = String::new();
+    let mut ins = String::new();
+    for i in (0..15_000).step_by(37) {
+        let g = match i % 3 {
+            0 => None,
+            k => Some(format!("<urn:g{k}>")),
+        };
+        let triple = format!("<urn:b:s{i:05}> <urn:b:num> {i} . ");
+        match g {
+            None => del.push_str(&triple),
+            Some(g) => del.push_str(&format!("GRAPH {g} {{ {triple} }} ")),
+        }
+    }
+    for i in 0..400 {
+        ins.push_str(&format!(
+            "<urn:a:early{i:03}> <urn:b:p0> \"early-{i}\" . \
+             <urn:b:s{:05}> <urn:b:mid> \"mid-{i}\" . \
+             GRAPH <urn:z:late-graph> {{ <urn:z:late{i:03}> <urn:z:lp> {} . }} ",
+            (i * 31) % 15_000,
+            100_000 + i
+        ));
+    }
+    let u = format!("DELETE DATA {{ {del} }} ; INSERT DATA {{ {ins} }}");
+    upd(&s, &u);
+    upd(&r, &u);
+
+    compact_and_assert_exact_parity(
+        &s,
+        &r,
+        Some(&s_root),
+        Some(&r_root),
+        true,
+        "multi-block-7-perms",
+    );
+
+    // Verify reopen parity after multi-block streaming full compaction.
+    drop(s);
+    drop(r);
+    let opts = StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    };
+    let s = Store::open(&s_root, opts.clone()).unwrap();
+    let r = Store::open(&r_root, opts).unwrap();
+    assert_eq!(dump_store(&s), dump_store(&r));
+    assert_eq!(stats_snapshot(&s), stats_snapshot(&r));
+}

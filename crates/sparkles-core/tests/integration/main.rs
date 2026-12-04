@@ -101,6 +101,7 @@ mod simulation;
 mod snapshot_access_escapes;
 mod spill_group;
 mod spill_sort;
+mod streaming_compaction;
 mod streaming_load;
 mod string_length_filters;
 mod term_kinds;
