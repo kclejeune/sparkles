@@ -4547,6 +4547,7 @@ fn normalize_within(
                                          all: &mut Out,
                                          budget: &mut super::horn::PairBudget,
                                          subset_bytes: usize,
+                                         extra_staging: usize,
                                          aid: u32,
                                          atom_ex: Ex|
          -> Result<Ex, Halt> {
@@ -4563,6 +4564,7 @@ fn normalize_within(
                 budget.check(
                     it,
                     staging_bytes
+                        .saturating_add(extra_staging)
                         .saturating_add(subset_bytes)
                         .saturating_add(fc_g)
                         .saturating_add(dj_g)
@@ -4587,9 +4589,14 @@ fn normalize_within(
             if stop() {
                 return Err(Halt::Stopped);
             }
+            let inner_g = pos_subset
+                .capacity()
+                .saturating_add(neg_subset.capacity())
+                .saturating_mul(size_of::<u32>());
             let base = staging_bytes
                 .saturating_add(extra_staging)
-                .saturating_add(*subset_bytes);
+                .saturating_add(*subset_bytes)
+                .saturating_add(inner_g);
             // Admit interner node growth for each binary `conj` + final `Exist` + vector growth.
             let mut acc = exes[0];
             for &next_ex in &exes[1..] {
@@ -4606,22 +4613,9 @@ fn normalize_within(
                     .node_growth_checked(&Node::Exist(r, acc))
                     .unwrap_or(usize::MAX);
                 let vec_g = vec_grow_for(&subset_exists, 1).unwrap_or(usize::MAX);
-                let inner_g = pos_subset
-                    .capacity()
-                    .saturating_add(neg_subset.capacity())
-                    .saturating_mul(size_of::<u32>());
-                budget.check(
-                    it,
-                    base.saturating_add(node_g)
-                        .saturating_add(vec_g)
-                        .saturating_add(inner_g),
-                )?;
+                budget.check(it, base.saturating_add(node_g).saturating_add(vec_g))?;
             }
             let exist = it.node(Node::Exist(r, acc));
-            let inner_g = pos_subset
-                .capacity()
-                .saturating_add(neg_subset.capacity())
-                .saturating_mul(size_of::<u32>());
             subset_exists.push((r, pos_subset, neg_subset, exist));
             subset_inner_bytes = subset_inner_bytes.saturating_add(inner_g);
             *subset_bytes = subset_exists
@@ -4806,13 +4800,24 @@ fn normalize_within(
             if any_max_or_neg {
                 if list.len() <= 4 {
                     let k = list.len();
+                    let cube_scratch = k.saturating_mul(size_of::<Ex>()).saturating_mul(2);
+                    if budget.is_bounded() {
+                        budget.check(
+                            it,
+                            staging_bytes
+                                .saturating_add(subset_bytes)
+                                .saturating_add(cube_scratch),
+                        )?;
+                    }
                     let mut not_exes = Vec::with_capacity(k);
+                    let mut exes = Vec::with_capacity(k);
                     for &(aid, ex) in &list {
                         let nx = get_or_make_not_class(
                             it,
                             &mut all,
                             &mut budget,
                             subset_bytes,
+                            cube_scratch,
                             aid,
                             ex,
                         )?;
@@ -4821,9 +4826,36 @@ fn normalize_within(
                     let total_states = 3usize.pow(k as u32);
                     for state in 1..total_states {
                         let mut s = state;
-                        let mut pos = Vec::new();
-                        let mut neg = Vec::new();
-                        let mut exes = Vec::new();
+                        let mut pos_len = 0usize;
+                        let mut neg_len = 0usize;
+                        for _ in 0..k {
+                            let digit = s % 3;
+                            s /= 3;
+                            if digit == 1 {
+                                pos_len += 1;
+                            } else if digit == 2 {
+                                neg_len += 1;
+                            }
+                        }
+                        if neg_len == 0 {
+                            continue;
+                        }
+                        let pair_scratch = pos_len
+                            .saturating_add(neg_len)
+                            .saturating_mul(size_of::<u32>());
+                        if budget.is_bounded() {
+                            budget.check(
+                                it,
+                                staging_bytes
+                                    .saturating_add(subset_bytes)
+                                    .saturating_add(cube_scratch)
+                                    .saturating_add(pair_scratch),
+                            )?;
+                        }
+                        let mut pos = Vec::with_capacity(pos_len);
+                        let mut neg = Vec::with_capacity(neg_len);
+                        exes.clear();
+                        let mut s = state;
                         for idx in 0..k {
                             let digit = s % 3;
                             s /= 3;
@@ -4836,19 +4868,43 @@ fn normalize_within(
                                 exes.push(not_exes[idx]);
                             }
                         }
-                        if neg.is_empty() {
-                            continue;
-                        }
-                        push_subset(it, &mut budget, &mut subset_bytes, r, pos, neg, &exes, 0)?;
+                        push_subset(
+                            it,
+                            &mut budget,
+                            &mut subset_bytes,
+                            r,
+                            pos,
+                            neg,
+                            &exes,
+                            cube_scratch,
+                        )?;
                     }
                 } else if list.len() <= 8 {
-                    let neg_list: Vec<(u32, Ex)> = list
+                    let nk = list
                         .iter()
-                        .copied()
-                        .filter(|&(aid, _)| global_neg_atoms.contains(&aid))
-                        .collect();
-                    if !neg_list.is_empty() && neg_list.len() <= 3 {
-                        let nk = neg_list.len();
+                        .filter(|&&(aid, _)| global_neg_atoms.contains(&aid))
+                        .count();
+                    if nk > 0 && nk <= 3 {
+                        let branch_scratch = nk
+                            .saturating_mul(size_of::<(u32, Ex)>())
+                            .saturating_add(nk.saturating_mul(size_of::<Ex>()).saturating_mul(2))
+                            .saturating_add(nk.saturating_mul(size_of::<u32>()))
+                            .saturating_add(list.len().saturating_mul(size_of::<(u32, Ex)>()))
+                            .saturating_add(nk.saturating_add(2).saturating_mul(size_of::<Ex>()));
+                        if budget.is_bounded() {
+                            budget.check(
+                                it,
+                                staging_bytes
+                                    .saturating_add(subset_bytes)
+                                    .saturating_add(branch_scratch),
+                            )?;
+                        }
+                        let mut neg_list: Vec<(u32, Ex)> = Vec::with_capacity(nk);
+                        for &(aid, ex) in &list {
+                            if global_neg_atoms.contains(&aid) {
+                                neg_list.push((aid, ex));
+                            }
+                        }
                         let mut not_exes = Vec::with_capacity(nk);
                         for &(aid, ex) in &neg_list {
                             let nx = get_or_make_not_class(
@@ -4856,50 +4912,80 @@ fn normalize_within(
                                 &mut all,
                                 &mut budget,
                                 subset_bytes,
+                                branch_scratch,
                                 aid,
                                 ex,
                             )?;
                             not_exes.push(nx);
                         }
+                        let mut neg_base: Vec<u32> = Vec::with_capacity(nk);
+                        let mut neg_ex_base: Vec<Ex> = Vec::with_capacity(nk);
+                        let mut pos_cands: Vec<(u32, Ex)> = Vec::with_capacity(list.len());
+                        let mut exes: Vec<Ex> = Vec::with_capacity(2 + nk);
                         for nmask in 1u32..(1u32 << nk) {
-                            let mut neg_base = Vec::new();
-                            let mut neg_ex_base = Vec::new();
+                            neg_base.clear();
+                            neg_ex_base.clear();
                             for b in 0..nk {
                                 if (nmask >> b) & 1 != 0 {
                                     neg_base.push(neg_list[b].0);
                                     neg_ex_base.push(not_exes[b]);
                                 }
                             }
-                            let pos_cands: Vec<(u32, Ex)> = list
-                                .iter()
-                                .copied()
-                                .filter(|&(aid, _)| !neg_base.contains(&aid))
-                                .collect();
+                            pos_cands.clear();
+                            for &(aid, ex) in &list {
+                                if !neg_base.contains(&aid) {
+                                    pos_cands.push((aid, ex));
+                                }
+                            }
+                            let neg_clone_bytes = neg_base.len().saturating_mul(size_of::<u32>());
                             // 0 positive atoms: `( [], neg )`
+                            if budget.is_bounded() {
+                                budget.check(
+                                    it,
+                                    staging_bytes
+                                        .saturating_add(subset_bytes)
+                                        .saturating_add(branch_scratch)
+                                        .saturating_add(neg_clone_bytes),
+                                )?;
+                            }
+                            let mut neg_copy = Vec::with_capacity(neg_base.len());
+                            neg_copy.extend_from_slice(&neg_base);
                             push_subset(
                                 it,
                                 &mut budget,
                                 &mut subset_bytes,
                                 r,
                                 Vec::new(),
-                                neg_base.clone(),
+                                neg_copy,
                                 &neg_ex_base,
-                                0,
+                                branch_scratch,
                             )?;
                             // 1 positive atom: `( [a1], neg )`
                             for &(a1, ex1) in &pos_cands {
-                                let mut exes = Vec::with_capacity(1 + neg_ex_base.len());
+                                let pair_bytes = neg_clone_bytes.saturating_add(size_of::<u32>());
+                                if budget.is_bounded() {
+                                    budget.check(
+                                        it,
+                                        staging_bytes
+                                            .saturating_add(subset_bytes)
+                                            .saturating_add(branch_scratch)
+                                            .saturating_add(pair_bytes),
+                                    )?;
+                                }
+                                exes.clear();
                                 exes.push(ex1);
                                 exes.extend_from_slice(&neg_ex_base);
+                                let mut neg_copy = Vec::with_capacity(neg_base.len());
+                                neg_copy.extend_from_slice(&neg_base);
                                 push_subset(
                                     it,
                                     &mut budget,
                                     &mut subset_bytes,
                                     r,
                                     vec![a1],
-                                    neg_base.clone(),
+                                    neg_copy,
                                     &exes,
-                                    0,
+                                    branch_scratch,
                                 )?;
                             }
                             // 2 positive atoms: `( [a1, a2], neg )`
@@ -4907,19 +4993,32 @@ fn normalize_within(
                                 for j in (i + 1)..pos_cands.len() {
                                     let (a1, ex1) = pos_cands[i];
                                     let (a2, ex2) = pos_cands[j];
-                                    let mut exes = Vec::with_capacity(2 + neg_ex_base.len());
+                                    let pair_bytes = neg_clone_bytes
+                                        .saturating_add(2usize.saturating_mul(size_of::<u32>()));
+                                    if budget.is_bounded() {
+                                        budget.check(
+                                            it,
+                                            staging_bytes
+                                                .saturating_add(subset_bytes)
+                                                .saturating_add(branch_scratch)
+                                                .saturating_add(pair_bytes),
+                                        )?;
+                                    }
+                                    exes.clear();
                                     exes.push(ex1);
                                     exes.push(ex2);
                                     exes.extend_from_slice(&neg_ex_base);
+                                    let mut neg_copy = Vec::with_capacity(neg_base.len());
+                                    neg_copy.extend_from_slice(&neg_base);
                                     push_subset(
                                         it,
                                         &mut budget,
                                         &mut subset_bytes,
                                         r,
                                         vec![a1, a2],
-                                        neg_base.clone(),
+                                        neg_copy,
                                         &exes,
-                                        0,
+                                        branch_scratch,
                                     )?;
                                 }
                             }
@@ -9454,6 +9553,72 @@ mod tests {
         assert_eq!(
             interned_plain, 0,
             "second negative-intersection pass must poll stop before normalizing plain operands, but {interned_plain} plain classes were already interned"
+        );
+    }
+
+    #[test]
+    fn r4_p1_signed_cube_normalization_respects_tight_memory_budget() {
+        let r = self::role("r");
+        let r_prop = ObjectProperty::new("http://ex.org/r");
+        let axs_owned = [
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("A")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("B")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("C")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMaxCardinality(100, r.clone(), Some(Box::new(c("D")))),
+            ),
+        ];
+        let ax_refs: Vec<&AxiomKind> = axs_owned.iter().collect();
+        let allowed = Allowed {
+            counting: true,
+            order: false,
+            ..Allowed::default()
+        };
+
+        let mut saw_memory_halt = false;
+        let mut saw_ok = false;
+        for cap in [2_048usize, 4_096, 8_192, 16_384, 32_768, 65_536, 262_144] {
+            let mut it = Interner::new();
+            let mut ax = Axioms::default();
+            for name in ["S", "A", "B", "C", "D"] {
+                it.class(&Class::new(format!("http://ex.org/{name}")));
+            }
+            it.role(RoleName::Object(r_prop.clone()));
+            it.role(RoleName::Inverse(r_prop.clone()));
+            let res = normalize_within(
+                &ax_refs,
+                &mut it,
+                &mut ax,
+                Some(cap),
+                &|| false,
+                allowed,
+                ORDER_RELATIONS,
+                true,
+                true,
+            );
+            match res {
+                Ok(_) => {
+                    saw_ok = true;
+                }
+                Err(Halt::Memory(_)) => {
+                    saw_memory_halt = true;
+                }
+                Err(other) => panic!("unexpected halt at cap={cap}: {other:?}"),
+            }
+        }
+        assert!(
+            saw_memory_halt && saw_ok,
+            "expected both tight-cap Halt::Memory and full Ok across signed-cube normalization sweep"
         );
     }
 }

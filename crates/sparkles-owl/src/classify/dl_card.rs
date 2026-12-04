@@ -1472,6 +1472,7 @@ impl SimplexTableau {
         let mut clean_rows = Vec::with_capacity(kept_count);
         let mut clean_basis = Vec::with_capacity(kept_count);
         let mut stopped = false;
+        let mut copy_ops = 0usize;
         for (i, row) in rows.into_iter().enumerate() {
             if i > 0 && i.is_multiple_of(16) && hooks.poll(1) {
                 stopped = true;
@@ -1481,7 +1482,18 @@ impl SimplexTableau {
                 continue;
             }
             let mut r = Vec::with_capacity(clean_width);
-            r.extend_from_slice(&row[..real_cols]);
+            for cell in &row[..real_cols] {
+                copy_ops += 1;
+                if copy_ops.is_multiple_of(32) && hooks.poll(1) {
+                    stopped = true;
+                    break;
+                }
+                r.push(cell.clone());
+            }
+            if stopped {
+                drop(r);
+                break;
+            }
             r.push(row[total_cols].clone());
             clean_rows.push(r);
             clean_basis.push(basis[i]);
@@ -2631,6 +2643,55 @@ impl FillerExpr {
         }
     }
 
+    /// Inserts unique concept atoms into sorted `out` with pre-admission through `hooks`.
+    /// Returns `Ok(true)` if all atoms fit within `max_atoms`, `Ok(false)` if `max_atoms`
+    /// would be exceeded, or `Err(())` if `hooks` refused memory or stopped.
+    fn collect_atoms_unique_admitted(
+        &self,
+        out: &mut Vec<u32>,
+        max_atoms: Option<usize>,
+        hooks: &mut HookTracker<'_>,
+    ) -> Result<bool, ()> {
+        match self {
+            FillerExpr::Top | FillerExpr::Bot => Ok(true),
+            FillerExpr::Atom(a) => match out.binary_search(a) {
+                Ok(_) => Ok(true),
+                Err(pos) => {
+                    if max_atoms.is_some_and(|m| out.len() >= m) {
+                        return Ok(false);
+                    }
+                    let Some(old_b) = admit_vec_push(out, hooks) else {
+                        return Err(());
+                    };
+                    out.insert(pos, *a);
+                    hooks.release(old_b);
+                    Ok(true)
+                }
+            },
+            FillerExpr::Not(x) => x.collect_atoms_unique_admitted(out, max_atoms, hooks),
+            FillerExpr::And(xs) | FillerExpr::Or(xs) => {
+                for x in xs {
+                    if !x.collect_atoms_unique_admitted(out, max_atoms, hooks)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Zero-allocation check whether this filler references any atom absent from sorted `known`.
+    fn has_atom_outside(&self, known: &[u32]) -> bool {
+        match self {
+            FillerExpr::Top | FillerExpr::Bot => false,
+            FillerExpr::Atom(a) => known.binary_search(a).is_err(),
+            FillerExpr::Not(x) => x.has_atom_outside(known),
+            FillerExpr::And(xs) | FillerExpr::Or(xs) => {
+                xs.iter().any(|x| x.has_atom_outside(known))
+            }
+        }
+    }
+
     /// Evaluates this filler expression under a truth assignment `mask` where bit `local_idx`
     /// gives the truth value of the concept atom mapped to `local_idx`.
     fn eval(&self, atom_to_bit: &FxHashMap<u32, u32>, mask: u64) -> bool {
@@ -2963,6 +3024,7 @@ fn induced_chromatic_number(
         in_sub[u] = true;
     }
     let mut active_nodes: Vec<usize> = Vec::new();
+    let mut iso_ops = 0usize;
     for (idx, &u) in sub_nodes.iter().enumerate() {
         if idx.is_multiple_of(16) && hooks.poll(1) {
             drop(active_nodes);
@@ -2970,7 +3032,21 @@ fn induced_chromatic_number(
             hooks.release_to(outer_mark);
             return ChromaticResult::Stopped;
         }
-        if comp_adj[u].iter().any(|&v| v != u && in_sub[v]) {
+        let mut has_nbr = false;
+        for &v in &comp_adj[u] {
+            iso_ops += 1;
+            if iso_ops.is_multiple_of(32) && hooks.poll(1) {
+                drop(active_nodes);
+                drop(in_sub);
+                hooks.release_to(outer_mark);
+                return ChromaticResult::Stopped;
+            }
+            if v != u && in_sub[v] {
+                has_nbr = true;
+                break;
+            }
+        }
+        if has_nbr {
             let Some(old_b) = admit_vec_push(&active_nodes, hooks) else {
                 drop(active_nodes);
                 drop(in_sub);
@@ -3021,6 +3097,7 @@ fn induced_chromatic_number_nonisolated(
     }
     let mut local_adj: Vec<Vec<usize>> = Vec::with_capacity(k);
     let mut deg: Vec<usize> = vec![0; k];
+    let mut adj_ops = 0usize;
     for (li, &u) in sub_nodes.iter().enumerate() {
         if li.is_multiple_of(8) && hooks.poll(1) {
             drop(local_adj);
@@ -3031,6 +3108,15 @@ fn induced_chromatic_number_nonisolated(
         }
         let mut nbrs: Vec<usize> = Vec::new();
         for &v in &comp_adj[u] {
+            adj_ops += 1;
+            if adj_ops.is_multiple_of(32) && hooks.poll(1) {
+                drop(nbrs);
+                drop(local_adj);
+                drop(deg);
+                drop(to_local);
+                hooks.release_to(mark);
+                return ChromaticResult::Stopped;
+            }
             let lv = to_local[v];
             if lv != usize::MAX && lv != li {
                 let Some(old_b) = admit_vec_push(&nbrs, hooks) else {
@@ -3071,6 +3157,7 @@ fn induced_chromatic_number_nonisolated(
     let mut best_clique = 1usize;
     let mut cur_clique: Vec<usize> = Vec::with_capacity(k);
     let starts = k.min(24);
+    let mut clique_ops = 0usize;
     for &start in &order[..starts] {
         if hooks.poll(1) {
             drop(cur_clique);
@@ -3083,7 +3170,26 @@ fn induced_chromatic_number_nonisolated(
         cur_clique.clear();
         cur_clique.push(start);
         for &cand in &order {
-            if cand != start && cur_clique.iter().all(|&m| has_edge(m, cand)) {
+            if cand == start {
+                continue;
+            }
+            let mut fits = true;
+            for &m in &cur_clique {
+                clique_ops += 1;
+                if clique_ops.is_multiple_of(32) && hooks.poll(1) {
+                    drop(cur_clique);
+                    drop(order);
+                    drop(local_adj);
+                    drop(deg);
+                    hooks.release_to(mark);
+                    return ChromaticResult::Stopped;
+                }
+                if !has_edge(m, cand) {
+                    fits = false;
+                    break;
+                }
+            }
+            if fits {
                 cur_clique.push(cand);
             }
         }
@@ -3097,6 +3203,7 @@ fn induced_chromatic_number_nonisolated(
     let mut color = vec![usize::MAX; k];
     let mut used_color = vec![false; k];
     let mut greedy_ub = 0usize;
+    let mut dsatur_ops = 0usize;
     for step in 0..k {
         if step.is_multiple_of(8) && hooks.poll(1) {
             drop(used_color);
@@ -3111,11 +3218,31 @@ fn induced_chromatic_number_nonisolated(
         let mut pick_sat = 0usize;
         let mut pick_deg = 0usize;
         for &u in &order {
+            dsatur_ops += 1;
+            if dsatur_ops.is_multiple_of(32) && hooks.poll(1) {
+                drop(used_color);
+                drop(color);
+                drop(order);
+                drop(local_adj);
+                drop(deg);
+                hooks.release_to(mark);
+                return ChromaticResult::Stopped;
+            }
             if color[u] != usize::MAX {
                 continue;
             }
             let mut sat = 0usize;
             for &v in &local_adj[u] {
+                dsatur_ops += 1;
+                if dsatur_ops.is_multiple_of(32) && hooks.poll(1) {
+                    drop(used_color);
+                    drop(color);
+                    drop(order);
+                    drop(local_adj);
+                    drop(deg);
+                    hooks.release_to(mark);
+                    return ChromaticResult::Stopped;
+                }
                 let c = color[v];
                 if c != usize::MAX && !used_color[c] {
                     used_color[c] = true;
@@ -3321,6 +3448,7 @@ fn verify_witness_list_coloring(
 
     // 1. Fast greedy MRV + DSATUR list-coloring (works for any component size `k`).
     let mut greedy_ok = true;
+    let mut lc_ops = 0usize;
     for step in 0..k {
         if step.is_multiple_of(8) && hooks.poll(1) {
             drop(assigned);
@@ -3333,16 +3461,40 @@ fn verify_witness_list_coloring(
         let mut pick_avail = usize::MAX;
         let mut pick_deg = 0usize;
         for u in 0..k {
+            lc_ops += 1;
+            if lc_ops.is_multiple_of(32) && hooks.poll(1) {
+                drop(assigned);
+                drop(used_in_region);
+                drop(cap);
+                hooks.release_to(mark);
+                return ColoringVerify::Stopped;
+            }
             if assigned[u].is_some() {
                 continue;
             }
             let mut avail = 0usize;
             for &v in &node_vars[u] {
+                lc_ops += 1;
+                if lc_ops.is_multiple_of(32) && hooks.poll(1) {
+                    drop(assigned);
+                    drop(used_in_region);
+                    drop(cap);
+                    hooks.release_to(mark);
+                    return ColoringVerify::Stopped;
+                }
                 if cap[v] == 0 {
                     continue;
                 }
                 let mut blocked = 0usize;
                 for &w in &comp_adj[u] {
+                    lc_ops += 1;
+                    if lc_ops.is_multiple_of(32) && hooks.poll(1) {
+                        drop(assigned);
+                        drop(used_in_region);
+                        drop(cap);
+                        hooks.release_to(mark);
+                        return ColoringVerify::Stopped;
+                    }
                     if let Some((wv, _)) = assigned[w]
                         && wv == v
                     {
@@ -3363,7 +3515,21 @@ fn verify_witness_list_coloring(
         // a fresh slot in the allowed region with the largest remaining unused capacity.
         for &v in &node_vars[pick] {
             for s in 0..used_in_region[v] {
-                let conflict = comp_adj[pick].iter().any(|&w| assigned[w] == Some((v, s)));
+                let mut conflict = false;
+                for &w in &comp_adj[pick] {
+                    lc_ops += 1;
+                    if lc_ops.is_multiple_of(32) && hooks.poll(1) {
+                        drop(assigned);
+                        drop(used_in_region);
+                        drop(cap);
+                        hooks.release_to(mark);
+                        return ColoringVerify::Stopped;
+                    }
+                    if assigned[w] == Some((v, s)) {
+                        conflict = true;
+                        break;
+                    }
+                }
                 if !conflict {
                     chosen = Some((v, s, false));
                     break;
@@ -3377,6 +3543,14 @@ fn verify_witness_list_coloring(
             let mut best_v = usize::MAX;
             let mut best_rem = 0usize;
             for &v in &node_vars[pick] {
+                lc_ops += 1;
+                if lc_ops.is_multiple_of(32) && hooks.poll(1) {
+                    drop(assigned);
+                    drop(used_in_region);
+                    drop(cap);
+                    hooks.release_to(mark);
+                    return ColoringVerify::Stopped;
+                }
                 let rem = cap[v].saturating_sub(used_in_region[v]);
                 if rem > best_rem {
                     best_rem = rem;
@@ -3425,11 +3599,22 @@ fn verify_witness_list_coloring(
         used_in_region: Vec<usize>,
         assigned: Vec<Option<(usize, usize)>>,
         nodes_left: usize,
+        inner_ops: usize,
         stopped: bool,
         hooks: &'a mut HookTracker<'h>,
     }
 
     impl ListColorBb<'_, '_> {
+        #[inline]
+        fn tick(&mut self) -> bool {
+            self.inner_ops += 1;
+            if self.inner_ops.is_multiple_of(32) && self.hooks.poll(1) {
+                self.stopped = true;
+                return false;
+            }
+            true
+        }
+
         fn dfs(&mut self, placed: usize) -> bool {
             if self.stopped {
                 return false;
@@ -3454,15 +3639,25 @@ fn verify_witness_list_coloring(
                 }
                 let mut choices = 0usize;
                 for &v in &self.node_vars[u] {
+                    if !self.tick() {
+                        return false;
+                    }
                     if self.cap[v] == 0 {
                         continue;
                     }
                     let u_reg = self.used_in_region[v];
                     for s in 0..u_reg {
-                        if !self.adj[u]
-                            .iter()
-                            .any(|&w| self.assigned[w] == Some((v, s)))
-                        {
+                        let mut conflict = false;
+                        for &w in &self.adj[u] {
+                            if !self.tick() {
+                                return false;
+                            }
+                            if self.assigned[w] == Some((v, s)) {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                        if !conflict {
                             choices += 1;
                         }
                     }
@@ -3484,15 +3679,25 @@ fn verify_witness_list_coloring(
                 }
             }
             for &v in &self.node_vars[pick] {
+                if !self.tick() {
+                    return false;
+                }
                 if self.cap[v] == 0 {
                     continue;
                 }
                 let u_reg = self.used_in_region[v];
                 for s in 0..u_reg {
-                    if !self.adj[pick]
-                        .iter()
-                        .any(|&w| self.assigned[w] == Some((v, s)))
-                    {
+                    let mut conflict = false;
+                    for &w in &self.adj[pick] {
+                        if !self.tick() {
+                            return false;
+                        }
+                        if self.assigned[w] == Some((v, s)) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if !conflict {
                         self.assigned[pick] = Some((v, s));
                         if self.dfs(placed + 1) {
                             return true;
@@ -3527,6 +3732,7 @@ fn verify_witness_list_coloring(
         used_in_region,
         assigned,
         nodes_left: 4096,
+        inner_ops: 0,
         stopped: false,
         hooks,
     };
@@ -3778,52 +3984,62 @@ fn solve_qcr_tracked(
         }
     }
 
-    let related = |a: Role, b: Role| -> bool {
-        if a == b {
-            return true;
-        }
-        let sa = role_supers_cache[&a].as_slice();
-        let sb = role_supers_cache[&b].as_slice();
-        if sa.binary_search(&b).is_ok() || sb.binary_search(&a).is_ok() {
-            return true;
-        }
-        // Two roles sharing a common superrole or inheriting mutually disjoint superroles interact.
-        for &s in sa {
-            if sb.binary_search(&s).is_ok() {
-                return true;
+    let related =
+        |a: Role, b: Role, walk_ops: &mut usize, hooks: &mut HookTracker<'_>| -> Option<bool> {
+            if a == b {
+                return Some(true);
             }
-        }
-        if supers_disjoint(sa, sb, bg) {
-            return true;
-        }
-        if let Some(wg) = extra.witness_graph {
-            for &(i, j) in &wg.edges {
-                let ri = wg.witnesses[i].0;
-                let rj = wg.witnesses[j].0;
-                if (ri == a && rj == b) || (ri == b && rj == a) {
-                    return true;
+            let sa = role_supers_cache[&a].as_slice();
+            let sb = role_supers_cache[&b].as_slice();
+            if sa.binary_search(&b).is_ok() || sb.binary_search(&a).is_ok() {
+                return Some(true);
+            }
+            // Two roles sharing a common superrole or inheriting mutually disjoint superroles interact.
+            for &s in sa {
+                *walk_ops += 1;
+                if (*walk_ops).is_multiple_of(32) && hooks.poll(1) {
+                    return None;
+                }
+                if sb.binary_search(&s).is_ok() {
+                    return Some(true);
                 }
             }
-        }
-        false
-    };
+            for &(p, q) in &bg.role_disjoint {
+                *walk_ops += 1;
+                if (*walk_ops).is_multiple_of(32) && hooks.poll(1) {
+                    return None;
+                }
+                if (sa.binary_search(&p).is_ok() && sb.binary_search(&q).is_ok())
+                    || (sa.binary_search(&q).is_ok() && sb.binary_search(&p).is_ok())
+                {
+                    return Some(true);
+                }
+            }
+            if let Some(wg) = extra.witness_graph {
+                for &(i, j) in &wg.edges {
+                    *walk_ops += 1;
+                    if (*walk_ops).is_multiple_of(32) && hooks.poll(1) {
+                        return None;
+                    }
+                    let ri = wg.witnesses[i].0;
+                    let rj = wg.witnesses[j].0;
+                    if (ri == a && rj == b) || (ri == b && rj == a) {
+                        return Some(true);
+                    }
+                }
+            }
+            Some(false)
+        };
 
     // Build connected components over active roles linked by subrole, inherited disjointness,
-    // simultaneous presence in `forced_self`, or witness-graph edges.
-    let comp_meta_bytes = hash_table_bytes(active_roles.len(), size_of::<(Role, usize)>())
-        .saturating_add(
-            active_roles
-                .len()
-                .max(4)
-                .saturating_mul(size_of::<Vec<Role>>()),
-        )
-        .saturating_add(
-            active_roles
-                .len()
-                .max(4)
-                .saturating_mul(size_of::<Role>())
-                .saturating_mul(3),
-        );
+    // simultaneous presence in `forced_self`, or witness-graph edges. Pre-allocate reused
+    // `stack` and `members_buf` at exact `active_roles.len()` capacity so no vector doubles.
+    let n_active = active_roles.len();
+    let scratch_role_vecs = n_active.saturating_mul(size_of::<Role>()).saturating_mul(2);
+    let comp_meta_bytes = hash_table_bytes(n_active, size_of::<(Role, usize)>())
+        .saturating_add(n_active.saturating_mul(size_of::<Vec<Role>>()))
+        .saturating_add(n_active.saturating_mul(size_of::<Role>()))
+        .saturating_add(scratch_role_vecs);
     if !hooks.take(comp_meta_bytes) {
         drop(role_supers_cache);
         drop(active_roles);
@@ -3831,22 +4047,26 @@ fn solve_qcr_tracked(
         return empty_sat(Some(QcrIncomplete::Stopped));
     }
     let mut role_to_comp: FxHashMap<Role, usize> =
-        FxHashMap::with_capacity_and_hasher(active_roles.len(), Default::default());
-    let mut comp_roles: Vec<Vec<Role>> = Vec::with_capacity(active_roles.len());
+        FxHashMap::with_capacity_and_hasher(n_active, Default::default());
+    let mut comp_roles: Vec<Vec<Role>> = Vec::with_capacity(n_active);
+    let mut stack: Vec<Role> = Vec::with_capacity(n_active);
+    let mut members_buf: Vec<Role> = Vec::with_capacity(n_active);
     let self_roles_slice = extra.forced_self.map_or(&[][..], |fs| fs.roles.as_slice());
+    let mut walk_ops = 0usize;
 
     for &r in &active_roles {
         if role_to_comp.contains_key(&r) {
             continue;
         }
         let cid = comp_roles.len();
-        let mut stack = vec![r];
-        let mut members = Vec::with_capacity(1);
+        stack.clear();
+        members_buf.clear();
+        stack.push(r);
         role_to_comp.insert(r, cid);
         while let Some(u) = stack.pop() {
             if hooks.poll(1) {
+                drop(members_buf);
                 drop(stack);
-                drop(members);
                 drop(comp_roles);
                 drop(role_to_comp);
                 drop(role_supers_cache);
@@ -3854,46 +4074,61 @@ fn solve_qcr_tracked(
                 hooks.release_to(entry_mark);
                 return empty_sat(Some(QcrIncomplete::Stopped));
             }
-            members.push(u);
+            members_buf.push(u);
             let u_in_self = self_roles_slice.contains(&u);
             for &v in &active_roles {
-                if !role_to_comp.contains_key(&v)
-                    && (related(u, v) || (u_in_self && self_roles_slice.contains(&v)))
-                {
+                walk_ops += 1;
+                if walk_ops.is_multiple_of(32) && hooks.poll(1) {
+                    drop(members_buf);
+                    drop(stack);
+                    drop(comp_roles);
+                    drop(role_to_comp);
+                    drop(role_supers_cache);
+                    drop(active_roles);
+                    hooks.release_to(entry_mark);
+                    return empty_sat(Some(QcrIncomplete::Stopped));
+                }
+                if role_to_comp.contains_key(&v) {
+                    continue;
+                }
+                let is_rel = if u_in_self && self_roles_slice.contains(&v) {
+                    true
+                } else {
+                    let Some(rel) = related(u, v, &mut walk_ops, hooks) else {
+                        drop(members_buf);
+                        drop(stack);
+                        drop(comp_roles);
+                        drop(role_to_comp);
+                        drop(role_supers_cache);
+                        drop(active_roles);
+                        hooks.release_to(entry_mark);
+                        return empty_sat(Some(QcrIncomplete::Stopped));
+                    };
+                    rel
+                };
+                if is_rel {
                     role_to_comp.insert(v, cid);
                     stack.push(v);
                 }
             }
         }
-        members.sort_unstable();
+        members_buf.sort_unstable();
+        let mut members = Vec::with_capacity(members_buf.len());
+        members.extend_from_slice(&members_buf);
         comp_roles.push(members);
     }
+    drop(members_buf);
+    drop(stack);
+    hooks.release(scratch_role_vecs);
 
-    // Group constraints and queries by component.
+    // Pre-count exact premise and query counts per component before allocating any group
+    // vector so `Vec::with_capacity(exact_count)` never doubles or overlaps on resize.
     let ncomp = comp_roles.len();
-    let group_bytes = ncomp
-        .saturating_mul(
-            size_of::<Vec<&CardConstraint>>().saturating_add(size_of::<Vec<(usize, &CardQuery)>>()),
-        )
-        .saturating_add(
-            constraints
-                .len()
-                .max(ncomp.saturating_mul(4))
-                .saturating_mul(size_of::<&CardConstraint>()),
-        )
-        .saturating_add(
-            queries
-                .len()
-                .max(if queries.is_empty() {
-                    0
-                } else {
-                    ncomp.saturating_mul(4)
-                })
-                .saturating_mul(size_of::<(usize, &CardQuery)>()),
-        )
-        .saturating_add(queries.len().max(4).saturating_mul(size_of::<usize>()))
-        .saturating_add(ncomp.max(4).saturating_mul(size_of::<usize>()));
-    if !hooks.take(group_bytes) {
+    let count_bytes = ncomp
+        .saturating_mul(size_of::<usize>())
+        .saturating_mul(2)
+        .saturating_add(queries.len().saturating_mul(size_of::<usize>()));
+    if !hooks.take(count_bytes) {
         drop(comp_roles);
         drop(role_to_comp);
         drop(role_supers_cache);
@@ -3901,7 +4136,100 @@ fn solve_qcr_tracked(
         hooks.release_to(entry_mark);
         return empty_sat(Some(QcrIncomplete::Stopped));
     }
-    let mut comp_cons: Vec<Vec<&CardConstraint>> = vec![Vec::new(); ncomp];
+    let mut cons_counts: Vec<usize> = vec![0; ncomp];
+    for (ci, c) in constraints.iter().enumerate() {
+        if ci > 0 && ci.is_multiple_of(64) && hooks.poll(1) {
+            drop(cons_counts);
+            drop(comp_roles);
+            drop(role_to_comp);
+            drop(role_supers_cache);
+            drop(active_roles);
+            hooks.release_to(entry_mark);
+            return empty_sat(Some(QcrIncomplete::Stopped));
+        }
+        let cid = role_to_comp[&c.role];
+        cons_counts[cid] += 1;
+    }
+    let mut query_counts: Vec<usize> = vec![0; ncomp];
+    let mut query_target: Vec<usize> = vec![usize::MAX; queries.len()];
+    let mut unmatched_count = 0usize;
+    for (qi, q) in queries.iter().enumerate() {
+        if qi > 0 && qi.is_multiple_of(64) && hooks.poll(1) {
+            drop(query_target);
+            drop(query_counts);
+            drop(cons_counts);
+            drop(comp_roles);
+            drop(role_to_comp);
+            drop(role_supers_cache);
+            drop(active_roles);
+            hooks.release_to(entry_mark);
+            return empty_sat(Some(QcrIncomplete::Stopped));
+        }
+        let qr = q.role();
+        if let Some(&cid) = role_to_comp.get(&qr) {
+            query_target[qi] = cid;
+            query_counts[cid] += 1;
+        } else {
+            let mut matched_cid: Option<usize> = None;
+            for (cid, members) in comp_roles.iter().enumerate() {
+                for &m in members {
+                    let Some(rel) = related(m, qr, &mut walk_ops, hooks) else {
+                        drop(query_target);
+                        drop(query_counts);
+                        drop(cons_counts);
+                        drop(comp_roles);
+                        drop(role_to_comp);
+                        drop(role_supers_cache);
+                        drop(active_roles);
+                        hooks.release_to(entry_mark);
+                        return empty_sat(Some(QcrIncomplete::Stopped));
+                    };
+                    if rel {
+                        matched_cid = Some(cid);
+                        break;
+                    }
+                }
+                if matched_cid.is_some() {
+                    break;
+                }
+            }
+            if let Some(cid) = matched_cid {
+                query_target[qi] = cid;
+                query_counts[cid] += 1;
+            } else {
+                unmatched_count += 1;
+            }
+        }
+    }
+
+    let matched_query_count = queries.len().saturating_sub(unmatched_count);
+    let unmatched_bytes = unmatched_count.saturating_mul(size_of::<usize>());
+    let group_bytes = ncomp
+        .saturating_mul(
+            size_of::<Vec<&CardConstraint>>().saturating_add(size_of::<Vec<(usize, &CardQuery)>>()),
+        )
+        .saturating_add(
+            constraints
+                .len()
+                .saturating_mul(size_of::<&CardConstraint>()),
+        )
+        .saturating_add(matched_query_count.saturating_mul(size_of::<(usize, &CardQuery)>()))
+        .saturating_add(unmatched_bytes);
+    if !hooks.take(group_bytes) {
+        drop(query_target);
+        drop(query_counts);
+        drop(cons_counts);
+        drop(comp_roles);
+        drop(role_to_comp);
+        drop(role_supers_cache);
+        drop(active_roles);
+        hooks.release_to(entry_mark);
+        return empty_sat(Some(QcrIncomplete::Stopped));
+    }
+    let mut comp_cons: Vec<Vec<&CardConstraint>> = Vec::with_capacity(ncomp);
+    for &cnt in &cons_counts {
+        comp_cons.push(Vec::with_capacity(cnt));
+    }
     for c in constraints {
         let cid = role_to_comp[&c.role];
         comp_cons[cid].push(c);
@@ -3910,26 +4238,23 @@ fn solve_qcr_tracked(
         .forced_self
         .and_then(|fs| fs.roles.first().and_then(|r| role_to_comp.get(r).copied()));
 
-    let mut comp_queries: Vec<Vec<(usize, &CardQuery)>> = vec![Vec::new(); ncomp];
-    let mut unmatched_queries: Vec<usize> = Vec::new();
+    let mut comp_queries: Vec<Vec<(usize, &CardQuery)>> = Vec::with_capacity(ncomp);
+    for &cnt in &query_counts {
+        comp_queries.push(Vec::with_capacity(cnt));
+    }
+    let mut unmatched_queries: Vec<usize> = Vec::with_capacity(unmatched_count);
     for (qi, q) in queries.iter().enumerate() {
-        let qr = q.role();
-        if let Some(&cid) = role_to_comp.get(&qr) {
+        let cid = query_target[qi];
+        if cid != usize::MAX {
             comp_queries[cid].push((qi, q));
         } else {
-            let mut matching_cids = Vec::new();
-            for (cid, members) in comp_roles.iter().enumerate() {
-                if members.iter().any(|&m| related(m, qr)) {
-                    matching_cids.push(cid);
-                }
-            }
-            if !matching_cids.is_empty() {
-                comp_queries[matching_cids[0]].push((qi, q));
-            } else {
-                unmatched_queries.push(qi);
-            }
+            unmatched_queries.push(qi);
         }
     }
+    drop(query_target);
+    drop(query_counts);
+    drop(cons_counts);
+    hooks.release(count_bytes);
 
     let mut all_entailed: Vec<usize> = Vec::new();
     let mut all_forced_overlaps: Vec<Vec<Ex>> = Vec::new();
@@ -3964,6 +4289,7 @@ fn solve_qcr_tracked(
             hooks.release(old_b);
         }
     }
+    hooks.release(unmatched_bytes);
 
     let mut overall_incomplete = base_incomplete;
     for cid in 0..ncomp {
@@ -4227,9 +4553,17 @@ fn build_role_masks(
     }
 }
 
+enum LocalAtomsBuild {
+    Ok(Vec<u32>),
+    Budget,
+    Stopped,
+}
+
 /// Collects sorted deduplicated concept atoms appearing in `cons`, `forced_self`,
-/// `witness_graph`, `comp_ranges`, and optional `queries`.
-fn collect_local_atoms(
+/// `witness_graph`, `comp_ranges`, and optional `queries`, pre-admitting every unique
+/// atom insertion through `hooks` so duplicate premises never allocate `O(cons.len())`.
+#[allow(clippy::too_many_arguments)]
+fn collect_local_atoms_admitted(
     roles: &[Role],
     cons: &[&CardConstraint],
     forced_self: Option<&ForcedSelf>,
@@ -4237,30 +4571,99 @@ fn collect_local_atoms(
     comp_ranges: &[(usize, usize)],
     queries: &[(usize, &CardQuery)],
     bg: &QcrBackground,
-) -> Vec<u32> {
+    max_atoms: usize,
+    hooks: &mut HookTracker<'_>,
+) -> LocalAtomsBuild {
+    let mark = hooks.held();
     let mut atoms: Vec<u32> = Vec::new();
+    let mut ops = 0usize;
+    let mut feed = |expr: &FillerExpr, atoms: &mut Vec<u32>, hooks: &mut HookTracker<'_>| {
+        ops += 1;
+        if ops.is_multiple_of(64) && hooks.poll(1) {
+            return Err(());
+        }
+        expr.collect_atoms_unique_admitted(atoms, Some(max_atoms), hooks)
+    };
     for c in cons {
-        c.filler.collect_atoms(&mut atoms);
+        match feed(&c.filler, &mut atoms, hooks) {
+            Ok(true) => {}
+            Ok(false) => {
+                drop(atoms);
+                hooks.release_to(mark);
+                return LocalAtomsBuild::Budget;
+            }
+            Err(()) => {
+                drop(atoms);
+                hooks.release_to(mark);
+                return LocalAtomsBuild::Stopped;
+            }
+        }
     }
     if let Some(fs) = forced_self {
-        fs.filler.collect_atoms(&mut atoms);
+        match feed(&fs.filler, &mut atoms, hooks) {
+            Ok(true) => {}
+            Ok(false) => {
+                drop(atoms);
+                hooks.release_to(mark);
+                return LocalAtomsBuild::Budget;
+            }
+            Err(()) => {
+                drop(atoms);
+                hooks.release_to(mark);
+                return LocalAtomsBuild::Stopped;
+            }
+        }
     }
     if let Some(wg) = witness_graph {
         for (r, f) in &wg.witnesses {
             if roles.binary_search(r).is_ok() {
-                f.collect_atoms(&mut atoms);
+                match feed(f, &mut atoms, hooks) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        drop(atoms);
+                        hooks.release_to(mark);
+                        return LocalAtomsBuild::Budget;
+                    }
+                    Err(()) => {
+                        drop(atoms);
+                        hooks.release_to(mark);
+                        return LocalAtomsBuild::Stopped;
+                    }
+                }
             }
         }
     }
     for &(_, ridx) in comp_ranges {
-        bg.role_ranges[ridx].1.collect_atoms(&mut atoms);
+        match feed(&bg.role_ranges[ridx].1, &mut atoms, hooks) {
+            Ok(true) => {}
+            Ok(false) => {
+                drop(atoms);
+                hooks.release_to(mark);
+                return LocalAtomsBuild::Budget;
+            }
+            Err(()) => {
+                drop(atoms);
+                hooks.release_to(mark);
+                return LocalAtomsBuild::Stopped;
+            }
+        }
     }
     for &(_, q) in queries {
-        q.filler().collect_atoms(&mut atoms);
+        match feed(q.filler(), &mut atoms, hooks) {
+            Ok(true) => {}
+            Ok(false) => {
+                drop(atoms);
+                hooks.release_to(mark);
+                return LocalAtomsBuild::Budget;
+            }
+            Err(()) => {
+                drop(atoms);
+                hooks.release_to(mark);
+                return LocalAtomsBuild::Stopped;
+            }
+        }
     }
-    atoms.sort_unstable();
-    atoms.dedup();
-    atoms
+    LocalAtomsBuild::Ok(atoms)
 }
 
 fn solve_component(
@@ -4302,35 +4705,74 @@ fn solve_component(
         }
     }
 
-    // Check whether queries introduce extra atoms or roles beyond the core constraints.
-    let mut core_only_atoms = Vec::new();
-    for c in cons {
-        c.filler.collect_atoms(&mut core_only_atoms);
+    // Check whether queries introduce extra atoms or roles beyond the core constraints,
+    // pre-admitting unique core atoms through `hooks` so duplicate premises never over-allocate.
+    let core_atoms_mark = hooks.held();
+    let mut core_only_atoms: Vec<u32> = Vec::new();
+    let mut atom_scan_ok = true;
+    for (ci, c) in cons.iter().enumerate() {
+        if (ci > 0 && ci.is_multiple_of(64) && hooks.poll(1))
+            || c.filler
+                .collect_atoms_unique_admitted(&mut core_only_atoms, None, hooks)
+                .is_err()
+        {
+            atom_scan_ok = false;
+            break;
+        }
     }
-    if let Some(fs) = extra.forced_self {
-        fs.filler.collect_atoms(&mut core_only_atoms);
+    if atom_scan_ok
+        && let Some(fs) = extra.forced_self
+        && fs
+            .filler
+            .collect_atoms_unique_admitted(&mut core_only_atoms, None, hooks)
+            .is_err()
+    {
+        atom_scan_ok = false;
     }
-    if let Some(wg) = extra.witness_graph {
-        for (r, f) in &wg.witnesses {
-            if core_roles.binary_search(r).is_ok() {
-                f.collect_atoms(&mut core_only_atoms);
+    if atom_scan_ok && let Some(wg) = extra.witness_graph {
+        for (wi, (r, f)) in wg.witnesses.iter().enumerate() {
+            if wi > 0 && wi.is_multiple_of(64) && hooks.poll(1) {
+                atom_scan_ok = false;
+                break;
+            }
+            if core_roles.binary_search(r).is_ok()
+                && f.collect_atoms_unique_admitted(&mut core_only_atoms, None, hooks)
+                    .is_err()
+            {
+                atom_scan_ok = false;
+                break;
             }
         }
     }
-    core_only_atoms.sort_unstable();
-    core_only_atoms.dedup();
-
-    let mut query_atoms = Vec::new();
-    for &(_, q) in queries {
-        q.filler().collect_atoms(&mut query_atoms);
+    if !atom_scan_ok {
+        drop(core_only_atoms);
+        drop(all_roles);
+        hooks.release_to(entry_mark);
+        return QcrOutcome::Sat {
+            entailed: Vec::new(),
+            forced_overlap_disjs: Vec::new(),
+            incomplete: Some(QcrIncomplete::Stopped),
+        };
     }
-    query_atoms.sort_unstable();
-    query_atoms.dedup();
-    let queries_add_atoms = query_atoms
-        .iter()
-        .any(|a| core_only_atoms.binary_search(a).is_err());
+    let mut queries_add_atoms = false;
+    for (qi, &(_, q)) in queries.iter().enumerate() {
+        if qi > 0 && qi.is_multiple_of(64) && hooks.poll(1) {
+            drop(core_only_atoms);
+            drop(all_roles);
+            hooks.release_to(entry_mark);
+            return QcrOutcome::Sat {
+                entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
+                incomplete: Some(QcrIncomplete::Stopped),
+            };
+        }
+        if q.filler().has_atom_outside(&core_only_atoms) {
+            queries_add_atoms = true;
+            break;
+        }
+    }
     drop(core_only_atoms);
-    drop(query_atoms);
+    hooks.release_to(core_atoms_mark);
 
     if !queries_add_roles && !queries_add_atoms {
         let out = solve_role_set(&all_roles, cons, queries, bg, budget, extra, hooks);
@@ -4557,20 +4999,7 @@ fn solve_role_set(
         }
     };
 
-    let atoms_est = budget.max_atoms.min(63).saturating_add(1);
-    let atoms_pre = atoms_est.saturating_mul(size_of::<u32>());
-    if !hooks.take(atoms_pre) {
-        drop(role_idx);
-        drop(role_masks);
-        drop(comp_ranges);
-        hooks.release_to(entry_mark);
-        return QcrOutcome::Sat {
-            entailed: Vec::new(),
-            forced_overlap_disjs: Vec::new(),
-            incomplete: Some(QcrIncomplete::Stopped),
-        };
-    }
-    let atoms = collect_local_atoms(
+    let atoms = match collect_local_atoms_admitted(
         roles,
         cons,
         extra.forced_self,
@@ -4578,32 +5007,33 @@ fn solve_role_set(
         &comp_ranges,
         queries,
         bg,
-    );
-    let atoms_actual = atoms.capacity().saturating_mul(size_of::<u32>());
-    if atoms_actual > atoms_pre && !hooks.take(atoms_actual - atoms_pre) {
-        drop(atoms);
-        drop(role_idx);
-        drop(role_masks);
-        drop(comp_ranges);
-        hooks.release_to(entry_mark);
-        return QcrOutcome::Sat {
-            entailed: Vec::new(),
-            forced_overlap_disjs: Vec::new(),
-            incomplete: Some(QcrIncomplete::Stopped),
-        };
-    }
-    if atoms.len() > budget.max_atoms.min(63) {
-        drop(atoms);
-        drop(role_idx);
-        drop(role_masks);
-        drop(comp_ranges);
-        hooks.release_to(entry_mark);
-        return QcrOutcome::Sat {
-            entailed: Vec::new(),
-            forced_overlap_disjs: Vec::new(),
-            incomplete: Some(QcrIncomplete::Budget),
-        };
-    }
+        budget.max_atoms.min(63),
+        hooks,
+    ) {
+        LocalAtomsBuild::Ok(a) => a,
+        LocalAtomsBuild::Budget => {
+            drop(role_idx);
+            drop(role_masks);
+            drop(comp_ranges);
+            hooks.release_to(entry_mark);
+            return QcrOutcome::Sat {
+                entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
+                incomplete: Some(QcrIncomplete::Budget),
+            };
+        }
+        LocalAtomsBuild::Stopped => {
+            drop(role_idx);
+            drop(role_masks);
+            drop(comp_ranges);
+            hooks.release_to(entry_mark);
+            return QcrOutcome::Sat {
+                entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
+                incomplete: Some(QcrIncomplete::Stopped),
+            };
+        }
+    };
 
     let out = solve_component_with_atoms(
         roles,
@@ -7004,16 +7434,49 @@ fn solve_component_with_atoms(
             }
         }
         // Close `neg_relevant_mask` downward under `local_subs` (`a ⊑ b`) and `local_clauses`.
+        let mut neg_mask_ops = 0usize;
         let mut changed = true;
         while changed {
             changed = false;
             for &(ba, bb) in &local_subs {
+                neg_mask_ops += 1;
+                if neg_mask_ops.is_multiple_of(32) && hooks.poll(1) {
+                    drop(sat_witness);
+                    drop(lin_cons);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
                 if ((neg_relevant_mask >> bb) & 1 != 0) && ((neg_relevant_mask >> ba) & 1 == 0) {
                     neg_relevant_mask |= 1u64 << ba;
                     changed = true;
                 }
             }
             for &(bm, hm) in &local_clauses {
+                neg_mask_ops += 1;
+                if neg_mask_ops.is_multiple_of(32) && hooks.poll(1) {
+                    drop(sat_witness);
+                    drop(lin_cons);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
                 if (hm & neg_relevant_mask) != 0 && (bm & !neg_relevant_mask) != 0 {
                     neg_relevant_mask |= bm;
                     changed = true;
@@ -7076,6 +7539,7 @@ fn solve_component_with_atoms(
             true
         };
 
+        let mut neg_ops = 0usize;
         for (vi, &(rm, cm)) in regions.iter().enumerate() {
             if vi.is_multiple_of(8) && hooks.poll(1) {
                 overlap_stopped = true;
@@ -7090,16 +7554,44 @@ fn solve_component_with_atoms(
                     let bmask = 1u64 << bit;
                     // Skip `¬a` if `pos_atoms` already forces `a = 0` via disjointness or a
                     // negative propositional clause (`pos ∧ a → ⊥`).
-                    let implied_false = local_disj
-                        .iter()
-                        .any(|&d| (d & bmask) != 0 && (d & cm) != 0)
-                        || local_clauses.iter().any(|&(bm, hm)| {
-                            hm == 0 && (bm & bmask) != 0 && (bm & !bmask & !cm) == 0
-                        });
+                    let mut implied_false = false;
+                    for &d in &local_disj {
+                        neg_ops += 1;
+                        if neg_ops.is_multiple_of(32) && hooks.poll(1) {
+                            overlap_stopped = true;
+                            break;
+                        }
+                        if (d & bmask) != 0 && (d & cm) != 0 {
+                            implied_false = true;
+                            break;
+                        }
+                    }
+                    if overlap_stopped {
+                        break;
+                    }
+                    if !implied_false {
+                        for &(bm, hm) in &local_clauses {
+                            neg_ops += 1;
+                            if neg_ops.is_multiple_of(32) && hooks.poll(1) {
+                                overlap_stopped = true;
+                                break;
+                            }
+                            if hm == 0 && (bm & bmask) != 0 && (bm & !bmask & !cm) == 0 {
+                                implied_false = true;
+                                break;
+                            }
+                        }
+                    }
+                    if overlap_stopped {
+                        break;
+                    }
                     if !implied_false {
                         eff_neg_atoms.push(a);
                     }
                 }
+            }
+            if overlap_stopped {
+                break;
             }
             if pos_atoms.len() < 2 && eff_neg_atoms.is_empty() {
                 continue;
@@ -10372,5 +10864,441 @@ mod tests {
             h_wg.held, 0,
             "WitnessGraph stop must release all held bytes"
         );
+    }
+
+    #[test]
+    fn r4_p1_skewed_component_grouping_zero_deficit_and_cap_enforcement() {
+        use crate::classify::numeric::tests::{admit_add, admit_begin, admit_end, measure, sample};
+
+        struct StrictHooks {
+            cap: Option<usize>,
+            held: usize,
+            peak: usize,
+            grow_over: usize,
+            nonterminal_release_over: usize,
+        }
+        impl SolveHooks for StrictHooks {
+            fn grow(&mut self, bytes: usize) -> bool {
+                let live = sample().live;
+                self.grow_over = self.grow_over.max(live.saturating_sub(self.held));
+                let Some(next) = self.held.checked_add(bytes) else {
+                    return false;
+                };
+                if self.cap.is_some_and(|c| next > c) {
+                    return false;
+                }
+                self.held = next;
+                self.peak = self.peak.max(next);
+                admit_add(bytes as isize);
+                true
+            }
+            fn release(&mut self, bytes: usize) {
+                self.held = self.held.saturating_sub(bytes);
+                admit_add(-(bytes as isize));
+                if self.held > 0 {
+                    let live = sample().live;
+                    self.nonterminal_release_over = self
+                        .nonterminal_release_over
+                        .max(live.saturating_sub(self.held));
+                }
+            }
+            fn poll_work(&mut self, _: usize) -> bool {
+                false
+            }
+        }
+
+        let bg = QcrBackground::default();
+        // Exercise skewed single-role premise & query groupings at powers-of-two+1 boundaries
+        // (129 and 4,097), plus explicit tight caps matching the Round-4 admission probe.
+        for &(n_cons, n_queries, tight_cap) in &[
+            (129usize, 0usize, 2073usize),
+            (129, 129, 4096),
+            (4097, 0, 49_689),
+            (4097, 129, 55_000),
+        ] {
+            let mut cons = Vec::with_capacity(n_cons);
+            for i in 0..n_cons {
+                cons.push(CardConstraint {
+                    role: 0,
+                    filler: FillerExpr::Atom((i % 2) as u32),
+                    kind: CardKind::Min,
+                    n: 10,
+                });
+            }
+            let mut queries = Vec::with_capacity(n_queries);
+            for i in 0..n_queries {
+                queries.push(CardQuery::AtLeast {
+                    role: if i % 4 == 0 { 1 } else { 0 },
+                    filler: FillerExpr::Atom((i % 2) as u32),
+                    n: 5,
+                });
+            }
+
+            // First unbounded run to observe exact admitted peak and verify zero live deficit.
+            let mut unb = StrictHooks {
+                cap: None,
+                held: 0,
+                peak: 0,
+                grow_over: 0,
+                nonterminal_release_over: 0,
+            };
+            admit_begin();
+            let (_, unb_measured) = measure(|| {
+                let (out, retained) = solve_qcr_with_retained_hooks(
+                    &cons,
+                    &queries,
+                    &bg,
+                    SolveBudget::default(),
+                    QcrExtra::default(),
+                    &mut unb,
+                );
+                assert_eq!(unb.held, retained);
+                assert!(sample().live <= unb.held);
+                drop(out);
+                unb.release(retained);
+                assert_eq!(sample().live, 0);
+            });
+            let (_, unb_over) = admit_end();
+            assert_eq!(unb.held, 0);
+            assert_eq!(
+                unb_over, 0,
+                "skewed ({n_cons},{n_queries}) unbounded: {unb_over} live bytes exceeded admitted"
+            );
+            assert_eq!(
+                unb.grow_over, 0,
+                "skewed ({n_cons},{n_queries}) unbounded: grow deficit {}",
+                unb.grow_over
+            );
+            assert_eq!(
+                unb.nonterminal_release_over, 0,
+                "skewed ({n_cons},{n_queries}) unbounded: nonterminal release deficit {}",
+                unb.nonterminal_release_over
+            );
+            assert!(
+                unb_measured.peak <= unb.peak,
+                "skewed ({n_cons},{n_queries}) unbounded: peak {} > admitted peak {}",
+                unb_measured.peak,
+                unb.peak
+            );
+
+            // Capped runs: both the explicit tight cap (stopping mid-grouping) and full peak cap.
+            for cap in [tight_cap, unb.peak] {
+                let mut capped = StrictHooks {
+                    cap: Some(cap),
+                    held: 0,
+                    peak: 0,
+                    grow_over: 0,
+                    nonterminal_release_over: 0,
+                };
+                admit_begin();
+                let (_, measured) = measure(|| {
+                    let (out, retained) = solve_qcr_with_retained_hooks(
+                        &cons,
+                        &queries,
+                        &bg,
+                        SolveBudget::default(),
+                        QcrExtra::default(),
+                        &mut capped,
+                    );
+                    assert_eq!(capped.held, retained);
+                    assert!(sample().live <= capped.held);
+                    drop(out);
+                    capped.release(retained);
+                    assert_eq!(sample().live, 0);
+                });
+                let (_, over) = admit_end();
+                assert_eq!(capped.held, 0);
+                assert_eq!(
+                    over, 0,
+                    "skewed ({n_cons},{n_queries}) cap={cap}: {over} live bytes exceeded admitted"
+                );
+                assert_eq!(
+                    capped.grow_over, 0,
+                    "skewed ({n_cons},{n_queries}) cap={cap}: grow deficit {}",
+                    capped.grow_over
+                );
+                assert_eq!(
+                    capped.nonterminal_release_over, 0,
+                    "skewed ({n_cons},{n_queries}) cap={cap}: nonterminal release deficit {}",
+                    capped.nonterminal_release_over
+                );
+                assert!(
+                    measured.peak <= cap,
+                    "skewed ({n_cons},{n_queries}) cap={cap}: live peak {} > cap",
+                    measured.peak
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r4_p2_bounded_polling_compaction_copy_graph_and_signed_overlap() {
+        struct PollLimitHooks {
+            limit: usize,
+            polls: usize,
+            held: usize,
+        }
+        impl SolveHooks for PollLimitHooks {
+            fn grow(&mut self, bytes: usize) -> bool {
+                self.held = self.held.saturating_add(bytes);
+                true
+            }
+            fn release(&mut self, bytes: usize) {
+                self.held = self.held.saturating_sub(bytes);
+            }
+            fn poll_work(&mut self, units: usize) -> bool {
+                self.polls = self.polls.saturating_add(units);
+                self.polls >= self.limit
+            }
+        }
+
+        // 1. Wide Phase I compaction row copy (`real_cols = 128`, 2 equality rows):
+        //    Measure exact total polls of `SimplexTableau::phase_one`, then stop 1 poll before
+        //    completion so cancellation fires inside the chunked row-copy loop itself.
+        let wide_nvars = 128usize;
+        let row0: Vec<usize> = (0..64).collect();
+        let row1: Vec<usize> = (64..128).collect();
+        let wide_cons = vec![
+            LinConstraint::unit_sum(&row0, Sense::Eq, 10),
+            LinConstraint::unit_sum(&row1, Sense::Eq, 10),
+        ];
+        let mut h_unb = PollLimitHooks {
+            limit: usize::MAX,
+            polls: 0,
+            held: 0,
+        };
+        {
+            let mut tr = HookTracker::new(&mut h_unb);
+            let tab = SimplexTableau::phase_one(wide_nvars, &wide_cons, 1000, &mut tr);
+            assert!(tab.is_ok(), "wide feasible LP must pass Phase I");
+        }
+        let total_p1_polls = h_unb.polls;
+        assert!(
+            total_p1_polls >= 10,
+            "wide 128-col Phase I + compaction copy must poll across bounded chunks, got {total_p1_polls}"
+        );
+        // Stopping right inside the final chunked row-copy loop (`total_p1_polls - 1` and `- 2`).
+        for cut in [total_p1_polls - 2, total_p1_polls - 1] {
+            let mut h_cut = PollLimitHooks {
+                limit: cut,
+                polls: 0,
+                held: 0,
+            };
+            {
+                let mut tr = HookTracker::new(&mut h_cut);
+                let res = SimplexTableau::phase_one(wide_nvars, &wide_cons, 1000, &mut tr);
+                assert!(
+                    matches!(res, Err(LpStatus::Stopped)),
+                    "cut={cut}/{total_p1_polls}: expected Stopped inside compaction row copy"
+                );
+            }
+            assert_eq!(
+                h_cut.held, 0,
+                "compaction row-copy stop must release all bytes"
+            );
+            assert_eq!(h_cut.polls, cut);
+        }
+
+        // 2. Large witness-graph role connectivity walk (`roles_related` over many witness edges).
+        let mut big_wg = WitnessGraph::default();
+        for i in 0..64usize {
+            big_wg.witnesses.push(((i % 8) as Role, FillerExpr::Top));
+        }
+        for i in 0..64usize {
+            for j in (i + 1)..64usize {
+                if (i % 8) != (j % 8) && big_wg.edges.len() < 512 {
+                    big_wg.edges.push((i, j));
+                }
+            }
+        }
+        let role_cons: Vec<CardConstraint> = (0..8u32)
+            .map(|r| CardConstraint {
+                role: r,
+                filler: FillerExpr::Top,
+                kind: CardKind::Max,
+                n: 100,
+            })
+            .collect();
+        let mut h_walk = PollLimitHooks {
+            limit: 4,
+            polls: 0,
+            held: 0,
+        };
+        let out_walk = solve_qcr_with_hooks(
+            &role_cons,
+            &[],
+            &QcrBackground::default(),
+            SolveBudget::default(),
+            QcrExtra {
+                witness_graph: Some(&big_wg),
+                ..QcrExtra::default()
+            },
+            &mut h_walk,
+        );
+        assert!(matches!(
+            out_walk,
+            QcrOutcome::Sat {
+                incomplete: Some(QcrIncomplete::Stopped),
+                ..
+            }
+        ));
+        assert_eq!(h_walk.held, 0);
+        assert_eq!(h_walk.polls, 4);
+
+        // 3. Direct chromatic clique search & greedy list-coloring inner-loop stops.
+        let k_dense = 40usize;
+        let dense_adj: Vec<Vec<usize>> = (0..k_dense)
+            .map(|u| (0..k_dense).filter(|&v| v != u).collect())
+            .collect();
+        let all_nodes: Vec<usize> = (0..k_dense).collect();
+        let mut h_chi = PollLimitHooks {
+            limit: 8,
+            polls: 0,
+            held: 0,
+        };
+        {
+            let mut tr = HookTracker::new(&mut h_chi);
+            let res = induced_chromatic_number(&all_nodes, &dense_adj, &mut tr);
+            assert!(matches!(res, ChromaticResult::Stopped));
+        }
+        assert_eq!(h_chi.held, 0);
+        assert_eq!(h_chi.polls, 8);
+
+        let node_vars: Vec<Vec<usize>> = (0..k_dense).map(|_| (0..16).collect()).collect();
+        let sat_witness = vec![3u128; 16];
+        let mut h_lc = PollLimitHooks {
+            limit: 4,
+            polls: 0,
+            held: 0,
+        };
+        {
+            let mut tr = HookTracker::new(&mut h_lc);
+            let res = verify_witness_list_coloring(&dense_adj, &node_vars, &sat_witness, &mut tr);
+            assert!(matches!(res, ColoringVerify::Stopped));
+        }
+        assert_eq!(h_lc.held, 0);
+        assert_eq!(h_lc.polls, 4);
+
+        // 4. Signed-overlap verification inner scan (`verify_overlaps = true` with negative
+        //    literals and background clauses/disjointness): measure polls without overlap
+        //    verification, then stop just past that baseline to prove stop fires INSIDE
+        //    `verify_overlaps`.
+        let mut bg = QcrBackground::default();
+        // Add many filler disjointness/clauses over atoms 0..6 so `local_disj`/`local_clauses`
+        // and `covered` are populated with non-trivial scan work inside `verify_overlaps`.
+        for _ in 0..32usize {
+            bg.atom_clauses.push((vec![0, 1, 2, 3], Vec::new()));
+            bg.atom_clauses.push((vec![1, 2, 3, 4], Vec::new()));
+            bg.atom_disjoint.push(vec![4, 5]);
+        }
+        let mut ov_cons = Vec::new();
+        for a in 0..5u32 {
+            ov_cons.push(CardConstraint {
+                role: 0,
+                filler: FillerExpr::Atom(a),
+                kind: CardKind::Min,
+                n: 20,
+            });
+        }
+        ov_cons.push(CardConstraint {
+            role: 0,
+            filler: FillerExpr::Atom(5),
+            kind: CardKind::Max,
+            n: 10,
+        });
+        ov_cons.push(CardConstraint {
+            role: 0,
+            filler: FillerExpr::Top,
+            kind: CardKind::Max,
+            n: 100,
+        });
+        let mut covered: Vec<SignedOverlap> = Vec::new();
+        let mut next_ex = 500u32;
+        for i in 0..5u32 {
+            for j in (i + 1)..5u32 {
+                covered.push((0, vec![i, j], vec![5], next_ex));
+                next_ex += 1;
+            }
+        }
+
+        let mut h_no_ov = PollLimitHooks {
+            limit: usize::MAX,
+            polls: 0,
+            held: 0,
+        };
+        let out_no_ov = solve_qcr_with_hooks(
+            &ov_cons,
+            &[],
+            &bg,
+            SolveBudget::default(),
+            QcrExtra {
+                covered_overlaps: Some(&covered),
+                verify_overlaps: false,
+                ..QcrExtra::default()
+            },
+            &mut h_no_ov,
+        );
+        assert!(matches!(
+            out_no_ov,
+            QcrOutcome::Sat {
+                incomplete: None,
+                ..
+            }
+        ));
+        let baseline_polls = h_no_ov.polls;
+
+        let mut h_ov_full = PollLimitHooks {
+            limit: usize::MAX,
+            polls: 0,
+            held: 0,
+        };
+        let _ = solve_qcr_with_hooks(
+            &ov_cons,
+            &[],
+            &bg,
+            SolveBudget::default(),
+            QcrExtra {
+                covered_overlaps: Some(&covered),
+                verify_overlaps: true,
+                ..QcrExtra::default()
+            },
+            &mut h_ov_full,
+        );
+        assert!(
+            h_ov_full.polls > baseline_polls + 4,
+            "signed-overlap verification must issue inner polls past ILP baseline ({baseline_polls} -> {})",
+            h_ov_full.polls
+        );
+
+        let cut_ov = baseline_polls + 2;
+        let mut h_ov_stop = PollLimitHooks {
+            limit: cut_ov,
+            polls: 0,
+            held: 0,
+        };
+        let out_ov_stop = solve_qcr_with_hooks(
+            &ov_cons,
+            &[],
+            &bg,
+            SolveBudget::default(),
+            QcrExtra {
+                covered_overlaps: Some(&covered),
+                verify_overlaps: true,
+                ..QcrExtra::default()
+            },
+            &mut h_ov_stop,
+        );
+        assert!(
+            matches!(
+                out_ov_stop,
+                QcrOutcome::Sat {
+                    incomplete: Some(QcrIncomplete::Stopped),
+                    ..
+                }
+            ),
+            "expected Stopped inside signed-overlap verification at poll {cut_ov}"
+        );
+        assert_eq!(h_ov_stop.held, 0);
+        assert_eq!(h_ov_stop.polls, cut_ov);
     }
 }
