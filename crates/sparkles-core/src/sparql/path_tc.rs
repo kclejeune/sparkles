@@ -267,8 +267,10 @@ fn push_pair_admitted(ctx: &Ctx, emit: EmitTarget, s: u64, o: u64, out: &mut Tab
 
 /// Roll back `out` to `saved_len` and release any provisional column capacity if a
 /// memory-budget refusal occurs while TC scratch is held, allowing clean fallback to
-/// low-memory streaming BFS. Callers should drop `tc_charge` first when `saved_len > 0`
-/// so any shrinking reallocation has full headroom.
+/// low-memory streaming BFS. Callers must drop all SCC scratch allocations *before*
+/// dropping `tc_charge` and invoking this helper; when `saved_len > 0`, any moving
+/// `shrink_to_fit` is only attempted if the sum of current column capacities plus the
+/// prospective replacement column fits the query memory budget.
 #[inline]
 fn rollback_on_mem_err(ctx: &Ctx, out: &mut Table, saved_len: usize, err: Error) -> Result<bool> {
     if is_memory_budget_error(&err) {
@@ -279,10 +281,20 @@ fn rollback_on_mem_err(ctx: &Ctx, out: &mut Table, saved_len: usize, err: Error)
             out.len = 0;
         } else {
             out.truncate(saved_len);
-            let move_bytes = (saved_len as u64).saturating_mul(8);
-            for col in &mut out.cols {
-                if col.capacity() > saved_len && move_bytes <= ctx.memory_room() {
-                    col.shrink_to_fit();
+            for i in 0..out.cols.len() {
+                if out.cols[i].capacity() > saved_len {
+                    let cur_ids: usize = out
+                        .cols
+                        .iter()
+                        .map(Vec::capacity)
+                        .fold(0usize, usize::saturating_add);
+                    let peak_ids = cur_ids.saturating_add(saved_len);
+                    let peak_bytes = (peak_ids as u64).saturating_mul(8);
+                    if peak_bytes <= ctx.memory_room()
+                        && ctx.check_output_bytes(peak_ids, 1).is_ok()
+                    {
+                        out.cols[i].shrink_to_fit();
+                    }
                 }
             }
         }
@@ -445,6 +457,7 @@ fn try_eval_var_var_with_stripe_cap(
             return Ok(false);
         }
     }
+    drop(preds);
     ctx.check()?;
 
     let saved_len = out.len();
@@ -453,8 +466,11 @@ fn try_eval_var_var_with_stripe_cap(
     if raw_edges.is_empty() {
         drop(raw_edges);
         drop(tc_charge);
-        if spec.min == 0 {
-            emit_isolated_zero_length(ctx, spec, graph, bound_starts, emit, &[], out)?;
+        if spec.min == 0
+            && let Err(e) =
+                emit_isolated_zero_length(ctx, spec, graph, bound_starts, emit, &[], out)
+        {
+            return rollback_on_mem_err(ctx, out, saved_len, e);
         }
         return Ok(true);
     }
@@ -548,40 +564,45 @@ fn try_eval_var_var_with_stripe_cap(
     // Step 4: Fast path for same-variable `?x p+ ?x` and `?x p* ?x` — O(V + E), no DP needed!
     if emit.sv.is_some() && emit.sv == emit.ov {
         if spec.min == 1 {
-            match bound_starts {
-                None => {
-                    for u in 0..n {
-                        if u.is_multiple_of(CHECK_STRIDE) {
-                            ctx.check()?;
+            let emit_res: Result<()> = (|| {
+                match bound_starts {
+                    None => {
+                        for u in 0..n {
+                            if u.is_multiple_of(CHECK_STRIDE) {
+                                ctx.check()?;
+                            }
+                            if scc_sizes[scc_of[u] as usize] >= 2 || has_self_loop[u] {
+                                push_pair_admitted(ctx, emit, nodes[u], nodes[u], out)?;
+                            }
                         }
-                        if (scc_sizes[scc_of[u] as usize] >= 2 || has_self_loop[u])
-                            && let Err(e) = push_pair_admitted(ctx, emit, nodes[u], nodes[u], out)
-                        {
-                            drop(tc_charge);
-                            return rollback_on_mem_err(ctx, out, saved_len, e);
+                    }
+                    Some((starts, _)) => {
+                        for (i, &x) in starts.iter().enumerate() {
+                            if i.is_multiple_of(CHECK_STRIDE) {
+                                ctx.check()?;
+                            }
+                            if let Ok(u) = nodes.binary_search(&x)
+                                && (scc_sizes[scc_of[u] as usize] >= 2 || has_self_loop[u])
+                            {
+                                push_pair_admitted(ctx, emit, x, x, out)?;
+                            }
                         }
                     }
                 }
-                Some((starts, _)) => {
-                    for (i, &x) in starts.iter().enumerate() {
-                        if i.is_multiple_of(CHECK_STRIDE) {
-                            ctx.check()?;
-                        }
-                        if let Ok(u) = nodes.binary_search(&x)
-                            && (scc_sizes[scc_of[u] as usize] >= 2 || has_self_loop[u])
-                            && let Err(e) = push_pair_admitted(ctx, emit, x, x, out)
-                        {
-                            drop(tc_charge);
-                            return rollback_on_mem_err(ctx, out, saved_len, e);
-                        }
-                    }
-                }
-            }
-            if let Err(e) = ctx.check_output(out.len(), out.width()) {
-                drop(tc_charge);
-                return rollback_on_mem_err(ctx, out, saved_len, e);
-            }
-            return Ok(true);
+                ctx.check_output(out.len(), out.width())
+            })();
+            // Free all SCC and CSR allocations before releasing `tc_charge` and rolling back.
+            drop(nodes);
+            drop(offsets);
+            drop(targets);
+            drop(has_self_loop);
+            drop(scc_of);
+            drop(scc_sizes);
+            drop(tc_charge);
+            return match emit_res {
+                Ok(()) => Ok(true),
+                Err(e) => rollback_on_mem_err(ctx, out, saved_len, e),
+            };
         }
         // spec.min == 0 with sv == ov: every node in the active graph reaches itself.
         // Drop the graph/SCC buffers but keep `tc_charge` sized to `nodes` while `nodes`
@@ -592,32 +613,38 @@ fn try_eval_var_var_with_stripe_cap(
         drop(scc_of);
         drop(scc_sizes);
         let _ = tc_charge.resize(vec_bytes(&nodes));
-        match bound_starts {
-            None => {
-                for (i, &x) in nodes.iter().enumerate() {
-                    if i.is_multiple_of(CHECK_STRIDE) {
-                        ctx.check()?;
-                    }
-                    push_pair_admitted(ctx, emit, x, x, out)?;
-                }
-                ctx.check_output(out.len(), out.width())?;
-                emit_isolated_zero_length(ctx, spec, graph, None, emit, &nodes, out)?;
-            }
-            Some((starts, _)) => {
-                for (i, &x) in starts.iter().enumerate() {
-                    if i.is_multiple_of(CHECK_STRIDE) {
-                        ctx.check()?;
-                    }
-                    if nodes.binary_search(&x).is_ok() || is_node_in_graph(ctx, graph, x)? {
+        let emit_res: Result<()> = (|| {
+            match bound_starts {
+                None => {
+                    for (i, &x) in nodes.iter().enumerate() {
+                        if i.is_multiple_of(CHECK_STRIDE) {
+                            ctx.check()?;
+                        }
                         push_pair_admitted(ctx, emit, x, x, out)?;
                     }
+                    ctx.check_output(out.len(), out.width())?;
+                    emit_isolated_zero_length(ctx, spec, graph, None, emit, &nodes, out)?;
                 }
-                ctx.check_output(out.len(), out.width())?;
+                Some((starts, _)) => {
+                    for (i, &x) in starts.iter().enumerate() {
+                        if i.is_multiple_of(CHECK_STRIDE) {
+                            ctx.check()?;
+                        }
+                        if nodes.binary_search(&x).is_ok() || is_node_in_graph(ctx, graph, x)? {
+                            push_pair_admitted(ctx, emit, x, x, out)?;
+                        }
+                    }
+                    ctx.check_output(out.len(), out.width())?;
+                }
             }
-        }
+            Ok(())
+        })();
         drop(nodes);
         drop(tc_charge);
-        return Ok(true);
+        return match emit_res {
+            Ok(()) => Ok(true),
+            Err(e) => rollback_on_mem_err(ctx, out, saved_len, e),
+        };
     }
 
     // Step 5: Build `scc_members` CSR and condensed DAG CSR (all DAG edges satisfy child < c),
@@ -738,170 +765,157 @@ fn try_eval_var_var_with_stripe_cap(
         *peak_slot = ctx.mem_peak();
     }
 
-    let mut stripe_lo = 0usize;
-    while stripe_lo < k {
-        let stripe_hi = (stripe_lo + stripe_width).min(k);
-        let rows_in_stripe = k - stripe_lo;
-        let stripe_words = (stripe_hi - stripe_lo).div_ceil(64);
-        for chunk in bitset[..rows_in_stripe * stripe_words].chunks_mut(CHECK_STRIDE) {
-            chunk.fill(0);
-            ctx.check()?;
-        }
-
-        // Reverse-topological DP pass: every DAG edge satisfies `child < c`, so no SCC
-        // below `stripe_lo` can reach any target in `[stripe_lo..stripe_hi)`.
-        // Poll cancellation by work units (words OR-ed + edges visited) so a high-degree
-        // hub row observes cancellation promptly.
-        let mut dp_work = 0usize;
-        for c in stripe_lo..k {
-            dp_work += 1;
-            if dp_work >= CHECK_STRIDE {
-                dp_work = 0;
+    let dp_res: Result<()> = (|| {
+        let mut stripe_lo = 0usize;
+        while stripe_lo < k {
+            let stripe_hi = (stripe_lo + stripe_width).min(k);
+            let rows_in_stripe = k - stripe_lo;
+            let stripe_words = (stripe_hi - stripe_lo).div_ceil(64);
+            for chunk in bitset[..rows_in_stripe * stripe_words].chunks_mut(CHECK_STRIDE) {
+                chunk.fill(0);
                 ctx.check()?;
             }
-            let d_lo = dag_offsets[c] as usize;
-            let d_hi = dag_offsets[c + 1] as usize;
-            if d_lo == d_hi {
-                continue;
-            }
-            let dst_off = (c - stripe_lo) * stripe_words;
-            for &child_u32 in &dag_targets[d_lo..d_hi] {
-                let child = child_u32 as usize;
-                debug_assert!(child < c, "Tarjan SCC IDs must be in reverse topo order");
-                if child < stripe_lo {
-                    dp_work += 1;
-                    if dp_work >= CHECK_STRIDE {
-                        dp_work = 0;
-                        ctx.check()?;
-                    }
-                    continue;
-                }
-                if child < stripe_hi {
-                    let rel = child - stripe_lo;
-                    bitset[dst_off + (rel >> 6)] |= 1u64 << (rel & 63);
-                }
-                let src_off = (child - stripe_lo) * stripe_words;
-                let (earlier, rest) = bitset.split_at_mut(dst_off);
-                let src = &earlier[src_off..src_off + stripe_words];
-                let dst = &mut rest[..stripe_words];
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    *d |= s;
-                }
-                dp_work = dp_work.saturating_add(stripe_words.max(1));
+
+            // Reverse-topological DP pass: every DAG edge satisfies `child < c`, so no SCC
+            // below `stripe_lo` can reach any target in `[stripe_lo..stripe_hi)`.
+            // Poll cancellation by work units (words OR-ed + edges visited) so a high-degree
+            // hub row observes cancellation promptly.
+            let mut dp_work = 0usize;
+            for c in stripe_lo..k {
+                dp_work += 1;
                 if dp_work >= CHECK_STRIDE {
                     dp_work = 0;
                     ctx.check()?;
                 }
-            }
-        }
-
-        // Emission pass for all pairs `(u, v)` whose target `v` lives in `[stripe_lo..stripe_hi)`.
-        // Count every SCC visited, every bitset word inspected (including zero words), and
-        // every emitted pair toward `CHECK_STRIDE` so sparse stripes poll promptly.
-        let mut emit_work = 0usize;
-        for c in stripe_lo..k {
-            emit_work += 1;
-            if emit_work >= CHECK_STRIDE {
-                emit_work = 0;
-                ctx.check()?;
-            }
-            let sources: &[u32] = match &active_sources {
-                None => {
-                    &scc_mem_nodes[scc_mem_offsets[c] as usize..scc_mem_offsets[c + 1] as usize]
+                let d_lo = dag_offsets[c] as usize;
+                let d_hi = dag_offsets[c + 1] as usize;
+                if d_lo == d_hi {
+                    continue;
                 }
-                Some((a_off, a_nodes)) => &a_nodes[a_off[c] as usize..a_off[c + 1] as usize],
-            };
-            if sources.is_empty() {
-                continue;
-            }
-
-            // 1. Intra-SCC pairs (emitted in the unique stripe containing `c`).
-            if c < stripe_hi {
-                if scc_sizes[c] >= 2 {
-                    let members = &scc_mem_nodes
-                        [scc_mem_offsets[c] as usize..scc_mem_offsets[c + 1] as usize];
-                    for &u in sources {
-                        let xu = nodes[u as usize];
-                        for &v in members {
-                            let yv = nodes[v as usize];
-                            let (a, b) = if forward { (xu, yv) } else { (yv, xu) };
-                            if let Err(e) = push_pair_admitted(ctx, emit, a, b, out) {
-                                drop(bitset);
-                                drop(tc_charge);
-                                return rollback_on_mem_err(ctx, out, saved_len, e);
-                            }
-                            emit_work += 1;
-                            if emit_work >= CHECK_STRIDE {
-                                emit_work = 0;
-                                ctx.check()?;
-                            }
+                let dst_off = (c - stripe_lo) * stripe_words;
+                for &child_u32 in &dag_targets[d_lo..d_hi] {
+                    let child = child_u32 as usize;
+                    debug_assert!(child < c, "Tarjan SCC IDs must be in reverse topo order");
+                    if child < stripe_lo {
+                        dp_work += 1;
+                        if dp_work >= CHECK_STRIDE {
+                            dp_work = 0;
+                            ctx.check()?;
                         }
+                        continue;
                     }
-                } else {
-                    for &u in sources {
-                        if spec.min == 0 || has_self_loop[u as usize] {
-                            let xu = nodes[u as usize];
-                            if let Err(e) = push_pair_admitted(ctx, emit, xu, xu, out) {
-                                drop(bitset);
-                                drop(tc_charge);
-                                return rollback_on_mem_err(ctx, out, saved_len, e);
-                            }
-                            emit_work += 1;
-                            if emit_work >= CHECK_STRIDE {
-                                emit_work = 0;
-                                ctx.check()?;
-                            }
-                        }
+                    if child < stripe_hi {
+                        let rel = child - stripe_lo;
+                        bitset[dst_off + (rel >> 6)] |= 1u64 << (rel & 63);
+                    }
+                    let src_off = (child - stripe_lo) * stripe_words;
+                    let (earlier, rest) = bitset.split_at_mut(dst_off);
+                    let src = &earlier[src_off..src_off + stripe_words];
+                    let dst = &mut rest[..stripe_words];
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d |= s;
+                    }
+                    dp_work = dp_work.saturating_add(stripe_words.max(1));
+                    if dp_work >= CHECK_STRIDE {
+                        dp_work = 0;
+                        ctx.check()?;
                     }
                 }
             }
 
-            // 2. Inter-SCC pairs from `c` to every reachable target SCC in this stripe.
-            let row_off = (c - stripe_lo) * stripe_words;
-            let row_bits = &bitset[row_off..row_off + stripe_words];
-            for (w_idx, &word) in row_bits.iter().enumerate() {
+            // Emission pass for all pairs `(u, v)` whose target `v` lives in `[stripe_lo..stripe_hi)`.
+            // Count every SCC visited, every bitset word inspected (including zero words), and
+            // every emitted pair toward `CHECK_STRIDE` so sparse stripes poll promptly.
+            let mut emit_work = 0usize;
+            for c in stripe_lo..k {
                 emit_work += 1;
                 if emit_work >= CHECK_STRIDE {
                     emit_work = 0;
                     ctx.check()?;
                 }
-                let mut w = word;
-                while w != 0 {
-                    let bit = w.trailing_zeros() as usize;
-                    w &= w - 1;
-                    let target_scc = stripe_lo + (w_idx << 6) + bit;
-                    let target_members = &scc_mem_nodes[scc_mem_offsets[target_scc] as usize
-                        ..scc_mem_offsets[target_scc + 1] as usize];
-                    for &u in sources {
-                        let xu = nodes[u as usize];
-                        for &v in target_members {
-                            let yv = nodes[v as usize];
-                            let (a, b) = if forward { (xu, yv) } else { (yv, xu) };
-                            if let Err(e) = push_pair_admitted(ctx, emit, a, b, out) {
-                                drop(bitset);
-                                drop(tc_charge);
-                                return rollback_on_mem_err(ctx, out, saved_len, e);
+                let sources: &[u32] = match &active_sources {
+                    None => {
+                        &scc_mem_nodes[scc_mem_offsets[c] as usize..scc_mem_offsets[c + 1] as usize]
+                    }
+                    Some((a_off, a_nodes)) => &a_nodes[a_off[c] as usize..a_off[c + 1] as usize],
+                };
+                if sources.is_empty() {
+                    continue;
+                }
+
+                // 1. Intra-SCC pairs (emitted in the unique stripe containing `c`).
+                if c < stripe_hi {
+                    if scc_sizes[c] >= 2 {
+                        let members = &scc_mem_nodes
+                            [scc_mem_offsets[c] as usize..scc_mem_offsets[c + 1] as usize];
+                        for &u in sources {
+                            let xu = nodes[u as usize];
+                            for &v in members {
+                                let yv = nodes[v as usize];
+                                let (a, b) = if forward { (xu, yv) } else { (yv, xu) };
+                                push_pair_admitted(ctx, emit, a, b, out)?;
+                                emit_work += 1;
+                                if emit_work >= CHECK_STRIDE {
+                                    emit_work = 0;
+                                    ctx.check()?;
+                                }
                             }
-                            emit_work += 1;
-                            if emit_work >= CHECK_STRIDE {
-                                emit_work = 0;
-                                ctx.check()?;
+                        }
+                    } else {
+                        for &u in sources {
+                            if spec.min == 0 || has_self_loop[u as usize] {
+                                let xu = nodes[u as usize];
+                                push_pair_admitted(ctx, emit, xu, xu, out)?;
+                                emit_work += 1;
+                                if emit_work >= CHECK_STRIDE {
+                                    emit_work = 0;
+                                    ctx.check()?;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Inter-SCC pairs from `c` to every reachable target SCC in this stripe.
+                let row_off = (c - stripe_lo) * stripe_words;
+                let row_bits = &bitset[row_off..row_off + stripe_words];
+                for (w_idx, &word) in row_bits.iter().enumerate() {
+                    emit_work += 1;
+                    if emit_work >= CHECK_STRIDE {
+                        emit_work = 0;
+                        ctx.check()?;
+                    }
+                    let mut w = word;
+                    while w != 0 {
+                        let bit = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let target_scc = stripe_lo + (w_idx << 6) + bit;
+                        let target_members = &scc_mem_nodes[scc_mem_offsets[target_scc] as usize
+                            ..scc_mem_offsets[target_scc + 1] as usize];
+                        for &u in sources {
+                            let xu = nodes[u as usize];
+                            for &v in target_members {
+                                let yv = nodes[v as usize];
+                                let (a, b) = if forward { (xu, yv) } else { (yv, xu) };
+                                push_pair_admitted(ctx, emit, a, b, out)?;
+                                emit_work += 1;
+                                if emit_work >= CHECK_STRIDE {
+                                    emit_work = 0;
+                                    ctx.check()?;
+                                }
                             }
                         }
                     }
                 }
             }
+            ctx.check_output(out.len(), out.width())?;
+            stripe_lo = stripe_hi;
         }
-        if let Err(e) = ctx.check_output(out.len(), out.width()) {
-            drop(bitset);
-            drop(tc_charge);
-            return rollback_on_mem_err(ctx, out, saved_len, e);
-        }
-        stripe_lo = stripe_hi;
-    }
+        Ok(())
+    })();
 
-    // Free all DP working memory except `nodes`, retaining `nodes`'s physical charge while
-    // `emit_isolated_zero_length` binary-searches it for `p*`.
+    // Free all non-endpoint DP/SCC working memory before releasing `tc_charge` or running
+    // zero-length emission.
     drop(bitset);
     drop(dag_offsets);
     drop(dag_targets);
@@ -911,14 +925,24 @@ fn try_eval_var_var_with_stripe_cap(
     drop(scc_of);
     drop(scc_sizes);
     drop(has_self_loop);
+    if let Err(e) = dp_res {
+        drop(nodes);
+        drop(tc_charge);
+        return rollback_on_mem_err(ctx, out, saved_len, e);
+    }
     let _ = tc_charge.resize(vec_bytes(&nodes));
 
-    if spec.min == 0 {
-        emit_isolated_zero_length(ctx, spec, graph, bound_starts, emit, &nodes, out)?;
-    }
+    let zero_res = if spec.min == 0 {
+        emit_isolated_zero_length(ctx, spec, graph, bound_starts, emit, &nodes, out)
+    } else {
+        Ok(())
+    };
     drop(nodes);
     drop(tc_charge);
-    Ok(true)
+    match zero_res {
+        Ok(()) => Ok(true),
+        Err(e) => rollback_on_mem_err(ctx, out, saved_len, e),
+    }
 }
 
 /// Emit zero-length `(x, x)` solutions for active-graph nodes that have no edges in the
@@ -1884,20 +1908,207 @@ mod tests {
             ctx.mem_peak(),
             ctx.mem_limit
         );
-        if handled {
-            assert!(
-                scratch_peak_before_output <= scratch_cap,
-                "scratch peak {scratch_peak_before_output} exceeded scratch budget_cap {scratch_cap}"
-            );
-            assert_eq!(
-                chosen_words_per_row, 1,
-                "expected 1-word stripe under 208,896-byte scratch cap, got {chosen_words_per_row}"
-            );
-            assert_eq!(out.len(), 2_048);
-        } else {
-            // Fallback must leave `out` rolled back with zero provisional capacity.
-            assert_eq!(out.len(), 0);
-            assert!(out.cols.iter().all(|c| c.capacity() == 0));
+        assert!(
+            handled,
+            "expected tight-cap fixture to complete with a 1-word stripe instead of falling back"
+        );
+        assert!(
+            scratch_peak_before_output <= scratch_cap,
+            "scratch peak {scratch_peak_before_output} exceeded scratch budget_cap {scratch_cap}"
+        );
+        assert_eq!(
+            chosen_words_per_row, 1,
+            "expected 1-word stripe under 208,896-byte scratch cap, got {chosen_words_per_row}"
+        );
+        assert_eq!(out.len(), 2_048);
+    }
+
+    #[test]
+    fn scc_emission_rollback_frees_provisional_capacity_and_admits_shrink_overlap() {
+        // Fixture 1 (saved_len == 0): force memory refusal mid-emission on a dense clique so
+        // SCC falls back cleanly to Ok(false) with zero provisional output capacity retained.
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..120usize {
+            let next = (i + 1) % 120;
+            ttl.push_str(&format!("ex:c{i} ex:p ex:c{next} .\n"));
         }
+        let store = load_trig(&ttl);
+        let snap = store.snapshot();
+        let p_id = snap.lookup_iri("http://ex.org/p").expect("predicate id").0;
+        let spec = PathSpec {
+            subj: crate::sparql::plan::PathEnd::Var(0),
+            obj: crate::sparql::plan::PathEnd::Var(1),
+            min: 1,
+            max_one: false,
+            simple: Some((p_id, false)),
+            preds: None,
+            graph: GraphFilter::Default,
+            graph_var: None,
+            edge_vars: None,
+            count: None,
+            src: None,
+        };
+        // 120-cycle has 120 edges (tiny scratch) and 14,400 output pairs (~230 KiB).
+        // A 64 KiB mem_limit fits scratch (cap = 32 KiB) but refuses mid-emission growth.
+        let mut ctx = Ctx::new(snap.clone());
+        ctx.mem_limit = 64 * 1024;
+        let mut out = Table::new(vec![0, 1]);
+        let handled = try_eval_var_var(
+            &ctx,
+            &spec,
+            &GraphFilter::Default,
+            None,
+            None,
+            (Some(0), Some(1)),
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            !handled,
+            "expected mid-emission memory refusal to fall back"
+        );
+        assert_eq!(out.len(), 0);
+        assert!(out.cols.iter().all(|c| c.capacity() == 0));
+
+        // Fixture 2 (saved_len > 0): 3-column output with 6,000 saved rows and 8,192 capacity
+        // per column (196,608 B live; moving shrink of one column peaks at 244,608 B).
+        // Under a 230,000 B limit, rollback must preserve the 6,000 rows and skip shrinking
+        // because existing capacities + replacement column exceed the budget.
+        let mut ctx_tight = Ctx::new(snap);
+        ctx_tight.mem_limit = 230_000;
+        let mut multi = Table::new(vec![0, 1, 2]);
+        for col in &mut multi.cols {
+            col.reserve_exact(8_192);
+            col.resize(6_500, Id(1));
+        }
+        multi.len = 6_500;
+        let mem_err = Error::BudgetExceeded(crate::Budget {
+            kind: crate::BudgetKind::Memory,
+            limit: 230_000,
+            requested: 250_000,
+        });
+        let handled = rollback_on_mem_err(&ctx_tight, &mut multi, 6_000, mem_err).unwrap();
+        assert!(!handled);
+        assert_eq!(multi.len(), 6_000);
+        assert!(
+            multi.cols.iter().all(|c| c.capacity() == 8_192),
+            "expected over-budget moving shrink to be skipped, got caps {:?}",
+            multi.cols.iter().map(Vec::capacity).collect::<Vec<_>>()
+        );
+        assert!(ctx_tight.mem_peak() <= ctx_tight.mem_limit);
+
+        // With 250,000 B available (>= 244,608 B moving-shrink peak), rollback admits and
+        // completes the shrink for all three columns.
+        let mut ctx_ok = Ctx::new(store.snapshot());
+        ctx_ok.mem_limit = 250_000;
+        let mem_err_ok = Error::BudgetExceeded(crate::Budget {
+            kind: crate::BudgetKind::Memory,
+            limit: 250_000,
+            requested: 260_000,
+        });
+        let handled_ok = rollback_on_mem_err(&ctx_ok, &mut multi, 6_000, mem_err_ok).unwrap();
+        assert!(!handled_ok);
+        assert_eq!(multi.len(), 6_000);
+        assert!(multi.cols.iter().all(|c| c.capacity() == 6_000));
+        assert!(ctx_ok.mem_peak() <= ctx_ok.mem_limit);
+    }
+
+    #[test]
+    fn scc_zero_length_memory_refusal_falls_back_while_cancellation_propagates() {
+        // Regression test for P2: memory refusals during same-variable `p*` and isolated
+        // `p*` zero-length emission must roll back to `saved_len` and return `Ok(false)`
+        // so the eager caller can fall back to streaming BFS, while cancellation still
+        // propagates as `Err(Error::Cancelled)`.
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        ttl.push_str("ex:a ex:p ex:b .\n");
+        for i in 0..4_200usize {
+            ttl.push_str(&format!("ex:iso{i} ex:q ex:o .\n"));
+        }
+        let store = load_trig(&ttl);
+        let snap = store.snapshot();
+        let p_id = snap.lookup_iri("http://ex.org/p").expect("predicate id").0;
+        let spec_same = PathSpec {
+            subj: crate::sparql::plan::PathEnd::Var(0),
+            obj: crate::sparql::plan::PathEnd::Var(0),
+            min: 0,
+            max_one: false,
+            simple: Some((p_id, false)),
+            preds: None,
+            graph: GraphFilter::Default,
+            graph_var: None,
+            edge_vars: None,
+            count: None,
+            src: None,
+        };
+
+        // 65,536 B fits 4,096 rows of 1 column + 16 B endpoint buffer, but row 4,097
+        // requests 65,560 B including overlap + endpoints. Must fall back to `Ok(false)`.
+        let mut ctx_same = Ctx::new(snap.clone());
+        ctx_same.mem_limit = 65_536;
+        let mut out_same = Table::new(vec![0]);
+        let handled = try_eval_var_var(
+            &ctx_same,
+            &spec_same,
+            &GraphFilter::Default,
+            None,
+            None,
+            (Some(0), Some(0)),
+            &mut out_same,
+        )
+        .unwrap();
+        assert!(
+            !handled,
+            "expected same-variable p* memory refusal to fall back to Ok(false)"
+        );
+        assert_eq!(out_same.len(), 0);
+        assert!(out_same.cols.iter().all(|c| c.capacity() == 0));
+
+        // Two-variable `p*` hitting memory refusal during `emit_isolated_zero_length`
+        // must also roll back and return `Ok(false)`.
+        let spec_two = PathSpec {
+            subj: crate::sparql::plan::PathEnd::Var(0),
+            obj: crate::sparql::plan::PathEnd::Var(1),
+            ..spec_same.clone()
+        };
+        let mut ctx_two = Ctx::new(snap.clone());
+        ctx_two.mem_limit = 65_536;
+        let mut out_two = Table::new(vec![0, 1]);
+        let handled_two = try_eval_var_var(
+            &ctx_two,
+            &spec_two,
+            &GraphFilter::Default,
+            None,
+            None,
+            (Some(0), Some(1)),
+            &mut out_two,
+        )
+        .unwrap();
+        assert!(
+            !handled_two,
+            "expected isolated p* memory refusal to fall back to Ok(false)"
+        );
+        assert_eq!(out_two.len(), 0);
+        assert!(out_two.cols.iter().all(|c| c.capacity() == 0));
+
+        // Non-memory errors (cancellation) must still propagate as `Err(Error::Cancelled)`.
+        let ctx_cancel = Ctx::new(snap);
+        ctx_cancel
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut out_cancel = Table::new(vec![0]);
+        let err = try_eval_var_var(
+            &ctx_cancel,
+            &spec_same,
+            &GraphFilter::Default,
+            None,
+            None,
+            (Some(0), Some(0)),
+            &mut out_cancel,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Cancelled),
+            "expected Error::Cancelled to propagate, got {err:?}"
+        );
     }
 }
