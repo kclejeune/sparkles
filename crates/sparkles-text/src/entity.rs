@@ -1317,11 +1317,28 @@ pub(crate) fn decode_legacy_subject_key(bytes: &[u8]) -> String {
     format!("{RAW_KEY_PREFIX}{}", hex_encode(bytes))
 }
 
+/// Returns `true` iff `bytes` would be encoded with [`RAW_KEY_PREFIX`] by
+/// [`decode_legacy_subject_key`] (i.e. neither a canonical `<iri`, nor a canonical 9-byte
+/// `_[u64-be]` blank node, nor valid UTF-8).
+#[cfg(any(feature = "text", test))]
+fn is_noncanonical_raw_key(bytes: &[u8]) -> bool {
+    if let Some(rest) = bytes.strip_prefix(b"<")
+        && std::str::from_utf8(rest).is_ok()
+    {
+        return false;
+    }
+    if bytes.len() == 9 && bytes[0] == b'_' {
+        return false;
+    }
+    std::str::from_utf8(bytes).is_err()
+}
+
 /// Produces the candidate legacy `s` term-key byte encodings matching `subject`.
 ///
 /// Always includes the real Sparkles NamedNode encoding (`b"<" + subject`) so IRIs such as
-/// `urn:x-sparkles:rawkey:61` match unambiguously, and only adds raw-decoded binary keys
-/// when the decoded bytes are non-UTF-8 (which can never collide with a valid UTF-8 IRI).
+/// `urn:x-sparkles:rawkey:61` or `urn:x-sparkles:rawkey:5f0000000000000080` match
+/// unambiguously, and only adds raw-decoded binary keys when [`is_noncanonical_raw_key`]
+/// holds (excluding valid UTF-8 and canonical 9-byte blank-node keys).
 #[cfg(any(feature = "text", test))]
 pub(crate) fn encode_legacy_subject_keys(subject: &str) -> Vec<Vec<u8>> {
     let mut iri_key = Vec::with_capacity(1 + subject.len());
@@ -1338,7 +1355,7 @@ pub(crate) fn encode_legacy_subject_keys(subject: &str) -> Vec<Vec<u8>> {
         keys.push(bn_key);
     } else if let Some(hex) = subject.strip_prefix(RAW_KEY_PREFIX)
         && let Some(raw) = hex_decode(hex)
-        && std::str::from_utf8(&raw).is_err()
+        && is_noncanonical_raw_key(&raw)
     {
         keys.push(raw);
     }
@@ -1464,33 +1481,92 @@ mod index_impl {
         }
     }
 
+    /// Resolves `dir` into an absolute path with no trailing `.` components, verifying
+    /// that an existing target is an empty directory.
+    fn resolve_create_target(dir: &Path) -> Result<PathBuf> {
+        if dir.exists() {
+            if !dir.is_dir() {
+                return Err(EntityError::Index(format!(
+                    "target path {} exists and is not a directory",
+                    dir.display()
+                )));
+            }
+            if std::fs::read_dir(dir)?.next().is_some() {
+                return Err(EntityError::Index(format!(
+                    "target directory {} is not empty",
+                    dir.display()
+                )));
+            }
+            return Ok(std::fs::canonicalize(dir)?);
+        }
+
+        // Normalize away `.` components without requiring the leaf directory to exist yet.
+        let mut norm = PathBuf::new();
+        for comp in dir.components() {
+            if comp != std::path::Component::CurDir {
+                norm.push(comp.as_os_str());
+            }
+        }
+        let Some(leaf) = norm.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return Err(EntityError::Index(format!(
+                "invalid target directory path {}",
+                dir.display()
+            )));
+        };
+        let parent = match norm.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                std::fs::create_dir_all(p)?;
+                std::fs::canonicalize(p)?
+            }
+            _ => std::fs::canonicalize(std::env::current_dir()?)?,
+        };
+        Ok(parent.join(leaf))
+    }
+
     /// RAII guard owning an isolated sibling staging directory used during `create`.
-    /// Never modifies or deletes anything inside the caller's target directory.
+    /// Retries sequence numbers on `AlreadyExists` (handling stale orphans across PID
+    /// reuse) and never modifies or deletes anything inside the caller's target directory.
     struct StageDirGuard {
         stage_dir: PathBuf,
         active: bool,
     }
 
     impl StageDirGuard {
-        fn create_sibling(target_dir: &Path) -> Result<Self> {
-            let trimmed: PathBuf = target_dir.components().collect();
-            let base_name = trimmed
+        fn create_sibling(resolved_target: &Path) -> Result<Self> {
+            let base_name = resolved_target
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("entity-index");
-            let parent = match trimmed.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p,
-                _ => Path::new("."),
-            };
-            std::fs::create_dir_all(parent)?;
+                .ok_or_else(|| {
+                    EntityError::Index(format!(
+                        "cannot allocate staging directory for target {}",
+                        resolved_target.display()
+                    ))
+                })?;
+            let parent = resolved_target.parent().ok_or_else(|| {
+                EntityError::Index(format!(
+                    "target directory {} has no parent directory",
+                    resolved_target.display()
+                ))
+            })?;
             let pid = std::process::id();
-            let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-            let stage_dir = parent.join(format!(".{base_name}.init.{pid}.{seq}"));
-            std::fs::create_dir(&stage_dir)?;
-            Ok(Self {
-                stage_dir,
-                active: true,
-            })
+            for _ in 0..10_000 {
+                let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+                let stage_dir = parent.join(format!(".{base_name}.init.{pid}.{seq}"));
+                match std::fs::create_dir(&stage_dir) {
+                    Ok(()) => {
+                        return Ok(Self {
+                            stage_dir,
+                            active: true,
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(EntityError::Io(e)),
+                }
+            }
+            Err(EntityError::Index(format!(
+                "exhausted staging directory attempts beside {}",
+                resolved_target.display()
+            )))
         }
 
         fn path(&self) -> &Path {
@@ -1771,14 +1847,30 @@ mod index_impl {
     ) -> Result<()> {
         let bytes = encode_meta_with_dictionaries(version, config, dictionaries)?;
         let pid = std::process::id();
-        let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-        let tmp = dir.join(format!("{META_FILE_NAME}.tmp.{pid}.{seq}"));
         let dst = dir.join(META_FILE_NAME);
-        {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
+        let mut created_tmp = None;
+        for _ in 0..10_000 {
+            let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            let tmp = dir.join(format!("{META_FILE_NAME}.tmp.{pid}.{seq}"));
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(EntityError::Io(e));
+                    }
+                    created_tmp = Some(tmp);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(EntityError::Io(e)),
+            }
         }
+        let tmp = created_tmp.ok_or_else(|| {
+            EntityError::Index(format!(
+                "exhausted temporary metadata file attempts in {}",
+                dir.display()
+            ))
+        })?;
         if let Err(e) = std::fs::rename(&tmp, &dst) {
             let _ = std::fs::remove_file(&tmp);
             return Err(EntityError::Io(e));
@@ -1934,37 +2026,31 @@ mod index_impl {
         ) -> Result<Self> {
             config.validate()?;
             budgets.validate()?;
-            // Validate/load required dictionaries before touching the filesystem.
+            // Validate/load required dictionaries once before touching the filesystem.
             let ResolvedDictionaries {
                 fingerprints: dictionaries,
                 tokenizers: dict_tokenizers,
             } = resolve_dictionaries(&config, None)?;
 
-            let dir = dir.as_ref();
-            if dir.exists() {
-                if !dir.is_dir() {
-                    return Err(EntityError::Index(format!(
-                        "target path {} exists and is not a directory",
-                        dir.display()
-                    )));
-                }
-                if std::fs::read_dir(dir)?.next().is_some() {
-                    return Err(EntityError::Index(format!(
-                        "target directory {} is not empty",
-                        dir.display()
-                    )));
-                }
-            }
+            let resolved_dir = resolve_create_target(dir.as_ref())?;
+            let is_cwd = std::env::current_dir()
+                .and_then(std::fs::canonicalize)
+                .ok()
+                .as_deref()
+                == Some(resolved_dir.as_path());
 
-            // Build the entire initial index inside an owned sibling staging directory so
-            // any failure (including late Tantivy writer errors) or abrupt exit never
-            // leaves partial state or deletes pre-existing files in `dir`.
-            let mut stage = StageDirGuard::create_sibling(dir)?;
+            // Build the initial Tantivy metadata and format-3 commit inside an owned
+            // sibling staging directory so any failure or abrupt exit never leaves partial
+            // state or deletes pre-existing files in `dir`. `entity.meta` is withheld
+            // until we hold the exclusive writer lock on the published directory so a
+            // competing `open()` cannot race in and steal `.tantivy-writer.lock` before
+            // `create` finishes.
+            let mut stage = StageDirGuard::create_sibling(&resolved_dir)?;
             {
                 let (schema, _) = build_v3_schema(&config);
                 let stage_index =
                     Index::create_in_dir(stage.path(), schema).map_err(tantivy_err)?;
-                register_tokenizers(&stage_index, dict_tokenizers);
+                register_tokenizers(&stage_index, dict_tokenizers.clone());
                 let mut stage_writer: IndexWriter = stage_index
                     .writer_with_num_threads(1, budgets.writer_heap_bytes)
                     .map_err(tantivy_err)?;
@@ -1972,21 +2058,90 @@ mod index_impl {
                 prepared.set_payload(&v3_payload(&config));
                 prepared.commit().map_err(tantivy_err)?;
                 drop(stage_writer);
-                write_meta_atomic(stage.path(), ENTITY_FORMAT_VERSION, &config, &dictionaries)?;
             }
 
-            // Atomically publish `stage` into `dir`. On POSIX this fails with ENOTEMPTY /
-            // EEXIST if a concurrent creator or unrelated file populated `dir` in the
-            // meantime, leaving `dir` untouched while `stage` cleans up only itself.
-            if let Err(e) = std::fs::rename(stage.path(), dir) {
-                return Err(EntityError::Index(format!(
-                    "failed to publish entity index at {} (concurrent creation or non-empty target): {e}",
-                    dir.display()
-                )));
+            if is_cwd {
+                // Replacing the current working directory via `rename` would unlink the
+                // cwd inode so subsequent relative `.` lookups fail. Preserve the cwd
+                // inode by atomically claiming `meta.json` with `hard_link` (no-clobber)
+                // and linking any remaining non-lock metadata files.
+                std::fs::hard_link(
+                    stage.path().join("meta.json"),
+                    resolved_dir.join("meta.json"),
+                )
+                .map_err(|e| {
+                    EntityError::Index(format!(
+                        "failed to publish entity index at {} (concurrent creation or existing index): {e}",
+                        resolved_dir.display()
+                    ))
+                })?;
+                for entry in std::fs::read_dir(stage.path())? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str == "meta.json" || name_str.ends_with(".lock") {
+                        continue;
+                    }
+                    if entry.file_type()?.is_file() {
+                        std::fs::hard_link(entry.path(), resolved_dir.join(&name)).map_err(
+                            |e| {
+                                EntityError::Index(format!(
+                                    "failed to publish {} into {}: {e}",
+                                    name_str,
+                                    resolved_dir.display()
+                                ))
+                            },
+                        )?;
+                    }
+                }
+            } else {
+                // Atomically publish `stage` into `resolved_dir`. On POSIX this fails with
+                // ENOTEMPTY / EEXIST if a concurrent creator or unrelated file populated
+                // `resolved_dir` in the meantime, leaving it untouched while `stage`
+                // cleans up only itself.
+                if let Err(e) = std::fs::rename(stage.path(), &resolved_dir) {
+                    return Err(EntityError::Index(format!(
+                        "failed to publish entity index at {} (concurrent creation or non-empty target): {e}",
+                        resolved_dir.display()
+                    )));
+                }
+                stage.disarm();
             }
-            stage.disarm();
 
-            Self::open_inner(dir, budgets, false)
+            // Open the published Tantivy index using the already-validated tokenizer
+            // instances and acquire exclusive writer ownership BEFORE publishing
+            // `entity.meta`. Until `entity.meta` exists, any concurrent `EntityIndex::open`
+            // fails closed on the format-3 commit payload check without ever attempting
+            // to lock `.tantivy-writer.lock`.
+            let index = Index::open_in_dir(&resolved_dir).map_err(tantivy_err)?;
+            let fields = resolve_v3_schema(&index.schema(), &config)?;
+            register_tokenizers(&index, dict_tokenizers);
+            let writer = index
+                .writer_with_num_threads(1, budgets.writer_heap_bytes)
+                .map_err(tantivy_err)?;
+            write_meta_atomic(&resolved_dir, ENTITY_FORMAT_VERSION, &config, &dictionaries)?;
+            let reader = index
+                .reader_builder()
+                .reload_policy(ReloadPolicy::Manual)
+                .try_into()
+                .map_err(tantivy_err)?;
+
+            Ok(Self {
+                dir: Some(resolved_dir),
+                format_version: ENTITY_FORMAT_VERSION,
+                config,
+                dictionaries,
+                budgets,
+                index,
+                reader,
+                writer: Some(writer),
+                fields,
+                staging: FxHashMap::default(),
+                staging_bytes: 0,
+                has_uncommitted_stream: false,
+                stream_bloom: StreamBloom::new(),
+                pending_deletes: 0,
+            })
         }
 
         /// Opens an existing persistent index at `dir`.
@@ -3566,6 +3721,21 @@ mod tests {
         let cands = encode_legacy_subject_keys(raw_iri);
         assert!(cands.contains(&b"<urn:x-sparkles:rawkey:61".to_vec()));
         assert!(!cands.contains(&b"a".to_vec()));
+
+        // Real IRI whose hex payload matches a canonical blank-node key (`_:b80`) must NOT
+        // match the blank node's raw bytes (`0x5f || u64_be(0x80)`).
+        let bn80 = [b'_', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
+        let bn80_iri = "urn:x-sparkles:rawkey:5f0000000000000080";
+        assert_eq!(decode_legacy_subject_key(&bn80), "_:b80");
+        let bn80_iri_cands = encode_legacy_subject_keys(bn80_iri);
+        assert!(bn80_iri_cands.contains(&format!("<{bn80_iri}").into_bytes()));
+        assert!(!bn80_iri_cands.contains(&bn80.to_vec()));
+
+        // Non-canonical raw binary key still round-trips via `urn:x-sparkles:rawkey:...`
+        let non_canonical = [b'(', 0xFF, 0xFE];
+        let encoded_nc = decode_legacy_subject_key(&non_canonical);
+        assert_eq!(encoded_nc, "urn:x-sparkles:rawkey:28fffe");
+        assert!(encode_legacy_subject_keys(&encoded_nc).contains(&non_canonical.to_vec()));
 
         // Legacy F03 literal vocabulary key decoding (`"lex\xFF@lang`)
         assert_eq!(

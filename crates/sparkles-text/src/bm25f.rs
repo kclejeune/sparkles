@@ -252,12 +252,15 @@ fn exact_live_union_doc_freq(
     Ok(total.min(live_total_docs))
 }
 
-/// Expands up to [`MAX_PREFIX_EXPANSIONS_PER_SEGMENT`] terms starting with `prefix` in
-/// `field` within a single segment `seg`.
+/// Expands terms starting with `prefix` in `field` within a single segment `seg`.
+///
+/// Multi-token positional phrase prefixes pass `Some(MAX_PREFIX_EXPANSIONS_PER_SEGMENT)`
+/// (50 per segment); one-token quoted prefixes pass `None` to preserve full prefix coverage.
 fn expand_segment_prefix_terms(
     seg: &SegmentReader,
     field: Field,
     prefix: &str,
+    limit: Option<usize>,
 ) -> tantivy::Result<Vec<Term>> {
     let inv = seg.inverted_index(field)?;
     let prefix_bytes = prefix.as_bytes();
@@ -270,7 +273,9 @@ fn expand_segment_prefix_terms(
         }
         if let Ok(word) = std::str::from_utf8(key) {
             out.push(Term::from_field_text(field, word));
-            if out.len() >= MAX_PREFIX_EXPANSIONS_PER_SEGMENT {
+            if let Some(max) = limit
+                && out.len() >= max
+            {
                 break;
             }
         }
@@ -632,8 +637,8 @@ pub enum Bm25fPhraseMode {
     Exact,
     /// Lucene sloppy phrase (`"a b"~n`): words in any order within a window of width `n`.
     Sloppy(u32),
-    /// Phrase prefix (`"quick bro"*`): final term matches up to 50 tokens per segment
-    /// sharing its prefix.
+    /// Phrase prefix (`"quick bro"*`): single-token prefixes expand all matching segment
+    /// terms; multi-token positional phrases expand up to 50 completions per segment.
     Prefix,
 }
 
@@ -651,8 +656,9 @@ pub struct Bm25fPhraseFieldSpec {
 }
 
 /// A BM25F phrase query across one or more fields honoring configured `k1`, per-field
-/// `w_f` and `b_f`, per-segment prefix expansion (up to 50 completions per segment), and
-/// single cross-field saturation even across mixed-analyzer token counts.
+/// `w_f` and `b_f`, per-segment prefix expansion (uncapped for single-token prefixes,
+/// up to 50 completions per segment for multi-token positional phrases), and single
+/// cross-field saturation even across mixed-analyzer token counts.
 #[derive(Clone, Debug)]
 pub struct Bm25fPhraseQuery {
     fields: Vec<Bm25fPhraseFieldSpec>,
@@ -698,7 +704,8 @@ struct PreparedPhraseField {
     /// Exact terms for `Exact` / `Sloppy` (len >= 1), or head terms `0..n-1` for `Prefix`
     /// (may be empty if the field analyzed to a single prefix token).
     exact_terms: Vec<(i64, Term)>,
-    /// For `Prefix`: `(offset, prefix_str)` expanded per segment up to 50 completions.
+    /// For `Prefix`: `(offset, prefix_str)` expanded per segment (uncapped when
+    /// `exact_terms` is empty; up to 50 completions per segment for positional phrases).
     prefix_slot: Option<(i64, String)>,
     weight: f32,
     b: f32,
@@ -874,14 +881,19 @@ impl Bm25fPhraseQuery {
         }
 
         if self.mode == Bm25fPhraseMode::Prefix {
-            // Compute live distinct-entity DF for the prefix slot using each segment's own
-            // 50-completion expansion bound, matching segment-level scorer execution.
+            // Compute live distinct-entity DF for the prefix slot matching each field's
+            // expansion policy: uncapped for 1-token prefixes, 50 per segment for
+            // multi-token positional phrases.
             let mut prefix_df = 0u64;
             for seg in searcher.segment_readers() {
                 let mut seg_terms: Vec<Term> = Vec::new();
                 for pf in &prepared {
                     if let Some((_, ref prefix_str)) = pf.prefix_slot {
-                        seg_terms.extend(expand_segment_prefix_terms(seg, pf.field, prefix_str)?);
+                        let limit = (!pf.exact_terms.is_empty())
+                            .then_some(MAX_PREFIX_EXPANSIONS_PER_SEGMENT);
+                        seg_terms.extend(expand_segment_prefix_terms(
+                            seg, pf.field, prefix_str, limit,
+                        )?);
                     }
                 }
                 if !seg_terms.is_empty() {
@@ -986,11 +998,11 @@ impl PhraseFieldMatcher {
             }));
         }
 
-        // Case 2: single prefix slot (no head exact terms)
+        // Case 2: single prefix slot (no head exact terms -> full prefix coverage)
         if pf.exact_terms.is_empty()
             && let Some((_, ref prefix_str)) = pf.prefix_slot
         {
-            let terms = expand_segment_prefix_terms(reader, pf.field, prefix_str)?;
+            let terms = expand_segment_prefix_terms(reader, pf.field, prefix_str, None)?;
             let mut ps = Vec::with_capacity(terms.len());
             for t in &terms {
                 if let Some(p) = inv.read_postings(t, freq_opt)?
@@ -1031,7 +1043,12 @@ impl PhraseFieldMatcher {
         }
         let (prefix_offset, prefix_postings) = match &pf.prefix_slot {
             Some((off, prefix_str)) => {
-                let terms = expand_segment_prefix_terms(reader, pf.field, prefix_str)?;
+                let terms = expand_segment_prefix_terms(
+                    reader,
+                    pf.field,
+                    prefix_str,
+                    Some(MAX_PREFIX_EXPANSIONS_PER_SEGMENT),
+                )?;
                 let mut ps = Vec::with_capacity(terms.len());
                 for t in &terms {
                     if let Some(p) =

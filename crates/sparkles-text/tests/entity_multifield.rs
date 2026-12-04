@@ -1684,6 +1684,8 @@ fn dictionary_init_retry_and_fingerprint_verification_on_reopen() {
         let mut idx =
             EntityIndex::create_with_budget(idx_dir.path(), cfg.clone(), test_budget()).unwrap();
         assert!(idx.dictionaries().contains_key("zh-dict"));
+        // Exclusive writer ownership is held immediately after create
+        assert!(EntityIndex::open_with_budget(idx_dir.path(), test_budget()).is_err());
         idx.upsert_entity(
             EntityDocument::new(EntityId::new("ex:zh1")).with_field("zh", "研究生命"),
         )
@@ -2144,4 +2146,391 @@ fn legacy_v2_real_f03_schema_rawkey_iri_and_include_fields_from_o() {
     .unwrap();
     streamed_lits.sort();
     assert_eq!(streamed_lits, vec!["Alpha Quokka", "Second Quokka Literal"]);
+}
+
+/// R3 P2 #1: One-token quoted prefix (`"bro"*` or mixed-analyzer `"the bro"*` after
+/// English stop-word removal) preserves full prefix coverage past 50 terms per segment,
+/// while multi-token positional phrases retain their 50-term per-segment expansion cap.
+#[test]
+fn one_token_quoted_prefix_covers_all_matches_past_50() {
+    let cfg = EntityConfig::new(vec![
+        EntityFieldConfig::new("title", ["ex:title"]).with_boost(2.0), // standard
+        EntityFieldConfig::new("body", ["ex:body"])
+            .with_analyzer(Analyzer::EnglishLucene) // drops "the"
+            .with_boost(1.0),
+    ]);
+    let mut idx = EntityIndex::in_ram_with_budget(cfg, test_budget()).unwrap();
+    idx.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy))
+        .unwrap();
+
+    // 55 distinct entities in ONE segment: `bro00..bro54`
+    let docs = (0..55).map(|i| {
+        EntityDocument::new(EntityId::new(format!("ex:e{i:02}")))
+            .with_field("title", format!("quick bro{i:02}"))
+            .with_field("body", format!("the bro{i:02}"))
+    });
+    idx.index_entities_streaming(docs).unwrap();
+    idx.commit().unwrap();
+
+    // 1. Single-token quoted prefix `"bro"*` on `title` covers ALL 55 entities (including bro50..bro54)
+    let single_hits = idx
+        .search(r#"title:"bro"*"#, &EntitySearchOptions::new())
+        .unwrap();
+    assert_eq!(single_hits.len(), 55);
+    assert!(subjects(&single_hits).contains(&"ex:e50"));
+    assert!(subjects(&single_hits).contains(&"ex:e54"));
+    assert!(
+        single_hits
+            .iter()
+            .all(|h| h.score.is_finite() && h.score > 0.0)
+    );
+
+    // 2. Mixed-analyzer `"the bro"*`: `body` (English) drops "the" to a 1-token prefix and
+    //    covers ALL 55 entities through the unified BM25F phrase scorer
+    let mixed_hits = idx
+        .search(r#""the bro"*"#, &EntitySearchOptions::new())
+        .unwrap();
+    assert_eq!(mixed_hits.len(), 55);
+    assert!(subjects(&mixed_hits).contains(&"ex:e50"));
+    assert!(subjects(&mixed_hits).contains(&"ex:e54"));
+    assert!(
+        mixed_hits
+            .iter()
+            .all(|h| h.score.is_finite() && h.score > 0.0)
+    );
+
+    // 3. Multi-token positional `"quick bro"*` on `title` retains the 50-term per-segment bound
+    let positional_hits = idx
+        .search(r#"title:"quick bro"*"#, &EntitySearchOptions::new())
+        .unwrap();
+    assert_eq!(positional_hits.len(), 50);
+}
+
+/// R3 P2 #2: Canonical legacy blank node `_:b80` (`0x5f || u64_be(0x80)`) never collides
+/// with the legal IRI `<urn:x-sparkles:rawkey:5f0000000000000080>` in the same legacy v2
+/// index, while genuine non-canonical raw bytes still round-trip via `urn:x-sparkles:rawkey:...`.
+#[test]
+fn legacy_v2_rawkey_iri_does_not_collide_with_canonical_blank_node() {
+    use tantivy::schema::{
+        BytesOptions, FAST, IndexRecordOption, STRING, Schema, TextFieldIndexing, TextOptions,
+    };
+
+    let dir = TempDir::new("legacy-v2-bn80-collision");
+    let bn80 = [b'_', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
+    let bn80_iri = "urn:x-sparkles:rawkey:5f0000000000000080";
+    let non_canonical = [b'(', 0xFF, 0xFE];
+
+    {
+        let mut sb = Schema::builder();
+        let bytes_indexed = BytesOptions::default().set_indexed();
+        let key = sb.add_bytes_field("key", bytes_indexed.clone());
+        let s = sb.add_bytes_field("s", bytes_indexed.set_fast());
+        let p = sb.add_text_field("p", STRING | FAST);
+        let o = sb.add_bytes_field("o", BytesOptions::default().set_fast());
+        let g = sb.add_text_field("g", STRING | FAST);
+        let lang = sb.add_text_field("lang", STRING);
+        let text = sb.add_text_field(
+            "text",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer("sparkles_standard")
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            ),
+        );
+        let index = tantivy::Index::create_in_dir(dir.path(), sb.build()).unwrap();
+        index
+            .tokenizers()
+            .register("sparkles_standard", standard_analyzer());
+        let mut writer: tantivy::IndexWriter = index
+            .writer_with_num_threads(1, MIN_WRITER_HEAP_BYTES)
+            .unwrap();
+
+        // 1. Canonical blank node `_:b80`
+        let mut d1 = tantivy::TantivyDocument::default();
+        d1.add_bytes(key, b"k1");
+        d1.add_bytes(s, &bn80);
+        d1.add_text(p, "http://www.w3.org/2000/01/rdf-schema#label");
+        d1.add_bytes(o, b"\"Blank Node Quokka\xFF");
+        d1.add_text(g, DEFAULT_GRAPH_IRI);
+        d1.add_text(lang, "");
+        d1.add_text(text, "Blank Node Quokka");
+        writer.add_document(d1).unwrap();
+
+        // 2. Legal IRI whose hex suffix equals `bn80`
+        let mut d2 = tantivy::TantivyDocument::default();
+        d2.add_bytes(key, b"k2");
+        d2.add_bytes(s, format!("<{bn80_iri}").as_bytes());
+        d2.add_text(p, "http://www.w3.org/2000/01/rdf-schema#label");
+        d2.add_bytes(o, b"\"IRI Quokka\xFF@en");
+        d2.add_text(g, DEFAULT_GRAPH_IRI);
+        d2.add_text(lang, "en");
+        d2.add_text(text, "IRI Quokka");
+        writer.add_document(d2).unwrap();
+
+        // 3. Genuine non-canonical raw binary key
+        let mut d3 = tantivy::TantivyDocument::default();
+        d3.add_bytes(key, b"k3");
+        d3.add_bytes(s, &non_canonical);
+        d3.add_text(p, "http://www.w3.org/2000/01/rdf-schema#label");
+        d3.add_bytes(o, b"\"Raw Binary Quokka\xFF");
+        d3.add_text(g, DEFAULT_GRAPH_IRI);
+        d3.add_text(lang, "");
+        d3.add_text(text, "Raw Binary Quokka");
+        writer.add_document(d3).unwrap();
+
+        let mut prepared = writer.prepare_commit().unwrap();
+        prepared.set_payload(r#"{"format":2,"seq":1,"epoch":1,"config":"abc"}"#);
+        prepared.commit().unwrap();
+    }
+
+    let idx = EntityIndex::open(dir.path()).unwrap();
+    assert_eq!(idx.format_version(), LEGACY_FORMAT_VERSION_V2);
+
+    // Unfiltered returns all 3 distinct subjects
+    let all = idx
+        .search(
+            "quokka",
+            &EntitySearchOptions::new().with_include_fields(true),
+        )
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    assert!(subjects(&all).contains(&"_:b80"));
+    assert!(subjects(&all).contains(&bn80_iri));
+    assert!(subjects(&all).contains(&"urn:x-sparkles:rawkey:28fffe"));
+
+    // Filtering by `urn:x-sparkles:rawkey:5f0000000000000080` returns ONLY the IRI, NOT `_:b80`
+    let iri_hits = idx
+        .search(
+            "quokka",
+            &EntitySearchOptions::new()
+                .with_subject(bn80_iri)
+                .with_include_fields(true),
+        )
+        .unwrap();
+    assert_eq!(subjects(&iri_hits), vec![bn80_iri]);
+    assert_eq!(
+        iri_hits[0].fields.as_ref().unwrap()["text"],
+        vec!["IRI Quokka"]
+    );
+
+    // Filtering by `_:b80` returns ONLY the blank node
+    let bn_hits = idx
+        .search(
+            "quokka",
+            &EntitySearchOptions::new()
+                .with_subject("_:b80")
+                .with_include_fields(true),
+        )
+        .unwrap();
+    assert_eq!(subjects(&bn_hits), vec!["_:b80"]);
+    assert_eq!(
+        bn_hits[0].fields.as_ref().unwrap()["text"],
+        vec!["Blank Node Quokka"]
+    );
+
+    // Filtering by non-canonical raw key returns ONLY the raw binary key
+    let raw_hits = idx
+        .search(
+            "quokka",
+            &EntitySearchOptions::new()
+                .with_subject("urn:x-sparkles:rawkey:28fffe")
+                .with_include_fields(true),
+        )
+        .unwrap();
+    assert_eq!(subjects(&raw_hits), vec!["urn:x-sparkles:rawkey:28fffe"]);
+    assert_eq!(
+        raw_hits[0].fields.as_ref().unwrap()["text"],
+        vec!["Raw Binary Quokka"]
+    );
+}
+
+/// R3 P2 #3: Stale sibling staging directories matching the exact current PID & initial
+/// sequence numbers (simulating PID reuse across restart) are skipped automatically.
+#[test]
+fn create_retries_past_stale_staging_dir_at_exact_first_candidate_path() {
+    let dir = TempDir::new("pid-reuse-orphan");
+    let target = dir.path().join("index");
+    let pid = std::process::id();
+
+    // Occupy the exact first 256 candidate staging paths for this PID so the very first
+    // `create_dir` attempt is guaranteed to hit `ErrorKind::AlreadyExists`.
+    let mut orphans = Vec::with_capacity(256);
+    for seq in 0..256u64 {
+        let p = dir.path().join(format!(".index.init.{pid}.{seq}"));
+        std::fs::create_dir(&p).unwrap();
+        orphans.push(p);
+    }
+
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
+    {
+        let mut idx = EntityIndex::create_with_budget(&target, cfg, test_budget()).unwrap();
+        idx.upsert_entity(
+            EntityDocument::new(EntityId::new("ex:restarted")).with_field("title", "phoenix"),
+        )
+        .unwrap();
+        idx.commit().unwrap();
+    }
+
+    let reopened = EntityIndex::open_read_only(&target).unwrap();
+    assert_eq!(
+        subjects(
+            &reopened
+                .search("phoenix", &EntitySearchOptions::new())
+                .unwrap()
+        ),
+        vec!["ex:restarted"]
+    );
+
+    for p in orphans {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+/// R3 P2 #4: Creating an index at `"."` (in an empty working directory) and at paths with
+/// trailing `/.` (`existing/.` and `new_index/.`) resolves cleanly without `EBUSY`.
+#[test]
+fn create_supports_dot_and_trailing_dot_paths() {
+    use std::sync::Mutex;
+
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
+
+    // 1. Existing empty directory with trailing `/.`
+    let dir_a = TempDir::new("trailing-dot-existing");
+    let trailing_existing = dir_a.path().join(".");
+    {
+        let mut idx =
+            EntityIndex::create_with_budget(&trailing_existing, cfg.clone(), test_budget())
+                .unwrap();
+        idx.upsert_entity(
+            EntityDocument::new(EntityId::new("ex:dot1")).with_field("title", "alpha"),
+        )
+        .unwrap();
+        idx.commit().unwrap();
+    }
+    let reopened_a = EntityIndex::open_read_only(&trailing_existing).unwrap();
+    assert_eq!(
+        subjects(
+            &reopened_a
+                .search("alpha", &EntitySearchOptions::new())
+                .unwrap()
+        ),
+        vec!["ex:dot1"]
+    );
+
+    // 2. Non-existent leaf directory with trailing `/.`
+    let dir_b = TempDir::new("trailing-dot-missing");
+    let trailing_missing = dir_b.path().join("leaf").join(".");
+    {
+        let mut idx =
+            EntityIndex::create_with_budget(&trailing_missing, cfg.clone(), test_budget()).unwrap();
+        idx.upsert_entity(
+            EntityDocument::new(EntityId::new("ex:dot2")).with_field("title", "beta"),
+        )
+        .unwrap();
+        idx.commit().unwrap();
+    }
+    let reopened_b = EntityIndex::open_read_only(dir_b.path().join("leaf")).unwrap();
+    assert_eq!(
+        subjects(
+            &reopened_b
+                .search("beta", &EntitySearchOptions::new())
+                .unwrap()
+        ),
+        vec!["ex:dot2"]
+    );
+
+    // 3. Literal `"."` inside a fresh empty working directory (guarded by CWD_LOCK + RAII restore)
+    static CWD_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir_cwd = TempDir::new("create-in-cwd");
+    let orig_cwd = std::env::current_dir().unwrap();
+    struct RestoreCwd(PathBuf);
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+    let _restore = RestoreCwd(orig_cwd);
+
+    std::env::set_current_dir(dir_cwd.path()).unwrap();
+    {
+        let mut idx = EntityIndex::create_with_budget(".", cfg, test_budget()).unwrap();
+        idx.upsert_entity(
+            EntityDocument::new(EntityId::new("ex:cwd")).with_field("title", "gamma"),
+        )
+        .unwrap();
+        idx.commit().unwrap();
+    }
+    // Reopening `"."` immediately after `create(".", ...)` must see the published index
+    // (confirming cwd's inode was preserved).
+    {
+        let reopened_cwd = EntityIndex::open(".").unwrap();
+        assert_eq!(
+            subjects(
+                &reopened_cwd
+                    .search("gamma", &EntitySearchOptions::new())
+                    .unwrap()
+            ),
+            vec!["ex:cwd"]
+        );
+    }
+}
+
+/// R3 P2 #5: `create` keeps exclusive writer ownership across publication so a competing
+/// `EntityIndex::open` racing against publication cannot steal `.tantivy-writer.lock`.
+#[test]
+fn create_retains_exclusive_writer_against_competing_open() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
+
+    for round in 0..8 {
+        let dir = TempDir::new(&format!("create-race-{round}"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stolen = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let path = dir.path().to_path_buf();
+            let stop_c = Arc::clone(&stop);
+            let stolen_c = Arc::clone(&stolen);
+            handles.push(std::thread::spawn(move || {
+                while !stop_c.load(Ordering::Acquire) {
+                    if EntityIndex::open_with_budget(&path, test_budget()).is_ok() {
+                        stolen_c.fetch_add(1, Ordering::AcqRel);
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }));
+        }
+
+        // Creator must always win and retain its writer lock while alive
+        let mut idx = EntityIndex::create_with_budget(dir.path(), cfg.clone(), test_budget())
+            .expect("creator must win exclusive writer ownership");
+        idx.upsert_entity(
+            EntityDocument::new(EntityId::new(format!("ex:r{round}"))).with_field("title", "won"),
+        )
+        .unwrap();
+        idx.commit().unwrap();
+
+        // Read-only readers work immediately once published
+        let ro = EntityIndex::open_read_only(dir.path()).unwrap();
+        assert_eq!(
+            subjects(&ro.search("won", &EntitySearchOptions::new()).unwrap()),
+            vec![format!("ex:r{round}").as_str()]
+        );
+
+        stop.store(true, Ordering::Release);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            stolen.load(Ordering::Acquire),
+            0,
+            "competing open() stole writer lock during create() in round {round}"
+        );
+    }
 }
