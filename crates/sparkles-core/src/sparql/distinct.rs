@@ -102,6 +102,33 @@ fn extend_u32_range_checked(
     Ok(())
 }
 
+/// Copy `src` into `dst` in `CHECK_STRIDE` slices, polling cancellation between slices
+/// while callers retain both source and destination memory charges.
+fn extend_slice_checked(ctx: &Ctx, dst: &mut Vec<u32>, src: &[u32]) -> Result<()> {
+    for chunk in src.chunks(CHECK_STRIDE) {
+        dst.extend_from_slice(chunk);
+        if chunk.len() == CHECK_STRIDE {
+            ctx.check()?;
+        }
+    }
+    Ok(())
+}
+
+/// Advance from `start` to the exclusive end of the equal-value run in `col`, polling
+/// `check` every `CHECK_STRIDE` rows.
+fn find_run_end<F: FnMut() -> Result<()>>(col: &[Id], start: usize, mut check: F) -> Result<usize> {
+    let n = col.len();
+    let val = col[start];
+    let mut end = start + 1;
+    while end < n && col[end] == val {
+        if (end - start).is_multiple_of(CHECK_STRIDE) {
+            check()?;
+        }
+        end += 1;
+    }
+    Ok(end)
+}
+
 #[inline]
 fn mix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -261,7 +288,7 @@ impl Kept<'_> {
 pub(super) fn distinct_of(
     ctx: &Ctx,
     n: &Node,
-    t: Table,
+    mut t: Table,
     note: &mut Option<String>,
 ) -> Result<Table> {
     let numbered = super::demand::numbered_distinct(n);
@@ -280,7 +307,15 @@ pub(super) fn distinct_of(
         }
         Err(error) => return Err(error),
     };
-    materialize_distinct(ctx, n, t, kept, numbered)
+    match materialize_distinct(ctx, n, &mut t, kept, numbered) {
+        Ok(out) => Ok(out),
+        // `materialize_distinct` drops `kept` (and its live index charge) before returning
+        // and leaves `t` untouched on refusal, so eligible spill fallback can run cleanly.
+        Err(error) if can_spill && hash::spills(ctx, &error) => {
+            spilled_distinct(ctx, n, t, note, error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn distinct_zero_width(ctx: &Ctx, n: &Node, mut t: Table, numbered: bool) -> Result<Table> {
@@ -341,7 +376,7 @@ fn build_number_column_indices(ctx: &Ctx, idx: &[u32]) -> Result<Vec<Id>> {
 fn materialize_distinct(
     ctx: &Ctx,
     n: &Node,
-    mut t: Table,
+    t: &mut Table,
     kept: Kept<'_>,
     numbered: bool,
 ) -> Result<Table> {
@@ -349,13 +384,14 @@ fn materialize_distinct(
     let out_len = kept.len(total);
     if !numbered {
         return match kept {
-            Kept::All => Ok(t),
+            Kept::All => Ok(std::mem::replace(t, Table::new(Vec::new()))),
             Kept::Indices { rows: idx, _charge } => {
                 // Keep `_charge` live across `check_output` and `take_rows_u32` so output
-                // admission accounts for the still-live winner index buffer.
+                // admission accounts for the still-live winner index buffer. If admission
+                // refuses, `idx` and `_charge` drop and `t` remains untouched for spill.
                 ctx.check_output(out_len, t.width())?;
                 let sorted = t.sorted.clone();
-                let mut out = take_rows_u32(ctx, &t, &idx)?;
+                let mut out = take_rows_u32(ctx, t, &idx)?;
                 drop(idx);
                 drop(_charge);
                 out.sorted = sorted;
@@ -368,15 +404,16 @@ fn materialize_distinct(
         Kept::All => {
             ctx.check_output(out_len, t.width() + 1)?;
             let column = build_number_column_all(ctx, total)?;
-            t.sorted.clear();
-            t.vars.push(number);
-            t.cols.push(column);
-            Ok(t)
+            let mut out = std::mem::replace(t, Table::new(Vec::new()));
+            out.sorted.clear();
+            out.vars.push(number);
+            out.cols.push(column);
+            Ok(out)
         }
         Kept::Indices { rows: idx, _charge } => {
             ctx.check_output(out_len, t.width() + 1)?;
             let column = build_number_column_indices(ctx, &idx)?;
-            let mut out = take_rows_u32(ctx, &t, &idx)?;
+            let mut out = take_rows_u32(ctx, t, &idx)?;
             drop(idx);
             drop(_charge);
             out.sorted.clear();
@@ -551,14 +588,7 @@ fn dedup_segmented<'a>(ctx: &'a Ctx, t: &Table, seg_col: usize) -> Result<Kept<'
     let mut start = 0usize;
     while start < n {
         ctx.check()?;
-        let val = col[start];
-        let mut end = start + 1;
-        while end < n && col[end] == val {
-            if (end - start).is_multiple_of(CHECK_STRIDE) {
-                ctx.check()?;
-            }
-            end += 1;
-        }
+        let end = find_run_end(col, start, || ctx.check())?;
         let run_len = end - start;
         if run_len == 1 {
             if !all_kept {
@@ -586,12 +616,12 @@ fn dedup_segmented<'a>(ctx: &'a Ctx, t: &Table, seg_col: usize) -> Result<Kept<'
                         all_kept = false;
                         grow_vec(&mut kept, start + indices.len(), &charge, 0)?;
                         extend_u32_range_checked(ctx, &mut kept, 0, start)?;
-                        kept.extend_from_slice(&indices);
+                        extend_slice_checked(ctx, &mut kept, &indices)?;
                     } else {
                         if kept.capacity() - kept.len() < indices.len() {
                             grow_vec(&mut kept, indices.len(), &charge, 0)?;
                         }
-                        kept.extend_from_slice(&indices);
+                        extend_slice_checked(ctx, &mut kept, &indices)?;
                     }
                     drop(indices);
                     drop(run_charge);
@@ -1163,16 +1193,11 @@ fn dedup_parallel_radix<'a>(
         }
         return Err(e);
     }
-    let mut copied = 0usize;
     for (v, v_charge) in parts_kept {
-        kept.extend_from_slice(&v);
-        copied += v.len();
+        extend_slice_checked(ctx, &mut kept, &v)?;
         drop(v);
         drop(v_charge);
-        if copied >= CHECK_STRIDE {
-            copied = 0;
-            ctx.check()?;
-        }
+        ctx.check()?;
     }
     msd_sort_u32(ctx, &mut kept, (range.end - 1) as u32)?;
     Ok(Some(Kept::Indices {
@@ -2069,30 +2094,119 @@ mod tests {
     }
 
     #[test]
-    fn distinct_segmented_run_discovery_polls_cancellation() {
-        // Regression test for P2: a two-column table sorted on col 0 with a single long
-        // leading run must poll cancellation during run discovery, not only after finding
-        // the end of the run.
+    fn distinct_numbered_spills_on_materialization_refusal() {
+        // Regression test for P2: a spill-enabled numbered DISTINCT over a fully ordered
+        // two-column input with one duplicate near the end fits the 32 KiB winner index
+        // vector alone, fails combined index + output admission during materialization,
+        // and must release the index charge and dispatch to eligible spill fallback
+        // instead of returning the materialization BudgetExceeded directly.
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: tmp.path().to_path_buf(),
+            max_bytes: 64 << 20,
+            query_bytes: 64 << 20,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
         let store = Store::in_memory(StoreOptions::default());
-        let n_rows = CHECK_STRIDE * 4;
+        let n_rows = 8_192usize;
+        let mut c0 = Vec::with_capacity(n_rows);
+        let mut c1 = Vec::with_capacity(n_rows);
+        for i in 0..(n_rows - 1) as u64 {
+            c0.push(Id(i + 1));
+            c1.push(Id(i + 10_000));
+        }
+        c0.push(Id((n_rows - 1) as u64));
+        c1.push(Id((n_rows - 1) as u64 + 9_999));
         let t = Table {
             vars: vec![0, 1],
-            cols: vec![
-                vec![Id(1); n_rows],
-                (0..n_rows as u64).map(|i| Id(i + 1)).collect(),
-            ],
+            cols: vec![c0, c1],
             len: n_rows,
-            sorted: vec![0],
+            sorted: vec![0, 1],
         };
-        let cancel = Arc::new(AtomicBool::new(true));
-        let mut ctx = make_ctx(&store);
-        ctx.cancel = cancel;
-        let n = distinct_node(vec![0, 1]);
+        let nn = numbered_distinct_node(vec![0, 1], 2);
+
+        // First confirm that without spill, 210 KiB fits the 32,764 B winner index vector
+        // and the 196,584 B numbered output individually, but refuses their combined
+        // 229,348 B inside `materialize_distinct`.
+        let mut ctx_no_spill = make_ctx(&store);
+        ctx_no_spill.mem_limit = 210 * 1024;
         let mut note = None;
-        let err = distinct_of(&ctx, &n, t, &mut note).unwrap_err();
-        assert!(matches!(err, Error::Cancelled));
+        let err_no_spill = distinct_of(&ctx_no_spill, &nn, t.clone(), &mut note).unwrap_err();
+        let no_spill_req = match err_no_spill {
+            Error::BudgetExceeded(b) => b.requested,
+            other => panic!("expected BudgetExceeded without spill, got {other:?}"),
+        };
+        let expected_kept_bytes = (n_rows as u64 - 1) * std::mem::size_of::<u32>() as u64;
+        assert_eq!(
+            no_spill_req,
+            expected_kept_bytes + (n_rows as u64 - 1) * 3 * 8,
+            "expected materialization refusal at live index + numbered output bytes"
+        );
+
+        // With spill enabled and a shared context on the exact same 210 KiB budget,
+        // `distinct_of` releases the winner index charge and dispatches the untouched
+        // input into `spilled_distinct` (cursor spill), rather than bypassing spill and
+        // returning the raw `materialize_distinct` refusal directly.
+        let mut ctx_spill = make_ctx(&store);
+        for name in ["a", "b", "num"] {
+            ctx_spill.var(name);
+        }
+        ctx_spill.mem_limit = 210 * 1024;
+        ctx_spill.spill = Some(Arc::new(spill.query(None)));
+        let shared = ctx_spill.into_shared();
+        let mut spill_note = None;
+        match distinct_of(&shared, &nn, t, &mut spill_note) {
+            Ok(got) => {
+                assert!(
+                    spill_note
+                        .as_deref()
+                        .is_some_and(|s| s.contains("partitioned to disk")),
+                    "expected spill fallback note, got {spill_note:?}"
+                );
+                assert_eq!(got.len(), n_rows - 1);
+                assert_eq!(got.width(), 3);
+            }
+            Err(Error::BudgetExceeded(b)) => {
+                // `spilled_distinct` ran on the intact input and hit the cursor's own
+                // budget (rather than returning `materialize_distinct`'s 229,348 B error).
+                assert_ne!(
+                    b.requested, no_spill_req,
+                    "spill-enabled numbered DISTINCT bypassed spilled_distinct and returned the raw materialization refusal"
+                );
+            }
+            Err(other) => panic!("unexpected error on spill fallback: {other:?}"),
+        }
     }
 
+    #[test]
+    fn distinct_segmented_run_discovery_polls_cancellation() {
+        // Regression test for P2 + P3: trigger cancellation *after* entering run discovery
+        // (at the 2nd stride checkpoint inside `find_run_end`), verifying that discovery
+        // observes cancellation mid-run rather than scanning the entire run.
+        let n_rows = CHECK_STRIDE * 4;
+        let col = vec![Id(1); n_rows];
+        let mut polls = 0usize;
+        let err = find_run_end(&col, 0, || {
+            polls += 1;
+            if polls == 2 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        assert_eq!(
+            polls,
+            2,
+            "run discovery must stop at the 2nd checkpoint (row {}) instead of scanning all {n_rows} rows",
+            CHECK_STRIDE * 2
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn extend_u32_range_handles_u32_max_exclusive_end() {
         // Regression test for P3: exclusive end = u32::MAX as usize + 1 must not wrap.

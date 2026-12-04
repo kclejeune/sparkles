@@ -226,25 +226,40 @@ fn push_pair(emit: EmitTarget, s: u64, o: u64, out: &mut Table) {
     out.push_row(&row[..len]);
 }
 
-/// Admit output column growth before pushing a row into `out`, so columns never grow
-/// past the memory or row budget before being checked.
+/// Admit output column growth (including per-column reallocation overlap `w * new_cap +
+/// old_cap`) and row limits before pushing a row into `out`, then reserve exact capacity
+/// on each column so `push_pair` never triggers an unpredicted reallocation.
 #[inline]
 fn push_pair_admitted(ctx: &Ctx, emit: EmitTarget, s: u64, o: u64, out: &mut Table) -> Result<()> {
     if emit.sv.is_some() && emit.sv == emit.ov && s != o {
         return Ok(());
     }
     let next_len = out.len().saturating_add(1);
-    let will_grow = out.cols.first().is_some_and(|c| c.len() == c.capacity());
-    if will_grow || next_len.is_multiple_of(CHECK_STRIDE) {
-        let cap_rows = if will_grow {
-            out.cols
-                .first()
-                .map_or(next_len, |c| c.capacity().saturating_mul(2).max(4))
-        } else {
-            next_len
-        };
+    let w = out.width();
+    let will_grow = out.cols.iter().any(|c| c.len() == c.capacity());
+    if will_grow {
         ctx.check_output_rows(next_len)?;
-        ctx.check_output_bytes(cap_rows.max(next_len), out.width())?;
+        let old_cap = out.cols.iter().map(Vec::capacity).max().unwrap_or(0);
+        let doubled = next_len.max(old_cap.saturating_mul(2)).max(64);
+        let peak_ids = |cap: usize| cap.saturating_mul(w).saturating_add(old_cap);
+        let chosen_cap = match ctx.check_output_bytes(peak_ids(doubled), 1) {
+            Ok(()) => doubled,
+            Err(e) if doubled > next_len && is_memory_budget_error(&e) => {
+                ctx.check_output_bytes(peak_ids(next_len), 1)?;
+                next_len
+            }
+            Err(e) => return Err(e),
+        };
+        for col in &mut out.cols {
+            if col.capacity() < chosen_cap {
+                col.try_reserve_exact(chosen_cap - col.len())
+                    .map_err(|_| Error::invalid("property path could not allocate output"))?;
+            }
+        }
+    } else if next_len.is_multiple_of(CHECK_STRIDE) {
+        let cap = out.cols.iter().map(Vec::capacity).max().unwrap_or(next_len);
+        ctx.check_output_rows(next_len)?;
+        ctx.check_output_bytes(cap.max(next_len), w)?;
     }
     push_pair(emit, s, o, out);
     Ok(())
@@ -252,9 +267,10 @@ fn push_pair_admitted(ctx: &Ctx, emit: EmitTarget, s: u64, o: u64, out: &mut Tab
 
 /// Roll back `out` to `saved_len` and release any provisional column capacity if a
 /// memory-budget refusal occurs while TC scratch is held, allowing clean fallback to
-/// low-memory streaming BFS.
+/// low-memory streaming BFS. Callers should drop `tc_charge` first when `saved_len > 0`
+/// so any shrinking reallocation has full headroom.
 #[inline]
-fn rollback_on_mem_err(out: &mut Table, saved_len: usize, err: Error) -> Result<bool> {
+fn rollback_on_mem_err(ctx: &Ctx, out: &mut Table, saved_len: usize, err: Error) -> Result<bool> {
     if is_memory_budget_error(&err) {
         if saved_len == 0 {
             for col in &mut out.cols {
@@ -263,8 +279,11 @@ fn rollback_on_mem_err(out: &mut Table, saved_len: usize, err: Error) -> Result<
             out.len = 0;
         } else {
             out.truncate(saved_len);
+            let move_bytes = (saved_len as u64).saturating_mul(8);
             for col in &mut out.cols {
-                col.shrink_to_fit();
+                if col.capacity() > saved_len && move_bytes <= ctx.memory_room() {
+                    col.shrink_to_fit();
+                }
             }
         }
         Ok(false)
@@ -294,9 +313,11 @@ pub(super) fn try_eval_var_var(
         EmitTarget { sv, ov, gid },
         TARGET_STRIPE_BYTES,
         out,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_eval_var_var_with_stripe_cap(
     ctx: &Ctx,
     spec: &PathSpec,
@@ -305,6 +326,7 @@ fn try_eval_var_var_with_stripe_cap(
     emit: EmitTarget,
     stripe_target_bytes: u64,
     out: &mut Table,
+    observed: Option<(&mut usize, &mut u64)>,
 ) -> Result<bool> {
     if spec.count.is_some() || spec.max_one {
         return Ok(false);
@@ -535,7 +557,8 @@ fn try_eval_var_var_with_stripe_cap(
                         if (scc_sizes[scc_of[u] as usize] >= 2 || has_self_loop[u])
                             && let Err(e) = push_pair_admitted(ctx, emit, nodes[u], nodes[u], out)
                         {
-                            return rollback_on_mem_err(out, saved_len, e);
+                            drop(tc_charge);
+                            return rollback_on_mem_err(ctx, out, saved_len, e);
                         }
                     }
                 }
@@ -548,23 +571,27 @@ fn try_eval_var_var_with_stripe_cap(
                             && (scc_sizes[scc_of[u] as usize] >= 2 || has_self_loop[u])
                             && let Err(e) = push_pair_admitted(ctx, emit, x, x, out)
                         {
-                            return rollback_on_mem_err(out, saved_len, e);
+                            drop(tc_charge);
+                            return rollback_on_mem_err(ctx, out, saved_len, e);
                         }
                     }
                 }
             }
             if let Err(e) = ctx.check_output(out.len(), out.width()) {
-                return rollback_on_mem_err(out, saved_len, e);
+                drop(tc_charge);
+                return rollback_on_mem_err(ctx, out, saved_len, e);
             }
             return Ok(true);
         }
         // spec.min == 0 with sv == ov: every node in the active graph reaches itself.
+        // Drop the graph/SCC buffers but keep `tc_charge` sized to `nodes` while `nodes`
+        // is still read during zero-length emission.
         drop(offsets);
         drop(targets);
         drop(has_self_loop);
         drop(scc_of);
         drop(scc_sizes);
-        drop(tc_charge);
+        let _ = tc_charge.resize(vec_bytes(&nodes));
         match bound_starts {
             None => {
                 for (i, &x) in nodes.iter().enumerate() {
@@ -588,6 +615,8 @@ fn try_eval_var_var_with_stripe_cap(
                 ctx.check_output(out.len(), out.width())?;
             }
         }
+        drop(nodes);
+        drop(tc_charge);
         return Ok(true);
     }
 
@@ -703,13 +732,21 @@ fn try_eval_var_var_with_stripe_cap(
     else {
         return Ok(false);
     };
+    if let Some((words_slot, peak_slot)) = observed {
+        *words_slot = words_per_row;
+        // Before any output is emitted, `ctx.mem_peak()` reflects pure scratch peak.
+        *peak_slot = ctx.mem_peak();
+    }
 
     let mut stripe_lo = 0usize;
     while stripe_lo < k {
         let stripe_hi = (stripe_lo + stripe_width).min(k);
         let rows_in_stripe = k - stripe_lo;
         let stripe_words = (stripe_hi - stripe_lo).div_ceil(64);
-        bitset[..rows_in_stripe * stripe_words].fill(0);
+        for chunk in bitset[..rows_in_stripe * stripe_words].chunks_mut(CHECK_STRIDE) {
+            chunk.fill(0);
+            ctx.check()?;
+        }
 
         // Reverse-topological DP pass: every DAG edge satisfies `child < c`, so no SCC
         // below `stripe_lo` can reach any target in `[stripe_lo..stripe_hi)`.
@@ -759,9 +796,13 @@ fn try_eval_var_var_with_stripe_cap(
         }
 
         // Emission pass for all pairs `(u, v)` whose target `v` lives in `[stripe_lo..stripe_hi)`.
-        let mut emitted_since_check = 0usize;
+        // Count every SCC visited, every bitset word inspected (including zero words), and
+        // every emitted pair toward `CHECK_STRIDE` so sparse stripes poll promptly.
+        let mut emit_work = 0usize;
         for c in stripe_lo..k {
-            if (c - stripe_lo).is_multiple_of(1_024) {
+            emit_work += 1;
+            if emit_work >= CHECK_STRIDE {
+                emit_work = 0;
                 ctx.check()?;
             }
             let sources: &[u32] = match &active_sources {
@@ -785,11 +826,13 @@ fn try_eval_var_var_with_stripe_cap(
                             let yv = nodes[v as usize];
                             let (a, b) = if forward { (xu, yv) } else { (yv, xu) };
                             if let Err(e) = push_pair_admitted(ctx, emit, a, b, out) {
-                                return rollback_on_mem_err(out, saved_len, e);
+                                drop(bitset);
+                                drop(tc_charge);
+                                return rollback_on_mem_err(ctx, out, saved_len, e);
                             }
-                            emitted_since_check += 1;
-                            if emitted_since_check >= CHECK_STRIDE {
-                                emitted_since_check = 0;
+                            emit_work += 1;
+                            if emit_work >= CHECK_STRIDE {
+                                emit_work = 0;
                                 ctx.check()?;
                             }
                         }
@@ -799,11 +842,13 @@ fn try_eval_var_var_with_stripe_cap(
                         if spec.min == 0 || has_self_loop[u as usize] {
                             let xu = nodes[u as usize];
                             if let Err(e) = push_pair_admitted(ctx, emit, xu, xu, out) {
-                                return rollback_on_mem_err(out, saved_len, e);
+                                drop(bitset);
+                                drop(tc_charge);
+                                return rollback_on_mem_err(ctx, out, saved_len, e);
                             }
-                            emitted_since_check += 1;
-                            if emitted_since_check >= CHECK_STRIDE {
-                                emitted_since_check = 0;
+                            emit_work += 1;
+                            if emit_work >= CHECK_STRIDE {
+                                emit_work = 0;
                                 ctx.check()?;
                             }
                         }
@@ -815,6 +860,11 @@ fn try_eval_var_var_with_stripe_cap(
             let row_off = (c - stripe_lo) * stripe_words;
             let row_bits = &bitset[row_off..row_off + stripe_words];
             for (w_idx, &word) in row_bits.iter().enumerate() {
+                emit_work += 1;
+                if emit_work >= CHECK_STRIDE {
+                    emit_work = 0;
+                    ctx.check()?;
+                }
                 let mut w = word;
                 while w != 0 {
                     let bit = w.trailing_zeros() as usize;
@@ -828,11 +878,13 @@ fn try_eval_var_var_with_stripe_cap(
                             let yv = nodes[v as usize];
                             let (a, b) = if forward { (xu, yv) } else { (yv, xu) };
                             if let Err(e) = push_pair_admitted(ctx, emit, a, b, out) {
-                                return rollback_on_mem_err(out, saved_len, e);
+                                drop(bitset);
+                                drop(tc_charge);
+                                return rollback_on_mem_err(ctx, out, saved_len, e);
                             }
-                            emitted_since_check += 1;
-                            if emitted_since_check >= CHECK_STRIDE {
-                                emitted_since_check = 0;
+                            emit_work += 1;
+                            if emit_work >= CHECK_STRIDE {
+                                emit_work = 0;
                                 ctx.check()?;
                             }
                         }
@@ -841,12 +893,15 @@ fn try_eval_var_var_with_stripe_cap(
             }
         }
         if let Err(e) = ctx.check_output(out.len(), out.width()) {
-            return rollback_on_mem_err(out, saved_len, e);
+            drop(bitset);
+            drop(tc_charge);
+            return rollback_on_mem_err(ctx, out, saved_len, e);
         }
         stripe_lo = stripe_hi;
     }
 
-    // Free all DP working memory before scanning isolated zero-length nodes for `p*`.
+    // Free all DP working memory except `nodes`, retaining `nodes`'s physical charge while
+    // `emit_isolated_zero_length` binary-searches it for `p*`.
     drop(bitset);
     drop(dag_offsets);
     drop(dag_targets);
@@ -856,11 +911,13 @@ fn try_eval_var_var_with_stripe_cap(
     drop(scc_of);
     drop(scc_sizes);
     drop(has_self_loop);
-    drop(tc_charge);
+    let _ = tc_charge.resize(vec_bytes(&nodes));
 
     if spec.min == 0 {
         emit_isolated_zero_length(ctx, spec, graph, bound_starts, emit, &nodes, out)?;
     }
+    drop(nodes);
+    drop(tc_charge);
     Ok(true)
 }
 
@@ -1684,6 +1741,7 @@ mod tests {
             },
             1,
             &mut out,
+            None,
         )
         .unwrap();
         assert!(
@@ -1796,26 +1854,45 @@ mod tests {
             src: None,
         };
         // Set mem_limit = 2 * 208,896 = 417,792 bytes -> budget_cap = 208,896 bytes.
+        // Under the corrected physical-capacity accounting, active-source CSR + SCC/DAG
+        // buffers leave room for at most 1 bitset word per SCC row (the round-1 undercount
+        // erroneously admitted 2 words/row and pushed scratch past 208,896 bytes).
         let mut ctx = Ctx::new(snap);
         ctx.mem_limit = 417_792;
         let mut out = Table::new(vec![0, 1]);
-        let handled = try_eval_var_var(
+        let mut chosen_words_per_row = 0usize;
+        let mut scratch_peak_before_output = 0u64;
+        let handled = try_eval_var_var_with_stripe_cap(
             &ctx,
             &spec,
             &GraphFilter::Default,
-            None,
             Some((&starts, true)),
-            (Some(0), Some(1)),
+            EmitTarget {
+                sv: Some(0),
+                ov: Some(1),
+                gid: None,
+            },
+            TARGET_STRIPE_BYTES,
             &mut out,
+            Some((&mut chosen_words_per_row, &mut scratch_peak_before_output)),
         )
         .unwrap();
+        let scratch_cap = ctx.mem_limit / 2;
         assert!(
             ctx.mem_peak() <= ctx.mem_limit,
-            "peak {} exceeded mem_limit {}",
+            "total peak {} exceeded mem_limit {}",
             ctx.mem_peak(),
             ctx.mem_limit
         );
         if handled {
+            assert!(
+                scratch_peak_before_output <= scratch_cap,
+                "scratch peak {scratch_peak_before_output} exceeded scratch budget_cap {scratch_cap}"
+            );
+            assert_eq!(
+                chosen_words_per_row, 1,
+                "expected 1-word stripe under 208,896-byte scratch cap, got {chosen_words_per_row}"
+            );
             assert_eq!(out.len(), 2_048);
         } else {
             // Fallback must leave `out` rolled back with zero provisional capacity.

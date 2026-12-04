@@ -10961,7 +10961,7 @@ struct Graph<'a> {
 struct Growth<'a> {
     ctx: &'a Ctx,
     held: super::ctx::Charge<'a>,
-    charged: usize,
+    base: usize,
     scanned: usize,
 }
 
@@ -10973,31 +10973,56 @@ impl<'a> Growth<'a> {
         Ok(Self {
             ctx,
             held: ctx.charge(0)?,
-            charged: out.capacity(),
+            base: out.capacity(),
             scanned: 0,
         })
     }
 
-    // the capacity, which a slice does not have
-    #[allow(clippy::ptr_arg)]
-    fn track(&mut self, out: &Vec<u64>) -> Result<()> {
-        if out.capacity() >= self.charged.saturating_add(4096) {
-            self.held.add((out.capacity() - self.charged) as u64 * 8)?;
-            self.charged = out.capacity();
-            self.ctx.check()?;
+    /// Admit destination capacity and reallocation overlap (`old + new`) before growing
+    /// `out` by at least `more` entries, reconciling to exact physical capacity after.
+    #[inline]
+    fn reserve(&mut self, out: &mut Vec<u64>, more: usize) -> Result<()> {
+        if out.capacity() - out.len() >= more {
+            return Ok(());
         }
-        Ok(())
+        self.reserve_slow(out, more)
     }
 
-    /// Reconcile any uncharged capacity of `out` immediately so the live charge matches
-    /// the buffer's physical capacity before subsequent allocations run.
-    #[allow(clippy::ptr_arg)]
-    fn sync(&mut self, out: &Vec<u64>) -> Result<()> {
-        if out.capacity() > self.charged {
-            self.held.add((out.capacity() - self.charged) as u64 * 8)?;
-            self.charged = out.capacity();
+    #[cold]
+    fn reserve_slow(&mut self, out: &mut Vec<u64>, more: usize) -> Result<()> {
+        let old_cap = out.capacity();
+        let need = out
+            .len()
+            .checked_add(more)
+            .ok_or_else(|| Error::invalid("property path neighbour buffer overflow"))?;
+        let target = need.max(old_cap.saturating_mul(2)).max(64);
+        let old_bytes = (old_cap as u64).saturating_mul(8);
+        let base_bytes = (self.base as u64).saturating_mul(8);
+        let try_grow = |this: &mut Self, out: &mut Vec<u64>, cap: usize| -> Result<()> {
+            let new_bytes = (cap as u64).saturating_mul(8);
+            let peak = old_bytes
+                .saturating_sub(base_bytes)
+                .saturating_add(new_bytes);
+            this.held.resize(peak)?;
+            out.try_reserve_exact(cap - out.len())
+                .map_err(|_| Error::invalid("property path could not allocate neighbours"))?;
+            let actual = (out.capacity() as u64).saturating_mul(8);
+            this.held.resize(actual.saturating_sub(base_bytes))?;
+            Ok(())
+        };
+        match try_grow(self, out, target) {
+            Err(Error::BudgetExceeded(b))
+                if target > need
+                    && matches!(
+                        b.kind,
+                        crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                    ) =>
+            {
+                try_grow(self, out, need)?;
+            }
+            res => res?,
         }
-        Ok(())
+        self.ctx.check()
     }
 
     /// Count `rows` index rows read, and check the deadline every 65,536.
@@ -11113,11 +11138,12 @@ impl Graph<'_> {
         let gc = perm.col_of(crate::index::G);
         let (first, last) = (frontier[0], frontier[frontier.len() - 1]);
         let mut j = 0;
-        self.ctx.snap.scan_between_cols(
+        self.ctx.snap.scan_between_cols_checked(
             perm,
             [p, first, 0, 0],
             [p, last, u64::MAX, u64::MAX],
             (1 << 1) | (1 << 2) | (1 << gc),
+            || self.ctx.check(),
             |c| {
                 match c {
                     Chunk::Block(b, s, e) => {
@@ -11137,6 +11163,7 @@ impl Graph<'_> {
                                 // once a larger key is seen
                                 while i < keys.len() && keys[i] == f {
                                     if self.graph.accepts(gs[i]) {
+                                        grown.reserve(out, 1)?;
                                         out.push(vals[i]);
                                     }
                                     i += 1;
@@ -11148,11 +11175,11 @@ impl Graph<'_> {
                         grown.scan(1)?;
                         j += frontier[j..].partition_point(|&x| x < k[1]);
                         if j < frontier.len() && frontier[j] == k[1] && self.graph.accepts(k[gc]) {
+                            grown.reserve(out, 1)?;
                             out.push(k[2]);
                         }
                     }
                 }
-                grown.track(out)?;
                 Ok(j < frontier.len())
             },
         )?;
@@ -11207,8 +11234,8 @@ impl Graph<'_> {
         }
         let m = if forward { self.fwd } else { self.bwd };
         if let Some(ys) = m.and_then(|m| m.get(&x)) {
+            grown.reserve(out, ys.len())?;
             out.extend_from_slice(ys);
-            grown.track(out)?;
         }
         Ok(())
     }
@@ -11233,29 +11260,40 @@ impl Graph<'_> {
         let mask = (1 << 2) | (1 << gc);
         let (lo, hi) = (pad(&[p, x], 0), pad(&[p, x], u64::MAX));
         let from = out.len();
-        self.ctx.snap.scan_between_cols(perm, lo, hi, mask, |c| {
-            match c {
-                Chunk::Block(b, s, e) => {
-                    grown.scan(e - s)?;
-                    for i in s..e {
-                        if self.graph.accepts(b.cols[gc][i]) {
-                            out.push(b.cols[2][i]);
+        self.ctx.snap.scan_between_cols_checked(
+            perm,
+            lo,
+            hi,
+            mask,
+            || self.ctx.check(),
+            |c| {
+                match c {
+                    Chunk::Block(b, s, e) => {
+                        grown.scan(e - s)?;
+                        for i in s..e {
+                            if self.graph.accepts(b.cols[gc][i]) {
+                                grown.reserve(out, 1)?;
+                                out.push(b.cols[2][i]);
+                            }
+                        }
+                    }
+                    Chunk::Row(k) => {
+                        grown.scan(1)?;
+                        if self.graph.accepts(k[gc]) {
+                            grown.reserve(out, 1)?;
+                            out.push(k[2]);
                         }
                     }
                 }
-                Chunk::Row(k) => {
-                    grown.scan(1)?;
-                    if self.graph.accepts(k[gc]) {
-                        out.push(k[2]);
-                    }
-                }
-            }
-            grown.track(out)?;
-            Ok(true)
-        })?;
+                Ok(true)
+            },
+        )?;
         // the same neighbour in several graphs of the active graph, once
         let mut w = from;
         for r in from..out.len() {
+            if (r - from).is_multiple_of(4_096) {
+                self.ctx.check()?;
+            }
             if w == from || out[r] != out[w - 1] {
                 out[w] = out[r];
                 w += 1;
@@ -11560,7 +11598,6 @@ impl Graph<'_> {
             self.ctx.check()?;
             let init_fwd = self.est_degree(s, true) <= self.est_degree(s, false);
             self.expand_with(&[s], init_fwd, &mut found, &mut found_growth)?;
-            found_growth.sync(&found)?;
             let (seen, frontier, other_seen, other_frontier) = if init_fwd {
                 (
                     &mut fwd_seen,
@@ -11657,7 +11694,6 @@ impl Graph<'_> {
             }
             found.clear();
             self.expand_with(frontier, go_forward, &mut found, &mut found_growth)?;
-            found_growth.sync(&found)?;
             next.clear();
             for (i, &y) in found.iter().enumerate() {
                 if i.is_multiple_of(BFS_CHECK_STRIDE) {
@@ -11868,16 +11904,46 @@ impl Graph<'_> {
 
 /// Does `x` occur as a subject or object in `graph`?
 pub(super) fn is_node_in_graph(ctx: &Ctx, graph: &GraphFilter, x: u64) -> Result<bool> {
+    const NODE_CHECK_STRIDE: usize = 4_096;
     for perm in [Perm::Spo, Perm::Osp] {
         let gc = perm.col_of(crate::index::G);
+        let (lo, hi) = (pad(&[x], 0), pad(&[x], u64::MAX));
         let mut found = false;
-        ctx.snap.scan(perm, &[x], |c| {
-            found = match c {
-                Chunk::Block(b, s, e) => (s..e).any(|i| graph.accepts(b.cols[gc][i])),
-                Chunk::Row(k) => graph.accepts(k[gc]),
-            };
-            Ok(!found)
-        })?;
+        let mut scanned = 0usize;
+        ctx.snap.scan_between_cols_checked(
+            perm,
+            lo,
+            hi,
+            1 << gc,
+            || ctx.check(),
+            |c| {
+                match c {
+                    Chunk::Block(b, s, e) => {
+                        for &g in &b.cols[gc][s..e] {
+                            if graph.accepts(g) {
+                                found = true;
+                                break;
+                            }
+                            scanned += 1;
+                            if scanned.is_multiple_of(NODE_CHECK_STRIDE) {
+                                ctx.check()?;
+                            }
+                        }
+                    }
+                    Chunk::Row(k) => {
+                        if graph.accepts(k[gc]) {
+                            found = true;
+                        } else {
+                            scanned += 1;
+                            if scanned.is_multiple_of(NODE_CHECK_STRIDE) {
+                                ctx.check()?;
+                            }
+                        }
+                    }
+                }
+                Ok(!found)
+            },
+        )?;
         if found {
             return Ok(true);
         }
