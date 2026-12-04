@@ -1457,8 +1457,9 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         backoff = Duration::from_secs(1);
                         *fh.last_error.lock() = None;
                         let h = d.store.head_commit().seq;
-                        if let Err(e) =
-                            fetch_and_apply_settings(&client, &spec, &ds, &d, Some(&fh)).await
+                        if fh.record_contact_and_state(d.store.dataset_id(), h, primary_head.max(h))
+                            && let Err(e) =
+                                fetch_and_apply_settings(&client, &spec, &ds, &d, Some(&fh)).await
                         {
                             tracing::warn!(
                                 target: "sparkles::replication",
@@ -1466,15 +1467,6 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 error = %e,
                                 "initial settings sync after bootstrap failed; will retry on poll"
                             );
-                        }
-                        if !*fh.stopped.lock() && !*fh.paused.lock() {
-                            let effective_head =
-                                fh.note_contact(d.store.dataset_id(), h, primary_head.max(h));
-                            if effective_head > h {
-                                fh.set_state(FollowerState::CatchingUp);
-                            } else {
-                                fh.set_state(FollowerState::Following);
-                            }
                         }
                         d
                     }
@@ -1616,22 +1608,16 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             }
             match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                 Ok(new_seq) => {
-                    if *fh.stopped.lock() || *fh.paused.lock() {
-                        continue;
-                    }
                     backoff = Duration::from_secs(1);
                     *fh.last_error.lock() = None;
-                    let _ =
-                        fetch_and_apply_settings(&client, &spec, &ds, &dataset, Some(&fh)).await;
-                    if *fh.stopped.lock() || *fh.paused.lock() {
+                    // Publish verified capture contact and state immediately under the
+                    // pause-safe control lock before awaiting the best-effort settings GET
+                    // so a stalled settings request cannot age out into `disconnected`.
+                    if !fh.record_contact_and_state(dataset.store.dataset_id(), new_seq, new_seq) {
                         continue;
                     }
-                    let observed = fh.note_contact(dataset.store.dataset_id(), new_seq, new_seq);
-                    if observed > new_seq {
-                        fh.set_state(FollowerState::CatchingUp);
-                    } else {
-                        fh.set_state(FollowerState::Following);
-                    }
+                    let _ =
+                        fetch_and_apply_settings(&client, &spec, &ds, &dataset, Some(&fh)).await;
                 }
                 Err(e) => {
                     if *fh.stopped.lock() || *fh.paused.lock() {
@@ -1870,23 +1856,23 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     Ok(new_seq) => {
                         backoff = Duration::from_secs(1);
                         *fh.last_error.lock() = None;
+                        if !fh.record_contact_and_state(
+                            dataset.store.dataset_id(),
+                            new_seq,
+                            remote_head.max(new_seq),
+                        ) {
+                            continue;
+                        }
                         if let Some(tag) = &remote_settings_tag {
                             let _ =
                                 sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh)
                                     .await;
                         }
-                        let observed_head = fh.note_contact(
-                            dataset.store.dataset_id(),
-                            new_seq,
-                            remote_head.max(new_seq),
-                        );
-                        if observed_head > new_seq {
-                            fh.set_state(FollowerState::CatchingUp);
-                        } else {
-                            fh.set_state(FollowerState::Following);
-                        }
                     }
                     Err(e) => {
+                        if *fh.stopped.lock() || *fh.paused.lock() {
+                            continue;
+                        }
                         *fh.last_error.lock() =
                             Some(format!("oversized-commit capture fallback failed: {e:#}"));
                         sleep_or_wake(&fh.wake, backoff).await;
@@ -1948,18 +1934,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     "failed to sync followed settings from primary"
                 );
             }
-            if *fh.stopped.lock() || *fh.paused.lock() {
-                continue;
-            }
             backoff = Duration::from_secs(1);
             *fh.last_error.lock() = None;
             let cur = dataset.store.head_commit().seq;
-            let effective_head = fh.note_contact(local_id, cur, remote_head);
-            if effective_head > cur {
-                fh.set_state(FollowerState::CatchingUp);
-            } else {
-                fh.set_state(FollowerState::Following);
-            }
+            fh.record_contact_and_state(local_id, cur, remote_head);
             continue;
         }
 
@@ -2351,27 +2329,18 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             fh.set_state(FollowerState::CatchingUp);
             match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                 Ok(new_seq) => {
-                    if *fh.stopped.lock() || *fh.paused.lock() {
-                        continue;
-                    }
                     backoff = Duration::from_secs(1);
                     *fh.last_error.lock() = None;
-                    if let Some(tag) = &remote_settings_tag {
-                        let _ =
-                            sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh).await;
-                    }
-                    if *fh.stopped.lock() || *fh.paused.lock() {
-                        continue;
-                    }
-                    let observed_head = fh.note_contact(
+                    if !fh.record_contact_and_state(
                         dataset.store.dataset_id(),
                         new_seq,
                         remote_head.max(new_seq),
-                    );
-                    if observed_head > new_seq {
-                        fh.set_state(FollowerState::CatchingUp);
-                    } else {
-                        fh.set_state(FollowerState::Following);
+                    ) {
+                        continue;
+                    }
+                    if let Some(tag) = &remote_settings_tag {
+                        let _ =
+                            sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh).await;
                     }
                 }
                 Err(e) => {
@@ -2398,17 +2367,9 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             );
         }
 
-        if *fh.stopped.lock() || *fh.paused.lock() {
-            continue;
-        }
         backoff = Duration::from_secs(1);
         *fh.last_error.lock() = None;
         let now_head = dataset.store.head_commit().seq;
-        let effective_head = fh.note_contact(local_id, now_head, remote_head);
-        if effective_head > now_head {
-            fh.set_state(FollowerState::CatchingUp);
-        } else {
-            fh.set_state(FollowerState::Following);
-        }
+        fh.record_contact_and_state(local_id, now_head, remote_head);
     }
 }

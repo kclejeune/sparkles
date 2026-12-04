@@ -261,6 +261,30 @@ impl FollowerHandle {
         effective
     }
 
+    /// Record verified primary contact and publish `CatchingUp`/`Following` atomically under
+    /// the `stopped -> paused` control locks (matching `admin::pause` / `admin::resume`), so a
+    /// concurrent pause or stop acknowledgement can never be overwritten. Returns `false` if the
+    /// follower is already stopped, paused, or diverged.
+    pub fn record_contact_and_state(
+        &self,
+        dataset_id: uuid::Uuid,
+        applied: u64,
+        primary_head: u64,
+    ) -> bool {
+        let stopped = self.stopped.lock();
+        let paused = self.paused.lock();
+        if *stopped || *paused || self.is_diverged() {
+            return false;
+        }
+        let effective = self.note_contact(dataset_id, applied, primary_head);
+        if effective > applied {
+            self.set_state(FollowerState::CatchingUp);
+        } else {
+            self.set_state(FollowerState::Following);
+        }
+        true
+    }
+
     /// Record a validated same-lineage status observation while paused.
     ///
     /// Ignores any response whose `remote_head` is strictly below previously validated

@@ -9842,19 +9842,26 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
         _ => panic!("expected open primary dataset"),
     };
 
-    // Transparent proxy that injects one 410 Gone on `/commits` and parks one `/settings` GET
-    // until released so `POST /pause` can drain and acknowledge before the GET completes.
+    // Transparent proxy that injects one 410 Gone on `/commits`, parks one `/settings` GET
+    // until released so `POST /pause` can drain and acknowledge before the GET completes,
+    // and signals once the follower issues its next paused status probe (`GET /$/replication/ds`)
+    // — which can only occur AFTER the 410 catch-up continuation finishes processing the response.
     let inject_410 = Arc::new(AtomicBool::new(false));
     let park_settings = Arc::new(AtomicBool::new(false));
+    let arm_paused_probe = Arc::new(AtomicBool::new(false));
     let (settings_arrived_tx, settings_arrived_rx) = tokio::sync::oneshot::channel::<()>();
     let settings_arrived_tx = Arc::new(parking_lot::Mutex::new(Some(settings_arrived_tx)));
+    let (paused_probe_tx, paused_probe_rx) = tokio::sync::oneshot::channel::<()>();
+    let paused_probe_tx = Arc::new(parking_lot::Mutex::new(Some(paused_probe_tx)));
     let settings_release = Arc::new(tokio::sync::Notify::new());
     let _release_on_drop = NotifyOnDrop(Arc::clone(&settings_release));
 
     let upstream_url = primary.url.clone();
     let inject_410_c = Arc::clone(&inject_410);
     let park_settings_c = Arc::clone(&park_settings);
+    let arm_probe_c = Arc::clone(&arm_paused_probe);
     let arrived_c = Arc::clone(&settings_arrived_tx);
+    let probe_tx_c = Arc::clone(&paused_probe_tx);
     let release_c = Arc::clone(&settings_release);
     let fwd_client = http_client();
     let proxy_app = axum::Router::new().fallback(move |req: Request<Body>| {
@@ -9862,7 +9869,9 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
         let fwd = fwd_client.clone();
         let inject = Arc::clone(&inject_410_c);
         let park = Arc::clone(&park_settings_c);
+        let arm_probe = Arc::clone(&arm_probe_c);
         let arrived = Arc::clone(&arrived_c);
+        let probe_tx = Arc::clone(&probe_tx_c);
         let release = Arc::clone(&release_c);
         async move {
             let method = req.method().clone();
@@ -9875,6 +9884,14 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
             let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024)
                 .await
                 .unwrap_or_default();
+
+            if method == Method::GET
+                && path_and_query == "/$/replication/ds"
+                && arm_probe.swap(false, Ordering::SeqCst)
+                && let Some(tx) = probe_tx.lock().take()
+            {
+                let _ = tx.send(());
+            }
 
             if method == Method::GET
                 && path_and_query.starts_with("/$/replication/ds/commits")
@@ -9996,10 +10013,15 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
     assert_eq!(pause_resp.status(), 200);
     assert_eq!(resp_json(pause_resp).await["state"], "paused");
 
-    // Release GET `/settings`: `fetch_and_apply_settings` acquires a fresh `work_lock` permit,
-    // sees `paused == true`, and MUST leave live settings unchanged while paused.
+    // Arm the paused-status-probe signal, release GET `/settings`, and wait deterministically
+    // for the follower to finish processing the settings response and enter its next paused
+    // status probe (`GET /$/replication/ds`) before checking live prefixes.
+    arm_paused_probe.store(true, Ordering::SeqCst);
     settings_release.notify_waiters();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(10), paused_probe_rx)
+        .await
+        .expect("follower did not reach next paused status probe after 410 settings GET")
+        .unwrap();
 
     assert_eq!(replica_ds.store.head_commit().seq, 2);
     assert!(
