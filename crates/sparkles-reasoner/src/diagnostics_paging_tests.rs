@@ -1,0 +1,465 @@
+use super::*;
+use sparkles_core::io::{RdfFormat, Source};
+use sparkles_core::store::{Store, StoreOptions};
+
+const ID: &str = LITERAL_NOT_IN_DATATYPE;
+
+/// `count` integer literals under a range of non-negative integers, those at the
+/// positions of `negative` negative.
+fn store(count: usize, negative: &[usize]) -> Store {
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> .
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+             ex:n rdfs:range xsd:nonNegativeInteger .\n",
+    );
+    for i in 0..count {
+        let v = if negative.contains(&i) {
+            -(i as i64) - 1
+        } else {
+            i as i64
+        };
+        ttl.push_str(&format!("ex:i{i} ex:n \"{v}\"^^xsd:integer .\n"));
+    }
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        ttl.into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    s
+}
+
+fn run(s: &Store, limit: usize) -> (CheckStatus, usize, ReportStatus) {
+    let r = diagnose(
+        s.snapshot(),
+        &DiagnoseOptions {
+            checks: vec![ID.into()],
+            limit,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let c = r.checks.iter().find(|c| c.id == ID).unwrap();
+    (c.status, c.findings, r.status)
+}
+
+/// The ill-typed literals remembered for `g`.
+fn remembered(g: &Arc<Generation>) -> usize {
+    g.ill_typed_literals
+        .lock()
+        .as_ref()
+        .map_or(0, |e| e.0.len())
+}
+
+/// Clears the test seams when it drops.
+struct Seams;
+
+impl Drop for Seams {
+    fn drop(&mut self) {
+        PAGE_TIMEOUT.with(|c| c.set(None));
+        CANDIDATES_CAP.with(|c| c.set(None));
+        DELTA_CHUNK_HOOK.with(|h| *h.borrow_mut() = None);
+    }
+}
+
+/// A deadline after the first page keeps the violations that page held, and the
+/// check is truncated. A deadline before the first finding is a timeout.
+#[test]
+fn a_timeout_after_findings_truncates() {
+    let _seams = Seams;
+    // in candidate order (by subject name) the first page of 256 rows holds
+    // i0, i100 and i200, and the later ones none
+    let s = store(600, &[0, 100, 200]);
+    assert_eq!(
+        run(&s, 10),
+        (CheckStatus::Violations, 3, ReportStatus::ViolationsFound)
+    );
+    PAGE_TIMEOUT.with(|c| c.set(Some(1)));
+    assert_eq!(
+        run(&s, 10),
+        (CheckStatus::Truncated, 3, ReportStatus::ViolationsFound)
+    );
+    PAGE_TIMEOUT.with(|c| c.set(Some(0)));
+    assert_eq!(
+        run(&s, 10),
+        (CheckStatus::Timeout, 0, ReportStatus::Incomplete)
+    );
+}
+
+/// The check stops after the candidate cap and reports itself truncated, also
+/// when it found nothing before.
+#[test]
+fn the_candidate_cap_truncates() {
+    let _seams = Seams;
+    // the only violation has the last name in candidate order ("i999")
+    let s = store(1_200, &[999]);
+    assert_eq!(
+        run(&s, 10),
+        (CheckStatus::Violations, 1, ReportStatus::ViolationsFound)
+    );
+    CANDIDATES_CAP.with(|c| c.set(Some(600)));
+    assert_eq!(
+        run(&s, 10),
+        (CheckStatus::Truncated, 0, ReportStatus::Incomplete)
+    );
+}
+
+/// The foci of the check's findings over `graphs`, sorted.
+fn foci(s: &Store, graphs: &[&str]) -> Vec<String> {
+    let r = diagnose(
+        s.snapshot(),
+        &DiagnoseOptions {
+            checks: vec![ID.into()],
+            graphs: graphs.iter().map(|g| g.to_string()).collect(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut f: Vec<String> = r.findings.iter().map(|f| f.focus.to_string()).collect();
+    f.sort();
+    f
+}
+
+/// A store with `n` ill-typed `xsd:int` literals in the default graph, and one valid.
+fn ill_typed_store(n: usize) -> Store {
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let s = Store::in_memory(StoreOptions::default());
+    let mut nq = format!("<http://ex.org/k> <http://ex.org/v> \"7\"^^<{xsd}int> .\n");
+    for i in 0..n {
+        nq.push_str(&format!(
+            "<http://ex.org/s{i}> <http://ex.org/v> \"bad{i}\"^^<{xsd}int> .\n"
+        ));
+    }
+    s.load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+        .unwrap();
+    s
+}
+
+/// P2-1 of the follow-up's review: the ill-typed literals remembered for a generation
+/// stop at the candidate cap, so a dataset full of them does not pin them all, and
+/// the check reports itself truncated.
+#[test]
+fn f16_ill_typed_memory_is_bounded() {
+    let _seams = Seams;
+    let s = ill_typed_store(20);
+    CANDIDATES_CAP.with(|c| c.set(Some(5)));
+    assert_eq!(
+        run(&s, 100),
+        (CheckStatus::Truncated, 5, ReportStatus::ViolationsFound)
+    );
+    let held = remembered(&s.snapshot().generation);
+    assert!(held <= 6, "{held} ids remembered");
+}
+
+/// P3-3 of the follow-up's review: two first checks of one generation at once read its
+/// base vocabulary once, the second waiting for the first.
+#[test]
+fn f16_concurrent_first_scans_share_one_read() {
+    let s = ill_typed_store(3);
+    let generation = s.snapshot().generation.clone();
+    SCANNED.lock().unwrap().1 = Some(generation.uid);
+    let want = (CheckStatus::Violations, 3, ReportStatus::ViolationsFound);
+    std::thread::scope(|t| {
+        let a = t.spawn(|| run(&s, 10));
+        let b = t.spawn(|| run(&s, 10));
+        assert_eq!(a.join().unwrap(), want);
+        assert_eq!(b.join().unwrap(), want);
+    });
+    SCANNED.lock().unwrap().1 = None;
+    assert_eq!(scans_of(&generation), 1);
+}
+
+/// P3-4 of the follow-up's review: the delta vocabulary is read in chunks, and its lock
+/// is free between them, so a writer that adds a term waits for one chunk at most. The
+/// hook adds a term on the reading thread, which would deadlock if the read still held
+/// the lock.
+#[test]
+fn f16_delta_scan_releases_the_lock() {
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let s = ill_typed_store(0);
+    let mut u = String::from("INSERT DATA {");
+    for i in 0..5_000 {
+        u.push_str(&format!(
+            " <http://ex.org/d{i}> <http://ex.org/v> \"bad{i}\"^^<{xsd}int> ."
+        ));
+    }
+    u.push('}');
+    sparkles_core::sparql::update::update(&s, &u, &QueryOptions::default()).unwrap();
+    assert!(s.snapshot().dvocab_len > 2 * DELTA_CHUNK);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let snap = s.snapshot();
+    std::thread::spawn(move || {
+        let _seams = Seams;
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = ran.clone();
+        DELTA_CHUNK_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |g: &Generation| {
+                let i = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let key = sparkles_core::id::iri_key(&format!("http://ex.org/w{i}"));
+                g.dvocab.insert(&key).unwrap();
+            }))
+        });
+        let r = diagnose(
+            snap,
+            &DiagnoseOptions {
+                checks: vec![ID.into()],
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c = r.checks.iter().find(|c| c.id == ID).unwrap();
+        let ran = ran.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let _ = tx.send((c.status, c.findings, ran));
+    });
+    let Ok(got) = rx.recv_timeout(Duration::from_secs(60)) else {
+        // the reading thread is stuck holding the lock, which dropping the store
+        // would wait for
+        std::mem::forget(s);
+        panic!("the hook could not add a term while the delta vocabulary was read");
+    };
+    // the hook ran, on the reading thread
+    assert_eq!(got, (CheckStatus::Truncated, 10, true));
+}
+
+/// The key of an ill-typed `xsd:int` literal.
+fn ill_typed_literal_key(lex: &str) -> Vec<u8> {
+    sparkles_core::id::term_key(&Term::Literal(Literal::new_typed_literal(lex, xsd::INT)))
+}
+
+/// P3-3 of the follow-up's re-review: the delta vocabulary is read up to the
+/// snapshot's end, so ill-typed literals interned after it, by a later commit or by a
+/// transaction in flight, are not counted for it.
+#[test]
+fn f16_delta_scan_stops_at_the_snapshot() {
+    let s = ill_typed_store(0);
+    let insert = |from: usize, n: usize| {
+        let mut u = String::from("INSERT DATA {");
+        for i in from..from + n {
+            u.push_str(&format!(
+                " <http://ex.org/d{i}> <http://ex.org/v> \"bad{i}\"^^<{}> .",
+                xsd::INT.as_str()
+            ));
+        }
+        u.push('}');
+        sparkles_core::sparql::update::update(&s, &u, &QueryOptions::default()).unwrap();
+    };
+    insert(0, 3);
+    let snap = s.snapshot();
+    assert_eq!(ill_typed(&snap, 100, None).unwrap().delta.len(), 3);
+    insert(3, 4);
+    snap.generation
+        .dvocab
+        .insert(&ill_typed_literal_key("in flight"))
+        .unwrap();
+    assert_eq!(ill_typed(&snap, 100, None).unwrap().delta.len(), 3);
+    // the snapshot of the later commit holds its literals, and the store hands it
+    // out until the next commit
+    assert_eq!(ill_typed(&s.snapshot(), 100, None).unwrap().delta.len(), 7);
+}
+
+/// P3-3 of the follow-up's re-review: a call whose deadline passes while another holds
+/// the generation's list times out, and a list that stopped early serves a smaller
+/// cap and is read again for a larger one.
+#[test]
+fn f16_ill_typed_list_waits_and_grows() {
+    let s = ill_typed_store(5);
+    let snap = s.snapshot();
+    let generation = snap.generation.clone();
+    {
+        let _held = generation.ill_typed_literals.lock();
+        let soon = Instant::now() + Duration::from_millis(50);
+        assert!(matches!(
+            ill_typed(&snap, 10, Some(soon)),
+            Err(Error::Timeout)
+        ));
+    }
+    assert_eq!(scans_of(&generation), 0);
+    // the list stops after 3, one past the cap
+    assert_eq!(ill_typed(&snap, 2, None).unwrap().len(), 3);
+    assert_eq!(remembered(&generation), 3);
+    assert_eq!(scans_of(&generation), 1);
+    // a smaller cap than the list is served from it
+    assert_eq!(ill_typed(&snap, 1, None).unwrap().len(), 3);
+    assert_eq!(scans_of(&generation), 1);
+    // a larger one reads the vocabulary again, and the whole list serves any cap
+    assert_eq!(ill_typed(&snap, 10, None).unwrap().len(), 5);
+    assert_eq!(scans_of(&generation), 2);
+    assert_eq!(ill_typed(&snap, 2, None).unwrap().len(), 5);
+    assert_eq!(scans_of(&generation), 2);
+}
+
+#[test]
+fn gate_asserted_evidence_recheck_propagates_chained_cancellation() {
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = Store::in_memory(StoreOptions {
+        union_default_graph: true,
+        ..Default::default()
+    });
+    let dataset = format!(
+        "<urn:asserted> {{
+                 <urn:A> <http://www.w3.org/2002/07/owl#disjointWith> <urn:B> .
+                 <urn:x> a <urn:A> .
+             }}
+             <{INFERRED_GRAPH}> {{ <urn:x> a <urn:B> . }}"
+    );
+    store
+        .load(&[Source::from_bytes(
+            dataset.into_bytes(),
+            RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let query = QueryOptions {
+        cancellation: Some(sparkles_core::task::Cancellation::from_flags(
+            [flag.clone()],
+        )),
+        ..Default::default()
+    };
+    ASSERTED_QUERY_CANCEL.set(Some(flag.clone()));
+    let result = diagnose_for_gate(
+        store.snapshot(),
+        &DiagnoseOptions {
+            checks: vec!["disjoint-classes".into()],
+            inferences: true,
+            ..Default::default()
+        },
+        &query,
+        None,
+        None,
+    );
+    ASSERTED_QUERY_CANCEL.set(None);
+    assert!(
+        flag.load(Ordering::Relaxed),
+        "the asserted evidence query must run"
+    );
+    assert!(matches!(
+        result
+            .err()
+            .and_then(|error| error.downcast::<Error>().ok()),
+        Some(Error::Cancelled)
+    ));
+}
+
+#[test]
+fn gate_asserted_union_admits_cold_graph_ids_before_trivial_query() {
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+    use std::fmt::Write;
+
+    fn select(graph_count: usize) -> sparkles_core::Result<DecodedRows> {
+        let store = Store::in_memory(StoreOptions {
+            union_default_graph: true,
+            ..Default::default()
+        });
+        // Stay in the delta so the refusal is from retained graph IDs, with
+        // no index decoder workspace that could refuse earlier.
+        let mut data = format!("<urn:s> <urn:p> <urn:o> <{INFERRED_GRAPH}> .\n");
+        for n in 0..graph_count {
+            writeln!(data, "<urn:s> <urn:p> <urn:o> <urn:g{n:05}> .").unwrap();
+        }
+        store
+            .load_with(
+                &[Source::from_bytes(
+                    data.into_bytes(),
+                    RdfFormat::NQuads,
+                    None,
+                )],
+                sparkles_core::commit::CommitKind::Load,
+                &sparkles_core::guard::WriteOptions {
+                    graphs: Some(Arc::new(sparkles_core::access::GraphAccess::all())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let snap = store.snapshot();
+        assert_eq!(snap.delta.inserts(), graph_count + 1);
+        let query = QueryOptions {
+            max_memory_bytes: Some(64 << 10),
+            ..Default::default()
+        };
+        let run = Run {
+            snap: &snap,
+            check: &CHECKS[0],
+            text: String::new(),
+            deadline: None,
+            inferences: true,
+            graphs: &[],
+            names: &Names::new(&BTreeMap::new()),
+            typings: None,
+            grant: None,
+            access: None,
+            cancel: None,
+            max_memory: query.max_memory_bytes,
+            gate_query: Some(&query),
+            report_bytes: None,
+            report_held: None,
+        };
+        run.select(
+            "SELECT ?probe WHERE { BIND(1 AS ?probe) }",
+            false,
+            Vec::new(),
+        )
+    }
+    assert_eq!(select(1).unwrap().len(), 1);
+    assert!(matches!(
+        select(16_384),
+        Err(Error::BudgetExceeded(budget)) if budget.kind == sparkles_core::error::BudgetKind::Memory
+    ));
+}
+
+/// An ill-typed literal that only the delta vocabulary holds is found in the named
+/// graph that holds it, and only there.
+#[test]
+fn f16_delta_literal_in_a_named_graph() {
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let s = ill_typed_store(0);
+    let u = format!(
+        "INSERT DATA {{ GRAPH <http://ex.org/g> {{ <http://ex.org/e> <http://ex.org/v> \"no\"^^<{xsd}int> }} }}"
+    );
+    sparkles_core::sparql::update::update(&s, &u, &QueryOptions::default()).unwrap();
+    assert_eq!(foci(&s, &["http://ex.org/g"]), ["<http://ex.org/e>"]);
+    assert!(foci(&s, &[]).is_empty());
+    assert!(foci(&s, &["default"]).is_empty());
+}
+
+/// F16 §8: the literals that are ill-typed for their own datatype come from a scan of
+/// the vocabulary, which is read once per generation, and the delta vocabulary is
+/// read each time. Only literals that the checked graphs hold are reported.
+#[test]
+fn f16_ill_typed_literals_come_from_the_vocabulary() {
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        format!(
+            "<http://ex.org/a> <http://ex.org/v> \"x\"^^<{xsd}int> .
+                 <http://ex.org/k> <http://ex.org/v> \"7\"^^<{xsd}int> .
+                 <http://ex.org/b> <http://ex.org/v> \"y\"^^<{xsd}short> <http://ex.org/g> .\n"
+        )
+        .into_bytes(),
+        RdfFormat::NQuads,
+        None,
+    )])
+    .unwrap();
+    let generation = s.snapshot().generation.clone();
+    assert_eq!(foci(&s, &[]), ["<http://ex.org/a>"]);
+    assert_eq!(foci(&s, &[]), ["<http://ex.org/a>"]);
+    assert_eq!(foci(&s, &["http://ex.org/g"]), ["<http://ex.org/b>"]);
+    assert_eq!(scans_of(&generation), 1);
+    // a literal that no graph holds any more is not reported, and one the delta
+    // vocabulary holds is
+    let u = format!(
+        "DELETE DATA {{ <http://ex.org/a> <http://ex.org/v> \"x\"^^<{xsd}int> }} ;
+             INSERT DATA {{ <http://ex.org/c> <http://ex.org/v> \"300\"^^<{xsd}unsignedByte> }}"
+    );
+    sparkles_core::sparql::update::update(&s, &u, &QueryOptions::default()).unwrap();
+    assert!(Arc::ptr_eq(&s.snapshot().generation, &generation));
+    assert_eq!(foci(&s, &[]), ["<http://ex.org/c>"]);
+    assert_eq!(scans_of(&generation), 1);
+}
