@@ -476,6 +476,20 @@ fn search_with_admit_and_budget(
         qnorm,
         deleted: &deleted,
     };
+    // For unconfigured (implicit) predicates, treat a base segment with zero visible rows
+    // (after graph scope and delta/mask deletions) as absent so hidden base rows cannot
+    // suppress a visible dimension mismatch or leak their existence.
+    let mut dim_examined = 0usize;
+    let seg = match (&base, seg) {
+        (Base::Implicit(_), Some(s)) if configured.is_none() => {
+            if segment_has_accepted(&ctx, s, &mut dim_examined, check)? {
+                Some(s)
+            } else {
+                None
+            }
+        }
+        _ => seg,
+    };
     // Whether the graph answers, decided before the inserted rows are read: the rows its
     // live layer holds are then found through it and not scored here.
     let mut plan: Option<std::result::Result<AnnPlan, Option<&'static str>>> = None;
@@ -526,31 +540,38 @@ fn search_with_admit_and_budget(
     info.inserted = pending.saturating_add(covered);
     info.pending = pending;
     if seg.is_none() && pending == 0 && covered == 0 {
-        let dims_cap = ins_dims.len().saturating_add(match &base {
-            Base::Implicit(p) => p.by_dim.len(),
-            Base::Index(_) => 0,
-        });
-        admit(
-            del_bytes
-                .saturating_add(dimension_bytes(&ins_dims))
-                .saturating_add((dims_cap as u64).saturating_mul(size_of::<usize>() as u64)),
-        )?;
-        let mut dims: Vec<usize> = match &base {
-            Base::Implicit(p) => p.by_dim.keys().copied().chain(ins_dims).collect(),
-            Base::Index(_) => ins_dims.into_iter().collect(),
-        };
-        dims.sort_unstable();
-        dims.dedup();
-        if !dims.is_empty() && configured.is_none() {
-            return Err(Error::invalid(format!(
-                "dimension mismatch: the predicate has vectors of dimension {}; query has {dim}",
-                dims.iter()
-                    .map(|d| d.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
+        if configured.is_none() && !ins_dims.contains(&dim) {
+            let dims_cap = ins_dims.len().saturating_add(match &base {
+                Base::Implicit(p) => p.by_dim.len(),
+                Base::Index(_) => 0,
+            });
+            admit(
+                del_bytes
+                    .saturating_add(dimension_bytes(&ins_dims))
+                    .saturating_add((dims_cap as u64).saturating_mul(size_of::<usize>() as u64)),
+            )?;
+            let mut dims: Vec<usize> = Vec::with_capacity(dims_cap);
+            if let Base::Implicit(p) = &base {
+                for (&d, seg_d) in &p.by_dim {
+                    if d != dim && segment_has_accepted(&ctx, seg_d, &mut dim_examined, check)? {
+                        dims.push(d);
+                    }
+                }
+            }
+            dims.extend(ins_dims.iter().copied());
+            dims.sort_unstable();
+            dims.dedup();
+            if !dims.is_empty() {
+                return Err(Error::invalid(format!(
+                    "dimension mismatch: the predicate has vectors of dimension {}; query has {dim}",
+                    dims.iter()
+                        .map(|d| d.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
         }
-        drop(dims);
+        drop(ins_dims);
         drop(deleted);
         admit(0)?;
         return Ok((Vec::new(), info));
@@ -857,6 +878,36 @@ fn dimension_bytes(dims: &FxHashSet<usize>) -> u64 {
     table_bytes(dims.capacity(), size_of::<usize>()) as u64
 }
 
+/// Whether `seg` has at least one row accepted by `ctx` (in graph scope and not in
+/// `ctx.deleted`), polling `check` periodically so large all-hidden segments stay
+/// cancellable.
+fn segment_has_accepted(
+    ctx: &Ctx<'_>,
+    seg: &Segment,
+    examined: &mut usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
+    if seg.rows() == 0 {
+        return Ok(false);
+    }
+    if !seg.graphs.iter().any(|&g| (ctx.q.graph)(g)) {
+        return Ok(false);
+    }
+    if ctx.deleted.is_empty() {
+        return Ok(true);
+    }
+    for i in 0..seg.rows() {
+        if *examined & 4095 == 4095 {
+            check()?;
+        }
+        *examined += 1;
+        if ctx.accepted(seg, i) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The snapshot's inserted rows of the predicate in scope, scored exactly into a bounded
 /// top-k heap, together with the number of rows in scope covered by `live` and the total
 /// pending rows scored. When `live` has caught up with a snapshot of the same delta, it
@@ -899,9 +950,12 @@ fn inserted_rows_charged(
         if q.subjects.is_some_and(|s| s.binary_search(&k[1]).is_err()) {
             continue;
         }
+        if !(q.graph)(k[3]) {
+            continue;
+        }
         if let Some(l) = live {
             if l.node_of(k[1], k[2]).is_some() {
-                covered += (q.graph)(k[3]) as u64;
+                covered += 1;
                 continue;
             }
             if l.seen(k[1], k[2]) {
@@ -923,7 +977,7 @@ fn inserted_rows_charged(
             }
             ins_dims.insert(v.len());
         }
-        if v.len() != q.query.len() || !(q.graph)(k[3]) {
+        if v.len() != q.query.len() {
             continue;
         }
         if let Some(sc) = score(q.metric, q.query, qnorm, &v, norm(&v)) {
@@ -5598,5 +5652,224 @@ mod tests {
                 "masked HNSW/exact queries must not insert into shared generation cache"
             );
         }
+    }
+
+    #[test]
+    fn implicit_dimension_mismatch_respects_triple_access_visibility_and_matches_oracle() {
+        use crate::access::{
+            Caller, GraphAccess, GraphRule, Graphs, Limits, Protection, Rule, TripleRules,
+        };
+        use crate::sparql::{QueryOptions, query};
+
+        let access_for = |user: &str, read: Graphs| -> Arc<GraphAccess> {
+            let p = Protection {
+                name: "private-owned".into(),
+                predicates: None,
+                classes: Some(vec!["urn:Private".into()]),
+                subclasses: false,
+                graphs: None,
+                pattern: Some("?s <urn:owner> ?user".into()),
+                prefixes: Default::default(),
+                hide_inferences: false,
+            };
+            let rules = TripleRules {
+                rules: vec![Rule {
+                    protection: Arc::new(p),
+                    read: Graphs::none(),
+                    write: Graphs::none(),
+                }],
+                caller: Caller {
+                    user: Some(user.to_string()),
+                    roles: Vec::new(),
+                    groups: Vec::new(),
+                },
+                limits: Limits::default(),
+            };
+            Arc::new(GraphAccess::with_triples(read.clone(), read, rules))
+        };
+
+        let run = |store: &Store,
+                   sparql: &str,
+                   access: Option<Arc<GraphAccess>>|
+         -> std::result::Result<Vec<String>, String> {
+            let opts = QueryOptions {
+                graphs: access,
+                ..Default::default()
+            };
+            query(store.snapshot(), sparql, &opts)
+                .map(|res| {
+                    let mut out: Vec<String> = res
+                        .rows()
+                        .unwrap()
+                        .into_iter()
+                        .map(|r| r.values()[0].as_ref().unwrap().to_string())
+                        .collect();
+                    out.sort();
+                    out
+                })
+                .map_err(|e| e.to_string())
+        };
+
+        let q3 = "SELECT ?s { (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> 10) }";
+        let q4 = "SELECT ?s { (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:emb> \"[1,0,0,0]\"^^<urn:x-sparkles:vector> 10) }";
+
+        // 1) All base vectors of `<urn:emb>` are hidden from `alice`: masked snapshot must
+        //    match an otherwise identical oracle store omitting the protected vector.
+        let full_only_hidden = Store::in_memory(StoreOptions::default());
+        let hidden_nt = "\
+            <urn:s:pub> <urn:tag> \"visible\" .\n\
+            <urn:s:secret> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> .\n\
+            <urn:s:secret> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> .\n\
+            <urn:s:secret> <urn:owner> \"bob\" .\n";
+        full_only_hidden
+            .load(&[Source::from_bytes(
+                hidden_nt.as_bytes().to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        full_only_hidden.compact().unwrap();
+
+        let oracle_only_hidden = Store::in_memory(StoreOptions::default());
+        oracle_only_hidden
+            .load(&[Source::from_bytes(
+                b"<urn:s:pub> <urn:tag> \"visible\" .\n".to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        oracle_only_hidden.compact().unwrap();
+
+        // Unmasked sees the 3D vector and reports mismatch on 4D.
+        let unmasked_err = run(&full_only_hidden, q4, None).unwrap_err();
+        assert!(
+            unmasked_err.contains("dimension mismatch") && unmasked_err.contains("dimension 3"),
+            "unexpected unmasked error: {unmasked_err}"
+        );
+        // Masked `alice` matches oracle (empty Ok, disclosing no hidden dimension).
+        assert_eq!(
+            run(
+                &full_only_hidden,
+                q4,
+                Some(access_for("alice", Graphs::All))
+            ),
+            run(&oracle_only_hidden, q4, None)
+        );
+        assert_eq!(
+            run(
+                &full_only_hidden,
+                q4,
+                Some(access_for("alice", Graphs::All))
+            ),
+            Ok(Vec::new())
+        );
+
+        // 2) Mixed visible (2D base) + hidden (3D base, 5D delta insert):
+        //    - querying 3D (exists ONLY in hidden base rows) must report mismatch against 2D,
+        //      matching the oracle store omitting the protected vectors
+        //    - querying 4D must report ONLY visible dimension 2, omitting hidden 3 and 5
+        let full_mixed = Store::in_memory(StoreOptions::default());
+        let mixed_base = "\
+            <urn:s:vis2> <urn:emb> \"[1,0]\"^^<urn:x-sparkles:vector> .\n\
+            <urn:s:hid3> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> .\n\
+            <urn:s:hid3> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> .\n\
+            <urn:s:hid3> <urn:owner> \"bob\" .\n";
+        full_mixed
+            .load(&[Source::from_bytes(
+                mixed_base.as_bytes().to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        full_mixed.compact().unwrap();
+        let mixed_delta = "\
+            <urn:s:hid5> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> .\n\
+            <urn:s:hid5> <urn:emb> \"[1,0,0,0,0]\"^^<urn:x-sparkles:vector> .\n\
+            <urn:s:hid5> <urn:owner> \"bob\" .\n";
+        full_mixed
+            .load(&[Source::from_bytes(
+                mixed_delta.as_bytes().to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+
+        let oracle_mixed = Store::in_memory(StoreOptions::default());
+        oracle_mixed
+            .load(&[Source::from_bytes(
+                b"<urn:s:vis2> <urn:emb> \"[1,0]\"^^<urn:x-sparkles:vector> .\n".to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        oracle_mixed.compact().unwrap();
+
+        // Unmasked and owner `bob` see 3D hits and all dimensions (2, 3, 5) on 4D mismatch.
+        assert_eq!(run(&full_mixed, q3, None), Ok(vec!["<urn:s:hid3>".into()]));
+        assert_eq!(
+            run(&full_mixed, q3, Some(access_for("bob", Graphs::All))),
+            Ok(vec!["<urn:s:hid3>".into()])
+        );
+        let bob_q4 = run(&full_mixed, q4, Some(access_for("bob", Graphs::All))).unwrap_err();
+        assert!(
+            bob_q4.contains("dimension 2, 3, 5") && bob_q4.contains("query has 4"),
+            "unexpected bob 4D error: {bob_q4}"
+        );
+
+        // `alice` querying 3D (hidden-only base dimension) must match oracle's exact mismatch.
+        let oracle_q3 = run(&oracle_mixed, q3, None);
+        let alice_q3 = run(&full_mixed, q3, Some(access_for("alice", Graphs::All)));
+        assert_eq!(alice_q3, oracle_q3);
+        let alice_q3_err = alice_q3.unwrap_err();
+        assert!(
+            alice_q3_err.contains("dimension 2; query has 3"),
+            "hidden 3D base row must not suppress visible 2D mismatch: {alice_q3_err}"
+        );
+
+        // `alice` querying 4D must match oracle and disclose only visible dimension 2.
+        let oracle_q4 = run(&oracle_mixed, q4, None);
+        let alice_q4 = run(&full_mixed, q4, Some(access_for("alice", Graphs::All)));
+        assert_eq!(alice_q4, oracle_q4);
+        let alice_q4_err = alice_q4.unwrap_err();
+        assert!(
+            alice_q4_err.contains("dimension 2; query has 4")
+                && !alice_q4_err.contains('3')
+                && !alice_q4_err.contains('5'),
+            "masked 4D mismatch must not disclose hidden dimensions: {alice_q4_err}"
+        );
+
+        // 3) Graph-scoped triple-masked view must ignore out-of-scope base and inserted
+        //    vectors when computing implicit dimension mismatches.
+        let graph_store = Store::in_memory(StoreOptions::default());
+        let graph_base = "\
+            <urn:s:gallow> <urn:tag> \"visible\" <urn:g:allow> .\n\
+            <urn:s:gdeny_base> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> <urn:g:deny> .\n";
+        graph_store
+            .load(&[Source::from_bytes(
+                graph_base.as_bytes().to_vec(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        graph_store.compact().unwrap();
+        let graph_delta = "\
+            <urn:s:gdeny_ins> <urn:emb> \"[1,0,0,0,0]\"^^<urn:x-sparkles:vector> <urn:g:deny> .\n";
+        graph_store
+            .load(&[Source::from_bytes(
+                graph_delta.as_bytes().to_vec(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let q4_graph = "SELECT ?s { GRAPH ?g { (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:emb> \"[1,0,0,0]\"^^<urn:x-sparkles:vector> 10) } }";
+        let allow_only = Graphs::Only(GraphRule::new(["urn:g:allow"], &[]));
+        assert_eq!(
+            run(
+                &graph_store,
+                q4_graph,
+                Some(access_for("alice", allow_only))
+            ),
+            Ok(Vec::new())
+        );
     }
 }
