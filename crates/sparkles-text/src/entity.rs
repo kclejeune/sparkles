@@ -1496,6 +1496,8 @@ mod index_impl {
     thread_local! {
         pub(super) static TEST_FAIL_STAGE_META: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static TEST_FAIL_AFTER_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        #[allow(clippy::type_complexity)]
+        pub(super) static TEST_ON_RECOVERY_LOCK_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     }
 
     struct CreateTarget {
@@ -1503,12 +1505,42 @@ mod index_impl {
         existed_as_empty_dir: bool,
     }
 
+    /// Verifies that the locked open file descriptor still refers to the current directory
+    /// entry at `lock_path` (preventing recovery from acting on an unlinked lock inode
+    /// after another creator already recovered and replaced `.entity.init.lock`).
+    #[cfg(unix)]
+    fn same_lock_file(locked: &std::fs::File, lock_path: &Path) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let fd_meta = locked.metadata()?;
+        let path_meta = match std::fs::symlink_metadata(lock_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(EntityError::Io(e)),
+        };
+        Ok(fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino())
+    }
+
+    #[cfg(not(unix))]
+    fn same_lock_file(locked: &mut std::fs::File, lock_path: &Path) -> Result<bool> {
+        use std::io::{Read, Seek, SeekFrom};
+        locked.seek(SeekFrom::Start(0))?;
+        let mut fd_bytes = Vec::new();
+        locked.read_to_end(&mut fd_bytes)?;
+        let path_bytes = match std::fs::read(lock_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(EntityError::Io(e)),
+        };
+        Ok(fd_bytes == path_bytes)
+    }
+
     /// Cleans up an abandoned `create` directory left behind by an abrupt process exit
     /// between directory publication and the final `entity.meta` rename.
     ///
     /// Returns `Ok(true)` only when:
     /// 1. `entity.meta` does not exist (never touches a committed index),
-    /// 2. `.entity.init.lock` exists and is unlocked (never interferes with a live creator),
+    /// 2. `.entity.init.lock` exists, is unlocked, and the locked descriptor still matches
+    ///    the current path entry (never interferes with a live or replacement creator),
     /// 3. every entry in `dir` belongs to `INIT_OWNED_FILES` (never deletes unrelated files).
     fn recover_abandoned_init(dir: &Path) -> Result<bool> {
         if dir.join(META_FILE_NAME).exists() {
@@ -1535,20 +1567,32 @@ mod index_impl {
             return Ok(false);
         }
 
-        let lock_file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        #[cfg_attr(unix, allow(unused_mut))]
+        let mut lock_file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(EntityError::Io(e)),
         };
+
+        #[cfg(test)]
+        if let Some(hook) = TEST_ON_RECOVERY_LOCK_OPEN.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+
         match lock_file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
             Err(std::fs::TryLockError::Error(e)) => return Err(EntityError::Io(e)),
         }
 
-        // Re-verify invariants while holding the exclusive lock to rule out races with a
-        // creator that completed and unlinked `.entity.init.lock` just before `try_lock`.
-        if dir.join(META_FILE_NAME).exists() || !lock_path.exists() || !all_entries_owned(dir)? {
+        // Re-verify lock identity and directory invariants while holding the exclusive lock
+        // to rule out races with a creator that completed or replaced `.entity.init.lock`
+        // between `open` and `try_lock`.
+        #[cfg(unix)]
+        let lock_matches = same_lock_file(&lock_file, &lock_path)?;
+        #[cfg(not(unix))]
+        let lock_matches = same_lock_file(&mut lock_file, &lock_path)?;
+        if !lock_matches || dir.join(META_FILE_NAME).exists() || !all_entries_owned(dir)? {
             return Ok(false);
         }
         for &name in INIT_OWNED_FILES {
@@ -2150,9 +2194,11 @@ mod index_impl {
 
         /// Creates a new persistent multi-field entity index at `dir` (format version 3).
         ///
-        /// Initializes inside an isolated sibling staging directory and atomically renames
+        /// Initializes inside an isolated sibling staging directory and atomically publishes
         /// it into `dir` (which must not exist or must be empty). Never deletes unrelated
-        /// entries inside `dir` and leaves no lock file in `dir` on abrupt exit.
+        /// entries inside `dir`. An abrupt exit between publication and the final
+        /// `entity.meta` rename may leave init-owned files including `.entity.init.lock`,
+        /// which a subsequent `create` safely recovers once the OS releases the lock.
         pub fn create(dir: impl AsRef<Path>, config: EntityConfig) -> Result<Self> {
             Self::create_with_budget(dir, config, EntityMemoryBudget::default())
         }
@@ -2190,7 +2236,7 @@ mod index_impl {
             //   - if a process crashes (SIGKILL) in the post-publish window, the OS releases
             //     the lock so the next `create()` can safely recover and retry.
             let mut stage = StageDirGuard::create_sibling(&resolved_dir)?;
-            let init_lock_file = OpenOptions::new()
+            let mut init_lock_file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)
@@ -2198,6 +2244,12 @@ mod index_impl {
             init_lock_file.try_lock().map_err(|e| {
                 EntityError::Index(format!("failed to lock staging init file: {e}"))
             })?;
+            let lock_nonce = format!(
+                "{}:{}",
+                std::process::id(),
+                TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+            );
+            init_lock_file.write_all(lock_nonce.as_bytes())?;
             {
                 let (schema, _) = build_v3_schema(&config);
                 let stage_index =
@@ -4054,5 +4106,90 @@ mod tests {
             .unwrap();
         let _ = std::fs::remove_dir_all(&base);
         assert!(status.success(), "cwd retry child failed with {status}");
+    }
+
+    /// R5 P2: If retry A opens an abandoned `.entity.init.lock` and pauses while retry B
+    /// recovers the directory and holds a replacement lock inode, retry A must detect the
+    /// lock-identity mismatch after `try_lock()` and abort without deleting B's live files.
+    #[cfg(feature = "text")]
+    #[test]
+    fn recovery_aborts_when_lock_inode_is_replaced_by_another_creator() {
+        use std::io::Write;
+        use std::sync::{Arc, Barrier};
+
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("sparkles-text-lock-race-{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Populate abandoned init (inode 1)
+        std::fs::write(dir.join("meta.json"), b"abandoned-meta").unwrap();
+        std::fs::write(dir.join(".entity.meta.staged"), b"abandoned-staged").unwrap();
+        std::fs::write(dir.join(".entity.init.lock"), b"abandoned-nonce").unwrap();
+
+        let opened_old = Arc::new(Barrier::new(2));
+        let replaced = Arc::new(Barrier::new(2));
+
+        let dir_a = dir.clone();
+        let opened_a = Arc::clone(&opened_old);
+        let replaced_a = Arc::clone(&replaced);
+        let handle_a = std::thread::spawn(move || {
+            index_impl::TEST_ON_RECOVERY_LOCK_OPEN.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    opened_a.wait();
+                    replaced_a.wait();
+                }));
+            });
+            let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
+            let budget = EntityMemoryBudget {
+                writer_heap_bytes: MIN_WRITER_HEAP_BYTES,
+                ..EntityMemoryBudget::default()
+            };
+            EntityIndex::create_with_budget(&dir_a, cfg, budget)
+        });
+
+        // Wait until retry A has opened inode 1, then simulate retry B recovering the dir
+        // and holding a fresh replacement lock (inode 2) with B's in-flight files.
+        opened_old.wait();
+        std::fs::remove_file(dir.join("meta.json")).unwrap();
+        std::fs::remove_file(dir.join(".entity.meta.staged")).unwrap();
+        std::fs::remove_file(dir.join(".entity.init.lock")).unwrap();
+
+        let mut lock_b = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join(".entity.init.lock"))
+            .unwrap();
+        lock_b.try_lock().unwrap();
+        lock_b.write_all(b"live-b-nonce").unwrap();
+        std::fs::write(dir.join("meta.json"), b"live-b-meta").unwrap();
+        std::fs::write(dir.join(".entity.meta.staged"), b"live-b-staged").unwrap();
+
+        // Resume retry A: its `try_lock()` succeeds on unlinked inode 1, but `same_lock_file`
+        // detects the mismatch against inode 2 and aborts cleanly.
+        replaced.wait();
+        let res_a = handle_a.join().unwrap();
+        assert!(
+            res_a.is_err(),
+            "retry A must abort when `.entity.init.lock` was replaced"
+        );
+
+        // Verify all of retry B's live files are completely untouched
+        assert_eq!(
+            std::fs::read(dir.join("meta.json")).unwrap(),
+            b"live-b-meta"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(".entity.meta.staged")).unwrap(),
+            b"live-b-staged"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(".entity.init.lock")).unwrap(),
+            b"live-b-nonce"
+        );
+
+        drop(lock_b);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
