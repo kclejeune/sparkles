@@ -1,0 +1,2064 @@
+//! `sparkles serve`: run the Fuseki-compatible HTTP/SPARQL server with web UI and optional
+//! MCP, GraphQL, TLS, replication, and OpenTelemetry services.
+
+use super::{shex as shex_cmd, vector as vector_cmd};
+#[cfg(feature = "backup")]
+use crate::backup;
+use crate::cli::common::no_limit_if_zero;
+#[cfg(feature = "graphql")]
+use crate::graphql;
+#[cfg(feature = "tls")]
+use crate::tls;
+#[cfg(any(feature = "shacl", feature = "shex"))]
+use crate::write_validation;
+use crate::{
+    THREAD_STACK, alloc, assistant, auth, compaction, compress, config_watch, cpus, exposure,
+    fuseki_config, geo, git_sync, governance, http, jobs, model_store, models, notify, obs, otel,
+    outbound, prewarm, ratelimit, rdfs, reasoning, replication, resources, server_memory, settings,
+    shutdown, startup, state, ui, vector, warm, watches,
+};
+#[cfg(feature = "mcp")]
+use crate::{graphrag, ingest, mcp};
+use anyhow::{Context, Result, bail};
+use sparkles::store::StoreOptions;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Where request threads run on a processor with performance and efficiency cores
+/// (`serve --request-cpus`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum RequestCpus {
+    /// On a hybrid processor, request work runs on the performance cores while at most
+    /// one request per performance core is in flight, and the query pool leaves a CPU
+    /// free for every four efficiency cores. Elsewhere, as `all`.
+    Auto,
+    /// Every thread may run on every CPU, and the query pool has a thread per logical CPU.
+    All,
+}
+
+/// Whether streamed operators may spill to disk (`serve --spill`), and whether their
+/// files are encrypted with keys held only in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SpillMode {
+    On,
+    Off,
+    Encrypted,
+}
+
+#[derive(clap::Args)]
+#[group(skip)]
+pub struct ServeArgs {
+    /// Directory holding the dataset registry, databases and backups
+    #[arg(long, default_value = "./data", help_heading = "Datasets and storage")]
+    pub data: PathBuf,
+    /// Address to listen on; a non-loopback address needs --auth-config or
+    /// --allow-open-network
+    #[arg(long, default_value = "127.0.0.1", help_heading = "Network and HTTP")]
+    pub host: String,
+    #[arg(long, default_value_t = 3030, help_heading = "Network and HTTP")]
+    pub port: u16,
+    /// Add an in-memory dataset (not persisted), e.g. --mem ds
+    #[arg(long, help_heading = "Datasets and storage")]
+    pub mem: Vec<String>,
+    /// Start from a Fuseki configuration: a config.ttl, or a Fuseki base directory
+    /// with config.ttl, configuration/ and shiro.ini. Its datasets, indexes,
+    /// inference, timeouts and access rules are converted at each start, and the
+    /// flags given here win; a part with no Sparkles equivalent stops the start
+    #[arg(long, value_name = "PATH", help_heading = "Datasets and storage")]
+    pub fuseki_config: Option<PathBuf>,
+    /// Serve an existing database directory, e.g. --loc ds=/path/to/db
+    #[arg(long, help_heading = "Datasets and storage")]
+    pub loc: Vec<String>,
+    /// The directory of the dictionaries of the ja-dict, zh-dict and ko-dict
+    /// full-text analyzers, which `sparkles text-dict` installs [default:
+    /// DATA/text-dicts]
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "SPARKLES_TEXT_DICTS",
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub text_dicts: Option<PathBuf>,
+    /// Default query timeout in seconds [default: 60]
+    #[arg(
+        long,
+        value_name = "TIMEOUT",
+        help_heading = "Queries and request limits"
+    )]
+    pub timeout: Option<f64>,
+    /// Largest `timeout` a query or update may ask for, in seconds (0: unlimited);
+    /// never below --timeout or --update-timeout
+    #[arg(
+        long,
+        default_value_t = 1800.0,
+        help_heading = "Queries and request limits"
+    )]
+    pub max_timeout: f64,
+    /// How a query runs when its request names no `execution`: `auto` streams the
+    /// plans that measured faster and runs the rest eagerly, `eager` runs every query
+    /// eagerly
+    #[arg(long, value_name = "MODE", default_value = "auto", value_parser = ["auto", "eager"], help_heading = "Queries and request limits")]
+    pub default_execution: String,
+    /// Reject updates, uploads and admin changes
+    #[arg(long, help_heading = "Authentication and access")]
+    pub read_only: bool,
+    /// Disable federated SERVICE calls
+    #[arg(long, help_heading = "Queries and request limits")]
+    pub no_service: bool,
+    #[command(flatten, next_help_heading = "Queries and request limits")]
+    pub outbound: outbound::OutboundArgs,
+    #[command(flatten, next_help_heading = "Optional services and models")]
+    pub models: models::ModelArgs,
+    #[command(flatten, next_help_heading = "Optional services and models")]
+    pub model_store: model_store::ModelStoreArgs,
+    /// Declared dataset settings, as JSON (spec C19 §5): defaults and per-dataset
+    /// values of the assistant, memory and ingest settings, and the fields that cannot
+    /// be changed at runtime, including server.locked for the model configuration and
+    /// its secrets. Read again on SIGHUP, together with --model-config
+    #[arg(long, value_name = "FILE", help_heading = "Datasets and storage")]
+    pub settings: Option<PathBuf>,
+    /// Seal the runtime secret values of `/$/server/secrets` in the data directory
+    /// with this key, read once at the start: file:PATH, env:VAR, credential:NAME
+    /// (in $CREDENTIALS_DIRECTORY) or command:CMD. The key is 32 bytes as 64
+    /// hexadecimal digits or base64. Without it the server uses the credential
+    /// sparkles-secrets-key, then <data>/secrets.key, which it generates when it
+    /// first stores a value. Plaintext values are sealed at the start. `none` keeps
+    /// the values as plaintext files
+    #[arg(
+        long,
+        value_name = "SOURCE",
+        env = "SPARKLES_SECRETS_KEY",
+        help_heading = "Authentication and access"
+    )]
+    pub secrets_key: Option<String>,
+    #[cfg(feature = "mcp")]
+    #[command(flatten, next_help_heading = "Optional services and models")]
+    pub ingest: ingest::IngestServeArgs,
+    /// How many days each principal's ask history is kept, for datasets whose
+    /// assistant settings do not say (0: no history; spec C18 §6.4)
+    #[arg(long, value_name = "DAYS", default_value_t = assistant::DEFAULT_HISTORY_DAYS, help_heading = "Optional services and models")]
+    pub ask_history_days: u32,
+    /// A secret vector indexes may name as their embedding API key, read from an
+    /// environment variable or a file when a request is made: NAME=env:VARIABLE or
+    /// NAME=file:PATH (repeatable)
+    #[arg(
+        long,
+        value_name = "NAME=SOURCE",
+        help_heading = "Optional services and models"
+    )]
+    pub embedding_secret: Vec<String>,
+    /// Compute no embeddings: no worker sends text to a provider, and searches
+    /// cannot pass text (the configurations are kept)
+    #[arg(long, help_heading = "Optional services and models")]
+    pub no_embedding: bool,
+    /// Let `LOAD <file:…>` read the files under this directory (and nothing else);
+    /// without it, the server refuses file loads
+    #[arg(long, value_name = "DIR", help_heading = "Datasets and storage")]
+    pub load_dir: Option<PathBuf>,
+    /// Let datasets sync from the Git repositories under this directory (and nothing
+    /// else); without it, the server refuses Git sync remotes
+    #[arg(long, value_name = "DIR", help_heading = "Datasets and storage")]
+    pub git_sync_root: Option<PathBuf>,
+    /// Return free heap memory to the OS after this many idle milliseconds (0: never)
+    #[arg(long, default_value_t = 1000, help_heading = "Datasets and storage")]
+    pub idle_release_ms: u64,
+    /// Do not run the query that builds the query path's one-time state before the
+    /// server reports ready
+    #[arg(long, help_heading = "Datasets and storage")]
+    pub no_warm_up: bool,
+    /// Do not map the executable's code into memory at start, which keeps about 100 MB
+    /// of shared file pages out of the resident set
+    #[arg(long, help_heading = "Datasets and storage")]
+    pub no_code_prefault: bool,
+    /// Record the index blocks and file pages that each persistent dataset used, at
+    /// shutdown and every --prewarm-interval seconds, and after a start is ready read
+    /// the ones recorded before in the background (off by default)
+    #[arg(long, help_heading = "Datasets and storage")]
+    pub prewarm: bool,
+    /// Seconds between two recordings of the prewarm lists (with --prewarm)
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 300.0,
+        help_heading = "Datasets and storage"
+    )]
+    pub prewarm_interval: f64,
+    /// Enable full-text search for a dataset: NAME, or NAME=CONFIG.json
+    #[arg(long, help_heading = "Search, reasoning, and validation")]
+    pub text: Vec<String>,
+    /// Enable the spatial index (GeoSPARQL) for a dataset: NAME, or NAME=geo.json
+    #[arg(long, help_heading = "Search, reasoning, and validation")]
+    pub geo: Vec<String>,
+    /// Set a dataset's write-time validation at startup from NAME=CONFIG.json (the
+    /// body of PUT /$/validation/{ds}), or with NAME alone validate it with the
+    /// configuration it has; the data is validated in full and the result logged
+    #[arg(
+        long,
+        value_name = "NAME[=CONFIG]",
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub validate: Vec<String>,
+    /// Answer a dataset's queries over the RDFS closure of its graphs with respect to
+    /// the schema in FILE, as Fuseki's --rdfs does (NAME=FILE, repeatable); the
+    /// setting is kept like one made with PUT /$/rdfs/{ds}
+    #[arg(
+        long,
+        value_name = "NAME=FILE",
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub rdfs: Vec<String>,
+    /// Set a dataset's query-time reasoning profile at startup (NAME=PROFILE,
+    /// repeatable; spec F17 §2.2): rdfs, rdfs-simple, owl-rl or a Jena rules file as
+    /// rules:FILE. The setting is kept like one made with PUT /$/reason/{ds}/query,
+    /// and a setting the dataset already has keeps its other members
+    #[arg(
+        long,
+        value_name = "NAME=PROFILE",
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub query_reasoning: Vec<String>,
+    /// Memory for each dataset's spatial index, in MiB; a build that would exceed it
+    /// is refused and queries run without the index
+    #[arg(long, default_value_t = 4096, help_heading = "Memory and spill")]
+    pub geo_mb: u64,
+    /// Largest sum of input vertices of one geometry operation (overlay, buffer,
+    /// hull, relate); larger ones are a type error
+    #[arg(
+        long,
+        default_value_t = 2_000_000,
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub geo_op_vertices: u64,
+    /// Never rewrite GeoSPARQL topological properties, whatever a dataset's geo.json
+    /// says
+    #[arg(long, help_heading = "Search, reasoning, and validation")]
+    pub no_geo_rewrite: bool,
+    /// A MapLibre style JSON for the UI's maps (an http(s) URL whose origin the UI's
+    /// Content Security Policy allows; the style's tiles, glyphs and sprites must come
+    /// from that origin too); without it the UI draws its bundled basemap
+    #[arg(
+        long,
+        value_name = "URL",
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub map_style_url: Option<String>,
+    /// Largest number of classes, and of predicates, a schema report may have
+    #[arg(long, default_value_t = sparkles::schema::DEFAULT_MAX_ENTRIES, help_heading = "Search, reasoning, and validation")]
+    pub schema_max_entries: usize,
+    /// Above this many quads, the schema reports of the MCP tools, `check_query` and
+    /// the asking pipeline count classes and predicates from the index statistics
+    /// instead of scanning the indexes; `off` always scans. `/{ds}/schema` always
+    /// scans
+    #[arg(long, value_name = "QUADS", default_value_t = state::StatisticsAbove::default(), help_heading = "Search, reasoning, and validation")]
+    pub schema_statistics_above: state::StatisticsAbove,
+    // the ceilings of GraphQL requests
+    #[cfg(feature = "graphql")]
+    #[command(flatten, next_help_heading = "Optional services and models")]
+    pub graphql: graphql::GraphqlServeArgs,
+    // what the imports of a ShEx schema may read
+    #[command(flatten, next_help_heading = "Search, reasoning, and validation")]
+    pub shex_imports: shex_cmd::ImportArgs,
+    /// Fuseki's Graph Store direct naming: a request to /{ds}/{path} that names no
+    /// endpoint reads or writes the graph whose IRI is the request URL. Alone, the
+    /// flag turns it on for every dataset. `--gsp-direct-naming=NAME` does so for
+    /// one dataset, and `=NAME=read` or `=NAME=read-write` sets what it allows.
+    #[arg(
+        help_heading = "Optional services and models",
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        action = clap::ArgAction::Append,
+        value_name = "NAME[=read|read-write]"
+    )]
+    pub gsp_direct_naming: Vec<String>,
+    /// Do not log one line per request (target `sparkles::access`)
+    #[arg(long, help_heading = "Logging, metrics, and tracing")]
+    pub no_access_log: bool,
+    /// Disable /$/metrics and stop recording request metrics
+    #[arg(long, help_heading = "Logging, metrics, and tracing")]
+    pub no_metrics: bool,
+    /// Datasets with their own metric labels; the others share `$other`
+    #[arg(long, default_value_t = obs::DEFAULT_METRICS_MAX_DATASETS, help_heading = "Logging, metrics, and tracing")]
+    pub metrics_max_datasets: usize,
+    /// Also expose Fuseki's metric names (fuseki_requests, fuseki_requests_good,
+    /// fuseki_requests_bad, ...) on /$/metrics, for dashboards built for Fuseki
+    #[arg(
+        long,
+        conflicts_with = "no_metrics",
+        help_heading = "Logging, metrics, and tracing"
+    )]
+    pub metrics_fuseki_names: bool,
+    /// Also serve /$/metrics on this address (HOST:PORT), under the same
+    /// authentication; a non-loopback address without --auth-config needs
+    /// --allow-open-network
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        conflicts_with = "no_metrics",
+        help_heading = "Logging, metrics, and tracing"
+    )]
+    pub metrics_addr: Option<String>,
+    /// Budget for the estimated memory of a query's intermediate results, in MiB
+    /// (0: unlimited; default 8192, `small`: 1024)
+    #[arg(long, help_heading = "Memory and spill")]
+    pub query_memory_mb: Option<u64>,
+    /// Estimated memory that all queries and updates may hold together, in MiB: the
+    /// query memory pool. A request waits for a share of it before it runs, and a
+    /// query whose state outgrows what is left fails with `503`. The default is
+    /// half of the memory available to the process (its cgroup limit or the physical
+    /// memory) less the caches, and at least 256 MiB; `small` sets 2048. 0 turns the
+    /// pool off.
+    #[arg(long, help_heading = "Memory and spill")]
+    pub total_query_memory_mb: Option<u64>,
+    /// Seconds a request waits for the query memory pool before it answers `503`
+    /// with `Retry-After`
+    #[arg(long, default_value_t = 2.0, help_heading = "Memory and spill")]
+    pub query_admission_wait: f64,
+    /// Whether streamed sorts, groupings, DISTINCT and joins that outgrow their memory
+    /// budget write their excess to disk (`on`, the default), do so with every spill
+    /// file encrypted under a key held only in memory (`encrypted`), or fail with
+    /// their memory budget (`off`). When spill is on by default and its directory
+    /// cannot be used, the server warns and runs without spill. `--spill on` and
+    /// `--spill encrypted` fail the start instead.
+    #[arg(long, value_enum, help_heading = "Memory and spill")]
+    pub spill: Option<SpillMode>,
+    /// Directory of the spill files, on a local disk, owned by the server's user and
+    /// writable by no other user; a tmpfs or ramfs is refused (default:
+    /// `<data>/.spill`)
+    #[arg(long, value_name = "DIR", help_heading = "Memory and spill")]
+    pub spill_dir: Option<PathBuf>,
+    /// Disk all queries' spill files may reserve together, in MiB, at least 1 (default:
+    /// a quarter of the free space of the spill directory at start, at most 64 GiB)
+    #[arg(long, help_heading = "Memory and spill")]
+    pub spill_max_mb: Option<u64>,
+    /// Disk one query's spill files may reserve, in MiB; a request may lower it with
+    /// `spill-mb`
+    #[arg(long, default_value_t = 16384, help_heading = "Memory and spill")]
+    pub query_spill_mb: u64,
+    /// Budget for the serialized body of a SPARQL query response, in MiB (0: unlimited)
+    #[arg(long, default_value_t = 1024, help_heading = "Memory and spill")]
+    pub max_result_mb: u64,
+    /// Budget for the serialized body of a Graph Store GET (a graph or whole-dataset
+    /// export), in MiB (0: unlimited)
+    #[arg(long, default_value_t = 0, help_heading = "Memory and spill")]
+    pub max_export_mb: u64,
+    /// Maximum number of rows of any intermediate result
+    #[arg(
+        long,
+        default_value_t = 200_000_000,
+        help_heading = "Queries and request limits"
+    )]
+    pub max_rows: usize,
+    /// Budget for the rows all the operators of one query produce together (0:
+    /// unlimited); `max-rows-produced=` lowers it per request
+    #[arg(long, default_value_t = 0, help_heading = "Queries and request limits")]
+    pub max_rows_produced: u64,
+    /// Honor `validate=false` on writes, which skips write-time validation
+    #[arg(long, help_heading = "Authentication and access")]
+    pub allow_unvalidated_writes: bool,
+    /// Timeout of SPARQL updates without a `timeout` parameter, in seconds (0: none)
+    /// [default: 0]
+    #[arg(
+        long,
+        value_name = "UPDATE_TIMEOUT",
+        help_heading = "Queries and request limits"
+    )]
+    pub update_timeout: Option<f64>,
+    /// Re-materialize stale inferences automatically once a dataset has had no
+    /// commit for this many seconds (off by default; each run holds the writer lock)
+    #[arg(
+        long,
+        value_name = "SECS",
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub auto_reason: Option<f64>,
+    /// With --auto-reason: run at the latest this many seconds after the inferences
+    /// became stale, even while writes continue (default: 12 x the debounce)
+    #[arg(
+        long,
+        value_name = "SECS",
+        requires = "auto_reason",
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub auto_reason_max_delay: Option<f64>,
+    /// Keep the closure of each dataset's last materialization in memory, up to this
+    /// many derived triples, so that the next run updates it incrementally (0: keep
+    /// none; a run then reads it back from a persistent dataset)
+    #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_CACHE_TRIPLES, help_heading = "Memory and spill")]
+    pub reason_cache_triples: usize,
+    /// The most live queries (`GET /{ds}/live`) running at once on one dataset
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 1000,
+        help_heading = "Queries and request limits"
+    )]
+    pub max_live_queries: usize,
+    /// The most live queries one principal runs on a dataset at once
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 20,
+        help_heading = "Queries and request limits"
+    )]
+    pub max_live_queries_per_principal: usize,
+    /// A view's maintenance pass that runs longer suspends the view
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = 30.0,
+        help_heading = "Queries and request limits"
+    )]
+    pub view_pass_timeout: f64,
+    /// The memory all views of a dataset may keep together, in MiB (default: no
+    /// limit beyond each view's memoryBytes)
+    #[arg(long, value_name = "MB", help_heading = "Memory and spill")]
+    pub views_memory: Option<u64>,
+    /// Threads that materializations evaluate rules on, shared by all runs (default:
+    /// half the cores; 0: all of them, on the pool queries also use)
+    #[arg(
+        long,
+        value_name = "N",
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub reason_threads: Option<usize>,
+    /// The derived triples a materialization may produce before it fails, for every
+    /// run of the server; a request may ask for fewer with `maxInferred` (0: no limit)
+    #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED, help_heading = "Search, reasoning, and validation")]
+    pub reason_max_inferred: usize,
+    /// The facts one query's query-time reasoning (`reasoning=demand`) may derive,
+    /// magic facts aside; a request may ask for fewer with `maxDerived` (0: no limit)
+    #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_DERIVED, help_heading = "Search, reasoning, and validation")]
+    pub reason_max_derived: usize,
+    /// Compress responses for clients that accept it: auto or off
+    #[arg(
+        long,
+        default_value = "auto",
+        value_name = "MODE",
+        help_heading = "Network and HTTP"
+    )]
+    pub http_compression: String,
+    /// Maximum time ready response data or EOF can remain unread, in seconds
+    #[arg(long, env = "SPARKLES_STREAM_IDLE_TIMEOUT", default_value = "60", value_name = "SECONDS", value_parser = parse_stream_timeout, help_heading = "Network and HTTP")]
+    pub stream_idle_timeout: Duration,
+    /// Optional absolute streamed-response transfer deadline, in seconds
+    #[arg(long, env = "SPARKLES_STREAM_TRANSFER_TIMEOUT", value_name = "SECONDS", value_parser = parse_stream_timeout, help_heading = "Network and HTTP")]
+    pub stream_transfer_timeout: Option<Duration>,
+    /// Response compression level: fastest, default (zstd 3, brotli 4, gzip 6), best
+    /// or a number for the chosen algorithm
+    #[arg(
+        long,
+        default_value = "default",
+        value_name = "LEVEL",
+        help_heading = "Network and HTTP"
+    )]
+    pub http_compression_level: String,
+    /// Response encodings offered, comma-separated
+    #[arg(
+        long,
+        default_value = "zstd,br,gzip,deflate",
+        value_name = "LIST",
+        help_heading = "Network and HTTP"
+    )]
+    pub http_compression_algorithms: String,
+    /// Largest decompressed request body or RDF source size, including plain RDF, in MiB
+    /// (0: unlimited)
+    #[arg(
+        long,
+        default_value_t = 65536,
+        help_heading = "Queries and request limits"
+    )]
+    pub max_decompressed_mb: u64,
+    /// Largest request body of a SPARQL query (also explain and a /shacl shapes
+    /// graph), in MiB (0: unlimited)
+    #[arg(
+        long,
+        default_value_t = 16,
+        help_heading = "Queries and request limits"
+    )]
+    pub max_query_body_mb: u64,
+    /// Largest request body of a SPARQL update, in MiB (0: unlimited); bulk data
+    /// goes through the Graph Store or upload endpoints
+    #[arg(
+        long,
+        default_value_t = 256,
+        help_heading = "Queries and request limits"
+    )]
+    pub max_update_body_mb: u64,
+    /// Largest request body of an admin (/$/…) request or a prefix change, in MiB
+    /// (0: unlimited)
+    #[arg(
+        long,
+        default_value_t = 16,
+        help_heading = "Queries and request limits"
+    )]
+    pub max_admin_body_mb: u64,
+    /// Largest body of a Graph Store write or upload, in MiB, counted after HTTP
+    /// decompression (0: unlimited)
+    #[arg(
+        long,
+        default_value_t = 4096,
+        help_heading = "Queries and request limits"
+    )]
+    pub max_upload_mb: u64,
+    /// Refuse (507) to spool a request body to the temporary directory, and to commit
+    /// to a persistent dataset or write an N-Quads backup in the data directory,
+    /// once that would leave less than this much free disk space, in MiB (0: no
+    /// check)
+    #[arg(long, default_value_t = 1024, help_heading = "Datasets and storage")]
+    pub min_free_disk_mb: u64,
+    /// Largest size of an in-memory dataset, in MiB: a commit that would grow one
+    /// past it is refused with 507 (0: unlimited)
+    #[arg(long, default_value_t = 4096, help_heading = "Datasets and storage")]
+    pub max_mem_dataset_mb: u64,
+    /// Default storage quota of a persistent dataset, in MiB of its directory on
+    /// disk: a write that would take a dataset past it is refused with 507 (0:
+    /// unlimited); PUT /$/quota/{ds} or `sparkles quota` sets one per dataset
+    #[arg(long, default_value_t = 0, help_heading = "Datasets and storage")]
+    pub max_dataset_mb: u64,
+    /// On SIGTERM or SIGINT, seconds to let requests in flight finish before they
+    /// are cancelled (a cancelled write commits nothing)
+    #[arg(
+        long,
+        default_value_t = 20.0,
+        value_name = "SECS",
+        help_heading = "Queries and request limits"
+    )]
+    pub shutdown_grace: f64,
+    /// Report ready while a dataset that failed to open stays closed; the server is
+    /// still `degraded` in GET /$/ready
+    #[arg(long, help_heading = "Datasets and storage")]
+    pub ready_ignore_failed: bool,
+    /// What the licence gate of the resource catalog does with data that may not be
+    /// redistributed: `warn` reports it, `enforce` refuses it
+    #[arg(long, value_enum, default_value_t = resources::license::Policy::Warn, help_heading = "Datasets and storage")]
+    pub license_policy: resources::license::Policy,
+    /// Stop the server when a dataset fails to open, instead of serving the others
+    /// degraded
+    #[arg(long, help_heading = "Datasets and storage")]
+    pub require_all_datasets: bool,
+    /// Datasets opened at once at startup (default: the number of cores, at most 4)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), help_heading = "Datasets and storage")]
+    pub open_threads: Option<u32>,
+    /// Where request work runs on a processor with performance and efficiency cores:
+    /// `auto` runs it on the performance cores while at most one request per
+    /// performance core is in flight and sizes the query pool to leave room for it,
+    /// `all` lets every thread run anywhere. RAYON_NUM_THREADS still sets the query
+    /// pool's size
+    #[arg(long, value_enum, default_value_t = RequestCpus::Auto, help_heading = "Queries and request limits")]
+    pub request_cpus: RequestCpus,
+    /// Background tasks (compaction, clones, reasoning, full-text builds, N-Quads
+    /// backups) that run at once; more wait, queued (0: no limit). Backup repository
+    /// tasks have their own --backup-max-tasks
+    #[arg(long, default_value_t = state::DEFAULT_MAX_TASKS, help_heading = "Queries and request limits")]
+    pub max_tasks: usize,
+    /// Clones that run at once, within --max-tasks; more wait, queued (0: only
+    /// --max-tasks limits them)
+    #[arg(long, default_value_t = state::DEFAULT_MAX_CLONES, help_heading = "Queries and request limits")]
+    pub max_clones: usize,
+    #[command(flatten, next_help_heading = "Datasets and storage")]
+    pub auto_compact: compaction::AutoCompactArgs,
+    /// Limit a request class per client: CLASS[@DATASET]=RATE[,burst=N]
+    /// [,concurrency=N][,client-concurrency=N][,failure-cost=N] or CLASS=off; classes
+    /// auth, query, update, admin (e.g. query=100/s,burst=200)
+    #[arg(long, value_name = "SPEC", help_heading = "Queries and request limits")]
+    pub rate_limit: Vec<String>,
+    /// JSON file of rate limits (re-read on SIGHUP); --rate-limit flags apply on top
+    #[arg(long, value_name = "FILE", help_heading = "Queries and request limits")]
+    pub rate_limit_config: Option<PathBuf>,
+    /// Proxy (address, CIDR, or `unix` for the Unix socket) whose forwarding header
+    /// names the client for rate limiting and the auth layer's limits
+    #[arg(long, value_name = "CIDR", help_heading = "Queries and request limits")]
+    pub rate_limit_trusted_proxy: Vec<String>,
+    /// The header trusted proxies name the client in: x-forwarded-for (the default)
+    /// or forwarded; the other one is ignored
+    #[arg(
+        long,
+        value_name = "HEADER",
+        help_heading = "Queries and request limits"
+    )]
+    pub rate_limit_trusted_proxy_header: Option<String>,
+    /// Export traces and metrics over OTLP (also enabled by OTEL_EXPORTER_OTLP_ENDPOINT
+    /// and the other OTEL_* variables)
+    #[arg(long, help_heading = "Logging, metrics, and tracing")]
+    pub otel: bool,
+    /// Record query and update text (db.query.text) and plan operator descriptions in
+    /// spans; they may hold data
+    #[arg(long, help_heading = "Logging, metrics, and tracing")]
+    pub otel_query_text: bool,
+    /// One span per executed plan operator, synthesized from the recorded timings
+    #[arg(long, help_heading = "Logging, metrics, and tracing")]
+    pub otel_plan_spans: bool,
+    /// Export log events over OTLP too (also OTEL_LOGS_EXPORTER=otlp)
+    #[arg(long, help_heading = "Logging, metrics, and tracing")]
+    pub otel_logs: bool,
+    /// Enable authentication and per-dataset authorization from this TOML file
+    /// (re-read on SIGHUP); without it the server is open
+    #[arg(long, value_name = "FILE", help_heading = "Authentication and access")]
+    pub auth_config: Option<PathBuf>,
+    /// Backup repositories and policies from this TOML file (read-only through the
+    /// API; re-read on SIGHUP)
+    #[cfg(feature = "backup")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "SPARKLES_BACKUP_CONFIG",
+        help_heading = "Datasets and storage"
+    )]
+    pub backup_config: Option<PathBuf>,
+    /// Backup, restore, verify and GC tasks that run at once; more wait, queued
+    #[cfg(feature = "backup")]
+    #[arg(long, default_value_t = 2, help_heading = "Datasets and storage")]
+    pub backup_max_tasks: usize,
+    /// Serve HTTPS with this PEM certificate chain (the server's certificate first;
+    /// with --tls-key). HTTP/2 and HTTP/1.1 are negotiated through ALPN, and the files
+    /// are read again on SIGHUP and when they change. Most deployments terminate TLS
+    /// at a reverse proxy instead
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "tls_key",
+        help_heading = "Authentication and access"
+    )]
+    pub tls_cert: Option<PathBuf>,
+    /// The PEM private key of --tls-cert (PKCS#8, PKCS#1 or SEC1)
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "tls_cert",
+        help_heading = "Authentication and access"
+    )]
+    pub tls_key: Option<PathBuf>,
+    /// PEM CA bundle verifying optional mutual-TLS client certificates (static peer roster)
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "tls_cert",
+        help_heading = "Authentication and access"
+    )]
+    pub tls_client_ca: Option<PathBuf>,
+    /// Static peer allowlist (TOML/JSON) mapping leaf SPKI SHA-256 to replication peers
+    #[arg(long, value_name = "FILE", help_heading = "Replication")]
+    pub peer_roster_file: Option<PathBuf>,
+    /// Primary server URL for CLI-configured read replicas (used with --replicate)
+    #[arg(long, value_name = "URL", help_heading = "Replication")]
+    pub replica_of: Option<String>,
+    /// Dataset to replicate from --replica-of (`ds` or `local=remote`, repeatable)
+    #[arg(long, value_name = "DATASET", help_heading = "Replication")]
+    pub replicate: Vec<String>,
+    /// File containing the bearer token sent by followers (re-read per request)
+    #[arg(long, value_name = "FILE", help_heading = "Replication")]
+    pub replication_token_file: Option<PathBuf>,
+    /// TOML replication configuration file (reloaded on SIGHUP)
+    #[arg(long, value_name = "FILE", help_heading = "Replication")]
+    pub replication_config: Option<PathBuf>,
+    /// Default maximum seconds to wait for `minCommit` / `Sparkles-Min-Commit` (default 10, max 60)
+    #[arg(long, value_name = "SECS", help_heading = "Replication")]
+    pub min_commit_wait: Option<u64>,
+    /// How long a primary retains history generations for a known follower (e.g. `1h`, `30m`, or seconds; default `1h`; `0` disables holds)
+    #[arg(
+        long,
+        value_name = "DUR",
+        value_parser = replication::config::parse_duration_or_secs,
+        help_heading = "Replication"
+    )]
+    pub replication_hold_ttl: Option<Duration>,
+    /// Idle TTL for an open primary replication capture lease (e.g. `1h`, `30m`, or seconds; default `1h`)
+    #[arg(
+        long,
+        value_name = "DUR",
+        value_parser = replication::config::parse_duration_or_secs,
+        help_heading = "Replication"
+    )]
+    pub replication_capture_ttl: Option<Duration>,
+    /// Maximum concurrent open replication captures per dataset (default 4)
+    #[arg(long, value_name = "N", help_heading = "Replication")]
+    pub replication_max_captures: Option<usize>,
+    /// Listen on this Unix socket (mode 0660) instead of TCP; with auth, trusted
+    /// proxy headers can then be limited to the socket (`proxy.trusted = ["unix"]`)
+    #[arg(long, value_name = "PATH", help_heading = "Network and HTTP")]
+    pub unix_socket: Option<PathBuf>,
+    /// Reload when a file of --settings, --model-config, --auth-config,
+    /// --backup-config or --rate-limit-config changes, as on SIGHUP. The files are
+    /// read every 2 s, through symlinks, so an updated Kubernetes ConfigMap or Secret
+    /// volume is seen too
+    #[arg(
+        help_heading = "Datasets and storage",
+        long,
+        env = "SPARKLES_WATCH_CONFIG",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub watch_config: bool,
+    /// Serve without --auth-config on a non-loopback --host, which is refused
+    /// otherwise: every client that can reach the port may then read, write and
+    /// administer every dataset
+    #[arg(
+        help_heading = "Authentication and access",
+        long,
+        env = exposure::ALLOW_OPEN_NETWORK_ENV,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub allow_open_network: bool,
+    /// A browser origin (scheme://host[:port]) whose pages may call the API
+    /// cross-origin, without credentials (repeatable; with --auth-config, added to
+    /// `cors.origins`). Without auth, such a page may do everything the server
+    /// allows. By default no other origin gets CORS headers
+    #[arg(
+        long,
+        value_name = "ORIGIN",
+        help_heading = "Authentication and access"
+    )]
+    pub cors_origin: Vec<String>,
+    /// A host name clients reach the server by without --auth-config, such as a
+    /// reverse proxy's (repeatable). An open server answers only IP addresses,
+    /// localhost, --host and these names, and refuses any other `Host` with 421,
+    /// which stops web pages that rebind their DNS name to it; with auth, the same
+    /// holds for requests carrying trusted proxy headers from loopback or the Unix
+    /// socket
+    #[arg(long, value_name = "NAME", help_heading = "Network and HTTP")]
+    pub public_host: Vec<String>,
+    /// Who may use POST /$/format: on (every caller the server admits), authenticated
+    /// (not the anonymous principal) or off
+    #[cfg(feature = "fmt")]
+    #[arg(long, value_enum, default_value_t = state::FormatEndpoint::On, value_name = "MODE", help_heading = "Optional services and models")]
+    pub format_endpoint: state::FormatEndpoint,
+    /// Largest request body of POST /$/format, in MiB (0: unlimited)
+    #[cfg(feature = "fmt")]
+    #[arg(
+        long,
+        default_value_t = 16,
+        help_heading = "Optional services and models"
+    )]
+    pub format_max_mb: u64,
+    /// Seconds a POST /$/format request may take, waiting for a slot included
+    #[cfg(feature = "fmt")]
+    #[arg(
+        long,
+        default_value_t = 10.0,
+        value_name = "SECS",
+        help_heading = "Optional services and models"
+    )]
+    pub format_timeout: f64,
+    #[cfg(feature = "mcp")]
+    #[command(flatten, next_help_heading = "Optional services and models")]
+    pub mcp: mcp::http::ServeArgs,
+}
+
+impl ServeArgs {
+    pub fn otel_settings(&self) -> otel::Settings {
+        otel::Settings {
+            enabled: self.otel,
+            query_text: self.otel_query_text,
+            plan_spans: self.otel_plan_spans,
+            logs: self.otel_logs,
+            metrics_max_datasets: self.metrics_max_datasets,
+        }
+    }
+}
+
+pub struct ServeContext<'a> {
+    pub memory_profile: server_memory::Profile,
+    pub cache_sizes: sparkles::store::caches::CacheSizes,
+    pub derived_table_cache_bytes: u64,
+    pub aggregate_errors_explicit: bool,
+    pub opts: StoreOptions,
+    pub otel_guard: otel::Guard,
+    pub _marker: std::marker::PhantomData<&'a ()>,
+}
+
+pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
+    let ServeContext {
+        memory_profile: cli_memory_profile,
+        cache_sizes: cli_cache_sizes,
+        derived_table_cache_bytes: cli_derived_table_cache_bytes,
+        aggregate_errors_explicit,
+        opts,
+        otel_guard,
+        ..
+    } = ctx;
+    let ServeArgs {
+        data,
+        host,
+        port,
+        mut mem,
+        mut loc,
+        fuseki_config,
+        timeout,
+        max_timeout,
+        default_execution,
+        mut read_only,
+        no_service,
+        embedding_secret,
+        no_embedding,
+        outbound,
+        models,
+        model_store,
+        settings,
+        secrets_key,
+        #[cfg(feature = "mcp")]
+        ingest,
+        ask_history_days,
+        load_dir,
+        git_sync_root,
+        idle_release_ms,
+        no_warm_up,
+        no_code_prefault,
+        prewarm,
+        prewarm_interval,
+        mut text,
+        mut geo,
+        validate,
+        mut rdfs,
+        query_reasoning,
+        geo_mb,
+        geo_op_vertices,
+        no_geo_rewrite,
+        map_style_url,
+        schema_max_entries,
+        schema_statistics_above,
+        #[cfg(feature = "graphql")]
+        graphql,
+        shex_imports,
+        gsp_direct_naming,
+        no_access_log,
+        no_metrics,
+        metrics_max_datasets,
+        mut metrics_fuseki_names,
+        metrics_addr,
+        query_memory_mb,
+        total_query_memory_mb,
+        query_admission_wait,
+        spill,
+        spill_dir,
+        spill_max_mb,
+        query_spill_mb,
+        max_result_mb,
+        max_export_mb,
+        max_rows,
+        max_rows_produced,
+        update_timeout,
+        allow_unvalidated_writes,
+        mut auto_reason,
+        auto_reason_max_delay,
+        reason_cache_triples,
+        max_live_queries,
+        max_live_queries_per_principal,
+        view_pass_timeout,
+        views_memory,
+        reason_threads,
+        reason_max_inferred,
+        reason_max_derived,
+        http_compression,
+        stream_idle_timeout,
+        stream_transfer_timeout,
+        http_compression_level,
+        http_compression_algorithms,
+        max_decompressed_mb,
+        max_query_body_mb,
+        max_update_body_mb,
+        max_admin_body_mb,
+        max_upload_mb,
+        min_free_disk_mb,
+        max_tasks,
+        max_clones,
+        auto_compact,
+        max_mem_dataset_mb,
+        max_dataset_mb,
+        shutdown_grace,
+        ready_ignore_failed,
+        license_policy,
+        require_all_datasets,
+        open_threads,
+        request_cpus,
+        mut auth_config,
+        #[cfg(feature = "backup")]
+        backup_config,
+        #[cfg(feature = "backup")]
+        backup_max_tasks,
+        unix_socket,
+        watch_config,
+        tls_cert,
+        tls_key,
+        tls_client_ca,
+        peer_roster_file,
+        replica_of,
+        replicate,
+        replication_token_file,
+        replication_config,
+        min_commit_wait,
+        replication_hold_ttl,
+        replication_capture_ttl,
+        replication_max_captures,
+        allow_open_network,
+        cors_origin,
+        public_host,
+        rate_limit,
+        rate_limit_config,
+        rate_limit_trusted_proxy,
+        rate_limit_trusted_proxy_header,
+        #[cfg(feature = "fmt")]
+        format_endpoint,
+        #[cfg(feature = "fmt")]
+        format_max_mb,
+        #[cfg(feature = "fmt")]
+        format_timeout,
+        #[cfg(feature = "mcp")]
+        mcp,
+        text_dicts,
+        ..
+    } = args;
+
+    #[cfg(feature = "text-cjk-dict")]
+    sparkles::text::dict::set_dir(text_dicts.unwrap_or_else(|| data.join("text-dicts")));
+    #[cfg(not(feature = "text-cjk-dict"))]
+    let _ = text_dicts;
+    // a Fuseki configuration adds datasets, settings and access rules; the flags
+    // given on the command line win
+    let mut fuseki = None;
+    let mut config_direct: Vec<String> = Vec::new();
+    let (mut timeout, mut update_timeout) = (timeout, update_timeout);
+    if let Some(path) = &fuseki_config {
+        let f = fuseki_config::for_serve(path, &data, auth_config.is_some())?;
+        mem.extend(f.mem.iter().cloned());
+        loc.extend(f.loc.iter().cloned());
+        text.extend(f.text.iter().cloned());
+        geo.extend(f.geo.iter().cloned());
+        rdfs.extend(f.rdfs.iter().cloned());
+        timeout = timeout.or(f.timeout);
+        update_timeout = update_timeout.or(f.update_timeout);
+        read_only |= f.read_only;
+        config_direct = f.gsp_direct_naming.clone();
+        metrics_fuseki_names |= f.metrics_fuseki_names && !no_metrics;
+        if auth_config.is_none() {
+            auth_config = f.auth_config.clone();
+        }
+        if f.auto_reason && auto_reason.is_none() {
+            auto_reason = Some(5.0);
+        }
+        fuseki = Some(f);
+    }
+    let timeout = timeout.unwrap_or(60.0);
+    let update_timeout = update_timeout.unwrap_or(0.0);
+    // an open server on the network, or a bad auth configuration, stops the
+    // server before anything else
+    exposure::check(
+        &host,
+        unix_socket.is_some(),
+        auth_config.is_some(),
+        allow_open_network,
+    )?;
+    if let Some(addr) = &metrics_addr {
+        exposure::check_metrics_addr(addr, auth_config.is_some(), allow_open_network)?;
+    }
+    if tls_cert.is_some() && unix_socket.is_some() {
+        bail!("--tls-cert applies to the TCP listener, not to --unix-socket");
+    }
+    // a certificate that does not load stops the server before it binds
+    #[cfg(feature = "tls")]
+    let certs = match (&tls_cert, &tls_key) {
+        (Some(c), Some(k)) => Some(tls::Certs::open(c, k)?),
+        _ => None,
+    };
+    #[cfg(not(feature = "tls"))]
+    if tls_cert.is_some() || tls_key.is_some() {
+        bail!("--tls-cert: built without native TLS (cargo feature \"tls\")");
+    }
+    let bound = if unix_socket.is_some() { "unix" } else { &host };
+    let auth = auth::load(auth_config.as_deref(), &data, bound, tls_cert.is_some())?;
+    if let Some(o) = cors_origin.iter().find(|o| !exposure::valid_origin(o)) {
+        bail!("--cors-origin '{o}': expected scheme://host[:port]");
+    }
+    let hosts = exposure::Hosts::new(bound, &public_host)?;
+    // commits keep the disk reserve; in-memory datasets stay within their limit
+    let mut opts = opts;
+    if fuseki.as_ref().is_some_and(|f| f.union_default_graph) {
+        opts.union_default_graph = true;
+    }
+    // the configuration's reading of errors in aggregates, unless the flag names one
+    if !aggregate_errors_explicit && let Some(m) = fuseki.as_ref().and_then(|f| f.aggregate_errors)
+    {
+        opts.aggregate_errors = m;
+    }
+    opts.min_free_disk_bytes = (min_free_disk_mb > 0).then_some(min_free_disk_mb << 20);
+    opts.max_memory_bytes = (max_mem_dataset_mb > 0).then_some(max_mem_dataset_mb << 20);
+    // persistent datasets without a quota of their own get this one
+    opts.max_disk_bytes = (max_dataset_mb > 0).then_some(max_dataset_mb << 20);
+    if !(shutdown_grace.is_finite() && shutdown_grace >= 0.0) {
+        bail!("--shutdown-grace expects a number of seconds");
+    }
+    opts.geo_budget_bytes = geo_mb << 20;
+    opts.geo_op_vertices = geo_op_vertices;
+    opts.geo_query_rewrite = !no_geo_rewrite;
+    // a read-only server writes no index files (it still reads good ones)
+    opts.geo_files = !read_only;
+    opts.service_cache_files = !read_only;
+    opts.replication_hold_ttl_ms = replication_hold_ttl
+        .unwrap_or(replication::config::DEFAULT_HOLD_TTL)
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    if let Some(url) = &map_style_url {
+        ui::map_style_origin(url)?;
+    }
+    // the files `--watch-config` reloads on change, taken before they move
+    let watched: Vec<PathBuf> = if watch_config {
+        let mut v: Vec<PathBuf> = [&settings, &models.model_config, &auth_config]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        #[cfg(feature = "backup")]
+        v.extend(backup_config.clone());
+        v.extend(rate_limit_config.clone());
+        v
+    } else {
+        Vec::new()
+    };
+    let caches = cli_cache_sizes;
+    let pool_bytes = server_memory::pool_capacity(
+        total_query_memory_mb,
+        cli_memory_profile,
+        &caches,
+        cli_derived_table_cache_bytes,
+    );
+    if !(query_admission_wait.is_finite() && query_admission_wait >= 0.0) {
+        bail!("--query-admission-wait must be a number of seconds, 0 or more");
+    }
+    tracing::info!(target: "sparkles",
+        "memory profile {}: block cache {} MiB, result cache {} MiB, derived table cache {} MiB, SERVICE cache {} MiB, history cache {} MiB, query budget {} MiB, query pool {}",
+        cli_memory_profile.name(),
+        caches.blocks >> 20,
+        caches.results >> 20,
+        cli_derived_table_cache_bytes >> 20,
+        caches.service >> 20,
+        caches.history >> 20,
+        query_memory_mb.unwrap_or_else(|| cli_memory_profile.query_memory_mb()),
+        pool_bytes.map_or("off".to_string(), |b| format!("{} MiB", b >> 20)),
+    );
+    // the registered persistent datasets open after the listener is bound
+    let (mut st, pending) =
+        state::AppState::deferred(&data, opts, Duration::from_secs_f64(timeout), pool_bytes)?;
+    st.ready_ignore_failed = ready_ignore_failed;
+    st.license_policy = license_policy;
+    st.admission.profile = cli_memory_profile;
+    st.admission.wait = Duration::from_secs_f64(query_admission_wait);
+    let mode = spill.unwrap_or(SpillMode::On);
+    if mode != SpillMode::Off {
+        let dir = spill_dir.unwrap_or_else(|| data.join(".spill"));
+        match open_spill(
+            &dir,
+            spill_max_mb,
+            query_spill_mb,
+            min_free_disk_mb,
+            mode == SpillMode::Encrypted,
+        ) {
+            Ok(opened) => st.spill = Some(opened),
+            // Only a directory that cannot be used, not a bad flag, is passed over.
+            Err(e) if spill.is_none() && e.to_string().starts_with("--spill:") => {
+                tracing::warn!(target: "sparkles",
+                    "{e:#}; running without spill, so queries that outgrow their \
+                     memory budget fail (give --spill-dir a usable directory, or \
+                     --spill off)"
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    st.auth = auth;
+    let rep_cfg = replication::config::ReplicationConfig::from_cli(
+        &replication::config::ReplicationCliArgs {
+            replica_of,
+            replicate,
+            token_file: replication_token_file,
+            config_file: replication_config,
+            peer_roster_file: peer_roster_file.clone(),
+            min_commit_wait_secs: min_commit_wait,
+            hold_ttl: replication_hold_ttl,
+            capture_ttl: replication_capture_ttl,
+            max_captures: replication_max_captures,
+        },
+    )?;
+    let peer_roster = if let Some(path) = &peer_roster_file {
+        replication::config::PeerRoster::open(path)?
+    } else {
+        replication::config::PeerRoster::from_peers(rep_cfg.peers.clone(), None)?
+    };
+    let peer_auth_enforced =
+        tls_client_ca.is_some() || peer_roster_file.is_some() || !rep_cfg.peers.is_empty();
+    let rep_mgr = replication::ReplicationManager::new(rep_cfg, peer_roster);
+    rep_mgr.set_peer_auth_enforced(peer_auth_enforced);
+    let auth_bytes = auth_config.as_deref().and_then(|p| std::fs::read(p).ok());
+    rep_mgr.set_auth_policy_digest(auth_bytes.as_deref());
+    st.replication = rep_mgr;
+    st.cors_origins = cors_origin;
+    st.hosts = hosts;
+    st.map_style_url = map_style_url;
+    if let Some(w) = auth::proxy_host_warning(&st, !public_host.is_empty()) {
+        tracing::warn!(target: "sparkles", "{w}");
+    }
+    #[cfg(feature = "backup")]
+    {
+        let mut b = backup::BackupState::new(&data, backup_config, backup_max_tasks)?;
+        if let Some(f) = &auth_config {
+            b.forbid_config_dir(f);
+        }
+        st.catalog.share_repositories(b.registry.clone())?;
+        st.backup = Some(Arc::new(b));
+    }
+    st.read_only = read_only;
+    st.allow_service = !no_service;
+    st.outbound = outbound.policy()?;
+    // embedding requests go through the same outbound policy
+    // the model store and the providers of the model configuration, which a vector
+    // index may name instead of a URL (spec F12)
+    let local_models = Arc::new(model_store::LocalModels::new(
+        model_store
+            .models_dir
+            .clone()
+            .unwrap_or_else(|| data.join("models")),
+        model_store.models_download,
+        st.outbound.clone(),
+    ));
+    let providers = Arc::new(model_store::ServerProviders::new(local_models.clone()));
+    st.local_models = Some(local_models);
+    sparkles::vector::embed::set_environment(sparkles::vector::embed::Environment {
+        enabled: !no_embedding,
+        outbound: st.outbound.clone(),
+        secrets: vector_cmd::parse_secrets(&embedding_secret)?,
+        providers: Some(providers.clone()),
+    });
+    st.file_loads = outbound::file_loads(load_dir.as_deref(), &data)?;
+    if let Some(dir) = &git_sync_root {
+        let canonical = std::fs::canonicalize(dir)
+            .with_context(|| format!("--git-sync-root {}", dir.display()))?;
+        if !canonical.is_dir() {
+            bail!("--git-sync-root {} is not a directory", dir.display());
+        }
+        st.git_sync.set_root(Some(canonical));
+    }
+    // the model configuration is the `models` settings kind (spec C19 §11): the
+    // declared --model-config, the runtime layer of the data directory and the
+    // locks of the settings file
+    st.settings.server.sealing = settings::secrets::Sealing::start(secrets_key.as_deref(), &data)?;
+    settings::server::start(&mut st, settings.as_deref(), &models)?;
+    #[cfg(feature = "mcp")]
+    {
+        ingest::set_runtime(&mut st, ingest::Runtime::new(&ingest));
+    }
+    Arc::get_mut(&mut st.asks)
+        .expect("unique asks during startup")
+        .history_days = ask_history_days;
+    st.schema_max_entries = schema_max_entries;
+    st.schema_statistics_above = schema_statistics_above.0;
+    #[cfg(feature = "shex")]
+    {
+        st.shex_import_limits = shex_imports.limits()?;
+    }
+    #[cfg(not(feature = "shex"))]
+    let _ = shex_imports;
+    #[cfg(feature = "graphql")]
+    {
+        st.graphql_limits = graphql.limits();
+    }
+    st.gsp_direct_naming = state::GspDirectNaming::layered(&config_direct, &gsp_direct_naming)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    st.allow_unvalidated_writes = allow_unvalidated_writes;
+    st.stream_idle_timeout = stream_idle_timeout;
+    st.stream_transfer_timeout = stream_transfer_timeout;
+    st.http_compression = compress::HttpCompression::parse(
+        &http_compression,
+        &http_compression_level,
+        &http_compression_algorithms,
+    )?;
+    st.access_log = !no_access_log;
+    st.metrics = obs::Metrics::new(!no_metrics, metrics_max_datasets);
+    st.metrics.fuseki_names = metrics_fuseki_names;
+    st.default_execution = sparkles::sparql::ExecutionMode::parse(&default_execution)
+        .unwrap_or(sparkles::sparql::ExecutionMode::Auto);
+    st.task_queue.set_max(max_tasks);
+    st.task_queue.set_kind_max("clone", max_clones);
+    st.compaction = auto_compact.state()?;
+    let mib = |m: u64| (m > 0).then_some(m << 20);
+    st.limits = state::Limits {
+        query_memory_bytes: mib(
+            query_memory_mb.unwrap_or_else(|| cli_memory_profile.query_memory_mb())
+        ),
+        max_result_bytes: mib(max_result_mb),
+        max_export_bytes: mib(max_export_mb),
+        max_rows,
+        max_rows_produced: (max_rows_produced > 0).then_some(max_rows_produced),
+        max_dataset_bytes: mib(max_dataset_mb),
+        update_timeout: (update_timeout.is_finite() && update_timeout > 0.0)
+            .then(|| Duration::from_secs_f64(update_timeout)),
+        max_decompressed_bytes: mib(max_decompressed_mb),
+        max_query_body_bytes: mib(max_query_body_mb),
+        max_update_body_bytes: mib(max_update_body_mb),
+        max_admin_body_bytes: mib(max_admin_body_mb),
+        max_upload_bytes: mib(max_upload_mb),
+        min_free_disk_bytes: mib(min_free_disk_mb),
+        max_timeout: (max_timeout.is_finite() && max_timeout > 0.0)
+            .then(|| Duration::from_secs_f64(max_timeout)),
+        max_timeline_commits: state::Limits::default().max_timeline_commits,
+        query_spill_bytes: mib(query_spill_mb),
+    };
+    #[cfg(feature = "fmt")]
+    {
+        if !(format_timeout.is_finite() && format_timeout > 0.0) {
+            bail!("--format-timeout expects a positive number of seconds");
+        }
+        st.format = state::FormatConf {
+            endpoint: format_endpoint,
+            max_bytes: mib(format_max_mb),
+            timeout: Duration::from_secs_f64(format_timeout),
+            ..Default::default()
+        };
+    }
+    // after the limits: MCP calls stay within them
+    #[cfg(feature = "mcp")]
+    {
+        mcp::http::set_conf(&st, mcp.conf(&st)?.map(Arc::new))?;
+    }
+    if let Some(max) = st.limits.max_timeout
+        && (st.default_timeout > max || st.limits.update_timeout.is_some_and(|u| u > max))
+    {
+        tracing::warn!(target: "sparkles",
+            "--max-timeout {}s is below --timeout or --update-timeout: requests may still ask for those",
+            max.as_secs_f64()
+        );
+    }
+    st.reason_cache_triples = reason_cache_triples;
+    if !(view_pass_timeout.is_finite() && view_pass_timeout > 0.0) {
+        anyhow::bail!("--view-pass-timeout must be a positive number of seconds");
+    }
+    st.views_options = sparkles::incr::RuntimeOptions {
+        max_live: max_live_queries,
+        max_live_per_principal: max_live_queries_per_principal,
+        pass_timeout: Duration::from_secs_f64(view_pass_timeout),
+        views_memory: views_memory.map(|m| m << 20),
+        ..Default::default()
+    };
+    for (_, ds) in st.open_datasets() {
+        ds.views.set_options(st.views_options.clone());
+    }
+    st.reason_max_inferred = no_limit_if_zero(reason_max_inferred);
+    st.reason_max_derived = no_limit_if_zero(reason_max_derived);
+    #[cfg(feature = "reasoning")]
+    sparkles::reasoning::set_reason_threads(
+        reason_threads.unwrap_or_else(sparkles::reasoning::default_reason_threads),
+    )?;
+    #[cfg(not(feature = "reasoning"))]
+    let _ = reason_threads;
+    if let Some(secs) = auto_reason {
+        if !cfg!(feature = "reasoning") {
+            bail!("--auto-reason: built without the `reasoning` feature");
+        }
+        if !(secs.is_finite() && secs >= 0.0) {
+            bail!("--auto-reason expects a number of seconds");
+        }
+        let max = auto_reason_max_delay
+            .filter(|m| m.is_finite() && *m >= 0.0)
+            .map(Duration::from_secs_f64);
+        st.auto_reason = Some(reasoning::AutoReason::new(
+            Duration::from_secs_f64(secs),
+            max,
+        ));
+    } else if cfg!(feature = "reasoning") {
+        st.auto_reason = Some(reasoning::AutoReason::per_dataset());
+    }
+    let limit_sources = ratelimit::Sources {
+        file: rate_limit_config,
+        flags: rate_limit,
+        trusted_proxies: rate_limit_trusted_proxy,
+        trusted_proxy_header: rate_limit_trusted_proxy_header,
+        // with auth, the pre-authentication limit is on by default
+        auth: st.auth.is_some(),
+    };
+    let limit_cfg = limit_sources.load()?;
+    for w in ratelimit::client_warnings(
+        limit_cfg.as_ref(),
+        st.auth.is_some(),
+        unix_socket.is_some(),
+        exposure::loopback(&host),
+    ) {
+        tracing::warn!(target: "sparkles", "{w}");
+    }
+    let requests_limited = exposure::requests_limited(limit_cfg.as_ref());
+    if let Some(cfg) = limit_cfg {
+        // signed-in callers are limited per principal, others per address
+        st.rate_limit = Some(Arc::new(
+            ratelimit::RateLimiter::new(&cfg)
+                .map_err(anyhow::Error::msg)?
+                .with_keyer(Arc::new(auth::PrincipalKeyer)),
+        ));
+    }
+    for w in exposure::warnings(
+        &host,
+        unix_socket.is_some(),
+        st.auth.is_some(),
+        requests_limited,
+    ) {
+        tracing::warn!(target: "sparkles", "{w}");
+    }
+    let st = Arc::new(st);
+    providers.attach(&st);
+    otel::register_metrics(&st);
+    #[cfg(feature = "reasoning")]
+    if st.read_only {
+        if st.auto_reason.is_some() {
+            tracing::warn!(target: "sparkles", "--auto-reason has no effect on a read-only server");
+        }
+    } else {
+        // the loop also serves datasets that enable automatic runs themselves
+        reasoning::spawn_auto_reason(st.clone());
+    }
+    if !st.read_only {
+        compaction::spawn(st.clone());
+        // the embedding workers of datasets whose vector indexes compute vectors
+        vector::spawn_embedders(st.clone());
+    }
+    // Before the listener accepts a request: the datasets of --mem, --loc and
+    // --fuseki-config, which startup attaches after the registered ones open, and
+    // the datasets that startup configures answer as opening until startup has
+    // finished, and the catalog refuses the attached names to everyone else.
+    {
+        let mut attach: Vec<(String, state::DbType)> = mem
+            .iter()
+            .map(|m| (m.trim_start_matches('/').to_string(), state::DbType::Mem))
+            .collect();
+        for l in &loc {
+            let (name, _) = l.split_once('=').context("--loc expects NAME=PATH")?;
+            attach.push((
+                name.trim_start_matches('/').to_string(),
+                state::DbType::Persistent,
+            ));
+        }
+        let configured: Vec<String> = text
+            .iter()
+            .chain(&geo)
+            .chain(&validate)
+            .chain(&rdfs)
+            .map(|s| startup::step_dataset(s).to_string())
+            .collect();
+        startup::hold(&st, &attach, &configured)?;
+    }
+    let after_open = move |st: &Arc<state::AppState>, stop: &startup::StopFlag| -> Result<()> {
+        // a shutdown starts no further step: `stop.check()` before each
+        for m in mem {
+            stop.check()?;
+            st.attach_expected(m.trim_start_matches('/'), state::DbType::Mem, None)?;
+        }
+        for l in loc {
+            stop.check()?;
+            let (name, path) = l.split_once('=').context("--loc expects NAME=PATH")?;
+            st.attach_expected(
+                name.trim_start_matches('/'),
+                state::DbType::Persistent,
+                Some(std::path::Path::new(path)),
+            )?;
+        }
+        // a step for a dataset that failed to open is left out: the dataset is
+        // reported failed, and the step runs at a start that opens it
+        let open = |flag: &str, spec: &str| {
+            let name = startup::step_dataset(spec);
+            let failed = st.catalog.refusal(name).is_some();
+            if failed {
+                tracing::error!(target: "sparkles", "{flag} {spec}: skipped, /{name} did not open");
+            }
+            !failed
+        };
+        for t in text.iter().filter(|t| open("--text", t)) {
+            stop.check()?;
+            enable_text_for(st, t)?;
+        }
+        for g in geo.iter().filter(|g| open("--geo", g)) {
+            stop.check()?;
+            geo::enable_for(st, g)?;
+        }
+        for v in validate.iter().filter(|v| open("--validate", v)) {
+            stop.check()?;
+            validate_at_startup(st, v)?;
+        }
+        for r in rdfs.iter().filter(|r| open("--rdfs", r)) {
+            stop.check()?;
+            rdfs::configure(st, r)?;
+        }
+        for q in query_reasoning
+            .iter()
+            .filter(|q| open("--query-reasoning", q))
+        {
+            stop.check()?;
+            reasoning::configure_query(st, q)?;
+        }
+        if let Some(f) = &fuseki {
+            fuseki_config::start(st, f, stop)?;
+        }
+        Ok(())
+    };
+    // Rayon starts its query pool on first use, and every query asks for its size.
+    // Started there, the first query paid for reading the cgroup CPU limits and
+    // spawning a thread per core, which made a cold point lookup several times
+    // slower than the second. Starting the pool here, and waiting until each
+    // worker has run once, moves that cost before the server listens.
+    // On a hybrid processor request work runs on the performance cores while they
+    // can hold it, and the query pool leaves room for it (see `cpus`).
+    let hybrid = match request_cpus {
+        RequestCpus::Auto => cpus::Hybrid::detect(),
+        RequestCpus::All => None,
+    };
+    let mut pool = rayon::ThreadPoolBuilder::new().thread_name(|i| format!("query-{i}"));
+    if let Some(h) = &hybrid
+        && std::env::var_os("RAYON_NUM_THREADS").is_none()
+    {
+        let limit = std::thread::available_parallelism().map_or(1, |n| n.get());
+        pool = pool.num_threads(h.query_threads().min(limit));
+    }
+    let _ = pool.build_global();
+    rayon::broadcast(|_| ());
+    // the first request would otherwise fault in the code it runs (see `warm`)
+    if !no_code_prefault {
+        warm::spawn_prefault();
+    }
+    if let Some(h) = &hybrid {
+        let placement = cpus::Placement::new(h, cpus::physical_cores(&h.performance));
+        tracing::info!(target: "sparkles",
+            performance = h.performance.len(),
+            efficiency = h.efficiency.len(),
+            query_threads = rayon::current_num_threads(),
+            request_limit = placement.limit(),
+            "hybrid processor: request work runs on the performance cores while at \
+             most request_limit requests are in flight"
+        );
+        cpus::start(placement);
+        // the engine's long-lived threads start with the requests that need them
+        sparkles::threads::set_start_hook(cpus::thread_started);
+    }
+    alloc::start_clock();
+    alloc::start_idle_release(Duration::from_millis(idle_release_ms));
+    // at least a second, and small enough for an `Instant` deadline
+    let prewarm_interval = match Duration::try_from_secs_f64(prewarm_interval) {
+        Ok(d) if (1.0..=1e9).contains(&prewarm_interval) => d,
+        _ => bail!("--prewarm-interval expects a number of seconds from 1 to 1e9"),
+    };
+    let mut rt = tokio::runtime::Builder::new_multi_thread();
+    rt.thread_stack_size(THREAD_STACK)
+        .enable_all()
+        .on_thread_start(cpus::thread_started);
+    let rt = rt.build()?;
+    // Queries run on the runtime's blocking threads, which it also starts on first
+    // use. One started here serves a first query that arrives soon after the
+    // server is ready, which then does not wait for a thread to be created.
+    rt.block_on(async { tokio::task::spawn_blocking(|| ()).await })?;
+    // After the datasets open and before the server reports ready, one query that
+    // reads no data builds what a first query would build once (see `warm`).
+    let after_open = {
+        let rt = rt.handle().clone();
+        move |st: &Arc<state::AppState>, stop: &startup::StopFlag| -> Result<()> {
+            after_open(st, stop)?;
+            stop.check()?;
+            governance::after_open(st, stop)?;
+            if !no_warm_up {
+                stop.check()?;
+                // the outcome is in the debug log: the server serves either way
+                let _ = warm::warm_up(st, &rt);
+            }
+            Ok(())
+        }
+    };
+    // backup tasks drive the repository engine on this runtime
+    #[cfg(feature = "backup")]
+    backup::start(&st, rt.handle());
+    // GraphRAG refreshes that follow the change feed (C22 §5)
+    #[cfg(feature = "mcp")]
+    graphrag::refresh::start(&st, rt.handle());
+    let grace = Duration::from_secs_f64(shutdown_grace);
+    let st_after = st.clone();
+    // a startup step that fails after the listener is bound stops the server with
+    // its error
+    let fatal: Arc<parking_lot::Mutex<Option<anyhow::Error>>> = Default::default();
+    let fatal_notify = Arc::new(tokio::sync::Notify::new());
+    let fatal_after = fatal.clone();
+    let startup_slot: Arc<parking_lot::Mutex<Option<startup::Startup>>> = Default::default();
+    let startup_after = startup_slot.clone();
+    let prewarm_slot: Arc<parking_lot::Mutex<Option<prewarm::Worker>>> = Default::default();
+    let prewarm_after = prewarm_slot.clone();
+    let mut open_options = startup::Options::default();
+    if let Some(n) = open_threads {
+        open_options.threads = n as usize;
+    }
+    open_options.require_all = require_all_datasets;
+    // The server runs as a task on a worker thread, not on this thread (which
+    // `block_on` would use): the worker that sees a connection arrive accepts it
+    // and runs its request itself, instead of waking this thread to accept and
+    // then another worker to serve it.
+    let serve = async move {
+        let addr = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let tcp = match &unix_socket {
+            None => Some(
+                tokio::net::TcpListener::bind(&addr)
+                    .await
+                    .with_context(|| format!("binding {addr}"))?,
+            ),
+            Some(_) => None,
+        };
+        // ask history past its retention is deleted once an hour (C18 §6.4)
+        assistant::spawn_pruning(st.clone());
+        // the lasting conditions of outbound notifications (C21 §6.4)
+        notify::events::spawn(st.clone());
+        jobs::spawn(&st);
+        git_sync::spawn(&st);
+        watches::spawn(&st);
+        // scheduled consolidation and retention of agent memory (C18 §8.3, §8.4)
+        #[cfg(feature = "mcp")]
+        ingest::maintain::spawn_schedule(st.clone());
+        // the metrics listener ends with the runtime, after the main one
+        if let Some(maddr) = &metrics_addr {
+            let l = tokio::net::TcpListener::bind(maddr)
+                .await
+                .with_context(|| format!("binding --metrics-addr {maddr}"))?;
+            let bound = if maddr
+                .rsplit_once(':')
+                .is_some_and(|(_, port)| port.parse::<u16>() == Ok(0))
+            {
+                l.local_addr()
+                    .context("reading the metrics listener address")?
+                    .to_string()
+            } else {
+                maddr.clone()
+            };
+            tracing::info!(target: "sparkles", "metrics at http://{bound}/$/metrics");
+            let service =
+                obs::metrics_router(st.clone()).into_make_service_with_connect_info::<auth::Peer>();
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(l, service).await {
+                    tracing::error!(target: "sparkles", "metrics listener failed: {e}");
+                }
+            });
+        }
+        #[cfg(unix)]
+        let unix = match &unix_socket {
+            Some(path) => Some(bind_unix(path)?),
+            None => None,
+        };
+        #[cfg(not(unix))]
+        if unix_socket.is_some() {
+            bail!("--unix-socket needs a Unix platform");
+        }
+        let scheme = if tls_cert.is_some() { "https" } else { "http" };
+        let addr = if let Some(listener) = &tcp {
+            // Recognise SERVICE calls to the actual socket address.
+            let bound = listener
+                .local_addr()
+                .context("reading the listener address")?;
+            let _ = st.listener.set(http::self_service::Listener {
+                scheme,
+                ip: bound.ip(),
+                port: bound.port(),
+            });
+            if port == 0 { bound.to_string() } else { addr }
+        } else {
+            addr
+        };
+        let listening = match &unix_socket {
+            Some(path) => format!("unix:{}", path.display()),
+            None => format!("{scheme}://{addr}/"),
+        };
+        tracing::info!(target: "sparkles",
+            "Sparkles {} listening on {listening} (UI at /ui/), opening {} datasets",
+            env!("CARGO_PKG_VERSION"),
+            pending.len()
+        );
+        for name in st.datasets().keys() {
+            tracing::info!(target: "sparkles",
+                "  dataset /{name}  →  /{name}/sparql  /{name}/update  /{name}/data"
+            );
+        }
+        // pin expiry, scheduled pins, and history that ages out of the window
+        if !st.read_only {
+            http::history::spawn_tick(st.clone(), Duration::from_secs(60));
+        }
+        // expiry of the scratch branches that MCP agents leave behind, under the
+        // flag and each dataset's own `memory.scratchBranches.ttl`
+        #[cfg(feature = "mcp")]
+        mcp::branches::spawn_server_expiry(&st);
+        // the SIGHUP listeners register one after another without an await
+        // between them, the settings and models first, so that a reload sent
+        // once the process catches the signal reaches all of them
+        #[cfg(unix)]
+        settings::spawn_reload_on_sighup(st.clone(), models);
+        auth::spawn_reload_on_sighup(&st);
+        #[cfg(unix)]
+        {
+            let st_rep = st.clone();
+            if let Ok(mut hup) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            {
+                tokio::spawn(async move {
+                    while hup.recv().await.is_some() {
+                        st_rep.replication.reload_on_sighup(&st_rep).await;
+                    }
+                });
+            }
+        }
+        st.replication.start_background(st.clone());
+        if let Some(rl) = &st.rate_limit {
+            ratelimit::spawn_sweeper(rl.clone(), Duration::from_secs(60));
+            #[cfg(unix)]
+            if limit_sources.file.is_some() {
+                ratelimit::spawn_reload_on_sighup(rl.clone(), limit_sources);
+            }
+        }
+        // after every SIGHUP listener above, since a SIGHUP that nothing
+        // listens for would end the process
+        if watch_config {
+            config_watch::start(watched)?;
+        }
+        // the listener is bound: open the datasets, then finish startup and
+        // become ready (spec C01 §4.1)
+        let notify = fatal_notify.clone();
+        let opening = startup::spawn(st.clone(), pending, open_options, after_open, move |e| {
+            tracing::error!(target: "sparkles", "startup failed, stopping: {e:#}");
+            *fatal.lock() = Some(e);
+            notify.notify_one();
+        });
+        let stop_opening = opening.stop_flag();
+        if prewarm {
+            *prewarm_slot.lock() = prewarm::start(st.clone(), prewarm_interval);
+        }
+        *startup_slot.lock() = Some(opening);
+        let st2 = st.clone();
+        let app = http::router(st.clone());
+        let (draining_tx, draining) = tokio::sync::oneshot::channel();
+        let shutdown = async move {
+            tokio::select! {
+                _ = shutdown_signal() => {}
+                _ = fatal_notify.notified() => {}
+            }
+            // before the requests drain: startup opens no more datasets
+            startup::begin_shutdown(&st2, &stop_opening);
+            // open MCP streams would hold the shutdown up
+            #[cfg(feature = "mcp")]
+            if let Some(m) = mcp::http::conf(&st2) {
+                m.shutdown.cancel();
+            }
+            tracing::info!(target: "sparkles", "shutting down: finishing requests in flight (up to {grace:?})");
+            let _ = draining_tx.send(());
+        };
+        // over TLS the connection's handshakes run beside the accept loop, and
+        // requests say they came over https
+        #[cfg(feature = "tls")]
+        let (tls, tcp) = match (certs, tcp) {
+            (Some(c), Some(l)) => {
+                tls::spawn_reload(c.clone());
+                (
+                    Some(tls::TlsListener::new(
+                        l,
+                        tls::server_config_with_client_ca(c, tls_client_ca.as_deref())?,
+                    )?),
+                    None,
+                )
+            }
+            (_, l) => (None, l),
+        };
+        #[cfg(feature = "tls")]
+        if let Some(l) = tls {
+            let app = app.layer(axum::middleware::map_request(tls::mark_https));
+            let service = app.into_make_service_with_connect_info::<auth::Peer>();
+            use std::future::IntoFuture;
+            let serve = axum::serve(l, service).with_graceful_shutdown(shutdown);
+            let drained = shutdown::drain(serve.into_future(), draining, grace).await?;
+            if drained == shutdown::Drained::GraceElapsed {
+                tracing::warn!(target: "sparkles",
+                    "shutdown grace of {grace:?} elapsed: cancelling the requests still in flight"
+                );
+            }
+            return anyhow::Ok(());
+        }
+        // the peer address feeds trusted-proxy checks
+        let service = app.into_make_service_with_connect_info::<auth::Peer>();
+        use std::future::IntoFuture;
+        #[cfg(unix)]
+        let drained = match (unix, tcp) {
+            (Some(l), _) => {
+                let serve = axum::serve(l, service).with_graceful_shutdown(shutdown);
+                shutdown::drain(serve.into_future(), draining, grace).await?
+            }
+            (None, Some(l)) => {
+                let serve = axum::serve(l, service).with_graceful_shutdown(shutdown);
+                shutdown::drain(serve.into_future(), draining, grace).await?
+            }
+            (None, None) => shutdown::Drained::Finished,
+        };
+        #[cfg(not(unix))]
+        let drained = match tcp {
+            Some(l) => {
+                let serve = axum::serve(l, service).with_graceful_shutdown(shutdown);
+                shutdown::drain(serve.into_future(), draining, grace).await?
+            }
+            None => shutdown::Drained::Finished,
+        };
+        if drained == shutdown::Drained::GraceElapsed {
+            tracing::warn!(target: "sparkles",
+                "shutdown grace of {grace:?} elapsed: cancelling the requests still in flight"
+            );
+        }
+        anyhow::Ok(())
+    };
+    let served = rt.block_on(async move {
+        tokio::spawn(serve)
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("the server task failed: {e}")))
+    });
+    // cancels what still runs (dropping a request's future sets its cancel flag)
+    // and waits a little for it to stop; a write stops before its commit or
+    // finishes it
+    rt.shutdown_timeout(shutdown::CANCEL_WAIT);
+    // a shutdown while datasets open waits for those opening now, and leaves
+    // the rest registered for the next start
+    if let Some(s) = startup_after.lock().take() {
+        s.stop_and_join();
+    }
+    auth::flush(&st_after);
+    if prewarm {
+        // the worker holds the server's state: it ends before the last recording
+        if let Some(w) = prewarm_after.lock().take() {
+            w.stop_and_join();
+        }
+        prewarm::record_all(&st_after);
+    }
+    // flush spans and metrics of the last requests (bounded)
+    otel_guard.shutdown();
+    match fatal_after.lock().take() {
+        Some(e) => Err(e),
+        None => served,
+    }
+}
+
+/// The disk all queries' spill files may reserve when `--spill-max-mb` is not given: a
+/// quarter of the free space where the spill directory goes, at most 64 GiB, or 16 GiB
+/// when that cannot be measured. The directory may not exist yet, so the nearest
+/// existing directory above it is measured, a relative path counting from the working
+/// directory.
+fn default_spill_capacity(dir: &std::path::Path) -> u64 {
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let measured = dir.ancestors().find(|d| d.is_dir()).unwrap_or(&dir);
+    sparkles::disk::free_bytes(measured).map_or(16 << 30, |free| (free / 4).min(64 << 30))
+}
+
+/// Open the spill directory for `serve --spill on`, removing what dead processes left in
+/// it. A directory that cannot be used is an error, as is one on a file system that keeps
+/// its files in memory, where spilled state would take the memory that spill is meant to
+/// save. The caller fails the start when spill was asked for explicitly and runs without
+/// spill otherwise. A directory on a network file system is used with a warning, since
+/// its locks may not reach other machines.
+fn open_spill(
+    dir: &std::path::Path,
+    max_mb: Option<u64>,
+    query_mb: u64,
+    min_free_mb: u64,
+    encrypted: bool,
+) -> anyhow::Result<Arc<sparkles::spill::Spill>> {
+    let mib = |flag: &str, mb: u64| {
+        mb.checked_mul(1 << 20)
+            .ok_or_else(|| anyhow::anyhow!("--{flag} {mb} is too large"))
+    };
+    let max_bytes = match max_mb {
+        Some(0) => bail!("--spill-max-mb must be positive; use --spill off to turn spill off"),
+        Some(mb) => mib("spill-max-mb", mb)?,
+        None => default_spill_capacity(dir),
+    };
+    let options = sparkles::spill::SpillOptions {
+        dir: dir.to_path_buf(),
+        max_bytes,
+        query_bytes: if query_mb == 0 {
+            max_bytes
+        } else {
+            mib("query-spill-mb", query_mb)?
+        },
+        min_free_bytes: mib("min-free-disk-mb", min_free_mb)?,
+        encrypted,
+    };
+    let spill =
+        sparkles::spill::Spill::open(&options).map_err(|e| anyhow::anyhow!("--spill: {e}"))?;
+    match sparkles::disk::special_file_system(spill.dir()) {
+        Ok(Some(fs)) if sparkles::disk::in_memory_file_system(fs) => bail!(
+            "--spill: the spill directory {} is on {fs}, which keeps its files in \
+             memory; give --spill-dir a directory on a disk",
+            dir.display()
+        ),
+        Ok(Some(fs)) => tracing::warn!(target: "sparkles",
+            "the spill directory {} is on {fs}; spill files belong on a local disk",
+            dir.display()
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(target: "sparkles",
+            "could not tell the file system of the spill directory {}: {e}",
+            dir.display()
+        ),
+    }
+    tracing::info!(target: "sparkles",
+        "spill directory {}, {} MiB for all queries{}",
+        spill.dir().display(),
+        max_bytes >> 20,
+        if encrypted { ", encrypted" } else { "" }
+    );
+    Ok(spill)
+}
+
+/// `serve --validate NAME[=CONFIG]`
+#[cfg(any(feature = "shacl", feature = "shex"))]
+fn validate_at_startup(st: &state::AppState, spec: &str) -> Result<()> {
+    let line = write_validation::validate_at_startup(st, spec)?;
+    tracing::info!(target: "sparkles", "{line}");
+    Ok(())
+}
+
+#[cfg(not(any(feature = "shacl", feature = "shex")))]
+fn validate_at_startup(_: &state::AppState, _: &str) -> Result<()> {
+    bail!("built without write-time validation (cargo features \"shacl\" and \"shex\")")
+}
+
+/// `serve --text NAME[=CONFIG]`
+#[cfg(feature = "text")]
+fn enable_text_for(st: &state::AppState, spec: &str) -> Result<()> {
+    let (name, cfg) = match spec.split_once('=') {
+        Some((n, path)) => (
+            n,
+            serde_json::from_slice(
+                &std::fs::read(path).with_context(|| format!("reading {path}"))?,
+            )
+            .with_context(|| format!("{path}: invalid full-text configuration"))?,
+        ),
+        None => (spec, sparkles::text::TextConfig::default()),
+    };
+    let ds = st
+        .get(name.trim_start_matches('/'))
+        .with_context(|| format!("--text: no dataset {name}"))?;
+    let s = ds.store.enable_text(cfg)?;
+    tracing::info!(target: "sparkles", "full-text search on /{name}: {} documents", s.docs);
+    Ok(())
+}
+
+#[cfg(not(feature = "text"))]
+fn enable_text_for(_: &state::AppState, _: &str) -> Result<()> {
+    bail!("built without full-text search (cargo feature \"text\")")
+}
+
+/// `serve --unix-socket`: remove a stale socket, bind, and allow owner and group
+/// (mode 0660).
+#[cfg(unix)]
+fn bind_unix(path: &std::path::Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if !m.file_type().is_socket() {
+            bail!("{} exists and is not a socket", path.display());
+        }
+        std::fs::remove_file(path)?;
+    }
+    let l = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(l)
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Reject nonfinite, rounded-to-zero and unrepresentable server timer durations.
+fn parse_stream_timeout(text: &str) -> std::result::Result<Duration, String> {
+    let seconds: f64 = text
+        .parse()
+        .map_err(|_| "expected positive seconds".to_owned())?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err("expected finite positive seconds".into());
+    }
+    let duration = Duration::try_from_secs_f64(seconds).map_err(|e| e.to_string())?;
+    if duration.is_zero() || std::time::Instant::now().checked_add(duration).is_none() {
+        return Err("stream timeout is not representable".into());
+    }
+    Ok(duration)
+}
+
+#[cfg(test)]
+mod spill_options_tests {
+    use super::*;
+
+    /// A directory for the test's spill files on a file system that spill accepts: the
+    /// temporary directory, unless it is tmpfs or ramfs, and otherwise the crate's own
+    /// directory.
+    fn disk_tempdir() -> Option<tempfile::TempDir> {
+        let on_disk = |d: &std::path::Path| {
+            !sparkles::disk::special_file_system(d)
+                .ok()
+                .flatten()
+                .is_some_and(sparkles::disk::in_memory_file_system)
+        };
+        let base = [std::env::temp_dir(), env!("CARGO_MANIFEST_DIR").into()]
+            .into_iter()
+            .find(|d| on_disk(d))?;
+        Some(tempfile::tempdir_in(base).unwrap())
+    }
+
+    #[test]
+    fn a_relative_spill_dir_that_does_not_exist_measures_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let capacity =
+            |free: std::io::Result<u64>| free.map_or(16 << 30, |free| (free / 4).min(64 << 30));
+        let relative = std::path::Path::new("no-such-spill-dir/below");
+        assert!(!relative.exists());
+        // other tests write to the same file system meanwhile, so the free space can move
+        // between the two measurements by a little
+        let before = capacity(sparkles::disk::free_bytes(&cwd));
+        let got = default_spill_capacity(relative);
+        let after = capacity(sparkles::disk::free_bytes(&cwd));
+        let slack = 64 << 20;
+        assert!(
+            got + slack >= before.min(after) && got <= before.max(after) + slack,
+            "{got} is not near {before} or {after}"
+        );
+    }
+
+    #[test]
+    fn spill_that_cannot_be_used_fails_the_start() {
+        let Some(tmp) = disk_tempdir() else {
+            eprintln!("skipped: no temporary directory outside tmpfs or ramfs");
+            return;
+        };
+        let dir = tmp.path().join("spill");
+        let error = open_spill(&dir, Some(0), 0, 0, false).unwrap_err();
+        assert!(error.to_string().contains("--spill-max-mb"), "{error}");
+        let error = open_spill(&dir, Some(u64::MAX >> 4), 0, 0, false).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+        // A path below a file.
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(open_spill(&file.join("spill"), Some(64), 0, 0, false).is_err());
+        let spill = open_spill(&dir, None, 0, 0, false).unwrap();
+        assert!(spill.capacity() > 0);
+        drop(spill);
+        // A file system that keeps its files in memory.
+        let shm = std::path::Path::new("/dev/shm");
+        if sparkles::disk::special_file_system(shm).ok().flatten() == Some("tmpfs") {
+            let tmp = tempfile::tempdir_in(shm).unwrap();
+            let error = open_spill(&tmp.path().join("spill"), Some(64), 0, 0, false).unwrap_err();
+            assert!(error.to_string().contains("tmpfs"), "{error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod stream_timeout_config_tests {
+    use super::*;
+    use crate::{Cli, Cmd};
+    use clap::Parser;
+
+    #[test]
+    fn stream_timeout_cli_and_env_precedence() {
+        const CHILD: &str = "SPARKLES_ITEM7_CONFIG_TEST_CASE";
+        if let Ok(case) = std::env::var(CHILD) {
+            std::thread::Builder::new()
+                .stack_size(crate::THREAD_STACK)
+                .spawn(move || {
+                    let mut args = vec!["sparkles", "serve"];
+                    if case == "cli" {
+                        args.extend([
+                            "--stream-idle-timeout",
+                            "0.5",
+                            "--stream-transfer-timeout",
+                            "2",
+                        ]);
+                    }
+                    let parsed = Cli::try_parse_from(args);
+                    if case == "invalid" {
+                        assert!(parsed.is_err());
+                        return;
+                    }
+                    let Cmd::Serve(serve_args) = parsed.unwrap().cmd else {
+                        unreachable!()
+                    };
+                    let stream_idle_timeout = serve_args.stream_idle_timeout;
+                    let stream_transfer_timeout = serve_args.stream_transfer_timeout;
+                    match case.as_str() {
+                        "default" => {
+                            assert_eq!(stream_idle_timeout, Duration::from_secs(60));
+                            assert!(stream_transfer_timeout.is_none());
+                        }
+                        "env" => {
+                            assert_eq!(stream_idle_timeout, Duration::from_secs(3));
+                            assert_eq!(stream_transfer_timeout, Some(Duration::from_secs(4)));
+                        }
+                        "cli" => {
+                            assert_eq!(stream_idle_timeout, Duration::from_millis(500));
+                            assert_eq!(stream_transfer_timeout, Some(Duration::from_secs(2)));
+                        }
+                        _ => unreachable!(),
+                    }
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            return;
+        }
+        for case in ["default", "env", "cli", "invalid"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "cli::commands::serve::stream_timeout_config_tests::stream_timeout_cli_and_env_precedence",
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .env_remove("SPARKLES_STREAM_IDLE_TIMEOUT")
+                .env_remove("SPARKLES_STREAM_TRANSFER_TIMEOUT");
+            if case == "env" {
+                command
+                    .env("SPARKLES_STREAM_IDLE_TIMEOUT", "3")
+                    .env("SPARKLES_STREAM_TRANSFER_TIMEOUT", "4");
+            }
+            if case == "cli" || case == "invalid" {
+                command.env("SPARKLES_STREAM_IDLE_TIMEOUT", "NaN");
+            }
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{case}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn stream_timeout_values_are_checked() {
+        for value in ["0", "-1", "NaN", "inf", "1e999", "1e100", "1e-100", "bad"] {
+            assert!(parse_stream_timeout(value).is_err(), "{value}");
+        }
+        assert_eq!(parse_stream_timeout("60").unwrap(), Duration::from_secs(60));
+        assert_eq!(
+            parse_stream_timeout("0.25").unwrap(),
+            Duration::from_millis(250)
+        );
+    }
+}

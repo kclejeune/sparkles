@@ -1,0 +1,203 @@
+//! `sparkles load`: bulk load RDF files and CSV/TSV tables into a database.
+
+use super::csv as csv_cmd;
+#[cfg(not(feature = "auth"))]
+use crate::cli::common::no_remote;
+use crate::cli::common::{open_for_write, remote_dataset, report_index_overrides, validation_note};
+#[cfg(feature = "auth")]
+use crate::remote;
+use crate::tools;
+use anyhow::{Result, bail};
+use sparkles::io::Source;
+use sparkles::store::StoreOptions;
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(clap::Args)]
+pub struct LoadArgs {
+    #[arg(long, required_unless_present = "server")]
+    pub loc: Option<PathBuf>,
+    /// Load triples into this named graph
+    #[arg(long)]
+    pub graph: Option<String>,
+    pub files: Vec<PathBuf>,
+    #[command(flatten)]
+    pub csv: csv_cmd::CsvArgs,
+    /// Compression of the files: auto (magic bytes, then the extension), none, gzip,
+    /// xz, bzip2, zstd, brotli or lz4
+    #[arg(long, default_value = "auto")]
+    pub compression: String,
+    /// Input parsing: auto preserves parallel file parsing and streams large
+    /// compressed documents; streaming uses a reader; buffered holds the whole
+    /// decompressed document in memory
+    #[arg(long, default_value = "auto", value_name = "auto|streaming|buffered")]
+    pub parse_mode: sparkles::io::ParseMode,
+    /// Per-source auto buffering cutoff in decompressed bytes (Turtle/TriG:
+    /// 134217728; other structured formats: 8388608); zero skips probing
+    #[arg(long, value_name = "BYTES")]
+    pub auto_buffer_bytes: Option<usize>,
+    /// JSON-LD inputs obey the streaming profile's context/type key ordering
+    #[arg(long)]
+    pub jsonld_streaming: bool,
+    /// Skip the validation of IRIs and language tags, for data whose IRIs are not all
+    /// valid (DBpedia's, for one); syntax errors still fail the load
+    #[arg(long)]
+    pub lenient: bool,
+    /// Warn about suspicious IRIs and language tags before loading (scheme rules,
+    /// percent-encoding, extlang, …), at the cost of a second parse of the files
+    #[arg(long)]
+    pub check: bool,
+    /// With --check: load nothing when any IRI or language tag has a warning
+    #[arg(long, requires = "check")]
+    pub strict: bool,
+    /// A message recorded with the commit (shown by `log` and in /$/commits)
+    #[arg(long)]
+    pub message: Option<String>,
+    /// A server to send this to instead of a local database (with --dataset)
+    #[arg(long, env = "SPARKLES_SERVER")]
+    pub server: Option<String>,
+    /// The dataset on --server
+    #[arg(long)]
+    pub dataset: Option<String>,
+    /// Allow plain http to a --server other than localhost
+    #[arg(long)]
+    pub insecure_http: bool,
+}
+
+pub fn run(
+    args: LoadArgs,
+    opts: StoreOptions,
+    no_validate: bool,
+    vocab_codec: Option<sparkles::builder::VocabCodec>,
+    no_patterns: bool,
+) -> Result<()> {
+    let LoadArgs {
+        loc,
+        graph,
+        files,
+        csv,
+        compression,
+        parse_mode,
+        auto_buffer_bytes,
+        jsonld_streaming,
+        lenient,
+        check,
+        strict,
+        message,
+        server,
+        dataset,
+        insecure_http,
+    } = args;
+    let message = message
+        .as_deref()
+        .map(sparkles::annotations::validate_user_message)
+        .transpose()?
+        .flatten();
+    // a template with --lookup reads the database's head before the load
+    let early = match (&loc, csv.lookup) {
+        (Some(loc), true) => Some(open_for_write(loc, opts.clone(), no_validate)?),
+        _ => None,
+    };
+    let lookup = early.as_ref().map(|db| {
+        let snapshot = db.snapshot();
+        sparkles::tabular::template::Lookup {
+            prefixes: db.prefixes().into_iter().collect(),
+            commit: db.head_commit().seq,
+            snapshot,
+            graphs: None,
+        }
+    });
+    // tables become temporary N-Triples files, kept until the load is done, and
+    // a mapping's quads go into --graph when it is given
+    let mut csv = csv;
+    csv.graph = graph.clone();
+    let prepared = csv_cmd::prepare(&files, &csv, lookup)?;
+    let files = &prepared.files;
+    // the term checks read the files once before anything is written
+    if check {
+        let explicit = match compression.as_str() {
+            "auto" => None,
+            c => Some(sparkles::codec::Codec::parse(c)?),
+        };
+        tools::convert::precheck(files, explicit, lenient, strict)?;
+    }
+    let Some(loc) = loc else {
+        if parse_mode != sparkles::io::ParseMode::Auto
+            || auto_buffer_bytes.is_some()
+            || jsonld_streaming
+        {
+            bail!(
+                "--parse-mode, --auto-buffer-bytes and --jsonld-streaming apply to a local database (--loc) only"
+            );
+        }
+        if lenient {
+            bail!("--lenient applies to a local database (--loc) only");
+        }
+        let ds = remote_dataset(server.as_deref(), dataset.as_deref())?;
+        #[cfg(feature = "auth")]
+        return remote::client::load(
+            server.as_deref(),
+            insecure_http,
+            &ds,
+            graph.as_deref(),
+            files,
+            message.as_deref(),
+        );
+        #[cfg(not(feature = "auth"))]
+        return no_remote(&ds, insecure_http);
+    };
+    if files.is_empty() {
+        bail!("no files given");
+    }
+    let store = match early {
+        Some(db) => db,
+        None => open_for_write(&loc, opts, no_validate)?,
+    };
+    report_index_overrides(&store, vocab_codec, no_patterns);
+    let g = graph.map(oxrdf::NamedNode::new).transpose()?;
+    let explicit = match compression.as_str() {
+        "auto" => None,
+        c => Some(sparkles::codec::Codec::parse(c)?),
+    };
+    let sources = files
+        .iter()
+        .zip(&prepared.names)
+        .zip(&prepared.converted)
+        .map(|((f, name), &converted)| -> Result<Source> {
+            let mut s = Source::from_path(f, g.clone())?;
+            s.name = name.clone();
+            // a converted table is plain N-Triples
+            s.compression = if converted { None } else { explicit };
+            s.lenient = lenient;
+            s.parse_mode = parse_mode;
+            s.auto_buffer_bytes = auto_buffer_bytes;
+            if jsonld_streaming
+                && let sparkles::io::RdfSyntax::Rdf(oxrdfio::RdfFormat::JsonLd { profile }) =
+                    &mut s.format
+            {
+                *profile |= oxrdfio::JsonLdProfile::Streaming;
+            }
+            // fail before loading anything
+            s.codec()?;
+            Ok(s)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let t = Instant::now();
+    let before = store.snapshot().len();
+    let wopts = sparkles::guard::WriteOptions {
+        message,
+        ..Default::default()
+    };
+    let r = store.load_with(&sources, sparkles::commit::CommitKind::Load, &wopts)?;
+    let after = store.snapshot().len();
+    let secs = t.elapsed().as_secs_f64();
+    eprintln!(
+        "loaded {} quads in {:.2}s ({:.0} quads/s); database now has {after} quads; commit {}{}",
+        after - before,
+        secs,
+        (after - before) as f64 / secs.max(1e-9),
+        r.commit.seq,
+        validation_note(r.validation.as_deref())
+    );
+    Ok(())
+}

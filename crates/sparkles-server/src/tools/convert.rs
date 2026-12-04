@@ -4,7 +4,7 @@
 //! Jena's syntaxes that oxrdfio does not read (TriX, RDF Thrift, RDF Protobuf and
 //! RDF/JSON) are read into N-Quads on a second thread as the input streams in, and
 //! written by [`crate::http::jena_formats::RdfWriter`]. CSV and TSV tables go through
-//! the mapping of `sparkles load` ([`crate::csv_cmd::Tables`]).
+//! the mapping of `sparkles load` ([`crate::cli::commands::csv::Tables`]).
 //!
 //! Inputs are files, directories (with `--recursive`) or standard input. Their syntax is
 //! `--syntax`, else the file extension, else what [`super::sniff`] makes of the first
@@ -14,7 +14,7 @@
 use super::out_file::OutFile;
 use super::sniff::{self, Kind, Sniffed};
 use super::terms::TermChecker;
-use crate::csv_cmd::{CsvArgs, Tables};
+use crate::cli::commands::csv::{CsvArgs, Tables};
 use crate::http::jena_formats::{JenaFormat, RdfWriter};
 use anyhow::{Context, Result, bail};
 use oxrdf::{GraphName, Quad};
