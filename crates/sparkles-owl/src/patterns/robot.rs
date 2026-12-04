@@ -941,14 +941,13 @@ pub(crate) fn evaluate_robot(
                                     &mut row_has_error,
                                 ) {
                                     CellStep::Ok(ce) => {
-                                        let ax = named_class_assertion(ce, &subject_iri);
                                         if !push_subject_axiom(
                                             &mut row_axioms,
                                             subj_len,
                                             emitter,
                                             row.line,
                                             col_str,
-                                            ax,
+                                            || named_class_assertion(ce, &subject_iri),
                                         ) {
                                             return Ok(());
                                         }
@@ -976,33 +975,32 @@ pub(crate) fn evaluate_robot(
                                 CellStep::Budget => return Ok(()),
                                 CellStep::Invalid => continue,
                             };
-                            let ax = match &col.kind {
-                                DirectiveKind::SubClassOf(_) => {
-                                    Axiom::sub_class_of(Class(subject_iri.clone()), ce)
-                                }
-                                DirectiveKind::DisjointClasses(_) => Axiom::disjoint_classes([
-                                    ClassExpression::Class(Class(subject_iri.clone())),
-                                    ce,
-                                ]),
-                                DirectiveKind::ClassTemplate(_) => {
-                                    if entity_kind == EntityKind::NamedIndividual {
-                                        named_class_assertion(ce, &subject_iri)
-                                    } else {
-                                        Axiom::sub_class_of(Class(subject_iri.clone()), ce)
-                                    }
-                                }
-                                DirectiveKind::IndividualType(_) => {
-                                    named_class_assertion(ce, &subject_iri)
-                                }
-                                _ => unreachable!(),
-                            };
                             if !push_subject_axiom(
                                 &mut row_axioms,
                                 subj_len,
                                 emitter,
                                 row.line,
                                 col_str,
-                                ax,
+                                || match &col.kind {
+                                    DirectiveKind::SubClassOf(_) => {
+                                        Axiom::sub_class_of(Class(subject_iri.clone()), ce)
+                                    }
+                                    DirectiveKind::DisjointClasses(_) => Axiom::disjoint_classes([
+                                        ClassExpression::Class(Class(subject_iri.clone())),
+                                        ce,
+                                    ]),
+                                    DirectiveKind::ClassTemplate(_) => {
+                                        if entity_kind == EntityKind::NamedIndividual {
+                                            named_class_assertion(ce, &subject_iri)
+                                        } else {
+                                            Axiom::sub_class_of(Class(subject_iri.clone()), ce)
+                                        }
+                                    }
+                                    DirectiveKind::IndividualType(_) => {
+                                        named_class_assertion(ce, &subject_iri)
+                                    }
+                                    _ => unreachable!(),
+                                },
                             ) {
                                 return Ok(());
                             }
@@ -1033,14 +1031,13 @@ pub(crate) fn evaluate_robot(
                                 CellStep::Budget => return Ok(()),
                                 CellStep::Invalid => continue,
                             };
-                            let ax = sub_property_axiom(entity_kind, &subject_iri, sup_iri);
                             if !push_subject_axiom(
                                 &mut row_axioms,
                                 subj_len,
                                 emitter,
                                 row.line,
                                 col_str,
-                                ax,
+                                || sub_property_axiom(entity_kind, &subject_iri, sup_iri),
                             ) {
                                 return Ok(());
                             }
@@ -1158,20 +1155,23 @@ pub(crate) fn evaluate_robot(
                                         CellStep::Budget => return Ok(()),
                                         CellStep::Invalid => continue,
                                     };
-                                    let ax = Axiom::new(AxiomKind::ObjectPropertyAssertion(
-                                        ObjectPropertyExpression::Property(ObjectProperty(
-                                            prop_iri,
-                                        )),
-                                        Individual::Named(NamedIndividual(subject_iri.clone())),
-                                        Individual::Named(NamedIndividual(obj_iri)),
-                                    ));
                                     if !push_subject_axiom(
                                         &mut row_axioms,
                                         subj_len,
                                         emitter,
                                         row.line,
                                         col_str,
-                                        ax,
+                                        || {
+                                            Axiom::new(AxiomKind::ObjectPropertyAssertion(
+                                                ObjectPropertyExpression::Property(ObjectProperty(
+                                                    prop_iri,
+                                                )),
+                                                Individual::Named(NamedIndividual(
+                                                    subject_iri.clone(),
+                                                )),
+                                                Individual::Named(NamedIndividual(obj_iri)),
+                                            ))
+                                        },
                                     ) {
                                         return Ok(());
                                     }
@@ -1204,18 +1204,19 @@ pub(crate) fn evaluate_robot(
                                 CellStep::Budget => return Ok(()),
                                 CellStep::Invalid => continue,
                             };
-                            let ax = Axiom::new(AxiomKind::AnnotationAssertion(
-                                AnnotationProperty(prop_iri),
-                                AnnotationSubject::Iri(subject_iri.clone()),
-                                ann_val,
-                            ));
                             if !push_subject_axiom(
                                 &mut row_axioms,
                                 subj_len,
                                 emitter,
                                 row.line,
                                 col_str,
-                                ax,
+                                || {
+                                    Axiom::new(AxiomKind::AnnotationAssertion(
+                                        AnnotationProperty(prop_iri),
+                                        AnnotationSubject::Iri(subject_iri.clone()),
+                                        ann_val,
+                                    ))
+                                },
                             ) {
                                 return Ok(());
                             }
@@ -1431,12 +1432,12 @@ fn push_subject_axiom<'a>(
     emitter: &mut Emitter,
     row: usize,
     col_str: &'a str,
-    axiom: Axiom,
+    build: impl FnOnce() -> Axiom,
 ) -> bool {
     if !emitter.charge_expanded_bytes(subj_len, row, Some(col_str)) {
         return false;
     }
-    row_axioms.push((axiom, Some(col_str)));
+    row_axioms.push((build(), Some(col_str)));
     true
 }
 
