@@ -10528,7 +10528,7 @@ struct ActiveCardState {
     has_min: bool,
     has_compact_min: bool,
     forced_self: Option<super::dl_card::ForcedSelf>,
-    distinct_cliques: Vec<Vec<super::dl_card::DistinctItem>>,
+    witness_graph: super::dl_card::WitnessGraph,
 }
 
 #[allow(clippy::ptr_arg)]
@@ -10536,6 +10536,61 @@ fn card_cons_bytes(cons: &Vec<super::dl_card::CardConstraint>) -> usize {
     cons.capacity()
         .saturating_mul(std::mem::size_of::<super::dl_card::CardConstraint>())
         .saturating_add(cons.iter().map(|c| c.filler.bytes()).sum::<usize>())
+}
+
+fn active_card_state_bytes(st: &ActiveCardState) -> usize {
+    use super::dl_card::hash_table_bytes;
+    let self_b = st.forced_self.as_ref().map_or(0, |fs| {
+        fs.roles
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Role>())
+            .saturating_add(fs.filler.bytes())
+    });
+    let wg_b = st
+        .witness_graph
+        .witnesses
+        .capacity()
+        .saturating_mul(std::mem::size_of::<(Role, super::dl_card::FillerExpr)>())
+        .saturating_add(
+            st.witness_graph
+                .witnesses
+                .iter()
+                .map(|(_, f)| f.bytes())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            st.witness_graph
+                .edges
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+        );
+    card_cons_bytes(&st.cons)
+        .saturating_add(hash_table_bytes(
+            st.roles.capacity().max(st.roles.len()),
+            std::mem::size_of::<Role>(),
+        ))
+        .saturating_add(self_b)
+        .saturating_add(wg_b)
+}
+
+#[inline]
+fn guard_admit_vec_push<T, S: Sink>(v: &Vec<T>, guard: &mut Guard<'_, S>) -> bool {
+    if v.len() < v.capacity() {
+        return true;
+    }
+    let s = std::mem::size_of::<T>();
+    let min_cap = if s == 1 {
+        8
+    } else if s <= 1024 {
+        4
+    } else {
+        1
+    };
+    let next_cap = v.capacity().saturating_mul(2).max(min_cap);
+    let Some(need) = next_cap.checked_mul(s) else {
+        return false;
+    };
+    guard.admit_add(need)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10652,9 +10707,9 @@ fn compute_reachable_roles<S: Sink>(
 }
 
 /// Collects all active unit cardinality constraints, Boolean universals, ordinary/rooted
-/// existentials (preserving proven pairwise distinctness via intra-bucket cliques and
-/// cross-bucket Hall cliques), and known self-neighbors from `st`, admitting transient
-/// buffers BEFORE allocation through `guard`.
+/// existentials (preserving the full pairwise-distinctness `WitnessGraph`), and known
+/// self-neighbors from `st`, admitting transient buffers BEFORE allocation through `guard`
+/// and releasing temporary staging after dropping it.
 fn collect_active_card_state<S: Sink>(
     ix: &Index,
     card: &super::dl_card::CardIx,
@@ -10663,16 +10718,19 @@ fn collect_active_card_state<S: Sink>(
     guard: &mut Guard<'_, S>,
 ) -> Option<ActiveCardState> {
     use super::dl_card::{
-        CardConstraint, CardKind, DistinctItem, FillerExpr, ForcedSelf, hash_table_bytes,
+        CardConstraint, CardKind, FillerExpr, ForcedSelf, WitnessGraph, hash_table_bytes,
     };
 
     struct SingleWitness {
         role: Role,
+        parts: Vec<FillerExpr>,
         filler: FillerExpr,
         tags: Vec<Ex>,
         const_id: Option<u32>,
     }
 
+    let state_mark = guard.bytes();
+    let dx = dix(ix);
     let mut active_cons: Vec<CardConstraint> = Vec::new();
     let mut active_roles: FxHashSet<Role> = FxHashSet::default();
     let mut has_max = false;
@@ -10683,6 +10741,11 @@ fn collect_active_card_state<S: Sink>(
 
     for (idx, &e) in st.subs.iter().enumerate() {
         if idx.is_multiple_of(64) && !meter.read_mut(1, guard) {
+            drop(singles);
+            drop(self_roles);
+            drop(active_roles);
+            drop(active_cons);
+            guard.release_to(state_mark);
             return None;
         }
         if !holder_constraints(
@@ -10695,6 +10758,11 @@ fn collect_active_card_state<S: Sink>(
             &mut has_compact_min,
             guard,
         ) {
+            drop(singles);
+            drop(self_roles);
+            drop(active_roles);
+            drop(active_cons);
+            guard.release_to(state_mark);
             return None;
         }
         match ix.head(e).node {
@@ -10702,7 +10770,25 @@ fn collect_active_card_state<S: Sink>(
                 if !card.universals.contains_key(&e) && card.tracked_roles.contains(&r) =>
             {
                 if g == BOTTOM {
-                    if !guard.admit_add(std::mem::size_of::<CardConstraint>()) {
+                    if !guard_admit_vec_push(&active_cons, guard) {
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
+                    if !active_roles.contains(&r)
+                        && !guard.admit_add(hash_table_bytes(
+                            active_roles.len().saturating_add(1),
+                            std::mem::size_of::<Role>(),
+                        ))
+                    {
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
                         return None;
                     }
                     has_max = true;
@@ -10714,12 +10800,23 @@ fn collect_active_card_state<S: Sink>(
                         n: 0,
                     });
                 } else if let Some(&aid) = card.ex_to_atom.get(&g) {
-                    let filler = FillerExpr::not(FillerExpr::Atom(aid));
-                    if !guard.admit_add(
-                        std::mem::size_of::<CardConstraint>().saturating_add(filler.bytes()),
-                    ) {
+                    let filler_bytes = std::mem::size_of::<FillerExpr>();
+                    if !guard_admit_vec_push(&active_cons, guard)
+                        || !guard.admit_add(filler_bytes)
+                        || (!active_roles.contains(&r)
+                            && !guard.admit_add(hash_table_bytes(
+                                active_roles.len().saturating_add(1),
+                                std::mem::size_of::<Role>(),
+                            )))
+                    {
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
                         return None;
                     }
+                    let filler = FillerExpr::not(FillerExpr::Atom(aid));
                     has_max = true;
                     active_roles.insert(r);
                     active_cons.push(CardConstraint {
@@ -10731,40 +10828,140 @@ fn collect_active_card_state<S: Sink>(
                 }
             }
             Node::Exist(r, f) if card.tracked_roles.contains(&r) => {
-                let filler = if f == TOP {
-                    FillerExpr::Top
-                } else if let Some(&aid) = card.ex_to_atom.get(&f) {
-                    FillerExpr::Atom(aid)
-                } else if let Some(expr) = card.exist_filler.get(&f) {
-                    expr.clone()
-                } else {
-                    FillerExpr::Top
-                };
-                let need = std::mem::size_of::<SingleWitness>()
-                    .saturating_add(filler.bytes())
-                    .saturating_add(std::mem::size_of::<Ex>());
-                if !guard.admit_add(need) {
+                // `dx.consts` stores `(const_id, nom_ex)` pairs.
+                let nom_cid = dx
+                    .consts
+                    .iter()
+                    .find_map(|&(cid, ex)| (ex == f).then_some(cid));
+                let mut parts: Vec<FillerExpr> = Vec::new();
+                if f != TOP {
+                    if let Some(&aid) = card.ex_to_atom.get(&f) {
+                        if !guard_admit_vec_push(&parts, guard) {
+                            drop(parts);
+                            drop(singles);
+                            drop(self_roles);
+                            drop(active_roles);
+                            drop(active_cons);
+                            guard.release_to(state_mark);
+                            return None;
+                        }
+                        parts.push(FillerExpr::Atom(aid));
+                    }
+                    if let Some(expr) = card.exist_filler.get(&f) {
+                        if !guard_admit_vec_push(&parts, guard) || !guard.admit_add(expr.bytes()) {
+                            drop(parts);
+                            drop(singles);
+                            drop(self_roles);
+                            drop(active_roles);
+                            drop(active_cons);
+                            guard.release_to(state_mark);
+                            return None;
+                        }
+                        parts.push(expr.clone());
+                    }
+                    if let Some(disjs) = card.disjoint_with_atom.get(&f) {
+                        for &aid in disjs {
+                            if !guard_admit_vec_push(&parts, guard)
+                                || !guard.admit_add(std::mem::size_of::<FillerExpr>())
+                            {
+                                drop(parts);
+                                drop(singles);
+                                drop(self_roles);
+                                drop(active_roles);
+                                drop(active_cons);
+                                guard.release_to(state_mark);
+                                return None;
+                            }
+                            parts.push(FillerExpr::not(FillerExpr::Atom(aid)));
+                        }
+                    }
+                }
+                let mut tags: Vec<Ex> = Vec::new();
+                if f != TOP && f != BOTTOM {
+                    if !guard_admit_vec_push(&tags, guard) {
+                        drop(parts);
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
+                    tags.push(f);
+                }
+                if let Some(cid) = nom_cid
+                    && let Some(existing) = singles
+                        .iter_mut()
+                        .find(|sw| sw.role == r && sw.const_id == Some(cid))
+                {
+                    for p in parts {
+                        if !guard_admit_vec_push(&existing.parts, guard) {
+                            drop(tags);
+                            drop(singles);
+                            drop(self_roles);
+                            drop(active_roles);
+                            drop(active_cons);
+                            guard.release_to(state_mark);
+                            return None;
+                        }
+                        existing.parts.push(p);
+                    }
+                    for t in tags {
+                        if !existing.tags.contains(&t) {
+                            if !guard_admit_vec_push(&existing.tags, guard) {
+                                drop(singles);
+                                drop(self_roles);
+                                drop(active_roles);
+                                drop(active_cons);
+                                guard.release_to(state_mark);
+                                return None;
+                            }
+                            existing.tags.push(t);
+                        }
+                    }
+                    continue;
+                }
+                if !guard_admit_vec_push(&singles, guard) {
+                    drop(tags);
+                    drop(parts);
+                    drop(singles);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
                     return None;
                 }
-                let tags = if f != TOP && f != BOTTOM {
-                    vec![f]
-                } else {
-                    Vec::new()
-                };
                 singles.push(SingleWitness {
                     role: r,
-                    filler,
+                    parts,
+                    filler: FillerExpr::Top,
                     tags,
-                    const_id: None,
+                    const_id: nom_cid,
                 });
             }
             Node::SelfLoop(r) => {
                 if card.tracked_roles.contains(&r) {
+                    if !guard_admit_vec_push(&self_roles, guard) {
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
                     self_roles.push(r);
                 }
                 if let Some(inv_r) = ix.roles.inv(r)
                     && card.tracked_roles.contains(&inv_r)
                 {
+                    if !guard_admit_vec_push(&self_roles, guard) {
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
                     self_roles.push(inv_r);
                 }
             }
@@ -10774,59 +10971,200 @@ fn collect_active_card_state<S: Sink>(
 
     // Collect rooted local role edges `r(x, c)` and unit constant inequalities `c1 != c2`
     // from the context's clause store.
-    let dx = dix(ix);
     let mut unit_ne: FxHashSet<(u32, u32)> = FxHashSet::default();
     if dx.root.is_some()
         && let Some(d) = dl(st)
         && !d.store.by_xl.is_empty()
         && let Some(ts) = d.store.terms.as_deref()
-        && let Some(x_clauses) = ts.any.get(&super::dl_clause::RTerm::X)
     {
         use super::dl_clause::{RTerm, XLit};
         let inv = |s| dx.inv(ix, s);
         let mut seen_edges: FxHashSet<(Role, u32)> = FxHashSet::default();
-        for &ci in x_clauses {
-            if !meter.read_mut(1, guard) {
-                return None;
+        if let Some(x_clauses) = ts.any.get(&RTerm::X) {
+            for &ci in x_clauses {
+                if !meter.read_mut(1, guard) {
+                    drop(seen_edges);
+                    drop(unit_ne);
+                    drop(singles);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
+                    return None;
+                }
+                let s = &d.store.clauses[ci as usize];
+                if s.dead || !s.c.body().is_empty() || s.c.head().len() != 1 {
+                    continue;
+                }
+                let lit = s.c.head()[0];
+                if lit.kind() != XL {
+                    continue;
+                }
+                let view = guard.dl().lits.view(lit, inv);
+                let Some((role, RTerm::C(const_id))) = super::dl_root::count::local_edge(view, inv)
+                else {
+                    continue;
+                };
+                if !card.tracked_roles.contains(&role) || seen_edges.contains(&(role, const_id)) {
+                    continue;
+                }
+                let se_need = hash_table_bytes(
+                    seen_edges.len().saturating_add(1),
+                    std::mem::size_of::<(Role, u32)>(),
+                );
+                if !guard.admit_add(se_need) {
+                    drop(seen_edges);
+                    drop(unit_ne);
+                    drop(singles);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
+                    return None;
+                }
+                seen_edges.insert((role, const_id));
+
+                // Reuse an existing `(role, Some(const_id))` witness from `st.subs` instead of
+                // duplicating the same rooted successor.
+                if singles
+                    .iter()
+                    .any(|sw| sw.role == role && sw.const_id == Some(const_id))
+                {
+                    continue;
+                }
+                if !guard_admit_vec_push(&singles, guard) {
+                    drop(seen_edges);
+                    drop(unit_ne);
+                    drop(singles);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
+                    return None;
+                }
+                singles.push(SingleWitness {
+                    role,
+                    parts: Vec::new(),
+                    filler: FillerExpr::Top,
+                    tags: Vec::new(),
+                    const_id: Some(const_id),
+                });
             }
-            let s = &d.store.clauses[ci as usize];
-            if s.dead || !s.c.body().is_empty() || s.c.head().len() != 1 {
-                continue;
-            }
-            let lit = s.c.head()[0];
-            if lit.kind() != XL {
-                continue;
-            }
-            let view = guard.dl().lits.view(lit, inv);
-            let Some((role, RTerm::C(const_id))) = super::dl_root::count::local_edge(view, inv)
-            else {
+        }
+        drop(seen_edges);
+
+        // For every unique rooted constant present among `singles`, enrich all matching
+        // witnesses with nominal facts, `XLit::Atom(_, C(cid))` facts, and unit `XLit::Ne`
+        // inequalities (scanning each constant at most once).
+        let mut scanned_consts: FxHashSet<u32> = FxHashSet::default();
+        for wi in 0..singles.len() {
+            let Some(const_id) = singles[wi].const_id else {
                 continue;
             };
-            if !card.tracked_roles.contains(&role) || !seen_edges.insert((role, const_id)) {
+            if scanned_consts.contains(&const_id) {
                 continue;
             }
-            let mut parts: Vec<FillerExpr> = Vec::new();
-            let mut tags: Vec<Ex> = Vec::new();
+            let sc_need = hash_table_bytes(
+                scanned_consts.len().saturating_add(1),
+                std::mem::size_of::<u32>(),
+            );
+            if !guard.admit_add(sc_need) {
+                drop(scanned_consts);
+                drop(unit_ne);
+                drop(singles);
+                drop(self_roles);
+                drop(active_roles);
+                drop(active_cons);
+                guard.release_to(state_mark);
+                return None;
+            }
+            scanned_consts.insert(const_id);
+
+            let mut c_parts: Vec<FillerExpr> = Vec::new();
+            let mut c_tags: Vec<Ex> = Vec::new();
+            // `dx.consts` stores `(const_id, nom_ex)` pairs.
             if let Some(nom_ex) = dx
                 .consts
                 .iter()
-                .find_map(|&(ex, cid)| (cid == const_id).then_some(ex))
+                .find_map(|&(cid, ex)| (cid == const_id).then_some(ex))
             {
-                tags.push(nom_ex);
+                if !guard_admit_vec_push(&c_tags, guard) {
+                    drop(c_tags);
+                    drop(c_parts);
+                    drop(scanned_consts);
+                    drop(unit_ne);
+                    drop(singles);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
+                    return None;
+                }
+                c_tags.push(nom_ex);
                 if let Some(&aid) = card.ex_to_atom.get(&nom_ex) {
-                    parts.push(FillerExpr::Atom(aid));
+                    if !guard_admit_vec_push(&c_parts, guard) {
+                        drop(c_tags);
+                        drop(c_parts);
+                        drop(scanned_consts);
+                        drop(unit_ne);
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
+                    c_parts.push(FillerExpr::Atom(aid));
                 }
                 if let Some(expr) = card.exist_filler.get(&nom_ex) {
-                    parts.push(expr.clone());
+                    if !guard_admit_vec_push(&c_parts, guard) || !guard.admit_add(expr.bytes()) {
+                        drop(c_tags);
+                        drop(c_parts);
+                        drop(scanned_consts);
+                        drop(unit_ne);
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
+                    c_parts.push(expr.clone());
                 }
                 if let Some(disjs) = card.disjoint_with_atom.get(&nom_ex) {
                     for &aid in disjs {
-                        parts.push(FillerExpr::not(FillerExpr::Atom(aid)));
+                        if !guard_admit_vec_push(&c_parts, guard)
+                            || !guard.admit_add(std::mem::size_of::<FillerExpr>())
+                        {
+                            drop(c_tags);
+                            drop(c_parts);
+                            drop(scanned_consts);
+                            drop(unit_ne);
+                            drop(singles);
+                            drop(self_roles);
+                            drop(active_roles);
+                            drop(active_cons);
+                            guard.release_to(state_mark);
+                            return None;
+                        }
+                        c_parts.push(FillerExpr::not(FillerExpr::Atom(aid)));
                     }
                 }
             }
             if let Some(c_clauses) = ts.any.get(&RTerm::C(const_id)) {
-                for &cci in c_clauses {
+                for (cidx, &cci) in c_clauses.iter().enumerate() {
+                    if cidx.is_multiple_of(32) && !meter.read_mut(1, guard) {
+                        drop(c_tags);
+                        drop(c_parts);
+                        drop(scanned_consts);
+                        drop(unit_ne);
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
                     let cs = &d.store.clauses[cci as usize];
                     if cs.dead || !cs.c.body().is_empty() || cs.c.head().len() != 1 {
                         continue;
@@ -10835,28 +11173,73 @@ fn collect_active_card_state<S: Sink>(
                     if cl.kind() == XL {
                         match guard.dl().lits.view(cl, inv) {
                             XLit::Atom(atom_ex, RTerm::C(cid2)) if cid2 == const_id => {
-                                tags.push(atom_ex);
+                                if !c_tags.contains(&atom_ex) {
+                                    if !guard_admit_vec_push(&c_tags, guard) {
+                                        drop(c_tags);
+                                        drop(c_parts);
+                                        drop(scanned_consts);
+                                        drop(unit_ne);
+                                        drop(singles);
+                                        drop(self_roles);
+                                        drop(active_roles);
+                                        drop(active_cons);
+                                        guard.release_to(state_mark);
+                                        return None;
+                                    }
+                                    c_tags.push(atom_ex);
+                                }
                                 if let Some(&aid) = card.ex_to_atom.get(&atom_ex) {
-                                    parts.push(FillerExpr::Atom(aid));
+                                    if !guard_admit_vec_push(&c_parts, guard) {
+                                        drop(c_tags);
+                                        drop(c_parts);
+                                        drop(scanned_consts);
+                                        drop(unit_ne);
+                                        drop(singles);
+                                        drop(self_roles);
+                                        drop(active_roles);
+                                        drop(active_cons);
+                                        guard.release_to(state_mark);
+                                        return None;
+                                    }
+                                    c_parts.push(FillerExpr::Atom(aid));
                                 }
                                 if let Some(disjs) = card.disjoint_with_atom.get(&atom_ex) {
                                     for &aid in disjs {
-                                        parts.push(FillerExpr::not(FillerExpr::Atom(aid)));
+                                        if !guard_admit_vec_push(&c_parts, guard)
+                                            || !guard.admit_add(std::mem::size_of::<FillerExpr>())
+                                        {
+                                            drop(c_tags);
+                                            drop(c_parts);
+                                            drop(scanned_consts);
+                                            drop(unit_ne);
+                                            drop(singles);
+                                            drop(self_roles);
+                                            drop(active_roles);
+                                            drop(active_cons);
+                                            guard.release_to(state_mark);
+                                            return None;
+                                        }
+                                        c_parts.push(FillerExpr::not(FillerExpr::Atom(aid)));
                                     }
                                 }
                             }
                             XLit::Ne(RTerm::C(c1), RTerm::C(c2)) if c1 != c2 => {
                                 let pair = (c1.min(c2), c1.max(c2));
                                 if !unit_ne.contains(&pair) {
-                                    let grow = hash_table_bytes(
+                                    let ne_need = hash_table_bytes(
                                         unit_ne.len().saturating_add(1),
                                         std::mem::size_of::<(u32, u32)>(),
-                                    )
-                                    .saturating_sub(hash_table_bytes(
-                                        unit_ne.len(),
-                                        std::mem::size_of::<(u32, u32)>(),
-                                    ));
-                                    if grow > 0 && !guard.admit_add(grow) {
+                                    );
+                                    if !guard.admit_add(ne_need) {
+                                        drop(c_tags);
+                                        drop(c_parts);
+                                        drop(scanned_consts);
+                                        drop(unit_ne);
+                                        drop(singles);
+                                        drop(self_roles);
+                                        drop(active_roles);
+                                        drop(active_cons);
+                                        guard.release_to(state_mark);
                                         return None;
                                     }
                                     unit_ne.insert(pair);
@@ -10867,177 +11250,634 @@ fn collect_active_card_state<S: Sink>(
                     }
                 }
             }
-            tags.sort_unstable();
-            tags.dedup();
-            let filler = FillerExpr::and(parts);
-            let need = std::mem::size_of::<SingleWitness>()
-                .saturating_add(filler.bytes())
-                .saturating_add(tags.capacity().saturating_mul(std::mem::size_of::<Ex>()));
-            if !guard.admit_add(need) {
-                return None;
-            }
-            singles.push(SingleWitness {
-                role,
-                filler,
-                tags,
-                const_id: Some(const_id),
-            });
-        }
-    }
-
-    // Aggregate ordinary & rooted single-successor witnesses while preserving proven
-    // pairwise distinctness (`DifferentIndividuals`, unit `c1 != c2`, and disjoint fillers).
-    let mut distinct_cliques: Vec<Vec<DistinctItem>> = Vec::new();
-    if !singles.is_empty() {
-        let are_distinct = |i: usize, j: usize| -> bool {
-            let a = &singles[i];
-            let b = &singles[j];
-            if let (Some(c1), Some(c2)) = (a.const_id, b.const_id)
-                && c1 != c2
-                && unit_ne.contains(&(c1.min(c2), c1.max(c2)))
-            {
-                return true;
-            }
-            for &ta in &a.tags {
-                for &tb in &b.tags {
-                    if card.fillers_disjoint(ta, tb) {
-                        return true;
+            for sw in &mut singles {
+                if sw.const_id == Some(const_id) {
+                    for p in &c_parts {
+                        if !guard_admit_vec_push(&sw.parts, guard) || !guard.admit_add(p.bytes()) {
+                            drop(c_tags);
+                            drop(c_parts);
+                            drop(scanned_consts);
+                            drop(unit_ne);
+                            drop(singles);
+                            drop(self_roles);
+                            drop(active_roles);
+                            drop(active_cons);
+                            guard.release_to(state_mark);
+                            return None;
+                        }
+                        sw.parts.push(p.clone());
+                    }
+                    for &t in &c_tags {
+                        if !sw.tags.contains(&t) {
+                            if !guard_admit_vec_push(&sw.tags, guard) {
+                                drop(c_tags);
+                                drop(c_parts);
+                                drop(scanned_consts);
+                                drop(unit_ne);
+                                drop(singles);
+                                drop(self_roles);
+                                drop(active_roles);
+                                drop(active_cons);
+                                guard.release_to(state_mark);
+                                return None;
+                            }
+                            sw.tags.push(t);
+                        }
                     }
                 }
             }
-            false
-        };
+            drop(c_tags);
+            drop(c_parts);
+        }
+        drop(scanned_consts);
+    }
 
-        // Group singles into identical `(role, filler)` buckets.
+    // Finalize normalized fillers and deduped tags for every single witness.
+    for sw in &mut singles {
+        sw.tags.sort_unstable();
+        sw.tags.dedup();
+        let flat_est = sw
+            .parts
+            .len()
+            .saturating_mul(std::mem::size_of::<FillerExpr>())
+            .saturating_mul(2);
+        if flat_est > 0 && !guard.admit_add(flat_est) {
+            drop(unit_ne);
+            drop(singles);
+            drop(self_roles);
+            drop(active_roles);
+            drop(active_cons);
+            guard.release_to(state_mark);
+            return None;
+        }
+        let parts = std::mem::take(&mut sw.parts);
+        sw.filler = FillerExpr::and(parts);
+    }
+
+    // Aggregate ordinary & rooted single-successor witnesses:
+    // 1. Emit fast O(m) single-bucket lower bounds (covering pure unfolded witness cliques
+    //    such as `w_1..w_50` without expanding `O(m^2)` edges).
+    // 2. Build the full pairwise-distinctness `WitnessGraph` over all witnesses carrying
+    //    `unit_ne` edges, cross-bucket disjointness, or multi-set disjointness (with no `<= 32`
+    //    truncation cap; if an extreme edge count exceeds `MAX_WITNESS_EDGES`, mark `abstracted`).
+    let mut witness_graph = WitnessGraph::default();
+    if !singles.is_empty() {
         let mut buckets: Vec<(Role, FillerExpr, Vec<usize>)> = Vec::new();
+        let mut witness_bucket: Vec<usize> = Vec::new();
+        if !guard.admit_add(singles.len().saturating_mul(std::mem::size_of::<usize>())) {
+            drop(unit_ne);
+            drop(singles);
+            drop(self_roles);
+            drop(active_roles);
+            drop(active_cons);
+            guard.release_to(state_mark);
+            return None;
+        }
+        witness_bucket.reserve_exact(singles.len());
         for (idx, sw) in singles.iter().enumerate() {
-            if let Some((_, _, idxs)) = buckets
+            if let Some((bi, (_, _, idxs))) = buckets
                 .iter_mut()
-                .find(|(r, f, _)| *r == sw.role && *f == sw.filler)
+                .enumerate()
+                .find(|(_, (r, f, _))| *r == sw.role && *f == sw.filler)
             {
+                if !guard_admit_vec_push(idxs, guard) {
+                    drop(witness_bucket);
+                    drop(buckets);
+                    drop(unit_ne);
+                    drop(singles);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
+                    return None;
+                }
                 idxs.push(idx);
+                witness_bucket.push(bi);
             } else {
+                let bi = buckets.len();
+                if !guard_admit_vec_push(&buckets, guard)
+                    || !guard.admit_add(
+                        sw.filler
+                            .bytes()
+                            .saturating_add(std::mem::size_of::<usize>()),
+                    )
+                {
+                    drop(witness_bucket);
+                    drop(buckets);
+                    drop(unit_ne);
+                    drop(singles);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
+                    return None;
+                }
                 buckets.push((sw.role, sw.filler.clone(), vec![idx]));
+                witness_bucket.push(bi);
             }
         }
 
-        // For each bucket, find the largest provably pairwise-distinct clique among its
-        // witnesses so e.g. `b != c` with `(s, ¬B)` emits `≥2 s.¬B` and `w_1..w_50` emits `≥50 r.C`.
-        let mut bucket_cliques: Vec<(Role, FillerExpr, Vec<usize>)> =
-            Vec::with_capacity(buckets.len());
-        for (role, filler, idxs) in buckets {
-            if !meter.read_mut(1, guard) {
+        // Emit fast single-bucket lower bounds from single-disjoint-set cliques (or 1).
+        for (bi, (role, filler, idxs)) in buckets.iter().enumerate() {
+            if bi > 0 && bi.is_multiple_of(32) && !meter.read_mut(1, guard) {
+                drop(witness_bucket);
+                drop(buckets);
+                drop(unit_ne);
+                drop(singles);
+                drop(self_roles);
+                drop(active_roles);
+                drop(active_cons);
+                guard.release_to(state_mark);
                 return None;
             }
-            let best_clique: Vec<usize> = if idxs.len() <= 1 {
-                idxs
-            } else {
-                // Fast O(m) disjoint-set clique detection (handles unfolded witness families).
-                let mut by_set: FxHashMap<u32, FxHashMap<u32, usize>> = FxHashMap::default();
-                for &si in &idxs {
+            let mut q = 1u64;
+            if idxs.len() >= 2 {
+                let mut by_set: FxHashMap<u32, FxHashSet<u32>> = FxHashMap::default();
+                for &si in idxs {
                     for &t in &singles[si].tags {
                         if let Some(tags) = card.filler_disj_tags.get(&t) {
                             for &(sid, slot) in tags {
-                                by_set.entry(sid).or_default().entry(slot).or_insert(si);
+                                let s_need = hash_table_bytes(
+                                    by_set.len().saturating_add(1),
+                                    std::mem::size_of::<(u32, FxHashSet<u32>)>(),
+                                );
+                                if !by_set.contains_key(&sid) && !guard.admit_add(s_need) {
+                                    drop(by_set);
+                                    drop(witness_bucket);
+                                    drop(buckets);
+                                    drop(unit_ne);
+                                    drop(singles);
+                                    drop(self_roles);
+                                    drop(active_roles);
+                                    drop(active_cons);
+                                    guard.release_to(state_mark);
+                                    return None;
+                                }
+                                let entry = by_set.entry(sid).or_default();
+                                if !entry.contains(&slot) {
+                                    let sl_need = hash_table_bytes(
+                                        entry.len().saturating_add(1),
+                                        std::mem::size_of::<u32>(),
+                                    );
+                                    if !guard.admit_add(sl_need) {
+                                        drop(by_set);
+                                        drop(witness_bucket);
+                                        drop(buckets);
+                                        drop(unit_ne);
+                                        drop(singles);
+                                        drop(self_roles);
+                                        drop(active_roles);
+                                        drop(active_cons);
+                                        guard.release_to(state_mark);
+                                        return None;
+                                    }
+                                    entry.insert(slot);
+                                }
                             }
                         }
                     }
                 }
-                let mut best: Vec<usize> = by_set
-                    .into_values()
-                    .max_by_key(|m| m.len())
-                    .map(|m| m.into_values().collect())
-                    .unwrap_or_else(|| vec![idxs[0]]);
-                // For moderate buckets, also run greedy/exact distinct-clique check so
-                // mixed `unit_ne` + multi-set disjointness cliques are always found.
-                if idxs.len() <= 32 {
-                    for &start in &idxs {
-                        let mut cur = vec![start];
-                        for &cand in &idxs {
-                            if cand != start && cur.iter().all(|&m| are_distinct(m, cand)) {
-                                cur.push(cand);
-                            }
-                        }
-                        if cur.len() > best.len() {
-                            best = cur;
-                        }
-                    }
+                for slots in by_set.values() {
+                    q = q.max(slots.len() as u64);
                 }
-                best
-            };
-            let q = best_clique.len().max(1) as u64;
+                drop(by_set);
+            }
             let already_stronger = active_cons.iter().any(|c| {
-                c.role == role && c.kind == CardKind::Min && c.n >= q && c.filler == filler
+                c.role == *role && c.kind == CardKind::Min && c.n >= q && c.filler == *filler
             });
             if !already_stronger {
-                let need = std::mem::size_of::<CardConstraint>().saturating_add(filler.bytes());
-                if !guard.admit_add(need) {
+                if !guard_admit_vec_push(&active_cons, guard)
+                    || !guard.admit_add(filler.bytes())
+                    || (!active_roles.contains(role)
+                        && !guard.admit_add(hash_table_bytes(
+                            active_roles.len().saturating_add(1),
+                            std::mem::size_of::<Role>(),
+                        )))
+                {
+                    drop(witness_bucket);
+                    drop(buckets);
+                    drop(unit_ne);
+                    drop(singles);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
                     return None;
                 }
                 has_min = true;
-                active_roles.insert(role);
+                active_roles.insert(*role);
                 active_cons.push(CardConstraint {
-                    role,
+                    role: *role,
                     filler: filler.clone(),
                     kind: CardKind::Min,
                     n: q,
                 });
             }
-            bucket_cliques.push((role, filler, best_clique));
         }
+        drop(buckets);
 
-        // Build cross-bucket pairwise-distinct cliques (e.g. `s1(a, b)` and `s2(a, c)` with
-        // `b != c` and `s1, s2 ⊑ r`) for Hall's subset lower bounds in `solve_qcr_with_hooks`.
-        let nb = bucket_cliques.len();
-        if nb >= 2 {
-            let buckets_mutually_distinct = |bi: usize, bj: usize| -> bool {
-                let a = &bucket_cliques[bi].2;
-                let b = &bucket_cliques[bj].2;
-                !a.is_empty()
-                    && !b.is_empty()
-                    && a.iter().all(|&ia| b.iter().all(|&ib| are_distinct(ia, ib)))
-            };
-            let mut covered_pairs: FxHashSet<(usize, usize)> = FxHashSet::default();
-            for start in 0..nb {
-                for next in (start + 1)..nb {
-                    if !meter.read_mut(1, guard) {
-                        return None;
-                    }
-                    if covered_pairs.contains(&(start, next))
-                        || !buckets_mutually_distinct(start, next)
+        // Build full witness inequality graph edges `(i, j)` (`i < j`).
+        const MAX_WITNESS_EDGES: usize = 4096;
+        let mut raw_edges: Vec<(usize, usize)> = Vec::new();
+        let mut abstracted = false;
+
+        let push_edge = |a: usize,
+                         b: usize,
+                         raw_edges: &mut Vec<(usize, usize)>,
+                         abstracted: &mut bool,
+                         guard: &mut Guard<'_, S>|
+         -> bool {
+            if a == b {
+                return true;
+            }
+            if raw_edges.len() >= MAX_WITNESS_EDGES {
+                *abstracted = true;
+                return true;
+            }
+            if !guard_admit_vec_push(raw_edges, guard) {
+                return false;
+            }
+            raw_edges.push((a.min(b), a.max(b)));
+            true
+        };
+
+        // (a) Explicit `unit_ne` constant inequalities (all witnesses, no `<= 32` cap).
+        let mut in_unit_ne: Vec<bool> = Vec::new();
+        if !guard.admit_add(singles.len().saturating_mul(std::mem::size_of::<bool>())) {
+            drop(raw_edges);
+            drop(witness_bucket);
+            drop(unit_ne);
+            drop(singles);
+            drop(self_roles);
+            drop(active_roles);
+            drop(active_cons);
+            guard.release_to(state_mark);
+            return None;
+        }
+        in_unit_ne.resize(singles.len(), false);
+        if !unit_ne.is_empty() {
+            let mut const_to_w: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+            for (wi, sw) in singles.iter().enumerate() {
+                if let Some(cid) = sw.const_id {
+                    if !const_to_w.contains_key(&cid)
+                        && !guard.admit_add(hash_table_bytes(
+                            const_to_w.len().saturating_add(1),
+                            std::mem::size_of::<(u32, Vec<usize>)>(),
+                        ))
                     {
-                        continue;
-                    }
-                    let mut clq_idx = vec![start, next];
-                    for cand in (next + 1)..nb {
-                        if clq_idx.iter().all(|&m| buckets_mutually_distinct(m, cand)) {
-                            clq_idx.push(cand);
-                        }
-                    }
-                    for a in 0..clq_idx.len() {
-                        for b in (a + 1)..clq_idx.len() {
-                            covered_pairs.insert((clq_idx[a], clq_idx[b]));
-                        }
-                    }
-                    let mut clq: Vec<DistinctItem> = Vec::with_capacity(clq_idx.len());
-                    let mut need = std::mem::size_of::<Vec<DistinctItem>>();
-                    for &bi in &clq_idx {
-                        let (r, ref f, ref idxs) = bucket_cliques[bi];
-                        need = need
-                            .saturating_add(std::mem::size_of::<DistinctItem>())
-                            .saturating_add(f.bytes());
-                        clq.push((r, f.clone(), idxs.len().max(1) as u64));
-                    }
-                    if !guard.admit_add(need) {
+                        drop(const_to_w);
+                        drop(in_unit_ne);
+                        drop(raw_edges);
+                        drop(witness_bucket);
+                        drop(unit_ne);
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
                         return None;
                     }
-                    for (r, _, _) in &clq {
-                        active_roles.insert(*r);
+                    let entry = const_to_w.entry(cid).or_default();
+                    if !guard_admit_vec_push(entry, guard) {
+                        drop(const_to_w);
+                        drop(in_unit_ne);
+                        drop(raw_edges);
+                        drop(witness_bucket);
+                        drop(unit_ne);
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
                     }
-                    has_min = true;
-                    distinct_cliques.push(clq);
+                    entry.push(wi);
                 }
             }
+            for (ei, &(c1, c2)) in unit_ne.iter().enumerate() {
+                if ei > 0 && ei.is_multiple_of(32) && !meter.read_mut(1, guard) {
+                    drop(const_to_w);
+                    drop(in_unit_ne);
+                    drop(raw_edges);
+                    drop(witness_bucket);
+                    drop(unit_ne);
+                    drop(singles);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
+                    return None;
+                }
+                if let (Some(ws1), Some(ws2)) = (const_to_w.get(&c1), const_to_w.get(&c2)) {
+                    for &i in ws1 {
+                        in_unit_ne[i] = true;
+                        for &j in ws2 {
+                            in_unit_ne[j] = true;
+                            if !push_edge(i, j, &mut raw_edges, &mut abstracted, guard) {
+                                drop(const_to_w);
+                                drop(in_unit_ne);
+                                drop(raw_edges);
+                                drop(witness_bucket);
+                                drop(unit_ne);
+                                drop(singles);
+                                drop(self_roles);
+                                drop(active_roles);
+                                drop(active_cons);
+                                guard.release_to(state_mark);
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            drop(const_to_w);
+        }
+
+        // (b) Disjoint-set edges (`filler_disj_tags`): skip only pure single-bucket,
+        // single-set cliques that touch no `unit_ne` edges (already exact in `active_cons`).
+        let mut sid_members: FxHashMap<u32, Vec<(u32, usize)>> = FxHashMap::default();
+        let mut witness_sid_count: Vec<u32> = Vec::new();
+        if !guard.admit_add(singles.len().saturating_mul(std::mem::size_of::<u32>())) {
+            drop(in_unit_ne);
+            drop(raw_edges);
+            drop(witness_bucket);
+            drop(unit_ne);
+            drop(singles);
+            drop(self_roles);
+            drop(active_roles);
+            drop(active_cons);
+            guard.release_to(state_mark);
+            return None;
+        }
+        witness_sid_count.resize(singles.len(), 0);
+        for (wi, sw) in singles.iter().enumerate() {
+            let mut seen_sids: Vec<u32> = Vec::new();
+            for &t in &sw.tags {
+                if let Some(tags) = card.filler_disj_tags.get(&t) {
+                    for &(sid, slot) in tags {
+                        if !sid_members.contains_key(&sid)
+                            && !guard.admit_add(hash_table_bytes(
+                                sid_members.len().saturating_add(1),
+                                std::mem::size_of::<(u32, Vec<(u32, usize)>)>(),
+                            ))
+                        {
+                            drop(seen_sids);
+                            drop(sid_members);
+                            drop(witness_sid_count);
+                            drop(in_unit_ne);
+                            drop(raw_edges);
+                            drop(witness_bucket);
+                            drop(unit_ne);
+                            drop(singles);
+                            drop(self_roles);
+                            drop(active_roles);
+                            drop(active_cons);
+                            guard.release_to(state_mark);
+                            return None;
+                        }
+                        let entry = sid_members.entry(sid).or_default();
+                        if !guard_admit_vec_push(entry, guard) {
+                            drop(seen_sids);
+                            drop(sid_members);
+                            drop(witness_sid_count);
+                            drop(in_unit_ne);
+                            drop(raw_edges);
+                            drop(witness_bucket);
+                            drop(unit_ne);
+                            drop(singles);
+                            drop(self_roles);
+                            drop(active_roles);
+                            drop(active_cons);
+                            guard.release_to(state_mark);
+                            return None;
+                        }
+                        entry.push((slot, wi));
+                        if !seen_sids.contains(&sid) {
+                            if !guard_admit_vec_push(&seen_sids, guard) {
+                                drop(seen_sids);
+                                drop(sid_members);
+                                drop(witness_sid_count);
+                                drop(in_unit_ne);
+                                drop(raw_edges);
+                                drop(witness_bucket);
+                                drop(unit_ne);
+                                drop(singles);
+                                drop(self_roles);
+                                drop(active_roles);
+                                drop(active_cons);
+                                guard.release_to(state_mark);
+                                return None;
+                            }
+                            seen_sids.push(sid);
+                        }
+                    }
+                }
+            }
+            witness_sid_count[wi] = seen_sids.len() as u32;
+            drop(seen_sids);
+        }
+        for members in sid_members.values() {
+            if members.len() < 2 {
+                continue;
+            }
+            let first_b = witness_bucket[members[0].1];
+            let pure_single_bucket = members.iter().all(|&(_, wi)| {
+                witness_bucket[wi] == first_b && !in_unit_ne[wi] && witness_sid_count[wi] <= 1
+            });
+            if pure_single_bucket {
+                continue;
+            }
+            for i in 0..members.len() {
+                if i > 0 && i.is_multiple_of(16) && !meter.read_mut(1, guard) {
+                    drop(sid_members);
+                    drop(witness_sid_count);
+                    drop(in_unit_ne);
+                    drop(raw_edges);
+                    drop(witness_bucket);
+                    drop(unit_ne);
+                    drop(singles);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
+                    return None;
+                }
+                let (sa, wa) = members[i];
+                for &(sb, wb) in &members[(i + 1)..] {
+                    if sa != sb && !push_edge(wa, wb, &mut raw_edges, &mut abstracted, guard) {
+                        drop(sid_members);
+                        drop(witness_sid_count);
+                        drop(in_unit_ne);
+                        drop(raw_edges);
+                        drop(witness_bucket);
+                        drop(unit_ne);
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
+                }
+            }
+        }
+        drop(sid_members);
+        drop(witness_sid_count);
+        drop(in_unit_ne);
+        drop(witness_bucket);
+
+        // (c) Tracked-atom disjointness (`ex_to_atom` vs `disjoint_with_atom`) across witnesses.
+        let mut atom_to_w: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        for (wi, sw) in singles.iter().enumerate() {
+            for &t in &sw.tags {
+                if let Some(&aid) = card.ex_to_atom.get(&t) {
+                    if !atom_to_w.contains_key(&aid)
+                        && !guard.admit_add(hash_table_bytes(
+                            atom_to_w.len().saturating_add(1),
+                            std::mem::size_of::<(u32, Vec<usize>)>(),
+                        ))
+                    {
+                        drop(atom_to_w);
+                        drop(raw_edges);
+                        drop(unit_ne);
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
+                    let entry = atom_to_w.entry(aid).or_default();
+                    if !entry.contains(&wi) {
+                        if !guard_admit_vec_push(entry, guard) {
+                            drop(atom_to_w);
+                            drop(raw_edges);
+                            drop(unit_ne);
+                            drop(singles);
+                            drop(self_roles);
+                            drop(active_roles);
+                            drop(active_cons);
+                            guard.release_to(state_mark);
+                            return None;
+                        }
+                        entry.push(wi);
+                    }
+                }
+            }
+        }
+        if !atom_to_w.is_empty() {
+            for (wi, sw) in singles.iter().enumerate() {
+                if wi > 0 && wi.is_multiple_of(32) && !meter.read_mut(1, guard) {
+                    drop(atom_to_w);
+                    drop(raw_edges);
+                    drop(unit_ne);
+                    drop(singles);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
+                    return None;
+                }
+                for &t in &sw.tags {
+                    if let Some(disjs) = card.disjoint_with_atom.get(&t) {
+                        for &aid in disjs {
+                            if let Some(others) = atom_to_w.get(&aid) {
+                                for &wj in others {
+                                    if !push_edge(wi, wj, &mut raw_edges, &mut abstracted, guard) {
+                                        drop(atom_to_w);
+                                        drop(raw_edges);
+                                        drop(unit_ne);
+                                        drop(singles);
+                                        drop(self_roles);
+                                        drop(active_roles);
+                                        drop(active_cons);
+                                        guard.release_to(state_mark);
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(atom_to_w);
+
+        raw_edges.sort_unstable();
+        raw_edges.dedup();
+        if !raw_edges.is_empty() || abstracted {
+            let mut remap: Vec<usize> = Vec::new();
+            if !guard.admit_add(singles.len().saturating_mul(std::mem::size_of::<usize>())) {
+                drop(raw_edges);
+                drop(unit_ne);
+                drop(singles);
+                drop(self_roles);
+                drop(active_roles);
+                drop(active_cons);
+                guard.release_to(state_mark);
+                return None;
+            }
+            remap.resize(singles.len(), usize::MAX);
+            for &(u, v) in &raw_edges {
+                for x in [u, v] {
+                    if remap[x] == usize::MAX {
+                        let ni = witness_graph.witnesses.len();
+                        remap[x] = ni;
+                        let r = singles[x].role;
+                        let f_bytes = singles[x].filler.bytes();
+                        if !guard_admit_vec_push(&witness_graph.witnesses, guard)
+                            || !guard.admit_add(f_bytes)
+                            || (!active_roles.contains(&r)
+                                && !guard.admit_add(hash_table_bytes(
+                                    active_roles.len().saturating_add(1),
+                                    std::mem::size_of::<Role>(),
+                                )))
+                        {
+                            drop(remap);
+                            drop(raw_edges);
+                            drop(witness_graph);
+                            drop(unit_ne);
+                            drop(singles);
+                            drop(self_roles);
+                            drop(active_roles);
+                            drop(active_cons);
+                            guard.release_to(state_mark);
+                            return None;
+                        }
+                        active_roles.insert(r);
+                        has_min = true;
+                        witness_graph.witnesses.push((r, singles[x].filler.clone()));
+                    }
+                }
+            }
+            let e_bytes = raw_edges
+                .len()
+                .saturating_mul(std::mem::size_of::<(usize, usize)>());
+            if e_bytes > 0 && !guard.admit_add(e_bytes) {
+                drop(remap);
+                drop(raw_edges);
+                drop(witness_graph);
+                drop(unit_ne);
+                drop(singles);
+                drop(self_roles);
+                drop(active_roles);
+                drop(active_cons);
+                guard.release_to(state_mark);
+                return None;
+            }
+            let mut compact_edges = Vec::with_capacity(raw_edges.len());
+            for (u, v) in raw_edges {
+                let lu = remap[u];
+                let lv = remap[v];
+                compact_edges.push((lu.min(lv), lu.max(lv)));
+            }
+            compact_edges.sort_unstable();
+            compact_edges.dedup();
+            witness_graph.edges = compact_edges;
+            witness_graph.abstracted = abstracted;
+            drop(remap);
+        } else {
+            drop(raw_edges);
         }
     }
     drop(singles);
@@ -11050,46 +11890,111 @@ fn collect_active_card_state<S: Sink>(
         let mut parts: Vec<FillerExpr> = Vec::new();
         for &e in &st.subs {
             if let Some(&aid) = card.ex_to_atom.get(&e) {
+                if !guard_admit_vec_push(&parts, guard) {
+                    drop(parts);
+                    drop(witness_graph);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
+                    return None;
+                }
                 parts.push(FillerExpr::Atom(aid));
             }
             if let Some(disjs) = card.disjoint_with_atom.get(&e) {
                 for &aid in disjs {
+                    if !guard_admit_vec_push(&parts, guard)
+                        || !guard.admit_add(std::mem::size_of::<FillerExpr>())
+                    {
+                        drop(parts);
+                        drop(witness_graph);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
                     parts.push(FillerExpr::not(FillerExpr::Atom(aid)));
                 }
             }
         }
         // Also include body-free tracked-atom disjunctions holding at `x`.
         if let Some(d) = dl(st) {
-            for s in &d.store.clauses {
+            for (ci, s) in d.store.clauses.iter().enumerate() {
+                if ci > 0 && ci.is_multiple_of(64) && !meter.read_mut(1, guard) {
+                    drop(parts);
+                    drop(witness_graph);
+                    drop(self_roles);
+                    drop(active_roles);
+                    drop(active_cons);
+                    guard.release_to(state_mark);
+                    return None;
+                }
                 if s.dead || !s.c.body().is_empty() || s.c.head().len() < 2 {
                     continue;
                 }
-                let mut disj = Vec::with_capacity(s.c.head().len());
                 let mut all_tracked = true;
                 for &l in s.c.head() {
-                    if l.kind() == X
-                        && let Some(&aid) = card.ex_to_atom.get(&l.atom())
-                    {
-                        disj.push(FillerExpr::Atom(aid));
-                    } else {
+                    if !(l.kind() == X && card.ex_to_atom.contains_key(&l.atom())) {
                         all_tracked = false;
                         break;
                     }
                 }
-                if all_tracked && !disj.is_empty() {
-                    parts.push(FillerExpr::or(disj));
+                if all_tracked {
+                    let disj_bytes =
+                        s.c.head()
+                            .len()
+                            .saturating_mul(std::mem::size_of::<FillerExpr>())
+                            .saturating_mul(2);
+                    if !guard_admit_vec_push(&parts, guard) || !guard.admit_add(disj_bytes) {
+                        drop(parts);
+                        drop(witness_graph);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
+                    let disj: Vec<FillerExpr> =
+                        s.c.head()
+                            .iter()
+                            .map(|l| FillerExpr::Atom(card.ex_to_atom[&l.atom()]))
+                            .collect();
+                    if !disj.is_empty() {
+                        parts.push(FillerExpr::or(disj));
+                    }
                 }
             }
         }
-        let filler = FillerExpr::and(parts);
-        let need = self_roles
+        let flat_est = parts
             .len()
-            .saturating_mul(std::mem::size_of::<Role>())
-            .saturating_add(filler.bytes());
-        if !guard.admit_add(need) {
+            .saturating_mul(std::mem::size_of::<FillerExpr>())
+            .saturating_mul(2);
+        if flat_est > 0 && !guard.admit_add(flat_est) {
+            drop(parts);
+            drop(witness_graph);
+            drop(self_roles);
+            drop(active_roles);
+            drop(active_cons);
+            guard.release_to(state_mark);
             return None;
         }
+        let filler = FillerExpr::and(parts);
         for &r in &self_roles {
+            if !active_roles.contains(&r)
+                && !guard.admit_add(hash_table_bytes(
+                    active_roles.len().saturating_add(1),
+                    std::mem::size_of::<Role>(),
+                ))
+            {
+                drop(filler);
+                drop(witness_graph);
+                drop(self_roles);
+                drop(active_roles);
+                drop(active_cons);
+                guard.release_to(state_mark);
+                return None;
+            }
             active_roles.insert(r);
         }
         has_min = true;
@@ -11098,31 +12003,48 @@ fn collect_active_card_state<S: Sink>(
             filler,
         })
     } else {
+        drop(self_roles);
         None
     };
 
-    Some(ActiveCardState {
+    let state = ActiveCardState {
         cons: active_cons,
         roles: active_roles,
         has_max,
         has_min,
         has_compact_min,
         forced_self,
-        distinct_cliques,
-    })
+        witness_graph,
+    };
+    let retained = active_card_state_bytes(&state);
+    guard.release_to(state_mark.saturating_add(retained));
+    Some(state)
 }
 
-/// Checks whether a body-free clause `[] -> head_atoms` is already satisfied in `st.subs`
-/// or already present (as a subset head) in `st`'s clause store.
-fn clause_already_covered(st: &State, body: &[Lit], head: &[Lit]) -> bool {
+/// Checks whether a clause `body -> head` is already satisfied in `st.subs` or already
+/// present (as a subset clause) in `st`'s clause store, polling `meter` across bounded spans.
+/// Returns `None` if cooperative cancellation / work-budget stop fired mid-scan.
+fn clause_already_covered<S: Sink>(
+    st: &State,
+    body: &[Lit],
+    head: &[Lit],
+    meter: &Meter,
+    guard: &mut Guard<'_, S>,
+) -> Option<bool> {
+    if guard.stopped() {
+        return None;
+    }
     if head
         .iter()
         .any(|l| l.kind() == X && (l.atom() == TOP || st.subs.contains(&l.atom())))
     {
-        return true;
+        return Some(true);
     }
     if let Some(d) = dl(st) {
-        for s in &d.store.clauses {
+        for (ci, s) in d.store.clauses.iter().enumerate() {
+            if (ci & 31) == 31 && !meter.read_mut(32, guard) {
+                return None;
+            }
             if s.dead {
                 continue;
             }
@@ -11131,11 +12053,11 @@ fn clause_already_covered(st: &State, body: &[Lit], head: &[Lit]) -> bool {
                 && s.c.body().iter().all(|b| body.contains(b))
                 && s.c.head().iter().all(|h| head.contains(h))
             {
-                return true;
+                return Some(true);
             }
         }
     }
-    false
+    Some(false)
 }
 
 /// Emits a resolved clause `(body, head)` into `found`/`guard`, preserving `found.extra_bytes()`
@@ -11188,7 +12110,7 @@ fn resolve_conditional_holders<S: Sink>(
 ) -> AlgebraicOutcome {
     use super::dl_card::{
         CardKind, QcrExtra, QcrIncomplete, QcrOutcome, SolveBudget, hash_table_bytes,
-        solve_qcr_with_hooks,
+        solve_qcr_with_retained_hooks,
     };
 
     let Some(d) = dl(st) else {
@@ -11375,12 +12297,12 @@ fn resolve_conditional_holders<S: Sink>(
                 forced_self: active.forced_self.as_ref(),
                 covered_overlaps: Some(&card.subset_exists),
                 already_active_ex: Some(&st.subs),
-                distinct_cliques: &active.distinct_cliques,
+                witness_graph: (!active.witness_graph.is_empty()).then_some(&active.witness_graph),
                 verify_overlaps: tmp_compact && (tmp_max || has_atom_caps),
             };
-            let outcome = {
+            let (outcome, retained_out) = {
                 let mut hooks = GuardHooks { guard, meter };
-                solve_qcr_with_hooks(
+                solve_qcr_with_retained_hooks(
                     &test_cons,
                     &[],
                     &card.bg,
@@ -11391,15 +12313,15 @@ fn resolve_conditional_holders<S: Sink>(
             };
             drop(test_cons);
             drop(tmp_roles);
-            guard.release_to(test_mark);
+            // Keep `retained_out` bytes charged on `guard` while `outcome` is live.
+            guard.release_to(test_mark.saturating_add(retained_out));
             match outcome {
                 QcrOutcome::Unsat => {
                     let grow = hash_table_bytes(
                         refuted.len().saturating_add(1),
                         std::mem::size_of::<Ex>(),
-                    )
-                    .saturating_sub(hash_table_bytes(refuted.len(), std::mem::size_of::<Ex>()));
-                    if grow > 0 && !guard.admit_add(grow) {
+                    );
+                    if !refuted.contains(&h) && !guard.admit_add(grow) {
                         drop(refuted);
                         drop(cond_overlaps);
                         drop(budget_holders);
@@ -11411,9 +12333,12 @@ fn resolve_conditional_holders<S: Sink>(
                     refuted.insert(h);
                 }
                 QcrOutcome::Sat {
+                    entailed,
+                    forced_overlap_disjs,
                     incomplete: Some(QcrIncomplete::Stopped),
-                    ..
                 } => {
+                    drop(entailed);
+                    drop(forced_overlap_disjs);
                     drop(refuted);
                     drop(cond_overlaps);
                     drop(budget_holders);
@@ -11423,31 +12348,15 @@ fn resolve_conditional_holders<S: Sink>(
                     return AlgebraicOutcome::Stopped;
                 }
                 QcrOutcome::Sat {
+                    entailed,
                     forced_overlap_disjs,
                     incomplete,
-                    ..
                 } => {
+                    drop(entailed);
                     if !forced_overlap_disjs.is_empty() {
-                        let disj_bytes: usize = forced_overlap_disjs
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<Vec<Ex>>())
-                            .saturating_add(
-                                forced_overlap_disjs
-                                    .iter()
-                                    .map(|v| v.capacity().saturating_mul(std::mem::size_of::<Ex>()))
-                                    .sum::<usize>(),
-                            );
-                        let vec_grow = if cond_overlaps.len() == cond_overlaps.capacity() {
-                            cond_overlaps
-                                .capacity()
-                                .saturating_mul(2)
-                                .max(4)
-                                .saturating_mul(std::mem::size_of::<(Ex, Vec<Vec<Ex>>)>())
-                        } else {
-                            0
-                        };
-                        let need = disj_bytes.saturating_add(vec_grow);
-                        if need > 0 && !guard.admit_add(need) {
+                        // `forced_overlap_disjs` capacity is ALREADY admitted via `retained_out`;
+                        // admit only `cond_overlaps` outer vector growth before pushing.
+                        if !guard_admit_vec_push(&cond_overlaps, guard) {
                             drop(forced_overlap_disjs);
                             drop(refuted);
                             drop(cond_overlaps);
@@ -11458,8 +12367,20 @@ fn resolve_conditional_holders<S: Sink>(
                             return AlgebraicOutcome::Stopped;
                         }
                         cond_overlaps.push((h, forced_overlap_disjs));
+                    } else {
+                        drop(forced_overlap_disjs);
+                        guard.release_to(test_mark);
                     }
                     if incomplete == Some(QcrIncomplete::Budget) && tmp_compact {
+                        if !guard_admit_vec_push(&budget_holders, guard) {
+                            drop(refuted);
+                            drop(cond_overlaps);
+                            drop(budget_holders);
+                            drop(clause_holders);
+                            drop(unique_holders);
+                            guard.release_to(cond_mark);
+                            return AlgebraicOutcome::Stopped;
+                        }
                         budget_holders.push(h);
                     }
                 }
@@ -11494,6 +12415,7 @@ fn resolve_conditional_holders<S: Sink>(
                         .saturating_mul(std::mem::size_of::<Lit>()),
                 );
                 if est > 0 && !guard.admit_add(est) {
+                    drop(emitted_overlap_for);
                     drop(to_emit);
                     drop(refuted);
                     drop(cond_overlaps);
@@ -11510,7 +12432,20 @@ fn resolve_conditional_holders<S: Sink>(
                         .copied()
                         .filter(|l| !(l.kind() == X && refuted.contains(&l.atom())))
                         .collect();
-                if !clause_already_covered(st, &body, &head) {
+                let Some(covered) = clause_already_covered(st, &body, &head, meter, guard) else {
+                    drop(body);
+                    drop(head);
+                    drop(emitted_overlap_for);
+                    drop(to_emit);
+                    drop(refuted);
+                    drop(cond_overlaps);
+                    drop(budget_holders);
+                    drop(clause_holders);
+                    drop(unique_holders);
+                    guard.release_to(cond_mark);
+                    return AlgebraicOutcome::Stopped;
+                };
+                if !covered {
                     to_emit.push((body, head));
                 }
             }
@@ -11540,6 +12475,7 @@ fn resolve_conditional_holders<S: Sink>(
                             .saturating_mul(std::mem::size_of::<Lit>()),
                     );
                     if est > 0 && !guard.admit_add(est) {
+                        drop(emitted_overlap_for);
                         drop(to_emit);
                         drop(refuted);
                         drop(cond_overlaps);
@@ -11558,11 +12494,34 @@ fn resolve_conditional_holders<S: Sink>(
                             head.push(lit);
                         }
                     }
-                    if !clause_already_covered(st, &body, &head)
-                        && !to_emit.iter().any(|(b, hd)| b == &body && hd == &head)
-                    {
+                    let Some(covered) = clause_already_covered(st, &body, &head, meter, guard)
+                    else {
+                        drop(body);
+                        drop(head);
+                        drop(emitted_overlap_for);
+                        drop(to_emit);
+                        drop(refuted);
+                        drop(cond_overlaps);
+                        drop(budget_holders);
+                        drop(clause_holders);
+                        drop(unique_holders);
+                        guard.release_to(cond_mark);
+                        return AlgebraicOutcome::Stopped;
+                    };
+                    if !covered && !to_emit.iter().any(|(b, hd)| b == &body && hd == &head) {
                         to_emit.push((body, head));
                         if !emitted_overlap_for.contains(h) {
+                            if !guard_admit_vec_push(&emitted_overlap_for, guard) {
+                                drop(emitted_overlap_for);
+                                drop(to_emit);
+                                drop(refuted);
+                                drop(cond_overlaps);
+                                drop(budget_holders);
+                                drop(clause_holders);
+                                drop(unique_holders);
+                                guard.release_to(cond_mark);
+                                return AlgebraicOutcome::Stopped;
+                            }
                             emitted_overlap_for.push(*h);
                         }
                     }
@@ -11613,13 +12572,30 @@ fn resolve_conditional_holders<S: Sink>(
         && clause_holders.len() >= 2
     {
         const MAX_COMBOS: usize = 16;
+        let init_combo_b = std::mem::size_of::<Vec<(usize, Ex)>>();
+        if !guard.admit_add(init_combo_b) {
+            drop(clause_holders);
+            drop(unique_holders);
+            guard.release_to(cond_mark);
+            return AlgebraicOutcome::Stopped;
+        }
         let mut combos: Vec<Vec<(usize, Ex)>> = vec![Vec::new()];
         let mut combo_overflow = false;
+        let mut combo_stopped = false;
         for (ci, hs) in &clause_holders {
-            let mut next = Vec::new();
+            let mut next: Vec<Vec<(usize, Ex)>> = Vec::new();
             for prefix in &combos {
                 for &h in hs {
-                    let mut c = prefix.clone();
+                    let elem_b = prefix
+                        .len()
+                        .saturating_add(1)
+                        .saturating_mul(std::mem::size_of::<(usize, Ex)>());
+                    if !guard_admit_vec_push(&next, guard) || !guard.admit_add(elem_b) {
+                        combo_stopped = true;
+                        break;
+                    }
+                    let mut c = Vec::with_capacity(prefix.len() + 1);
+                    c.extend_from_slice(prefix);
                     c.push((*ci, h));
                     next.push(c);
                     if next.len() > MAX_COMBOS {
@@ -11627,11 +12603,20 @@ fn resolve_conditional_holders<S: Sink>(
                         break;
                     }
                 }
-                if combo_overflow {
+                if combo_overflow || combo_stopped {
                     break;
                 }
             }
+            if combo_stopped {
+                drop(next);
+                drop(combos);
+                drop(clause_holders);
+                drop(unique_holders);
+                guard.release_to(cond_mark);
+                return AlgebraicOutcome::Stopped;
+            }
             if combo_overflow {
+                drop(next);
                 break;
             }
             combos = next;
@@ -11647,68 +12632,74 @@ fn resolve_conditional_holders<S: Sink>(
 
         let mut to_emit: Vec<(Vec<Lit>, Vec<Lit>)> = Vec::new();
         for combo in &combos {
-            let test_combo =
-                |subset: &[(usize, Ex)], guard: &mut Guard<'_, S>| -> Result<QcrOutcome, ()> {
-                    let mark = guard.bytes();
-                    if active_clone_bytes > 0 && !guard.admit_add(active_clone_bytes) {
-                        return Err(());
-                    }
-                    let mut test_cons = active.cons.clone();
-                    let mut tmp_roles = active.roles.clone();
-                    let mut tmp_max = active.has_max;
-                    let mut tmp_min = active.has_min;
-                    let mut tmp_compact = active.has_compact_min;
-                    for &(_, h) in subset {
-                        if !holder_constraints(
-                            card,
-                            h,
-                            &mut test_cons,
-                            &mut tmp_roles,
-                            &mut tmp_max,
-                            &mut tmp_min,
-                            &mut tmp_compact,
-                            guard,
-                        ) {
-                            drop(test_cons);
-                            drop(tmp_roles);
-                            guard.release_to(mark);
-                            return Err(());
-                        }
-                    }
-                    if !tmp_max && !(tmp_compact && has_bg_ub) {
+            let test_combo = |subset: &[(usize, Ex)],
+                              guard: &mut Guard<'_, S>|
+             -> Result<(QcrOutcome, usize), ()> {
+                let mark = guard.bytes();
+                if active_clone_bytes > 0 && !guard.admit_add(active_clone_bytes) {
+                    return Err(());
+                }
+                let mut test_cons = active.cons.clone();
+                let mut tmp_roles = active.roles.clone();
+                let mut tmp_max = active.has_max;
+                let mut tmp_min = active.has_min;
+                let mut tmp_compact = active.has_compact_min;
+                for &(_, h) in subset {
+                    if !holder_constraints(
+                        card,
+                        h,
+                        &mut test_cons,
+                        &mut tmp_roles,
+                        &mut tmp_max,
+                        &mut tmp_min,
+                        &mut tmp_compact,
+                        guard,
+                    ) {
                         drop(test_cons);
                         drop(tmp_roles);
                         guard.release_to(mark);
-                        return Ok(QcrOutcome::Sat {
-                            entailed: Vec::new(),
-                            forced_overlap_disjs: Vec::new(),
-                            incomplete: None,
-                        });
+                        return Err(());
                     }
-                    let combo_extra = QcrExtra {
-                        forced_self: active.forced_self.as_ref(),
-                        covered_overlaps: Some(&card.subset_exists),
-                        already_active_ex: Some(&st.subs),
-                        distinct_cliques: &active.distinct_cliques,
-                        verify_overlaps: tmp_compact && (tmp_max || has_atom_caps),
-                    };
-                    let out = {
-                        let mut hooks = GuardHooks { guard, meter };
-                        solve_qcr_with_hooks(
-                            &test_cons,
-                            &[],
-                            &card.bg,
-                            SolveBudget::default(),
-                            combo_extra,
-                            &mut hooks,
-                        )
-                    };
+                }
+                if !tmp_max && !(tmp_compact && has_bg_ub) {
                     drop(test_cons);
                     drop(tmp_roles);
                     guard.release_to(mark);
-                    Ok(out)
+                    return Ok((
+                        QcrOutcome::Sat {
+                            entailed: Vec::new(),
+                            forced_overlap_disjs: Vec::new(),
+                            incomplete: None,
+                        },
+                        0,
+                    ));
+                }
+                let combo_extra = QcrExtra {
+                    forced_self: active.forced_self.as_ref(),
+                    covered_overlaps: Some(&card.subset_exists),
+                    already_active_ex: Some(&st.subs),
+                    witness_graph: (!active.witness_graph.is_empty())
+                        .then_some(&active.witness_graph),
+                    verify_overlaps: tmp_compact && (tmp_max || has_atom_caps),
                 };
+                let (out, retained) = {
+                    let mut hooks = GuardHooks { guard, meter };
+                    solve_qcr_with_retained_hooks(
+                        &test_cons,
+                        &[],
+                        &card.bg,
+                        SolveBudget::default(),
+                        combo_extra,
+                        &mut hooks,
+                    )
+                };
+                drop(test_cons);
+                drop(tmp_roles);
+                guard.release_to(mark.saturating_add(retained));
+                Ok((out, retained))
+            };
 
+            let combo_mark = guard.bytes();
             match test_combo(combo, guard) {
                 Err(()) => {
                     drop(to_emit);
@@ -11718,10 +12709,16 @@ fn resolve_conditional_holders<S: Sink>(
                     guard.release_to(cond_mark);
                     return AlgebraicOutcome::Stopped;
                 }
-                Ok(QcrOutcome::Sat {
-                    incomplete: Some(QcrIncomplete::Stopped),
-                    ..
-                }) => {
+                Ok((
+                    QcrOutcome::Sat {
+                        entailed,
+                        forced_overlap_disjs,
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    },
+                    _,
+                )) => {
+                    drop(entailed);
+                    drop(forced_overlap_disjs);
                     drop(to_emit);
                     drop(combos);
                     drop(clause_holders);
@@ -11729,11 +12726,15 @@ fn resolve_conditional_holders<S: Sink>(
                     guard.release_to(cond_mark);
                     return AlgebraicOutcome::Stopped;
                 }
-                Ok(QcrOutcome::Sat {
-                    forced_overlap_disjs,
-                    incomplete,
-                    ..
-                }) => {
+                Ok((
+                    QcrOutcome::Sat {
+                        entailed,
+                        forced_overlap_disjs,
+                        incomplete,
+                    },
+                    _,
+                )) => {
+                    drop(entailed);
                     let mut combo_emitted = false;
                     if !forced_overlap_disjs.is_empty() {
                         for disj in forced_overlap_disjs {
@@ -11755,7 +12756,9 @@ fn resolve_conditional_holders<S: Sink>(
                                 .sum::<usize>()
                                 .saturating_add(disj.len());
                             let est = vec_grow.saturating_add(
-                                lits_est.saturating_mul(std::mem::size_of::<Lit>()),
+                                lits_est
+                                    .saturating_mul(std::mem::size_of::<Lit>())
+                                    .saturating_mul(2),
                             );
                             if est > 0 && !guard.admit_add(est) {
                                 drop(disj);
@@ -11766,8 +12769,8 @@ fn resolve_conditional_holders<S: Sink>(
                                 guard.release_to(cond_mark);
                                 return AlgebraicOutcome::Stopped;
                             }
-                            let mut body: Vec<Lit> = Vec::new();
-                            let mut head: Vec<Lit> = Vec::new();
+                            let mut body: Vec<Lit> = Vec::with_capacity(lits_est);
+                            let mut head: Vec<Lit> = Vec::with_capacity(lits_est);
                             for &(ci, h) in combo {
                                 let s = &d.store.clauses[ci];
                                 body.extend_from_slice(s.c.body());
@@ -11785,27 +12788,66 @@ fn resolve_conditional_holders<S: Sink>(
                             body.dedup();
                             head.sort_unstable();
                             head.dedup();
-                            if !body.iter().any(|b| head.binary_search(b).is_ok())
-                                && !clause_already_covered(st, &body, &head)
-                            {
-                                to_emit.push((body, head));
-                                combo_emitted = true;
+                            if !body.iter().any(|b| head.binary_search(b).is_ok()) {
+                                let Some(covered) =
+                                    clause_already_covered(st, &body, &head, meter, guard)
+                                else {
+                                    drop(body);
+                                    drop(head);
+                                    drop(to_emit);
+                                    drop(combos);
+                                    drop(clause_holders);
+                                    drop(unique_holders);
+                                    guard.release_to(cond_mark);
+                                    return AlgebraicOutcome::Stopped;
+                                };
+                                if !covered {
+                                    to_emit.push((body, head));
+                                    combo_emitted = true;
+                                }
                             }
                         }
+                    } else {
+                        drop(forced_overlap_disjs);
+                        guard.release_to(combo_mark);
                     }
                     if incomplete == Some(QcrIncomplete::Budget) && !combo_emitted {
                         found.over = true;
                     }
                 }
-                Ok(QcrOutcome::Unsat) => {
+                Ok((QcrOutcome::Unsat, _)) => {
                     // Shrink `combo` by greedy deletion to find a minimal unsatisfiable subset.
+                    let mus_b = combo
+                        .len()
+                        .saturating_mul(std::mem::size_of::<(usize, Ex)>());
+                    if mus_b > 0 && !guard.admit_add(mus_b) {
+                        drop(to_emit);
+                        drop(combos);
+                        drop(clause_holders);
+                        drop(unique_holders);
+                        guard.release_to(cond_mark);
+                        return AlgebraicOutcome::Stopped;
+                    }
                     let mut mus = combo.clone();
                     let mut i = 0;
                     while i < mus.len() && mus.len() > 2 {
+                        let trial_mark = guard.bytes();
+                        let trial_b = mus.len().saturating_mul(std::mem::size_of::<(usize, Ex)>());
+                        if trial_b > 0 && !guard.admit_add(trial_b) {
+                            drop(mus);
+                            drop(to_emit);
+                            drop(combos);
+                            drop(clause_holders);
+                            drop(unique_holders);
+                            guard.release_to(cond_mark);
+                            return AlgebraicOutcome::Stopped;
+                        }
                         let mut trial = mus.clone();
                         trial.remove(i);
                         match test_combo(&trial, guard) {
                             Err(()) => {
+                                drop(trial);
+                                drop(mus);
                                 drop(to_emit);
                                 drop(combos);
                                 drop(clause_holders);
@@ -11813,13 +12855,23 @@ fn resolve_conditional_holders<S: Sink>(
                                 guard.release_to(cond_mark);
                                 return AlgebraicOutcome::Stopped;
                             }
-                            Ok(QcrOutcome::Unsat) => {
+                            Ok((QcrOutcome::Unsat, _)) => {
                                 mus = trial;
+                                // Old `mus` dropped; release its bytes back to `trial_mark`.
+                                guard.release_to(trial_mark);
                             }
-                            Ok(QcrOutcome::Sat {
-                                incomplete: Some(QcrIncomplete::Stopped),
-                                ..
-                            }) => {
+                            Ok((
+                                QcrOutcome::Sat {
+                                    entailed,
+                                    forced_overlap_disjs,
+                                    incomplete: Some(QcrIncomplete::Stopped),
+                                },
+                                _,
+                            )) => {
+                                drop(entailed);
+                                drop(forced_overlap_disjs);
+                                drop(trial);
+                                drop(mus);
                                 drop(to_emit);
                                 drop(combos);
                                 drop(clause_holders);
@@ -11827,7 +12879,18 @@ fn resolve_conditional_holders<S: Sink>(
                                 guard.release_to(cond_mark);
                                 return AlgebraicOutcome::Stopped;
                             }
-                            Ok(QcrOutcome::Sat { .. }) => {
+                            Ok((
+                                QcrOutcome::Sat {
+                                    entailed,
+                                    forced_overlap_disjs,
+                                    ..
+                                },
+                                _,
+                            )) => {
+                                drop(entailed);
+                                drop(forced_overlap_disjs);
+                                drop(trial);
+                                guard.release_to(trial_mark);
                                 i += 1;
                             }
                         }
@@ -11849,9 +12912,13 @@ fn resolve_conditional_holders<S: Sink>(
                             s.c.body().len().saturating_add(s.c.head().len())
                         })
                         .sum::<usize>();
-                    let est = vec_grow
-                        .saturating_add(lits_est.saturating_mul(std::mem::size_of::<Lit>()));
+                    let est = vec_grow.saturating_add(
+                        lits_est
+                            .saturating_mul(std::mem::size_of::<Lit>())
+                            .saturating_mul(2),
+                    );
                     if est > 0 && !guard.admit_add(est) {
+                        drop(mus);
                         drop(to_emit);
                         drop(combos);
                         drop(clause_holders);
@@ -11859,8 +12926,8 @@ fn resolve_conditional_holders<S: Sink>(
                         guard.release_to(cond_mark);
                         return AlgebraicOutcome::Stopped;
                     }
-                    let mut body: Vec<Lit> = Vec::new();
-                    let mut head: Vec<Lit> = Vec::new();
+                    let mut body: Vec<Lit> = Vec::with_capacity(lits_est);
+                    let mut head: Vec<Lit> = Vec::with_capacity(lits_est);
                     for &(ci, h) in &mus {
                         let s = &d.store.clauses[ci];
                         body.extend_from_slice(s.c.body());
@@ -11871,14 +12938,26 @@ fn resolve_conditional_holders<S: Sink>(
                             }
                         }
                     }
+                    drop(mus);
                     body.sort_unstable();
                     body.dedup();
                     head.sort_unstable();
                     head.dedup();
-                    if !body.iter().any(|b| head.binary_search(b).is_ok())
-                        && !clause_already_covered(st, &body, &head)
-                    {
-                        to_emit.push((body, head));
+                    if !body.iter().any(|b| head.binary_search(b).is_ok()) {
+                        let Some(covered) = clause_already_covered(st, &body, &head, meter, guard)
+                        else {
+                            drop(body);
+                            drop(head);
+                            drop(to_emit);
+                            drop(combos);
+                            drop(clause_holders);
+                            drop(unique_holders);
+                            guard.release_to(cond_mark);
+                            return AlgebraicOutcome::Stopped;
+                        };
+                        if !covered {
+                            to_emit.push((body, head));
+                        }
                     }
                 }
             }
@@ -11979,7 +13058,7 @@ fn algebraic_card_run<S: Sink>(
 ) -> AlgebraicOutcome {
     use super::dl_card::{
         CardQuery, FillerExpr, QcrExtra, QcrIncomplete, QcrOutcome, SolveBudget,
-        solve_qcr_with_hooks,
+        solve_qcr_with_retained_hooks,
     };
 
     let saved_extra = found.extra_bytes();
@@ -12007,8 +13086,7 @@ fn algebraic_card_run<S: Sink>(
     let has_bg_ub = has_intrinsic_ub(card);
     let has_atom_caps = !card.bg.atom_caps.is_empty();
 
-    if active.cons.is_empty() && active.forced_self.is_none() && active.distinct_cliques.is_empty()
-    {
+    if active.cons.is_empty() && active.forced_self.is_none() && active.witness_graph.is_empty() {
         // Still check unary (intrinsic-bound) and multi-clause conditional incompatibilities.
         let out = resolve_conditional_holders(
             card,
@@ -12031,7 +13109,7 @@ fn algebraic_card_run<S: Sink>(
     }
 
     // Collect relevant queries: targets whose role interacts with `reachable_roles` and whose
-    // head is not yet satisfied, plus pre-interned subset existentials when an upper bound is active.
+    // head is not yet satisfied, plus pre-interned positive subset existentials when an upper bound is active.
     enum Action {
         Target(usize),
         Exist(Ex),
@@ -12054,10 +13132,10 @@ fn algebraic_card_run<S: Sink>(
             if t.head.iter().any(|h| *h == TOP || st.subs.contains(h)) {
                 continue;
             }
-            let need = std::mem::size_of::<Action>()
-                .saturating_add(std::mem::size_of::<CardQuery>())
-                .saturating_add(t.query.filler().bytes());
-            if !guard.admit_add(need) {
+            if !guard_admit_vec_push(&actions, guard)
+                || !guard_admit_vec_push(&queries, guard)
+                || !guard.admit_add(t.query.filler().bytes())
+            {
                 drop(queries);
                 drop(actions);
                 drop(reachable_roles);
@@ -12081,17 +13159,23 @@ fn algebraic_card_run<S: Sink>(
     }
 
     if (active.has_max || has_atom_caps) && active.has_min {
-        for (r, subset, ex) in &card.subset_exists {
+        for (r, pos_subset, neg_subset, ex) in &card.subset_exists {
+            if !neg_subset.is_empty() || pos_subset.is_empty() {
+                continue;
+            }
             if active.roles.contains(r) && !st.subs.contains(ex) {
-                let filler = if subset.len() == 1 {
-                    FillerExpr::Atom(subset[0])
+                let filler_est = if pos_subset.len() == 1 {
+                    0
                 } else {
-                    FillerExpr::and(subset.iter().map(|&a| FillerExpr::Atom(a)).collect())
+                    pos_subset
+                        .len()
+                        .saturating_mul(std::mem::size_of::<FillerExpr>())
+                        .saturating_mul(2)
                 };
-                let need = std::mem::size_of::<Action>()
-                    .saturating_add(std::mem::size_of::<CardQuery>())
-                    .saturating_add(filler.bytes());
-                if !guard.admit_add(need) {
+                if !guard_admit_vec_push(&actions, guard)
+                    || !guard_admit_vec_push(&queries, guard)
+                    || (filler_est > 0 && !guard.admit_add(filler_est))
+                {
                     drop(queries);
                     drop(actions);
                     drop(reachable_roles);
@@ -12101,6 +13185,11 @@ fn algebraic_card_run<S: Sink>(
                     let _ = finish_card_meter(meter, guard);
                     return AlgebraicOutcome::Stopped;
                 }
+                let filler = if pos_subset.len() == 1 {
+                    FillerExpr::Atom(pos_subset[0])
+                } else {
+                    FillerExpr::and(pos_subset.iter().map(|&a| FillerExpr::Atom(a)).collect())
+                };
                 actions.push(Action::Exist(*ex));
                 queries.push(CardQuery::AtLeast {
                     role: *r,
@@ -12142,16 +13231,16 @@ fn algebraic_card_run<S: Sink>(
         forced_self: active.forced_self.as_ref(),
         covered_overlaps: Some(&card.subset_exists),
         already_active_ex: Some(&st.subs),
-        distinct_cliques: &active.distinct_cliques,
+        witness_graph: (!active.witness_graph.is_empty()).then_some(&active.witness_graph),
         verify_overlaps: active.has_compact_min && (active.has_max || has_atom_caps),
     };
 
-    let outcome = {
+    let (outcome, _retained_out) = {
         let mut hooks = GuardHooks {
             guard,
             meter: &meter,
         };
-        solve_qcr_with_hooks(
+        solve_qcr_with_retained_hooks(
             &active.cons,
             &queries,
             &card.bg,
@@ -12179,33 +13268,9 @@ fn algebraic_card_run<S: Sink>(
             incomplete,
         } => {
             drop(queries);
-            // Retain admission for returned `entailed` and `forced_overlap_disjs` while emitting,
-            // and keep live `active`, `reachable_roles`, and `actions` covered across `push_admitted`.
-            let out_bytes = entailed
-                .capacity()
-                .saturating_mul(std::mem::size_of::<usize>())
-                .saturating_add(
-                    forced_overlap_disjs
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<Vec<Ex>>()),
-                )
-                .saturating_add(
-                    forced_overlap_disjs
-                        .iter()
-                        .map(|v| v.capacity().saturating_mul(std::mem::size_of::<Ex>()))
-                        .sum::<usize>(),
-                );
-            if out_bytes > 0 && !guard.admit_add(out_bytes) {
-                drop(entailed);
-                drop(forced_overlap_disjs);
-                drop(actions);
-                drop(reachable_roles);
-                drop(active);
-                found.set_extra_bytes(saved_extra);
-                guard.release_to(found.held_bytes());
-                let _ = finish_card_meter(meter, guard);
-                return AlgebraicOutcome::Stopped;
-            }
+            // `entailed` and `forced_overlap_disjs` ALREADY hold their retained admission on
+            // `guard` from `solve_qcr_with_retained_hooks`; keep live `active`, `reachable_roles`,
+            // `actions`, and output vectors covered across `found.push_admitted`.
             let emit_extra = guard
                 .bytes()
                 .saturating_sub(found.held_bytes())
@@ -12249,8 +13314,20 @@ fn algebraic_card_run<S: Sink>(
             let mut emitted_overlap = false;
             if !clash && !stopped {
                 for disj in forced_overlap_disjs {
+                    let head_b = disj.len().saturating_mul(std::mem::size_of::<Lit>());
+                    if head_b > 0 && !guard.admit_add(head_b) {
+                        drop(disj);
+                        stopped = true;
+                        break;
+                    }
                     let head: Vec<Lit> = disj.into_iter().map(Lit::x).collect();
-                    if clause_already_covered(st, &[], &head) {
+                    let Some(covered) = clause_already_covered(st, &[], &head, &meter, guard)
+                    else {
+                        drop(head);
+                        stopped = true;
+                        break;
+                    };
+                    if covered {
                         continue;
                     }
                     emitted_overlap = true;
@@ -12266,6 +13343,8 @@ fn algebraic_card_run<S: Sink>(
                         }
                     }
                 }
+            } else {
+                drop(forced_overlap_disjs);
             }
             drop(actions);
             found.set_extra_bytes(active_extra);
@@ -18881,5 +19960,66 @@ mod nom_ix_tests {
             completed < 50,
             "must stop promptly near 43 solves, completed={completed}"
         );
+    }
+
+    #[test]
+    fn r3_p2_clause_already_covered_polls_bounded_spans() {
+        use super::*;
+        use std::cell::Cell;
+
+        struct WorkBoundedSink<'a> {
+            run: &'a DlRun,
+            limit: usize,
+            stopped: Cell<bool>,
+            cadence: Cell<usize>,
+        }
+        impl Sink for WorkBoundedSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn worked(&mut self, n: usize) {
+                self.run.count(n);
+                if self.run.work() >= self.limit {
+                    self.stopped.set(true);
+                }
+            }
+            fn stopped(&self) -> bool {
+                self.stopped.get()
+            }
+            fn go_on(&self) -> bool {
+                !self.stopped.get()
+            }
+            fn meter_reads(&self) -> Option<&Cell<usize>> {
+                Some(&self.cadence)
+            }
+        }
+
+        let mut st = State::default();
+        {
+            let store = &mut ds(&mut st).store;
+            for i in 0..1024u32 {
+                let c = Clause::new(Vec::new(), vec![Lit::x(10 + i), Lit::x(2000 + i)]);
+                assert!(store.add(c).is_some());
+            }
+        }
+        let run = DlRun::new(false, Default::default());
+        let mut sink = WorkBoundedSink {
+            run: &run,
+            limit: 1,
+            stopped: Cell::new(false),
+            cadence: Cell::new(0),
+        };
+        let mut guard = Guard::new(&mut sink);
+        let meter = Meter::new(Bill::Work);
+        let probe_head = [Lit::x(99_999)];
+        let res = clause_already_covered(&st, &[], &probe_head, &meter, &mut guard);
+        drop(guard);
+        assert_eq!(
+            res, None,
+            "clause_already_covered must poll meter and stop promptly on large clause store"
+        );
+        assert!(sink.stopped.get());
     }
 }

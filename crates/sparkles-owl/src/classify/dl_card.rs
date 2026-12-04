@@ -115,6 +115,19 @@ impl ExactInt {
         }
     }
 
+    fn into_negated(self) -> Self {
+        match self {
+            Self::Small(v) => match v.checked_neg() {
+                Some(n) => Self::Small(n),
+                None => Self::Big {
+                    neg: false,
+                    limbs: vec![0, 1u64 << 63],
+                },
+            },
+            Self::Big { neg, limbs } => Self::from_mag(!neg, limbs),
+        }
+    }
+
     fn to_mag(&self) -> (bool, Vec<u64>) {
         match self {
             Self::Small(0) => (false, Vec::new()),
@@ -638,6 +651,16 @@ impl Neg for &Rat {
     }
 }
 
+impl Neg for Rat {
+    type Output = Rat;
+    fn neg(self) -> Rat {
+        Rat {
+            num: self.num.into_negated(),
+            den: self.den,
+        }
+    }
+}
+
 impl Add for &Rat {
     type Output = Rat;
     fn add(self, rhs: &Rat) -> Rat {
@@ -757,7 +780,119 @@ pub(crate) fn hash_table_bytes(cap: usize, entry_size: usize) -> usize {
         .max(4);
     buckets
         .saturating_mul(entry_size.saturating_add(1))
-        .saturating_add(16)
+        .saturating_add(32)
+}
+
+#[inline]
+fn min_vec_cap<T>() -> usize {
+    let s = size_of::<T>();
+    if s == 1 {
+        8
+    } else if s <= 1024 {
+        4
+    } else {
+        1
+    }
+}
+
+/// Admits growth for pushing 1 element into `v`, covering both old and new buffers across
+/// reallocation. Returns `Some(old_cap_bytes_to_release_after_push)` or `None` if refused.
+#[inline]
+fn admit_vec_push<T>(v: &Vec<T>, hooks: &mut HookTracker<'_>) -> Option<usize> {
+    if v.len() < v.capacity() {
+        return Some(0);
+    }
+    let old_cap = v.capacity();
+    let new_cap = old_cap.saturating_mul(2).max(min_vec_cap::<T>());
+    let new_bytes = new_cap.checked_mul(size_of::<T>())?;
+    if !hooks.take(new_bytes) {
+        return None;
+    }
+    Some(old_cap.saturating_mul(size_of::<T>()))
+}
+
+/// Admits growth for reserving `add` more elements into `v`, covering both old and new
+/// buffers across reallocation.
+#[inline]
+fn admit_vec_reserve<T>(v: &Vec<T>, add: usize, hooks: &mut HookTracker<'_>) -> Option<usize> {
+    let need_len = v.len().checked_add(add)?;
+    if need_len <= v.capacity() {
+        return Some(0);
+    }
+    let old_cap = v.capacity();
+    let new_cap = old_cap
+        .saturating_mul(2)
+        .max(need_len)
+        .max(min_vec_cap::<T>());
+    let new_bytes = new_cap.checked_mul(size_of::<T>())?;
+    if !hooks.take(new_bytes) {
+        return None;
+    }
+    Some(old_cap.saturating_mul(size_of::<T>()))
+}
+
+/// Admits hash-table growth for inserting 1 new entry into a map/set of length `cur_len`,
+/// covering both old and new tables during rehash. Returns `Some(old_table_bytes)` to
+/// release AFTER the insertion, or `None` if refused.
+#[inline]
+fn admit_map_grow<K, V>(
+    cur_len: usize,
+    tracked_cap: &mut usize,
+    tracked_bytes: &mut usize,
+    hooks: &mut HookTracker<'_>,
+) -> Option<usize> {
+    let next_len = cur_len.saturating_add(1);
+    if next_len <= *tracked_cap {
+        return Some(0);
+    }
+    let new_bytes = hash_table_bytes(next_len, size_of::<(K, V)>());
+    if !hooks.take(new_bytes) {
+        return None;
+    }
+    let old_bytes = *tracked_bytes;
+    let buckets = ((next_len.saturating_mul(8)) / 7)
+        .saturating_add(1)
+        .next_power_of_two()
+        .max(4);
+    *tracked_cap = (buckets.saturating_mul(7)) / 8;
+    *tracked_bytes = new_bytes;
+    Some(old_bytes)
+}
+
+/// Atomically transfers a rational cell `*cell = next_val` with zero unbooked window:
+/// when `next_val` requires more heap limbs than `*cell`, keeps `delta` out of `op_scratch`
+/// (taking only `delta.saturating_sub(op_scratch)` if needed) and releases only the leftover
+/// AFTER overwriting `*cell`; when `next_val` shrinks, overwrites `*cell` BEFORE releasing
+/// `op_scratch + (old_h - new_h)`.
+#[inline]
+fn transfer_rat_cell(
+    cell: &mut Rat,
+    next_val: Rat,
+    op_scratch: usize,
+    limb_bytes: &mut usize,
+    hooks: &mut HookTracker<'_>,
+) -> bool {
+    let old_h = cell.heap_bytes();
+    let new_h = next_val.heap_bytes();
+    if new_h > old_h {
+        let delta = new_h - old_h;
+        if delta > op_scratch && !hooks.take(delta - op_scratch) {
+            drop(next_val);
+            hooks.release(op_scratch);
+            return false;
+        }
+        *cell = next_val;
+        *limb_bytes = limb_bytes.saturating_add(delta);
+        if op_scratch > delta {
+            hooks.release(op_scratch - delta);
+        }
+    } else {
+        *cell = next_val;
+        let back = old_h - new_h;
+        *limb_bytes = limb_bytes.saturating_sub(back);
+        hooks.release(op_scratch.saturating_add(back));
+    }
+    true
 }
 
 /// Cooperative cancellation, work metering, and scoped transient memory admission
@@ -858,6 +993,15 @@ impl<'a> HookTracker<'a> {
         } else {
             false
         }
+    }
+
+    /// Consumes the tracker without releasing currently held credit, returning the
+    /// retained byte count to the caller so live result buffers stay admitted across return.
+    #[inline]
+    fn into_held(mut self) -> usize {
+        let h = self.held;
+        self.held = 0;
+        h
     }
 }
 
@@ -1147,14 +1291,14 @@ impl SimplexTableau {
         // Eliminate basic artificial variables from the Phase I objective row.
         for (i, &b) in basis.iter().enumerate() {
             if b >= real_cols {
-                if hooks.poll(width) {
-                    drop(obj);
-                    drop(rows);
-                    drop(basis);
-                    hooks.release_to(entry_mark);
-                    return Err(LpStatus::Stopped);
-                }
-                for (oc, rc) in obj.iter_mut().zip(rows[i].iter()) {
+                for (ci, (oc, rc)) in obj.iter_mut().zip(rows[i].iter()).enumerate() {
+                    if ci.is_multiple_of(16) && hooks.poll(width.saturating_sub(ci).min(16)) {
+                        drop(obj);
+                        drop(rows);
+                        drop(basis);
+                        hooks.release_to(entry_mark);
+                        return Err(LpStatus::Stopped);
+                    }
                     if !rc.is_zero() {
                         let op_scratch = oc.binop_scratch(rc);
                         if !hooks.take(op_scratch) {
@@ -1164,25 +1308,13 @@ impl SimplexTableau {
                             hooks.release_to(entry_mark);
                             return Err(LpStatus::Stopped);
                         }
-                        let old_h = oc.heap_bytes();
                         let next_val = &*oc - rc;
-                        let new_h = next_val.heap_bytes();
-                        *oc = next_val;
-                        hooks.release(op_scratch);
-                        if new_h > old_h {
-                            let delta = new_h - old_h;
-                            if !hooks.take(delta) {
-                                drop(obj);
-                                drop(rows);
-                                drop(basis);
-                                hooks.release_to(entry_mark);
-                                return Err(LpStatus::Stopped);
-                            }
-                            limb_bytes = limb_bytes.saturating_add(delta);
-                        } else if old_h > new_h {
-                            let back = old_h - new_h;
-                            limb_bytes = limb_bytes.saturating_sub(back);
-                            hooks.release(back);
+                        if !transfer_rat_cell(oc, next_val, op_scratch, &mut limb_bytes, hooks) {
+                            drop(obj);
+                            drop(rows);
+                            drop(basis);
+                            hooks.release_to(entry_mark);
+                            return Err(LpStatus::Stopped);
                         }
                     }
                 }
@@ -1308,8 +1440,22 @@ impl SimplexTableau {
         // Admit the clean buffers alongside the old buffers during compaction, plus cloned limbs.
         let mut clean_limbs = 0usize;
         for (i, row) in rows.iter().enumerate() {
+            if i > 0 && i.is_multiple_of(16) && hooks.poll(1) {
+                drop(keep_row);
+                drop(rows);
+                drop(basis);
+                hooks.release_to(entry_mark);
+                return Err(LpStatus::Stopped);
+            }
             if keep_row[i] {
-                for cell in &row[..real_cols] {
+                for (ci, cell) in row[..real_cols].iter().enumerate() {
+                    if ci.is_multiple_of(32) && ci > 0 && hooks.poll(1) {
+                        drop(keep_row);
+                        drop(rows);
+                        drop(basis);
+                        hooks.release_to(entry_mark);
+                        return Err(LpStatus::Stopped);
+                    }
                     clean_limbs = clean_limbs.saturating_add(cell.heap_bytes());
                 }
                 clean_limbs = clean_limbs.saturating_add(row[total_cols].heap_bytes());
@@ -1325,7 +1471,12 @@ impl SimplexTableau {
 
         let mut clean_rows = Vec::with_capacity(kept_count);
         let mut clean_basis = Vec::with_capacity(kept_count);
+        let mut stopped = false;
         for (i, row) in rows.into_iter().enumerate() {
+            if i > 0 && i.is_multiple_of(16) && hooks.poll(1) {
+                stopped = true;
+                break;
+            }
             if !keep_row[i] {
                 continue;
             }
@@ -1337,6 +1488,12 @@ impl SimplexTableau {
         }
         drop(keep_row);
         drop(basis);
+        if stopped {
+            drop(clean_rows);
+            drop(clean_basis);
+            hooks.release_to(entry_mark);
+            return Err(LpStatus::Stopped);
+        }
         // Release the old Phase I buffers and keep only the compacted tableau charged.
         let tab = Self {
             nvars,
@@ -1373,29 +1530,12 @@ impl SimplexTableau {
                         hooks.release(pval_heap);
                         return false;
                     }
-                    let old_h = cell.heap_bytes();
                     let next_val = &*cell / &pval;
-                    let new_h = next_val.heap_bytes();
-                    if new_h > old_h {
-                        let delta = new_h - old_h;
-                        if !hooks.take(delta) {
-                            drop(next_val);
-                            hooks.release(op_scratch);
-                            drop(pval);
-                            hooks.release(pval_heap);
-                            return false;
-                        }
-                        *limb_bytes = limb_bytes.saturating_add(delta);
-                        *cell = next_val;
-                    } else {
-                        *cell = next_val;
-                        if old_h > new_h {
-                            let back = old_h - new_h;
-                            *limb_bytes = limb_bytes.saturating_sub(back);
-                            hooks.release(back);
-                        }
+                    if !transfer_rat_cell(cell, next_val, op_scratch, limb_bytes, hooks) {
+                        drop(pval);
+                        hooks.release(pval_heap);
+                        return false;
                     }
-                    hooks.release(op_scratch);
                 }
             }
         }
@@ -1441,30 +1581,16 @@ impl SimplexTableau {
                         hooks.release(prow_bytes);
                         return false;
                     }
-                    let old_h = row[c].heap_bytes();
                     let delta = &factor * &prow[c];
                     let next_val = &row[c] - &delta;
                     drop(delta);
-                    let new_h = next_val.heap_bytes();
-                    if new_h > old_h {
-                        let add = new_h - old_h;
-                        if !hooks.take(add) {
-                            drop(next_val);
-                            hooks.release(op_scratch);
-                            drop(factor);
-                            hooks.release(f_heap);
-                            drop(prow);
-                            hooks.release(prow_bytes);
-                            return false;
-                        }
-                        *limb_bytes = limb_bytes.saturating_add(add);
-                    } else if old_h > new_h {
-                        let back = old_h - new_h;
-                        *limb_bytes = limb_bytes.saturating_sub(back);
-                        hooks.release(back);
+                    if !transfer_rat_cell(&mut row[c], next_val, op_scratch, limb_bytes, hooks) {
+                        drop(factor);
+                        hooks.release(f_heap);
+                        drop(prow);
+                        hooks.release(prow_bytes);
+                        return false;
                     }
-                    row[c] = next_val;
-                    hooks.release(op_scratch);
                 }
             }
             let old_p = row[pivot_col].heap_bytes();
@@ -1496,30 +1622,17 @@ impl SimplexTableau {
                         hooks.release(prow_bytes);
                         return false;
                     }
-                    let old_h = obj_row[c].heap_bytes();
                     let delta = &factor * &prow[c];
                     let next_val = &obj_row[c] - &delta;
                     drop(delta);
-                    let new_h = next_val.heap_bytes();
-                    if new_h > old_h {
-                        let add = new_h - old_h;
-                        if !hooks.take(add) {
-                            drop(next_val);
-                            hooks.release(op_scratch);
-                            drop(factor);
-                            hooks.release(f_heap);
-                            drop(prow);
-                            hooks.release(prow_bytes);
-                            return false;
-                        }
-                        *limb_bytes = limb_bytes.saturating_add(add);
-                    } else if old_h > new_h {
-                        let back = old_h - new_h;
-                        *limb_bytes = limb_bytes.saturating_sub(back);
-                        hooks.release(back);
+                    if !transfer_rat_cell(&mut obj_row[c], next_val, op_scratch, limb_bytes, hooks)
+                    {
+                        drop(factor);
+                        hooks.release(f_heap);
+                        drop(prow);
+                        hooks.release(prow_bytes);
+                        return false;
                     }
-                    obj_row[c] = next_val;
-                    hooks.release(op_scratch);
                 }
             }
             let old_p = obj_row[pivot_col].heap_bytes();
@@ -1590,24 +1703,29 @@ impl SimplexTableau {
                 if replace {
                     let new_h = ratio.heap_bytes();
                     if new_h > best_heap {
-                        let add = new_h - best_heap;
-                        if !hooks.take(add) {
+                        let delta = new_h - best_heap;
+                        if delta > op_scratch && !hooks.take(delta - op_scratch) {
                             drop(ratio);
                             hooks.release(op_scratch);
                             drop(best);
                             hooks.release(best_heap);
                             return SimplexLoop::Stopped;
                         }
+                        best = Some((i, ratio));
                         best_heap = new_h;
-                    } else if best_heap > new_h {
-                        hooks.release(best_heap - new_h);
+                        if op_scratch > delta {
+                            hooks.release(op_scratch - delta);
+                        }
+                    } else {
+                        let back = best_heap - new_h;
+                        best = Some((i, ratio));
                         best_heap = new_h;
+                        hooks.release(op_scratch.saturating_add(back));
                     }
-                    best = Some((i, ratio));
                 } else {
                     drop(ratio);
+                    hooks.release(op_scratch);
                 }
-                hooks.release(op_scratch);
             }
             let leave = match best {
                 Some((leave, r)) => {
@@ -1684,18 +1802,27 @@ impl SimplexTableau {
             .sum();
         for &(v, c) in objective {
             debug_assert!(v < self.nvars);
-            obj[v] = &obj[v] + &Rat::from_i128(i128::from(c));
+            let addend = Rat::from_i128(i128::from(c));
+            let op_scratch = obj[v].binop_scratch(&addend);
+            if op_scratch > 0 && !hooks.take(op_scratch) {
+                drop(obj);
+                drop(rows);
+                drop(basis);
+                hooks.release_to(entry_mark);
+                return LpStatus::Stopped;
+            }
+            let next_val = &obj[v] + &addend;
+            if !transfer_rat_cell(&mut obj[v], next_val, op_scratch, &mut limb_bytes, hooks) {
+                drop(obj);
+                drop(rows);
+                drop(basis);
+                hooks.release_to(entry_mark);
+                return LpStatus::Stopped;
+            }
         }
         // Eliminate basic variables from the objective row.
         for (i, &b) in basis.iter().enumerate() {
             if !obj[b].is_zero() {
-                if hooks.poll(width) {
-                    drop(obj);
-                    drop(rows);
-                    drop(basis);
-                    hooks.release_to(entry_mark);
-                    return LpStatus::Stopped;
-                }
                 let f_heap = obj[b].heap_bytes();
                 if f_heap > 0 && !hooks.take(f_heap) {
                     drop(obj);
@@ -1705,7 +1832,15 @@ impl SimplexTableau {
                     return LpStatus::Stopped;
                 }
                 let factor = obj[b].clone();
-                for (oc, rc) in obj.iter_mut().zip(rows[i].iter()) {
+                for (ci, (oc, rc)) in obj.iter_mut().zip(rows[i].iter()).enumerate() {
+                    if ci.is_multiple_of(16) && hooks.poll(width.saturating_sub(ci).min(16)) {
+                        drop(factor);
+                        drop(obj);
+                        drop(rows);
+                        drop(basis);
+                        hooks.release_to(entry_mark);
+                        return LpStatus::Stopped;
+                    }
                     if !rc.is_zero() {
                         let op_scratch = oc.mul_sub_scratch(&factor, rc);
                         if !hooks.take(op_scratch) {
@@ -1716,31 +1851,17 @@ impl SimplexTableau {
                             hooks.release_to(entry_mark);
                             return LpStatus::Stopped;
                         }
-                        let old_h = oc.heap_bytes();
                         let delta = &factor * rc;
                         let next_val = &*oc - &delta;
                         drop(delta);
-                        let new_h = next_val.heap_bytes();
-                        if new_h > old_h {
-                            let add = new_h - old_h;
-                            if !hooks.take(add) {
-                                drop(next_val);
-                                hooks.release(op_scratch);
-                                drop(factor);
-                                drop(obj);
-                                drop(rows);
-                                drop(basis);
-                                hooks.release_to(entry_mark);
-                                return LpStatus::Stopped;
-                            }
-                            limb_bytes = limb_bytes.saturating_add(add);
-                        } else if old_h > new_h {
-                            let back = old_h - new_h;
-                            limb_bytes = limb_bytes.saturating_sub(back);
-                            hooks.release(back);
+                        if !transfer_rat_cell(oc, next_val, op_scratch, &mut limb_bytes, hooks) {
+                            drop(factor);
+                            drop(obj);
+                            drop(rows);
+                            drop(basis);
+                            hooks.release_to(entry_mark);
+                            return LpStatus::Stopped;
                         }
-                        *oc = next_val;
-                        hooks.release(op_scratch);
                     }
                 }
                 let old_b = obj[b].heap_bytes();
@@ -1764,19 +1885,32 @@ impl SimplexTableau {
             &mut limb_bytes,
             hooks,
         );
-        let result = match status {
+        let (result, retained_val_bytes) = match status {
             SimplexLoop::Optimal => {
-                let value = -&obj[self.real_cols];
-                LpStatus::Optimal(value)
+                // Move out of `obj` before negating so no limb copy overlaps with `obj`,
+                // and keep the returned rational's heap limbs charged on `hooks` until the
+                // caller drops it.
+                let moved = std::mem::replace(&mut obj[self.real_cols], Rat::ZERO);
+                if matches!(moved.num, ExactInt::Small(i128::MIN)) && !hooks.take(16) {
+                    drop(moved);
+                    drop(obj);
+                    drop(rows);
+                    drop(basis);
+                    hooks.release_to(entry_mark);
+                    return LpStatus::Stopped;
+                }
+                let value = -moved;
+                let vb = value.heap_bytes();
+                (LpStatus::Optimal(value), vb)
             }
-            SimplexLoop::Unbounded => LpStatus::Unbounded,
-            SimplexLoop::Budget => LpStatus::Budget,
-            SimplexLoop::Stopped => LpStatus::Stopped,
+            SimplexLoop::Unbounded => (LpStatus::Unbounded, 0),
+            SimplexLoop::Budget => (LpStatus::Budget, 0),
+            SimplexLoop::Stopped => (LpStatus::Stopped, 0),
         };
         drop(obj);
         drop(rows);
         drop(basis);
-        hooks.release_to(entry_mark);
+        hooks.release_to(entry_mark.saturating_add(retained_val_bytes));
         result
     }
 }
@@ -1990,7 +2124,6 @@ fn solve_ilp_tracked(
                 return IlpStatus::Stopped;
             }
             let out = vec![0; nvars];
-            hooks.release_to(entry_mark);
             return IlpStatus::Sat(out);
         }
         PresolveOutcome::Unsat => return IlpStatus::Unsat,
@@ -2048,7 +2181,6 @@ fn solve_ilp_tracked(
                     return IlpStatus::Stopped;
                 }
                 let out = vec![0; nvars];
-                hooks.release_to(entry_mark);
                 return IlpStatus::Sat(out);
             }
             PresolveOutcome::NeedSimplex => {}
@@ -2112,7 +2244,8 @@ fn solve_ilp_tracked(
                 if better {
                     let new_h = d.heap_bytes();
                     if new_h > best_frac_heap {
-                        if !hooks.take(new_h - best_frac_heap) {
+                        let delta = new_h - best_frac_heap;
+                        if delta > op_scratch && !hooks.take(delta - op_scratch) {
                             drop(d);
                             hooks.release(op_scratch);
                             drop(best_frac);
@@ -2122,16 +2255,21 @@ fn solve_ilp_tracked(
                             hooks.release_to(entry_mark);
                             return IlpStatus::Stopped;
                         }
+                        best_frac = Some((v, d));
                         best_frac_heap = new_h;
-                    } else if best_frac_heap > new_h {
-                        hooks.release(best_frac_heap - new_h);
+                        if op_scratch > delta {
+                            hooks.release(op_scratch - delta);
+                        }
+                    } else {
+                        let back = best_frac_heap - new_h;
+                        best_frac = Some((v, d));
                         best_frac_heap = new_h;
+                        hooks.release(op_scratch.saturating_add(back));
                     }
-                    best_frac = Some((v, d));
                 } else {
                     drop(d);
+                    hooks.release(op_scratch);
                 }
-                hooks.release(op_scratch);
             }
         }
 
@@ -2173,7 +2311,9 @@ fn solve_ilp_tracked(
                 int_sol.push(u);
             }
             drop(sol);
-            hooks.release_to(entry_mark);
+            // Keep `int_sol_bytes` charged on `hooks` so callers own live witness credit
+            // without a nonterminal release deficit.
+            hooks.release_to(entry_mark.saturating_add(int_sol_bytes));
             return IlpStatus::Sat(int_sol);
         };
 
@@ -2303,6 +2443,7 @@ fn lp_min_unit_sum(
     if vars.is_empty() {
         return LpMinResult::Val(0);
     }
+    let mark = hooks.held();
     let obj_bytes = vars.len().saturating_mul(size_of::<(usize, i64)>());
     if !hooks.take(obj_bytes) {
         return LpMinResult::Stopped;
@@ -2310,21 +2451,28 @@ fn lp_min_unit_sum(
     let obj: Vec<(usize, i64)> = vars.iter().map(|&v| (v, 1)).collect();
     let res = match tab.minimize(&obj, max_pivots, hooks) {
         LpStatus::Optimal(value) => {
-            if value.is_neg() {
+            let out = if value.is_neg() {
                 LpMinResult::Val(0)
             } else {
-                match value.ceil_u128() {
-                    Some(v) => LpMinResult::Val(v),
-                    None => LpMinResult::Budget,
+                let op_scratch = value.binop_scratch(&Rat::ONE);
+                if op_scratch > 0 && !hooks.take(op_scratch) {
+                    LpMinResult::Stopped
+                } else {
+                    match value.ceil_u128() {
+                        Some(v) => LpMinResult::Val(v),
+                        None => LpMinResult::Budget,
+                    }
                 }
-            }
+            };
+            drop(value);
+            out
         }
         LpStatus::Unbounded => LpMinResult::Val(0),
         LpStatus::Budget | LpStatus::Infeasible => LpMinResult::Budget,
         LpStatus::Stopped => LpMinResult::Stopped,
     };
     drop(obj);
-    hooks.release(obj_bytes);
+    hooks.release_to(mark);
     res
 }
 
@@ -2338,6 +2486,7 @@ fn lp_max_unit_sum(
     if vars.is_empty() {
         return LpMaxResult::Finite(0);
     }
+    let mark = hooks.held();
     let obj_bytes = vars.len().saturating_mul(size_of::<(usize, i64)>());
     if !hooks.take(obj_bytes) {
         return LpMaxResult::Stopped;
@@ -2345,13 +2494,23 @@ fn lp_max_unit_sum(
     let obj: Vec<(usize, i64)> = vars.iter().map(|&v| (v, -1)).collect();
     let res = match tab.minimize(&obj, max_pivots, hooks) {
         LpStatus::Optimal(value) => {
-            let max_val = -&value;
-            if max_val.is_neg() {
-                LpMaxResult::Finite(0)
+            let need_neg = if matches!(value.num, ExactInt::Small(i128::MIN)) {
+                16
             } else {
-                match max_val.floor_u128() {
-                    Some(v) => LpMaxResult::Finite(v),
-                    None => LpMaxResult::Budget,
+                0
+            };
+            let op_scratch = value.binop_scratch(&Rat::ONE).saturating_add(need_neg);
+            if op_scratch > 0 && !hooks.take(op_scratch) {
+                LpMaxResult::Stopped
+            } else {
+                let max_val = -value;
+                if max_val.is_neg() {
+                    LpMaxResult::Finite(0)
+                } else {
+                    match max_val.floor_u128() {
+                        Some(v) => LpMaxResult::Finite(v),
+                        None => LpMaxResult::Budget,
+                    }
                 }
             }
         }
@@ -2360,7 +2519,7 @@ fn lp_max_unit_sum(
         LpStatus::Stopped => LpMaxResult::Stopped,
     };
     drop(obj);
-    hooks.release(obj_bytes);
+    hooks.release_to(mark);
     res
 }
 
@@ -2707,26 +2866,682 @@ pub(crate) struct ForcedSelf {
     pub(crate) filler: FillerExpr,
 }
 
-/// Weighted witness in a pairwise-distinct clique (all items in the same clique cannot alias
-/// to the same domain element).
-pub(crate) type DistinctItem = (Role, FillerExpr, u64);
+/// Pre-interned signed filler-cube existential `(role, pos_atoms, neg_atoms, exist_ex)`:
+/// both `pos_atoms` and `neg_atoms` are sorted deduplicated atom IDs with `pos ∩ neg = ∅`,
+/// representing `∃role.(⋀_{a ∈ pos} a ⊓ ⋀_{b ∈ neg} ¬b)`.
+pub(crate) type SignedOverlap = (Role, Vec<u32>, Vec<u32>, Ex);
+
+/// Full pairwise-distinctness graph over active single-successor witnesses
+/// (`Node::Exist` and rooted `r(x, c)` edges).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WitnessGraph {
+    /// Each vertex is one witness `(role, filler)`.
+    pub(crate) witnesses: Vec<(Role, FillerExpr)>,
+    /// Undirected edges `(i, j)` with `i < j` between provably distinct witnesses.
+    pub(crate) edges: Vec<(usize, usize)>,
+    /// Set when edge scanning hit a safety cap on very large witness sets; prevents
+    /// certifying `Sat` as complete unless verified without abstraction.
+    pub(crate) abstracted: bool,
+}
+
+impl WitnessGraph {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.witnesses.is_empty() && self.edges.is_empty() && !self.abstracted
+    }
+}
 
 /// Additional context passed from Tier D saturation into [`solve_qcr_with_hooks`].
 #[derive(Clone, Copy, Default)]
 pub(crate) struct QcrExtra<'a> {
     pub(crate) forced_self: Option<&'a ForcedSelf>,
-    /// When `Some`, lists `(role, sorted_atoms, exist_ex)` subsets that have pre-interned
-    /// existential feedback checks.
-    pub(crate) covered_overlaps: Option<&'a [(Role, Vec<u32>, Ex)]>,
+    /// When `Some`, lists `(role, pos_atoms, neg_atoms, exist_ex)` signed cubes that have
+    /// pre-interned existential feedback checks.
+    pub(crate) covered_overlaps: Option<&'a [SignedOverlap]>,
     /// Already-active unit `Ex` atoms in the current context (overlaps whose existential is
     /// already active do not need to be re-emitted).
     pub(crate) already_active_ex: Option<&'a super::saturate::Subs>,
-    /// Cross-bucket cliques of provably distinct ordinary/rooted witnesses enforced via
-    /// Hall's subset lower bounds (`∑_{v ∈ ⋃_{i ∈ S} V_i} x_v ≥ ∑_{i ∈ S} w_i`).
-    pub(crate) distinct_cliques: &'a [Vec<DistinctItem>],
+    /// Full pairwise-distinctness graph over active single-successor witnesses.
+    pub(crate) witness_graph: Option<&'a WitnessGraph>,
     /// Whether to run the overlap soundness & forced-disjunction check (needed when a compact
     /// minimum coexists with an explicit or intrinsic upper bound).
     pub(crate) verify_overlaps: bool,
+}
+
+fn qcr_outcome_bytes(out: &QcrOutcome) -> usize {
+    match out {
+        QcrOutcome::Unsat => 0,
+        QcrOutcome::Sat {
+            entailed,
+            forced_overlap_disjs,
+            ..
+        } => entailed
+            .capacity()
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(
+                forced_overlap_disjs
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<Ex>>()),
+            )
+            .saturating_add(
+                forced_overlap_disjs
+                    .iter()
+                    .map(|v| v.capacity().saturating_mul(size_of::<Ex>()))
+                    .sum::<usize>(),
+            ),
+    }
+}
+
+enum ChromaticResult {
+    Exact(usize),
+    LowerBound(usize),
+    Stopped,
+}
+
+/// Computes the exact chromatic number (or a sound lower bound when a connected component is
+/// large/hard) of the induced subgraph on `sub_nodes` (indices into `comp_adj`), decomposing
+/// by connected components (`χ(G₁ ⊔ G₂) = max(χ(G₁), χ(G₂))`) and polling/admitting all
+/// scratch buffers through `hooks`.
+fn induced_chromatic_number(
+    sub_nodes: &[usize],
+    comp_adj: &[Vec<usize>],
+    hooks: &mut HookTracker<'_>,
+) -> ChromaticResult {
+    let k_all = sub_nodes.len();
+    if k_all <= 1 {
+        return ChromaticResult::Exact(k_all);
+    }
+    // First strip isolated vertices (degree 0 inside `sub_nodes`): any non-empty graph has
+    // `χ >= 1`, and isolated vertices never increase `χ` above 1.
+    let outer_mark = hooks.held();
+    let n_comp = comp_adj.len();
+    let in_sub_bytes = n_comp.saturating_mul(size_of::<bool>());
+    if !hooks.take(in_sub_bytes) {
+        return ChromaticResult::Stopped;
+    }
+    let mut in_sub = vec![false; n_comp];
+    for &u in sub_nodes {
+        in_sub[u] = true;
+    }
+    let mut active_nodes: Vec<usize> = Vec::new();
+    for (idx, &u) in sub_nodes.iter().enumerate() {
+        if idx.is_multiple_of(16) && hooks.poll(1) {
+            drop(active_nodes);
+            drop(in_sub);
+            hooks.release_to(outer_mark);
+            return ChromaticResult::Stopped;
+        }
+        if comp_adj[u].iter().any(|&v| v != u && in_sub[v]) {
+            let Some(old_b) = admit_vec_push(&active_nodes, hooks) else {
+                drop(active_nodes);
+                drop(in_sub);
+                hooks.release_to(outer_mark);
+                return ChromaticResult::Stopped;
+            };
+            active_nodes.push(u);
+            hooks.release(old_b);
+        }
+    }
+    drop(in_sub);
+    hooks.release(in_sub_bytes);
+    if active_nodes.is_empty() {
+        drop(active_nodes);
+        hooks.release_to(outer_mark);
+        return ChromaticResult::Exact(1);
+    }
+    let res = induced_chromatic_number_nonisolated(&active_nodes, comp_adj, hooks);
+    drop(active_nodes);
+    hooks.release_to(outer_mark);
+    res
+}
+
+fn induced_chromatic_number_nonisolated(
+    sub_nodes: &[usize],
+    comp_adj: &[Vec<usize>],
+    hooks: &mut HookTracker<'_>,
+) -> ChromaticResult {
+    let k = sub_nodes.len();
+    if k <= 1 {
+        return ChromaticResult::Exact(k);
+    }
+    let mark = hooks.held();
+    let n_comp = comp_adj.len();
+    let map_bytes = n_comp.saturating_mul(size_of::<usize>());
+    let adj_outer_bytes = k.saturating_mul(size_of::<Vec<usize>>());
+    let deg_bytes = k.saturating_mul(size_of::<usize>());
+    if !hooks.take(
+        map_bytes
+            .saturating_add(adj_outer_bytes)
+            .saturating_add(deg_bytes),
+    ) {
+        return ChromaticResult::Stopped;
+    }
+    let mut to_local = vec![usize::MAX; n_comp];
+    for (li, &u) in sub_nodes.iter().enumerate() {
+        to_local[u] = li;
+    }
+    let mut local_adj: Vec<Vec<usize>> = Vec::with_capacity(k);
+    let mut deg: Vec<usize> = vec![0; k];
+    for (li, &u) in sub_nodes.iter().enumerate() {
+        if li.is_multiple_of(8) && hooks.poll(1) {
+            drop(local_adj);
+            drop(deg);
+            drop(to_local);
+            hooks.release_to(mark);
+            return ChromaticResult::Stopped;
+        }
+        let mut nbrs: Vec<usize> = Vec::new();
+        for &v in &comp_adj[u] {
+            let lv = to_local[v];
+            if lv != usize::MAX && lv != li {
+                let Some(old_b) = admit_vec_push(&nbrs, hooks) else {
+                    drop(nbrs);
+                    drop(local_adj);
+                    drop(deg);
+                    drop(to_local);
+                    hooks.release_to(mark);
+                    return ChromaticResult::Stopped;
+                };
+                nbrs.push(lv);
+                hooks.release(old_b);
+            }
+        }
+        nbrs.sort_unstable();
+        nbrs.dedup();
+        deg[li] = nbrs.len();
+        local_adj.push(nbrs);
+    }
+    drop(to_local);
+    hooks.release(map_bytes);
+
+    let has_edge = |a: usize, b: usize| local_adj[a].binary_search(&b).is_ok();
+
+    // 1. Greedy clique lower bound (exact on cliques of any size, e.g. K_40).
+    let work_bytes = k
+        .saturating_mul(size_of::<usize>())
+        .saturating_mul(4)
+        .saturating_add(k.saturating_mul(size_of::<bool>()));
+    if !hooks.take(work_bytes) {
+        drop(local_adj);
+        drop(deg);
+        hooks.release_to(mark);
+        return ChromaticResult::Stopped;
+    }
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_unstable_by(|&a, &b| deg[b].cmp(&deg[a]).then_with(|| a.cmp(&b)));
+    let mut best_clique = 1usize;
+    let mut cur_clique: Vec<usize> = Vec::with_capacity(k);
+    let starts = k.min(24);
+    for &start in &order[..starts] {
+        if hooks.poll(1) {
+            drop(cur_clique);
+            drop(order);
+            drop(local_adj);
+            drop(deg);
+            hooks.release_to(mark);
+            return ChromaticResult::Stopped;
+        }
+        cur_clique.clear();
+        cur_clique.push(start);
+        for &cand in &order {
+            if cand != start && cur_clique.iter().all(|&m| has_edge(m, cand)) {
+                cur_clique.push(cand);
+            }
+        }
+        if cur_clique.len() > best_clique {
+            best_clique = cur_clique.len();
+        }
+    }
+    drop(cur_clique);
+
+    // 2. DSATUR greedy coloring upper bound.
+    let mut color = vec![usize::MAX; k];
+    let mut used_color = vec![false; k];
+    let mut greedy_ub = 0usize;
+    for step in 0..k {
+        if step.is_multiple_of(8) && hooks.poll(1) {
+            drop(used_color);
+            drop(color);
+            drop(order);
+            drop(local_adj);
+            drop(deg);
+            hooks.release_to(mark);
+            return ChromaticResult::Stopped;
+        }
+        let mut pick = usize::MAX;
+        let mut pick_sat = 0usize;
+        let mut pick_deg = 0usize;
+        for &u in &order {
+            if color[u] != usize::MAX {
+                continue;
+            }
+            let mut sat = 0usize;
+            for &v in &local_adj[u] {
+                let c = color[v];
+                if c != usize::MAX && !used_color[c] {
+                    used_color[c] = true;
+                    sat += 1;
+                }
+            }
+            for &v in &local_adj[u] {
+                let c = color[v];
+                if c != usize::MAX {
+                    used_color[c] = false;
+                }
+            }
+            if pick == usize::MAX || sat > pick_sat || (sat == pick_sat && deg[u] > pick_deg) {
+                pick = u;
+                pick_sat = sat;
+                pick_deg = deg[u];
+            }
+        }
+        for &v in &local_adj[pick] {
+            let c = color[v];
+            if c != usize::MAX {
+                used_color[c] = true;
+            }
+        }
+        let mut c = 0usize;
+        while used_color[c] {
+            c += 1;
+        }
+        for &v in &local_adj[pick] {
+            let cv = color[v];
+            if cv != usize::MAX {
+                used_color[cv] = false;
+            }
+        }
+        color[pick] = c;
+        greedy_ub = greedy_ub.max(c + 1);
+    }
+
+    if best_clique >= greedy_ub {
+        drop(used_color);
+        drop(color);
+        drop(order);
+        drop(local_adj);
+        drop(deg);
+        hooks.release_to(mark);
+        return ChromaticResult::Exact(greedy_ub);
+    }
+
+    // 3. Exact DSATUR branch-and-bound for moderate graphs (`k <= 24`).
+    if k > 24 {
+        drop(used_color);
+        drop(color);
+        drop(order);
+        drop(local_adj);
+        drop(deg);
+        hooks.release_to(mark);
+        return ChromaticResult::LowerBound(best_clique);
+    }
+
+    struct DsaturBb<'a, 'h> {
+        adj: &'a [Vec<usize>],
+        deg: &'a [usize],
+        order: &'a [usize],
+        color: Vec<usize>,
+        best_ub: usize,
+        lb: usize,
+        nodes_left: usize,
+        hit_budget: bool,
+        stopped: bool,
+        hooks: &'a mut HookTracker<'h>,
+    }
+
+    impl DsaturBb<'_, '_> {
+        fn dfs(&mut self, colored: usize, num_colors: usize) {
+            if self.stopped || self.hit_budget || num_colors >= self.best_ub {
+                return;
+            }
+            if colored == self.adj.len() {
+                self.best_ub = num_colors;
+                return;
+            }
+            if self.nodes_left == 0 {
+                self.hit_budget = true;
+                return;
+            }
+            self.nodes_left -= 1;
+            if self.nodes_left.is_multiple_of(16) && self.hooks.poll(1) {
+                self.stopped = true;
+                return;
+            }
+            // Pick uncolored vertex with maximum saturation degree (bitmask over `<= 24` colors).
+            let mut pick = usize::MAX;
+            let mut pick_sat = 0u32;
+            let mut pick_mask = 0u32;
+            let mut pick_deg = 0usize;
+            for &u in self.order {
+                if self.color[u] != usize::MAX {
+                    continue;
+                }
+                let mut mask = 0u32;
+                for &v in &self.adj[u] {
+                    let c = self.color[v];
+                    if c != usize::MAX && c < 32 {
+                        mask |= 1u32 << c;
+                    }
+                }
+                let sat = mask.count_ones();
+                if pick == usize::MAX
+                    || sat > pick_sat
+                    || (sat == pick_sat && self.deg[u] > pick_deg)
+                {
+                    pick = u;
+                    pick_sat = sat;
+                    pick_mask = mask;
+                    pick_deg = self.deg[u];
+                }
+            }
+            let max_c = num_colors.min(self.best_ub - 1);
+            for c in 0..=max_c {
+                if c >= self.best_ub {
+                    break;
+                }
+                if (pick_mask >> c) & 1 != 0 {
+                    continue;
+                }
+                self.color[pick] = c;
+                let next_colors = num_colors.max(c + 1);
+                if next_colors < self.best_ub {
+                    self.dfs(colored + 1, next_colors);
+                }
+                self.color[pick] = usize::MAX;
+                if self.stopped || self.hit_budget || self.best_ub <= self.lb {
+                    return;
+                }
+            }
+        }
+    }
+
+    color.fill(usize::MAX);
+    drop(used_color);
+    let mut bb = DsaturBb {
+        adj: &local_adj,
+        deg: &deg,
+        order: &order,
+        color,
+        best_ub: greedy_ub,
+        lb: best_clique,
+        nodes_left: 4096,
+        hit_budget: false,
+        stopped: false,
+        hooks,
+    };
+    bb.dfs(0, 0);
+    let res = if bb.stopped {
+        ChromaticResult::Stopped
+    } else if bb.hit_budget && bb.best_ub > bb.lb {
+        ChromaticResult::LowerBound(bb.lb)
+    } else {
+        ChromaticResult::Exact(bb.best_ub)
+    };
+    drop(bb);
+    drop(order);
+    drop(local_adj);
+    drop(deg);
+    hooks.release_to(mark);
+    res
+}
+
+enum ColoringVerify {
+    Verified,
+    Unverified,
+    Stopped,
+}
+
+/// Verifies whether a connected component of `WitnessGraph` admits a proper list-coloring
+/// into the integer slot capacities `sat_witness[v]` (breaking symmetry across identical
+/// unused slots inside each region `v`).
+fn verify_witness_list_coloring(
+    comp_adj: &[Vec<usize>],
+    node_vars: &[Vec<usize>],
+    sat_witness: &[u128],
+    hooks: &mut HookTracker<'_>,
+) -> ColoringVerify {
+    let k = comp_adj.len();
+    if k <= 1 {
+        return ColoringVerify::Verified;
+    }
+    let mark = hooks.held();
+    let nvars = sat_witness.len();
+    let scratch_bytes = nvars
+        .saturating_mul(size_of::<usize>())
+        .saturating_mul(2)
+        .saturating_add(k.saturating_mul(size_of::<Option<(usize, usize)>>()));
+    if !hooks.take(scratch_bytes) {
+        return ColoringVerify::Stopped;
+    }
+    let mut cap: Vec<usize> = Vec::with_capacity(nvars);
+    for &w in sat_witness {
+        cap.push(w.min(k as u128) as usize);
+    }
+    let mut used_in_region = vec![0usize; nvars];
+    let mut assigned: Vec<Option<(usize, usize)>> = vec![None; k];
+
+    // 1. Fast greedy MRV + DSATUR list-coloring (works for any component size `k`).
+    let mut greedy_ok = true;
+    for step in 0..k {
+        if step.is_multiple_of(8) && hooks.poll(1) {
+            drop(assigned);
+            drop(used_in_region);
+            drop(cap);
+            hooks.release_to(mark);
+            return ColoringVerify::Stopped;
+        }
+        let mut pick = usize::MAX;
+        let mut pick_avail = usize::MAX;
+        let mut pick_deg = 0usize;
+        for u in 0..k {
+            if assigned[u].is_some() {
+                continue;
+            }
+            let mut avail = 0usize;
+            for &v in &node_vars[u] {
+                if cap[v] == 0 {
+                    continue;
+                }
+                let mut blocked = 0usize;
+                for &w in &comp_adj[u] {
+                    if let Some((wv, _)) = assigned[w]
+                        && wv == v
+                    {
+                        blocked += 1;
+                    }
+                }
+                avail = avail.saturating_add(cap[v].saturating_sub(blocked));
+            }
+            let d = comp_adj[u].len();
+            if pick == usize::MAX || avail < pick_avail || (avail == pick_avail && d > pick_deg) {
+                pick = u;
+                pick_avail = avail;
+                pick_deg = d;
+            }
+        }
+        let mut chosen: Option<(usize, usize, bool)> = None;
+        // Prefer reusing an already-opened non-conflicting slot to conserve slots, else open
+        // a fresh slot in the allowed region with the largest remaining unused capacity.
+        for &v in &node_vars[pick] {
+            for s in 0..used_in_region[v] {
+                let conflict = comp_adj[pick].iter().any(|&w| assigned[w] == Some((v, s)));
+                if !conflict {
+                    chosen = Some((v, s, false));
+                    break;
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+        if chosen.is_none() {
+            let mut best_v = usize::MAX;
+            let mut best_rem = 0usize;
+            for &v in &node_vars[pick] {
+                let rem = cap[v].saturating_sub(used_in_region[v]);
+                if rem > best_rem {
+                    best_rem = rem;
+                    best_v = v;
+                }
+            }
+            if best_v != usize::MAX {
+                chosen = Some((best_v, used_in_region[best_v], true));
+            }
+        }
+        if let Some((v, s, is_fresh)) = chosen {
+            assigned[pick] = Some((v, s));
+            if is_fresh {
+                used_in_region[v] += 1;
+            }
+        } else {
+            greedy_ok = false;
+            break;
+        }
+    }
+
+    if greedy_ok {
+        drop(assigned);
+        drop(used_in_region);
+        drop(cap);
+        hooks.release_to(mark);
+        return ColoringVerify::Verified;
+    }
+
+    // 2. Bounded exact backtracking list-coloring with slot-symmetry breaking (`k <= 20`).
+    if k > 20 {
+        drop(assigned);
+        drop(used_in_region);
+        drop(cap);
+        hooks.release_to(mark);
+        return ColoringVerify::Unverified;
+    }
+
+    assigned.fill(None);
+    used_in_region.fill(0);
+
+    struct ListColorBb<'a, 'h> {
+        adj: &'a [Vec<usize>],
+        node_vars: &'a [Vec<usize>],
+        cap: &'a [usize],
+        used_in_region: Vec<usize>,
+        assigned: Vec<Option<(usize, usize)>>,
+        nodes_left: usize,
+        stopped: bool,
+        hooks: &'a mut HookTracker<'h>,
+    }
+
+    impl ListColorBb<'_, '_> {
+        fn dfs(&mut self, placed: usize) -> bool {
+            if self.stopped {
+                return false;
+            }
+            if placed == self.adj.len() {
+                return true;
+            }
+            if self.nodes_left == 0 {
+                return false;
+            }
+            self.nodes_left -= 1;
+            if self.nodes_left.is_multiple_of(16) && self.hooks.poll(1) {
+                self.stopped = true;
+                return false;
+            }
+            let mut pick = usize::MAX;
+            let mut pick_choices = usize::MAX;
+            let mut pick_deg = 0usize;
+            for u in 0..self.adj.len() {
+                if self.assigned[u].is_some() {
+                    continue;
+                }
+                let mut choices = 0usize;
+                for &v in &self.node_vars[u] {
+                    if self.cap[v] == 0 {
+                        continue;
+                    }
+                    let u_reg = self.used_in_region[v];
+                    for s in 0..u_reg {
+                        if !self.adj[u]
+                            .iter()
+                            .any(|&w| self.assigned[w] == Some((v, s)))
+                        {
+                            choices += 1;
+                        }
+                    }
+                    if u_reg < self.cap[v] {
+                        choices += 1;
+                    }
+                }
+                if choices == 0 {
+                    return false;
+                }
+                let d = self.adj[u].len();
+                if pick == usize::MAX
+                    || choices < pick_choices
+                    || (choices == pick_choices && d > pick_deg)
+                {
+                    pick = u;
+                    pick_choices = choices;
+                    pick_deg = d;
+                }
+            }
+            for &v in &self.node_vars[pick] {
+                if self.cap[v] == 0 {
+                    continue;
+                }
+                let u_reg = self.used_in_region[v];
+                for s in 0..u_reg {
+                    if !self.adj[pick]
+                        .iter()
+                        .any(|&w| self.assigned[w] == Some((v, s)))
+                    {
+                        self.assigned[pick] = Some((v, s));
+                        if self.dfs(placed + 1) {
+                            return true;
+                        }
+                        self.assigned[pick] = None;
+                        if self.stopped || self.nodes_left == 0 {
+                            return false;
+                        }
+                    }
+                }
+                if u_reg < self.cap[v] {
+                    self.assigned[pick] = Some((v, u_reg));
+                    self.used_in_region[v] = u_reg + 1;
+                    if self.dfs(placed + 1) {
+                        return true;
+                    }
+                    self.used_in_region[v] = u_reg;
+                    self.assigned[pick] = None;
+                    if self.stopped || self.nodes_left == 0 {
+                        return false;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    let mut bb = ListColorBb {
+        adj: comp_adj,
+        node_vars,
+        cap: &cap,
+        used_in_region,
+        assigned,
+        nodes_left: 4096,
+        stopped: false,
+        hooks,
+    };
+    let ok = bb.dfs(0);
+    let res = if bb.stopped {
+        ColoringVerify::Stopped
+    } else if ok {
+        ColoringVerify::Verified
+    } else {
+        ColoringVerify::Unverified
+    };
+    drop(bb);
+    drop(cap);
+    hooks.release_to(mark);
+    res
 }
 
 /// Computes the transitive closure of `bg.role_supers` starting from `r` (always sorted,
@@ -2781,6 +3596,7 @@ pub(crate) fn solve_qcr(
 
 /// Solves a local QCR system with full scoped memory admission, work metering,
 /// self-neighbor modeling, and overlap-coverage checking.
+#[allow(dead_code)]
 pub(crate) fn solve_qcr_with_hooks(
     constraints: &[CardConstraint],
     queries: &[CardQuery],
@@ -2791,6 +3607,24 @@ pub(crate) fn solve_qcr_with_hooks(
 ) -> QcrOutcome {
     let mut tracker = HookTracker::new(hooks);
     solve_qcr_tracked(constraints, queries, bg, budget, extra, &mut tracker)
+}
+
+/// Like [`solve_qcr_with_hooks`], but retains the admitted heap byte credit of the
+/// returned [`QcrOutcome`] on `hooks` and returns `(outcome, retained_bytes)` so an outer
+/// guard holds continuous live coverage across the return boundary until the caller drops
+/// the returned vectors.
+pub(crate) fn solve_qcr_with_retained_hooks(
+    constraints: &[CardConstraint],
+    queries: &[CardQuery],
+    bg: &QcrBackground,
+    budget: SolveBudget,
+    extra: QcrExtra<'_>,
+    hooks: &mut dyn SolveHooks,
+) -> (QcrOutcome, usize) {
+    let mut tracker = HookTracker::new(hooks);
+    let out = solve_qcr_tracked(constraints, queries, bg, budget, extra, &mut tracker);
+    let retained = tracker.into_held();
+    (out, retained)
 }
 
 fn solve_qcr_tracked(
@@ -2816,22 +3650,32 @@ fn solve_qcr_tracked(
         None
     };
 
-    if constraints.is_empty() && extra.forced_self.is_none() && extra.distinct_cliques.is_empty() {
+    let has_witness_graph = extra.witness_graph.is_some_and(|wg| !wg.is_empty());
+    if constraints.is_empty() && extra.forced_self.is_none() && !has_witness_graph {
         // Without active constraints, check only trivial queries (e.g., `≥ 0`, `≤ m r.⊥`).
         let mut entailed = Vec::new();
         for (qi, q) in queries.iter().enumerate() {
-            match q {
-                CardQuery::AtLeast { n: 0, .. } => entailed.push(qi),
-                CardQuery::AtMost {
-                    filler: FillerExpr::Bot,
-                    ..
-                } => entailed.push(qi),
-                CardQuery::Exact {
-                    filler: FillerExpr::Bot,
-                    n: 0,
-                    ..
-                } => entailed.push(qi),
-                _ => {}
+            let triv = matches!(
+                q,
+                CardQuery::AtLeast { n: 0, .. }
+                    | CardQuery::AtMost {
+                        filler: FillerExpr::Bot,
+                        ..
+                    }
+                    | CardQuery::Exact {
+                        filler: FillerExpr::Bot,
+                        n: 0,
+                        ..
+                    }
+            );
+            if triv {
+                let Some(old_b) = admit_vec_push(&entailed, hooks) else {
+                    drop(entailed);
+                    hooks.release_to(entry_mark);
+                    return empty_sat(Some(QcrIncomplete::Stopped));
+                };
+                entailed.push(qi);
+                hooks.release(old_b);
             }
         }
         return QcrOutcome::Sat {
@@ -2841,12 +3685,12 @@ fn solve_qcr_tracked(
         };
     }
 
-    // Collect all roles present in active constraints, forced self-neighbor, and distinct cliques.
-    let clique_roles_len: usize = extra.distinct_cliques.iter().map(Vec::len).sum();
+    // Collect all roles present in active constraints, forced self-neighbor, and witness graph.
+    let wg_roles_len = extra.witness_graph.map_or(0, |wg| wg.witnesses.len());
     let role_cap = constraints
         .len()
         .saturating_add(extra.forced_self.map_or(0, |s| s.roles.len()))
-        .saturating_add(clique_roles_len);
+        .saturating_add(wg_roles_len);
     if !hooks.take(role_cap.saturating_mul(size_of::<Role>())) {
         return empty_sat(Some(QcrIncomplete::Stopped));
     }
@@ -2857,8 +3701,8 @@ fn solve_qcr_tracked(
     if let Some(fs) = extra.forced_self {
         active_roles.extend(fs.roles.iter().copied());
     }
-    for clq in extra.distinct_cliques {
-        for (r, _, _) in clq {
+    if let Some(wg) = extra.witness_graph {
+        for (r, _) in &wg.witnesses {
             active_roles.push(*r);
         }
     }
@@ -2868,6 +3712,7 @@ fn solve_qcr_tracked(
     // Precompute closed superroles for every active role (and query role).
     let cache_cap = active_roles.len().saturating_add(queries.len());
     if !hooks.take(hash_table_bytes(cache_cap, size_of::<(Role, Vec<Role>)>())) {
+        drop(active_roles);
         hooks.release_to(entry_mark);
         return empty_sat(Some(QcrIncomplete::Stopped));
     }
@@ -2881,6 +3726,8 @@ fn solve_qcr_tracked(
             .max(4)
             .saturating_mul(size_of::<Role>());
         if !hooks.take(est) {
+            drop(role_supers_cache);
+            drop(active_roles);
             hooks.release_to(entry_mark);
             return empty_sat(Some(QcrIncomplete::Stopped));
         }
@@ -2889,6 +3736,8 @@ fn solve_qcr_tracked(
         if actual > est {
             if !hooks.take(actual - est) {
                 drop(sups);
+                drop(role_supers_cache);
+                drop(active_roles);
                 hooks.release_to(entry_mark);
                 return empty_sat(Some(QcrIncomplete::Stopped));
             }
@@ -2907,6 +3756,8 @@ fn solve_qcr_tracked(
                 .max(4)
                 .saturating_mul(size_of::<Role>());
             if !hooks.take(est) {
+                drop(role_supers_cache);
+                drop(active_roles);
                 hooks.release_to(entry_mark);
                 return empty_sat(Some(QcrIncomplete::Stopped));
             }
@@ -2915,6 +3766,8 @@ fn solve_qcr_tracked(
             if actual > est {
                 if !hooks.take(actual - est) {
                     drop(sups);
+                    drop(role_supers_cache);
+                    drop(active_roles);
                     hooks.release_to(entry_mark);
                     return empty_sat(Some(QcrIncomplete::Stopped));
                 }
@@ -2943,14 +3796,20 @@ fn solve_qcr_tracked(
         if supers_disjoint(sa, sb, bg) {
             return true;
         }
-        extra
-            .distinct_cliques
-            .iter()
-            .any(|clq| clq.iter().any(|(r, _, _)| *r == a) && clq.iter().any(|(r, _, _)| *r == b))
+        if let Some(wg) = extra.witness_graph {
+            for &(i, j) in &wg.edges {
+                let ri = wg.witnesses[i].0;
+                let rj = wg.witnesses[j].0;
+                if (ri == a && rj == b) || (ri == b && rj == a) {
+                    return true;
+                }
+            }
+        }
+        false
     };
 
     // Build connected components over active roles linked by subrole, inherited disjointness,
-    // simultaneous presence in `forced_self`, or shared distinctness cliques.
+    // simultaneous presence in `forced_self`, or witness-graph edges.
     let comp_meta_bytes = hash_table_bytes(active_roles.len(), size_of::<(Role, usize)>())
         .saturating_add(
             active_roles
@@ -2963,9 +3822,11 @@ fn solve_qcr_tracked(
                 .len()
                 .max(4)
                 .saturating_mul(size_of::<Role>())
-                .saturating_mul(2),
+                .saturating_mul(3),
         );
     if !hooks.take(comp_meta_bytes) {
+        drop(role_supers_cache);
+        drop(active_roles);
         hooks.release_to(entry_mark);
         return empty_sat(Some(QcrIncomplete::Stopped));
     }
@@ -2984,6 +3845,12 @@ fn solve_qcr_tracked(
         role_to_comp.insert(r, cid);
         while let Some(u) = stack.pop() {
             if hooks.poll(1) {
+                drop(stack);
+                drop(members);
+                drop(comp_roles);
+                drop(role_to_comp);
+                drop(role_supers_cache);
+                drop(active_roles);
                 hooks.release_to(entry_mark);
                 return empty_sat(Some(QcrIncomplete::Stopped));
             }
@@ -3002,7 +3869,7 @@ fn solve_qcr_tracked(
         comp_roles.push(members);
     }
 
-    // Group constraints, distinct cliques, and queries by component.
+    // Group constraints and queries by component.
     let ncomp = comp_roles.len();
     let group_bytes = ncomp
         .saturating_mul(
@@ -3024,8 +3891,13 @@ fn solve_qcr_tracked(
                 })
                 .saturating_mul(size_of::<(usize, &CardQuery)>()),
         )
-        .saturating_add(queries.len().saturating_mul(size_of::<usize>()));
+        .saturating_add(queries.len().max(4).saturating_mul(size_of::<usize>()))
+        .saturating_add(ncomp.max(4).saturating_mul(size_of::<usize>()));
     if !hooks.take(group_bytes) {
+        drop(comp_roles);
+        drop(role_to_comp);
+        drop(role_supers_cache);
+        drop(active_roles);
         hooks.release_to(entry_mark);
         return empty_sat(Some(QcrIncomplete::Stopped));
     }
@@ -3059,21 +3931,37 @@ fn solve_qcr_tracked(
         }
     }
 
-    let mut all_entailed = Vec::new();
+    let mut all_entailed: Vec<usize> = Vec::new();
     let mut all_forced_overlaps: Vec<Vec<Ex>> = Vec::new();
     for qi in unmatched_queries {
-        match &queries[qi] {
-            CardQuery::AtLeast { n: 0, .. } => all_entailed.push(qi),
-            CardQuery::AtMost {
-                filler: FillerExpr::Bot,
-                ..
-            } => all_entailed.push(qi),
-            CardQuery::Exact {
-                filler: FillerExpr::Bot,
-                n: 0,
-                ..
-            } => all_entailed.push(qi),
-            _ => {}
+        let triv = matches!(
+            &queries[qi],
+            CardQuery::AtLeast { n: 0, .. }
+                | CardQuery::AtMost {
+                    filler: FillerExpr::Bot,
+                    ..
+                }
+                | CardQuery::Exact {
+                    filler: FillerExpr::Bot,
+                    n: 0,
+                    ..
+                }
+        );
+        if triv {
+            let Some(old_b) = admit_vec_push(&all_entailed, hooks) else {
+                drop(all_forced_overlaps);
+                drop(all_entailed);
+                drop(comp_queries);
+                drop(comp_cons);
+                drop(comp_roles);
+                drop(role_to_comp);
+                drop(role_supers_cache);
+                drop(active_roles);
+                hooks.release_to(entry_mark);
+                return empty_sat(Some(QcrIncomplete::Stopped));
+            };
+            all_entailed.push(qi);
+            hooks.release(old_b);
         }
     }
 
@@ -3093,7 +3981,7 @@ fn solve_qcr_tracked(
             forced_self: comp_self,
             covered_overlaps: extra.covered_overlaps,
             already_active_ex: extra.already_active_ex,
-            distinct_cliques: extra.distinct_cliques,
+            witness_graph: extra.witness_graph,
             verify_overlaps: extra.verify_overlaps,
         };
         match solve_component(
@@ -3106,6 +3994,14 @@ fn solve_qcr_tracked(
             hooks,
         ) {
             QcrOutcome::Unsat => {
+                drop(all_forced_overlaps);
+                drop(all_entailed);
+                drop(comp_queries);
+                drop(comp_cons);
+                drop(comp_roles);
+                drop(role_to_comp);
+                drop(role_supers_cache);
+                drop(active_roles);
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Unsat;
             }
@@ -3114,8 +4010,57 @@ fn solve_qcr_tracked(
                 forced_overlap_disjs,
                 incomplete,
             } => {
-                all_entailed.extend(entailed);
-                all_forced_overlaps.extend(forced_overlap_disjs);
+                // `entailed` and `forced_overlap_disjs` arrived with their capacity bytes
+                // retained on `hooks`. Admit any growth of `all_entailed` / `all_forced_overlaps`
+                // BEFORE extending, then drop consumed outer shells and release them.
+                let ent_shell = entailed.capacity().saturating_mul(size_of::<usize>());
+                let disj_shell = forced_overlap_disjs
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<Ex>>());
+                if !entailed.is_empty() {
+                    let Some(old_b) = admit_vec_reserve(&all_entailed, entailed.len(), hooks)
+                    else {
+                        drop(entailed);
+                        drop(forced_overlap_disjs);
+                        drop(all_forced_overlaps);
+                        drop(all_entailed);
+                        drop(comp_queries);
+                        drop(comp_cons);
+                        drop(comp_roles);
+                        drop(role_to_comp);
+                        drop(role_supers_cache);
+                        drop(active_roles);
+                        hooks.release_to(entry_mark);
+                        return empty_sat(Some(QcrIncomplete::Stopped));
+                    };
+                    all_entailed.extend(entailed);
+                    hooks.release(old_b.saturating_add(ent_shell));
+                } else {
+                    drop(entailed);
+                    hooks.release(ent_shell);
+                }
+                if !forced_overlap_disjs.is_empty() {
+                    let Some(old_b) =
+                        admit_vec_reserve(&all_forced_overlaps, forced_overlap_disjs.len(), hooks)
+                    else {
+                        drop(forced_overlap_disjs);
+                        drop(all_forced_overlaps);
+                        drop(all_entailed);
+                        drop(comp_queries);
+                        drop(comp_cons);
+                        drop(comp_roles);
+                        drop(role_to_comp);
+                        drop(role_supers_cache);
+                        drop(active_roles);
+                        hooks.release_to(entry_mark);
+                        return empty_sat(Some(QcrIncomplete::Stopped));
+                    };
+                    all_forced_overlaps.extend(forced_overlap_disjs);
+                    hooks.release(old_b.saturating_add(disj_shell));
+                } else {
+                    drop(forced_overlap_disjs);
+                    hooks.release(disj_shell);
+                }
                 overall_incomplete = QcrIncomplete::merge(overall_incomplete, incomplete);
                 if overall_incomplete == Some(QcrIncomplete::Stopped) {
                     break;
@@ -3124,22 +4069,24 @@ fn solve_qcr_tracked(
         }
     }
 
+    all_entailed.sort_unstable();
+    all_entailed.dedup();
+    all_forced_overlaps.sort_unstable();
+    all_forced_overlaps.dedup();
+    let out = QcrOutcome::Sat {
+        entailed: all_entailed,
+        forced_overlap_disjs: all_forced_overlaps,
+        incomplete: overall_incomplete,
+    };
+    let out_bytes = qcr_outcome_bytes(&out);
     drop(comp_queries);
     drop(comp_cons);
     drop(comp_roles);
     drop(role_to_comp);
     drop(role_supers_cache);
     drop(active_roles);
-    hooks.release_to(entry_mark);
-    all_entailed.sort_unstable();
-    all_entailed.dedup();
-    all_forced_overlaps.sort_unstable();
-    all_forced_overlaps.dedup();
-    QcrOutcome::Sat {
-        entailed: all_entailed,
-        forced_overlap_disjs: all_forced_overlaps,
-        incomplete: overall_incomplete,
-    }
+    hooks.release_to(entry_mark.saturating_add(out_bytes));
+    out
 }
 
 /// Builds local role masks for `roles`, respecting transitive superrole closure and
@@ -3264,7 +4211,11 @@ fn build_role_masks(
     for (range_idx, (rr, _)) in bg.role_ranges.iter().enumerate() {
         for (ri, sups) in full_supers.iter().enumerate() {
             if sups.binary_search(rr).is_ok() {
+                let Some(old_b) = admit_vec_push(&comp_ranges, hooks) else {
+                    return RoleMaskBuild::Stopped;
+                };
                 comp_ranges.push((ri, range_idx));
+                hooks.release(old_b);
             }
         }
     }
@@ -3277,12 +4228,12 @@ fn build_role_masks(
 }
 
 /// Collects sorted deduplicated concept atoms appearing in `cons`, `forced_self`,
-/// `distinct_cliques`, `comp_ranges`, and optional `queries`.
+/// `witness_graph`, `comp_ranges`, and optional `queries`.
 fn collect_local_atoms(
     roles: &[Role],
     cons: &[&CardConstraint],
     forced_self: Option<&ForcedSelf>,
-    distinct_cliques: &[Vec<DistinctItem>],
+    witness_graph: Option<&WitnessGraph>,
     comp_ranges: &[(usize, usize)],
     queries: &[(usize, &CardQuery)],
     bg: &QcrBackground,
@@ -3294,9 +4245,9 @@ fn collect_local_atoms(
     if let Some(fs) = forced_self {
         fs.filler.collect_atoms(&mut atoms);
     }
-    for clq in distinct_cliques {
-        if clq.iter().all(|(r, _, _)| roles.binary_search(r).is_ok()) {
-            for (_, f, _) in clq {
+    if let Some(wg) = witness_graph {
+        for (r, f) in &wg.witnesses {
+            if roles.binary_search(r).is_ok() {
                 f.collect_atoms(&mut atoms);
             }
         }
@@ -3323,8 +4274,25 @@ fn solve_component(
 ) -> QcrOutcome {
     let entry_mark = hooks.held();
 
+    // Fast path: if there are no queries, just solve core directly.
+    if queries.is_empty() {
+        let out = solve_role_set(core_roles, cons, &[], bg, budget, extra, hooks);
+        let out_bytes = qcr_outcome_bytes(&out);
+        hooks.release_to(entry_mark.saturating_add(out_bytes));
+        return out;
+    }
+
     // Build combined role list (core roles + any extra roles only mentioned in queries).
-    let mut all_roles = core_roles.to_vec();
+    let roles_cap = core_roles.len().saturating_add(queries.len());
+    if !hooks.take(roles_cap.saturating_mul(size_of::<Role>())) {
+        return QcrOutcome::Sat {
+            entailed: Vec::new(),
+            forced_overlap_disjs: Vec::new(),
+            incomplete: Some(QcrIncomplete::Stopped),
+        };
+    }
+    let mut all_roles = Vec::with_capacity(roles_cap);
+    all_roles.extend_from_slice(core_roles);
     let mut queries_add_roles = false;
     for &(_, q) in queries {
         if all_roles.binary_search(&q.role()).is_err() {
@@ -3332,13 +4300,6 @@ fn solve_component(
             all_roles.sort_unstable();
             queries_add_roles = true;
         }
-    }
-
-    // Fast path: if there are no queries, just solve core directly.
-    if queries.is_empty() {
-        let out = solve_role_set(core_roles, cons, &[], bg, budget, extra, hooks);
-        hooks.release_to(entry_mark);
-        return out;
     }
 
     // Check whether queries introduce extra atoms or roles beyond the core constraints.
@@ -3349,12 +4310,9 @@ fn solve_component(
     if let Some(fs) = extra.forced_self {
         fs.filler.collect_atoms(&mut core_only_atoms);
     }
-    for clq in extra.distinct_cliques {
-        if clq
-            .iter()
-            .all(|(r, _, _)| core_roles.binary_search(r).is_ok())
-        {
-            for (_, f, _) in clq {
+    if let Some(wg) = extra.witness_graph {
+        for (r, f) in &wg.witnesses {
+            if core_roles.binary_search(r).is_ok() {
                 f.collect_atoms(&mut core_only_atoms);
             }
         }
@@ -3371,37 +4329,63 @@ fn solve_component(
     let queries_add_atoms = query_atoms
         .iter()
         .any(|a| core_only_atoms.binary_search(a).is_err());
+    drop(core_only_atoms);
+    drop(query_atoms);
 
     if !queries_add_roles && !queries_add_atoms {
         let out = solve_role_set(&all_roles, cons, queries, bg, budget, extra, hooks);
-        hooks.release_to(entry_mark);
+        let out_bytes = qcr_outcome_bytes(&out);
+        drop(all_roles);
+        hooks.release_to(entry_mark.saturating_add(out_bytes));
         return out;
     }
 
     // Queries add extra roles or atoms: first check core feasibility on `core_roles` alone!
     // This guarantees a core clash is ALWAYS detected on the minimal core (even if queries
     // would push the combined region count over `max_regions`), and also checks overlap coverage.
+    let after_all_roles_mark = hooks.held();
     let core_out = solve_role_set(core_roles, cons, &[], bg, budget, extra, hooks);
-    hooks.release_to(entry_mark);
     let (core_forced_overlaps, core_incomplete) = match core_out {
-        QcrOutcome::Unsat => return QcrOutcome::Unsat,
+        QcrOutcome::Unsat => {
+            drop(all_roles);
+            hooks.release_to(entry_mark);
+            return QcrOutcome::Unsat;
+        }
         QcrOutcome::Sat {
+            entailed,
             forced_overlap_disjs,
             incomplete: Some(QcrIncomplete::Stopped),
-            ..
         } => {
-            return QcrOutcome::Sat {
+            drop(entailed);
+            let out = QcrOutcome::Sat {
                 entailed: Vec::new(),
                 forced_overlap_disjs,
                 incomplete: Some(QcrIncomplete::Stopped),
             };
+            let out_bytes = qcr_outcome_bytes(&out);
+            drop(all_roles);
+            hooks.release_to(entry_mark.saturating_add(out_bytes));
+            return out;
         }
         QcrOutcome::Sat {
+            entailed,
             forced_overlap_disjs,
             incomplete,
-            ..
-        } => (forced_overlap_disjs, incomplete),
+        } => {
+            drop(entailed);
+            (forced_overlap_disjs, incomplete)
+        }
     };
+    let core_overlaps_bytes: usize = core_forced_overlaps
+        .capacity()
+        .saturating_mul(size_of::<Vec<Ex>>())
+        .saturating_add(
+            core_forced_overlaps
+                .iter()
+                .map(|v| v.capacity().saturating_mul(size_of::<Ex>()))
+                .sum::<usize>(),
+        );
+    hooks.release_to(after_all_roles_mark.saturating_add(core_overlaps_bytes));
 
     // Core is feasible (or core itself hit budget). Try combined solve with all queries at once
     // if combined role/atom counts are within budget; if combined hits region/atom/role budget,
@@ -3410,63 +4394,118 @@ fn solve_component(
         forced_self: extra.forced_self,
         covered_overlaps: None,
         already_active_ex: None,
-        distinct_cliques: extra.distinct_cliques,
+        witness_graph: extra.witness_graph,
         verify_overlaps: false,
     };
     let combined = solve_role_set(&all_roles, cons, queries, bg, budget, query_extra, hooks);
-    hooks.release_to(entry_mark);
+    drop(all_roles);
     match combined {
-        QcrOutcome::Unsat => return QcrOutcome::Unsat,
+        QcrOutcome::Unsat => {
+            drop(core_forced_overlaps);
+            hooks.release_to(entry_mark);
+            return QcrOutcome::Unsat;
+        }
         QcrOutcome::Sat {
             entailed,
+            forced_overlap_disjs,
             incomplete: None,
-            ..
         } => {
-            return QcrOutcome::Sat {
+            drop(forced_overlap_disjs);
+            let out = QcrOutcome::Sat {
                 entailed,
                 forced_overlap_disjs: core_forced_overlaps,
                 incomplete: core_incomplete,
             };
+            let out_bytes = qcr_outcome_bytes(&out);
+            hooks.release_to(entry_mark.saturating_add(out_bytes));
+            return out;
         }
         QcrOutcome::Sat {
             entailed,
+            forced_overlap_disjs,
             incomplete: Some(QcrIncomplete::Stopped),
-            ..
         } => {
-            return QcrOutcome::Sat {
+            drop(forced_overlap_disjs);
+            let out = QcrOutcome::Sat {
                 entailed,
                 forced_overlap_disjs: core_forced_overlaps,
                 incomplete: Some(QcrIncomplete::Stopped),
             };
+            let out_bytes = qcr_outcome_bytes(&out);
+            hooks.release_to(entry_mark.saturating_add(out_bytes));
+            return out;
         }
         QcrOutcome::Sat {
+            entailed,
+            forced_overlap_disjs,
             incomplete: Some(QcrIncomplete::Budget),
-            ..
-        } => {}
+        } => {
+            drop(entailed);
+            drop(forced_overlap_disjs);
+            hooks.release_to(entry_mark.saturating_add(core_overlaps_bytes));
+        }
     }
 
-    let mut all_entailed = Vec::new();
+    let mut all_entailed: Vec<usize> = Vec::new();
     let mut inc = core_incomplete;
     for &(qi, q) in queries {
         if hooks.poll(1) {
             inc = QcrIncomplete::merge(inc, Some(QcrIncomplete::Stopped));
             break;
         }
-        let mut q_roles = core_roles.to_vec();
+        let q_roles_cap = core_roles.len().saturating_add(1);
+        let q_roles_bytes = q_roles_cap.saturating_mul(size_of::<Role>());
+        if !hooks.take(q_roles_bytes) {
+            inc = QcrIncomplete::merge(inc, Some(QcrIncomplete::Stopped));
+            break;
+        }
+        let mut q_roles = Vec::with_capacity(q_roles_cap);
+        q_roles.extend_from_slice(core_roles);
         if q_roles.binary_search(&q.role()).is_err() {
             q_roles.push(q.role());
             q_roles.sort_unstable();
         }
         let single_out = solve_role_set(&q_roles, cons, &[(qi, q)], bg, budget, query_extra, hooks);
-        hooks.release_to(entry_mark);
+        drop(q_roles);
+        hooks.release(q_roles_bytes);
         match single_out {
-            QcrOutcome::Unsat => return QcrOutcome::Unsat,
+            QcrOutcome::Unsat => {
+                drop(all_entailed);
+                drop(core_forced_overlaps);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Unsat;
+            }
             QcrOutcome::Sat {
                 entailed,
+                forced_overlap_disjs,
                 incomplete,
-                ..
             } => {
-                all_entailed.extend(entailed);
+                let ent_shell = entailed.capacity().saturating_mul(size_of::<usize>());
+                let disj_b = forced_overlap_disjs
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<Ex>>())
+                    .saturating_add(
+                        forced_overlap_disjs
+                            .iter()
+                            .map(|v| v.capacity().saturating_mul(size_of::<Ex>()))
+                            .sum::<usize>(),
+                    );
+                drop(forced_overlap_disjs);
+                hooks.release(disj_b);
+                if !entailed.is_empty() {
+                    let Some(old_b) = admit_vec_reserve(&all_entailed, entailed.len(), hooks)
+                    else {
+                        drop(entailed);
+                        hooks.release(ent_shell);
+                        inc = QcrIncomplete::merge(inc, Some(QcrIncomplete::Stopped));
+                        break;
+                    };
+                    all_entailed.extend(entailed);
+                    hooks.release(old_b.saturating_add(ent_shell));
+                } else {
+                    drop(entailed);
+                    hooks.release(ent_shell);
+                }
                 inc = QcrIncomplete::merge(inc, incomplete);
                 if inc == Some(QcrIncomplete::Stopped) {
                     break;
@@ -3474,11 +4513,14 @@ fn solve_component(
             }
         }
     }
-    QcrOutcome::Sat {
+    let out = QcrOutcome::Sat {
         entailed: all_entailed,
         forced_overlap_disjs: core_forced_overlaps,
         incomplete: inc,
-    }
+    };
+    let out_bytes = qcr_outcome_bytes(&out);
+    hooks.release_to(entry_mark.saturating_add(out_bytes));
+    out
 }
 
 fn solve_role_set(
@@ -3515,16 +4557,46 @@ fn solve_role_set(
         }
     };
 
+    let atoms_est = budget.max_atoms.min(63).saturating_add(1);
+    let atoms_pre = atoms_est.saturating_mul(size_of::<u32>());
+    if !hooks.take(atoms_pre) {
+        drop(role_idx);
+        drop(role_masks);
+        drop(comp_ranges);
+        hooks.release_to(entry_mark);
+        return QcrOutcome::Sat {
+            entailed: Vec::new(),
+            forced_overlap_disjs: Vec::new(),
+            incomplete: Some(QcrIncomplete::Stopped),
+        };
+    }
     let atoms = collect_local_atoms(
         roles,
         cons,
         extra.forced_self,
-        extra.distinct_cliques,
+        extra.witness_graph,
         &comp_ranges,
         queries,
         bg,
     );
+    let atoms_actual = atoms.capacity().saturating_mul(size_of::<u32>());
+    if atoms_actual > atoms_pre && !hooks.take(atoms_actual - atoms_pre) {
+        drop(atoms);
+        drop(role_idx);
+        drop(role_masks);
+        drop(comp_ranges);
+        hooks.release_to(entry_mark);
+        return QcrOutcome::Sat {
+            entailed: Vec::new(),
+            forced_overlap_disjs: Vec::new(),
+            incomplete: Some(QcrIncomplete::Stopped),
+        };
+    }
     if atoms.len() > budget.max_atoms.min(63) {
+        drop(atoms);
+        drop(role_idx);
+        drop(role_masks);
+        drop(comp_ranges);
         hooks.release_to(entry_mark);
         return QcrOutcome::Sat {
             entailed: Vec::new(),
@@ -3546,7 +4618,12 @@ fn solve_role_set(
         extra,
         hooks,
     );
-    hooks.release_to(entry_mark);
+    let out_bytes = qcr_outcome_bytes(&out);
+    drop(atoms);
+    drop(role_idx);
+    drop(role_masks);
+    drop(comp_ranges);
+    hooks.release_to(entry_mark.saturating_add(out_bytes));
     out
 }
 
@@ -3850,7 +4927,10 @@ fn prove_at_least(
             check.push(LinConstraint::unit_sum(vars, Sense::Le, target - 1));
             let res = match solve_ilp_tracked(nvars, &check, budget, hooks) {
                 IlpStatus::Unsat => QueryProof::Entailed,
-                IlpStatus::Sat(_) => QueryProof::NotEntailed,
+                IlpStatus::Sat(w) => {
+                    drop(w);
+                    QueryProof::NotEntailed
+                }
                 IlpStatus::Budget => QueryProof::Incomplete(QcrIncomplete::Budget),
                 IlpStatus::Stopped => QueryProof::Incomplete(QcrIncomplete::Stopped),
             };
@@ -3900,7 +4980,10 @@ fn prove_at_most(
             check.push(LinConstraint::unit_sum(vars, Sense::Ge, target + 1));
             let res = match solve_ilp_tracked(nvars, &check, budget, hooks) {
                 IlpStatus::Unsat => QueryProof::Entailed,
-                IlpStatus::Sat(_) => QueryProof::NotEntailed,
+                IlpStatus::Sat(w) => {
+                    drop(w);
+                    QueryProof::NotEntailed
+                }
                 IlpStatus::Budget => QueryProof::Incomplete(QcrIncomplete::Budget),
                 IlpStatus::Stopped => QueryProof::Incomplete(QcrIncomplete::Stopped),
             };
@@ -3927,6 +5010,14 @@ fn solve_component_with_atoms(
 ) -> QcrOutcome {
     let entry_mark = hooks.held();
     let na = atoms.len();
+    let atom_map_bytes = hash_table_bytes(na, size_of::<(u32, u32)>());
+    if !hooks.take(atom_map_bytes) {
+        return QcrOutcome::Sat {
+            entailed: Vec::new(),
+            forced_overlap_disjs: Vec::new(),
+            incomplete: Some(QcrIncomplete::Stopped),
+        };
+    }
     let atom_to_bit: FxHashMap<u32, u32> = atoms
         .iter()
         .enumerate()
@@ -3939,7 +5030,18 @@ fn solve_component_with_atoms(
         if let (Some(&ba), Some(&bb)) = (atom_to_bit.get(&a), atom_to_bit.get(&b))
             && ba != bb
         {
+            let Some(old_b) = admit_vec_push(&local_subs, hooks) else {
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            };
             local_subs.push((ba, bb));
+            hooks.release(old_b);
         }
     }
     let mut local_disj: Vec<u64> = Vec::new();
@@ -3951,7 +5053,19 @@ fn solve_component_with_atoms(
             }
         }
         if bits.count_ones() >= 2 {
+            let Some(old_b) = admit_vec_push(&local_disj, hooks) else {
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            };
             local_disj.push(bits);
+            hooks.release(old_b);
         }
     }
 
@@ -3972,6 +5086,20 @@ fn solve_component_with_atoms(
     let mut local_incomplete: Option<QcrIncomplete> = None;
 
     if needs_local_dp {
+        let dp_mark = hooks.held();
+        let keep_bytes = hash_table_bytes(na, size_of::<u32>());
+        if !hooks.take(keep_bytes) {
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
+            hooks.release_to(entry_mark);
+            return QcrOutcome::Sat {
+                entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
+                incomplete: Some(QcrIncomplete::Stopped),
+            };
+        }
         let keep_set: FxHashSet<u32> = atoms.iter().copied().collect();
         let mut raw: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
         for &(a, b) in &bg.atom_subs {
@@ -4002,8 +5130,14 @@ fn solve_component_with_atoms(
                 }
             }
         });
+        drop(keep_set);
+        hooks.release_to(dp_mark);
         match dp_res {
             Err(()) => {
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Sat {
                     entailed: Vec::new(),
@@ -4024,7 +5158,20 @@ fn solve_component_with_atoms(
                     for a in head {
                         hmask |= 1u64 << atom_to_bit[&a];
                     }
+                    let Some(old_b) = admit_vec_push(&local_clauses, hooks) else {
+                        drop(local_clauses);
+                        drop(local_disj);
+                        drop(local_subs);
+                        drop(atom_to_bit);
+                        hooks.release_to(entry_mark);
+                        return QcrOutcome::Sat {
+                            entailed: Vec::new(),
+                            forced_overlap_disjs: Vec::new(),
+                            incomplete: Some(QcrIncomplete::Stopped),
+                        };
+                    };
                     local_clauses.push((bmask, hmask));
+                    hooks.release(old_b);
                 }
             }
         }
@@ -4053,12 +5200,26 @@ fn solve_component_with_atoms(
                 }
             }
             if ok {
+                let Some(old_b) = admit_vec_push(&local_clauses, hooks) else {
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                };
                 local_clauses.push((bmask, hmask));
+                hooks.release(old_b);
             }
         }
     }
 
     // Enumerate valid concept truth assignments with early pruning.
+    let masks_mark = hooks.held();
     let mut concept_masks: Vec<u64> = Vec::new();
     match enumerate_concept_masks(
         na,
@@ -4071,6 +5232,11 @@ fn solve_component_with_atoms(
     ) {
         EnumMasksResult::Ok => {}
         EnumMasksResult::Budget => {
+            drop(concept_masks);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
@@ -4079,6 +5245,11 @@ fn solve_component_with_atoms(
             };
         }
         EnumMasksResult::Stopped => {
+            drop(concept_masks);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
@@ -4087,15 +5258,34 @@ fn solve_component_with_atoms(
             };
         }
     }
+    let masks_bytes = concept_masks.capacity().saturating_mul(size_of::<u64>());
 
     // Combine `(role_mask, concept_mask)` into surviving Venn regions, filtering by ranges
     // and zero upper bounds (`≤ 0 r.F`, including `∀r.G`).
     let mut zero_cons: Vec<(usize, &FillerExpr)> = Vec::new();
     for c in cons {
         if c.kind == CardKind::Max && c.n == 0 {
+            let Some(old_b) = admit_vec_push(&zero_cons, hooks) else {
+                drop(zero_cons);
+                drop(concept_masks);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            };
             zero_cons.push((role_idx[&c.role], &c.filler));
+            hooks.release(old_b);
         }
     }
+    let zero_cons_bytes = zero_cons
+        .capacity()
+        .saturating_mul(size_of::<(usize, &FillerExpr)>());
 
     let mut regions: Vec<(u64, u64)> = Vec::new();
     let mut pair_steps = 0usize;
@@ -4103,6 +5293,13 @@ fn solve_component_with_atoms(
         for &cm in &concept_masks {
             pair_steps += 1;
             if pair_steps.is_multiple_of(64) && hooks.poll(1) {
+                drop(regions);
+                drop(zero_cons);
+                drop(concept_masks);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Sat {
                     entailed: Vec::new(),
@@ -4124,23 +5321,31 @@ fn solve_component_with_atoms(
             if zeroed {
                 continue;
             }
-            if regions.len() == regions.capacity() {
-                let grow = regions
-                    .capacity()
-                    .saturating_mul(2)
-                    .max(4)
-                    .saturating_mul(size_of::<(u64, u64)>());
-                if !hooks.take(grow) {
-                    hooks.release_to(entry_mark);
-                    return QcrOutcome::Sat {
-                        entailed: Vec::new(),
-                        forced_overlap_disjs: Vec::new(),
-                        incomplete: Some(QcrIncomplete::Stopped),
-                    };
-                }
-            }
+            let Some(old_b) = admit_vec_push(&regions, hooks) else {
+                drop(regions);
+                drop(zero_cons);
+                drop(concept_masks);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            };
             regions.push((rm, cm));
+            hooks.release(old_b);
             if regions.len() > budget.max_regions {
+                drop(regions);
+                drop(zero_cons);
+                drop(concept_masks);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Sat {
                     entailed: Vec::new(),
@@ -4150,18 +5355,33 @@ fn solve_component_with_atoms(
             }
         }
     }
+    // `concept_masks` and `zero_cons` are no longer needed once `regions` is built; drop
+    // them immediately and release their exact credit so `regions` stays covered cleanly.
+    let regions_bytes = regions.capacity().saturating_mul(size_of::<(u64, u64)>());
+    drop(zero_cons);
+    drop(concept_masks);
+    hooks.release_to(masks_mark.saturating_add(regions_bytes));
+    let _ = (masks_bytes, zero_cons_bytes);
 
     let nvars = regions.len();
-    let matching_vars = |role: Role, filler: &FillerExpr| -> Vec<usize> {
-        let ri = role_idx[&role];
-        let mut vars = Vec::new();
-        for (vi, &(rm, cm)) in regions.iter().enumerate() {
-            if (rm >> ri) & 1 != 0 && filler.eval(&atom_to_bit, cm) {
-                vars.push(vi);
+    let matching_vars =
+        |role: Role, filler: &FillerExpr, hooks: &mut HookTracker<'_>| -> Option<Vec<usize>> {
+            let ri = role_idx[&role];
+            let mut vars = Vec::new();
+            for (vi, &(rm, cm)) in regions.iter().enumerate() {
+                if (rm >> ri) & 1 != 0 && filler.eval(&atom_to_bit, cm) {
+                    let Some(old_b) = admit_vec_push(&vars, hooks) else {
+                        let cap_b = vars.capacity().saturating_mul(size_of::<usize>());
+                        drop(vars);
+                        hooks.release(cap_b);
+                        return None;
+                    };
+                    vars.push(vi);
+                    hooks.release(old_b);
+                }
             }
-        }
-        vars
-    };
+            Some(vars)
+        };
 
     // Build linear constraints over `x_0..x_{nvars-1} >= 0`, coalescing tight `(min, max)`
     // bounds on identical variable sets into a single `Sense::Eq` row (e.g. `=n R.C`),
@@ -4171,9 +5391,13 @@ fn solve_component_with_atoms(
         .len()
         .saturating_add(bg.atom_caps.len())
         .saturating_add(1);
-    let stage_init_bytes = hash_table_bytes(stage_est, size_of::<(Vec<usize>, (u128, u128))>())
-        .saturating_add(stage_est.saturating_mul(size_of::<Vec<usize>>()));
+    let stage_init_bytes = stage_est.saturating_mul(size_of::<Vec<usize>>());
     if !hooks.take(stage_init_bytes) {
+        drop(regions);
+        drop(local_clauses);
+        drop(local_disj);
+        drop(local_subs);
+        drop(atom_to_bit);
         hooks.release_to(entry_mark);
         return QcrOutcome::Sat {
             entailed: Vec::new(),
@@ -4184,58 +5408,59 @@ fn solve_component_with_atoms(
     let mut bounds_by_vars: FxHashMap<Vec<usize>, (u128, u128)> = FxHashMap::default();
     let mut var_order: Vec<Vec<usize>> = Vec::with_capacity(stage_est);
     let mut bounds_cap = 0usize;
+    let mut bounds_table_bytes = 0usize;
 
+    // Note: `vars` passed to `record_bound` already has its capacity admitted on `hooks`.
     let record_bound = |vars: Vec<usize>,
                         is_min: bool,
                         bound: u128,
                         bounds_by_vars: &mut FxHashMap<Vec<usize>, (u128, u128)>,
                         var_order: &mut Vec<Vec<usize>>,
                         bounds_cap: &mut usize,
+                        bounds_table_bytes: &mut usize,
                         hooks: &mut HookTracker<'_>|
      -> bool {
+        let vars_cap_b = vars.capacity().saturating_mul(size_of::<usize>());
         if let Some(entry) = bounds_by_vars.get_mut(&vars) {
             if is_min {
                 entry.0 = entry.0.max(bound);
             } else {
                 entry.1 = entry.1.min(bound);
             }
+            drop(vars);
+            hooks.release(vars_cap_b);
             return true;
         }
-        let key_bytes = vars
-            .len()
-            .saturating_mul(size_of::<usize>())
-            .saturating_mul(2);
-        let order_grow = if var_order.len() == var_order.capacity() {
-            var_order
-                .capacity()
-                .saturating_mul(2)
-                .max(4)
-                .saturating_mul(size_of::<Vec<usize>>())
-        } else {
-            0
-        };
-        let next_map_cap = bounds_by_vars.len().saturating_add(1);
-        let map_grow = if next_map_cap > *bounds_cap {
-            let new_t = hash_table_bytes(next_map_cap, size_of::<(Vec<usize>, (u128, u128))>());
-            let old_t = hash_table_bytes(*bounds_cap, size_of::<(Vec<usize>, (u128, u128))>());
-            *bounds_cap = next_map_cap.next_power_of_two().max(4);
-            new_t.saturating_sub(old_t)
-        } else {
-            0
-        };
-        let need = key_bytes
-            .saturating_add(order_grow)
-            .saturating_add(map_grow);
-        if need > 0 && !hooks.take(need) {
+        let clone_bytes = vars.len().saturating_mul(size_of::<usize>());
+        if clone_bytes > 0 && !hooks.take(clone_bytes) {
+            drop(vars);
+            hooks.release(vars_cap_b);
             return false;
         }
+        let Some(order_old_b) = admit_vec_push(var_order, hooks) else {
+            drop(vars);
+            hooks.release(vars_cap_b.saturating_add(clone_bytes));
+            return false;
+        };
+        let Some(map_old_b) = admit_map_grow::<Vec<usize>, (u128, u128)>(
+            bounds_by_vars.len(),
+            bounds_cap,
+            bounds_table_bytes,
+            hooks,
+        ) else {
+            drop(vars);
+            hooks.release(vars_cap_b.saturating_add(clone_bytes));
+            return false;
+        };
         let init = if is_min {
             (bound, u128::MAX)
         } else {
             (0, bound)
         };
         bounds_by_vars.insert(vars.clone(), init);
+        hooks.release(map_old_b);
         var_order.push(vars);
+        hooks.release(order_old_b);
         true
     };
 
@@ -4243,6 +5468,11 @@ fn solve_component_with_atoms(
         if ci.is_multiple_of(32) && hooks.poll(1) {
             drop(bounds_by_vars);
             drop(var_order);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
@@ -4253,15 +5483,38 @@ fn solve_component_with_atoms(
         if c.kind == CardKind::Max && c.n == 0 {
             continue;
         }
-        let vars = matching_vars(c.role, &c.filler);
+        let Some(vars) = matching_vars(c.role, &c.filler, hooks) else {
+            drop(bounds_by_vars);
+            drop(var_order);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
+            hooks.release_to(entry_mark);
+            return QcrOutcome::Sat {
+                entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
+                incomplete: Some(QcrIncomplete::Stopped),
+            };
+        };
         match c.kind {
             CardKind::Min => {
                 if c.n == 0 {
+                    let b = vars.capacity().saturating_mul(size_of::<usize>());
+                    drop(vars);
+                    hooks.release(b);
                     continue;
                 }
                 if vars.is_empty() {
+                    drop(vars);
                     drop(bounds_by_vars);
                     drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
                     hooks.release_to(entry_mark);
                     return QcrOutcome::Unsat;
                 }
@@ -4272,10 +5525,16 @@ fn solve_component_with_atoms(
                     &mut bounds_by_vars,
                     &mut var_order,
                     &mut bounds_cap,
+                    &mut bounds_table_bytes,
                     hooks,
                 ) {
                     drop(bounds_by_vars);
                     drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
                     hooks.release_to(entry_mark);
                     return QcrOutcome::Sat {
                         entailed: Vec::new(),
@@ -4286,6 +5545,7 @@ fn solve_component_with_atoms(
             }
             CardKind::Max => {
                 if vars.is_empty() {
+                    drop(vars);
                     continue;
                 }
                 if !record_bound(
@@ -4295,10 +5555,16 @@ fn solve_component_with_atoms(
                     &mut bounds_by_vars,
                     &mut var_order,
                     &mut bounds_cap,
+                    &mut bounds_table_bytes,
                     hooks,
                 ) {
                     drop(bounds_by_vars);
                     drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
                     hooks.release_to(entry_mark);
                     return QcrOutcome::Sat {
                         entailed: Vec::new(),
@@ -4323,12 +5589,35 @@ fn solve_component_with_atoms(
             let mut vars = Vec::new();
             for (vi, &(rm, cm)) in regions.iter().enumerate() {
                 if (rm & req_role_mask) == req_role_mask && fs.filler.eval(&atom_to_bit, cm) {
+                    let Some(old_b) = admit_vec_push(&vars, hooks) else {
+                        drop(vars);
+                        drop(bounds_by_vars);
+                        drop(var_order);
+                        drop(regions);
+                        drop(local_clauses);
+                        drop(local_disj);
+                        drop(local_subs);
+                        drop(atom_to_bit);
+                        hooks.release_to(entry_mark);
+                        return QcrOutcome::Sat {
+                            entailed: Vec::new(),
+                            forced_overlap_disjs: Vec::new(),
+                            incomplete: Some(QcrIncomplete::Stopped),
+                        };
+                    };
                     vars.push(vi);
+                    hooks.release(old_b);
                 }
             }
             if vars.is_empty() {
+                drop(vars);
                 drop(bounds_by_vars);
                 drop(var_order);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Unsat;
             }
@@ -4339,10 +5628,16 @@ fn solve_component_with_atoms(
                 &mut bounds_by_vars,
                 &mut var_order,
                 &mut bounds_cap,
+                &mut bounds_table_bytes,
                 hooks,
             ) {
                 drop(bounds_by_vars);
                 drop(var_order);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Sat {
                     entailed: Vec::new(),
@@ -4353,168 +5648,1080 @@ fn solve_component_with_atoms(
         }
     }
 
-    // Add Hall's subset lower bounds for cross-bucket cliques of provably distinct witnesses:
-    // merge items with identical region sets `V_i == V_j` by summing weights, then partition into
-    // connected components of the intersection graph `V_i ∩ V_j ≠ ∅`. Singleton components are
-    // already enforced by their single bound, while overlapping components (`2 <= m <= 6`) emit
-    // exact Hall subset bounds `sum(⋃_{i ∈ S} V_i) >= ∑ w_i`.
-    for clq in extra.distinct_cliques {
-        if !clq.iter().all(|(r, _, _)| role_idx.contains_key(r)) {
-            continue;
+    // Add exact chromatic & chromatic-Hall lower bounds for connected components of the
+    // witness inequality graph `WitnessGraph`, and retain non-trivial components for
+    // post-ILP list-coloring verification against `sat_witness`.
+    type VerifyComp = (Vec<Vec<usize>>, Vec<Vec<usize>>);
+    let mut witness_verify_comps: Vec<VerifyComp> = Vec::new();
+    let mut witness_graph_abstracted = false;
+    if let Some(wg) = extra.witness_graph
+        && !wg.is_empty()
+    {
+        if wg.abstracted {
+            witness_graph_abstracted = true;
         }
-        if clq.len() < 2 {
-            continue;
+        let nw = wg.witnesses.len();
+        let wg_meta_bytes = nw
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(nw.saturating_mul(size_of::<Vec<usize>>()))
+            .saturating_add(nw.saturating_mul(size_of::<bool>()));
+        if nw > 0 && !hooks.take(wg_meta_bytes) {
+            drop(witness_verify_comps);
+            drop(bounds_by_vars);
+            drop(var_order);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
+            hooks.release_to(entry_mark);
+            return QcrOutcome::Sat {
+                entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
+                incomplete: Some(QcrIncomplete::Stopped),
+            };
         }
-        let mut merged: Vec<(Vec<usize>, u128)> = Vec::new();
-        for (r, f, w) in clq {
-            let mut vs = matching_vars(*r, f);
-            vs.sort_unstable();
-            vs.dedup();
-            if vs.is_empty() {
-                drop(merged);
+        let mut comp_w_idx: Vec<usize> = vec![usize::MAX; nw];
+        let mut local_w_vars: Vec<Vec<usize>> = Vec::new();
+        for (wi, (r, f)) in wg.witnesses.iter().enumerate() {
+            if wi.is_multiple_of(16) && hooks.poll(1) {
+                drop(local_w_vars);
+                drop(comp_w_idx);
+                drop(witness_verify_comps);
                 drop(bounds_by_vars);
                 drop(var_order);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            }
+            if !role_idx.contains_key(r) {
+                continue;
+            }
+            let Some(vs) = matching_vars(*r, f, hooks) else {
+                drop(local_w_vars);
+                drop(comp_w_idx);
+                drop(witness_verify_comps);
+                drop(bounds_by_vars);
+                drop(var_order);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            };
+            if vs.is_empty() {
+                drop(vs);
+                drop(local_w_vars);
+                drop(comp_w_idx);
+                drop(witness_verify_comps);
+                drop(bounds_by_vars);
+                drop(var_order);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Unsat;
             }
-            if let Some((_, existing_w)) = merged.iter_mut().find(|(evs, _)| *evs == vs) {
-                *existing_w = existing_w.saturating_add(u128::from(*w));
-            } else {
-                merged.push((vs, u128::from(*w)));
+            let li = local_w_vars.len();
+            comp_w_idx[wi] = li;
+            let Some(old_b) = admit_vec_push(&local_w_vars, hooks) else {
+                drop(vs);
+                drop(local_w_vars);
+                drop(comp_w_idx);
+                drop(witness_verify_comps);
+                drop(bounds_by_vars);
+                drop(var_order);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            };
+            local_w_vars.push(vs);
+            hooks.release(old_b);
+        }
+        let sorted_slices_overlap = |a: &[usize], b: &[usize]| -> bool {
+            let mut ia = 0usize;
+            let mut ib = 0usize;
+            while ia < a.len() && ib < b.len() {
+                match a[ia].cmp(&b[ib]) {
+                    Ordering::Equal => return true,
+                    Ordering::Less => ia += 1,
+                    Ordering::Greater => ib += 1,
+                }
+            }
+            false
+        };
+        let nloc = local_w_vars.len();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nloc];
+        for (ei, &(u, v)) in wg.edges.iter().enumerate() {
+            if ei.is_multiple_of(32) && hooks.poll(1) {
+                drop(adj);
+                drop(local_w_vars);
+                drop(comp_w_idx);
+                drop(witness_verify_comps);
+                drop(bounds_by_vars);
+                drop(var_order);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            }
+            let lu = comp_w_idx[u];
+            let lv = comp_w_idx[v];
+            // An inequality edge `(u, v)` is identically satisfied whenever `V_u ∩ V_v = ∅`
+            // because `u` and `v` can never occupy the same Venn-region slot.
+            if lu != usize::MAX
+                && lv != usize::MAX
+                && lu != lv
+                && sorted_slices_overlap(&local_w_vars[lu], &local_w_vars[lv])
+            {
+                let Some(old_a) = admit_vec_push(&adj[lu], hooks) else {
+                    drop(adj);
+                    drop(local_w_vars);
+                    drop(comp_w_idx);
+                    drop(witness_verify_comps);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                };
+                adj[lu].push(lv);
+                hooks.release(old_a);
+                let Some(old_b) = admit_vec_push(&adj[lv], hooks) else {
+                    drop(adj);
+                    drop(local_w_vars);
+                    drop(comp_w_idx);
+                    drop(witness_verify_comps);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                };
+                adj[lv].push(lu);
+                hooks.release(old_b);
             }
         }
+        for nbrs in &mut adj {
+            nbrs.sort_unstable();
+            nbrs.dedup();
+        }
+        drop(comp_w_idx);
 
-        // Partition `merged` into connected components of the variable-set intersection graph.
-        let m = merged.len();
-        let mut seen_item = vec![false; m];
-        let mut stack: Vec<usize> = Vec::new();
-        let mut comp: Vec<usize> = Vec::new();
-        for start in 0..m {
-            if seen_item[start] {
+        // Partition `0..nloc` into connected components of `adj`.
+        let mut seen = vec![false; nloc];
+        let mut bfs: Vec<usize> = Vec::new();
+        for start in 0..nloc {
+            if seen[start] {
                 continue;
             }
-            seen_item[start] = true;
-            comp.clear();
-            stack.clear();
-            stack.push(start);
-            while let Some(u) = stack.pop() {
-                comp.push(u);
-                for v in 0..m {
-                    if !seen_item[v] {
-                        let a = &merged[u].0;
-                        let b = &merged[v].0;
-                        let mut ia = 0usize;
-                        let mut ib = 0usize;
-                        let mut overlaps = false;
-                        while ia < a.len() && ib < b.len() {
-                            match a[ia].cmp(&b[ib]) {
-                                std::cmp::Ordering::Equal => {
-                                    overlaps = true;
-                                    break;
-                                }
-                                std::cmp::Ordering::Less => ia += 1,
-                                std::cmp::Ordering::Greater => ib += 1,
+            if hooks.poll(1) {
+                drop(bfs);
+                drop(seen);
+                drop(adj);
+                drop(local_w_vars);
+                drop(witness_verify_comps);
+                drop(bounds_by_vars);
+                drop(var_order);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            }
+            seen[start] = true;
+            bfs.clear();
+            let Some(old_b) = admit_vec_push(&bfs, hooks) else {
+                drop(bfs);
+                drop(seen);
+                drop(adj);
+                drop(local_w_vars);
+                drop(witness_verify_comps);
+                drop(bounds_by_vars);
+                drop(var_order);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            };
+            bfs.push(start);
+            hooks.release(old_b);
+            let mut head = 0usize;
+            while head < bfs.len() {
+                if head.is_multiple_of(16) && hooks.poll(1) {
+                    drop(bfs);
+                    drop(seen);
+                    drop(adj);
+                    drop(local_w_vars);
+                    drop(witness_verify_comps);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
+                let u = bfs[head];
+                head += 1;
+                for &v in &adj[u] {
+                    if !seen[v] {
+                        seen[v] = true;
+                        let Some(old_b) = admit_vec_push(&bfs, hooks) else {
+                            drop(bfs);
+                            drop(seen);
+                            drop(adj);
+                            drop(local_w_vars);
+                            drop(witness_verify_comps);
+                            drop(bounds_by_vars);
+                            drop(var_order);
+                            drop(regions);
+                            drop(local_clauses);
+                            drop(local_disj);
+                            drop(local_subs);
+                            drop(atom_to_bit);
+                            hooks.release_to(entry_mark);
+                            return QcrOutcome::Sat {
+                                entailed: Vec::new(),
+                                forced_overlap_disjs: Vec::new(),
+                                incomplete: Some(QcrIncomplete::Stopped),
+                            };
+                        };
+                        bfs.push(v);
+                        hooks.release(old_b);
+                    }
+                }
+            }
+            if bfs.len() == 1 {
+                let u = bfs[0];
+                let vs_b = local_w_vars[u].len().saturating_mul(size_of::<usize>());
+                if !hooks.take(vs_b) {
+                    drop(bfs);
+                    drop(seen);
+                    drop(adj);
+                    drop(local_w_vars);
+                    drop(witness_verify_comps);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
+                let vs = local_w_vars[u].clone();
+                if !record_bound(
+                    vs,
+                    true,
+                    1,
+                    &mut bounds_by_vars,
+                    &mut var_order,
+                    &mut bounds_cap,
+                    &mut bounds_table_bytes,
+                    hooks,
+                ) {
+                    drop(bfs);
+                    drop(seen);
+                    drop(adj);
+                    drop(local_w_vars);
+                    drop(witness_verify_comps);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
+                continue;
+            }
+
+            // Build compact component-local graph `0..ck`.
+            let ck = bfs.len();
+            let comp_build_bytes = nloc
+                .saturating_mul(size_of::<usize>())
+                .saturating_add(ck.saturating_mul(size_of::<Vec<usize>>()).saturating_mul(2));
+            if !hooks.take(comp_build_bytes) {
+                drop(bfs);
+                drop(seen);
+                drop(adj);
+                drop(local_w_vars);
+                drop(witness_verify_comps);
+                drop(bounds_by_vars);
+                drop(var_order);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            }
+            let mut to_c = vec![usize::MAX; nloc];
+            for (ci, &u) in bfs.iter().enumerate() {
+                to_c[u] = ci;
+            }
+            let mut comp_adj: Vec<Vec<usize>> = Vec::with_capacity(ck);
+            let mut comp_vars: Vec<Vec<usize>> = Vec::with_capacity(ck);
+            for &u in &bfs {
+                let mut nbrs: Vec<usize> = Vec::new();
+                for &v in &adj[u] {
+                    let cv = to_c[v];
+                    if cv != usize::MAX {
+                        let Some(old_b) = admit_vec_push(&nbrs, hooks) else {
+                            drop(nbrs);
+                            drop(comp_adj);
+                            drop(comp_vars);
+                            drop(to_c);
+                            drop(bfs);
+                            drop(seen);
+                            drop(adj);
+                            drop(local_w_vars);
+                            drop(witness_verify_comps);
+                            drop(bounds_by_vars);
+                            drop(var_order);
+                            drop(regions);
+                            drop(local_clauses);
+                            drop(local_disj);
+                            drop(local_subs);
+                            drop(atom_to_bit);
+                            hooks.release_to(entry_mark);
+                            return QcrOutcome::Sat {
+                                entailed: Vec::new(),
+                                forced_overlap_disjs: Vec::new(),
+                                incomplete: Some(QcrIncomplete::Stopped),
+                            };
+                        };
+                        nbrs.push(cv);
+                        hooks.release(old_b);
+                    }
+                }
+                comp_adj.push(nbrs);
+                let vb = local_w_vars[u].len().saturating_mul(size_of::<usize>());
+                if vb > 0 && !hooks.take(vb) {
+                    drop(comp_adj);
+                    drop(comp_vars);
+                    drop(to_c);
+                    drop(bfs);
+                    drop(seen);
+                    drop(adj);
+                    drop(local_w_vars);
+                    drop(witness_verify_comps);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
+                comp_vars.push(local_w_vars[u].clone());
+            }
+            drop(to_c);
+            hooks.release(nloc.saturating_mul(size_of::<usize>()));
+
+            // Group vertices in this component by identical allowed region set `V_i`.
+            let mut groups: Vec<(usize, Vec<usize>)> = Vec::new(); // (rep_idx, member_indices)
+            for ci in 0..ck {
+                if let Some((_, members)) = groups
+                    .iter_mut()
+                    .find(|(rep, _)| comp_vars[*rep] == comp_vars[ci])
+                {
+                    let Some(old_b) = admit_vec_push(members, hooks) else {
+                        drop(groups);
+                        drop(comp_adj);
+                        drop(comp_vars);
+                        drop(bfs);
+                        drop(seen);
+                        drop(adj);
+                        drop(local_w_vars);
+                        drop(witness_verify_comps);
+                        drop(bounds_by_vars);
+                        drop(var_order);
+                        drop(regions);
+                        drop(local_clauses);
+                        drop(local_disj);
+                        drop(local_subs);
+                        drop(atom_to_bit);
+                        hooks.release_to(entry_mark);
+                        return QcrOutcome::Sat {
+                            entailed: Vec::new(),
+                            forced_overlap_disjs: Vec::new(),
+                            incomplete: Some(QcrIncomplete::Stopped),
+                        };
+                    };
+                    members.push(ci);
+                    hooks.release(old_b);
+                } else {
+                    let Some(old_b) = admit_vec_push(&groups, hooks) else {
+                        drop(groups);
+                        drop(comp_adj);
+                        drop(comp_vars);
+                        drop(bfs);
+                        drop(seen);
+                        drop(adj);
+                        drop(local_w_vars);
+                        drop(witness_verify_comps);
+                        drop(bounds_by_vars);
+                        drop(var_order);
+                        drop(regions);
+                        drop(local_clauses);
+                        drop(local_disj);
+                        drop(local_subs);
+                        drop(atom_to_bit);
+                        hooks.release_to(entry_mark);
+                        return QcrOutcome::Sat {
+                            entailed: Vec::new(),
+                            forced_overlap_disjs: Vec::new(),
+                            incomplete: Some(QcrIncomplete::Stopped),
+                        };
+                    };
+                    if !hooks.take(size_of::<usize>()) {
+                        drop(groups);
+                        drop(comp_adj);
+                        drop(comp_vars);
+                        drop(bfs);
+                        drop(seen);
+                        drop(adj);
+                        drop(local_w_vars);
+                        drop(witness_verify_comps);
+                        drop(bounds_by_vars);
+                        drop(var_order);
+                        drop(regions);
+                        drop(local_clauses);
+                        drop(local_disj);
+                        drop(local_subs);
+                        drop(atom_to_bit);
+                        hooks.release_to(entry_mark);
+                        return QcrOutcome::Sat {
+                            entailed: Vec::new(),
+                            forced_overlap_disjs: Vec::new(),
+                            incomplete: Some(QcrIncomplete::Stopped),
+                        };
+                    }
+                    groups.push((ci, vec![ci]));
+                    hooks.release(old_b);
+                }
+            }
+
+            let ng = groups.len();
+            let mut need_verify = false;
+            if ng == 1 {
+                let (rep, ref members) = groups[0];
+                let chi = match induced_chromatic_number(members, &comp_adj, hooks) {
+                    ChromaticResult::Exact(c) => c,
+                    ChromaticResult::LowerBound(c) => {
+                        need_verify = true;
+                        c
+                    }
+                    ChromaticResult::Stopped => {
+                        drop(groups);
+                        drop(comp_adj);
+                        drop(comp_vars);
+                        drop(bfs);
+                        drop(seen);
+                        drop(adj);
+                        drop(local_w_vars);
+                        drop(witness_verify_comps);
+                        drop(bounds_by_vars);
+                        drop(var_order);
+                        drop(regions);
+                        drop(local_clauses);
+                        drop(local_disj);
+                        drop(local_subs);
+                        drop(atom_to_bit);
+                        hooks.release_to(entry_mark);
+                        return QcrOutcome::Sat {
+                            entailed: Vec::new(),
+                            forced_overlap_disjs: Vec::new(),
+                            incomplete: Some(QcrIncomplete::Stopped),
+                        };
+                    }
+                };
+                let vb = comp_vars[rep].len().saturating_mul(size_of::<usize>());
+                if vb > 0 && !hooks.take(vb) {
+                    drop(groups);
+                    drop(comp_adj);
+                    drop(comp_vars);
+                    drop(bfs);
+                    drop(seen);
+                    drop(adj);
+                    drop(local_w_vars);
+                    drop(witness_verify_comps);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
+                let vs = comp_vars[rep].clone();
+                if !record_bound(
+                    vs,
+                    true,
+                    chi as u128,
+                    &mut bounds_by_vars,
+                    &mut var_order,
+                    &mut bounds_cap,
+                    &mut bounds_table_bytes,
+                    hooks,
+                ) {
+                    drop(groups);
+                    drop(comp_adj);
+                    drop(comp_vars);
+                    drop(bfs);
+                    drop(seen);
+                    drop(adj);
+                    drop(local_w_vars);
+                    drop(witness_verify_comps);
+                    drop(bounds_by_vars);
+                    drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
+                    hooks.release_to(entry_mark);
+                    return QcrOutcome::Sat {
+                        entailed: Vec::new(),
+                        forced_overlap_disjs: Vec::new(),
+                        incomplete: Some(QcrIncomplete::Stopped),
+                    };
+                }
+            } else {
+                // Multi-bucket component: emit chromatic Hall subset lower bounds (exact for
+                // `ng <= 6`, per-group + full component for `ng > 6`) AND verify list coloring
+                // against `sat_witness` after ILP.
+                need_verify = true;
+                const MAX_HALL_GROUPS: usize = 6;
+                let masks_iter_end: u32 = if ng <= MAX_HALL_GROUPS { 1u32 << ng } else { 0 };
+                if ng <= MAX_HALL_GROUPS {
+                    for mask in 1u32..masks_iter_end {
+                        if hooks.poll(1) {
+                            drop(groups);
+                            drop(comp_adj);
+                            drop(comp_vars);
+                            drop(bfs);
+                            drop(seen);
+                            drop(adj);
+                            drop(local_w_vars);
+                            drop(witness_verify_comps);
+                            drop(bounds_by_vars);
+                            drop(var_order);
+                            drop(regions);
+                            drop(local_clauses);
+                            drop(local_disj);
+                            drop(local_subs);
+                            drop(atom_to_bit);
+                            hooks.release_to(entry_mark);
+                            return QcrOutcome::Sat {
+                                entailed: Vec::new(),
+                                forced_overlap_disjs: Vec::new(),
+                                incomplete: Some(QcrIncomplete::Stopped),
+                            };
+                        }
+                        let mut sub_nodes: Vec<usize> = Vec::new();
+                        let mut union_vars: Vec<usize> = Vec::new();
+                        for (bit, (rep, members)) in groups.iter().enumerate() {
+                            if (mask >> bit) & 1 != 0 {
+                                let Some(old_n) =
+                                    admit_vec_reserve(&sub_nodes, members.len(), hooks)
+                                else {
+                                    drop(sub_nodes);
+                                    drop(union_vars);
+                                    drop(groups);
+                                    drop(comp_adj);
+                                    drop(comp_vars);
+                                    drop(bfs);
+                                    drop(seen);
+                                    drop(adj);
+                                    drop(local_w_vars);
+                                    drop(witness_verify_comps);
+                                    drop(bounds_by_vars);
+                                    drop(var_order);
+                                    drop(regions);
+                                    drop(local_clauses);
+                                    drop(local_disj);
+                                    drop(local_subs);
+                                    drop(atom_to_bit);
+                                    hooks.release_to(entry_mark);
+                                    return QcrOutcome::Sat {
+                                        entailed: Vec::new(),
+                                        forced_overlap_disjs: Vec::new(),
+                                        incomplete: Some(QcrIncomplete::Stopped),
+                                    };
+                                };
+                                sub_nodes.extend_from_slice(members);
+                                hooks.release(old_n);
+                                let Some(old_v) =
+                                    admit_vec_reserve(&union_vars, comp_vars[*rep].len(), hooks)
+                                else {
+                                    drop(sub_nodes);
+                                    drop(union_vars);
+                                    drop(groups);
+                                    drop(comp_adj);
+                                    drop(comp_vars);
+                                    drop(bfs);
+                                    drop(seen);
+                                    drop(adj);
+                                    drop(local_w_vars);
+                                    drop(witness_verify_comps);
+                                    drop(bounds_by_vars);
+                                    drop(var_order);
+                                    drop(regions);
+                                    drop(local_clauses);
+                                    drop(local_disj);
+                                    drop(local_subs);
+                                    drop(atom_to_bit);
+                                    hooks.release_to(entry_mark);
+                                    return QcrOutcome::Sat {
+                                        entailed: Vec::new(),
+                                        forced_overlap_disjs: Vec::new(),
+                                        incomplete: Some(QcrIncomplete::Stopped),
+                                    };
+                                };
+                                union_vars.extend_from_slice(&comp_vars[*rep]);
+                                hooks.release(old_v);
                             }
                         }
-                        if overlaps {
-                            seen_item[v] = true;
-                            stack.push(v);
+                        let chi = match induced_chromatic_number(&sub_nodes, &comp_adj, hooks) {
+                            ChromaticResult::Exact(c) | ChromaticResult::LowerBound(c) => c,
+                            ChromaticResult::Stopped => {
+                                drop(sub_nodes);
+                                drop(union_vars);
+                                drop(groups);
+                                drop(comp_adj);
+                                drop(comp_vars);
+                                drop(bfs);
+                                drop(seen);
+                                drop(adj);
+                                drop(local_w_vars);
+                                drop(witness_verify_comps);
+                                drop(bounds_by_vars);
+                                drop(var_order);
+                                drop(regions);
+                                drop(local_clauses);
+                                drop(local_disj);
+                                drop(local_subs);
+                                drop(atom_to_bit);
+                                hooks.release_to(entry_mark);
+                                return QcrOutcome::Sat {
+                                    entailed: Vec::new(),
+                                    forced_overlap_disjs: Vec::new(),
+                                    incomplete: Some(QcrIncomplete::Stopped),
+                                };
+                            }
+                        };
+                        let sn_b = sub_nodes.capacity().saturating_mul(size_of::<usize>());
+                        drop(sub_nodes);
+                        hooks.release(sn_b);
+                        union_vars.sort_unstable();
+                        union_vars.dedup();
+                        if !record_bound(
+                            union_vars,
+                            true,
+                            chi as u128,
+                            &mut bounds_by_vars,
+                            &mut var_order,
+                            &mut bounds_cap,
+                            &mut bounds_table_bytes,
+                            hooks,
+                        ) {
+                            drop(groups);
+                            drop(comp_adj);
+                            drop(comp_vars);
+                            drop(bfs);
+                            drop(seen);
+                            drop(adj);
+                            drop(local_w_vars);
+                            drop(witness_verify_comps);
+                            drop(bounds_by_vars);
+                            drop(var_order);
+                            drop(regions);
+                            drop(local_clauses);
+                            drop(local_disj);
+                            drop(local_subs);
+                            drop(atom_to_bit);
+                            hooks.release_to(entry_mark);
+                            return QcrOutcome::Sat {
+                                entailed: Vec::new(),
+                                forced_overlap_disjs: Vec::new(),
+                                incomplete: Some(QcrIncomplete::Stopped),
+                            };
                         }
                     }
-                }
-            }
-            if comp.len() == 1 {
-                let (ref vs, w) = merged[comp[0]];
-                if !record_bound(
-                    vs.clone(),
-                    true,
-                    w,
-                    &mut bounds_by_vars,
-                    &mut var_order,
-                    &mut bounds_cap,
-                    hooks,
-                ) {
-                    drop(merged);
-                    drop(bounds_by_vars);
-                    drop(var_order);
-                    hooks.release_to(entry_mark);
-                    return QcrOutcome::Sat {
-                        entailed: Vec::new(),
-                        forced_overlap_disjs: Vec::new(),
-                        incomplete: Some(QcrIncomplete::Stopped),
+                } else {
+                    // Emit per-group bounds + full-component chromatic lower bound.
+                    for (rep, members) in &groups {
+                        let chi = match induced_chromatic_number(members, &comp_adj, hooks) {
+                            ChromaticResult::Exact(c) | ChromaticResult::LowerBound(c) => c,
+                            ChromaticResult::Stopped => {
+                                drop(groups);
+                                drop(comp_adj);
+                                drop(comp_vars);
+                                drop(bfs);
+                                drop(seen);
+                                drop(adj);
+                                drop(local_w_vars);
+                                drop(witness_verify_comps);
+                                drop(bounds_by_vars);
+                                drop(var_order);
+                                drop(regions);
+                                drop(local_clauses);
+                                drop(local_disj);
+                                drop(local_subs);
+                                drop(atom_to_bit);
+                                hooks.release_to(entry_mark);
+                                return QcrOutcome::Sat {
+                                    entailed: Vec::new(),
+                                    forced_overlap_disjs: Vec::new(),
+                                    incomplete: Some(QcrIncomplete::Stopped),
+                                };
+                            }
+                        };
+                        let vb = comp_vars[*rep].len().saturating_mul(size_of::<usize>());
+                        if vb > 0 && !hooks.take(vb) {
+                            drop(groups);
+                            drop(comp_adj);
+                            drop(comp_vars);
+                            drop(bfs);
+                            drop(seen);
+                            drop(adj);
+                            drop(local_w_vars);
+                            drop(witness_verify_comps);
+                            drop(bounds_by_vars);
+                            drop(var_order);
+                            drop(regions);
+                            drop(local_clauses);
+                            drop(local_disj);
+                            drop(local_subs);
+                            drop(atom_to_bit);
+                            hooks.release_to(entry_mark);
+                            return QcrOutcome::Sat {
+                                entailed: Vec::new(),
+                                forced_overlap_disjs: Vec::new(),
+                                incomplete: Some(QcrIncomplete::Stopped),
+                            };
+                        }
+                        if !record_bound(
+                            comp_vars[*rep].clone(),
+                            true,
+                            chi as u128,
+                            &mut bounds_by_vars,
+                            &mut var_order,
+                            &mut bounds_cap,
+                            &mut bounds_table_bytes,
+                            hooks,
+                        ) {
+                            drop(groups);
+                            drop(comp_adj);
+                            drop(comp_vars);
+                            drop(bfs);
+                            drop(seen);
+                            drop(adj);
+                            drop(local_w_vars);
+                            drop(witness_verify_comps);
+                            drop(bounds_by_vars);
+                            drop(var_order);
+                            drop(regions);
+                            drop(local_clauses);
+                            drop(local_disj);
+                            drop(local_subs);
+                            drop(atom_to_bit);
+                            hooks.release_to(entry_mark);
+                            return QcrOutcome::Sat {
+                                entailed: Vec::new(),
+                                forced_overlap_disjs: Vec::new(),
+                                incomplete: Some(QcrIncomplete::Stopped),
+                            };
+                        }
+                    }
+                    let all_nodes: Vec<usize> = (0..ck).collect();
+                    let all_chi = match induced_chromatic_number(&all_nodes, &comp_adj, hooks) {
+                        ChromaticResult::Exact(c) | ChromaticResult::LowerBound(c) => c,
+                        ChromaticResult::Stopped => {
+                            drop(all_nodes);
+                            drop(groups);
+                            drop(comp_adj);
+                            drop(comp_vars);
+                            drop(bfs);
+                            drop(seen);
+                            drop(adj);
+                            drop(local_w_vars);
+                            drop(witness_verify_comps);
+                            drop(bounds_by_vars);
+                            drop(var_order);
+                            drop(regions);
+                            drop(local_clauses);
+                            drop(local_disj);
+                            drop(local_subs);
+                            drop(atom_to_bit);
+                            hooks.release_to(entry_mark);
+                            return QcrOutcome::Sat {
+                                entailed: Vec::new(),
+                                forced_overlap_disjs: Vec::new(),
+                                incomplete: Some(QcrIncomplete::Stopped),
+                            };
+                        }
                     };
-                }
-                continue;
-            }
-            const MAX_HALL_CLIQUE: usize = 6;
-            if comp.len() > MAX_HALL_CLIQUE {
-                local_incomplete =
-                    QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Budget));
-                continue;
-            }
-            let k = comp.len();
-            for mask in 1u32..(1u32 << k) {
-                if hooks.poll(1) {
-                    drop(merged);
-                    drop(bounds_by_vars);
-                    drop(var_order);
-                    hooks.release_to(entry_mark);
-                    return QcrOutcome::Sat {
-                        entailed: Vec::new(),
-                        forced_overlap_disjs: Vec::new(),
-                        incomplete: Some(QcrIncomplete::Stopped),
-                    };
-                }
-                let mut union_vars: Vec<usize> = Vec::new();
-                let mut sum_w = 0u128;
-                for (bit, &ci) in comp.iter().enumerate() {
-                    if (mask >> bit) & 1 != 0 {
-                        let (ref vs, w) = merged[ci];
-                        union_vars.extend_from_slice(vs);
-                        sum_w = sum_w.saturating_add(w);
+                    drop(all_nodes);
+                    let mut union_vars: Vec<usize> = Vec::new();
+                    for (rep, _) in &groups {
+                        let Some(old_v) =
+                            admit_vec_reserve(&union_vars, comp_vars[*rep].len(), hooks)
+                        else {
+                            drop(union_vars);
+                            drop(groups);
+                            drop(comp_adj);
+                            drop(comp_vars);
+                            drop(bfs);
+                            drop(seen);
+                            drop(adj);
+                            drop(local_w_vars);
+                            drop(witness_verify_comps);
+                            drop(bounds_by_vars);
+                            drop(var_order);
+                            drop(regions);
+                            drop(local_clauses);
+                            drop(local_disj);
+                            drop(local_subs);
+                            drop(atom_to_bit);
+                            hooks.release_to(entry_mark);
+                            return QcrOutcome::Sat {
+                                entailed: Vec::new(),
+                                forced_overlap_disjs: Vec::new(),
+                                incomplete: Some(QcrIncomplete::Stopped),
+                            };
+                        };
+                        union_vars.extend_from_slice(&comp_vars[*rep]);
+                        hooks.release(old_v);
+                    }
+                    union_vars.sort_unstable();
+                    union_vars.dedup();
+                    if !record_bound(
+                        union_vars,
+                        true,
+                        all_chi as u128,
+                        &mut bounds_by_vars,
+                        &mut var_order,
+                        &mut bounds_cap,
+                        &mut bounds_table_bytes,
+                        hooks,
+                    ) {
+                        drop(groups);
+                        drop(comp_adj);
+                        drop(comp_vars);
+                        drop(bfs);
+                        drop(seen);
+                        drop(adj);
+                        drop(local_w_vars);
+                        drop(witness_verify_comps);
+                        drop(bounds_by_vars);
+                        drop(var_order);
+                        drop(regions);
+                        drop(local_clauses);
+                        drop(local_disj);
+                        drop(local_subs);
+                        drop(atom_to_bit);
+                        hooks.release_to(entry_mark);
+                        return QcrOutcome::Sat {
+                            entailed: Vec::new(),
+                            forced_overlap_disjs: Vec::new(),
+                            incomplete: Some(QcrIncomplete::Stopped),
+                        };
                     }
                 }
-                union_vars.sort_unstable();
-                union_vars.dedup();
-                if union_vars.is_empty() {
-                    drop(merged);
+            }
+
+            let groups_b: usize = groups
+                .capacity()
+                .saturating_mul(size_of::<(usize, Vec<usize>)>())
+                .saturating_add(
+                    groups
+                        .iter()
+                        .map(|(_, m)| m.capacity().saturating_mul(size_of::<usize>()))
+                        .sum::<usize>(),
+                );
+            drop(groups);
+            hooks.release(groups_b);
+
+            if need_verify {
+                let Some(old_b) = admit_vec_push(&witness_verify_comps, hooks) else {
+                    drop(comp_adj);
+                    drop(comp_vars);
+                    drop(bfs);
+                    drop(seen);
+                    drop(adj);
+                    drop(local_w_vars);
+                    drop(witness_verify_comps);
                     drop(bounds_by_vars);
                     drop(var_order);
-                    hooks.release_to(entry_mark);
-                    return QcrOutcome::Unsat;
-                }
-                if !record_bound(
-                    union_vars,
-                    true,
-                    sum_w,
-                    &mut bounds_by_vars,
-                    &mut var_order,
-                    &mut bounds_cap,
-                    hooks,
-                ) {
-                    drop(merged);
-                    drop(bounds_by_vars);
-                    drop(var_order);
+                    drop(regions);
+                    drop(local_clauses);
+                    drop(local_disj);
+                    drop(local_subs);
+                    drop(atom_to_bit);
                     hooks.release_to(entry_mark);
                     return QcrOutcome::Sat {
                         entailed: Vec::new(),
                         forced_overlap_disjs: Vec::new(),
                         incomplete: Some(QcrIncomplete::Stopped),
                     };
-                }
+                };
+                witness_verify_comps.push((comp_adj, comp_vars));
+                hooks.release(old_b);
+            } else {
+                let ca_b: usize = comp_adj
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<usize>>())
+                    .saturating_add(
+                        comp_adj
+                            .iter()
+                            .map(|v| v.capacity().saturating_mul(size_of::<usize>()))
+                            .sum::<usize>(),
+                    );
+                let cv_b: usize = comp_vars
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<usize>>())
+                    .saturating_add(
+                        comp_vars
+                            .iter()
+                            .map(|v| v.capacity().saturating_mul(size_of::<usize>()))
+                            .sum::<usize>(),
+                    );
+                drop(comp_adj);
+                drop(comp_vars);
+                hooks.release(ca_b.saturating_add(cv_b));
             }
         }
+        drop(bfs);
+        drop(seen);
+        drop(adj);
+        drop(local_w_vars);
     }
 
     // Add optional finite cardinality upper bounds on atoms (e.g. nominal sets).
     for &(atom, cap) in &bg.atom_caps {
         if let Some(&bit) = atom_to_bit.get(&atom) {
-            let vars: Vec<usize> = regions
-                .iter()
-                .enumerate()
-                .filter(|&(_, &(_, cm))| (cm >> bit) & 1 != 0)
-                .map(|(vi, _)| vi)
-                .collect();
+            let mut vars: Vec<usize> = Vec::new();
+            for (vi, &(_, cm)) in regions.iter().enumerate() {
+                if (cm >> bit) & 1 != 0 {
+                    let Some(old_b) = admit_vec_push(&vars, hooks) else {
+                        drop(vars);
+                        drop(witness_verify_comps);
+                        drop(bounds_by_vars);
+                        drop(var_order);
+                        drop(regions);
+                        drop(local_clauses);
+                        drop(local_disj);
+                        drop(local_subs);
+                        drop(atom_to_bit);
+                        hooks.release_to(entry_mark);
+                        return QcrOutcome::Sat {
+                            entailed: Vec::new(),
+                            forced_overlap_disjs: Vec::new(),
+                            incomplete: Some(QcrIncomplete::Stopped),
+                        };
+                    };
+                    vars.push(vi);
+                    hooks.release(old_b);
+                }
+            }
             if !vars.is_empty()
                 && !record_bound(
                     vars,
@@ -4523,11 +6730,18 @@ fn solve_component_with_atoms(
                     &mut bounds_by_vars,
                     &mut var_order,
                     &mut bounds_cap,
+                    &mut bounds_table_bytes,
                     hooks,
                 )
             {
+                drop(witness_verify_comps);
                 drop(bounds_by_vars);
                 drop(var_order);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
                 hooks.release_to(entry_mark);
                 return QcrOutcome::Sat {
                     entailed: Vec::new(),
@@ -4544,8 +6758,14 @@ fn solve_component_with_atoms(
     for vars in &var_order {
         let (lb, ub) = bounds_by_vars[vars];
         if lb > ub {
+            drop(witness_verify_comps);
             drop(bounds_by_vars);
             drop(var_order);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
             hooks.release_to(entry_mark);
             return QcrOutcome::Unsat;
         }
@@ -4565,8 +6785,14 @@ fn solve_component_with_atoms(
         .saturating_mul(size_of::<LinConstraint>())
         .saturating_add(lin_term_bytes);
     if !hooks.take(lin_bytes) {
+        drop(witness_verify_comps);
         drop(bounds_by_vars);
         drop(var_order);
+        drop(regions);
+        drop(local_clauses);
+        drop(local_disj);
+        drop(local_subs);
+        drop(atom_to_bit);
         hooks.release_to(entry_mark);
         return QcrOutcome::Sat {
             entailed: Vec::new(),
@@ -4589,32 +6815,59 @@ fn solve_component_with_atoms(
         }
     }
     drop(bounds_by_vars);
-    // Keep only `lin_bytes` above `staging_mark` now that staging maps are dropped.
-    hooks.release_to(staging_mark.saturating_add(lin_bytes));
+    let verify_comps_bytes: usize = witness_verify_comps
+        .capacity()
+        .saturating_mul(size_of::<(Vec<Vec<usize>>, Vec<Vec<usize>>)>())
+        .saturating_add(
+            witness_verify_comps
+                .iter()
+                .map(|(a, v)| {
+                    a.capacity()
+                        .saturating_mul(size_of::<Vec<usize>>())
+                        .saturating_add(
+                            a.iter()
+                                .map(|x| x.capacity().saturating_mul(size_of::<usize>()))
+                                .sum::<usize>(),
+                        )
+                        .saturating_add(v.capacity().saturating_mul(size_of::<Vec<usize>>()))
+                        .saturating_add(
+                            v.iter()
+                                .map(|x| x.capacity().saturating_mul(size_of::<usize>()))
+                                .sum::<usize>(),
+                        )
+                })
+                .sum::<usize>(),
+        );
+    // Keep only `lin_bytes + verify_comps_bytes` above `staging_mark` now that staging maps are dropped.
+    hooks.release_to(
+        staging_mark
+            .saturating_add(lin_bytes)
+            .saturating_add(verify_comps_bytes),
+    );
 
-    // 1. Check exact integer feasibility (clash detection).
+    // 1. Check exact integer feasibility (clash detection). `solve_ilp_tracked` returns
+    // `Sat(w)` with `w`'s capacity bytes already retained on `hooks`.
     let sat_witness = match solve_ilp_tracked(nvars, &lin_cons, budget, hooks) {
         IlpStatus::Unsat => {
             drop(lin_cons);
+            drop(witness_verify_comps);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
             hooks.release_to(entry_mark);
             return QcrOutcome::Unsat;
         }
-        IlpStatus::Sat(w) => {
-            let w_bytes = w.capacity().saturating_mul(size_of::<u128>());
-            if w_bytes > 0 && !hooks.take(w_bytes) {
-                drop(w);
-                drop(lin_cons);
-                hooks.release_to(entry_mark);
-                return QcrOutcome::Sat {
-                    entailed: Vec::new(),
-                    forced_overlap_disjs: Vec::new(),
-                    incomplete: Some(QcrIncomplete::Stopped),
-                };
-            }
-            w
-        }
+        IlpStatus::Sat(w) => w,
         IlpStatus::Budget => {
             drop(lin_cons);
+            drop(witness_verify_comps);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
@@ -4624,6 +6877,12 @@ fn solve_component_with_atoms(
         }
         IlpStatus::Stopped => {
             drop(lin_cons);
+            drop(witness_verify_comps);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
             hooks.release_to(entry_mark);
             return QcrOutcome::Sat {
                 entailed: Vec::new(),
@@ -4633,20 +6892,175 @@ fn solve_component_with_atoms(
         }
     };
 
-    // 1b. Soundness & forced-disjunction check for positive multi-atom overlaps (`>= 2` atoms):
-    // Classify every multi-atom region into covered (mapped to its pre-interned overlap
-    // existentials not yet in `already_active_ex`) vs uncovered. If the integer witness uses any
-    // unchecked multi-atom region and no model avoids all of them, either emit a sound minimal
-    // forced disjunction of covered overlap existentials or report `QcrIncomplete::Budget`.
+    // 1a. Verify proper list-coloring of non-trivial WitnessGraph components against `sat_witness`.
+    if witness_graph_abstracted {
+        local_incomplete = QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Budget));
+    }
+    for (comp_adj, comp_vars) in &witness_verify_comps {
+        match verify_witness_list_coloring(comp_adj, comp_vars, &sat_witness, hooks) {
+            ColoringVerify::Verified => {}
+            ColoringVerify::Unverified => {
+                local_incomplete =
+                    QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Budget));
+            }
+            ColoringVerify::Stopped => {
+                drop(sat_witness);
+                drop(lin_cons);
+                drop(witness_verify_comps);
+                drop(regions);
+                drop(local_clauses);
+                drop(local_disj);
+                drop(local_subs);
+                drop(atom_to_bit);
+                hooks.release_to(entry_mark);
+                return QcrOutcome::Sat {
+                    entailed: Vec::new(),
+                    forced_overlap_disjs: Vec::new(),
+                    incomplete: Some(QcrIncomplete::Stopped),
+                };
+            }
+        }
+    }
+    drop(witness_verify_comps);
+    hooks.release(verify_comps_bytes);
+
+    // 1b. Soundness & forced-disjunction check for positive multi-atom overlaps (`>= 2` atoms)
+    // and signed regions where upper-bounded / negatively-constrained atoms are false (`¬D`).
+    // All local buffers are admitted BEFORE allocation and dropped BEFORE releasing credit.
     let mut forced_overlap_disjs: Vec<Vec<Ex>> = Vec::new();
+    let mut forced_disjs_bytes = 0usize;
     if extra.verify_overlaps
         && let Some(covered) = extra.covered_overlaps
     {
+        fn mark_filler_atoms(
+            expr: &FillerExpr,
+            only_under_not: bool,
+            under_not: bool,
+            atom_to_bit: &FxHashMap<u32, u32>,
+            mask: &mut u64,
+        ) {
+            match expr {
+                FillerExpr::Top | FillerExpr::Bot => {}
+                FillerExpr::Atom(a) => {
+                    if (!only_under_not || under_not)
+                        && let Some(&b) = atom_to_bit.get(a)
+                    {
+                        *mask |= 1u64 << b;
+                    }
+                }
+                FillerExpr::Not(inner) => {
+                    mark_filler_atoms(inner, only_under_not, true, atom_to_bit, mask);
+                }
+                FillerExpr::And(ps) | FillerExpr::Or(ps) => {
+                    for p in ps {
+                        mark_filler_atoms(p, only_under_not, under_not, atom_to_bit, mask);
+                    }
+                }
+            }
+        }
+
+        let mut neg_relevant_mask = 0u64;
+        for c in cons {
+            if c.kind == CardKind::Max && !matches!(c.filler, FillerExpr::Top) {
+                mark_filler_atoms(
+                    &c.filler,
+                    false,
+                    false,
+                    &atom_to_bit,
+                    &mut neg_relevant_mask,
+                );
+            } else {
+                mark_filler_atoms(&c.filler, true, false, &atom_to_bit, &mut neg_relevant_mask);
+            }
+        }
+        if let Some(fs) = extra.forced_self {
+            mark_filler_atoms(
+                &fs.filler,
+                true,
+                false,
+                &atom_to_bit,
+                &mut neg_relevant_mask,
+            );
+        }
+        if let Some(wg) = extra.witness_graph {
+            for (r, f) in &wg.witnesses {
+                if role_idx.contains_key(r) {
+                    mark_filler_atoms(f, true, false, &atom_to_bit, &mut neg_relevant_mask);
+                }
+            }
+        }
+        for &(_, ridx) in comp_ranges {
+            mark_filler_atoms(
+                &bg.role_ranges[ridx].1,
+                true,
+                false,
+                &atom_to_bit,
+                &mut neg_relevant_mask,
+            );
+        }
+        for &(atom, _) in &bg.atom_caps {
+            if let Some(&bit) = atom_to_bit.get(&atom) {
+                neg_relevant_mask |= 1u64 << bit;
+            }
+        }
+        // Close `neg_relevant_mask` downward under `local_subs` (`a ⊑ b`) and `local_clauses`.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(ba, bb) in &local_subs {
+                if ((neg_relevant_mask >> bb) & 1 != 0) && ((neg_relevant_mask >> ba) & 1 == 0) {
+                    neg_relevant_mask |= 1u64 << ba;
+                    changed = true;
+                }
+            }
+            for &(bm, hm) in &local_clauses {
+                if (hm & neg_relevant_mask) != 0 && (bm & !neg_relevant_mask) != 0 {
+                    neg_relevant_mask |= bm;
+                    changed = true;
+                }
+            }
+        }
+
+        let overlap_mark = hooks.held();
+        let scratch_init = na
+            .saturating_mul(size_of::<u32>())
+            .saturating_mul(2)
+            .saturating_add(
+                roles
+                    .len()
+                    .saturating_mul(size_of::<Ex>())
+                    .saturating_mul(2),
+            );
+        if !hooks.take(scratch_init) {
+            drop(sat_witness);
+            drop(lin_cons);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
+            hooks.release_to(entry_mark);
+            return QcrOutcome::Sat {
+                entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
+                incomplete: Some(QcrIncomplete::Stopped),
+            };
+        }
+
         let mut uncovered_vars: Vec<usize> = Vec::new();
         let mut covered_vars: Vec<usize> = Vec::new();
         let mut covered_by_ex: FxHashMap<Ex, Vec<usize>> = FxHashMap::default();
+        let mut covered_map_cap = 0usize;
+        let mut covered_map_bytes = 0usize;
         let mut partial_by_ex: FxHashMap<Ex, Vec<usize>> = FxHashMap::default();
+        let mut partial_map_cap = 0usize;
+        let mut partial_map_bytes = 0usize;
+        let mut pos_atoms: Vec<u32> = Vec::with_capacity(na);
+        let mut eff_neg_atoms: Vec<u32> = Vec::with_capacity(na);
+        let mut region_exes: Vec<Ex> = Vec::with_capacity(roles.len());
+        let mut pending: Vec<Ex> = Vec::with_capacity(roles.len());
         let mut witness_uses_unchecked = false;
+        let mut overlap_stopped = false;
 
         let is_sorted_subset = |sub: &[u32], sup: &[u32]| -> bool {
             let mut j = 0usize;
@@ -4663,25 +7077,54 @@ fn solve_component_with_atoms(
         };
 
         for (vi, &(rm, cm)) in regions.iter().enumerate() {
-            if cm.count_ones() < 2 {
-                continue;
+            if vi.is_multiple_of(8) && hooks.poll(1) {
+                overlap_stopped = true;
+                break;
             }
-            let mut pos_atoms: Vec<u32> = Vec::new();
+            pos_atoms.clear();
+            eff_neg_atoms.clear();
             for (bit, &a) in atoms.iter().enumerate() {
                 if (cm >> bit) & 1 != 0 {
                     pos_atoms.push(a);
+                } else if (neg_relevant_mask >> bit) & 1 != 0 {
+                    let bmask = 1u64 << bit;
+                    // Skip `¬a` if `pos_atoms` already forces `a = 0` via disjointness or a
+                    // negative propositional clause (`pos ∧ a → ⊥`).
+                    let implied_false = local_disj
+                        .iter()
+                        .any(|&d| (d & bmask) != 0 && (d & cm) != 0)
+                        || local_clauses.iter().any(|&(bm, hm)| {
+                            hm == 0 && (bm & bmask) != 0 && (bm & !bmask & !cm) == 0
+                        });
+                    if !implied_false {
+                        eff_neg_atoms.push(a);
+                    }
                 }
             }
-            let mut region_exes: Vec<Ex> = Vec::new();
+            if pos_atoms.len() < 2 && eff_neg_atoms.is_empty() {
+                continue;
+            }
+            region_exes.clear();
             let mut all_roles_covered = true;
             for (ri, &r) in roles.iter().enumerate() {
                 if (rm >> ri) & 1 == 0 {
                     continue;
                 }
-                if let Some(&(_, _, ex)) = covered
-                    .iter()
-                    .find(|(cr, subset, _)| *cr == r && subset == &pos_atoms)
-                {
+                let mut found_ex = None;
+                for (ci, (cr, sub_pos, sub_neg, ex)) in covered.iter().enumerate() {
+                    if ci.is_multiple_of(32) && ci > 0 && hooks.poll(1) {
+                        overlap_stopped = true;
+                        break;
+                    }
+                    if *cr == r && sub_pos == &pos_atoms && sub_neg == &eff_neg_atoms {
+                        found_ex = Some(*ex);
+                        break;
+                    }
+                }
+                if overlap_stopped {
+                    break;
+                }
+                if let Some(ex) = found_ex {
                     if !region_exes.contains(&ex) {
                         region_exes.push(ex);
                     }
@@ -4689,47 +7132,146 @@ fn solve_component_with_atoms(
                     all_roles_covered = false;
                 }
             }
+            if overlap_stopped {
+                break;
+            }
             if !all_roles_covered {
+                let Some(old_b) = admit_vec_push(&uncovered_vars, hooks) else {
+                    overlap_stopped = true;
+                    break;
+                };
                 uncovered_vars.push(vi);
+                hooks.release(old_b);
                 if sat_witness[vi] > 0 {
                     witness_uses_unchecked = true;
                 }
-                // Record maximal covered multi-atom strict subsets (`subset ⊂ pos_atoms`) so
-                // even an uncovered 4+-atom overlap still propagates any clashing covered subset.
+                // Record maximal covered strict subsets `(sub_pos ⊆ pos_atoms, sub_neg ⊆ eff_neg_atoms)`
+                // so even an uncovered region still propagates any clashing covered subset.
+                let full_len = pos_atoms.len().saturating_add(eff_neg_atoms.len());
                 for (ri, &r) in roles.iter().enumerate() {
                     if (rm >> ri) & 1 == 0 {
                         continue;
                     }
-                    let mut matching: Vec<(&[u32], Ex)> = covered
-                        .iter()
-                        .filter(|(cr, sub, _)| {
-                            *cr == r
-                                && sub.len() >= 2
-                                && sub.len() < pos_atoms.len()
-                                && is_sorted_subset(sub, &pos_atoms)
-                        })
-                        .map(|(_, sub, ex)| (sub.as_slice(), *ex))
-                        .collect();
-                    let max_len = matching.iter().map(|(s, _)| s.len()).max().unwrap_or(0);
-                    matching.retain(|(s, _)| s.len() == max_len);
-                    for (_, ex) in matching {
-                        if extra.already_active_ex.is_none_or(|act| !act.contains(&ex)) {
-                            let entry = partial_by_ex.entry(ex).or_default();
-                            if !entry.contains(&vi) {
-                                entry.push(vi);
+                    let mut best_len = 0usize;
+                    for (ci, (cr, sub_pos, sub_neg, _)) in covered.iter().enumerate() {
+                        if ci.is_multiple_of(32) && ci > 0 && hooks.poll(1) {
+                            overlap_stopped = true;
+                            break;
+                        }
+                        let slen = sub_pos.len().saturating_add(sub_neg.len());
+                        if *cr == r
+                            && (sub_pos.len() >= 2 || !sub_neg.is_empty())
+                            && slen < full_len
+                            && is_sorted_subset(sub_pos, &pos_atoms)
+                            && is_sorted_subset(sub_neg, &eff_neg_atoms)
+                        {
+                            best_len = best_len.max(slen);
+                        }
+                    }
+                    if overlap_stopped {
+                        break;
+                    }
+                    if best_len == 0 {
+                        continue;
+                    }
+                    for (ci, (cr, sub_pos, sub_neg, ex)) in covered.iter().enumerate() {
+                        if ci.is_multiple_of(32) && ci > 0 && hooks.poll(1) {
+                            overlap_stopped = true;
+                            break;
+                        }
+                        let slen = sub_pos.len().saturating_add(sub_neg.len());
+                        if *cr == r
+                            && slen == best_len
+                            && (sub_pos.len() >= 2 || !sub_neg.is_empty())
+                            && is_sorted_subset(sub_pos, &pos_atoms)
+                            && is_sorted_subset(sub_neg, &eff_neg_atoms)
+                            && extra.already_active_ex.is_none_or(|act| !act.contains(ex))
+                        {
+                            if let Some(entry) = partial_by_ex.get_mut(ex) {
+                                if !entry.contains(&vi) {
+                                    let Some(old_b) = admit_vec_push(entry, hooks) else {
+                                        overlap_stopped = true;
+                                        break;
+                                    };
+                                    entry.push(vi);
+                                    hooks.release(old_b);
+                                }
+                            } else {
+                                let Some(old_m) = admit_map_grow::<Ex, Vec<usize>>(
+                                    partial_by_ex.len(),
+                                    &mut partial_map_cap,
+                                    &mut partial_map_bytes,
+                                    hooks,
+                                ) else {
+                                    overlap_stopped = true;
+                                    break;
+                                };
+                                let mut v = Vec::new();
+                                let Some(old_v) = admit_vec_push(&v, hooks) else {
+                                    hooks.release(old_m);
+                                    overlap_stopped = true;
+                                    break;
+                                };
+                                v.push(vi);
+                                hooks.release(old_v);
+                                partial_by_ex.insert(*ex, v);
+                                hooks.release(old_m);
                             }
                         }
                     }
+                    if overlap_stopped {
+                        break;
+                    }
+                }
+                if overlap_stopped {
+                    break;
                 }
             } else {
-                let pending: Vec<Ex> = region_exes
-                    .into_iter()
-                    .filter(|ex| extra.already_active_ex.is_none_or(|act| !act.contains(ex)))
-                    .collect();
+                pending.clear();
+                for &ex in &region_exes {
+                    if extra.already_active_ex.is_none_or(|act| !act.contains(&ex)) {
+                        pending.push(ex);
+                    }
+                }
                 if !pending.is_empty() {
+                    let Some(old_b) = admit_vec_push(&covered_vars, hooks) else {
+                        overlap_stopped = true;
+                        break;
+                    };
                     covered_vars.push(vi);
-                    for ex in pending {
-                        covered_by_ex.entry(ex).or_default().push(vi);
+                    hooks.release(old_b);
+                    for &ex in &pending {
+                        if let Some(entry) = covered_by_ex.get_mut(&ex) {
+                            let Some(old_v) = admit_vec_push(entry, hooks) else {
+                                overlap_stopped = true;
+                                break;
+                            };
+                            entry.push(vi);
+                            hooks.release(old_v);
+                        } else {
+                            let Some(old_m) = admit_map_grow::<Ex, Vec<usize>>(
+                                covered_by_ex.len(),
+                                &mut covered_map_cap,
+                                &mut covered_map_bytes,
+                                hooks,
+                            ) else {
+                                overlap_stopped = true;
+                                break;
+                            };
+                            let mut v = Vec::new();
+                            let Some(old_v) = admit_vec_push(&v, hooks) else {
+                                hooks.release(old_m);
+                                overlap_stopped = true;
+                                break;
+                            };
+                            v.push(vi);
+                            hooks.release(old_v);
+                            covered_by_ex.insert(ex, v);
+                            hooks.release(old_m);
+                        }
+                    }
+                    if overlap_stopped {
+                        break;
                     }
                     if sat_witness[vi] > 0 {
                         witness_uses_unchecked = true;
@@ -4738,232 +7280,402 @@ fn solve_component_with_atoms(
             }
         }
 
+        drop(pending);
+        drop(region_exes);
+        drop(eff_neg_atoms);
+        drop(pos_atoms);
+
+        if overlap_stopped {
+            drop(partial_by_ex);
+            drop(covered_by_ex);
+            drop(covered_vars);
+            drop(uncovered_vars);
+            drop(forced_overlap_disjs);
+            drop(sat_witness);
+            drop(lin_cons);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
+            hooks.release_to(entry_mark);
+            return QcrOutcome::Sat {
+                entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
+                incomplete: Some(QcrIncomplete::Stopped),
+            };
+        }
+
         if witness_uses_unchecked {
-            let test_zero_vars = |zero_vars: &[usize], hooks: &mut HookTracker<'_>| -> IlpStatus {
+            enum ZeroTest {
+                Sat,
+                Unsat,
+                Budget,
+                Stopped,
+            }
+            let test_zero_vars = |zero_vars: &[usize], hooks: &mut HookTracker<'_>| -> ZeroTest {
                 if zero_vars.is_empty() {
-                    return IlpStatus::Sat(Vec::new());
+                    return ZeroTest::Sat;
                 }
                 let mark = hooks.held();
                 let check_bytes = lin_cons_bytes(&lin_cons)
                     .saturating_add(size_of::<LinConstraint>())
                     .saturating_add(zero_vars.len().saturating_mul(size_of::<(usize, i64)>()));
                 if !hooks.take(check_bytes) {
-                    return IlpStatus::Stopped;
+                    return ZeroTest::Stopped;
                 }
                 let mut check = Vec::with_capacity(lin_cons.len() + 1);
                 check.extend(lin_cons.iter().cloned());
                 check.push(LinConstraint::unit_sum(zero_vars, Sense::Eq, 0));
-                let res = solve_ilp_tracked(nvars, &check, budget, hooks);
+                let res = match solve_ilp_tracked(nvars, &check, budget, hooks) {
+                    IlpStatus::Sat(w) => {
+                        drop(w);
+                        ZeroTest::Sat
+                    }
+                    IlpStatus::Unsat => ZeroTest::Unsat,
+                    IlpStatus::Budget => ZeroTest::Budget,
+                    IlpStatus::Stopped => ZeroTest::Stopped,
+                };
                 drop(check);
                 hooks.release_to(mark);
                 res
             };
 
-            let mut all_unchecked = Vec::with_capacity(covered_vars.len() + uncovered_vars.len());
-            all_unchecked.extend_from_slice(&covered_vars);
-            all_unchecked.extend_from_slice(&uncovered_vars);
-            all_unchecked.sort_unstable();
-            all_unchecked.dedup();
+            let all_cap = covered_vars.len().saturating_add(uncovered_vars.len());
+            let all_bytes = all_cap.saturating_mul(size_of::<usize>());
+            if all_bytes > 0 && !hooks.take(all_bytes) {
+                overlap_stopped = true;
+            } else {
+                let mut all_unchecked = Vec::with_capacity(all_cap);
+                all_unchecked.extend_from_slice(&covered_vars);
+                all_unchecked.extend_from_slice(&uncovered_vars);
+                all_unchecked.sort_unstable();
+                all_unchecked.dedup();
+                let all_res = test_zero_vars(&all_unchecked, hooks);
+                drop(all_unchecked);
+                hooks.release(all_bytes);
 
-            match test_zero_vars(&all_unchecked, hooks) {
-                IlpStatus::Sat(_) => {
-                    // A feasible integer model avoids every unchecked multi-atom overlap.
-                }
-                IlpStatus::Stopped => {
-                    drop(sat_witness);
-                    drop(lin_cons);
-                    hooks.release_to(entry_mark);
-                    return QcrOutcome::Sat {
-                        entailed: Vec::new(),
-                        forced_overlap_disjs: Vec::new(),
-                        incomplete: Some(QcrIncomplete::Stopped),
-                    };
-                }
-                IlpStatus::Budget => {
-                    local_incomplete =
-                        QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Budget));
-                }
-                IlpStatus::Unsat => {
-                    // Every feasible integer solution uses at least one unchecked multi-atom region.
-                    let mut must_emit_covered = false;
-                    let mut uncovered_unavoidable = false;
-                    if uncovered_vars.is_empty() {
-                        must_emit_covered = true;
-                    } else {
-                        // First check whether uncovered overlaps themselves are unavoidable.
-                        match test_zero_vars(&uncovered_vars, hooks) {
-                            IlpStatus::Stopped => {
-                                drop(sat_witness);
-                                drop(lin_cons);
-                                hooks.release_to(entry_mark);
-                                return QcrOutcome::Sat {
-                                    entailed: Vec::new(),
-                                    forced_overlap_disjs: Vec::new(),
-                                    incomplete: Some(QcrIncomplete::Stopped),
-                                };
-                            }
-                            IlpStatus::Unsat => {
-                                uncovered_unavoidable = true;
-                                local_incomplete = QcrIncomplete::merge(
-                                    local_incomplete,
-                                    Some(QcrIncomplete::Budget),
-                                );
-                            }
-                            IlpStatus::Budget => {
-                                local_incomplete = QcrIncomplete::merge(
-                                    local_incomplete,
-                                    Some(QcrIncomplete::Budget),
-                                );
-                            }
-                            IlpStatus::Sat(_) => {
-                                // Check whether covered overlaps are STILL required even with
-                                // uncovered overlaps allowed.
-                                match test_zero_vars(&covered_vars, hooks) {
-                                    IlpStatus::Stopped => {
-                                        drop(sat_witness);
-                                        drop(lin_cons);
-                                        hooks.release_to(entry_mark);
-                                        return QcrOutcome::Sat {
-                                            entailed: Vec::new(),
-                                            forced_overlap_disjs: Vec::new(),
-                                            incomplete: Some(QcrIncomplete::Stopped),
-                                        };
+                match all_res {
+                    ZeroTest::Sat => {
+                        // A feasible integer model avoids every unchecked overlap region.
+                    }
+                    ZeroTest::Stopped => {
+                        overlap_stopped = true;
+                    }
+                    ZeroTest::Budget => {
+                        local_incomplete =
+                            QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Budget));
+                    }
+                    ZeroTest::Unsat => {
+                        let mut must_emit_covered = false;
+                        let mut uncovered_unavoidable = false;
+                        if uncovered_vars.is_empty() {
+                            must_emit_covered = true;
+                        } else {
+                            match test_zero_vars(&uncovered_vars, hooks) {
+                                ZeroTest::Stopped => {
+                                    overlap_stopped = true;
+                                }
+                                ZeroTest::Unsat => {
+                                    uncovered_unavoidable = true;
+                                    local_incomplete = QcrIncomplete::merge(
+                                        local_incomplete,
+                                        Some(QcrIncomplete::Budget),
+                                    );
+                                }
+                                ZeroTest::Budget => {
+                                    local_incomplete = QcrIncomplete::merge(
+                                        local_incomplete,
+                                        Some(QcrIncomplete::Budget),
+                                    );
+                                }
+                                ZeroTest::Sat => match test_zero_vars(&covered_vars, hooks) {
+                                    ZeroTest::Stopped => {
+                                        overlap_stopped = true;
                                     }
-                                    IlpStatus::Unsat => {
+                                    ZeroTest::Unsat => {
                                         must_emit_covered = true;
                                     }
-                                    IlpStatus::Sat(_) | IlpStatus::Budget => {
+                                    ZeroTest::Sat | ZeroTest::Budget => {
                                         local_incomplete = QcrIncomplete::merge(
                                             local_incomplete,
                                             Some(QcrIncomplete::Budget),
                                         );
                                     }
-                                }
+                                },
                             }
                         }
-                    }
 
-                    if uncovered_unavoidable && !partial_by_ex.is_empty() {
-                        // Propagate sound forced maximal covered subsets of the unavoidable
-                        // uncovered regions so any clashing pair/triple refutes the branch.
-                        let mut pgroups: Vec<(Ex, Vec<usize>)> =
-                            partial_by_ex.into_iter().collect();
-                        pgroups.sort_unstable_by_key(|&(ex, _)| ex);
-                        const MAX_PARTIAL_CHECK: usize = 16;
-                        if pgroups.len() <= MAX_PARTIAL_CHECK {
-                            let mut any_unit = false;
-                            for (ex, vs) in &pgroups {
-                                // Include covered regions that also satisfy `ex`, if any.
-                                let mut all_for_ex = vs.clone();
-                                if let Some(cov_vs) = covered_by_ex.get(ex) {
-                                    all_for_ex.extend_from_slice(cov_vs);
-                                    all_for_ex.sort_unstable();
-                                    all_for_ex.dedup();
-                                }
-                                match test_zero_vars(&all_for_ex, hooks) {
-                                    IlpStatus::Unsat => {
-                                        forced_overlap_disjs.push(vec![*ex]);
-                                        any_unit = true;
+                        if !overlap_stopped && uncovered_unavoidable && !partial_by_ex.is_empty() {
+                            let pg_bytes =
+                                partial_by_ex
+                                    .len()
+                                    .saturating_mul(size_of::<(Ex, Vec<usize>)>());
+                            if !hooks.take(pg_bytes) {
+                                overlap_stopped = true;
+                            } else {
+                                let mut pgroups: Vec<(Ex, Vec<usize>)> =
+                                    Vec::with_capacity(partial_by_ex.len());
+                                pgroups.extend(partial_by_ex.drain());
+                                pgroups.sort_unstable_by_key(|&(ex, _)| ex);
+                                const MAX_PARTIAL_CHECK: usize = 16;
+                                if pgroups.len() <= MAX_PARTIAL_CHECK {
+                                    let mut any_unit = false;
+                                    for (ex, vs) in &pgroups {
+                                        if hooks.poll(1) {
+                                            overlap_stopped = true;
+                                            break;
+                                        }
+                                        let cov_len = covered_by_ex.get(ex).map_or(0, Vec::len);
+                                        let af_cap = vs.len().saturating_add(cov_len);
+                                        let af_b = af_cap.saturating_mul(size_of::<usize>());
+                                        if af_b > 0 && !hooks.take(af_b) {
+                                            overlap_stopped = true;
+                                            break;
+                                        }
+                                        let mut all_for_ex = Vec::with_capacity(af_cap);
+                                        all_for_ex.extend_from_slice(vs);
+                                        if let Some(cov_vs) = covered_by_ex.get(ex) {
+                                            all_for_ex.extend_from_slice(cov_vs);
+                                            all_for_ex.sort_unstable();
+                                            all_for_ex.dedup();
+                                        }
+                                        let r = test_zero_vars(&all_for_ex, hooks);
+                                        drop(all_for_ex);
+                                        hooks.release(af_b);
+                                        match r {
+                                            ZeroTest::Unsat => {
+                                                let Some(old_o) =
+                                                    admit_vec_push(&forced_overlap_disjs, hooks)
+                                                else {
+                                                    overlap_stopped = true;
+                                                    break;
+                                                };
+                                                let unit_b = size_of::<Ex>();
+                                                if !hooks.take(unit_b) {
+                                                    hooks.release(old_o);
+                                                    overlap_stopped = true;
+                                                    break;
+                                                }
+                                                let unit = vec![*ex];
+                                                forced_overlap_disjs.push(unit);
+                                                hooks.release(old_o);
+                                                any_unit = true;
+                                            }
+                                            ZeroTest::Stopped => {
+                                                overlap_stopped = true;
+                                                break;
+                                            }
+                                            ZeroTest::Sat | ZeroTest::Budget => {}
+                                        }
                                     }
-                                    IlpStatus::Stopped => {
-                                        drop(sat_witness);
-                                        drop(lin_cons);
-                                        hooks.release_to(entry_mark);
-                                        return QcrOutcome::Sat {
-                                            entailed: Vec::new(),
-                                            forced_overlap_disjs: Vec::new(),
-                                            incomplete: Some(QcrIncomplete::Stopped),
-                                        };
+                                    if !overlap_stopped && !any_unit {
+                                        let mut all_pvars_cap = 0usize;
+                                        for (ex, vs) in &pgroups {
+                                            all_pvars_cap = all_pvars_cap
+                                                .saturating_add(vs.len())
+                                                .saturating_add(
+                                                    covered_by_ex.get(ex).map_or(0, Vec::len),
+                                                );
+                                        }
+                                        let ap_b = all_pvars_cap.saturating_mul(size_of::<usize>());
+                                        if ap_b > 0 && !hooks.take(ap_b) {
+                                            overlap_stopped = true;
+                                        } else {
+                                            let mut all_pvars = Vec::with_capacity(all_pvars_cap);
+                                            for (ex, vs) in &pgroups {
+                                                all_pvars.extend_from_slice(vs);
+                                                if let Some(cov_vs) = covered_by_ex.get(ex) {
+                                                    all_pvars.extend_from_slice(cov_vs);
+                                                }
+                                            }
+                                            all_pvars.sort_unstable();
+                                            all_pvars.dedup();
+                                            let r = test_zero_vars(&all_pvars, hooks);
+                                            drop(all_pvars);
+                                            hooks.release(ap_b);
+                                            match r {
+                                                ZeroTest::Stopped => {
+                                                    overlap_stopped = true;
+                                                }
+                                                ZeroTest::Unsat => {
+                                                    let d_b = pgroups
+                                                        .len()
+                                                        .saturating_mul(size_of::<Ex>());
+                                                    if let Some(old_o) =
+                                                        admit_vec_push(&forced_overlap_disjs, hooks)
+                                                    {
+                                                        if d_b > 0 && !hooks.take(d_b) {
+                                                            hooks.release(old_o);
+                                                            overlap_stopped = true;
+                                                        } else {
+                                                            let mut disj =
+                                                                Vec::with_capacity(pgroups.len());
+                                                            for &(ex, _) in &pgroups {
+                                                                disj.push(ex);
+                                                            }
+                                                            if !disj.is_empty() {
+                                                                forced_overlap_disjs.push(disj);
+                                                            }
+                                                            hooks.release(old_o);
+                                                        }
+                                                    } else {
+                                                        overlap_stopped = true;
+                                                    }
+                                                }
+                                                ZeroTest::Sat | ZeroTest::Budget => {}
+                                            }
+                                        }
                                     }
-                                    IlpStatus::Sat(_) | IlpStatus::Budget => {}
                                 }
-                            }
-                            if !any_unit {
-                                let mut all_pvars: Vec<usize> = Vec::new();
-                                for (ex, vs) in &pgroups {
-                                    all_pvars.extend_from_slice(vs);
-                                    if let Some(cov_vs) = covered_by_ex.get(ex) {
-                                        all_pvars.extend_from_slice(cov_vs);
-                                    }
-                                }
-                                all_pvars.sort_unstable();
-                                all_pvars.dedup();
-                                if matches!(test_zero_vars(&all_pvars, hooks), IlpStatus::Unsat) {
-                                    let disj: Vec<Ex> =
-                                        pgroups.into_iter().map(|(ex, _)| ex).collect();
-                                    if !disj.is_empty() {
-                                        forced_overlap_disjs.push(disj);
-                                    }
-                                }
+                                drop(pgroups);
+                                hooks.release(pg_bytes);
                             }
                         }
-                    }
 
-                    if must_emit_covered && !covered_by_ex.is_empty() {
-                        let mut groups: Vec<(Ex, Vec<usize>)> = covered_by_ex.into_iter().collect();
-                        groups.sort_unstable_by_key(|&(ex, _)| ex);
-                        const MAX_OVERLAP_DISJ: usize = 16;
-                        if groups.len() > MAX_OVERLAP_DISJ {
-                            local_incomplete =
-                                QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Budget));
-                        } else {
-                            // Shrink `groups` by greedy deletion so unreachable satisfiable
-                            // overlaps never weaken the forced disjunction.
-                            let mut idx = 0;
-                            let mut stopped = false;
-                            while idx < groups.len() && groups.len() > 1 {
-                                let mut rem_vars: Vec<usize> = Vec::new();
-                                for (j, (_, vs)) in groups.iter().enumerate() {
-                                    if j != idx {
-                                        rem_vars.extend_from_slice(vs);
+                        if !overlap_stopped && must_emit_covered && !covered_by_ex.is_empty() {
+                            let g_bytes =
+                                covered_by_ex
+                                    .len()
+                                    .saturating_mul(size_of::<(Ex, Vec<usize>)>());
+                            if !hooks.take(g_bytes) {
+                                overlap_stopped = true;
+                            } else {
+                                let mut groups: Vec<(Ex, Vec<usize>)> =
+                                    Vec::with_capacity(covered_by_ex.len());
+                                groups.extend(covered_by_ex.drain());
+                                groups.sort_unstable_by_key(|&(ex, _)| ex);
+                                const MAX_OVERLAP_DISJ: usize = 16;
+                                if groups.len() > MAX_OVERLAP_DISJ {
+                                    local_incomplete = QcrIncomplete::merge(
+                                        local_incomplete,
+                                        Some(QcrIncomplete::Budget),
+                                    );
+                                } else {
+                                    // Shrink `groups` by greedy deletion so unreachable
+                                    // satisfiable overlaps never weaken the forced disjunction.
+                                    let mut idx = 0;
+                                    while idx < groups.len() && groups.len() > 1 {
+                                        if hooks.poll(1) {
+                                            overlap_stopped = true;
+                                            break;
+                                        }
+                                        let rem_cap: usize = groups
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|&(j, _)| j != idx)
+                                            .map(|(_, (_, vs))| vs.len())
+                                            .sum();
+                                        let rem_b = rem_cap.saturating_mul(size_of::<usize>());
+                                        if rem_b > 0 && !hooks.take(rem_b) {
+                                            overlap_stopped = true;
+                                            break;
+                                        }
+                                        let mut rem_vars: Vec<usize> = Vec::with_capacity(rem_cap);
+                                        for (j, (_, vs)) in groups.iter().enumerate() {
+                                            if j != idx {
+                                                rem_vars.extend_from_slice(vs);
+                                            }
+                                        }
+                                        rem_vars.sort_unstable();
+                                        rem_vars.dedup();
+                                        let r = test_zero_vars(&rem_vars, hooks);
+                                        drop(rem_vars);
+                                        hooks.release(rem_b);
+                                        match r {
+                                            ZeroTest::Unsat => {
+                                                groups.remove(idx);
+                                            }
+                                            ZeroTest::Stopped => {
+                                                overlap_stopped = true;
+                                                break;
+                                            }
+                                            ZeroTest::Sat | ZeroTest::Budget => {
+                                                idx += 1;
+                                            }
+                                        }
+                                    }
+                                    if !overlap_stopped && !groups.is_empty() {
+                                        let d_b = groups.len().saturating_mul(size_of::<Ex>());
+                                        if let Some(old_o) =
+                                            admit_vec_push(&forced_overlap_disjs, hooks)
+                                        {
+                                            if d_b > 0 && !hooks.take(d_b) {
+                                                hooks.release(old_o);
+                                                overlap_stopped = true;
+                                            } else {
+                                                let mut disj = Vec::with_capacity(groups.len());
+                                                for &(ex, _) in &groups {
+                                                    disj.push(ex);
+                                                }
+                                                forced_overlap_disjs.push(disj);
+                                                hooks.release(old_o);
+                                            }
+                                        } else {
+                                            overlap_stopped = true;
+                                        }
                                     }
                                 }
-                                rem_vars.sort_unstable();
-                                rem_vars.dedup();
-                                match test_zero_vars(&rem_vars, hooks) {
-                                    IlpStatus::Unsat => {
-                                        groups.remove(idx);
-                                    }
-                                    IlpStatus::Stopped => {
-                                        stopped = true;
-                                        break;
-                                    }
-                                    IlpStatus::Sat(_) | IlpStatus::Budget => {
-                                        idx += 1;
-                                    }
-                                }
-                            }
-                            if stopped {
-                                drop(sat_witness);
-                                drop(lin_cons);
-                                hooks.release_to(entry_mark);
-                                return QcrOutcome::Sat {
-                                    entailed: Vec::new(),
-                                    forced_overlap_disjs: Vec::new(),
-                                    incomplete: Some(QcrIncomplete::Stopped),
-                                };
-                            }
-                            let disj: Vec<Ex> = groups.into_iter().map(|(ex, _)| ex).collect();
-                            if !disj.is_empty() {
-                                forced_overlap_disjs.push(disj);
+                                drop(groups);
+                                hooks.release(g_bytes);
                             }
                         }
                     }
                 }
             }
         }
-    }
 
-    // 2. If there are no queries to evaluate, we are done!
+        drop(partial_by_ex);
+        drop(covered_by_ex);
+        drop(covered_vars);
+        drop(uncovered_vars);
+        if overlap_stopped {
+            drop(forced_overlap_disjs);
+            drop(sat_witness);
+            drop(lin_cons);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
+            hooks.release_to(entry_mark);
+            return QcrOutcome::Sat {
+                entailed: Vec::new(),
+                forced_overlap_disjs: Vec::new(),
+                incomplete: Some(QcrIncomplete::Stopped),
+            };
+        }
+        forced_disjs_bytes = forced_overlap_disjs
+            .capacity()
+            .saturating_mul(size_of::<Vec<Ex>>())
+            .saturating_add(
+                forced_overlap_disjs
+                    .iter()
+                    .map(|v| v.capacity().saturating_mul(size_of::<Ex>()))
+                    .sum::<usize>(),
+            );
+        hooks.release_to(overlap_mark.saturating_add(forced_disjs_bytes));
+    }
+    let _ = forced_disjs_bytes;
+
+    // 2. If there are no queries to evaluate, drop all locals BEFORE releasing credit,
+    // retaining only `forced_overlap_disjs` bytes on `hooks`.
     if queries.is_empty() {
-        drop(sat_witness);
-        drop(lin_cons);
-        hooks.release_to(entry_mark);
-        return QcrOutcome::Sat {
+        let out = QcrOutcome::Sat {
             entailed: Vec::new(),
             forced_overlap_disjs,
             incomplete: local_incomplete,
         };
+        let out_bytes = qcr_outcome_bytes(&out);
+        drop(sat_witness);
+        drop(lin_cons);
+        drop(regions);
+        drop(local_clauses);
+        drop(local_disj);
+        drop(local_subs);
+        drop(atom_to_bit);
+        hooks.release_to(entry_mark.saturating_add(out_bytes));
+        return out;
     }
 
     // Build a single Phase I simplex tableau once and reuse it for all LP min/max queries.
@@ -4971,61 +7683,79 @@ fn solve_component_with_atoms(
     let tab = match SimplexTableau::phase_one(nvars, &lin_cons, budget.max_pivots, hooks) {
         Ok(t) => t,
         Err(LpStatus::Infeasible) => {
+            drop(forced_overlap_disjs);
             drop(sat_witness);
             drop(lin_cons);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
             hooks.release_to(entry_mark);
             return QcrOutcome::Unsat;
         }
         Err(LpStatus::Stopped) => {
-            drop(sat_witness);
-            drop(lin_cons);
-            hooks.release_to(entry_mark);
-            return QcrOutcome::Sat {
+            let out = QcrOutcome::Sat {
                 entailed: Vec::new(),
                 forced_overlap_disjs,
                 incomplete: Some(QcrIncomplete::Stopped),
             };
-        }
-        Err(LpStatus::Budget | LpStatus::Optimal(_) | LpStatus::Unbounded) => {
+            let out_bytes = qcr_outcome_bytes(&out);
             drop(sat_witness);
             drop(lin_cons);
-            hooks.release_to(entry_mark);
-            return QcrOutcome::Sat {
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
+            hooks.release_to(entry_mark.saturating_add(out_bytes));
+            return out;
+        }
+        Err(LpStatus::Budget | LpStatus::Optimal(_) | LpStatus::Unbounded) => {
+            let out = QcrOutcome::Sat {
                 entailed: Vec::new(),
                 forced_overlap_disjs,
                 incomplete: Some(QcrIncomplete::Budget),
             };
+            let out_bytes = qcr_outcome_bytes(&out);
+            drop(sat_witness);
+            drop(lin_cons);
+            drop(regions);
+            drop(local_clauses);
+            drop(local_disj);
+            drop(local_subs);
+            drop(atom_to_bit);
+            hooks.release_to(entry_mark.saturating_add(out_bytes));
+            return out;
         }
     };
 
-    let mut entailed = Vec::new();
+    let mut entailed: Vec<usize> = Vec::new();
     // Memoize `(is_at_least, vars, target) -> QueryProof` across queries in this component,
     // admitting every cached key and table growth through `hooks`.
     let mut proof_cache: FxHashMap<(bool, Vec<usize>, u128), QueryProof> = FxHashMap::default();
     let mut proof_cache_cap = 0usize;
+    let mut proof_cache_bytes = 0usize;
     let insert_proof = |cache: &mut FxHashMap<(bool, Vec<usize>, u128), QueryProof>,
                         cap: &mut usize,
+                        table_bytes: &mut usize,
                         key: (bool, Vec<usize>, u128),
                         val: QueryProof,
                         hooks: &mut HookTracker<'_>|
      -> bool {
         let key_bytes = key.1.capacity().saturating_mul(size_of::<usize>());
-        let next_len = cache.len().saturating_add(1);
-        let table_grow = if next_len > *cap {
-            let new_t = hash_table_bytes(
-                next_len,
-                size_of::<((bool, Vec<usize>, u128), QueryProof)>(),
-            );
-            let old_t = hash_table_bytes(*cap, size_of::<((bool, Vec<usize>, u128), QueryProof)>());
-            *cap = next_len.next_power_of_two().max(4);
-            new_t.saturating_sub(old_t)
-        } else {
-            0
-        };
-        if !hooks.take(key_bytes.saturating_add(table_grow)) {
+        let Some(old_m) = admit_map_grow::<(bool, Vec<usize>, u128), QueryProof>(
+            cache.len(),
+            cap,
+            table_bytes,
+            hooks,
+        ) else {
+            drop(key);
+            hooks.release(key_bytes);
             return false;
-        }
+        };
         cache.insert(key, val);
+        hooks.release(old_m);
         true
     };
 
@@ -5034,75 +7764,121 @@ fn solve_component_with_atoms(
             local_incomplete = QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Stopped));
             break;
         }
-        let vars = matching_vars(q.role(), q.filler());
+        let Some(vars) = matching_vars(q.role(), q.filler(), hooks) else {
+            local_incomplete = QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Stopped));
+            break;
+        };
+        let vars_cap_b = vars.capacity().saturating_mul(size_of::<usize>());
         let proof = match *q {
             CardQuery::AtLeast { n: 0, .. } => QueryProof::Entailed,
             CardQuery::AtLeast { n, .. } => {
                 let target = u128::from(n);
-                let key = (true, vars.clone(), target);
-                if let Some(&cached) = proof_cache.get(&key) {
-                    cached
+                let clone_b = vars.len().saturating_mul(size_of::<usize>());
+                if clone_b > 0 && !hooks.take(clone_b) {
+                    QueryProof::Incomplete(QcrIncomplete::Stopped)
                 } else {
-                    let p = prove_at_least(
-                        nvars,
-                        &lin_cons,
-                        &sat_witness,
-                        &tab,
-                        &vars,
-                        target,
-                        budget,
-                        hooks,
-                    );
-                    if !insert_proof(&mut proof_cache, &mut proof_cache_cap, key, p, hooks) {
-                        QueryProof::Incomplete(QcrIncomplete::Stopped)
+                    let key = (true, vars.clone(), target);
+                    if let Some(&cached) = proof_cache.get(&key) {
+                        drop(key);
+                        hooks.release(clone_b);
+                        cached
                     } else {
-                        p
+                        let p = prove_at_least(
+                            nvars,
+                            &lin_cons,
+                            &sat_witness,
+                            &tab,
+                            &vars,
+                            target,
+                            budget,
+                            hooks,
+                        );
+                        if !insert_proof(
+                            &mut proof_cache,
+                            &mut proof_cache_cap,
+                            &mut proof_cache_bytes,
+                            key,
+                            p,
+                            hooks,
+                        ) {
+                            QueryProof::Incomplete(QcrIncomplete::Stopped)
+                        } else {
+                            p
+                        }
                     }
                 }
             }
             CardQuery::AtMost { n, .. } => {
                 let target = u128::from(n);
-                let key = (false, vars.clone(), target);
-                if let Some(&cached) = proof_cache.get(&key) {
-                    cached
+                let clone_b = vars.len().saturating_mul(size_of::<usize>());
+                if clone_b > 0 && !hooks.take(clone_b) {
+                    QueryProof::Incomplete(QcrIncomplete::Stopped)
                 } else {
-                    let p = prove_at_most(
-                        nvars,
-                        &lin_cons,
-                        &sat_witness,
-                        &tab,
-                        &vars,
-                        target,
-                        budget,
-                        hooks,
-                    );
-                    if !insert_proof(&mut proof_cache, &mut proof_cache_cap, key, p, hooks) {
-                        QueryProof::Incomplete(QcrIncomplete::Stopped)
+                    let key = (false, vars.clone(), target);
+                    if let Some(&cached) = proof_cache.get(&key) {
+                        drop(key);
+                        hooks.release(clone_b);
+                        cached
                     } else {
-                        p
+                        let p = prove_at_most(
+                            nvars,
+                            &lin_cons,
+                            &sat_witness,
+                            &tab,
+                            &vars,
+                            target,
+                            budget,
+                            hooks,
+                        );
+                        if !insert_proof(
+                            &mut proof_cache,
+                            &mut proof_cache_cap,
+                            &mut proof_cache_bytes,
+                            key,
+                            p,
+                            hooks,
+                        ) {
+                            QueryProof::Incomplete(QcrIncomplete::Stopped)
+                        } else {
+                            p
+                        }
                     }
                 }
             }
             CardQuery::Exact { n, .. } => {
                 let target = u128::from(n);
-                let lb_key = (true, vars.clone(), target);
-                let lb_proof = if let Some(&cached) = proof_cache.get(&lb_key) {
-                    cached
+                let clone_b = vars.len().saturating_mul(size_of::<usize>());
+                let lb_proof = if clone_b > 0 && !hooks.take(clone_b) {
+                    QueryProof::Incomplete(QcrIncomplete::Stopped)
                 } else {
-                    let p = prove_at_least(
-                        nvars,
-                        &lin_cons,
-                        &sat_witness,
-                        &tab,
-                        &vars,
-                        target,
-                        budget,
-                        hooks,
-                    );
-                    if !insert_proof(&mut proof_cache, &mut proof_cache_cap, lb_key, p, hooks) {
-                        QueryProof::Incomplete(QcrIncomplete::Stopped)
+                    let lb_key = (true, vars.clone(), target);
+                    if let Some(&cached) = proof_cache.get(&lb_key) {
+                        drop(lb_key);
+                        hooks.release(clone_b);
+                        cached
                     } else {
-                        p
+                        let p = prove_at_least(
+                            nvars,
+                            &lin_cons,
+                            &sat_witness,
+                            &tab,
+                            &vars,
+                            target,
+                            budget,
+                            hooks,
+                        );
+                        if !insert_proof(
+                            &mut proof_cache,
+                            &mut proof_cache_cap,
+                            &mut proof_cache_bytes,
+                            lb_key,
+                            p,
+                            hooks,
+                        ) {
+                            QueryProof::Incomplete(QcrIncomplete::Stopped)
+                        } else {
+                            p
+                        }
                     }
                 };
                 match lb_proof {
@@ -5111,30 +7887,37 @@ fn solve_component_with_atoms(
                         QueryProof::Incomplete(QcrIncomplete::Stopped)
                     }
                     QueryProof::Entailed | QueryProof::Incomplete(QcrIncomplete::Budget) => {
-                        let ub_key = (false, vars.clone(), target);
-                        let ub_proof = if let Some(&cached) = proof_cache.get(&ub_key) {
-                            cached
+                        let ub_proof = if clone_b > 0 && !hooks.take(clone_b) {
+                            QueryProof::Incomplete(QcrIncomplete::Stopped)
                         } else {
-                            let p = prove_at_most(
-                                nvars,
-                                &lin_cons,
-                                &sat_witness,
-                                &tab,
-                                &vars,
-                                target,
-                                budget,
-                                hooks,
-                            );
-                            if !insert_proof(
-                                &mut proof_cache,
-                                &mut proof_cache_cap,
-                                ub_key,
-                                p,
-                                hooks,
-                            ) {
-                                QueryProof::Incomplete(QcrIncomplete::Stopped)
+                            let ub_key = (false, vars.clone(), target);
+                            if let Some(&cached) = proof_cache.get(&ub_key) {
+                                drop(ub_key);
+                                hooks.release(clone_b);
+                                cached
                             } else {
-                                p
+                                let p = prove_at_most(
+                                    nvars,
+                                    &lin_cons,
+                                    &sat_witness,
+                                    &tab,
+                                    &vars,
+                                    target,
+                                    budget,
+                                    hooks,
+                                );
+                                if !insert_proof(
+                                    &mut proof_cache,
+                                    &mut proof_cache_cap,
+                                    &mut proof_cache_bytes,
+                                    ub_key,
+                                    p,
+                                    hooks,
+                                ) {
+                                    QueryProof::Incomplete(QcrIncomplete::Stopped)
+                                } else {
+                                    p
+                                }
                             }
                         };
                         match (lb_proof, ub_proof) {
@@ -5149,8 +7932,18 @@ fn solve_component_with_atoms(
                 }
             }
         };
+        drop(vars);
+        hooks.release(vars_cap_b);
         match proof {
-            QueryProof::Entailed => entailed.push(qi),
+            QueryProof::Entailed => {
+                let Some(old_b) = admit_vec_push(&entailed, hooks) else {
+                    local_incomplete =
+                        QcrIncomplete::merge(local_incomplete, Some(QcrIncomplete::Stopped));
+                    break;
+                };
+                entailed.push(qi);
+                hooks.release(old_b);
+            }
             QueryProof::NotEntailed => {}
             QueryProof::Incomplete(reason) => {
                 local_incomplete = QcrIncomplete::merge(local_incomplete, Some(reason));
@@ -5161,17 +7954,24 @@ fn solve_component_with_atoms(
         }
     }
 
-    drop(proof_cache);
-    drop(tab);
-    hooks.release_to(tab_mark);
-    drop(sat_witness);
-    drop(lin_cons);
-    hooks.release_to(entry_mark);
-    QcrOutcome::Sat {
+    let out = QcrOutcome::Sat {
         entailed,
         forced_overlap_disjs,
         incomplete: local_incomplete,
-    }
+    };
+    let out_bytes = qcr_outcome_bytes(&out);
+    let _ = tab_mark;
+    drop(proof_cache);
+    drop(tab);
+    drop(sat_witness);
+    drop(lin_cons);
+    drop(regions);
+    drop(local_clauses);
+    drop(local_disj);
+    drop(local_subs);
+    drop(atom_to_bit);
+    hooks.release_to(entry_mark.saturating_add(out_bytes));
+    out
 }
 
 /// Depth-first enumeration of valid concept truth masks over `0..na`, pruning branches
@@ -5295,10 +8095,10 @@ pub(crate) struct CardAx {
     pub(crate) atom_to_ex: Vec<Option<Ex>>,
     /// Atom IDs that represent singleton nominals `{o}` (finite capacity 1).
     pub(crate) nominal_atoms: Vec<u32>,
-    /// Pre-interned filler-subset existentials `(role, sorted_atoms, exist_ex)` (singletons,
-    /// pairs, triples, and TBox conjunctions) so that when LP proves `min(role.⋀atoms) >= 1`,
-    /// saturation emits `exist_ex` to verify satisfiability of the forced overlap.
-    pub(crate) subset_exists: Vec<(Role, Vec<u32>, Ex)>,
+    /// Pre-interned signed filler-cube existentials `(role, pos_atoms, neg_atoms, exist_ex)`
+    /// (positive subsets, TBox conjunctions, and signed cubes with negated atoms) so that when
+    /// LP/ILP requires a region, saturation emits `exist_ex` to verify its satisfiability.
+    pub(crate) subset_exists: Vec<SignedOverlap>,
 }
 
 impl CardAx {
@@ -5339,11 +8139,11 @@ impl CardAx {
                     .capacity()
                     .saturating_mul(size_of::<u32>()),
             )
-            .saturating_add(self.subset_exists.capacity().saturating_mul(size_of::<(
-                Role,
-                Vec<u32>,
-                Ex,
-            )>()));
+            .saturating_add(
+                self.subset_exists
+                    .capacity()
+                    .saturating_mul(size_of::<SignedOverlap>()),
+            );
         for p in &self.premises {
             tick(1)?;
             total = total.saturating_add(p.filler.bytes());
@@ -5362,9 +8162,11 @@ impl CardAx {
             tick(1)?;
             total = total.saturating_add(expr.bytes());
         }
-        for (_, atoms, _) in &self.subset_exists {
+        for (_, pos, neg, _) in &self.subset_exists {
             tick(1)?;
-            total = total.saturating_add(atoms.capacity().saturating_mul(size_of::<u32>()));
+            total = total
+                .saturating_add(pos.capacity().saturating_mul(size_of::<u32>()))
+                .saturating_add(neg.capacity().saturating_mul(size_of::<u32>()));
         }
         Ok(total)
     }
@@ -5398,7 +8200,9 @@ impl CardAx {
             + self
                 .subset_exists
                 .iter()
-                .map(|(_, a, _)| size_of::<(Role, Vec<u32>, Ex)>() + a.len() * size_of::<u32>())
+                .map(|(_, pos, neg, _)| {
+                    size_of::<SignedOverlap>() + (pos.len() + neg.len()) * size_of::<u32>()
+                })
                 .sum::<usize>()
     }
 }
@@ -5415,7 +8219,7 @@ pub(crate) struct CardIx {
     pub(crate) target_guards: FxHashSet<Ex>,
     /// Universal holders `(forall_ex -> (role, forbidden_filler))` representing `≤0 role.forbidden`.
     pub(crate) universals: FxHashMap<Ex, (Role, FillerExpr)>,
-    pub(crate) subset_exists: Vec<(Role, Vec<u32>, Ex)>,
+    pub(crate) subset_exists: Vec<SignedOverlap>,
     pub(crate) ex_to_atom: FxHashMap<Ex, u32>,
     /// Projected filler constraints for ordinary existential fillers `f` not in `ex_to_atom`.
     pub(crate) exist_filler: FxHashMap<Ex, FillerExpr>,
@@ -5434,42 +8238,6 @@ pub(crate) struct CardIx {
 impl CardIx {
     pub(crate) fn is_empty(&self) -> bool {
         self.premises.is_empty()
-    }
-
-    /// Returns `true` when `a` and `b` are provably disjoint classes or distinct individuals
-    /// in the indexed TBox/ABox background (including `DifferentIndividuals` and disjoint
-    /// untracked existential fillers).
-    pub(crate) fn fillers_disjoint(&self, a: Ex, b: Ex) -> bool {
-        if a == b {
-            return false;
-        }
-        if let (Some(ta), Some(tb)) = (self.filler_disj_tags.get(&a), self.filler_disj_tags.get(&b))
-        {
-            for &(sa, slota) in ta {
-                for &(sb, slotb) in tb {
-                    if sa == sb && slota != slotb {
-                        return true;
-                    }
-                }
-            }
-        }
-        if let Some(&aid) = self.ex_to_atom.get(&a)
-            && self
-                .disjoint_with_atom
-                .get(&b)
-                .is_some_and(|v| v.binary_search(&aid).is_ok())
-        {
-            return true;
-        }
-        if let Some(&bid) = self.ex_to_atom.get(&b)
-            && self
-                .disjoint_with_atom
-                .get(&a)
-                .is_some_and(|v| v.binary_search(&bid).is_ok())
-        {
-            return true;
-        }
-        false
     }
 
     /// Builds `CardIx` from normalized `CardAx` plus closed role hierarchy, disjointness,
@@ -6364,11 +9132,11 @@ impl CardIx {
                 self.universals.capacity(),
                 size_of::<(Ex, (Role, FillerExpr))>(),
             ))
-            .saturating_add(self.subset_exists.capacity().saturating_mul(size_of::<(
-                Role,
-                Vec<u32>,
-                Ex,
-            )>()))
+            .saturating_add(
+                self.subset_exists
+                    .capacity()
+                    .saturating_mul(size_of::<SignedOverlap>()),
+            )
             .saturating_add(hash_table_bytes(
                 self.ex_to_atom.capacity(),
                 size_of::<(Ex, u32)>(),
@@ -6412,9 +9180,11 @@ impl CardIx {
             tick(1)?;
             total = total.saturating_add(expr.bytes());
         }
-        for (_, atoms, _) in &self.subset_exists {
+        for (_, pos, neg, _) in &self.subset_exists {
             tick(1)?;
-            total = total.saturating_add(atoms.capacity().saturating_mul(size_of::<u32>()));
+            total = total
+                .saturating_add(pos.capacity().saturating_mul(size_of::<u32>()))
+                .saturating_add(neg.capacity().saturating_mul(size_of::<u32>()));
         }
         for expr in self.exist_filler.values() {
             tick(1)?;
@@ -6462,7 +9232,9 @@ impl CardIx {
             + self
                 .subset_exists
                 .iter()
-                .map(|(_, a, _)| size_of::<(Role, Vec<u32>, Ex)>() + a.len() * size_of::<u32>())
+                .map(|(_, pos, neg, _)| {
+                    size_of::<SignedOverlap>() + (pos.len() + neg.len()) * size_of::<u32>()
+                })
                 .sum::<usize>()
             + self.ex_to_atom.len() * size_of::<(Ex, u32)>()
             + self
@@ -7341,5 +10113,264 @@ mod tests {
             drop(status);
             drop(capped_status);
         }
+    }
+
+    #[test]
+    fn r3_p1_4_and_5_zero_live_deficit_at_grow_and_nonterminal_release() {
+        use crate::classify::numeric::tests::{admit_add, admit_begin, admit_end, measure, sample};
+
+        // Strict hooks that assert zero live-vs-booked overrun across EVERY allocation
+        // (`admit_end`), EVERY `grow`, AND EVERY nonterminal `release`, matching the
+        // R3 P1.4/P1.5 admission audit.
+        struct StrictHooks {
+            cap: Option<usize>,
+            held: usize,
+            peak: usize,
+            grow_over: usize,
+            nonterminal_release_over: usize,
+        }
+        impl SolveHooks for StrictHooks {
+            fn grow(&mut self, bytes: usize) -> bool {
+                let live = sample().live;
+                self.grow_over = self.grow_over.max(live.saturating_sub(self.held));
+                let Some(next) = self.held.checked_add(bytes) else {
+                    return false;
+                };
+                if self.cap.is_some_and(|c| next > c) {
+                    return false;
+                }
+                self.held = next;
+                self.peak = self.peak.max(next);
+                admit_add(bytes as isize);
+                true
+            }
+            fn release(&mut self, bytes: usize) {
+                self.held = self.held.saturating_sub(bytes);
+                admit_add(-(bytes as isize));
+                if self.held > 0 {
+                    let live = sample().live;
+                    self.nonterminal_release_over = self
+                        .nonterminal_release_over
+                        .max(live.saturating_sub(self.held));
+                }
+            }
+            fn poll_work(&mut self, _: usize) -> bool {
+                false
+            }
+        }
+
+        // 1. ILP `u128::MAX` and `u128::MAX - 1` (R3 P1.5): zero unbooked limb/witness bytes.
+        for delta in [0u128, 1u128] {
+            let constraints = [[0, 1], [1, 2], [0, 2]]
+                .map(|vars| LinConstraint::unit_sum(&vars, Sense::Eq, u128::MAX - delta));
+            let mut hooks = StrictHooks {
+                cap: None,
+                held: 0,
+                peak: 0,
+                grow_over: 0,
+                nonterminal_release_over: 0,
+            };
+            admit_begin();
+            let ((), _) = measure(|| {
+                let s = solve_ilp_with_hooks(3, &constraints, SolveBudget::default(), &mut hooks);
+                drop(s);
+            });
+            let (_, over) = admit_end();
+            assert_eq!(hooks.held, 0);
+            assert_eq!(
+                over, 0,
+                "ILP delta={delta}: {over} live bytes exceeded admitted during solve"
+            );
+            assert_eq!(
+                hooks.grow_over, 0,
+                "ILP delta={delta}: {} live bytes exceeded held at grow",
+                hooks.grow_over
+            );
+            assert_eq!(
+                hooks.nonterminal_release_over, 0,
+                "ILP delta={delta}: {} live bytes exceeded held at nonterminal release",
+                hooks.nonterminal_release_over
+            );
+        }
+
+        // 2. QCR 7-atom probe (128 regions) with `verify_overlaps = false` and `true` (R3 P1.4),
+        //    both unbounded and capped at `[4096, 8192]`, AND through `solve_qcr_with_retained_hooks`
+        //    keeping output buffers live across return before dropping and releasing!
+        let mut cons = Vec::new();
+        for a in 0..7u32 {
+            cons.push(CardConstraint {
+                role: 0,
+                filler: FillerExpr::Atom(a),
+                kind: CardKind::Min,
+                n: 100,
+            });
+        }
+        cons.push(CardConstraint {
+            role: 0,
+            filler: FillerExpr::Top,
+            kind: CardKind::Max,
+            n: 100,
+        });
+        let bg = QcrBackground::default();
+        let mut covered: Vec<SignedOverlap> = Vec::new();
+        let mut next_ex = 100u32;
+        for i in 0..7u32 {
+            for j in (i + 1)..7u32 {
+                covered.push((0, vec![i, j], Vec::new(), next_ex));
+                next_ex += 1;
+            }
+        }
+        for i in 0..7u32 {
+            for j in (i + 1)..7u32 {
+                for k in (j + 1)..7u32 {
+                    covered.push((0, vec![i, j, k], Vec::new(), next_ex));
+                    next_ex += 1;
+                }
+            }
+        }
+
+        for verify_overlaps in [false, true] {
+            for cap in [None, Some(4096usize), Some(8192usize)] {
+                let extra = QcrExtra {
+                    covered_overlaps: Some(&covered),
+                    verify_overlaps,
+                    ..QcrExtra::default()
+                };
+                let mut hooks = StrictHooks {
+                    cap,
+                    held: 0,
+                    peak: 0,
+                    grow_over: 0,
+                    nonterminal_release_over: 0,
+                };
+                admit_begin();
+                let (_, measured) = measure(|| {
+                    let (out, retained) = solve_qcr_with_retained_hooks(
+                        &cons,
+                        &[],
+                        &bg,
+                        SolveBudget::default(),
+                        extra,
+                        &mut hooks,
+                    );
+                    assert_eq!(hooks.held, retained);
+                    assert!(
+                        sample().live <= hooks.held,
+                        "QCR verify_overlaps={verify_overlaps} cap={cap:?}: returned live {} > retained {}",
+                        sample().live,
+                        hooks.held
+                    );
+                    drop(out);
+                    hooks.release(retained);
+                    assert_eq!(sample().live, 0);
+                });
+                let (_, over) = admit_end();
+                assert_eq!(hooks.held, 0);
+                assert_eq!(
+                    over, 0,
+                    "QCR verify_overlaps={verify_overlaps} cap={cap:?}: {over} live bytes exceeded admitted"
+                );
+                assert_eq!(
+                    hooks.grow_over, 0,
+                    "QCR verify_overlaps={verify_overlaps} cap={cap:?}: {} live bytes exceeded held at grow",
+                    hooks.grow_over
+                );
+                assert_eq!(
+                    hooks.nonterminal_release_over, 0,
+                    "QCR verify_overlaps={verify_overlaps} cap={cap:?}: {} live bytes exceeded held at nonterminal release",
+                    hooks.nonterminal_release_over
+                );
+                if let Some(c) = cap {
+                    assert!(
+                        measured.peak <= c,
+                        "QCR verify_overlaps={verify_overlaps} cap={c}: measured peak {} > cap",
+                        measured.peak
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r3_p2_bounded_polling_inside_overlap_witness_graph_and_phase_one() {
+        struct PollLimitHooks {
+            limit: usize,
+            polls: usize,
+            held: usize,
+        }
+        impl SolveHooks for PollLimitHooks {
+            fn grow(&mut self, bytes: usize) -> bool {
+                self.held = self.held.saturating_add(bytes);
+                true
+            }
+            fn release(&mut self, bytes: usize) {
+                self.held = self.held.saturating_sub(bytes);
+            }
+            fn poll_work(&mut self, units: usize) -> bool {
+                self.polls = self.polls.saturating_add(units);
+                self.polls >= self.limit
+            }
+        }
+
+        // 1. Wide Phase I tableau stops promptly mid-objective/compaction scan and releases all credit.
+        let wide_cons: Vec<LinConstraint> = (0..24)
+            .map(|i| LinConstraint::unit_sum(&[i, (i + 1) % 24], Sense::Eq, 10))
+            .collect();
+        let mut h_p1 = PollLimitHooks {
+            limit: 4,
+            polls: 0,
+            held: 0,
+        };
+        assert_eq!(
+            solve_ilp_with_hooks(24, &wide_cons, SolveBudget::default(), &mut h_p1),
+            IlpStatus::Stopped
+        );
+        assert_eq!(h_p1.held, 0, "Phase I stop must release all held bytes");
+
+        // 2. WitnessGraph chromatic / Hall traversal stops promptly and releases all credit.
+        let mut wg = WitnessGraph::default();
+        for i in 0..12 {
+            wg.witnesses.push((0, FillerExpr::Atom(i % 4)));
+        }
+        for i in 0..12 {
+            for j in (i + 1)..12 {
+                if (i + j) % 2 == 1 {
+                    wg.edges.push((i, j));
+                }
+            }
+        }
+        let cons = vec![CardConstraint {
+            role: 0,
+            filler: FillerExpr::Top,
+            kind: CardKind::Max,
+            n: 20,
+        }];
+        let mut h_wg = PollLimitHooks {
+            limit: 6,
+            polls: 0,
+            held: 0,
+        };
+        let out_wg = solve_qcr_with_hooks(
+            &cons,
+            &[],
+            &QcrBackground::default(),
+            SolveBudget::default(),
+            QcrExtra {
+                witness_graph: Some(&wg),
+                ..QcrExtra::default()
+            },
+            &mut h_wg,
+        );
+        assert!(matches!(
+            out_wg,
+            QcrOutcome::Sat {
+                incomplete: Some(QcrIncomplete::Stopped),
+                ..
+            }
+        ));
+        assert_eq!(
+            h_wg.held, 0,
+            "WitnessGraph stop must release all held bytes"
+        );
     }
 }

@@ -4283,16 +4283,40 @@ fn normalize_within(
             )?;
         }
     }
-    // Pre-intern filler-subset existentials (singletons, pairs, triples, and TBox conjunctions)
-    // for roles carrying compact minima, admitting all staging maps, interner nodes, and output
-    // list growth through `budget` BEFORE allocation.
-    let mut subset_exists: Vec<(Role, Vec<u32>, Ex)> = Vec::new();
+    // Pre-intern signed filler-cube existentials (positive singletons, pairs, triples,
+    // 4-tuples, TBox conjunctions, and signed cubes with negated atoms `¬D` when upper bounds
+    // or negations exist) for roles carrying compact minima, admitting all staging maps,
+    // interner nodes, disjointness pairs, and output list growth through `budget` BEFORE allocation.
+    let mut subset_exists: Vec<super::dl_card::SignedOverlap> = Vec::new();
     let mut subset_inner_bytes = 0usize;
     let mut subset_bytes = 0usize;
     if let Some(atoms) = card_atoms.as_ref()
         && !all.card_premises.is_empty()
     {
-        use super::dl_card::hash_table_bytes;
+        use super::dl_card::{SignedOverlap, hash_table_bytes};
+        fn filler_has_not(expr: &FillerExpr) -> bool {
+            match expr {
+                FillerExpr::Top | FillerExpr::Bot | FillerExpr::Atom(_) => false,
+                FillerExpr::Not(_) => true,
+                FillerExpr::And(ps) | FillerExpr::Or(ps) => ps.iter().any(filler_has_not),
+            }
+        }
+        fn collect_not_atoms(expr: &FillerExpr, under_not: bool, out: &mut Vec<u32>) {
+            match expr {
+                FillerExpr::Top | FillerExpr::Bot => {}
+                FillerExpr::Atom(a) => {
+                    if under_not {
+                        out.push(*a);
+                    }
+                }
+                FillerExpr::Not(inner) => collect_not_atoms(inner, true, out),
+                FillerExpr::And(ps) | FillerExpr::Or(ps) => {
+                    for p in ps {
+                        collect_not_atoms(p, under_not, out);
+                    }
+                }
+            }
+        }
         let max_roles = all
             .card_premises
             .len()
@@ -4306,6 +4330,10 @@ fn normalize_within(
             .count();
         let mut staging_bytes = hash_table_bytes(max_roles, size_of::<(Role, Vec<(u32, Ex)>)>())
             .saturating_add(hash_table_bytes(max_roles, size_of::<Role>()))
+            .saturating_add(hash_table_bytes(
+                atoms.atom_to_ex.len(),
+                size_of::<(u32, Ex)>(),
+            ))
             .saturating_add(conj_count.saturating_mul(size_of::<Ex>()));
         if budget.is_bounded() {
             budget.check(it, staging_bytes)?;
@@ -4314,6 +4342,10 @@ fn normalize_within(
         let mut role_atoms: FxHashMap<Role, Vec<(u32, Ex)>> = FxHashMap::default();
         let mut role_has_large_min: FxHashSet<Role> = FxHashSet::default();
         let mut role_atom_inner_bytes = 0usize;
+        let mut global_neg_atoms: FxHashSet<u32> = FxHashSet::default();
+        for &naid in &atoms.nominal_atoms {
+            global_neg_atoms.insert(naid);
+        }
         for p in &all.card_premises {
             if !rb.simple(p.role) {
                 continue;
@@ -4323,6 +4355,17 @@ fn normalize_within(
             }
             let mut ids = Vec::new();
             p.filler.collect_atoms(&mut ids);
+            if p.kind == CardKind::Max && !matches!(p.filler, FillerExpr::Top) {
+                for &aid in &ids {
+                    global_neg_atoms.insert(aid);
+                }
+            } else if filler_has_not(&p.filler) {
+                let mut nids = Vec::new();
+                collect_not_atoms(&p.filler, false, &mut nids);
+                for aid in nids {
+                    global_neg_atoms.insert(aid);
+                }
+            }
             let entry = role_atoms.entry(p.role).or_default();
             for aid in ids {
                 if let Some(Some(ex)) = atoms.atom_to_ex.get(aid as usize)
@@ -4349,7 +4392,8 @@ fn normalize_within(
                 }
             }
         }
-        // Include superroles of roles with large minima so range/universal atoms propagate too.
+        // Include superroles and subroles of roles with large minima so range/universal/subrole
+        // atoms propagate across the connected role hierarchy.
         let mut expanded = true;
         while expanded {
             expanded = false;
@@ -4360,6 +4404,48 @@ fn normalize_within(
                 {
                     expanded = true;
                 }
+                if role_has_large_min.contains(&sup_r)
+                    && rb.simple(sub_r)
+                    && role_has_large_min.insert(sub_r)
+                {
+                    expanded = true;
+                }
+            }
+        }
+        // Propagate tracked atoms downward from superroles to subroles in `role_has_large_min`
+        // so subrole overlap regions (e.g. `s ⊑ r` with `≥100 r.B` and `s(a, b), ¬B(b)`) stay covered.
+        let mut atom_expanded = true;
+        while atom_expanded {
+            atom_expanded = false;
+            for &(sub_r, sup_r) in &role_subs {
+                if !role_has_large_min.contains(&sub_r) || !role_has_large_min.contains(&sup_r) {
+                    continue;
+                }
+                let Some(sup_atoms) = role_atoms.get(&sup_r).cloned() else {
+                    continue;
+                };
+                let entry = role_atoms.entry(sub_r).or_default();
+                for (aid, ex) in sup_atoms {
+                    if !entry.iter().any(|&(a, _)| a == aid) {
+                        if budget.is_bounded() && entry.len() == entry.capacity() {
+                            let grow = vec_grow_for(entry, 1).unwrap_or(usize::MAX);
+                            budget.check(
+                                it,
+                                staging_bytes
+                                    .saturating_add(role_atom_inner_bytes)
+                                    .saturating_add(grow),
+                            )?;
+                        }
+                        let before = entry.capacity();
+                        entry.push((aid, ex));
+                        let added = entry
+                            .capacity()
+                            .saturating_sub(before)
+                            .saturating_mul(size_of::<(u32, Ex)>());
+                        role_atom_inner_bytes = role_atom_inner_bytes.saturating_add(added);
+                        atom_expanded = true;
+                    }
+                }
             }
         }
         for &(_, r, ref expr) in &all.card_universals {
@@ -4368,6 +4454,9 @@ fn normalize_within(
             }
             let mut ids = Vec::new();
             expr.collect_atoms(&mut ids);
+            for &aid in &ids {
+                global_neg_atoms.insert(aid);
+            }
             let entry = role_atoms.entry(r).or_default();
             for aid in ids {
                 if let Some(Some(ex)) = atoms.atom_to_ex.get(aid as usize)
@@ -4400,6 +4489,13 @@ fn normalize_within(
             }
             let mut ids = Vec::new();
             expr.collect_atoms(&mut ids);
+            if filler_has_not(expr) {
+                let mut nids = Vec::new();
+                collect_not_atoms(expr, false, &mut nids);
+                for aid in nids {
+                    global_neg_atoms.insert(aid);
+                }
+            }
             let entry = role_atoms.entry(r).or_default();
             for aid in ids {
                 if let Some(Some(ex)) = atoms.atom_to_ex.get(aid as usize)
@@ -4444,11 +4540,47 @@ fn normalize_within(
             }
         }
 
+        // Fresh disjoint complement classes `NotA` (with `Disjoint(A, NotA)`) allocated lazily
+        // for signed cubes when a role with a compact minimum also sees upper bounds or negations.
+        let mut not_class_for_atom: FxHashMap<u32, Ex> = FxHashMap::default();
+        let mut get_or_make_not_class = |it: &mut Interner,
+                                         all: &mut Out,
+                                         budget: &mut super::horn::PairBudget,
+                                         subset_bytes: usize,
+                                         aid: u32,
+                                         atom_ex: Ex|
+         -> Result<Ex, Halt> {
+            if let Some(&nx) = not_class_for_atom.get(&aid) {
+                return Ok(nx);
+            }
+            if stop() {
+                return Err(Halt::Stopped);
+            }
+            if budget.is_bounded() {
+                let fc_g = it.fresh_class_growth().unwrap_or(usize::MAX);
+                let dj_g = vec_grow_for(&all.disjoint, 1).unwrap_or(usize::MAX);
+                let pair_g = 2usize.saturating_mul(size_of::<Ex>());
+                budget.check(
+                    it,
+                    staging_bytes
+                        .saturating_add(subset_bytes)
+                        .saturating_add(fc_g)
+                        .saturating_add(dj_g)
+                        .saturating_add(pair_g),
+                )?;
+            }
+            let nx = it.fresh_class();
+            all.push_disjoint(vec![atom_ex, nx]);
+            not_class_for_atom.insert(aid, nx);
+            Ok(nx)
+        };
+
         let mut push_subset = |it: &mut Interner,
                                budget: &mut super::horn::PairBudget,
                                subset_bytes: &mut usize,
                                r: Role,
-                               subset: Vec<u32>,
+                               pos_subset: Vec<u32>,
+                               neg_subset: Vec<u32>,
                                exes: &[Ex],
                                extra_staging: usize|
          -> Result<(), Halt> {
@@ -4474,7 +4606,10 @@ fn normalize_within(
                     .node_growth_checked(&Node::Exist(r, acc))
                     .unwrap_or(usize::MAX);
                 let vec_g = vec_grow_for(&subset_exists, 1).unwrap_or(usize::MAX);
-                let inner_g = subset.capacity().saturating_mul(size_of::<u32>());
+                let inner_g = pos_subset
+                    .capacity()
+                    .saturating_add(neg_subset.capacity())
+                    .saturating_mul(size_of::<u32>());
                 budget.check(
                     it,
                     base.saturating_add(node_g)
@@ -4483,12 +4618,15 @@ fn normalize_within(
                 )?;
             }
             let exist = it.node(Node::Exist(r, acc));
-            let inner_g = subset.capacity().saturating_mul(size_of::<u32>());
-            subset_exists.push((r, subset, exist));
+            let inner_g = pos_subset
+                .capacity()
+                .saturating_add(neg_subset.capacity())
+                .saturating_mul(size_of::<u32>());
+            subset_exists.push((r, pos_subset, neg_subset, exist));
             subset_inner_bytes = subset_inner_bytes.saturating_add(inner_g);
             *subset_bytes = subset_exists
                 .capacity()
-                .saturating_mul(size_of::<(Role, Vec<u32>, Ex)>())
+                .saturating_mul(size_of::<SignedOverlap>())
                 .saturating_add(subset_inner_bytes);
             Ok(())
         };
@@ -4503,7 +4641,16 @@ fn normalize_within(
             // 1. Singletons (up to 16 atoms; already unique because `list` is sorted and deduped).
             if list.len() <= 16 {
                 for &(a1, ex1) in &list {
-                    push_subset(it, &mut budget, &mut subset_bytes, r, vec![a1], &[ex1], 0)?;
+                    push_subset(
+                        it,
+                        &mut budget,
+                        &mut subset_bytes,
+                        r,
+                        vec![a1],
+                        Vec::new(),
+                        &[ex1],
+                        0,
+                    )?;
                 }
             }
             // 2. Pairs (up to 12 atoms; `i < j` guarantees unique sorted pairs).
@@ -4518,6 +4665,7 @@ fn normalize_within(
                             &mut subset_bytes,
                             r,
                             vec![a1, a2],
+                            Vec::new(),
                             &[ex1, ex2],
                             0,
                         )?;
@@ -4538,6 +4686,7 @@ fn normalize_within(
                                 &mut subset_bytes,
                                 r,
                                 vec![a1, a2, a3],
+                                Vec::new(),
                                 &[ex1, ex2, ex3],
                                 0,
                             )?;
@@ -4561,6 +4710,7 @@ fn normalize_within(
                                     &mut subset_bytes,
                                     r,
                                     vec![a1, a2, a3, a4],
+                                    Vec::new(),
                                     &[ex1, ex2, ex3, ex4],
                                     0,
                                 )?;
@@ -4641,9 +4791,138 @@ fn normalize_within(
                                 &mut subset_bytes,
                                 r,
                                 sub,
+                                Vec::new(),
                                 &exes,
                                 extra_stage,
                             )?;
+                        }
+                    }
+                }
+            }
+            // 6. Signed cubes `(pos, neg)` with non-empty `neg` when upper bounds, universals,
+            // nominals, or negated fillers exist on atoms of `r`.
+            let any_max_or_neg = !global_neg_atoms.is_empty()
+                || all.card_premises.iter().any(|p| p.kind == CardKind::Max);
+            if any_max_or_neg {
+                if list.len() <= 4 {
+                    let k = list.len();
+                    let mut not_exes = Vec::with_capacity(k);
+                    for &(aid, ex) in &list {
+                        let nx = get_or_make_not_class(
+                            it,
+                            &mut all,
+                            &mut budget,
+                            subset_bytes,
+                            aid,
+                            ex,
+                        )?;
+                        not_exes.push(nx);
+                    }
+                    let total_states = 3usize.pow(k as u32);
+                    for state in 1..total_states {
+                        let mut s = state;
+                        let mut pos = Vec::new();
+                        let mut neg = Vec::new();
+                        let mut exes = Vec::new();
+                        for idx in 0..k {
+                            let digit = s % 3;
+                            s /= 3;
+                            let (aid, ex) = list[idx];
+                            if digit == 1 {
+                                pos.push(aid);
+                                exes.push(ex);
+                            } else if digit == 2 {
+                                neg.push(aid);
+                                exes.push(not_exes[idx]);
+                            }
+                        }
+                        if neg.is_empty() {
+                            continue;
+                        }
+                        push_subset(it, &mut budget, &mut subset_bytes, r, pos, neg, &exes, 0)?;
+                    }
+                } else if list.len() <= 8 {
+                    let neg_list: Vec<(u32, Ex)> = list
+                        .iter()
+                        .copied()
+                        .filter(|&(aid, _)| global_neg_atoms.contains(&aid))
+                        .collect();
+                    if !neg_list.is_empty() && neg_list.len() <= 3 {
+                        let nk = neg_list.len();
+                        let mut not_exes = Vec::with_capacity(nk);
+                        for &(aid, ex) in &neg_list {
+                            let nx = get_or_make_not_class(
+                                it,
+                                &mut all,
+                                &mut budget,
+                                subset_bytes,
+                                aid,
+                                ex,
+                            )?;
+                            not_exes.push(nx);
+                        }
+                        for nmask in 1u32..(1u32 << nk) {
+                            let mut neg_base = Vec::new();
+                            let mut neg_ex_base = Vec::new();
+                            for b in 0..nk {
+                                if (nmask >> b) & 1 != 0 {
+                                    neg_base.push(neg_list[b].0);
+                                    neg_ex_base.push(not_exes[b]);
+                                }
+                            }
+                            let pos_cands: Vec<(u32, Ex)> = list
+                                .iter()
+                                .copied()
+                                .filter(|&(aid, _)| !neg_base.contains(&aid))
+                                .collect();
+                            // 0 positive atoms: `( [], neg )`
+                            push_subset(
+                                it,
+                                &mut budget,
+                                &mut subset_bytes,
+                                r,
+                                Vec::new(),
+                                neg_base.clone(),
+                                &neg_ex_base,
+                                0,
+                            )?;
+                            // 1 positive atom: `( [a1], neg )`
+                            for &(a1, ex1) in &pos_cands {
+                                let mut exes = Vec::with_capacity(1 + neg_ex_base.len());
+                                exes.push(ex1);
+                                exes.extend_from_slice(&neg_ex_base);
+                                push_subset(
+                                    it,
+                                    &mut budget,
+                                    &mut subset_bytes,
+                                    r,
+                                    vec![a1],
+                                    neg_base.clone(),
+                                    &exes,
+                                    0,
+                                )?;
+                            }
+                            // 2 positive atoms: `( [a1, a2], neg )`
+                            for i in 0..pos_cands.len() {
+                                for j in (i + 1)..pos_cands.len() {
+                                    let (a1, ex1) = pos_cands[i];
+                                    let (a2, ex2) = pos_cands[j];
+                                    let mut exes = Vec::with_capacity(2 + neg_ex_base.len());
+                                    exes.push(ex1);
+                                    exes.push(ex2);
+                                    exes.extend_from_slice(&neg_ex_base);
+                                    push_subset(
+                                        it,
+                                        &mut budget,
+                                        &mut subset_bytes,
+                                        r,
+                                        vec![a1, a2],
+                                        neg_base.clone(),
+                                        &exes,
+                                        0,
+                                    )?;
+                                }
+                            }
                         }
                     }
                 }

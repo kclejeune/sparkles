@@ -1325,3 +1325,296 @@ fn r2_p2_cumulative_solver_work_exhausts_dl_work_across_small_solves() {
         tight.stats
     );
 }
+
+#[test]
+fn r3_p1_1_rooted_const_id_no_false_clash() {
+    // Regression for R3 P1.1: `dx.consts` is `(const_id, nom_ex)` (not `(nom_ex, const_id)`).
+    // Previously, matching `cid == const_id` against `nom_ex` misread a class `Ex` (e.g. `:B`)
+    // as the nominal for `:b4`, synthesizing `B ∧ ¬B = ⊥` and a false clash on satisfiable
+    // rooted ontologies at `max = 103..=106` (without irrelevant disjunction) and `min = 65`.
+    let make_cycle_case = |min: u32, max: u32, with_trigger: bool| {
+        let mut s = format!(
+            "ClassAssertion(:A :a)\n\
+             SubClassOf(:A ObjectMinCardinality({min} :r :B))\n\
+             SubClassOf(:A ObjectMaxCardinality({max} :r owl:Thing))\n"
+        );
+        if with_trigger {
+            s.push_str("SubClassOf(:A ObjectUnionOf(:U1 :U2))\n");
+        }
+        for i in 1..=5 {
+            s.push_str(&format!(
+                "ObjectPropertyAssertion(:r :a :b{i})\n\
+                 ClassAssertion(ObjectComplementOf(:B) :b{i})\n"
+            ));
+        }
+        for (i, j) in [(1, 2), (2, 3), (3, 4), (4, 5), (5, 1)] {
+            s.push_str(&format!("DifferentIndividuals(:b{i} :b{j})\n"));
+        }
+        s
+    };
+
+    for with_trigger in [false, true] {
+        for max in 103..=106 {
+            let src = make_cycle_case(100, max, with_trigger);
+            let (k, r) = classify_strict(&src);
+            let o = r.expect("satisfiable rooted 5-cycle must succeed in strict mode");
+            assert!(
+                o.complete,
+                "max={max}, trigger={with_trigger}, excluded={:?}",
+                k.excluded()
+            );
+            assert_eq!(
+                o.consistency,
+                Consistency::Consistent,
+                "max={max}, trigger={with_trigger} must be Consistent (no false clash)"
+            );
+        }
+        for max in 68..=71 {
+            let src = make_cycle_case(65, max, with_trigger);
+            let (k, r) = classify_strict(&src);
+            let o = r.expect("satisfiable rooted 5-cycle (min=65) must succeed in strict mode");
+            assert!(
+                o.complete,
+                "min=65 max={max}, trigger={with_trigger}, excluded={:?}",
+                k.excluded()
+            );
+            assert_eq!(
+                o.consistency,
+                Consistency::Consistent,
+                "min=65 max={max}, trigger={with_trigger} must be Consistent"
+            );
+        }
+    }
+
+    // Minimal reduced satisfiable reproducer (`a`, 4 individuals, no `DifferentIndividuals`).
+    let reduced_sat = "
+        ClassAssertion(:A :a)
+        ObjectPropertyAssertion(:r :a :b1)
+        ObjectPropertyAssertion(:r :a :b2)
+        ObjectPropertyAssertion(:r :a :b3)
+        ObjectPropertyAssertion(:r :a :b4)
+        ClassAssertion(ObjectComplementOf(:B) :b4)
+        SubClassOf(:A ObjectMinCardinality(100 :r :B))
+        SubClassOf(:A ObjectMaxCardinality(104 :r owl:Thing))
+    ";
+    let (kr, rr) = classify_strict(reduced_sat);
+    let or = rr.expect("reduced satisfiable rooted reproducer must succeed");
+    assert!(or.complete, "excluded={:?}", kr.excluded());
+    assert_eq!(or.consistency, Consistency::Consistent);
+}
+
+#[test]
+fn r3_p1_2_signed_overlap_feedback_direct_and_conditional() {
+    // Regression for R3 P1.2: `B ∧ C ∧ ¬D ⊑ ∃s.P`, `∀s.⊥` (unsatisfiable) requires checking
+    // the signed region `(B=1, C=1, D=0)` via `∃r.(B ∧ C ∧ NotD)` rather than unsigned `∃r.(B ∧ C)`.
+    let make_direct = |d_cap: u32, with_trigger: bool| {
+        let mut s = format!(
+            "SubClassOf(:A ObjectMinCardinality(100 :r :B))\n\
+             SubClassOf(:A ObjectMinCardinality(100 :r :C))\n\
+             SubClassOf(:A ObjectMaxCardinality(100 :r owl:Thing))\n\
+             SubClassOf(:A ObjectMaxCardinality({d_cap} :r :D))\n\
+             SubClassOf(ObjectIntersectionOf(:B :C ObjectComplementOf(:D)) ObjectSomeValuesFrom(:s :P))\n\
+             SubClassOf(owl:Thing ObjectAllValuesFrom(:s owl:Nothing))\n\
+             ClassAssertion(:A :a)\n"
+        );
+        if with_trigger {
+            s.push_str("SubClassOf(:A ObjectUnionOf(:U1 :U2))\n");
+        }
+        s
+    };
+
+    for with_trigger in [false, true] {
+        // D cap 0 -> Inconsistent
+        let (k0, r0) = classify_strict(&make_direct(0, with_trigger));
+        let o0 = r0.expect("direct signed overlap cap=0 must succeed");
+        assert!(
+            o0.complete,
+            "trigger={with_trigger}, excluded={:?}",
+            k0.excluded()
+        );
+        assert_eq!(
+            o0.consistency,
+            Consistency::Inconsistent,
+            "direct cap=0 trigger={with_trigger} must be Inconsistent"
+        );
+
+        // D cap 99 -> at least 1 successor in B ∧ C ∧ ¬D -> Inconsistent
+        let (k99, r99) = classify_strict(&make_direct(99, with_trigger));
+        let o99 = r99.expect("direct signed overlap cap=99 must succeed");
+        assert!(
+            o99.complete,
+            "trigger={with_trigger}, excluded={:?}",
+            k99.excluded()
+        );
+        assert_eq!(
+            o99.consistency,
+            Consistency::Inconsistent,
+            "direct cap=99 trigger={with_trigger} must be Inconsistent"
+        );
+
+        // D cap 100 -> all 100 successors can lie in B ∧ C ∧ D -> Consistent
+        let (k100, r100) = classify_strict(&make_direct(100, with_trigger));
+        let o100 = r100.expect("direct signed overlap cap=100 must succeed");
+        assert!(
+            o100.complete,
+            "trigger={with_trigger}, excluded={:?}",
+            k100.excluded()
+        );
+        assert_eq!(
+            o100.consistency,
+            Consistency::Consistent,
+            "direct cap=100 trigger={with_trigger} must be Consistent"
+        );
+    }
+
+    // Conditional case: `A ⊑ (≤d_cap r.D) ⊔ Q`, `Q ⊑ ⊥`.
+    let make_cond = |d_cap: u32| {
+        format!(
+            "SubClassOf(:A ObjectMinCardinality(100 :r :B))\n\
+             SubClassOf(:A ObjectMinCardinality(100 :r :C))\n\
+             SubClassOf(:A ObjectMaxCardinality(100 :r owl:Thing))\n\
+             SubClassOf(:A ObjectUnionOf(ObjectMaxCardinality({d_cap} :r :D) :Q))\n\
+             SubClassOf(:Q owl:Nothing)\n\
+             SubClassOf(ObjectIntersectionOf(:B :C ObjectComplementOf(:D)) ObjectSomeValuesFrom(:s :P))\n\
+             SubClassOf(owl:Thing ObjectAllValuesFrom(:s owl:Nothing))\n\
+             ClassAssertion(:A :a)\n"
+        )
+    };
+    let (kc99, rc99) = classify_strict(&make_cond(99));
+    let oc99 = rc99.expect("conditional signed overlap cap=99 must succeed");
+    assert!(oc99.complete, "excluded={:?}", kc99.excluded());
+    assert_eq!(oc99.consistency, Consistency::Inconsistent);
+
+    let (kc100, rc100) = classify_strict(&make_cond(100));
+    let oc100 = rc100.expect("conditional signed overlap cap=100 must succeed");
+    assert!(oc100.complete, "excluded={:?}", kc100.excluded());
+    assert_eq!(oc100.consistency, Consistency::Consistent);
+}
+
+#[test]
+fn r3_p1_3_rooted_inequality_graphs_chromatic_and_large_witnesses() {
+    // Regression for R3 P1.3:
+    // 1. 5-cycle `C_5` has ω(C_5) = 2 < χ(C_5) = 3:
+    //    `≥100 r.B`, 5 `r`-successors in `¬B` with 5-cycle `DifferentIndividuals`, `≤102 r.⊤`
+    //    is UNSAT (100 + 3 = 103 > 102), while `≤103 r.⊤` is SAT.
+    // 2. 4-edge path `P_5` has χ(P_5) = 2: `≤102 r.⊤` is SAT (100 + 2 = 102).
+    // 3. `> 32` witnesses (36 pairwise distinct individuals in `¬B`): `100 + 36 = 136 > 135`
+    //    must be caught (no silent `<= 32` cutoff), while `≤136 r.⊤` is SAT.
+    let make_graph = |edges: &[(u32, u32)], max: u32, with_trigger: bool| {
+        let mut s = format!(
+            "ClassAssertion(:A :a)\n\
+             SubClassOf(:A ObjectMinCardinality(100 :r :B))\n\
+             SubClassOf(:A ObjectMaxCardinality({max} :r owl:Thing))\n"
+        );
+        if with_trigger {
+            s.push_str("SubClassOf(:A ObjectUnionOf(:U1 :U2))\n");
+        }
+        for i in 1..=5 {
+            s.push_str(&format!(
+                "ObjectPropertyAssertion(:r :a :b{i})\n\
+                 ClassAssertion(ObjectComplementOf(:B) :b{i})\n"
+            ));
+        }
+        for &(i, j) in edges {
+            s.push_str(&format!("DifferentIndividuals(:b{i} :b{j})\n"));
+        }
+        s
+    };
+
+    let c5 = [(1, 2), (2, 3), (3, 4), (4, 5), (5, 1)];
+    let p5 = [(1, 2), (2, 3), (3, 4), (4, 5)];
+
+    for with_trigger in [false, true] {
+        let (k_c5_unsat, r_c5_unsat) = classify_strict(&make_graph(&c5, 102, with_trigger));
+        let o = r_c5_unsat.expect("C_5 at max=102 must succeed");
+        assert!(
+            o.complete,
+            "trigger={with_trigger}, excluded={:?}",
+            k_c5_unsat.excluded()
+        );
+        assert_eq!(
+            o.consistency,
+            Consistency::Inconsistent,
+            "C_5 (χ=3) with ≥100 r.B and ≤102 r.⊤ must be Inconsistent (trigger={with_trigger})"
+        );
+
+        let (k_c5_sat, r_c5_sat) = classify_strict(&make_graph(&c5, 103, with_trigger));
+        let o = r_c5_sat.expect("C_5 at max=103 must succeed");
+        assert!(
+            o.complete,
+            "trigger={with_trigger}, excluded={:?}",
+            k_c5_sat.excluded()
+        );
+        assert_eq!(
+            o.consistency,
+            Consistency::Consistent,
+            "C_5 (χ=3) with ≥100 r.B and ≤103 r.⊤ must be Consistent (trigger={with_trigger})"
+        );
+
+        let (k_p5_sat, r_p5_sat) = classify_strict(&make_graph(&p5, 102, with_trigger));
+        let o = r_p5_sat.expect("P_5 at max=102 must succeed");
+        assert!(
+            o.complete,
+            "trigger={with_trigger}, excluded={:?}",
+            k_p5_sat.excluded()
+        );
+        assert_eq!(
+            o.consistency,
+            Consistency::Consistent,
+            "P_5 (χ=2) with ≥100 r.B and ≤102 r.⊤ must be Consistent (trigger={with_trigger})"
+        );
+    }
+
+    // 36 (> 32) witnesses in the same `(r, ¬B)` bucket: 31 ordinary existentials
+    // `A ⊑ ∃r.X_i` (`Disjoint(B, X_i)`) plus 5 rooted `r(a, w1..w5)` carrying a 5-cycle of
+    // explicit `DifferentIndividuals` inequalities. Previously `idxs.len() <= 32` skipped
+    // explicit-inequality scanning completely (100 + 1 <= 102, false Consistent).
+    // With full `WitnessGraph` scanning, χ(C_5) = 3 forces 100 + 3 = 103 > 102 (Inconsistent)
+    // and is Consistent at max = 103.
+    let make_large_bucket_with_c5 = |max: u32| {
+        let mut s = format!(
+            "ClassAssertion(:A :a)\n\
+             SubClassOf(:A ObjectMinCardinality(100 :r :B))\n\
+             SubClassOf(:A ObjectMaxCardinality({max} :r owl:Thing))\n"
+        );
+        for i in 1..=31 {
+            s.push_str(&format!(
+                "DisjointClasses(:B :X{i})\n\
+                 SubClassOf(:A ObjectSomeValuesFrom(:r :X{i}))\n"
+            ));
+        }
+        for i in 1..=5 {
+            s.push_str(&format!(
+                "ObjectPropertyAssertion(:r :a :w{i})\n\
+                 ClassAssertion(ObjectComplementOf(:B) :w{i})\n"
+            ));
+        }
+        for (i, j) in [(1, 2), (2, 3), (3, 4), (4, 5), (5, 1)] {
+            s.push_str(&format!("DifferentIndividuals(:w{i} :w{j})\n"));
+        }
+        s
+    };
+    let ax_unsat = parse(&make_large_bucket_with_c5(102));
+    let mut k_l_unsat = Classifier::of(&ax_unsat);
+    let o_l_unsat = k_l_unsat
+        .classify(&Limits {
+            strict: true,
+            threads: 1,
+            ..Limits::default()
+        })
+        .expect("36 witnesses + C_5 at max=102 must succeed");
+    assert!(o_l_unsat.complete, "excluded={:?}", k_l_unsat.excluded());
+    assert_eq!(o_l_unsat.consistency, Consistency::Inconsistent);
+
+    let ax_sat = parse(&make_large_bucket_with_c5(103));
+    let mut k_l_sat = Classifier::of(&ax_sat);
+    let o_l_sat = k_l_sat
+        .classify(&Limits {
+            strict: true,
+            threads: 1,
+            ..Limits::default()
+        })
+        .expect("36 witnesses + C_5 at max=103 must succeed");
+    assert!(o_l_sat.complete, "excluded={:?}", k_l_sat.excluded());
+    assert_eq!(o_l_sat.consistency, Consistency::Consistent);
+}
