@@ -1,0 +1,981 @@
+//! Server, replication, datasets, Fuseki, schema, admin, algorithms, stored queries/views,
+//! stored mappings, and GraphQL routes.
+
+use super::{
+    DELETE, GET, POST, PUT, RDF, analysis_params, binary, commit_headers, license_task, media,
+    query_results, text, write_errors, write_params,
+};
+use crate::builders::*;
+use crate::{Op, Paths, op, sref};
+
+pub(super) fn server(p: &mut Paths) {
+    routes! { p, tag = "Server", see = "server" => {
+        GET "/$/ping" => "ping", "Liveness check"
+            .doc("Answers `200` with a timestamp whenever the process serves HTTP.")
+            .resp("200", "The server's time.", Some(media_content([("text/plain", string())])));
+
+        POST "/$/ping" => "pingPost", "Liveness check (POST)"
+            .resp("200", "The server's time.", Some(media_content([("text/plain", string())])));
+    }}
+
+    p.add(
+        op(
+            GET,
+            "/$/whoami",
+            "whoami",
+            "Authentication",
+            "The caller and its permissions",
+        )
+        .doc("Answers `401` only for invalid credentials.")
+        .see("whoami")
+        .ok("The caller.", "Whoami"),
+    );
+
+    let resource_metadata = obj_schema! {
+        *"resource": uri() => "The resource identifier of `/$/mcp`: `server.public_url` followed by `/$/mcp`.",
+        *"authorization_servers": array(uri()) => "The issuer of the `[oidc]` provider.",
+        *"scopes_supported": strings(),
+        *"bearer_methods_supported": array(string_enum(&["header"])),
+        "resource_name": string(),
+    };
+    for (path, id, summary) in [
+        (
+            "/.well-known/oauth-protected-resource",
+            "oauthProtectedResource",
+            "Protected-resource metadata of the MCP endpoint",
+        ),
+        (
+            "/.well-known/oauth-protected-resource/$/mcp",
+            "oauthProtectedResourceMcp",
+            "Protected-resource metadata of the MCP endpoint (path-suffixed)",
+        ),
+    ] {
+        p.add(
+            op(GET, path, id, "MCP", summary)
+                .doc("RFC 9728 metadata that tells MCP clients which authorization server issues tokens for `/$/mcp` and which scopes it takes. Both paths answer the same document. `404` unless the server runs with `--mcp`, an auth configuration and an `[oidc]` provider.")
+                .see("oauth-for-the-mcp-endpoint")
+                .ok_inline("The metadata.", resource_metadata.clone())
+                .errors(&[404]),
+        );
+    }
+
+    for (m, id) in [(GET, "getServer"), (POST, "getServerPost")] {
+        p.add(
+            op(m, "/$/server", id, "Server", "Server information")
+                .doc("The version, uptime, datasets and limits. Anonymous callers get no `version` or `limits` when auth is on.")
+                .see("server")
+                .ok("The server.", "ServerInfo"),
+        );
+    }
+
+    routes! { p, tag = "Server" => {
+        GET "/$/metrics" => "metrics", "Metrics"
+            .doc("Prometheus text format 0.0.4, or a JSON snapshot with `format=json`. `404` with `--no-metrics`.")
+            .see("metrics")
+            .q_enum("format", &["json"], "`json` for a `MetricsSnapshot`.")
+            .resp("200", "The metrics.", Some(media_content([
+                ("text/plain", string()),
+                ("application/json", sref("MetricsSnapshot")),
+            ])));
+
+        GET "/$/server/memory" => "serverMemory", "Server memory"
+            .doc("The query memory pool (capacity, bytes granted, requests waiting) and the block, result, SERVICE and history caches, with the bytes each dataset holds in the shared ones.")
+            .see("budgets")
+            .ok("The memory state.", "ServerMemory");
+
+        GET "/$/ready" => "ready", "Readiness check"
+            .doc("`200` when the server is ready and `503` otherwise, both with `ReadyInfo`. The server is `starting` while datasets open and `degraded` when one failed to open, which is not ready unless `--ready-ignore-failed` is set. Without `metrics`, only readable datasets are listed.")
+            .see("server")
+            .ok("Ready.", "ReadyInfo")
+            .json("503", "Starting, degraded or draining.", "ReadyInfo");
+
+        GET "/$/ready/{ds}" => "readyDataset", "Readiness of one dataset"
+            .see("server")
+            .ok("Ready.", "ReadyInfo")
+            .json("503", "Not ready.", "ReadyInfo");
+
+        GET "/$/health/primary" => "healthPrimary", "Role-aware readiness for primary datasets"
+            .doc("Answers `200` when at least one open dataset has role `primary`, else `503`.")
+            .see("replication")
+            .ok("At least one primary dataset is open.", "RoleHealthResponse")
+            .json("503", "No primary dataset is open.", "RoleHealthResponse");
+
+        GET "/$/health/replica" => "healthReplica", "Role-aware readiness for ready replica datasets"
+            .doc("Answers `200` when at least one replica dataset is ready within its lag and contact bounds, else `503`.")
+            .see("replication")
+            .ok("At least one replica dataset is ready.", "RoleHealthResponse")
+            .json("503", "No replica dataset is ready.", "RoleHealthResponse");
+
+        GET "/$/health/read" => "healthRead", "Role-aware readiness for readable datasets"
+            .doc("Answers `200` when at least one primary or ready replica dataset can serve reads, else `503`.")
+            .see("replication")
+            .ok("At least one readable dataset is ready.", "RoleHealthResponse")
+            .json("503", "No readable dataset is ready.", "RoleHealthResponse");
+    }}
+}
+
+pub(super) fn replication(p: &mut Paths) {
+    routes! { p, tag = "Replication", see = "replication" => {
+        GET "/$/replication/{ds}" => "getReplicationStatus", "Get replication status for a dataset"
+            .doc("Returns replication role, lineage, known followers or lag state for the dataset.")
+            .ok("Replication status.", "ReplicationStatus")
+            .errors(&[503]);
+
+        GET "/$/replication/{ds}/commits" => "streamReplicationCommits", "Long-poll replication commit stream"
+            .doc("Streams RDF Patch replication envelopes after `after`. Long-polls up to `wait` seconds when caught up. Answers `409` on lineage mismatch or cursor ahead of head, and `410` when history is no longer retained.")
+            .q_int("after", "Last commit sequence applied by the follower.")
+            .q_int("wait", "Long-poll wait in seconds (0 to 60).")
+            .q_int("maxBytes", "Soft response byte budget.")
+            .q_bool("bulkChanges", "Stream bulk commit net changes instead of emitting BulkCopy.")
+            .q_str("follower", "Follower name recorded for bounded history holds.")
+            .param("sparklesDatasetId")
+            .hdr_str("Sparkles-Replication-Prev-Hash", "Follower's previous recordHash for observability.")
+            .resp_h("200", "RDF Patch stream of replication envelopes (empty body when caught up).", Some(props! {
+                "application/rdf-patch": text(),
+                "application/rdf-patch+binary": binary(),
+            }), headers! {
+                "Sparkles-Dataset-Id" => "Primary dataset UUID.",
+                "Sparkles-Head": hdr("Primary head commit sequence.", int()),
+                "Sparkles-Replication-Next": hdr("Last stream position included in this response.", int()),
+                "Sparkles-Settings-Tag" => "SHA-256 tag of followed settings.",
+            })
+            .errors(&[400, 409, 410, 503]);
+
+        POST "/$/replication/{ds}/captures" => "createReplicationCapture", "Create a consistent replication capture"
+            .doc("Creates a bounded snapshot capture lease for replica bootstrap or catch-up. Answers `429` with `Retry-After` when active captures reach the per-dataset limit.")
+            .created("Capture manifest.", "CaptureManifest")
+            .errors(&[429, 503]);
+
+        GET "/$/replication/{ds}/captures/{id}" => "getReplicationCapture", "Inspect an open replication capture"
+            .ok("Capture manifest.", "CaptureManifest")
+            .errors(&[503]);
+
+        DELETE "/$/replication/{ds}/captures/{id}" => "deleteReplicationCapture", "Release a replication capture lease"
+            .no_content("Capture lease released.")
+            .errors(&[503]);
+
+        GET "/$/replication/{ds}/captures/{id}/files/{*path}" => "downloadReplicationCapturePiece", "Download one piece of a captured file"
+            .doc("Downloads one piece of a file listed in the capture manifest, accompanied by an RFC 9530 `Content-Digest` SHA-256 header.")
+            .q_int("piece", "Zero-based piece index.")
+            .resp_h("200", "Raw bytes of the requested piece.", Some(props! {
+                "application/octet-stream": binary(),
+            }), headers! {
+                "Content-Digest" => "RFC 9530 SHA-256 digest of the piece bytes.",
+            })
+            .errors(&[400, 503]);
+
+        GET "/$/replication/{ds}/settings" => "getReplicationSettings", "Get followed dataset settings snapshot"
+            .doc("Returns the primary's followed settings on `main` and their SHA-256 tag.")
+            .json_h("200", "Followed settings payload.", "ReplicationSettingsPayload", headers! {
+                "Sparkles-Settings-Tag" => "SHA-256 tag of followed settings.",
+            })
+            .errors(&[503]);
+
+        POST "/$/replication/{ds}/promote" => "promoteReplica", "Promote a replica to a writable primary"
+            .doc("Stops and drains the follower, appends the previous identity to `lineage`, assigns a new dataset UUID and switches the role to `primary`.")
+            .q_int("catchUp", "Seconds to wait for replica catch-up before promoting (0 to 60).")
+            .json_opt("ReplicationPromoteRequest")
+            .ok("Promoted dataset identity and lineage.", "ReplicationPromoteResponse")
+            .errors(&[400, 409, 503]);
+
+        POST "/$/replication/{ds}/demote" => "demoteDataset", "Demote a dataset so it refuses writes"
+            .doc("Stops any follower and sets the dataset's durable role to `demoted`.")
+            .ok("Demoted dataset status.", "ReplicationDemoteResponse")
+            .errors(&[503]);
+
+        POST "/$/replication/{ds}/follow" => "followPrimary", "Point a replica or demoted dataset at an upstream primary"
+            .doc("Configures or retargets a follower against an upstream primary URL. Refuses writable primaries with `409` and enforces the server's outbound URL policy with `403`.")
+            .json_req("ReplicationFollowRequest")
+            .ok("Updated follower target.", "ReplicationFollowResponse")
+            .errors(&[400, 409, 503]);
+
+        POST "/$/replication/{ds}/pause" => "pauseReplica", "Pause a replica follower"
+            .ok("Follower paused.", "ReplicationStateResponse");
+
+        POST "/$/replication/{ds}/resume" => "resumeReplica", "Resume a paused replica follower"
+            .ok("Follower resumed.", "ReplicationStateResponse")
+            .errors(&[409]);
+
+        POST "/$/replication/{ds}/reseed" => "reseedReplica", "Reseed a replica from a fresh verified capture"
+            .doc("Downloads a verified capture from the primary, replaces the dataset in place while preserving `.kept-*`, clears `diverged` and resumes following.")
+            .ok("Reseeded head commit.", "ReplicationReseedResponse")
+            .errors(&[503]);
+    }}
+}
+
+pub(super) fn datasets(p: &mut Paths) {
+    routes! { p, tag = "Datasets" => {
+        GET "/$/datasets" => "listDatasets", "List datasets"
+            .doc("The datasets the caller may read.")
+            .see("datasets-admin")
+            .ok("The datasets.", "DatasetList");
+
+        POST "/$/datasets" => "createDataset", "Create a dataset"
+            .doc("The form or JSON body has `dbName` and `dbType`, which may also be query parameters. A body in an RDF syntax is a Fuseki service description (an assembler).")
+            .see("datasets-admin")
+            .q_str("dbName", "The dataset name.")
+            .q_str("dbType", "`persistent` (or `tdb2`, `tdb`) or `mem`.")
+            .body(false, "The dataset to create.", media_content([
+                ("application/json", sref("CreateDataset")),
+                ("application/x-www-form-urlencoded", sref("CreateDataset")),
+                ("text/turtle", string()),
+                ("application/trig", string()),
+                ("application/n-triples", string()),
+                ("application/n-quads", string()),
+                ("application/rdf+xml", string()),
+                ("application/ld+json", string()),
+            ]))
+            .created("Created.", "DatasetInfo")
+            .errors(&[400, 409, 501]);
+
+        GET "/$/datasets/{ds}" => "getDataset", "Get a dataset"
+            .see("datasets-admin")
+            .ok("The dataset.", "DatasetInfo");
+
+        POST "/$/datasets/{ds}" => "setDatasetState", "Take a dataset offline or bring it back"
+            .doc("Fuseki's dataset state. An offline dataset answers `503` on its own endpoints. The state is not persisted.")
+            .see("datasets-admin")
+            .query_req("state", string_enum(&["offline", "active"]), "The new state.")
+            .resp("200", "The state was set.", None)
+            .errors(&[400]);
+
+        DELETE "/$/datasets/{ds}" => "deleteDataset", "Delete a dataset"
+            .doc("Removes the dataset and its files.")
+            .see("datasets-admin")
+            .resp("200", "Deleted.", None);
+
+        POST "/$/datasets/{ds}/rename" => "renameDataset", "Rename a dataset"
+            .doc("Requires server-admin. Refused while source or destination is covered by a dataset grant, or while persistent dataset handles remain alive. Dataset identity is retained.")
+            .json_inline_body(true, "The new name.", obj_schema! { *"name": string() })
+            .ok_inline("Renamed.", obj_schema! { *"name": string(), *"renamedFrom": string() })
+            .errors(&[400, 409]);
+
+        POST "/$/datasets/{ds}/clone" => "cloneDataset", "Clone a dataset"
+            .doc("Copies one consistent snapshot into a new persistent dataset. Parameters come from the query string, a form or a JSON body.")
+            .see("clone")
+            .q_str("name", "The new dataset's name.")
+            .q_enum("inferences", &["copy", "drop"], "Copy the inferred graph (default) or drop it.")
+            .param("at")
+            .body(false, "The clone's parameters.", media_content([
+                ("application/json", sref("CloneRequest")),
+                ("application/x-www-form-urlencoded", sref("CloneRequest")),
+            ]))
+            .task()
+            .errors(&[400, 409]);
+    }}
+
+    for (m, id) in [(GET, "getDatasetStats"), (POST, "getDatasetStatsPost")] {
+        p.add(
+            op(m, "/$/stats/{ds}", id, "Datasets", "Dataset statistics")
+                .doc("Sizes, graphs, top predicates and classes, caches, reasoning, quota and Fuseki's request counters.")
+                .see("datasets-admin")
+                .param("at")
+                .ok("The statistics.", "DatasetStats"),
+        );
+    }
+}
+
+pub(super) fn fuseki(p: &mut Paths) {
+    for (m, id) in [(GET, "fusekiStats"), (POST, "fusekiStatsPost")] {
+        p.add(
+            op(m, "/$/stats", id, "Fuseki", "Fuseki's statistics")
+                .doc("The request counters of every dataset the caller may read.")
+                .see("datasets-admin")
+                .ok("The counters.", "FusekiStats"),
+        );
+    }
+    for (m, id) in [(GET, "listBackupFiles"), (POST, "listBackupFilesPost")] {
+        p.add(
+            op(m, "/$/backups-list", id, "Fuseki", "List N-Quads backup files")
+                .doc("The files in `<data>/backups`. A caller without `server-admin` sees those of the datasets it administers.")
+                .see("datasets-admin")
+                .ok("The file names, sorted.", "BackupFiles"),
+        );
+    }
+    type Fields = &'static [(&'static str, &'static str)];
+    const SYNTAX: (&str, &str) = ("languageSyntax", "`SPARQL` (default) or `ARQ`.");
+    let validators: [(&'static str, &str, &str, Fields); 5] = [
+        (
+            "/$/validate/query",
+            "Query",
+            "Validate a SPARQL query",
+            &[("query", "The query."), SYNTAX],
+        ),
+        (
+            "/$/validate/update",
+            "Update",
+            "Validate a SPARQL update",
+            &[("update", "The update."), SYNTAX],
+        ),
+        (
+            "/$/validate/iri",
+            "Iri",
+            "Validate IRIs",
+            &[("iri", "An IRI (repeatable).")],
+        ),
+        (
+            "/$/validate/data",
+            "Data",
+            "Validate RDF data",
+            &[
+                ("data", "The data."),
+                (
+                    "languageSyntax",
+                    "Jena's syntax name, `N-Quads` by default.",
+                ),
+            ],
+        ),
+        (
+            "/$/validate/langtag",
+            "Langtag",
+            "Validate language tags",
+            &[("langtag", "A language tag (repeatable); `lang` works too.")],
+        ),
+    ];
+    for (route, id, summary, params) in validators {
+        for (m, suffix) in [(GET, ""), (POST, "Post")] {
+            let mut o = op(m.clone(), route, &format!("validate{id}{suffix}"), "Fuseki", summary)
+                .doc("Answers in JSON when `Accept` prefers `application/json` to `text/html`, else as an HTML page.")
+                .see("validators");
+            if m == GET {
+                for (q, d) in params {
+                    o = o.q_str(q, d);
+                }
+            } else {
+                let mut props = Map::new();
+                for (q, d) in params {
+                    props.insert((*q).into(), string().desc(d));
+                }
+                o = o.body(
+                    true,
+                    "The input.",
+                    media_content([(
+                        "application/x-www-form-urlencoded",
+                        obj(&[], J::Object(props)),
+                    )]),
+                );
+            }
+            p.add(
+                o.resp(
+                    "200",
+                    "The result.",
+                    Some(media_content([
+                        ("application/json", sref("ValidatorResult")),
+                        ("text/html", string()),
+                    ])),
+                )
+                .errors(&[400]),
+            );
+        }
+    }
+}
+
+pub(super) fn schema(p: &mut Paths) {
+    let selection = |o: Op| {
+        o.param("graphSel")
+            .q_str(
+                "declaredGraph",
+                "The graphs read for declarations; the same as `graph` by default.",
+            )
+            .param("reasoning")
+            .q_enum(
+                "declared",
+                &["asserted", "all"],
+                "`all` also reads declarations from the inferred graph.",
+            )
+            .q_enum(
+                "detail",
+                &["subjectClasses"],
+                "List the classes of each predicate's subjects.",
+            )
+            .params(&["timeout", "at"])
+    };
+    p.add(
+        selection(op(GET, "/$/schema/{ds}", "getSchema", "Schema", "Schema summary"))
+            .doc("Classes and predicates with exact counts and their declarations, and the constraints layer. An RDF `Accept` or `format` gets a VoID description.")
+            .see("schema-discovery")
+            .q_str("shapes", "The constraints layer's sources: `guard`, `default`, a graph IRI or `none` (repeatable).")
+            .params(&["limit", "format"])
+            .q_bool("declarations", "VoID: `false` leaves the declarations out.")
+            .resp("200", "The report, or its VoID description.", Some({
+                let mut m = Map::new();
+                m.insert("application/json".into(), props! { "schema": sref("SchemaSummary") });
+                media(&RDF[..6], &mut m);
+                J::Object(m)
+            }))
+            .errors(&[400, 408, 409, 413]),
+    );
+    for (route, id, summary, page) in [
+        (
+            "/$/schema/{ds}/classes",
+            "listSchemaClasses",
+            "List classes",
+            "ClassPage",
+        ),
+        (
+            "/$/schema/{ds}/predicates",
+            "listSchemaPredicates",
+            "List predicates",
+            "PredicatePage",
+        ),
+    ] {
+        p.add(
+            selection(op(GET, route, id, "Schema", summary))
+                .see("schema-discovery")
+                .params(&["limit", "cursor"])
+                .ok("One page.", page)
+                .errors(&[400, 408, 409, 413])
+                .paginated("cursor", &["limit", "cursor"], "next"),
+        );
+    }
+
+    routes! { p, tag = "Schema" => {
+        GET "/$/schema/{ds}/shapes" => "draftShapes", "Draft shapes from the data"
+            .doc("SHACL shapes and a ShEx schema drafted from the data, as a starting point for write-time validation.")
+            .see("drafted-shapes")
+            .params(&["graphSel", "reasoning"])
+            .query("support", num().excl_min(0).max(1), "The share of instances a constraint must hold for.")
+            .params(&["format", "timeout"])
+            .resp("200", "The drafted shapes.", Some(media_content([
+                ("application/json", any_obj()),
+                ("text/turtle", string()),
+                ("text/shex", string()),
+                ("text/shaclc", string()),
+            ])))
+            .errors(&[400, 408]);
+
+        GET "/$/schema/{ds}/constraints" => "getSchemaConstraints", "The constraints layer"
+            .doc("What the dataset's SHACL shapes require of the instances of each class.")
+            .see("constraints-layer")
+            .q_str("shapes", "The sources: `guard`, `default`, a graph IRI or `none` (repeatable).")
+            .ok("The constraints layer.", "ConstraintsReport")
+            .errors(&[400]);
+
+        GET "/$/schema/{ds}/profiles" => "getClassProfiles", "Class profiles"
+            .doc("For each class with instances, the predicates its instances use, with counts, cardinalities and object kinds, and the predicates that point to them.")
+            .see("class-profiles")
+            .params(&["graphSel", "reasoning", "at", "timeout"])
+            .q_str("class", "Profile only this class (repeatable).")
+            .ok_obj("The class profiles.")
+            .errors(&[400, 408, 410]);
+
+        POST "/$/graph/{ds}/groups" => "getGraphGroups", "Groups of a class or group"
+            .doc("Groups the instances of a class, or of a group from an earlier answer, by the communities F14 wrote, by a property's most frequent values or ranges, or into the members themselves, and counts the edges between the groups, to the sibling groups of the path and to the other classes. `by` is `auto` (the default), `members`, `{\"community\": IRI}`, `{\"property\": IRI, \"buckets\": n}` or `{\"reports\": {\"level\": n}}`. The last groups the whole dataset by its GraphRAG community hierarchy, leaves `within` out, reads only main and answers `available: false` with a reason, and nothing from the reports, when the caller's access does not cover the reports graph. Every count comes from queries run under the caller's view, timeout and memory budget, so it needs read through the query endpoint and fails with `507` like a query. Answers hold at most 5,000 groups or members and 20,000 edges, and say when they were cut. An edge's ends are `g:` and a group id, `c:` and a class IRI, or `m:` and a member IRI.")
+            .see("graph-overview")
+            .params(&["timeout", "reasoning"])
+            .json_inline_body(true, "What to group and how.", closed_schema! {
+                "within": any_obj() => "`{\"class\": IRI}` or `{\"group\": id}`. It is required except with `by: {\"reports\": {}}`.",
+                "by": any() => "`auto`, `members`, `{\"community\": IRI}`, `{\"property\": IRI, \"buckets\": n}` with 2 to 48 buckets and 12 by default, or `{\"reports\": {\"level\": n, \"graph\": IRI}}` with a level from 0 to 15 and 0 by default.",
+                "limit": int_range(1, 5000) => "Groups or members at most, and the size under which `auto` lists the members.",
+                "at": string() => "A commit, time or named snapshot.",
+            })
+            .ok_inline("The groups or members, and the edges.", obj_schema! {
+                *"commit": int(),
+                *"within": any_obj(),
+                *"grouping": any_obj(),
+                "communities": boolean(),
+                *"groups": array(any_obj()),
+                "members": array(any_obj()),
+                *"edges": array(any_obj()),
+                *"truncated": boolean(),
+                "note": string(),
+                "available": boolean() => "A GraphRAG grouping only. It is false when the caller may not read the reports graph or the reports hold no communities.",
+                "unavailable": string_enum(&["access", "none"]),
+                "reason": string(),
+                "levels": array(any_obj()) => "A GraphRAG grouping only. The levels of the hierarchy and their community counts.",
+            })
+            .errors(&[400, 403, 404, 408, 503, 507]);
+
+        POST "/$/graph/{ds}/facets" => "getGraphFacets", "Facet histograms of a set"
+            .doc("Counts the entities of a set by ranges of round width of a property's numbers or of the years of its dates, or by its 12 most frequent values, with the entities that have no value. The set is a class, up to 20,000 IRIs, or the distinct values of a variable of a `SELECT` query, and a set above 1,000,000 entities is refused with `507`. Each brush in `filters` keeps the entities with a value in its range or among its values, and each facet counts the set filtered by every brush but its own, so the facets filter each other. `matching` counts the set under every brush. A facet over a budget carries an `error` while the others stay. `candidates: true` also lists the properties of a sample of the set, ranked by the share that has a value. Every count comes from queries run under the caller's view, timeout and memory budget, so it needs read through the query endpoint and fails with `507` like a query.")
+            .see("facets")
+            .params(&["timeout", "reasoning"])
+            .json_inline_body(true, "The set, its facets and the brushes.", closed_schema! {
+                *"within": any_obj() => "`{\"class\": IRI}`, `{\"nodes\": [IRI, …]}` with up to 20,000 IRIs, or `{\"query\": SELECT, \"variable\": name}`.",
+                "facets": array(any_obj().desc("`{\"property\": IRI, \"bins\"?: 2–40, \"top\"?: 1–12, \"kind\"?: \"numeric\" | \"date\" | \"values\", \"edges\"?: [number, …], \"bars\"?: [term, …]}`. `edges` and `bars` hand back the ranges or values of an earlier answer.")).max_items(6),
+                "filters": array(any_obj().desc("`{\"property\": IRI, \"range\": [from, to], \"kind\"?: \"numeric\" | \"date\"}`, where a date range is in whole years and `to` is excluded, or `{\"property\": IRI, \"values\": [term, …]}` with terms in the SPARQL JSON results form.")).max_items(6),
+                "candidates": boolean() => "Also list the properties of the set.",
+                "at": string() => "A commit, time or named snapshot.",
+            })
+            .ok_inline("The counts of each facet.", obj_schema! {
+                *"commit": int(),
+                *"size": int() => "Entities in the set.",
+                *"matching": int() => "Entities of the set under every brush.",
+                *"facets": array(any_obj().desc("`property`, `kind`, `missing`, and `bins` of `{from, to, count}` for a range facet or `values` of `{value, count, label?}` and `other` for a bar list, or `error` with its `budget` and `message`.")),
+                "candidates": array(any_obj().desc("`{property, share, kind}`.")),
+                *"truncated": boolean() => "The candidates come from a sample of the set or were cut to 40.",
+            })
+            .errors(&[400, 403, 404, 408, 503, 507]);
+
+        GET "/$/schema/{ds}/diff" => "getSchemaDiff", "Schema diff"
+            .doc("Compares the schema reports of two states of the dataset, field by field.")
+            .see("schema-diffs")
+            .q_req_str("from", "The earlier state, in any form `at` takes.")
+            .q_str("to", "The later state, in any form `at` takes (default: the head).")
+            .params(&["graphSel", "reasoning", "timeout"])
+            .ok_obj("The changes between the two reports.")
+            .errors(&[400, 408, 410]);
+    }}
+}
+
+pub(super) fn admin(p: &mut Paths) {
+    p.add(
+        op(
+            POST,
+            "/$/compact/{ds}",
+            "compactDataset",
+            "Datasets",
+            "Compact a dataset",
+        )
+        .doc("Merges the delta into a new index generation while writes go on.")
+        .see("datasets-admin")
+        .task()
+        .errors(&[409]),
+    );
+    p.add(
+        op(POST, "/$/backup/{ds}", "backupNquads", "Backups", "Write an N-Quads backup file")
+            .doc("Writes a compressed N-Quads dump to `<data>/backups`. The licence policy can refuse the dump with `403 license-policy-refused`.")
+            .see("datasets-admin")
+            .q_enum("compression", &["gzip", "xz", "bzip2", "zstd", "brotli", "lz4", "none"], "The codec.")
+            .q_int("level", "The codec's level.")
+            .pipe(license_task),
+    );
+
+    routes! { p, tag = "Reasoning" => {
+        GET "/$/reason/{ds}" => "getReasoning", "Reasoning status"
+            .doc("The materialized inferences and whether they are current, or `{reasoning: null, head}`.")
+            .see("reasoning-status-and-diagnostics")
+            .ok("The status.", "ReasoningStatus");
+
+        POST "/$/reason/{ds}" => "reason", "Materialize inferences"
+            .see("datasets-admin")
+            .body(true, "The profile and its inputs.", media_content([
+                ("application/json", sref("ReasonRequest")),
+                ("application/x-www-form-urlencoded", any_obj()),
+            ]))
+            .task()
+            .errors(&[400, 409]);
+
+        DELETE "/$/reason/{ds}" => "clearReasoning", "Drop materialized inferences"
+            .see("datasets-admin")
+            .ok_obj("Dropped.");
+
+        PUT "/$/reason/{ds}/auto" => "setAutoReasoning", "Set automatic re-runs"
+            .see("datasets-admin")
+            .json_req("AutoReasonRequest")
+            .ok("The reasoning status.", "ReasoningStatus")
+            .errors(&[400, 409]);
+
+        DELETE "/$/reason/{ds}/auto" => "clearAutoReasoning", "Remove the dataset's automatic re-run setting"
+            .see("datasets-admin")
+            .ok("The reasoning status.", "ReasoningStatus");
+
+        GET "/$/reason/{ds}/query" => "getQueryReasoning", "The dataset's query-time reasoning setting"
+            .see("automatic-choice")
+            .ok("The setting.", "QueryReasoningSetting");
+
+        PUT "/$/reason/{ds}/query" => "setQueryReasoning", "Set the dataset's query-time reasoning"
+            .see("automatic-choice")
+            .json_req("QueryReasoningSetting")
+            .ok("The setting.", "QueryReasoningSetting")
+            .errors(&[400]);
+
+        DELETE "/$/reason/{ds}/query" => "clearQueryReasoning", "Remove the dataset's query-time reasoning setting"
+            .see("automatic-choice")
+            .ok("The setting, now empty.", "QueryReasoningSetting");
+
+        GET "/$/reason/{ds}/diagnostics" => "reasoningDiagnostics", "Inconsistency diagnostics"
+            .doc("OWL 2 RL inconsistency checks. With justify=true, attach the first subset-minimal support to each finding under one deadline and check budget.")
+            .q_bool("justify", "Attach first minimal supports.")
+            .q_int("maxChecks", "The most oracle checks shared by all requested supports.")
+            .see("reasoning-status-and-diagnostics")
+            .ok("The report.", "DiagnosticsReport");
+
+        GET "/$/reason/{ds}/diff" => "entailmentDiff", "Compare entailments between retained states"
+            .pipe(analysis_params)
+            .doc("Reads both states under their branch-specific query graph grants. Uses the same program on both states and does not write or change materialization records. JSON counts cover the complete delta with bounded samples. TriG and RDF Patch require retaining every changed triple and refuse a truncated delta.")
+            .see("explanations")
+            .q_req_str("from", "A branch, branch@commit or current-branch commit selector.")
+            .q_str("to", "The second state selector, head by default.")
+            .query("timeout", num().excl_min(0), "Seconds, capped at the server timeout.")
+            .query("sampleLimit", int_range(1, 10000).default_val(100), "The most retained triples in each direction.")
+            .resp("200", "The complete counts and samples, or all changed triples.", Some(media_content([
+                ("application/json", sref("EntailmentDiff")),
+                ("application/trig", string()),
+                ("application/rdf-patch", string()),
+                ("text/rdf-patch", string()),
+            ])))
+            .errors(&[400, 403, 404, 408, 410, 422, 501, 507]);
+
+        POST "/$/reason/{ds}/justify" => "justifyFinding", "Find minimal inconsistency supports"
+            .doc("Targets one finding, one class IRI or classes=all. Supports contain asserted quads and their schema or assertion role. Alternative supports share one bounded search. Incomplete results never certify a negative result or return an uncertified support. Reads only query-visible graphs and writes no dataset state.")
+            .see("explanations")
+            .json_req("JustifyRequest")
+            .ok("Minimal supports and search completeness.", "JustificationReport")
+            .errors(&[400, 403, 404, 408, 410, 422, 501, 507]);
+
+        POST "/$/reason/{ds}/explain" => "explainInference", "Explain why a triple is inferred"
+            .doc("Derivation trees for a triple of the materialized inferences or of what RDFS on read answers, searched from the facts the caller reads. Mode `whyNot` returns verified sets of missing facts. Source `demand` derives from the current visible inputs, with an explicit profile when the dataset has no recorded program. A bounded partial tree marks unexplained premises. A triple with no derivation from readable facts answers `404` with code `no-visible-derivation`, as one that is not entailed does, and a search over its limits answers `422` with code `reasoning-budget`.")
+            .see("explanations")
+            .json_req("InferenceExplainRequest")
+            .ok("The trees.", "Explanation")
+            .errors(&[400, 404, 422]);
+    }}
+
+    routes! { p, tag = "Tasks", see = "datasets-admin" => {
+        GET "/$/tasks" => "listTasks", "List tasks"
+            .doc("Tasks of the datasets the caller may read. Server-wide tasks are listed for `server-admin` only.")
+            .ok_inline("The tasks.", sref_array("Task"));
+
+        GET "/$/tasks/{id}" => "getTask", "Get a task"
+            .ok("The task.", "Task");
+
+        DELETE "/$/tasks/{id}" => "cancelTask", "Cancel a task"
+            .doc("Needs `admin` on the task's dataset, checked by the handler. A task that cannot be cancelled now is a `409` with `code: not-cancellable`.")
+            .accepted("Cancellation requested; the task ends `cancelled`.", "Task")
+            .errors(&[409]);
+    }}
+
+    routes! { p, tag = "Datasets", see = "datasets-admin" => {
+        GET "/$/prefixes/{ds}" => "getAllPrefixes", "Prefixes of a dataset"
+            .doc("The dataset's effective prefixes: the well-known ones, the prefixes the settings file declares and the dataset's own, as the `prefixes` settings kind computes them.")
+            .ok("The prefixes.", "Prefixes");
+
+        POST "/$/cache/clear/{ds}" => "clearCache", "Clear the query result cache and the cache of remote SERVICE results"
+            .ok("What was dropped.", "CacheCleared");
+    }}
+}
+
+pub(super) fn algorithms(p: &mut Paths) {
+    routes! { p, tag = "Graph algorithms", see = "graph-algorithms" => {
+        POST "/$/algo/{ds}/run" => "runAlgorithm", "Run a graph algorithm"
+            .doc("Without `write` the run is the SPARQL query its request stands for, answered as `/{ds}/sparql` answers (`Accept`, `timeout`, `execution` and the budget overrides apply), one row per node, node pair or node and level. `summary=true` returns only the statistics of the run. A request with `nodes`, `keep`, `async` or `top` is a view-only run, which answers in SPARQL JSON with the rows of the listed nodes, `communitySize` for community and component rows, the run's `summary` and a `run` member that names the commit and whether the cache answered. With `keep` the whole result is kept in a cache of at most 8 results and 512 MiB charged to the server memory pool, and with `async` as well the run is an `algo-view` task that needs only read, which a request for the same key joins and the caller that started it may cancel. With `write` the run is a task that computes at the head commit and writes the rows in batched commits, with a run record in the graph. Read-only runs need read through the query endpoint and use Query rate/concurrency limits. Write-back runs need write through the update endpoint and use Update HTTP admission through the 202 response body. Background work uses the existing task queue and algorithm-thread admission, not an HTTP permit. A task can be cancelled with `DELETE /$/tasks/{id}`.")
+            .params(&["format", "timeout", "nocache", "execution"])
+            .q_bool("summary", "Return only the summary of the run.")
+            .json_req("AlgoRequest")
+            .resp_h("200", "The rows of the run, or its summary.", Some(media_content([("application/sparql-results+json", any_obj())])), J::Object(Map::new()))
+            .accepted("A run with `write`, or a view-only run with `keep` and `async`, started as a task. A view-only answer has `joined: true` when it joined a run already in progress.", "Task")
+            .errors(&[400, 409, 413, 429, 503, 507]);
+
+        GET "/$/algo/{ds}/projections" => "listAlgorithmProjections", "List the named projections"
+            .ok("The definitions and the projection cache.", "AlgoProjectionList");
+
+        GET "/$/algo/{ds}/projections/{name}" => "getAlgorithmProjection", "Get a named projection"
+            .json_h("200", "The definition with its revision.", "AlgoProjection", headers! { "ETag" => "`\"r<N>\"`" });
+
+        PUT "/$/algo/{ds}/projections/{name}" => "putAlgorithmProjection", "Define a named projection"
+            .doc("Stores the definition as the next revision. `If-Match: \"r<N>\"` replaces only revision N, and `If-None-Match: *` only creates. A bare string in `predicates` is a predicate in the algorithm's own direction.")
+            .params(&["ifMatch", "ifNoneMatch"])
+            .json_req("AlgoProjectionDefinition")
+            .ok("Replaced.", "AlgoProjection")
+            .created("Created.", "AlgoProjection")
+            .errors(&[400, 412]);
+
+        DELETE "/$/algo/{ds}/projections/{name}" => "deleteAlgorithmProjection", "Delete a named projection"
+            .param("ifMatch")
+            .no_content("Deleted.")
+            .errors(&[412]);
+    }}
+}
+
+pub(super) fn queries(p: &mut Paths) {
+    let owner_desc = "The owner of the private query to reach. Only an admin names another owner.";
+    routes! { p, tag = "Stored queries", see = "stored-queries" => {
+        GET "/$/queries/{ds}" => "listStoredQueries", "List stored queries"
+            .ok("The definitions without their text.", "StoredQueryList");
+
+        GET "/$/queries/{ds}/{name}" => "getStoredQuery", "Get a stored query"
+            .q_int("version", "An older version, while it is kept and the caller may see it.")
+            .q_str("owner", owner_desc)
+            .json_h("200", "The definition.", "StoredQuery", headers! { "ETag" => "`\"v<N>\"`" });
+
+        PUT "/$/queries/{ds}/{name}" => "putStoredQuery", "Store a query"
+            .doc("Stores the definition as the next version. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the query does not exist. Any reader of the dataset keeps private queries of its own, and a dataset-visible definition or an update needs `admin`. A private name is the caller's own, so another owner's query of the same name is neither shown nor changed. A private name that a dataset query has, and a dataset name that another owner's private query has, answer `409`.")
+            .params(&["ifMatch", "ifNoneMatch", "commitMessage"])
+            .q_str("owner", owner_desc)
+            .json_req("StoredQueryInput")
+            .ok("Stored as a new version, or unchanged (`changed: false`).", "StoredQuery")
+            .created("Created.", "StoredQuery")
+            .errors(&[400, 403, 409, 412]);
+
+        DELETE "/$/queries/{ds}/{name}" => "deleteStoredQuery", "Delete a stored query"
+            .doc("Deletes the caller's private query of this name, or else the dataset query, which needs `admin`.")
+            .param("ifMatch")
+            .q_str("owner", owner_desc)
+            .no_content("Deleted with its versions.")
+            .errors(&[403, 404, 412]);
+
+        GET "/$/queries/{ds}/{name}/versions" => "listStoredQueryVersions", "List the versions of a stored query"
+            .q_str("owner", owner_desc)
+            .ok("The kept versions the caller may see, newest first.", "StoredQueryVersions");
+    }}
+
+    routes! { p, tag = "Views", see = "incremental-views" => {
+        GET "/$/views/{ds}" => "listViews", "List views"
+            .doc("The dataset's incremental views with their state: `building`, `current`, `behind` with the commits it lags, `suspended` with a reason, or `failed`.")
+            .ok("The views without their plans.", "ViewList");
+
+        GET "/$/views/{ds}/{name}" => "getView", "Get a view"
+            .ok("The view with its state and its plan, each operator marked `incremental` or `recompute`.", "View")
+            .errors(&[404]);
+
+        PUT "/$/views/{ds}/{name}" => "putView", "Define a view"
+            .doc("Compiles the query, keeps the definition and starts the first evaluation as a task in `/$/tasks`. Needs `admin` on the dataset. A query outside the incremental fragment is refused with `400 not-incremental`, and Phase 2 options with `400 unsupported-option`.")
+            .json_req("ViewDefinition")
+            .ok("Replaced.", "View")
+            .created("Created.", "View")
+            .errors(&[400]);
+
+        DELETE "/$/views/{ds}/{name}" => "deleteView", "Delete a view"
+            .doc("Removes the view and its state. Needs `admin` on the dataset.")
+            .no_content("Deleted.")
+            .errors(&[404]);
+
+        POST "/$/views/{ds}/{name}/rebuild" => "rebuildView", "Rebuild a view"
+            .doc("Evaluates the view again from scratch as a task, and lifts a suspension. Needs `admin` on the dataset.")
+            .accepted("The rebuild's task.", "ViewTask")
+            .errors(&[404]);
+
+        GET "/{ds}/live" => "liveQuery", "Live query"
+            .doc("A SELECT, ASK or CONSTRUCT query that a view could be, as server-sent events: `snapshot` pages of the result, then a `diff` after each commit that changes it, `reset` when the server evaluated the query again, and `error` when the stream ends. Each event's id is a commit.")
+            .see("live-queries")
+            .q_str("query", "The query.")
+            .q_str("after", "Resume after this commit (`commit:N`): the first event is the change since it, or a `reset`.")
+            .query("coalesceMs", int0().default_val(0), "Merge the diffs of commits that arrive within this many milliseconds.")
+            .hdr_str("Last-Event-ID", "Resume after this commit.")
+            .resp("200", "The events.", Some(media_content([("text/event-stream", string())])))
+            .errors(&[400, 403, 429]);
+    }}
+
+    for (m, id, summary) in [
+        (GET, "runStoredQuery", "Run a stored query"),
+        (
+            POST,
+            "runStoredQueryPost",
+            "Run a stored query or update (POST)",
+        ),
+    ] {
+        let mut o = op(m.clone(), "/{ds}/queries/{name}", id, "SPARQL", summary)
+            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.")
+            .see("stored-queries")
+            .params(&["format", "reasoning", "nocache", "at", "send", "execution"])
+            .q_int("version", "Run an older version.")
+            .hdr_str("Sparkles-Query-Owner", "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.");
+        let ver_hdr = hdr("The version run.", int());
+        if m == POST {
+            o = write_params(o)
+                .params(&["memoryMb", "maxRows", "maxRowsProduced", "aggregateErrors"])
+                .query(
+                    "using-graph-uri",
+                    strings(),
+                    "A stored update: `USING` graphs.",
+                )
+                .query(
+                    "using-named-graph-uri",
+                    strings(),
+                    "A stored update: `USING NAMED` graphs.",
+                )
+                .q_int(
+                    "ifHead",
+                    "A stored update: write only while this commit is the head.",
+                )
+                .q_str("message", "A stored update: the commit message.")
+                .body(
+                    false,
+                    "Parameter values.",
+                    media_content([
+                        ("application/json", any_obj().open_obj()),
+                        ("application/x-www-form-urlencoded", any_obj().open_obj()),
+                    ]),
+                );
+            let mut content = query_results();
+            if let Some(cm) = content.as_object_mut() {
+                cm.insert("application/json".into(), props! { "schema": any_of([sref("UpdateResult"), sref("Receipt"), sref("DryRunReport")]) });
+                cm.insert(
+                    "application/x-sparkles+json".into(),
+                    props! { "schema": any_of([sref("SparklesResult"), sref("UpdateResult")]) },
+                );
+                cm.insert("application/rdf-patch".into(), text());
+            }
+            let headers = commit_headers().extra("Sparkles-Query-Version", ver_hdr);
+            o = o
+                .resp_h("200", "A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked.", Some(content), headers)
+                .errors(&[400, 403, 404, 405, 408, 409, 412, 413, 415, 422, 503, 507]);
+        } else {
+            o = o
+                .param("timeout")
+                .resp_h(
+                    "200",
+                    "The results.",
+                    Some(query_results()),
+                    headers! { "Sparkles-Query-Version": ver_hdr },
+                )
+                .errors(&[400, 403, 404, 405, 408, 412, 422, 507]);
+        }
+        p.add(o);
+    }
+}
+
+pub(super) fn mappings(p: &mut Paths) {
+    let text_kinds = || {
+        media_content([
+            ("text/turtle", string()),
+            ("application/yaml", string()),
+            ("application/csvm+json", string()),
+            ("application/sparql-query", string()),
+        ])
+    };
+    routes! { p, tag = "Stored mappings", see = "stored-mappings" => {
+        GET "/$/mappings/{ds}" => "listStoredMappings", "List stored mappings"
+            .ok("The mappings without their text.", "StoredMappingList");
+
+        GET "/$/mappings/{ds}/{name}" => "getStoredMapping", "Get a stored mapping"
+            .doc("The mapping with its text and metadata, or the text alone when `Accept` names the kind's media type.")
+            .q_int("version", "An older version, while it is kept.")
+            .resp_h("200", "The mapping.", Some(text_kinds().extra("application/json", props! { "schema": sref("StoredMapping") })), headers! { "ETag" => "`\"v<N>\"`" })
+            .errors(&[404]);
+
+        PUT "/$/mappings/{ds}/{name}" => "putStoredMapping", "Store a mapping"
+            .doc("Stores the mapping text as the next version, after parsing and checking it. `Content-Type` names the kind: `text/turtle` for R2RML and RML, `application/yaml` for YARRRML, `application/csvm+json` for CSVW metadata and `application/sparql-query` for a CONSTRUCT template. A connection the server does not declare is a warning. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the mapping does not exist.")
+            .params(&["ifMatch", "ifNoneMatch", "commitMessage"])
+            .q_enum("kind", &["rml", "yarrrml", "csvw", "template"], "The kind, instead of the media type.")
+            .q_str("description", "A description of at most 1024 bytes.")
+            .body(true, "The mapping text.", text_kinds())
+            .ok("Stored as a new version, or unchanged (`changed: false`).", "StoredMapping")
+            .created("Created.", "StoredMapping")
+            .errors(&[400, 409, 412, 415]);
+
+        DELETE "/$/mappings/{ds}/{name}" => "deleteStoredMapping", "Delete a stored mapping"
+            .param("ifMatch")
+            .no_content("Deleted with its versions.")
+            .errors(&[404, 412]);
+
+        GET "/$/mappings/{ds}/{name}/versions" => "listStoredMappingVersions", "List the versions of a stored mapping"
+            .ok("The kept versions, newest first.", "StoredMappingVersions")
+            .errors(&[404]);
+
+        POST "/{ds}/mappings/{name}/run" => "runStoredMapping", "Run a stored mapping"
+            .doc("Runs the mapping over the file parts its sources name and the server's connections, and commits once. `mode=replace` replaces the constant graphs the mapping writes in that commit, and is `400` with code `mapping-graphs-unknown` for a template graph map. The commit message defaults to `mapping NAME (version V)`, and the mapping records the run.")
+            .q_enum("mode", &["add", "replace"], "Add the triples (the default), or replace the graphs the mapping writes.")
+            .q_int("version", "Run an older version.")
+            .q_str("graph", "Write every triple into this graph. A mapping whose graph maps name another graph is `400` with code `mapping-graph-conflict`.")
+            .q_str("base", "The base IRI of generated relative IRIs.")
+            .q_bool("lookup", "A CONSTRUCT template: read the dataset's head while mapping.")
+            .q_enum("csvwMode", &["minimal", "standard"], "A CSVW mapping: standard mode.")
+            .q_enum("csvwCheck", &["keys", "none"], "A CSVW mapping: check primary and foreign keys.")
+            .param("ifMatch")
+            .body(false, "The files the mapping reads, each a part whose file name is the one the mapping names.", media_content([(
+                "multipart/form-data",
+                open_schema! { "file": array(string().extra("contentMediaType", "application/octet-stream")) },
+            )]))
+            .pipe(write_params)
+            .ok("The run's counts, with the commit receipt when asked for.", "MappingRun")
+            .pipe(write_errors)
+            .errors(&[404]);
+    }}
+}
+
+fn graphql_response() -> J {
+    let schema = obj_schema! {
+        "data": nullable("object"),
+        "errors": array(any_obj()),
+        "extensions": any_obj(),
+    }
+    .desc("A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.");
+    media_content([
+        ("application/graphql-response+json", schema.clone()),
+        ("application/json", schema),
+    ])
+}
+
+pub(super) fn graphql(p: &mut Paths) {
+    let config = || {
+        json_media(any_obj().open_obj().desc(
+            "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
+        ))
+    };
+    for (m, id, summary) in [
+        (GET, "graphqlGet", "Run a GraphQL query"),
+        (POST, "graphqlPost", "Run a GraphQL query (POST)"),
+    ] {
+        let mut o = op(m.clone(), "/{ds}/graphql", id, "GraphQL", summary)
+            .doc("Runs a GraphQL document against the dataset's installed schema, as the GraphQL over HTTP draft defines it. `GET` takes `query`, `operationName` and `variables` (JSON) in the query string and runs queries only. The parameters `at`, `timeout`, `reasoning`, `nocache`, `explain` and the budget overrides of `/{ds}/sparql` apply. The response is `application/graphql-response+json` when the client accepts it, else `application/json`; a document that does not validate answers `422` under the first and `200` under the second.")
+            .see("graphql")
+            .params(&["timeout", "reasoning", "nocache", "at"])
+            .q_bool("explain", "Add each fetch group's SPARQL, rows and time to `extensions.sparkles.plan`.");
+        if m == GET {
+            o = o
+                .q_str("query", "The GraphQL document.")
+                .q_str("operationName", "The operation to run.")
+                .q_str("variables", "The variables as a JSON object.");
+        } else {
+            o = o.body(
+                true,
+                "A GraphQL request: `query`, `operationName` and `variables` as JSON, or the document alone as `application/graphql`.",
+                media_content([
+                    ("application/json", obj_schema! {
+                        *"query": string(),
+                        "operationName": nullable("string"),
+                        "variables": nullable("object"),
+                        "extensions": nullable("object"),
+                    }),
+                    ("application/graphql", text()),
+                ]),
+            );
+        }
+        let o = o
+            .resp_h("200", "The response, with or without execution errors.", Some(graphql_response()), commit_headers())
+            .resp("400", "A malformed request, or a document that does not parse.", Some(graphql_response()))
+            .resp("404", "No such dataset, or no schema installed.", Some(graphql_response()))
+            .resp("422", "A document that does not validate, or over a limit (`application/graphql-response+json`).", Some(graphql_response()))
+            .errors(&[405, 408, 503, 507]);
+        p.add(if m == POST { o.errors(&[415]) } else { o });
+    }
+
+    routes! { p, tag = "GraphQL", see = "graphql" => {
+        GET "/{ds}/graphql/schema" => "graphqlApiSchema", "Get the API schema"
+            .doc("The schema clients see, as SDL, without the mapping directives.")
+            .resp("200", "The API schema.", Some(media_content([("text/plain", string())])))
+            .errors(&[404]);
+
+        GET "/$/graphql/{ds}" => "getGraphqlConfig", "Get the GraphQL configuration"
+            .q_int("version", "An older version, while it is kept.")
+            .resp_h("200", "The configuration with its version.", Some(config()), headers! { "ETag" => "`\"v<N>\"`" })
+            .errors(&[404]);
+
+        PUT "/$/graphql/{ds}" => "putGraphqlConfig", "Install a GraphQL schema"
+            .doc("Checks the mapping schema and installs it as the next version. The body is the configuration as JSON, with an optional `message`, or the SDL alone as `application/graphql`, which keeps the other fields. The answer has `changed` and `warnings`, such as a non-null field no write-time guard backs. `If-Match: \"v<N>\"` installs only over version N, and `If-None-Match: *` only when none is installed.")
+            .params(&["ifMatch", "ifNoneMatch", "commitMessage"])
+            .body(true, "", media_content([
+                ("application/json", any_obj().open_obj().extra("required", J::Array(vec!["sdl".into()]))),
+                ("application/graphql", text()),
+            ]))
+            .resp("200", "Installed as a new version, or unchanged (`changed: false`).", Some(config()))
+            .resp("201", "Installed.", Some(config()))
+            .errors(&[400, 409, 412]);
+
+        DELETE "/$/graphql/{ds}" => "deleteGraphqlConfig", "Remove the GraphQL configuration"
+            .param("ifMatch")
+            .no_content("Removed with its versions.")
+            .errors(&[404, 412]);
+
+        GET "/$/graphql/{ds}/versions" => "listGraphqlVersions", "List the versions of the GraphQL configuration"
+            .ok_inline("The kept versions, newest first.", any_obj().open_obj());
+
+        GET "/$/graphql/{ds}/draft" => "draftGraphqlSchema", "Draft a mapping schema"
+            .doc("Drafts a mapping schema for review, from SHACL shapes (`source=shapes`: the write-time guard's, or the graph `shapesGraph`) or from the data (`source=observed`, with the selection of `/$/schema/{ds}/shapes`). Nothing is installed.")
+            .q_enum("source", &["shapes", "observed"], "Shapes when there is a shapes graph or a SHACL guard, else observed.")
+            .q_str("shapesGraph", "A named graph of SHACL shapes.")
+            .query("support", num(), "Observed: the share of instances a constraint must hold for (default 1).")
+            .q_str("graph", "Observed: `default`, `union` or a graph IRI.")
+            .q_str("class", "Observed: only these classes (repeatable).")
+            .q_int("minInstances", "Observed: skip classes with fewer instances.")
+            .q_enum("format", &["sdl", "json"], "`json` for the decisions behind the draft.")
+            .param("timeout")
+            .resp("200", "The draft.", Some(media_content([
+                ("text/plain", string()),
+                ("application/json", any_obj().open_obj()),
+            ])))
+            .errors(&[400]);
+    }}
+}

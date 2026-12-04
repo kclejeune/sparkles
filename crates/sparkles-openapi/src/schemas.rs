@@ -5,17 +5,18 @@
 //! `docs/API.md` calls free-form, such as SHACL results and GeoJSON geometries, stay
 //! open objects inside the typed ones.
 
-use self::kit::{boolean, int, string, strings};
-use super::{api_doc, sref};
-use serde_json::{Map, Value as J, json};
+use super::sref;
+use crate::builders::*;
+use serde_json::json;
 
 mod admin;
 mod assist;
 mod catalog;
 mod changes;
+mod evidence;
 mod features;
 mod governance;
-mod kit;
+mod jobs;
 mod model_settings;
 mod notification_settings;
 mod ontology;
@@ -24,47 +25,13 @@ mod replication;
 mod server;
 mod watches;
 
-/// An object with these members, of which `required` must be present.
-fn obj(required: &[&str], props: J) -> J {
-    let mut o = json!({ "type": "object", "properties": props });
-    if !required.is_empty() {
-        o["required"] = json!(required);
-    }
-    o
-}
-
-fn array(items: J) -> J {
-    json!({ "type": "array", "items": items })
-}
-
-fn nullable(t: &str) -> J {
-    json!({ "type": [t, "null"] })
-}
-
-fn string_enum(values: &[&str]) -> J {
-    json!({ "type": "string", "enum": values })
-}
-
-fn with_desc(mut v: J, d: &str) -> J {
-    v["description"] = d.into();
-    v
-}
-
 fn counts() -> J {
-    obj(
-        &["entries", "bytes", "hits", "misses"],
-        json!({
-            "entries": { "type": "integer" },
-            "bytes": { "type": "integer" },
-            "hits": { "type": "integer" },
-            "misses": { "type": "integer" },
-        }),
-    )
+    obj_schema! { *"entries": int(), *"bytes": int(), *"hits": int(), *"misses": int() }
 }
 
 pub(super) fn evidence_schemas() -> Map<String, J> {
     let mut schemas = Map::new();
-    assist::evidence(&mut |name, value| {
+    evidence::put_all(&mut |name, value| {
         schemas.insert(name.to_string(), value);
     });
     schemas
@@ -80,1497 +47,868 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
     };
 
     // ------------------------------------------------------------------ errors --
-    let error_properties = json!({
-        "error": { "type": "string", "description": "What went wrong, for people." },
-        "detail": { "type": "string", "description": "The whole message when `error` was cut." },
-        "line": { "type": "integer", "description": "1-based line of a syntax error." },
-        "column": { "type": "integer", "description": "1-based column of a syntax error, in characters." },
-        "code": { "type": "string", "description": "A machine-readable reason, such as `precondition-failed`, `history-gone`, `dataset-restoring` or a backup error code." },
-        "commit": { "type": "integer", "minimum": 0, "description": "The resolved commit for a history-gone error. Omitted when pruned time metadata leaves the sequence unknown." },
-        "at": { "type": "string", "description": "The canonical original selector when a history-gone error cannot resolve its commit." },
-        "requestId": { "type": "string", "description": "The response's `X-Request-Id`." },
-    });
-    put(
-        "Error",
-        with_desc(
-            json!({
-                "type": "object",
-                "required": ["error"],
-                "properties": {
-                    "error": { "type": "string", "description": "What went wrong, for people." },
-                    "detail": { "type": "string", "description": "The whole message when `error` was cut." },
-                    "line": { "type": "integer", "description": "1-based line of a syntax error." },
-                    "column": { "type": "integer", "description": "1-based column of a syntax error, in characters." },
-                    "code": { "type": "string", "description": "A machine-readable reason, such as `precondition-failed`, `history-gone`, `dataset-restoring` or a backup error code." },
-                    "commit": { "type": "integer", "minimum": 0, "description": "The resolved commit for a history-gone error. Omitted when pruned time metadata leaves the sequence unknown." },
-                    "at": { "type": "string", "description": "The canonical original selector when a history-gone error cannot resolve its commit." },
-                    "requestId": { "type": "string", "description": "The response's `X-Request-Id`." },
-                },
-                "additionalProperties": true,
-            }),
-            "The body of every non-2xx response. Some errors add members of their own.",
-        ),
-    );
+    let error_properties = props! {
+        "error": string() => "What went wrong, for people.",
+        "detail": string() => "The whole message when `error` was cut.",
+        "line": int() => "1-based line of a syntax error.",
+        "column": int() => "1-based column of a syntax error, in characters.",
+        "code": string() => "A machine-readable reason, such as `precondition-failed`, `history-gone`, `dataset-restoring` or a backup error code.",
+        "commit": int0() => "The resolved commit for a history-gone error. Omitted when pruned time metadata leaves the sequence unknown.",
+        "at": string() => "The canonical original selector when a history-gone error cannot resolve its commit.",
+        "requestId": string() => "The response's `X-Request-Id`.",
+    };
+    put_open! { put, "Error", "The body of every non-2xx response. Some errors add members of their own." => {
+        req: ["error"],
+        ..error_properties.clone(),
+    }};
     put(
         "BudgetError",
-        json!({
-            "allOf": [
-                sref("Error"),
-                obj(&["budget"], json!({
-                    "budget": string_enum(&["memory", "result-bytes", "outbound-bytes", "validation-work", "rows", "rows-produced", "dataset-bytes", "server-memory", "spill"]),
-                    "limit": { "type": "integer", "description": "Bytes, or rows for `rows` and `rows-produced`." },
-                    "requested": { "type": "integer" },
-                })),
-            ],
-            "description": "A `507` for a request over one of its budgets. The `server-memory` budget is a `503` with `Retry-After` when the server's query memory pool is in use and a retry can succeed, and a `507` without it when the request needs more than the whole pool. The `spill` budget is the disk a query's spill files may reserve.",
-            "externalDocs": { "url": api_doc("budgets") },
-        }),
+        all_of([
+            sref("Error"),
+            obj_schema! {
+                *"budget": string_enum(&["memory", "result-bytes", "outbound-bytes", "validation-work", "rows", "rows-produced", "dataset-bytes", "server-memory", "spill"]),
+                "limit": int() => "Bytes, or rows for `rows` and `rows-produced`.",
+                "requested": int(),
+            },
+        ])
+        .doc("A `507` for a request over one of its budgets. The `server-memory` budget is a `503` with `Retry-After` when the server's query memory pool is in use and a retry can succeed, and a `507` without it when the request needs more than the whole pool. The `spill` budget is the disk a query's spill files may reserve.", "budgets"),
     );
 
     // ------------------------------------------------------------------ server --
-    put(
-        "Limits",
-        with_desc(
-            obj(
-                &[],
-                json!({
-                    "timeoutSeconds": { "type": "number" },
-                    "updateTimeoutSeconds": { "type": "number" },
-                    "maxTimeoutSeconds": { "type": "number" },
-                    "queryMemoryBytes": { "type": "integer" },
-                    "maxResultBytes": { "type": "integer" },
-                    "maxExportBytes": { "type": "integer" },
-                    "maxRows": { "type": "integer" },
-                    "maxRowsProduced": { "type": "integer" },
-                    "maxDatasetBytes": { "type": "integer" },
-                    "maxQueryBodyBytes": { "type": "integer" },
-                    "maxUpdateBodyBytes": { "type": "integer" },
-                    "maxAdminBodyBytes": { "type": "integer" },
-                    "maxUploadBytes": { "type": "integer" },
-                }),
-            ),
-            "The server's per-request budgets. 0 means unlimited.",
-        ),
-    );
-    put(
-        "ServerInfo",
-        obj(
-            &["startedAt", "uptimeSeconds", "readOnly", "datasets", "auth"],
-            json!({
-                "version": { "type": "string", "description": "Left out for anonymous callers when auth is on." },
-                "startedAt": { "type": "string", "format": "date-time" },
-                "uptimeSeconds": { "type": "number" },
-                "readOnly": { "type": "boolean" },
-                "datasets": array(sref("DatasetInfo")),
-                "limits": sref("Limits"),
-                "auth": obj(&["enabled"], json!({ "enabled": { "type": "boolean" } })),
-                "capabilities": {
-                    "type": "object",
-                    "description": "Typed operations a client discovers before it uses them. A client of claims proposals must not fall back to an asserting endpoint when `claims` is absent.",
-                    "properties": {
-                        "claims": obj(&["profiles", "propose", "resolve"], json!({
-                            "profiles": with_desc(array(json!({ "type": "integer" })), "The evidence profile versions whose typed operations this build serves."),
-                            "propose": with_desc(json!({ "type": "string" }), "The route template of authenticated claim proposals."),
-                            "resolve": with_desc(json!({ "type": "string" }), "The route template of evidence resolution."),
-                        })),
-                    },
-                },
-                "startDateTime": { "type": "string", "description": "Fuseki's name for `startedAt`." },
-                "uptime": { "type": "number", "description": "Fuseki's uptime in seconds." },
-                "formats": {
-                    "type": "object",
-                    "description": "The on-disk file kinds and settings files, with the version this build writes and the versions it reads (`sparkles migrate --check` prints the same registry). Left out for anonymous callers when auth is on.",
-                    "properties": {
-                        "sparkles": { "type": "string" },
-                        "kinds": array(obj(&["id", "files", "marker", "class", "writes", "reads"], json!({
-                            "id": { "type": "string" },
-                            "files": { "type": "string" },
-                            "marker": { "type": "string" },
-                            "class": string_enum(&["primary", "derived", "config", "archive"]),
-                            "writes": { "type": "integer" },
-                            "reads": array(json!({ "type": "integer" })),
-                        }))),
-                        "settings": array(obj(&["name", "scope", "member", "writes"], json!({
-                            "name": { "type": "string" },
-                            "scope": string_enum(&["dataset", "server"]),
-                            "member": { "type": "string" },
-                            "writes": { "type": "integer" },
-                        }))),
-                        "unmarkedSettings": array(obj(&["name", "reason"], json!({
-                            "name": { "type": "string" },
-                            "reason": { "type": "string" },
-                        }))),
-                    },
-                },
-                "refusedDatasets": array(obj(&["name", "reason"], json!({
-                    "name": { "type": "string" },
-                    "reason": { "type": "string", "description": "Why the dataset is registered but not served, such as an index format this release does not read or files that do not open. The member lists the refused datasets the caller may read, and all of them for a server administrator, who alone gets the full message, which names paths." },
-                    "kind": string_enum(&["unsupported-format", "missing", "corrupt", "io", "locked", "invalid", "recovery", "error"]),
-                }))),
-                "openingDatasets": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "The datasets the caller may read that startup has not opened yet.",
-                },
+    put_obj! { put, "Limits", "The server's per-request budgets. 0 means unlimited." => {
+        "timeoutSeconds": num(),
+        "updateTimeoutSeconds": num(),
+        "maxTimeoutSeconds": num(),
+        "queryMemoryBytes": int(),
+        "maxResultBytes": int(),
+        "maxExportBytes": int(),
+        "maxRows": int(),
+        "maxRowsProduced": int(),
+        "maxDatasetBytes": int(),
+        "maxQueryBodyBytes": int(),
+        "maxUpdateBodyBytes": int(),
+        "maxAdminBodyBytes": int(),
+        "maxUploadBytes": int(),
+    }};
+    let refused_kinds = &[
+        "unsupported-format",
+        "missing",
+        "corrupt",
+        "io",
+        "locked",
+        "invalid",
+        "recovery",
+        "error",
+    ];
+    put_obj! { put, "ServerInfo" => {
+        "version": string() => "Left out for anonymous callers when auth is on.",
+        *"startedAt": date_time(),
+        *"uptimeSeconds": num(),
+        *"readOnly": boolean(),
+        *"datasets": sref_array("DatasetInfo"),
+        "limits": sref("Limits"),
+        *"auth": obj_schema! { *"enabled": boolean() },
+        "capabilities": obj_schema! {
+            "claims": obj_schema! {
+                *"profiles": array(int()) => "The evidence profile versions whose typed operations this build serves.",
+                *"propose": string() => "The route template of authenticated claim proposals.",
+                *"resolve": string() => "The route template of evidence resolution.",
+            },
+        } => "Typed operations a client discovers before it uses them. A client of claims proposals must not fall back to an asserting endpoint when `claims` is absent.",
+        "startDateTime": string() => "Fuseki's name for `startedAt`.",
+        "uptime": num() => "Fuseki's uptime in seconds.",
+        "formats": obj_schema! {
+            "sparkles": string(),
+            "kinds": array(obj_schema! {
+                *"id": string(),
+                *"files": string(),
+                *"marker": string(),
+                *"class": string_enum(&["primary", "derived", "config", "archive"]),
+                *"writes": int(),
+                *"reads": array(int()),
             }),
-        ),
-    );
-    put(
-        "ReadyInfo",
-        obj(
-            &["status", "ready", "uptimeSeconds", "datasets"],
-            json!({
-                "status": string_enum(&["starting", "ready", "draining", "degraded"]),
-                "ready": { "type": "boolean" },
-                "uptimeSeconds": { "type": "number" },
-                "datasets": array(obj(&["name", "type", "state", "ready"], json!({
-                    "name": { "type": "string" },
-                    "type": string_enum(&["persistent", "mem"]),
-                    "state": { "type": "string", "description": "`open`, `opening` while startup opens it, or `failed` when it did not open." },
-                    "ready": { "type": "boolean" },
-                    "error": { "type": "string", "description": "Why a failed dataset did not open. Only a server administrator reads the whole message, which names paths." },
-                    "errorKind": string_enum(&["unsupported-format", "missing", "corrupt", "io", "locked", "invalid", "recovery", "error"]),
-                    "generation": { "type": "string" },
-                    "walBytes": { "type": "integer" },
-                    "deltaQuads": { "type": "integer" },
-                }))),
+            "settings": array(obj_schema! {
+                *"name": string(),
+                *"scope": string_enum(&["dataset", "server"]),
+                *"member": string(),
+                *"writes": int(),
             }),
-        ),
-    );
-    put(
-        "Whoami",
-        obj(
-            &["authEnabled", "principal", "server", "datasets"],
-            json!({
-                "authEnabled": { "type": "boolean" },
-                "principal": obj(&["kind"], json!({
-                    "kind": string_enum(&["local", "anonymous", "user", "token", "oidc", "proxy"]),
-                    "name": { "type": "string" },
-                    "displayName": { "type": "string" },
-                    "groups": array(json!({ "type": "string" })),
-                    "owner": { "type": "string", "description": "Tokens: the owner, such as `oidc:alice@example.org`." },
-                })),
-                "method": string_enum(&["none", "basic", "bearer", "session", "proxy"]),
-                "expires": { "type": "string", "format": "date-time" },
-                "csrfToken": { "type": "string", "description": "Session and proxy principals send it as `X-Sparkles-CSRF` on unsafe requests." },
-                "tokenId": { "type": "string" },
-                "server": array(string_enum(&["metrics", "federate", "server-admin"])),
-                "datasets": {
-                    "type": "object",
-                    "additionalProperties": sref("Level"),
-                    "description": "The caller's level on each existing dataset it may use.",
-                },
-                "restricted": {
-                    "type": "object",
-                    "additionalProperties": obj(&["graphs"], json!({
-                        "graphs": { "type": "boolean" },
-                        "endpoints": array(json!({ "type": "string" })),
-                    })),
-                },
-                "canMintTokens": { "type": "boolean" },
-                "logout": { "type": "boolean" },
-                "tokensPolicy": obj(&[], json!({
-                    "defaultTtlSeconds": { "type": "integer" },
-                    "maxTtlSeconds": { "type": "integer" },
-                })),
-            }),
-        ),
-    );
+            "unmarkedSettings": array(obj_schema! { *"name": string(), *"reason": string() }),
+        } => "The on-disk file kinds and settings files, with the version this build writes and the versions it reads (`sparkles migrate --check` prints the same registry). Left out for anonymous callers when auth is on.",
+        "refusedDatasets": array(obj_schema! {
+            *"name": string(),
+            *"reason": string() => "Why the dataset is registered but not served, such as an index format this release does not read or files that do not open. The member lists the refused datasets the caller may read, and all of them for a server administrator, who alone gets the full message, which names paths.",
+            "kind": string_enum(refused_kinds),
+        }),
+        "openingDatasets": strings() => "The datasets the caller may read that startup has not opened yet.",
+    }};
+    put_obj! { put, "ReadyInfo" => {
+        *"status": string_enum(&["starting", "ready", "draining", "degraded"]),
+        *"ready": boolean(),
+        *"uptimeSeconds": num(),
+        *"datasets": array(obj_schema! {
+            *"name": string(),
+            *"type": string_enum(&["persistent", "mem"]),
+            *"state": string() => "`open`, `opening` while startup opens it, or `failed` when it did not open.",
+            *"ready": boolean(),
+            "error": string() => "Why a failed dataset did not open. Only a server administrator reads the whole message, which names paths.",
+            "errorKind": string_enum(refused_kinds),
+            "generation": string(),
+            "walBytes": int(),
+            "deltaQuads": int(),
+        }),
+    }};
+    put_obj! { put, "Whoami" => {
+        *"authEnabled": boolean(),
+        *"principal": obj_schema! {
+            *"kind": string_enum(&["local", "anonymous", "user", "token", "oidc", "proxy"]),
+            "name": string(),
+            "displayName": string(),
+            "groups": strings(),
+            "owner": string() => "Tokens: the owner, such as `oidc:alice@example.org`.",
+        },
+        "method": string_enum(&["none", "basic", "bearer", "session", "proxy"]),
+        "expires": date_time(),
+        "csrfToken": string() => "Session and proxy principals send it as `X-Sparkles-CSRF` on unsafe requests.",
+        "tokenId": string(),
+        *"server": array(string_enum(&["metrics", "federate", "server-admin"])),
+        *"datasets": map_of(sref("Level")) => "The caller's level on each existing dataset it may use.",
+        "restricted": map_of(obj_schema! { *"graphs": boolean(), "endpoints": strings() }),
+        "canMintTokens": boolean(),
+        "logout": boolean(),
+        "tokensPolicy": obj_schema! { "defaultTtlSeconds": int(), "maxTtlSeconds": int() },
+    }};
     put("Level", string_enum(&["read", "write", "admin"]));
 
     // ---------------------------------------------------------------- datasets --
-    put(
-        "DatasetInfo",
-        json!({
-            "type": "object",
-            "required": ["name", "type", "endpoints", "quads"],
-            "additionalProperties": true,
-            "properties": {
-                "name": { "type": "string" },
-                "type": string_enum(&["persistent", "mem"]),
-                "id": { "type": "string", "format": "uuid", "description": "The dataset id." },
-                "head": { "type": "integer", "description": "The head commit." },
-                "modified": { "type": "string", "format": "date-time", "description": "The head commit's time." },
-                "endpoints": obj(&["query", "update", "gsp", "upload"], json!({
-                    "query": { "type": "string" },
-                    "update": { "type": "string" },
-                    "gsp": { "type": "string" },
-                    "upload": { "type": "string" },
-                    "shacl": { "type": "string" },
-                    "shex": { "type": "string" },
-                })),
-                "quads": { "type": "integer", "description": "Approximate total, base plus delta." },
-                "reasoning": {
-                    "oneOf": [{ "type": "null" }, obj(&["profile", "inferred", "at"], json!({
-                        "profile": { "type": "string" },
-                        "inferred": { "type": "integer" },
-                        "at": { "type": "string", "format": "date-time" },
-                        "commit": nullable("integer"),
-                        "stale": nullable("boolean"),
-                        "commitsSince": nullable("integer"),
-                    }))],
-                },
-                "forkedFrom": obj(&["id", "seq"], json!({ "id": { "type": "string" }, "seq": { "type": "integer" } })),
-                "origin": { "type": "object", "description": "Clones: the clone's `origin.json`." },
-                "restoredFrom": { "type": "object", "description": "Restored from a backup repository." },
-                "access": sref("Level"),
-                "text": { "oneOf": [{ "type": "null" }, obj(&["state", "docs"], json!({ "state": { "type": "string" }, "docs": { "type": "integer" } }))] },
-                "geo": { "oneOf": [{ "type": "null" }, obj(&["state", "rows"], json!({ "state": { "type": "string" }, "rows": { "type": "integer" } }))] },
-                "declared": { "type": "boolean", "description": "Whether the server's command line declares the dataset (`--loc` or `--mem`). The API does not delete it." },
-                "ds.name": { "type": "string", "description": "Fuseki's dataset path, such as `/ds`." },
-                "ds.state": { "type": "boolean", "description": "Fuseki's state; false while offline." },
-                "ds.services": array(json!({ "type": "object" })),
-            },
+    put_open! { put, "DatasetInfo" => {
+        *"name": string(),
+        *"type": string_enum(&["persistent", "mem"]),
+        "id": uuid() => "The dataset id.",
+        "head": int() => "The head commit.",
+        "modified": date_time() => "The head commit's time.",
+        *"endpoints": obj_schema! {
+            *"query": string(),
+            *"update": string(),
+            *"gsp": string(),
+            *"upload": string(),
+            "shacl": string(),
+            "shex": string(),
+        },
+        *"quads": int() => "Approximate total, base plus delta.",
+        "reasoning": null_or(obj_schema! {
+            *"profile": string(),
+            *"inferred": int(),
+            *"at": date_time(),
+            "commit": nullable("integer"),
+            "stale": nullable("boolean"),
+            "commitsSince": nullable("integer"),
         }),
-    );
-    put(
-        "DatasetList",
-        obj(
-            &["datasets"],
-            json!({ "datasets": array(sref("DatasetInfo")) }),
-        ),
-    );
-    put(
-        "CreateDataset",
-        obj(
-            &["dbName"],
-            json!({
-                "dbName": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+$" },
-                "dbType": { "type": "string", "enum": ["persistent", "mem", "tdb2", "tdb"], "default": "persistent" },
-                "geo": { "description": "`true` for a spatial index with the defaults, or a `GeoConfig`.", "oneOf": [{ "type": "boolean" }, { "type": "object" }] },
-                "text": { "description": "`true` for full-text search with the defaults, or a `TextConfig`.", "oneOf": [{ "type": "boolean" }, { "type": "object" }] },
-            }),
-        ),
-    );
-    put(
-        "CloneRequest",
-        obj(
-            &["name"],
-            json!({
-                "name": { "type": "string" },
-                "inferences": { "type": "string", "enum": ["copy", "drop"], "default": "copy" },
-                "at": { "type": "string", "description": "A point-in-time selector." },
-            }),
-        ),
-    );
-    put(
-        "Task",
-        obj(
-            &["id", "kind", "dataset", "state", "startedAt", "cancellable"],
-            json!({
-                "id": { "type": "string" },
-                "kind": { "type": "string", "examples": ["compact", "backup", "reason", "load", "clone", "text-rebuild", "geo-index", "backup-create", "backup-restore", "backup-verify", "backup-gc", "backup-policy", "graphrag"] },
-                "dataset": { "type": "string", "description": "Empty for a server-wide task." },
-                "target": { "type": "string" },
-                "state": string_enum(&["queued", "running", "done", "failed", "cancelled"]),
-                "startedAt": { "type": "string", "format": "date-time" },
-                "finishedAt": { "type": "string", "format": "date-time" },
-                "progress": { "type": "number", "minimum": 0, "maximum": 1 },
-                "message": { "type": "string" },
-                "cancellable": { "type": "boolean" },
-                "detail": { "type": "object", "description": "A typed result, for task kinds that have one." },
-                "taskId": { "type": "string" },
-                "task": { "type": "string" },
-                "started": { "type": "string" },
-                "finished": { "type": "string" },
-                "success": { "type": "boolean" },
-            }),
-        ),
-    );
-    put(
-        "DatasetQuota",
-        obj(
-            &[
-                "dataset",
-                "maxBytes",
-                "source",
-                "defaultMaxBytes",
-                "usedBytes",
-            ],
-            json!({
-                "dataset": { "type": "string" },
-                "maxBytes": nullable("integer"),
-                "source": string_enum(&["dataset", "default"]),
-                "defaultMaxBytes": nullable("integer"),
-                "usedBytes": { "type": "integer" },
-            }),
-        ),
-    );
-    put(
-        "QuotaRequest",
-        json!({
-            "type": "object",
-            "description": "One of the two members; 0 means unlimited.",
-            "properties": { "maxBytes": { "type": "integer" }, "maxMb": { "type": "integer" } },
-        }),
-    );
+        "forkedFrom": obj_schema! { *"id": string(), *"seq": int() },
+        "origin": any_obj() => "Clones: the clone's `origin.json`.",
+        "restoredFrom": any_obj() => "Restored from a backup repository.",
+        "access": sref("Level"),
+        "text": null_or(obj_schema! { *"state": string(), *"docs": int() }),
+        "geo": null_or(obj_schema! { *"state": string(), *"rows": int() }),
+        "declared": boolean() => "Whether the server's command line declares the dataset (`--loc` or `--mem`). The API does not delete it.",
+        "ds.name": string() => "Fuseki's dataset path, such as `/ds`.",
+        "ds.state": boolean() => "Fuseki's state; false while offline.",
+        "ds.services": array(any_obj()),
+    }};
+    put_obj! { put, "DatasetList" => { *"datasets": sref_array("DatasetInfo") }};
+    put_obj! { put, "CreateDataset" => {
+        *"dbName": string().pattern("^[A-Za-z0-9_.-]+$"),
+        "dbType": string_enum(&["persistent", "mem", "tdb2", "tdb"]).default_val("persistent"),
+        "geo": one_of([boolean(), any_obj()]) => "`true` for a spatial index with the defaults, or a `GeoConfig`.",
+        "text": one_of([boolean(), any_obj()]) => "`true` for full-text search with the defaults, or a `TextConfig`.",
+    }};
+    put_obj! { put, "CloneRequest" => {
+        *"name": string(),
+        "inferences": string_enum(&["copy", "drop"]).default_val("copy"),
+        "at": string() => "A point-in-time selector.",
+    }};
+    put_obj! { put, "Task" => {
+        *"id": string(),
+        *"kind": string().examples(json!(["compact", "backup", "reason", "load", "clone", "text-rebuild", "geo-index", "backup-create", "backup-restore", "backup-verify", "backup-gc", "backup-policy", "graphrag"])),
+        *"dataset": string() => "Empty for a server-wide task.",
+        "target": string(),
+        *"state": string_enum(&["queued", "running", "done", "failed", "cancelled"]),
+        *"startedAt": date_time(),
+        "finishedAt": date_time(),
+        "progress": num().min(0).max(1),
+        "message": string(),
+        *"cancellable": boolean(),
+        "detail": any_obj() => "A typed result, for task kinds that have one.",
+        "taskId": string(),
+        "task": string(),
+        "started": string(),
+        "finished": string(),
+        "success": boolean(),
+    }};
+    put_obj! { put, "DatasetQuota" => {
+        *"dataset": string(),
+        *"maxBytes": nullable("integer"),
+        *"source": string_enum(&["dataset", "default"]),
+        *"defaultMaxBytes": nullable("integer"),
+        *"usedBytes": int(),
+    }};
+    put_obj! { put, "QuotaRequest", "One of the two members; 0 means unlimited." => {
+        "maxBytes": int(),
+        "maxMb": int(),
+    }};
     put(
         "DatasetStats",
-        json!({
-            "type": "object",
-            "additionalProperties": true,
-            "required": ["name", "quads"],
-            "properties": {
-                "name": { "type": "string" },
-                "quads": { "type": "integer" },
-                "baseQuads": { "type": "integer" },
-                "deltaInserts": { "type": "integer" },
-                "deltaDeletes": { "type": "integer" },
-                "terms": { "type": "integer" },
-                "graphs": array(obj(&["name", "quads"], json!({ "name": nullable("string"), "quads": { "type": "integer" } }))),
-                "diskBytes": { "type": "integer" },
-                "quota": { "oneOf": [{ "type": "null" }, sref("DatasetQuota")] },
-                "cache": counts(),
-                "compaction": sref("CompactionStatus"),
-                "derivedTableCache": sref("DerivedTableCache"),
-                "groupCommit": { "type": "boolean", "description": "Whether concurrent commits of this dataset share one synchronization. False for an in-memory dataset." },
-            },
-            "externalDocs": { "url": api_doc("datasets-admin") },
-        }),
+        open_schema! {
+            *"name": string(),
+            *"quads": int(),
+            "baseQuads": int(),
+            "deltaInserts": int(),
+            "deltaDeletes": int(),
+            "terms": int(),
+            "graphs": array(obj_schema! { *"name": nullable("string"), *"quads": int() }),
+            "diskBytes": int(),
+            "quota": null_or(sref("DatasetQuota")),
+            "cache": counts(),
+            "compaction": sref("CompactionStatus"),
+            "derivedTableCache": sref("DerivedTableCache"),
+            "groupCommit": boolean() => "Whether concurrent commits of this dataset share one synchronization. False for an in-memory dataset.",
+        }
+        .ext_docs("datasets-admin"),
     );
-    put(
-        "Prefixes",
-        obj(
-            &["prefixes"],
-            json!({ "prefixes": { "type": "object", "additionalProperties": { "type": "string" } } }),
-        ),
-    );
-    put(
-        "PrefixBinding",
-        obj(
-            &["prefix", "uri"],
-            json!({ "prefix": { "type": "string" }, "uri": { "type": "string" } }),
-        ),
-    );
-    put(
-        "CacheCleared",
-        obj(
-            &["cleared", "bytes"],
-            json!({
-                "cleared": { "type": "integer" },
-                "bytes": { "type": "integer" },
-                "serviceCleared": { "type": "integer" },
-                "serviceBytes": { "type": "integer" },
-            }),
-        ),
-    );
-    put(
-        "AggregateErrorsSetting",
-        obj(
-            &["mode"],
-            json!({ "mode": string_enum(&["jena", "sparkles", "spec"]) }),
-        ),
-    );
-    put(
-        "AggregateErrorsStatus",
-        obj(
-            &["mode", "source", "modes"],
-            json!({
-                "mode": string_enum(&["jena", "sparkles", "spec"]),
-                "source": string_enum(&["dataset", "default"]),
-                "modes": array(json!({ "type": "string" })),
-            }),
-        ),
-    );
-    put(
-        "DescribeSetting",
-        obj(
-            &[],
-            json!({
-                "mode": string_enum(&["cbd", "scbd", "outgoing"]),
-                "labels": { "type": "boolean" },
-                "reifiers": { "type": "boolean" },
-                "maxTriples": nullable("integer"),
-                "maxDepth": nullable("integer"),
-            }),
-        ),
-    );
-    put(
-        "DescribeStatus",
-        obj(
-            &[
-                "mode",
-                "labels",
-                "reifiers",
-                "maxTriples",
-                "maxDepth",
-                "source",
-                "modes",
-            ],
-            json!({
-                "mode": string_enum(&["cbd", "scbd", "outgoing"]),
-                "labels": { "type": "boolean" },
-                "reifiers": { "type": "boolean" },
-                "maxTriples": nullable("integer"),
-                "maxDepth": nullable("integer"),
-                "source": string_enum(&["dataset", "default"]),
-                "modes": array(json!({ "type": "string" })),
-            }),
-        ),
-    );
+    put_obj! { put, "Prefixes" => { *"prefixes": map_of(string()) }};
+    put_obj! { put, "PrefixBinding" => { *"prefix": string(), *"uri": string() }};
+    put_obj! { put, "CacheCleared" => {
+        *"cleared": int(),
+        *"bytes": int(),
+        "serviceCleared": int(),
+        "serviceBytes": int(),
+    }};
+    put_obj! { put, "AggregateErrorsSetting" => { *"mode": string_enum(&["jena", "sparkles", "spec"]) }};
+    put_obj! { put, "AggregateErrorsStatus" => {
+        *"mode": string_enum(&["jena", "sparkles", "spec"]),
+        *"source": string_enum(&["dataset", "default"]),
+        *"modes": strings(),
+    }};
+    put_obj! { put, "DescribeSetting" => {
+        "mode": string_enum(&["cbd", "scbd", "outgoing"]),
+        "labels": boolean(),
+        "reifiers": boolean(),
+        "maxTriples": nullable("integer"),
+        "maxDepth": nullable("integer"),
+    }};
+    put_obj! { put, "DescribeStatus" => {
+        *"mode": string_enum(&["cbd", "scbd", "outgoing"]),
+        *"labels": boolean(),
+        *"reifiers": boolean(),
+        *"maxTriples": nullable("integer"),
+        *"maxDepth": nullable("integer"),
+        *"source": string_enum(&["dataset", "default"]),
+        *"modes": strings(),
+    }};
 
     // ------------------------------------------------------------------ schema --
-    put(
-        "Lit",
-        obj(
-            &["value"],
-            json!({ "value": { "type": "string" }, "lang": { "type": "string" } }),
-        ),
-    );
-    put(
-        "ClassEntry",
-        json!({
-            "type": "object",
-            "required": ["iri", "builtin", "observed", "declared"],
-            "additionalProperties": true,
-            "properties": {
-                "iri": { "type": "string" },
-                "builtin": { "type": "boolean" },
-                "observed": obj(&["instances"], json!({ "instances": { "type": "integer" } })),
-                "declared": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "properties": {
-                        "types": array(json!({ "type": "string" })),
-                        "superClasses": array(json!({ "type": "string" })),
-                        "labels": array(sref("Lit")),
-                        "comments": array(sref("Lit")),
-                    },
-                },
-            },
-        }),
-    );
-    put(
-        "PredicateEntry",
-        json!({
-            "type": "object",
-            "required": ["iri", "builtin", "observed", "declared"],
-            "additionalProperties": true,
-            "properties": {
-                "iri": { "type": "string" },
-                "builtin": { "type": "boolean" },
-                "observed": obj(&["triples", "distinctSubjects", "distinctObjects"], json!({
-                    "triples": { "type": "integer" },
-                    "distinctSubjects": { "type": "integer" },
-                    "distinctObjects": { "type": "integer" },
-                    "maxPerSubject": { "type": "integer" },
-                    "subjectsWithMultiple": { "type": "integer" },
-                    "objects": { "type": "object" },
-                })),
-                "declared": { "type": "object" },
-            },
-        }),
-    );
+    put_obj! { put, "Lit" => { *"value": string(), "lang": string() }};
+    put_open! { put, "ClassEntry" => {
+        *"iri": string(),
+        *"builtin": boolean(),
+        *"observed": obj_schema! { *"instances": int() },
+        *"declared": open_schema! {
+            "types": strings(),
+            "superClasses": strings(),
+            "labels": sref_array("Lit"),
+            "comments": sref_array("Lit"),
+        },
+    }};
+    put_open! { put, "PredicateEntry" => {
+        *"iri": string(),
+        *"builtin": boolean(),
+        *"observed": obj_schema! {
+            *"triples": int(),
+            *"distinctSubjects": int(),
+            *"distinctObjects": int(),
+            "maxPerSubject": int(),
+            "subjectsWithMultiple": int(),
+            "objects": any_obj(),
+        },
+        *"declared": any_obj(),
+    }};
     for (page, item) in [
         ("ClassPage", "ClassEntry"),
         ("PredicatePage", "PredicateEntry"),
     ] {
-        put(
-            page,
-            with_desc(
-                obj(
-                    &["items", "total", "next"],
-                    json!({
-                        "items": array(sref(item)),
-                        "total": { "type": "integer" },
-                        "next": { "type": ["string", "null"], "description": "The cursor of the next page, or null on the last page." },
-                    }),
-                ),
-                "One page of a cursor-paginated listing, in IRI order.",
-            ),
-        );
+        put_obj! { put, page, "One page of a cursor-paginated listing, in IRI order." => {
+            *"items": sref_array(item),
+            *"total": int(),
+            *"next": nullable("string") => "The cursor of the next page, or null on the last page.",
+        }};
     }
     put(
         "SchemaSummary",
-        json!({
-            "type": "object",
-            "required": ["schemaFormat", "dataset", "snapshot", "selection", "totals", "classes", "predicates"],
-            "additionalProperties": true,
-            "properties": {
-                "schemaFormat": { "const": 1 },
-                "dataset": { "type": "string" },
-                "snapshot": obj(&["version", "generation", "computedAt"], json!({
-                    "version": { "type": "integer" },
-                    "generation": { "type": "string" },
-                    "computedAt": { "type": "string", "format": "date-time" },
-                })),
-                "selection": { "type": "object" },
-                "totals": { "type": "object" },
-                "ontology": array(json!({ "type": "object" })),
-                "hierarchy": { "type": "object" },
-                "classes": sref("ClassPage"),
-                "predicates": sref("PredicatePage"),
-                "constraints": sref("ConstraintsLayer"),
-            },
-            "externalDocs": { "url": api_doc("schema-discovery") },
-        }),
+        open_schema! {
+            *"schemaFormat": const_val(1),
+            *"dataset": string(),
+            *"snapshot": obj_schema! { *"version": int(), *"generation": string(), *"computedAt": date_time() },
+            *"selection": any_obj(),
+            *"totals": any_obj(),
+            "ontology": array(any_obj()),
+            "hierarchy": any_obj(),
+            *"classes": sref("ClassPage"),
+            *"predicates": sref("PredicatePage"),
+            "constraints": sref("ConstraintsLayer"),
+        }
+        .ext_docs("schema-discovery"),
     );
 
     // ----------------------------------------------------------------- commits --
-    put(
-        "Commit",
-        json!({
-            "type": "object",
-            "required": ["seq", "parent", "ref", "kind", "generation", "bulk"],
-            "additionalProperties": true,
-            "properties": {
-                "seq": { "type": "integer" },
-                "parent": nullable("integer"),
-                "ref": { "type": "string", "examples": ["commit:42"] },
-                "timestamp": { "type": "string", "format": "date-time" },
-                "kind": { "type": "string", "examples": ["create", "baseline", "update", "gsp-put", "gsp-post", "gsp-delete", "upload", "load", "reason", "reason-clear", "transaction", "embed", "patch", "merge", "revert", "cherry-pick", "graphrag", "unknown"] },
-                "inserted": { "type": "integer", "description": "Omitted when the caller's grants cover only part of the dataset." },
-                "deleted": { "type": "integer", "description": "Omitted when the caller's grants cover only part of the dataset." },
-                "quads": { "type": "integer", "description": "The dataset size after the commit; omitted for graph-restricted callers." },
-                "generation": { "type": "string" },
-                "bulk": { "type": "boolean" },
-                "exact": { "type": "boolean", "description": "Omitted with the dataset-wide counts for graph-restricted callers." },
-                "reconstructed": { "const": true, "description": "Read back from the change log." },
-                "unvalidated": { "const": true },
-                "message": { "type": "string" },
-                "digest": { "type": "string" },
-            },
+    put_open! { put, "Commit" => {
+        *"seq": int(),
+        *"parent": nullable("integer"),
+        *"ref": string().examples(json!(["commit:42"])),
+        "timestamp": date_time(),
+        *"kind": string().examples(json!(["create", "baseline", "update", "gsp-put", "gsp-post", "gsp-delete", "upload", "load", "reason", "reason-clear", "transaction", "embed", "patch", "merge", "revert", "cherry-pick", "graphrag", "unknown"])),
+        "inserted": int() => "Omitted when the caller's grants cover only part of the dataset.",
+        "deleted": int() => "Omitted when the caller's grants cover only part of the dataset.",
+        "quads": int() => "The dataset size after the commit; omitted for graph-restricted callers.",
+        *"generation": string(),
+        *"bulk": boolean(),
+        "exact": boolean() => "Omitted with the dataset-wide counts for graph-restricted callers.",
+        "reconstructed": const_val(true) => "Read back from the change log.",
+        "unvalidated": const_val(true),
+        "message": string(),
+        "digest": string(),
+    }};
+    put_obj! { put, "Receipt" => {
+        *"dataset": string(),
+        *"datasetId": string(),
+        *"committed": boolean(),
+        *"commit": sref("Commit"),
+    }};
+    put_open! { put, "CommitList" => {
+        *"dataset": string(),
+        *"datasetId": string(),
+        *"head": int(),
+        *"firstRetained": int(),
+        *"complete": boolean(),
+        "oldestReconstructable": nullable("integer"),
+        *"commits": sref_array("Commit"),
+        *"next": nullable("string") => "The URL of the next page.",
+    }};
+    put_obj! { put, "SparqlDiff" => {
+        *"dataset": string(),
+        *"datasetId": string(),
+        *"from": obj_schema! { "selector": string(), "commit": sref("Commit") },
+        *"to": obj_schema! { "selector": string(), "commit": sref("Commit") },
+        *"vars": strings(),
+        *"fromRows": int() => "Rows at the earlier state.",
+        *"toRows": int() => "Rows at the later state.",
+        *"same": int() => "Rows both states have, counted as a bag.",
+        *"added": int() => "Rows only the later state has.",
+        *"removed": int() => "Rows only the earlier state has.",
+        *"addedRows": array(any_object("The bound variables as SPARQL JSON terms.")),
+        *"removedRows": array(map_of(J::Bool(true))),
+        *"truncated": obj_schema! { "added": boolean(), "removed": boolean() },
+    }};
+    put_obj! { put, "CommitTimeline" => {
+        *"dataset": string(),
+        *"datasetId": string(),
+        *"head": int(),
+        *"firstSeq": int(),
+        *"lastSeq": int(),
+        *"commits": int() => "The commits in range whose metadata is retained.",
+        *"bucketWidth": int() => "The commit numbers each bucket spans.",
+        "oldestReconstructable": nullable("integer"),
+        *"readable": array(obj_schema! { "from": int(), "to": int() }),
+        *"buckets": array(obj_schema! {
+            *"firstSeq": int(),
+            *"lastSeq": int(),
+            *"firstTime": string(),
+            *"lastTime": string(),
+            *"commits": int(),
+            "inserted": int() => "Quads added by the bucket's commits; left out for a caller limited to some graphs.",
+            "deleted": int() => "Quads removed by the bucket's commits; left out for a caller limited to some graphs.",
+            *"kinds": map_of(int()),
+            *"merges": int(),
+            *"snapshots": int(),
         }),
-    );
-    put(
-        "Receipt",
-        obj(
-            &["dataset", "datasetId", "committed", "commit"],
-            json!({
-                "dataset": { "type": "string" },
-                "datasetId": { "type": "string" },
-                "committed": { "type": "boolean" },
-                "commit": sref("Commit"),
-            }),
-        ),
-    );
-    put(
-        "CommitList",
-        json!({
-            "type": "object",
-            "required": ["dataset", "datasetId", "head", "firstRetained", "complete", "commits", "next"],
-            "additionalProperties": true,
-            "properties": {
-                "dataset": { "type": "string" },
-                "datasetId": { "type": "string" },
-                "head": { "type": "integer" },
-                "firstRetained": { "type": "integer" },
-                "complete": { "type": "boolean" },
-                "oldestReconstructable": nullable("integer"),
-                "commits": array(sref("Commit")),
-                "next": { "type": ["string", "null"], "description": "The URL of the next page." },
-            },
-        }),
-    );
-    put(
-        "SparqlDiff",
-        json!({
-            "type": "object",
-            "required": ["dataset", "datasetId", "from", "to", "vars", "fromRows", "toRows", "same", "added", "removed", "addedRows", "removedRows", "truncated"],
-            "properties": {
-                "dataset": { "type": "string" },
-                "datasetId": { "type": "string" },
-                "from": { "type": "object", "properties": { "selector": { "type": "string" }, "commit": sref("Commit") } },
-                "to": { "type": "object", "properties": { "selector": { "type": "string" }, "commit": sref("Commit") } },
-                "vars": array(json!({ "type": "string" })),
-                "fromRows": { "type": "integer", "description": "Rows at the earlier state." },
-                "toRows": { "type": "integer", "description": "Rows at the later state." },
-                "same": { "type": "integer", "description": "Rows both states have, counted as a bag." },
-                "added": { "type": "integer", "description": "Rows only the later state has." },
-                "removed": { "type": "integer", "description": "Rows only the earlier state has." },
-                "addedRows": array(json!({ "type": "object", "description": "The bound variables as SPARQL JSON terms.", "additionalProperties": true })),
-                "removedRows": array(json!({ "type": "object", "additionalProperties": true })),
-                "truncated": { "type": "object", "properties": { "added": { "type": "boolean" }, "removed": { "type": "boolean" } } },
-            },
-        }),
-    );
-    put(
-        "CommitTimeline",
-        json!({
-            "type": "object",
-            "required": ["dataset", "datasetId", "head", "firstSeq", "lastSeq", "commits", "bucketWidth", "readable", "buckets"],
-            "properties": {
-                "dataset": { "type": "string" },
-                "datasetId": { "type": "string" },
-                "head": { "type": "integer" },
-                "firstSeq": { "type": "integer" },
-                "lastSeq": { "type": "integer" },
-                "commits": { "type": "integer", "description": "The commits in range whose metadata is retained." },
-                "bucketWidth": { "type": "integer", "description": "The commit numbers each bucket spans." },
-                "oldestReconstructable": nullable("integer"),
-                "readable": { "type": "array", "items": { "type": "object", "properties": { "from": { "type": "integer" }, "to": { "type": "integer" } } } },
-                "buckets": array(json!({
-                    "type": "object",
-                    "required": ["firstSeq", "lastSeq", "firstTime", "lastTime", "commits", "kinds", "merges", "snapshots"],
-                    "properties": {
-                        "firstSeq": { "type": "integer" },
-                        "lastSeq": { "type": "integer" },
-                        "firstTime": { "type": "string" },
-                        "lastTime": { "type": "string" },
-                        "commits": { "type": "integer" },
-                        "inserted": { "type": "integer", "description": "Quads added by the bucket's commits; left out for a caller limited to some graphs." },
-                        "deleted": { "type": "integer", "description": "Quads removed by the bucket's commits; left out for a caller limited to some graphs." },
-                        "kinds": { "type": "object", "additionalProperties": { "type": "integer" } },
-                        "merges": { "type": "integer" },
-                        "snapshots": { "type": "integer" },
-                    },
-                })),
-            },
-        }),
-    );
+    }};
+
     // ---------------------------------------------------------------- branches --
-    let commit_ref = || {
-        json!({
-            "type": "object",
-            "properties": {
-                "branch": { "type": ["string", "null"] },
-                "branchId": { "type": "string" },
-                "seq": { "type": "integer" },
-            },
-        })
+    let commit_ref =
+        || obj_schema! { "branch": nullable("string"), "branchId": string(), "seq": int() };
+    let shared_with_items = || str_len(1, 200).pattern(inputs.principal_id_pattern);
+    put_obj! { put, "Branch" => {
+        *"name": string(),
+        *"id": string() => "The branch id (the dataset id for `main`).",
+        "ordinal": int(),
+        *"head": nullable("integer"),
+        "modified": nullable("string"),
+        "from": commit_ref() => "The commit the branch started from (`null` for `main`).",
+        "upstream": nullable("string"),
+        "mergeBase": nullable("object"),
+        "ahead": int(),
+        "behind": int(),
+        *"protected": boolean(),
+        "changeRequests": boolean() => "Merges into the branch need an approved change request of the vocabulary that governs it.",
+        "note": nullable("string"),
+        "created": string(),
+        "scratch": nullable("object")
+            .extra("properties", props! {
+                "creator": string(),
+                "keep": boolean(),
+                "sharedWith": array(shared_with_items()).max_items(inputs.max_handoff_recipients)
+                    => "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16). Stored sorted and deduplicated after trimming outer whitespace; each trimmed ID is at most 200 UTF-8 bytes (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`.",
+            }) => "Set on a scratch branch that the MCP tool create_branch made (C17 §5.7, C33): the principal that created it, `keep` when the branch never expires, and `sharedWith` when handed off to reviewer principals.",
+        *"storage": obj_schema! {
+            "linked": boolean() => "The branch still reads its upstream's index files.",
+            "ownBytes": int(),
+            "heldBytes": int(),
+            "generation": string(),
+        },
+        "broken": boolean(),
+        "grantsChanged": int() => "After a rename: the configured grants that cover one of the two names and not the other.",
+    }};
+    put_obj! { put, "BranchList" => {
+        *"dataset": string(),
+        *"datasetId": string(),
+        *"branches": sref_array("Branch"),
+        "exemptPredicates": strings(),
+    }};
+    put_obj! { put, "BranchSettings" => {
+        "dataset": string(),
+        "exemptPredicates": strings() => "Predicate IRIs whose cells never conflict in the dataset's merges.",
+    }};
+    put_obj! { put, "RelinkResult" => {
+        *"dataset": string(),
+        *"branch": string(),
+        *"branchId": string(),
+        *"generation": string() => "The linked generation the relink published, or the current one when it was abandoned.",
+        *"quads": int(),
+        *"baseCommit": int() => "The commit of main whose index the branch now links to.",
+        "caughtUpCommits": int() => "The branch's commits made during the relink and carried into the new generation.",
+        "abandoned": string() => "Why the relink published nothing.",
+        "mode": string(),
+        "fullReason": string(),
+        "blocksRewritten": int(),
+        "blocksCopied": int(),
+        "lockMs": num() => "How long the switch held the branch's writer lock.",
+        "buildMs": num(),
+        "totalMs": num(),
+    }};
+    put_obj! { put, "CommitGraph" => {
+        *"dataset": string(),
+        *"datasetId": string(),
+        *"branches": array(obj_schema! {
+            *"name": string(),
+            *"id": string(),
+            "ordinal": int(),
+            *"head": int(),
+            "modified": string(),
+            *"from": commit_ref().extra("type", json!(["object", "null"])) => "The commit the branch started from (`null` for `main`).",
+            *"upstream": nullable("string"),
+            "created": string(),
+        }),
+        *"commits": array(
+            all_of([sref("Commit")]).extra("properties", props! {
+                "branch": string() => "The branch that made the commit.",
+                "branchId": string(),
+                "parents": array(commit_ref()),
+                "mergedFrom": commit_ref(),
+                "replayedFrom": commit_ref(),
+                "reconstructable": boolean(),
+                "snapshots": strings(),
+            }),
+        ),
+        *"next": nullable("string") => "The URL of the next page.",
+    }};
+    put_obj! { put, "BranchCreate" => {
+        *"name": string().pattern("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"),
+        "from": string() => "The branch to start from (default `main`).",
+        "at": string() => "The commit of `from` to start at (default `head`).",
+        "protected": boolean(),
+        "note": string(),
+    }};
+    put_obj! { put, "BranchPatch" => {
+        "name": string() => "A new name: the branch keeps its id, commits and storage.",
+        "protected": boolean(),
+        "note": nullable("string"),
+        "scratch": boolean().extra("enum", json!([false])) => "`false` clears the scratch mark, so the branch becomes an ordinary branch that never expires and that only grants without graph restrictions merge or delete. Needs `admin` on the branch.",
+        "sharedWith": array(shared_with_items()).max_items(inputs.max_handoff_recipients)
+            => "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 limit per ID (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. Creator or branch `admin` only; cannot be combined with `scratch: false`.",
+    }};
+    let entailment_dry_run_props = || {
+        props! {
+            "entailments": boolean() => "Include complete candidate entailment changes. Requires dryRun=true.",
+            "profile": string(),
+            "rules": string(),
+            "inputs": sref("AnalysisInputs"),
+            "vocabularies": strings(),
+            "geoDefaultGeometry": boolean(),
+            "timeout": num().excl_min(0),
+            "maxMemory": int(),
+            "maxInferred": int(),
+            "threads": int(),
+        }
     };
-    put(
-        "Branch",
-        obj(
-            &["name", "id", "head", "protected", "storage"],
-            json!({
-                "name": { "type": "string" },
-                "id": { "type": "string", "description": "The branch id (the dataset id for `main`)." },
-                "ordinal": { "type": "integer" },
-                "head": { "type": ["integer", "null"] },
-                "modified": { "type": ["string", "null"] },
-                "from": with_desc(commit_ref(), "The commit the branch started from (`null` for `main`)."),
-                "upstream": { "type": ["string", "null"] },
-                "mergeBase": { "type": ["object", "null"] },
-                "ahead": { "type": "integer" },
-                "behind": { "type": "integer" },
-                "protected": { "type": "boolean" },
-                "changeRequests": with_desc(boolean(), "Merges into the branch need an approved change request of the vocabulary that governs it."),
-                "note": { "type": ["string", "null"] },
-                "created": { "type": "string" },
-                "scratch": {
-                    "type": ["object", "null"],
-                    "description": "Set on a scratch branch that the MCP tool create_branch made (C17 §5.7, C33): the principal that created it, `keep` when the branch never expires, and `sharedWith` when handed off to reviewer principals.",
-                    "properties": {
-                        "creator": { "type": "string" },
-                        "keep": { "type": "boolean" },
-                        "sharedWith": {
-                            "type": "array",
-                            "maxItems": inputs.max_handoff_recipients,
-                            "description": "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16). Stored sorted and deduplicated after trimming outer whitespace; each trimmed ID is at most 200 UTF-8 bytes (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`.",
-                            "items": {
-                                "type": "string",
-                                "minLength": 1,
-                                "maxLength": 200,
-                                "pattern": inputs.principal_id_pattern,
-                            },
-                        },
-                    },
-                },
-                "storage": {
-                    "type": "object",
-                    "properties": {
-                        "linked": { "type": "boolean", "description": "The branch still reads its upstream's index files." },
-                        "ownBytes": { "type": "integer" },
-                        "heldBytes": { "type": "integer" },
-                        "generation": { "type": "string" },
-                    },
-                },
-                "broken": { "type": "boolean" },
-                "grantsChanged": { "type": "integer", "description": "After a rename: the configured grants that cover one of the two names and not the other." },
-            }),
-        ),
-    );
-    put(
-        "BranchList",
-        obj(
-            &["dataset", "datasetId", "branches"],
-            json!({
-                "dataset": { "type": "string" },
-                "datasetId": { "type": "string" },
-                "branches": array(sref("Branch")),
-                "exemptPredicates": array(json!({ "type": "string" })),
-            }),
-        ),
-    );
-    put(
-        "BranchSettings",
-        obj(
-            &[],
-            json!({
-                "dataset": { "type": "string" },
-                "exemptPredicates": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Predicate IRIs whose cells never conflict in the dataset's merges.",
-                },
-            }),
-        ),
-    );
-    put(
-        "RelinkResult",
-        obj(
-            &[
-                "dataset",
-                "branch",
-                "branchId",
-                "generation",
-                "quads",
-                "baseCommit",
-            ],
-            json!({
-                "dataset": { "type": "string" },
-                "branch": { "type": "string" },
-                "branchId": { "type": "string" },
-                "generation": { "type": "string", "description": "The linked generation the relink published, or the current one when it was abandoned." },
-                "quads": { "type": "integer" },
-                "baseCommit": { "type": "integer", "description": "The commit of main whose index the branch now links to." },
-                "caughtUpCommits": { "type": "integer", "description": "The branch's commits made during the relink and carried into the new generation." },
-                "abandoned": { "type": "string", "description": "Why the relink published nothing." },
-                "mode": { "type": "string" },
-                "fullReason": { "type": "string" },
-                "blocksRewritten": { "type": "integer" },
-                "blocksCopied": { "type": "integer" },
-                "lockMs": { "type": "number", "description": "How long the switch held the branch's writer lock." },
-                "buildMs": { "type": "number" },
-                "totalMs": { "type": "number" },
-            }),
-        ),
-    );
-    put(
-        "CommitGraph",
-        obj(
-            &["dataset", "datasetId", "branches", "commits", "next"],
-            json!({
-                "dataset": { "type": "string" },
-                "datasetId": { "type": "string" },
-                "branches": array(obj(
-                    &["name", "id", "head", "from", "upstream"],
-                    json!({
-                        "name": { "type": "string" },
-                        "id": { "type": "string" },
-                        "ordinal": { "type": "integer" },
-                        "head": { "type": "integer" },
-                        "modified": { "type": "string" },
-                        "from": with_desc(
-                            {
-                                let mut f = commit_ref();
-                                f["type"] = json!(["object", "null"]);
-                                f
-                            },
-                            "The commit the branch started from (`null` for `main`).",
-                        ),
-                        "upstream": { "type": ["string", "null"] },
-                        "created": { "type": "string" },
-                    }),
-                )),
-                "commits": array(json!({
-                    "allOf": [sref("Commit")],
-                    "properties": {
-                        "branch": { "type": "string", "description": "The branch that made the commit." },
-                        "branchId": { "type": "string" },
-                        "parents": array(commit_ref()),
-                        "mergedFrom": commit_ref(),
-                        "replayedFrom": commit_ref(),
-                        "reconstructable": { "type": "boolean" },
-                        "snapshots": array(json!({ "type": "string" })),
-                    },
-                })),
-                "next": { "type": ["string", "null"], "description": "The URL of the next page." },
-            }),
-        ),
-    );
-    put(
-        "BranchCreate",
-        obj(
-            &["name"],
-            json!({
-                "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
-                "from": { "type": "string", "description": "The branch to start from (default `main`)." },
-                "at": { "type": "string", "description": "The commit of `from` to start at (default `head`)." },
-                "protected": { "type": "boolean" },
-                "note": { "type": "string" },
-            }),
-        ),
-    );
-    put(
-        "BranchPatch",
-        obj(
-            &[],
-            json!({
-                "name": { "type": "string", "description": "A new name: the branch keeps its id, commits and storage." },
-                "protected": { "type": "boolean" },
-                "note": { "type": ["string", "null"] },
-                "scratch": { "type": "boolean", "enum": [false], "description": "`false` clears the scratch mark, so the branch becomes an ordinary branch that never expires and that only grants without graph restrictions merge or delete. Needs `admin` on the branch." },
-                "sharedWith": {
-                    "type": "array",
-                    "maxItems": inputs.max_handoff_recipients,
-                    "items": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 200,
-                        "pattern": inputs.principal_id_pattern,
-                    },
-                    "description": "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 limit per ID (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. Creator or branch `admin` only; cannot be combined with `scratch: false`.",
-                },
-            }),
-        ),
-    );
-    put(
-        "MergeRequest",
-        obj(
-            &["source"],
-            json!({
-                "source": { "type": "string" },
-                "target": { "type": "string", "description": "Default `main`." },
-                "ff": string_enum(&["auto", "only", "replay"]),
-                "squash": { "type": "boolean", "description": "Apply the changes as one commit that records no second parent." },
-                "exempt": { "type": "array", "items": { "type": "string" }, "description": "Predicate IRIs whose cells never conflict in this merge, besides the dataset's." },
-                "conflicts": string_enum(&["cell", "subject", "quad"]),
-                "onConflict": string_enum(&["fail", "ours", "theirs", "union"]),
-                "resolutions": array(json!({
-                    "type": "object",
-                    "required": ["take"],
-                    "properties": {
-                        "graph": { "type": ["string", "null"], "description": "N-Triples; `null` is the default graph." },
-                        "subject": { "type": "string" },
-                        "predicate": { "type": "string" },
-                        "take": string_enum(&["ours", "theirs", "base", "union", "objects"]),
-                        "objects": array(json!({ "type": "string" })),
-                    },
-                })),
-                "expect": {
-                    "type": "object",
-                    "properties": { "source": { "type": "integer", "minimum": 0, "maximum": u64::MAX }, "target": { "type": "integer", "minimum": 0, "maximum": u64::MAX }, "sourceId": { "type": "string", "format": "uuid" }, "targetId": { "type": "string", "format": "uuid" } },
-                    "description": "The heads the caller saw: `409 head-moved` when either moved. Optional sourceId and targetId pin the branch incarnations and return 412 when one changed, and a gate override needs all four fields. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed.",
-                },
-                "base": { "type": "object", "description": "The merge base to use among several." },
-                "inferences": string_enum(&["exclude", "include"]),
-                "limit": { "type": "integer" },
-                "message": { "type": "string" },
-                "dryRun": { "type": "boolean" },
-                "gateOverride": sref("GateOverride"),
-                "entailments": {"type":"boolean","description":"Include complete candidate entailment changes. Requires dryRun=true."},
-                "profile":string(),"rules":string(),"inputs":sref("AnalysisInputs"),"vocabularies":strings(),"geoDefaultGeometry":boolean(),
-                "timeout":{"type":"number","exclusiveMinimum":0},"maxMemory":int(),"maxInferred":int(),"threads":int(),
-            }),
-        ),
-    );
-    put(
-        "GateOverride",
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["reason", "checks"],
-            "description": "An override of a failing merge gate. It needs admin on the target and `expect` with both heads and both branch ids, and it must name every blocking check. A suite that was not judged cannot be overridden: a missing, invalid or changed suite, changed shapes, a blocking check that timed out, could not run or exceeded a budget before it proved a violation, and a gate past its report budget. An advisory check's error is reported and does not change the verdict, and a blocking check that proved a violation before it stopped is a judged failure. The run record keeps the caller's name and the reason.",
-            "properties": {
-                "reason": { "type": "string", "maxLength": 4096 },
-                "checks": { "type": "array", "items": { "type": "string" }, "description": "The IRIs of the blocking checks the override accepts." },
-            },
+    put_obj! { put, "MergeRequest" => {
+        *"source": string(),
+        "target": string() => "Default `main`.",
+        "ff": string_enum(&["auto", "only", "replay"]),
+        "squash": boolean() => "Apply the changes as one commit that records no second parent.",
+        "exempt": strings() => "Predicate IRIs whose cells never conflict in this merge, besides the dataset's.",
+        "conflicts": string_enum(&["cell", "subject", "quad"]),
+        "onConflict": string_enum(&["fail", "ours", "theirs", "union"]),
+        "resolutions": array(obj_schema! {
+            "graph": nullable("string") => "N-Triples; `null` is the default graph.",
+            "subject": string(),
+            "predicate": string(),
+            *"take": string_enum(&["ours", "theirs", "base", "union", "objects"]),
+            "objects": strings(),
         }),
-    );
-    put(
-        "GateVerdict",
-        json!({
-            "type": "object",
-            "additionalProperties": true,
-            "required": ["passed", "suites"],
-            "description": "The verdict of the target's required gate suites on a merge candidate.",
-            "properties": {
-                "passed": { "type": "boolean" },
-                "overridden": { "type": ["object", "null"], "description": "The override that let a failed gate merge." },
-                "source": { "type": ["object", "null"], "description": "The source branch, its `branchId` and head `seq`, which an override names in `expect`." },
-                "target": { "type": ["object", "null"], "description": "The target branch, its `branchId` and head `seq`, which an override names in `expect`." },
-                "suites": array(json!({
-                    "type": "object",
-                    "additionalProperties": true,
-                    "properties": {
-                        "suite": { "type": "string" },
-                        "revision": { "type": "string" },
-                        "passed": { "type": "boolean" },
-                        "blocked": strings(),
-                        "error": { "type": ["string", "null"], "description": "Why the suite was not judged, such as `suite-missing`, `suite-invalid`, `suite-revision-mismatch`, `suite-input-changed`, `check-timeout`, `budget-exceeded` or `gate-report-too-large`. No override covers it." },
-                        "report": { "type": "object" },
-                    },
-                })),
-            },
+        "expect": obj_schema! {
+            "source": int0().max(u64::MAX),
+            "target": int0().max(u64::MAX),
+            "sourceId": uuid(),
+            "targetId": uuid(),
+        } => "The heads the caller saw: `409 head-moved` when either moved. Optional sourceId and targetId pin the branch incarnations and return 412 when one changed, and a gate override needs all four fields. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed.",
+        "base": any_obj() => "The merge base to use among several.",
+        "inferences": string_enum(&["exclude", "include"]),
+        "limit": int(),
+        "message": string(),
+        "dryRun": boolean(),
+        "gateOverride": sref("GateOverride"),
+        ..entailment_dry_run_props(),
+    }};
+    put_closed! { put, "GateOverride", "An override of a failing merge gate. It needs admin on the target and `expect` with both heads and both branch ids, and it must name every blocking check. A suite that was not judged cannot be overridden: a missing, invalid or changed suite, changed shapes, a blocking check that timed out, could not run or exceeded a budget before it proved a violation, and a gate past its report budget. An advisory check's error is reported and does not change the verdict, and a blocking check that proved a violation before it stopped is a judged failure. The run record keeps the caller's name and the reason." => {
+        *"reason": string().max_len(4096),
+        *"checks": strings() => "The IRIs of the blocking checks the override accepts.",
+    }};
+    put_open! { put, "GateVerdict", "The verdict of the target's required gate suites on a merge candidate." => {
+        *"passed": boolean(),
+        "overridden": nullable("object") => "The override that let a failed gate merge.",
+        "source": nullable("object") => "The source branch, its `branchId` and head `seq`, which an override names in `expect`.",
+        "target": nullable("object") => "The target branch, its `branchId` and head `seq`, which an override names in `expect`.",
+        *"suites": array(open_schema! {
+            "suite": string(),
+            "revision": string(),
+            "passed": boolean(),
+            "blocked": strings(),
+            "error": nullable("string") => "Why the suite was not judged, such as `suite-missing`, `suite-invalid`, `suite-revision-mismatch`, `suite-input-changed`, `check-timeout`, `budget-exceeded` or `gate-report-too-large`. No override covers it.",
+            "report": any_obj(),
         }),
-    );
-    let mut refusal = error_properties.clone();
-    refusal["gate"] = sref("GateVerdict");
-    put(
-        "GateRefusal",
-        json!({
-            "type": "object",
-            "required": ["error"],
-            "additionalProperties": true,
-            "description": "A merge refused by its target's gate (`gate-failed`, with the verdict) or by the write guard (`validation-failed`): the `Error` body with the gate's verdict.",
-            "properties": refusal,
+    }};
+    put_open! { put, "GateRefusal", "A merge refused by its target's gate (`gate-failed`, with the verdict) or by the write guard (`validation-failed`): the `Error` body with the gate's verdict." => {
+        req: ["error"],
+        ..error_properties,
+        "gate": sref("GateVerdict"),
+    }};
+    put_obj! { put, "GateRequirement" => {
+        *"suites": strings().max_items(32) => "The IRIs of the suites, each stored in the graph of that name.",
+    }};
+    put_obj! { put, "GateSuites" => {
+        *"branch": string(),
+        *"suites": array(obj_schema! {
+            *"suite": string(),
+            *"revision": string(),
+            "inputs": map_of(string()) => "The digest of each shapes graph the suite reads, pinned with it.",
+            *"state": string_enum(&["current", "changed", "missing", "invalid"]),
+            "currentRevision": nullable("string"),
         }),
-    );
-    put(
-        "GateRequirement",
-        obj(
-            &["suites"],
-            json!({ "suites": { "type": "array", "maxItems": 32, "items": { "type": "string" }, "description": "The IRIs of the suites, each stored in the graph of that name." } }),
-        ),
-    );
-    put(
-        "GateSuites",
-        json!({
-            "type": "object",
-            "required": ["branch", "suites"],
-            "properties": {
-                "branch": { "type": "string" },
-                "suites": array(json!({
-                    "type": "object",
-                    "required": ["suite", "revision", "state"],
-                    "properties": {
-                        "suite": { "type": "string" },
-                        "revision": { "type": "string" },
-                        "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "The digest of each shapes graph the suite reads, pinned with it." },
-                        "state": string_enum(&["current", "changed", "missing", "invalid"]),
-                        "currentRevision": { "type": ["string", "null"] },
-                    },
-                })),
-            },
+    }};
+    put_obj! { put, "GateRuns" => {
+        *"branch": string(),
+        "next": nullable("integer") => "The `after` of the next page, when there is one.",
+        *"runs": array(open_schema! {
+            *"run": string(),
+            *"suite": string(),
+            *"revision": string(),
+            *"passed": boolean(),
+            "source": any_obj(),
+            "target": any_obj(),
+            "created": nullable("string"),
+            "inputs": map_of(string()),
+            "overridden": nullable("object"),
+            "report": any_obj(),
+            *"stale": boolean(),
+            "staleInputs": strings(),
         }),
-    );
-    put(
-        "GateRuns",
-        json!({
-            "type": "object",
-            "required": ["branch", "runs"],
-            "properties": {
-                "branch": { "type": "string" },
-                "next": { "type": ["integer", "null"], "description": "The `after` of the next page, when there is one." },
-                "runs": array(json!({
-                    "type": "object",
-                    "additionalProperties": true,
-                    "required": ["run", "suite", "revision", "passed", "stale"],
-                    "properties": {
-                        "run": { "type": "string" },
-                        "suite": { "type": "string" },
-                        "revision": { "type": "string" },
-                        "passed": { "type": "boolean" },
-                        "source": { "type": "object" },
-                        "target": { "type": "object" },
-                        "created": { "type": ["string", "null"] },
-                        "inputs": { "type": "object", "additionalProperties": { "type": "string" } },
-                        "overridden": { "type": ["object", "null"] },
-                        "report": { "type": "object" },
-                        "stale": { "type": "boolean" },
-                        "staleInputs": strings(),
-                    },
-                })),
-            },
+    }};
+    put_obj! { put, "PickRequest" => {
+        "conflicts": string_enum(&["cell", "subject", "quad"]),
+        "onConflict": string_enum(&["fail", "ours", "theirs", "union"]),
+        "resolutions": array(any_obj().desc("As in a MergeRequest.")),
+        "exempt": strings(),
+        "expect": obj_schema! {
+            "target": int0().max(u64::MAX),
+            "targetId": uuid(),
+        } => "The head of the branch written to that the caller saw: `409 head-moved` when it moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid, and source and sourceId return 400 invalid-merge, since the query names the commit. Omitted fields and an empty object are allowed.",
+        "inferences": string_enum(&["exclude", "include"]),
+        "limit": int(),
+        "message": string(),
+        "dryRun": boolean(),
+        ..entailment_dry_run_props(),
+    }};
+    put_open! { put, "MergeResult" => {
+        *"merged": boolean(),
+        *"upToDate": boolean(),
+        *"fastForward": boolean(),
+        "squashed": boolean() => "A squash merge: the commit records no second parent.",
+        *"source": any_obj(),
+        *"target": any_obj(),
+        "base": nullable("object"),
+        *"changes": obj_schema! { "inserted": int(), "deleted": int() },
+        *"conflicts": obj_schema! { "found": int(), "resolved": int() },
+        "conflictCount": int() => "A preview's conflicts that remain.",
+        "commit": or_null(sref("Commit")) => "The merge commit, or the last commit of a replay.",
+        "replayed": nullable("array")
+            .extra("items", obj_schema! { "from": commit_ref(), "commit": nullable("integer") })
+            => "With `ff: \"replay\"`, the source commits replayed, in order, each with the commit it became (`null` in a preview).",
+        "inferences": nullable("object"),
+        "gate": any_object("The verdict of the target's required gate suites: `passed`, `overridden` and each suite's report."),
+        "entailments": any_or_null(sref("EntailmentDiff")),
+        "entailmentsUnavailable": string(),
+        "previewOutcome": string(),
+    }};
+    put_open! { put, "ConflictReport" => {
+        *"error": string(),
+        *"code": string(),
+        "source": commit_ref(),
+        "target": commit_ref(),
+        "base": nullable("object"),
+        "scope": string_enum(&["cell", "subject", "quad"]),
+        "conflicts": int(),
+        "truncated": boolean(),
+        "graphs": array(any_obj()),
+        "cells": array(obj_schema! {
+            "graph": nullable("string"),
+            "subject": string(),
+            "predicate": string(),
+            "base": strings(),
+            "ours": strings(),
+            "theirs": strings(),
         }),
-    );
-    put(
-        "PickRequest",
-        obj(
-            &[],
-            json!({
-                "conflicts": string_enum(&["cell", "subject", "quad"]),
-                "onConflict": string_enum(&["fail", "ours", "theirs", "union"]),
-                "resolutions": array(json!({ "type": "object", "description": "As in a MergeRequest." })),
-                "exempt": { "type": "array", "items": { "type": "string" } },
-                "expect": {
-                    "type": "object",
-                    "properties": { "target": { "type": "integer", "minimum": 0, "maximum": u64::MAX }, "targetId": { "type": "string", "format": "uuid" } },
-                    "description": "The head of the branch written to that the caller saw: `409 head-moved` when it moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid, and source and sourceId return 400 invalid-merge, since the query names the commit. Omitted fields and an empty object are allowed.",
-                },
-                "inferences": string_enum(&["exclude", "include"]),
-                "limit": { "type": "integer" },
-                "message": { "type": "string" },
-                "dryRun": { "type": "boolean" },
-                "entailments": {"type":"boolean","description":"Include complete candidate entailment changes. Requires dryRun=true."},
-                "profile":string(),"rules":string(),"inputs":sref("AnalysisInputs"),"vocabularies":strings(),"geoDefaultGeometry":boolean(),
-                "timeout":{"type":"number","exclusiveMinimum":0},"maxMemory":int(),"maxInferred":int(),"threads":int(),
-            }),
-        ),
-    );
-    put(
-        "MergeResult",
-        json!({
-            "type": "object",
-            "additionalProperties": true,
-            "required": ["merged", "upToDate", "fastForward", "source", "target", "changes", "conflicts"],
-            "properties": {
-                "merged": { "type": "boolean" },
-                "upToDate": { "type": "boolean" },
-                "fastForward": { "type": "boolean" },
-                "squashed": { "type": "boolean", "description": "A squash merge: the commit records no second parent." },
-                "source": { "type": "object" },
-                "target": { "type": "object" },
-                "base": { "type": ["object", "null"] },
-                "changes": { "type": "object", "properties": { "inserted": { "type": "integer" }, "deleted": { "type": "integer" } } },
-                "conflicts": { "type": "object", "properties": { "found": { "type": "integer" }, "resolved": { "type": "integer" } } },
-                "conflictCount": { "type": "integer", "description": "A preview's conflicts that remain." },
-                "commit": { "description": "The merge commit, or the last commit of a replay.", "oneOf": [sref("Commit"), { "type": "null" }] },
-                "replayed": {
-                    "type": ["array", "null"],
-                    "description": "With `ff: \"replay\"`, the source commits replayed, in order, each with the commit it became (`null` in a preview).",
-                    "items": { "type": "object", "properties": { "from": commit_ref(), "commit": { "type": ["integer", "null"] } } },
-                },
-                "inferences": { "type": ["object", "null"] },
-                "gate": { "type": "object", "additionalProperties": true, "description": "The verdict of the target's required gate suites: `passed`, `overridden` and each suite's report." },
-                "entailments":{"anyOf":[sref("EntailmentDiff"),{"type":"null"}]},
-                "entailmentsUnavailable":string(), "previewOutcome":string(),
-            },
-        }),
-    );
-    put(
-        "ConflictReport",
-        json!({
-            "type": "object",
-            "additionalProperties": true,
-            "required": ["error", "code"],
-            "properties": {
-                "error": { "type": "string" },
-                "code": { "type": "string" },
-                "source": commit_ref(),
-                "target": commit_ref(),
-                "base": { "type": ["object", "null"] },
-                "scope": string_enum(&["cell", "subject", "quad"]),
-                "conflicts": { "type": "integer" },
-                "truncated": { "type": "boolean" },
-                "graphs": array(json!({ "type": "object" })),
-                "cells": array(json!({
-                    "type": "object",
-                    "properties": {
-                        "graph": { "type": ["string", "null"] },
-                        "subject": { "type": "string" },
-                        "predicate": { "type": "string" },
-                        "base": array(json!({ "type": "string" })),
-                        "ours": array(json!({ "type": "string" })),
-                        "theirs": array(json!({ "type": "string" })),
-                    },
-                })),
-            },
-        }),
-    );
-    put(
-        "CommitResponse",
-        obj(
-            &["dataset", "datasetId", "commit"],
-            json!({
-                "dataset": { "type": "string" },
-                "datasetId": { "type": "string" },
-                "commit": sref("Commit"),
-            }),
-        ),
-    );
+    }};
+    put_obj! { put, "CommitResponse" => {
+        *"dataset": string(),
+        *"datasetId": string(),
+        *"commit": sref("Commit"),
+    }};
 
     // ------------------------------------------------------------------ SPARQL --
-    put(
-        "RdfTerm",
-        json!({
-            "type": "object",
-            "required": ["type", "value"],
-            "properties": {
-                "type": string_enum(&["uri", "bnode", "literal", "triple"]),
-                "value": { "oneOf": [{ "type": "string" }, sref("TripleTerm")] },
-                "datatype": { "type": "string" },
-                "xml:lang": { "type": "string" },
-                "its:dir": string_enum(&["ltr", "rtl"]),
-            },
-        }),
-    );
-    put(
-        "TripleTerm",
-        obj(
-            &["subject", "predicate", "object"],
-            json!({ "subject": sref("RdfTerm"), "predicate": sref("RdfTerm"), "object": sref("RdfTerm") }),
-        ),
-    );
-    put(
-        "SparqlResults",
-        with_desc(
-            obj(
-                &["head"],
-                json!({
-                    "head": obj(&[], json!({
-                        "vars": array(json!({ "type": "string" })),
-                        "link": array(json!({ "type": "string" })),
-                    })),
-                    "results": obj(&["bindings"], json!({
-                        "bindings": array(json!({ "type": "object", "additionalProperties": sref("RdfTerm") })),
-                    })),
-                    "boolean": { "type": "boolean" },
-                }),
-            ),
-            "SPARQL 1.1 Query Results JSON: `results` for SELECT, `boolean` for ASK.",
-        ),
-    );
-    put(
-        "PlanNode",
-        json!({
-            "type": "object",
-            "required": ["operator", "description", "children"],
-            "additionalProperties": true,
-            "properties": {
-                "planFormat": { "type": "integer", "enum": [2], "description": "On the root only. A plan deeper than 256 levels is in plan format 2, whose nodes have no `id`, and a client derives each id from the shape of the plan. A plan without this member is in format 1. A reader refuses a format it does not know." },
-                "id": { "type": "string", "description": "The node id: the path of child indexes from the root, such as `0.1.2`. Valid only within the plan of the same response. Absent in plan format 2." },
-                "operator": { "type": "string" },
-                "description": { "type": "string" },
-                "columns": array(json!({ "type": "string" })),
-                "sortedOn": array(json!({ "type": "string" })),
-                "estimatedRows": { "type": "number", "description": "`-1` when the caller's view hides estimates." },
-                "estimatedCost": { "type": "number" },
-                "actualRows": { "type": "number", "description": "`-1` when the node did not run." },
-                "timeMs": { "type": "number", "description": "Inclusive of the children." },
-                "cached": { "type": "boolean", "description": "The result came from the result cache. The children are the subtree it was computed from, each `skipped`." },
-                "skipped": { "type": "string", "description": "Why the node did not run, such as an empty left side of a join." },
-                "stoppedEarly": { "type": "boolean", "description": "A `LIMIT`, `ASK` or `EXISTS` stopped the node once it had enough rows." },
-                "complete": { "type": "boolean", "description": "`false` on the nodes whose counts a failure cut short." },
-                "runs": { "type": "integer", "description": "How often the node ran, when more than once. Its counts are of the last run and its time spans all of them." },
-                "pushedFilters": array(json!({ "type": "string" })),
-                "estimateGuessed": { "type": "boolean", "description": "The estimate is a constant guess, as for `SERVICE`." },
-                "patterns": array(sref("PlanPattern")),
-                "filterVars": { "type": "array", "items": { "type": "string" }, "description": "On a filter, the query variables its expression reads." },
-                "joinVars": { "type": "array", "items": { "type": "string" }, "description": "On a join, the query variables it joins on." },
-                "children": array(sref("PlanNode")),
-                "counters": { "type": "object" },
-                "warnings": array(obj(&["code", "message"], json!({ "code": { "type": "string" }, "message": { "type": "string" } }))),
-            },
-        }),
-    );
-    put(
-        "PlanPattern",
-        json!({
-            "type": "object",
-            "required": ["s", "p", "o", "occurrence"],
-            "additionalProperties": false,
-            "description": "A triple pattern or path of the query that a plan node reads, listed in query order on the node's `patterns`. A variable of the query is written `?name`, and a blank node or a variable the planner made is written `?_`.",
-            "properties": {
-                "s": { "type": "string", "description": "The subject as an N-Triples term or a variable." },
-                "p": { "type": "string", "description": "The predicate, or a path with full IRIs in angle brackets and no spaces, such as `<http://example.org/partOf>+`." },
-                "o": { "type": "string", "description": "The object as an N-Triples term or a variable." },
-                "graph": { "type": "string", "description": "The graph term of the `GRAPH` around the pattern." },
-                "occurrence": { "type": "integer", "minimum": 0, "description": "The pattern's index among equal patterns of the query, from 0." },
-            },
-        }),
-    );
-    put(
-        "CursorPlan",
-        obj(
-            &[
-                "operator",
-                "materializes",
-                "fullInputBeforeOutput",
-                "growingState",
-                "complete",
-                "children",
-            ],
-            json!({
-                "planFormat": { "type": "integer", "enum": [2], "description": "On the root only. A plan deeper than 256 levels is in plan format 2, whose nodes have no `id`, and a client derives each id from the shape of the plan. A plan without this member is in format 1. A reader refuses a format it does not know." },
-                "id": { "type": "string", "description": "The node id, the same as the operator's. Absent in plan format 2." },
-                "operator": sref("PlanNode"),
-                "materializes": { "type": "boolean" },
-                "fullInputBeforeOutput": { "type": "boolean" },
-                "growingState": { "type": "boolean" },
-                "complete": { "type": "boolean" },
-                "reason": { "type": ["string", "null"] },
-                "children": array(sref("CursorPlan")),
-            }),
-        ),
-    );
-    put(
-        "SparklesResult",
-        json!({
-            "type": "object",
-            "required": ["queryType", "meta"],
-            "description": "`application/x-sparkles+json`, the UI's result format.",
-            "properties": {
-                "queryType": string_enum(&["SELECT", "ASK", "CONSTRUCT", "DESCRIBE"]),
-                "vars": array(json!({ "type": "string" })),
-                "rows": array(array(json!({ "oneOf": [{ "type": "null" }, sref("RdfTerm")] }))),
-                "boolean": { "type": "boolean" },
-                "triples": array(array(sref("RdfTerm"))),
-                "meta": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "properties": {
-                        "totalRows": { "type": ["integer", "null"], "description": "Null when streaming stopped before exhaustion." },
-                        "status": { "type": "string", "enum": ["complete", "stopped"], "description": "Native streaming completion; absent on eager results." },
-                        "sentRows": { "type": "integer" },
-                        "timing": { "type": "object" },
-                        "plan": { "oneOf": [sref("PlanNode"), sref("CursorPlan")] },
-                        "memory": { "type": "object" },
-                        "rowsProduced": { "type": "integer" },
-                        "commit": { "type": "integer" },
-                        "datasetId": { "type": "string" },
-                        "io": { "type": "object", "properties": {
-                            "pagesTruncated": { "type": "boolean", "description": "True when the shared profiling epoch omitted pages because of its 65,536-entry inventory or range cap. False records no cap omission and does not promise complete coverage. Process counter snapshots omit this field." }
-                        }, "additionalProperties": true, "description": "Reads of the index and vocabulary files; present when the request has `profile=io`. Page fields describe the first-admitted best-effort sample shared by overlapping profiles. Touched and resident counts are additive lower bounds; broughtIn is the nonnegative sample resident-count delta, not a lower bound on the full-set delta or physical I/O. Numeric observations cover actual mapped value, kind and rank loads independently of advice; resident head copies add no mapped observations." },
-                    },
-                },
-            },
-            "externalDocs": { "url": api_doc("applicationx-sparklesjson-ui-result-format") },
-        }),
-    );
-    put(
-        "Explain",
-        obj(
-            &["algebra", "plan"],
-            json!({
-                "algebra": { "type": "string", "description": "The algebra in SSE." },
-                "plan": sref("PlanNode"),
-            }),
-        ),
-    );
-    put(
-        "UpdateResult",
-        json!({
-            "type": "object",
-            "additionalProperties": true,
-            "description": "Statistics of a SPARQL update. With `receipt=true` or `Accept: application/x-sparkles+json` the body also has the members of a `Receipt`.",
-            "properties": {
-                "inserted": { "type": "integer" },
-                "deleted": { "type": "integer" },
-                "operations": { "type": "integer" },
-                "memPeakBytes": { "type": "integer" },
-                "rowsProduced": { "type": "integer" },
-                "timing": { "type": "object" },
-            },
-        }),
-    );
-    put(
-        "PatchResult",
-        json!({
-            "type": "object",
-            "additionalProperties": true,
-            "description": "What applying an RDF Patch did. With `receipt=true` or `Accept: application/x-sparkles+json` the body also has the members of a `Receipt`.",
-            "properties": {
-                "committed": { "type": "boolean", "description": "Whether the patch made a commit." },
-                "inserted": { "type": "integer", "description": "`A` rows that added a quad." },
-                "deleted": { "type": "integer", "description": "`D` rows that removed a quad." },
-                "prefixesSet": { "type": "integer" },
-                "prefixesRemoved": { "type": "integer" },
-                "rows": { "type": "integer", "description": "The rows read, up to a `TA` that aborted the patch." },
-                "aborted": { "type": "boolean", "description": "A `TA` row aborted the patch, and nothing was applied." },
-                "prevChecked": { "type": "boolean", "description": "An own-dataset `prev` was successfully checked against the transaction head." },
-                "timing": { "type": "object" },
-            },
-        }),
-    );
-    put(
-        "WriteCount",
-        json!({
-            "type": "object",
-            "additionalProperties": true,
-            "description": "Fuseki's answer to a Graph Store write or an upload, the quads added. With a receipt it also has the members of a `Receipt`. Uploads of tables add `tables`.",
-            "properties": {
-                "count": { "type": "integer" },
-                "tripleCount": { "type": "integer" },
-                "quadCount": { "type": "integer" },
-                "tables": array(json!({ "type": "object" })),
-            },
-        }),
-    );
+    put_obj! { put, "RdfTerm" => {
+        *"type": string_enum(&["uri", "bnode", "literal", "triple"]),
+        *"value": one_of([string(), sref("TripleTerm")]),
+        "datatype": string(),
+        "xml:lang": string(),
+        "its:dir": string_enum(&["ltr", "rtl"]),
+    }};
+    put_obj! { put, "TripleTerm" => {
+        *"subject": sref("RdfTerm"),
+        *"predicate": sref("RdfTerm"),
+        *"object": sref("RdfTerm"),
+    }};
+    put_obj! { put, "SparqlResults", "SPARQL 1.1 Query Results JSON: `results` for SELECT, `boolean` for ASK." => {
+        *"head": obj_schema! { "vars": strings(), "link": strings() },
+        "results": obj_schema! { *"bindings": array(map_of(sref("RdfTerm"))) },
+        "boolean": boolean(),
+    }};
+    put_open! { put, "PlanNode" => {
+        "planFormat": int().extra("enum", json!([2])) => "On the root only. A plan deeper than 256 levels is in plan format 2, whose nodes have no `id`, and a client derives each id from the shape of the plan. A plan without this member is in format 1. A reader refuses a format it does not know.",
+        "id": string() => "The node id: the path of child indexes from the root, such as `0.1.2`. Valid only within the plan of the same response. Absent in plan format 2.",
+        *"operator": string(),
+        *"description": string(),
+        "columns": strings(),
+        "sortedOn": strings(),
+        "estimatedRows": num() => "`-1` when the caller's view hides estimates.",
+        "estimatedCost": num(),
+        "actualRows": num() => "`-1` when the node did not run.",
+        "timeMs": num() => "Inclusive of the children.",
+        "cached": boolean() => "The result came from the result cache. The children are the subtree it was computed from, each `skipped`.",
+        "skipped": string() => "Why the node did not run, such as an empty left side of a join.",
+        "stoppedEarly": boolean() => "A `LIMIT`, `ASK` or `EXISTS` stopped the node once it had enough rows.",
+        "complete": boolean() => "`false` on the nodes whose counts a failure cut short.",
+        "runs": int() => "How often the node ran, when more than once. Its counts are of the last run and its time spans all of them.",
+        "pushedFilters": strings(),
+        "estimateGuessed": boolean() => "The estimate is a constant guess, as for `SERVICE`.",
+        "patterns": sref_array("PlanPattern"),
+        "filterVars": strings() => "On a filter, the query variables its expression reads.",
+        "joinVars": strings() => "On a join, the query variables it joins on.",
+        *"children": sref_array("PlanNode"),
+        "counters": any_obj(),
+        "warnings": array(obj_schema! { *"code": string(), *"message": string() }),
+    }};
+    put_closed! { put, "PlanPattern", "A triple pattern or path of the query that a plan node reads, listed in query order on the node's `patterns`. A variable of the query is written `?name`, and a blank node or a variable the planner made is written `?_`." => {
+        *"s": string() => "The subject as an N-Triples term or a variable.",
+        *"p": string() => "The predicate, or a path with full IRIs in angle brackets and no spaces, such as `<http://example.org/partOf>+`.",
+        *"o": string() => "The object as an N-Triples term or a variable.",
+        "graph": string() => "The graph term of the `GRAPH` around the pattern.",
+        *"occurrence": int0() => "The pattern's index among equal patterns of the query, from 0.",
+    }};
+    put_obj! { put, "CursorPlan" => {
+        "planFormat": int().extra("enum", json!([2])) => "On the root only. A plan deeper than 256 levels is in plan format 2, whose nodes have no `id`, and a client derives each id from the shape of the plan. A plan without this member is in format 1. A reader refuses a format it does not know.",
+        "id": string() => "The node id, the same as the operator's. Absent in plan format 2.",
+        *"operator": sref("PlanNode"),
+        *"materializes": boolean(),
+        *"fullInputBeforeOutput": boolean(),
+        *"growingState": boolean(),
+        *"complete": boolean(),
+        "reason": nullable("string"),
+        *"children": sref_array("CursorPlan"),
+    }};
+    put_obj! { put, "SparklesResult", "`application/x-sparkles+json`, the UI's result format.", "applicationx-sparklesjson-ui-result-format" => {
+        *"queryType": string_enum(&["SELECT", "ASK", "CONSTRUCT", "DESCRIBE"]),
+        "vars": strings(),
+        "rows": array(array(null_or(sref("RdfTerm")))),
+        "boolean": boolean(),
+        "triples": array(sref_array("RdfTerm")),
+        *"meta": open_schema! {
+            "totalRows": nullable("integer") => "Null when streaming stopped before exhaustion.",
+            "status": string_enum(&["complete", "stopped"]) => "Native streaming completion; absent on eager results.",
+            "sentRows": int(),
+            "timing": any_obj(),
+            "plan": one_of([sref("PlanNode"), sref("CursorPlan")]),
+            "memory": any_obj(),
+            "rowsProduced": int(),
+            "commit": int(),
+            "datasetId": string(),
+            "io": open_schema! {
+                "pagesTruncated": boolean() => "True when the shared profiling epoch omitted pages because of its 65,536-entry inventory or range cap. False records no cap omission and does not promise complete coverage. Process counter snapshots omit this field.",
+            } => "Reads of the index and vocabulary files; present when the request has `profile=io`. Page fields describe the first-admitted best-effort sample shared by overlapping profiles. Touched and resident counts are additive lower bounds; broughtIn is the nonnegative sample resident-count delta, not a lower bound on the full-set delta or physical I/O. Numeric observations cover actual mapped value, kind and rank loads independently of advice; resident head copies add no mapped observations.",
+        },
+    }};
+    put_obj! { put, "Explain" => {
+        *"algebra": string() => "The algebra in SSE.",
+        *"plan": sref("PlanNode"),
+    }};
+    put_open! { put, "UpdateResult", "Statistics of a SPARQL update. With `receipt=true` or `Accept: application/x-sparkles+json` the body also has the members of a `Receipt`." => {
+        "inserted": int(),
+        "deleted": int(),
+        "operations": int(),
+        "memPeakBytes": int(),
+        "rowsProduced": int(),
+        "timing": any_obj(),
+    }};
+    put_open! { put, "PatchResult", "What applying an RDF Patch did. With `receipt=true` or `Accept: application/x-sparkles+json` the body also has the members of a `Receipt`." => {
+        "committed": boolean() => "Whether the patch made a commit.",
+        "inserted": int() => "`A` rows that added a quad.",
+        "deleted": int() => "`D` rows that removed a quad.",
+        "prefixesSet": int(),
+        "prefixesRemoved": int(),
+        "rows": int() => "The rows read, up to a `TA` that aborted the patch.",
+        "aborted": boolean() => "A `TA` row aborted the patch, and nothing was applied.",
+        "prevChecked": boolean() => "An own-dataset `prev` was successfully checked against the transaction head.",
+        "timing": any_obj(),
+    }};
+    put_open! { put, "WriteCount", "Fuseki's answer to a Graph Store write or an upload, the quads added. With a receipt it also has the members of a `Receipt`. Uploads of tables add `tables`." => {
+        "count": int(),
+        "tripleCount": int(),
+        "quadCount": int(),
+        "tables": array(any_obj()),
+    }};
 
     // --------------------------------------------------------------- formatter --
-    put(
-        "FormatOptions",
-        obj(
-            &[],
-            json!({
-                "lineWidth": { "type": "integer", "minimum": 40, "maximum": 400, "default": 100 },
-                "indentWidth": { "type": "integer", "minimum": 1, "maximum": 8, "default": 2 },
-                "prefixGroups": array(array(json!({ "type": "string" }))),
-                "typeShorthand": { "type": "boolean", "default": true },
-                "compactIris": { "type": "boolean", "default": true },
-                "quoteStyle": { "type": "string", "enum": ["double", "preserve"], "default": "double" },
-                "operatorPosition": { "type": "string", "enum": ["leading", "trailing"], "default": "leading" },
-                "alignValues": { "type": "boolean", "default": false },
-                "prunePrefixes": { "type": "boolean", "default": false },
-                "directiveStyle": { "type": "string", "enum": ["sparql", "turtle"], "default": "sparql" },
-                "turtleLayout": { "type": "string", "enum": ["diff", "conventional"], "default": "diff" },
-                "sort": { "type": "boolean", "default": false },
-            }),
-        ),
-    );
-    put(
-        "FormatRequest",
-        obj(
-            &["text"],
-            json!({
-                "text": { "type": "string" },
-                "language": sref("FormatLanguage"),
-                "cursorOffset": { "type": "integer", "description": "In UTF-16 code units." },
-                "options": sref("FormatOptions"),
-            }),
-        ),
-    );
+    put_obj! { put, "FormatOptions" => {
+        "lineWidth": int_range(40, 400).default_val(100),
+        "indentWidth": int_range(1, 8).default_val(2),
+        "prefixGroups": array(strings()),
+        "typeShorthand": boolean().default_val(true),
+        "compactIris": boolean().default_val(true),
+        "quoteStyle": string_enum(&["double", "preserve"]).default_val("double"),
+        "operatorPosition": string_enum(&["leading", "trailing"]).default_val("leading"),
+        "alignValues": boolean().default_val(false),
+        "prunePrefixes": boolean().default_val(false),
+        "directiveStyle": string_enum(&["sparql", "turtle"]).default_val("sparql"),
+        "turtleLayout": string_enum(&["diff", "conventional"]).default_val("diff"),
+        "sort": boolean().default_val(false),
+    }};
+    put_obj! { put, "FormatRequest" => {
+        *"text": string(),
+        "language": sref("FormatLanguage"),
+        "cursorOffset": int() => "In UTF-16 code units.",
+        "options": sref("FormatOptions"),
+    }};
     put(
         "FormatLanguage",
         string_enum(&[
             "sparql", "turtle", "trig", "ntriples", "nquads", "jsonld", "shaclc",
         ]),
     );
-    put(
-        "FormatResult",
-        obj(
-            &["text", "changed", "language", "cursorOffset", "warnings"],
-            json!({
-                "text": { "type": "string" },
-                "changed": { "type": "boolean" },
-                "language": { "type": "string" },
-                "cursorOffset": nullable("integer"),
-                "warnings": array(obj(&["code", "message", "line", "column"], json!({
-                    "code": { "type": "string" },
-                    "message": { "type": "string" },
-                    "line": { "type": "integer" },
-                    "column": { "type": "integer" },
-                }))),
-            }),
-        ),
-    );
+    put_obj! { put, "FormatResult" => {
+        *"text": string(),
+        *"changed": boolean(),
+        *"language": string(),
+        *"cursorOffset": nullable("integer"),
+        *"warnings": array(obj_schema! { *"code": string(), *"message": string(), *"line": int(), *"column": int() }),
+    }};
 
     // ---------------------------------------------------------- authentication --
-    put(
-        "AuthConfig",
-        json!({
-            "type": "object",
-            "required": ["enabled"],
-            "additionalProperties": true,
-            "properties": {
-                "enabled": { "type": "boolean" },
-                "methods": array(string_enum(&["oidc", "token", "password", "proxy"])),
-                "oidc": obj(&[], json!({ "loginUrl": { "type": "string" }, "displayName": { "type": "string" } })),
-                "cli": obj(&[], json!({
-                    "authorizeUrl": { "type": "string" },
-                    "deviceAuthorizationEndpoint": { "type": "string" },
-                    "tokenEndpoint": { "type": "string" },
-                    "deviceVerificationUri": { "type": "string" },
-                })),
-            },
-        }),
-    );
-    put(
-        "LoginRequest",
-        json!({
-            "type": "object",
-            "description": "A user and password, or an API token when `session.token_login` is on.",
-            "properties": {
-                "user": { "type": "string" },
-                "password": { "type": "string", "format": "password" },
-                "token": { "type": "string", "format": "password" },
-            },
-        }),
-    );
-    put(
-        "Logout",
-        obj(&["redirect"], json!({ "redirect": nullable("string") })),
-    );
-    put(
-        "TokenRequest",
-        obj(
-            &[],
-            json!({
-                "name": { "type": "string" },
-                "datasets": { "type": "object", "additionalProperties": sref("Level") },
-                "server": array(string_enum(&["metrics", "federate", "server-admin"])),
-                "expiresIn": { "type": "string", "examples": ["30d"] },
-            }),
-        ),
-    );
-    put(
-        "TokenInfo",
-        json!({
-            "type": "object",
-            "required": ["id"],
-            "additionalProperties": true,
-            "properties": {
-                "id": { "type": "string", "examples": ["tok_…"] },
-                "name": { "type": "string" },
-                "scope": { "type": "object" },
-                "created": { "type": "string", "format": "date-time" },
-                "expires": nullable("string"),
-                "lastUsed": nullable("string"),
-                "via": { "type": "string" },
-                "client": { "type": "string" },
-                "owner": { "type": "string" },
-            },
-        }),
-    );
+    put_open! { put, "AuthConfig" => {
+        *"enabled": boolean(),
+        "methods": array(string_enum(&["oidc", "token", "password", "proxy"])),
+        "oidc": obj_schema! { "loginUrl": string(), "displayName": string() },
+        "cli": obj_schema! {
+            "authorizeUrl": string(),
+            "deviceAuthorizationEndpoint": string(),
+            "tokenEndpoint": string(),
+            "deviceVerificationUri": string(),
+        },
+    }};
+    put_obj! { put, "LoginRequest", "A user and password, or an API token when `session.token_login` is on." => {
+        "user": string(),
+        "password": string().format("password"),
+        "token": string().format("password"),
+    }};
+    put_obj! { put, "Logout" => { *"redirect": nullable("string") }};
+    put_obj! { put, "TokenRequest" => {
+        "name": string(),
+        "datasets": map_of(sref("Level")),
+        "server": array(string_enum(&["metrics", "federate", "server-admin"])),
+        "expiresIn": string().examples(json!(["30d"])),
+    }};
+    put_open! { put, "TokenInfo" => {
+        *"id": string().examples(json!(["tok_…"])),
+        "name": string(),
+        "scope": any_obj(),
+        "created": date_time(),
+        "expires": nullable("string"),
+        "lastUsed": nullable("string"),
+        "via": string(),
+        "client": string(),
+        "owner": string(),
+    }};
     put(
         "TokenCreated",
-        json!({
-            "allOf": [
-                sref("TokenInfo"),
-                obj(&["token"], json!({ "token": { "type": "string", "description": "The secret, `spk_…`. It appears only in this response." } })),
-            ],
-        }),
+        all_of([
+            sref("TokenInfo"),
+            obj_schema! { *"token": string() => "The secret, `spk_…`. It appears only in this response." },
+        ]),
     );
-    put(
-        "TokenList",
-        obj(&["tokens"], json!({ "tokens": array(sref("TokenInfo")) })),
-    );
-    put(
-        "Revoked",
-        obj(&["revoked"], json!({ "revoked": { "type": "integer" } })),
-    );
-    put(
-        "DeviceAuthorization",
-        obj(
-            &[
-                "device_code",
-                "user_code",
-                "verification_uri",
-                "expires_in",
-                "interval",
-            ],
-            json!({
-                "device_code": { "type": "string" },
-                "user_code": { "type": "string", "examples": ["WDJB-MJHT"] },
-                "verification_uri": { "type": "string" },
-                "verification_uri_complete": { "type": "string" },
-                "expires_in": { "type": "integer" },
-                "interval": { "type": "integer" },
-            }),
-        ),
-    );
-    put(
-        "TokenGrant",
-        json!({
-            "type": "object",
-            "required": ["grant_type"],
-            "description": "RFC 8628 device code grant, or the authorization code grant of the browser login with PKCE.",
-            "properties": {
-                "grant_type": string_enum(&["urn:ietf:params:oauth:grant-type:device_code", "authorization_code"]),
-                "device_code": { "type": "string" },
-                "code": { "type": "string" },
-                "code_verifier": { "type": "string" },
-            },
-        }),
-    );
-    put(
-        "TokenGrantResponse",
-        json!({
-            "type": "object",
-            "required": ["access_token", "token_type"],
-            "additionalProperties": true,
-            "properties": {
-                "access_token": { "type": "string" },
-                "token_type": { "const": "Bearer" },
-                "expires_in": { "type": "integer" },
-                "token_id": { "type": "string" },
-                "principal": { "type": "string" },
-            },
-        }),
-    );
-    put(
-        "OAuthError",
-        obj(
-            &["error"],
-            json!({
-                "error": { "type": "string", "examples": ["authorization_pending", "slow_down", "access_denied", "expired_token", "invalid_request"] },
-                "error_description": { "type": "string" },
-            }),
-        ),
-    );
+    put_obj! { put, "TokenList" => { *"tokens": sref_array("TokenInfo") }};
+    put_obj! { put, "Revoked" => { *"revoked": int() }};
+    put_obj! { put, "DeviceAuthorization" => {
+        *"device_code": string(),
+        *"user_code": string().examples(json!(["WDJB-MJHT"])),
+        *"verification_uri": string(),
+        "verification_uri_complete": string(),
+        *"expires_in": int(),
+        *"interval": int(),
+    }};
+    put_obj! { put, "TokenGrant", "RFC 8628 device code grant, or the authorization code grant of the browser login with PKCE." => {
+        *"grant_type": string_enum(&["urn:ietf:params:oauth:grant-type:device_code", "authorization_code"]),
+        "device_code": string(),
+        "code": string(),
+        "code_verifier": string(),
+    }};
+    put_open! { put, "TokenGrantResponse" => {
+        *"access_token": string(),
+        *"token_type": const_val("Bearer"),
+        "expires_in": int(),
+        "token_id": string(),
+        "principal": string(),
+    }};
+    put_obj! { put, "OAuthError" => {
+        *"error": string().examples(json!(["authorization_pending", "slow_down", "access_denied", "expired_token", "invalid_request"])),
+        "error_description": string(),
+    }};
 
     // ---------------------------------------------- admin bodies, member by member --
     admin::put_all(&mut put);

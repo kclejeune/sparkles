@@ -1,0 +1,432 @@
+//! Resource catalog, source manager, linked data publishing, and OLS4 routes (C30).
+
+use super::{DELETE, GET, POST, PUT, RDF, license_warning, media};
+use crate::builders::*;
+use crate::{Op, Paths, op, sref};
+
+/// Source load and vocabulary management from spec C30.
+fn source_manager(p: &mut Paths) {
+    let write = |o: Op| {
+        o.param("ifMatch")
+            .errors(&[400, 403, 404, 408, 409, 412, 413, 502, 503, 507])
+    };
+    let manifest_commit = |o: Op| o.param("commit");
+
+    routes! { p, tag = "Catalog", see = "source-manager" => {
+        GET "/$/sources" => "listCatalogSources", "List catalog sources"
+            .doc("Lists source resources and their versions. Needs server admin.")
+            .ok("Catalog sources.", "ResourceList")
+            .errors(&[403, 503]);
+
+        POST "/$/sources/plan" => "planCatalogLoad", "Plan a source load"
+            .doc("Resolves pinned single-graph distributions without downloading. Needs server admin.")
+            .json_req("SourceRecipe")
+            .ok("Resolved plan.", "SourceLoadPlan")
+            .errors(&[400, 403, 404, 503]);
+
+        POST "/$/sources/harvest" => "harvestCatalogSources", "Preview harvested catalog entries"
+            .doc("Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs server admin.")
+            .json_req("SourceHarvestRequest")
+            .ok("Harvest preview.", "SourceHarvestPreview")
+            .errors(&[400, 403, 413]);
+
+        POST "/$/sources/{ds}/load" => "loadCatalogSources", "Replace graphs from pinned sources"
+            .doc("Verifies downloads and atomically replaces the recipe's named graphs on main. Needs server admin, Query access and Upload access to every target graph.")
+            .json_req("SourceRecipe")
+            .ok("Commit and manifest.", "SourceLoadResult")
+            .pipe(write);
+
+        GET "/$/sources/{ds}/manifests/{commit}" => "getSourceLoadManifest", "Read a source load manifest"
+            .doc("Checks the manifest against its commit annotation. Needs server admin and full Query access on main.")
+            .ok("Recorded provenance.", "SourceLoadManifest")
+            .errors(&[400, 403, 404, 503])
+            .pipe(manifest_commit);
+
+        POST "/$/sources/{ds}/manifests/{commit}/reload" => "reloadCatalogSources", "Reload graphs from a source manifest"
+            .doc("Uses the same pins, checksums and graph targets to make a new replacement commit on main. Needs server admin, full Query access and Upload access to every target graph.")
+            .ok("Commit and manifest.", "SourceLoadResult")
+            .pipe(manifest_commit)
+            .pipe(write);
+
+        GET "/$/resources/{id}/versions/{version}/recipe" => "getCatalogRecipe", "Get a dataset version's recipe"
+            .doc("Builds a recipe from the version's graph sources. Needs server admin.")
+            .ok("Dataset recipe.", "SourceRecipe")
+            .errors(&[400, 403, 404, 503]);
+
+        GET "/$/resources/{id}/versions/{version}/lock" => "getSourceImportLock", "Export a pinned import lock"
+            .doc("Returns transitive imports in stable order with version record digests. Needs server admin.")
+            .ok("Import lock.", "SourceImportLock")
+            .errors(&[400, 403, 404, 409, 503]);
+
+        POST "/$/resources/{id}/versions/{version}/lock" => "checkSourceImportLock", "Verify a pinned import lock"
+            .doc("Checks the document version, pins and digests against the current catalog. Needs server admin.")
+            .json_req("SourceImportLock")
+            .ok("Verified import lock.", "SourceImportLock")
+            .errors(&[400, 403, 404, 409, 503]);
+
+        POST "/$/resources/{id}/versions/{version}/bundle/{ds}" => "installVocabularyBundle", "Install pinned vocabulary graphs and prefixes"
+            .doc("Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs server admin, Query access and Upload access to every target graph.")
+            .ok("Commit and manifest.", "SourceLoadResult")
+            .pipe(write);
+
+        POST "/$/resources/{id}/mint/{ds}" => "mintVocabularyIri", "Mint a vocabulary IRI"
+            .doc("Uses the vocabulary's policy and records the reservation in a dedicated graph on main. Needs Query access to the whole dataset and Update access to the reservation graph.")
+            .json_req("VocabularyIriMintRequest")
+            .ok("Reserved IRI and commit.", "VocabularyIriReservation")
+            .pipe(write);
+    }}
+}
+
+/// The resource catalog of spec C30.
+pub(super) fn resources(p: &mut Paths) {
+    source_manager(p);
+    let rdf_or_json = |schema: &str| {
+        let mut m = Map::new();
+        m.insert("application/json".into(), props! { "schema": sref(schema) });
+        media(RDF, &mut m);
+        J::Object(m)
+    };
+    let format = string_enum(&[
+        "json", "turtle", "ntriples", "nquads", "trig", "rdfxml", "jsonld",
+    ]);
+    let etag = headers! { "ETag" => "The resource's entity tag." };
+
+    routes! { p, tag = "Catalog", see = "resource-catalog" => {
+        GET "/$/resources" => "listResources", "List the resource catalog"
+            .doc("Every source, vocabulary and dataset resource of the server with its versions, as JSON, or the catalog in DCAT 3 with PROV-O, SPDX, VANN and VoID on `Accept` or `format=`. Needs server `admin`.")
+            .query("format", format.clone(), "`json`, or the RDF syntax of the description. `Accept` decides when it is left out.")
+            .resp("200", "The catalog.", Some(rdf_or_json("ResourceList")))
+            .errors(&[400, 503]);
+
+        POST "/$/resources" => "createResource", "Add a resource"
+            .doc("Adds a resource with any initial versions, which may reference earlier ones in the list. A `mirrored` or `synced` ownership policy is refused, since this build keeps owned resources. Needs server `admin`.")
+            .json_req("ResourceCreate")
+            .json_h("201", "The resource, with `Location`.", "Resource", headers! {
+                "ETag" => "The resource's entity tag.",
+                "Location" => "The resource's route.",
+            })
+            .errors(&[400, 403, 404, 409, 503]);
+
+        GET "/$/resources/{id}" => "getResource", "Get a resource"
+            .doc("The resource with its `ETag`, or its description in DCAT on `Accept` or `format=`. Needs server `admin`.")
+            .query("format", format, "`json`, or the RDF syntax of the description.")
+            .resp_h("200", "The resource.", Some(rdf_or_json("Resource")), etag.clone())
+            .errors(&[400, 404, 503]);
+
+        PUT "/$/resources/{id}" => "replaceResource", "Replace a resource's description"
+            .doc("Replaces the descriptive members. The kind stays, and `versions` is refused, since versions are added and removed on their own routes. A change of the licences withdraws the acceptance of restricted terms. Needs server `admin`.")
+            .param("ifMatch")
+            .json_req("ResourceUpdate")
+            .json_h("200", "The resource.", "Resource", etag.clone())
+            .errors(&[400, 403, 404, 409, 412, 503]);
+
+        DELETE "/$/resources/{id}" => "deleteResource", "Remove a resource"
+            .doc("Removes a resource that no version of another resource references (`409 resource-in-use` otherwise). Needs server `admin`.")
+            .param("ifMatch")
+            .no_content("Removed.")
+            .errors(&[403, 404, 409, 412, 503]);
+
+        POST "/$/resources/{id}/versions" => "addResourceVersion", "Add a version"
+            .doc("Adds a version, which never changes afterwards. Its imports and graph sources pin versions that exist. Needs server `admin`.")
+            .json_req("ResourceVersionInput")
+            .json_h("201", "The resource with the new version.", "Resource", etag.clone())
+            .errors(&[400, 403, 404, 409, 503]);
+
+        DELETE "/$/resources/{id}/versions/{version}" => "deleteResourceVersion", "Remove a version"
+            .doc("Removes a version that nothing references (`409 resource-in-use` otherwise). Needs server `admin`.")
+            .no_content("Removed.")
+            .errors(&[403, 404, 409, 503]);
+
+        POST "/$/resources/{id}/acceptance" => "acceptResourceTerms", "Accept restricted terms"
+            .doc("Records the caller's acceptance of the resource's restricted terms, with the licences it accepts. A resource without restricted terms is `409 not-restricted`. Needs server `admin`.")
+            .see("resource-licences")
+            .json_h("200", "The resource.", "Resource", etag.clone())
+            .errors(&[403, 404, 409, 503]);
+
+        DELETE "/$/resources/{id}/acceptance" => "withdrawResourceTerms", "Withdraw an acceptance"
+            .doc("Withdraws the acceptance of the resource's terms. Needs server `admin`.")
+            .see("resource-licences")
+            .json_h("200", "The resource.", "Resource", etag)
+            .errors(&[403, 404, 503]);
+
+        GET "/$/resources/{id}/license" => "getResourceLicense", "Get a version's licence obligations"
+            .doc("The licences that apply to a version, propagated through its imports and its graphs' sources, the class of each graph, whether the data may be redistributed and the verdict of the licence gate under `serve --license-policy`. Needs server `admin`.")
+            .see("resource-licences")
+            .q_str("version", "The version; the current version by default.")
+            .ok("The report.", "LicenseReport")
+            .errors(&[404, 503]);
+
+        GET "/$/resources/{id}/notice" => "getResourceNotice", "Get a version's NOTICE"
+            .doc("The NOTICE of a version as plain text, with each licence, its attribution, its page and the graphs it covers. Needs server `admin`.")
+            .see("resource-licences")
+            .q_str("version", "The version; the current version by default.")
+            .resp("200", "The NOTICE.", Some(media_content([("text/plain", string())])))
+            .errors(&[404, 503]);
+
+        GET "/$/resources/{id}/header" => "getVocabularyHeader", "Read a vocabulary's header"
+            .doc("Reads the `owl:Ontology` or `skos:ConceptScheme` header of each graph that holds the vocabulary, under the caller's grants and the server's query timeout and budgets, and lists where it disagrees with the current version's record. Changes nothing. Needs server `admin`.")
+            .see("vocabulary-resources")
+            .ok("The headers.", "VocabularyHeader")
+            .errors(&[404, 409, 503]);
+
+        GET "/$/resources/{id}/recipes" => "getVocabularyRecipes", "Export PURL or w3id redirection recipes"
+            .doc("Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs server `admin`.")
+            .see("linked-data-publishing")
+            .q_enum("kind", &["w3id", "htaccess", "purl"], "Recipe target (`w3id` by default).")
+            .q_str("base", "Public `http(s)` base URL of this Sparkles server.")
+            .q_str("mount", "Optional `.htaccess` directory mount to strip from `RewriteRule` patterns (defaults to the shared first path segment for `w3id`, or site root for `htaccess`).")
+            .q_enum("format", &["text", "json"], "Response format (`text` by default).")
+            .resp_h("200", "The generated recipe.", Some(media_content([
+                ("text/plain", string()),
+                ("application/json", sref("RecipeExport")),
+            ])), headers! { "Vary" => "`Accept`." })
+            .errors(&[400, 404, 409, 503]);
+
+        POST "/$/resources/{id}/install/{ds}" => "installVocabularyPrefixes", "Install a vocabulary's prefixes"
+            .doc("Binds the namespaces of the vocabulary and of the vocabularies its current version imports as prefixes of the dataset in one settings write, which honours the operator's locks and the prefix limit. A prefix the dataset binds to another IRI is `409 prefix-conflict` unless `replace=true`. Needs `admin` on the dataset.")
+            .see("vocabulary-resources")
+            .q_bool("replace", "Rebind prefixes that the dataset binds to other IRIs.")
+            .ok("What the write bound.", "PrefixInstall")
+            .errors(&[400, 403, 404, 409, 503]);
+    }}
+
+    let ld_content = || {
+        media_content([
+            ("text/html", string()),
+            ("text/turtle", string()),
+            ("application/ld+json", string()),
+            ("application/rdf+xml", string()),
+            ("application/n-triples", string()),
+        ])
+    };
+    let ld_headers = headers! {
+        "Vary" => "`Accept`.",
+        "Link" => "Alternate representation links (and `rel=\"original\"` for historical snapshots of live IRIs).",
+        "Sparkles-Describe-Truncated" => "`true` when the bounded DESCRIBE reached its triple or term limit.",
+        "Sparkles-At" => "Resolved point-in-time selector when reading a single dataset's pinned snapshot or historical state.",
+        "Sparkles-Head" => "Current head commit sequence of the resolved dataset when reading a historical state.",
+        "Memento-Datetime" => "HTTP-date timestamp of the resolved historical commit (RFC 7089).",
+        "Content-Security-Policy" => "Script-free Content Security Policy sent on `text/html` responses.",
+        "Sparkles-License-Warning": license_warning(),
+    };
+    let ld_redirect_headers = headers! {
+        "Location" => "The document URL for the negotiated representation.",
+        "Vary" => "`Accept`.",
+        "Sparkles-License-Warning": license_warning(),
+    };
+    let ld_vary_header = headers! { "Vary" => "`Accept`." };
+    let ld_common = |o: Op| {
+        o.see("linked-data-publishing")
+            .q_enum("format", &["html", "turtle", "jsonld", "rdfxml", "ntriples"], "Override `Accept` negotiation (`html`, `turtle`, `jsonld`, `rdfxml` or `ntriples`).")
+            .q_str("version", "Catalog version name to resolve against its pinned snapshot.")
+            .params(&[
+                "at",
+                "describe",
+                "describeLabels",
+                "describeReifiers",
+                "describeMaxTriples",
+                "describeMaxDepth",
+            ])
+            .resp_h("200", "The negotiated HTML or bounded DESCRIBE RDF representation.", Some(ld_content()), ld_headers.clone())
+            .json_h("406", "No supported representation matches `Accept`.", "Error", ld_vary_header.clone())
+            .errors(&[400, 403, 404, 408, 410, 503, 507])
+    };
+
+    routes! { p, tag = "Catalog" => {
+        GET "/$/ld" => "resolveLinkedData", "Resolve a hosted IRI with content negotiation"
+            .doc("Resolves an IRI under a hosted vocabulary namespace or configured version IRI. Slash IRIs answer `303 See Other` with `Vary: Accept` to `/$/ld/doc`; hash IRIs answer `200 OK` directly. Shows only data the caller is permitted to read.")
+            .q_req_str("iri", "The absolute IRI to resolve.")
+            .resp_h("303", "Redirect from a slash IRI to its negotiated document representation.", None, ld_redirect_headers.clone())
+            .pipe(ld_common);
+
+        GET "/$/ld/doc" => "getLinkedDataDocument", "Get the document representation of a hosted IRI"
+            .doc("Returns the negotiated HTML or bounded `DESCRIBE` RDF representation of a hosted IRI directly with `200 OK` and `Vary: Accept`. Shows only data the caller is permitted to read.")
+            .q_req_str("iri", "The absolute IRI to describe.")
+            .pipe(ld_common);
+
+        GET "/$/ld/ns/{prefix}" => "resolveHostedNamespace", "Resolve a hosted namespace root by prefix"
+            .doc("Resolves the namespace IRI owned by `prefix`. Hash namespaces answer `200 OK` directly; slash namespaces answer `303 See Other` with `Vary: Accept`.")
+            .resp_h("303", "Redirect from a slash namespace IRI to its negotiated document representation.", None, ld_redirect_headers.clone())
+            .pipe(ld_common);
+
+        GET "/$/ld/ns/{prefix}/" => "resolveHostedNamespaceSlash", "Resolve a hosted namespace root by prefix with a trailing slash"
+            .doc("Resolves the namespace IRI owned by `prefix`, matching PURL partial redirects with an empty suffix. Hash namespaces answer `200 OK` directly; slash namespaces answer `303 See Other` with `Vary: Accept`.")
+            .resp_h("303", "Redirect from a slash namespace IRI to its negotiated document representation.", None, ld_redirect_headers.clone())
+            .pipe(ld_common);
+
+        GET "/$/ld/ns/{prefix}/{*local}" => "resolveHostedTerm", "Resolve a term under a hosted namespace prefix"
+            .doc("Resolves `<namespace_iri><local>` for the hosted namespace owned by `prefix`. Slash IRIs answer `303 See Other` with `Vary: Accept`; hash IRIs answer `200 OK` directly.")
+            .resp_h("303", "Redirect from a slash IRI to its negotiated document representation.", None, ld_redirect_headers)
+            .pipe(ld_common);
+    }}
+
+    publication(p);
+}
+
+fn publication(p: &mut Paths) {
+    let begin = |route, id, title| {
+        op(GET, route, id, "Catalog", title)
+            .see("linked-data-publishing")
+            .errors(&[400, 404, 408, 429, 503, 507])
+    };
+    let cache = headers! { "Cache-Control" => "Private, with storage prohibited." };
+    let doc_headers = headers! {
+        "Cache-Control" => "Private, with storage prohibited.",
+        "Content-Disposition" => "Attachment for a static HTML export when download is true.",
+        "Content-Security-Policy" => "Script-free Content Security Policy.",
+        "Sparkles-License-Warning": license_warning(),
+    };
+    for (route, id, title) in [
+        (
+            "/$/ontology/{ds}/doc",
+            "getOntologyDocumentation",
+            "Get dataset ontology documentation",
+        ),
+        (
+            "/$/ld/resources/{id}/doc",
+            "getCatalogDocumentation",
+            "Get catalog resource documentation",
+        ),
+    ] {
+        p.add(
+            begin(route, id, title)
+                .doc("Generates self-contained HTML from the asserted RDF the caller can query. The licence policy can refuse publication with `403 license-policy-refused`.")
+                .q_str("iri", "Render one term's documentation instead of the whole scope.")
+                .q_bool("download", "Download a standalone HTML file.")
+                .resp_h("200", "The generated documentation.", Some(media_content([("text/html", string())])), doc_headers.clone())
+                .errors(&[403]),
+        );
+    }
+
+    let search_schema = obj_schema! {
+        *"total": int(),
+        *"hits": array(obj_schema! {
+            *"iri": string(),
+            *"ontology": string(),
+            *"label": string(),
+            *"kind": string_enum(&["class", "property", "individual", "ontology"]),
+            *"documentation": string(),
+        }),
+        *"facets": map_of(int()),
+    };
+    p.add(
+        begin("/$/ld/search", "searchCatalogTerms", "Search published terms")
+            .doc("Searches the caller's readable catalog terms. Facets count every match in each ontology before paging.")
+            .q_req_str("q", "The search text, at most 1000 bytes.")
+            .q_enum("mode", &["hybrid", "lexical", "vector", "prefix"], "Ranking or autocomplete mode. The default is hybrid.")
+            .q_str("ontology", "Repeat or pass comma-separated catalog resource ids.")
+            .q_str("lang", "Preferred label language.")
+            .q_int("limit", "The page size, 1 to 100. The default is 20.")
+            .q_int("offset", "The number of matches to skip. Offset plus limit must be at most 10000.")
+            .json_inline_h("200", "Visible matches and ontology facets.", search_schema, cache.clone()),
+    );
+
+    let ols_reply = |op: Op, description, required: &[&str]| {
+        let schema = any_obj().open_obj().extra(
+            "required",
+            J::Array(required.iter().map(|r| J::String((*r).into())).collect()),
+        );
+        op.json_inline_h("200", description, schema, cache.clone())
+    };
+    let ols_page = |op: Op| {
+        op.q_int("page", "The zero-based page number.")
+            .q_int("size", "The page size, 1 to 100. The default is 20.")
+            .q_str("lang", "Preferred label language.")
+    };
+
+    p.add(ols_reply(
+        begin("/ols4/api", "getOlsIndex", "Discover OLS resources"),
+        "Links to the OLS4-compatible endpoints.",
+        &["_links"],
+    ));
+    for (route, id, title) in [
+        ("/ols4/api/search", "searchOlsTerms", "Search OLS terms"),
+        ("/ols4/api/select", "selectOlsTerms", "Select OLS terms"),
+        (
+            "/ols4/api/suggest",
+            "suggestOlsTerms",
+            "Autocomplete OLS labels and synonyms",
+        ),
+    ] {
+        let search = begin(route, id, title)
+            .q_req_str("q", "The search text, at most 1000 bytes.")
+            .q_int("rows", "The page size, 1 to 100. The default is 10.")
+            .q_int(
+                "start",
+                "The number of matches to skip. Start plus rows must be at most 10000.",
+            )
+            .q_str(
+                "ontology",
+                "Repeat or pass comma-separated catalog resource ids.",
+            )
+            .q_str("type", "Repeat or pass comma-separated entity types.")
+            .q_str("lang", "Preferred label language.")
+            .q_str(
+                "queryFields",
+                "Comma-separated label, synonym, description or identifier fields.",
+            )
+            .q_bool("obsoletes", "Include obsolete terms.");
+        let search = if route.ends_with("/suggest") {
+            search
+        } else {
+            search.q_bool("exact", "Match complete normalized values only.")
+        };
+        p.add(ols_reply(
+            search,
+            "An OLS4 search response.",
+            &["response", "responseHeader"],
+        ));
+    }
+
+    let hal = &["_embedded", "_links", "page"];
+    p.add(ols_reply(
+        ols_page(begin(
+            "/ols4/api/ontologies",
+            "listOlsOntologies",
+            "List OLS ontologies",
+        )),
+        "A page of visible catalog ontologies.",
+        hal,
+    ));
+    p.add(ols_reply(
+        begin(
+            "/ols4/api/ontologies/{id}",
+            "getOlsOntology",
+            "Get an OLS ontology",
+        )
+        .q_str("lang", "Preferred label language."),
+        "Visible ontology metadata.",
+        &["ontologyId", "config", "_links"],
+    ));
+    p.add(ols_reply(
+        ols_page(begin(
+            "/ols4/api/ontologies/{id}/terms",
+            "listOlsTerms",
+            "List OLS terms",
+        ))
+        .q_str("iri", "Filter by an absolute term IRI.")
+        .q_str("short_form", "Filter by the short form.")
+        .q_str("obo_id", "Filter by the OBO identifier."),
+        "A page of visible ontology terms.",
+        hal,
+    ));
+    p.add(ols_reply(
+        begin(
+            "/ols4/api/ontologies/{id}/terms/{iri}",
+            "getOlsTerm",
+            "Get an OLS term",
+        )
+        .q_str("lang", "Preferred label language."),
+        "The visible term document.",
+        &["iri", "label", "ontology_name", "_links"],
+    ));
+    p.add(ols_reply(
+        ols_page(begin(
+            "/ols4/api/ontologies/{id}/terms/{iri}/{relation}",
+            "getOlsTermRelations",
+            "Browse the asserted OLS hierarchy",
+        )),
+        "A page of visible parents, children, ancestors or descendants.",
+        hal,
+    ));
+}

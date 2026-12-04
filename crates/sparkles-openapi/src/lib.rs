@@ -7,9 +7,15 @@
 //! authorization layer. A test compares the paths with the route table, and the
 //! document with its checked-in copy, `docs/openapi.json`.
 
+pub(crate) mod builders;
 mod paths;
 mod schemas;
 mod yaml;
+
+use builders::{
+    SchemaExt, any_obj, boolean, hdr, headers, int, int_range, int0, int1, json_media, num, props,
+    string, string_enum, strings,
+};
 
 use http::Method;
 use serde_json::{Map, Value as J, json};
@@ -163,6 +169,41 @@ impl Op {
         self
     }
 
+    /// Apply a transform closure to this operation.
+    pub fn pipe(self, f: impl FnOnce(Self) -> Self) -> Self {
+        f(self)
+    }
+
+    /// An optional string query parameter.
+    pub fn q_str(self, name: &str, description: &str) -> Self {
+        self.query(name, string(), description)
+    }
+
+    /// A required string query parameter.
+    pub fn q_req_str(self, name: &str, description: &str) -> Self {
+        self.query_req(name, string(), description)
+    }
+
+    /// An optional integer query parameter.
+    pub fn q_int(self, name: &str, description: &str) -> Self {
+        self.query(name, int(), description)
+    }
+
+    /// An optional boolean query parameter.
+    pub fn q_bool(self, name: &str, description: &str) -> Self {
+        self.query(name, boolean(), description)
+    }
+
+    /// An optional string-enum query parameter.
+    pub fn q_enum(self, name: &str, values: &[&str], description: &str) -> Self {
+        self.query(name, string_enum(values), description)
+    }
+
+    /// An optional string header parameter.
+    pub fn hdr_str(self, name: &str, description: &str) -> Self {
+        self.header(name, string(), description)
+    }
+
     /// The request body: `content` maps media types to media type objects.
     pub fn body(mut self, required: bool, description: &str, content: J) -> Self {
         self.obj.insert(
@@ -174,8 +215,27 @@ impl Op {
 
     /// A JSON request body of a named schema.
     pub fn json_body(self, required: bool, schema: &str) -> Self {
-        let content = json!({ "application/json": { "schema": sref(schema) } });
-        self.body(required, "", content)
+        self.body(required, "", json_media(sref(schema)))
+    }
+
+    /// A required JSON request body of a named schema.
+    pub fn json_req(self, schema: &str) -> Self {
+        self.json_body(true, schema)
+    }
+
+    /// An optional JSON request body of a named schema.
+    pub fn json_opt(self, schema: &str) -> Self {
+        self.json_body(false, schema)
+    }
+
+    /// A JSON request body of a named schema with a description.
+    pub fn json_body_desc(self, required: bool, description: &str, schema: &str) -> Self {
+        self.body(required, description, json_media(sref(schema)))
+    }
+
+    /// A JSON request body with an inline schema.
+    pub fn json_inline_body(self, required: bool, description: &str, schema: J) -> Self {
+        self.body(required, description, json_media(schema))
     }
 
     /// A response with `content` (media types to media type objects), or none.
@@ -218,20 +278,47 @@ impl Op {
 
     /// A JSON response of a named schema.
     pub fn json(self, status: &str, description: &str, schema: &str) -> Self {
-        self.resp(
-            status,
-            description,
-            Some(json!({ "application/json": { "schema": sref(schema) } })),
-        )
+        self.resp(status, description, Some(json_media(sref(schema))))
+    }
+
+    /// A `200` JSON response of a named schema.
+    pub fn ok(self, description: &str, schema: &str) -> Self {
+        self.json("200", description, schema)
+    }
+
+    /// A `201` JSON response of a named schema.
+    pub fn created(self, description: &str, schema: &str) -> Self {
+        self.json("201", description, schema)
+    }
+
+    /// A `202` JSON response of a named schema.
+    pub fn accepted(self, description: &str, schema: &str) -> Self {
+        self.json("202", description, schema)
+    }
+
+    /// A JSON response of a named schema with headers.
+    pub fn json_h(self, status: &str, description: &str, schema: &str, headers: J) -> Self {
+        self.resp_h(status, description, Some(json_media(sref(schema))), headers)
     }
 
     /// A JSON response of an inline schema.
     pub fn json_inline(self, status: &str, description: &str, schema: J) -> Self {
-        self.resp(
-            status,
-            description,
-            Some(json!({ "application/json": { "schema": schema } })),
-        )
+        self.resp(status, description, Some(json_media(schema)))
+    }
+
+    /// A `200` JSON response of an inline schema.
+    pub fn ok_inline(self, description: &str, schema: J) -> Self {
+        self.json_inline("200", description, schema)
+    }
+
+    /// A `200` JSON response of a free-form `{ "type": "object" }` schema.
+    pub fn ok_obj(self, description: &str) -> Self {
+        self.json_inline("200", description, any_obj())
+    }
+
+    /// A JSON response of an inline schema with headers.
+    pub fn json_inline_h(self, status: &str, description: &str, schema: J, headers: J) -> Self {
+        self.resp_h(status, description, Some(json_media(schema)), headers)
     }
 
     /// `202` with the `Task` that does the work.
@@ -431,545 +518,444 @@ impl Paths {
 
 fn error_responses() -> Map<String, J> {
     let err = |d: &str| {
-        json!({
-            "description": d,
-            "content": { "application/json": { "schema": sref("Error") } },
-        })
+        props! {
+            "description": d.into(),
+            "content": json_media(sref("Error")),
+        }
     };
-    let retry = json!({
-        "Retry-After": { "description": "Seconds to wait before trying again.", "schema": { "type": "integer" } },
-    });
+    let retry = headers! {
+        "Retry-After": hdr("Seconds to wait before trying again.", int()),
+    };
     let mut m = Map::new();
-    let mut put = |k: &str, v: J| {
-        m.insert(k.into(), v);
-    };
-    put(
-        "BadRequest",
-        err("A parse error, a bad parameter or a malformed body."),
-    );
-    let mut unauth = err("Missing or invalid credentials.");
-    unauth["headers"] = json!({
-        "WWW-Authenticate": { "description": "The challenge: `Bearer realm=\"sparkles\"`, and `Basic` for browsers or when users are configured.", "schema": { "type": "string" } },
-    });
-    put("Unauthorized", unauth);
-    put(
-        "Forbidden",
-        err(
+    for (name, desc) in [
+        (
+            "BadRequest",
+            "A parse error, a bad parameter or a malformed body.",
+        ),
+        (
+            "Forbidden",
             "The caller lacks the permission, a cross-origin request was refused, or the CSRF token is missing.",
         ),
-    );
-    put(
-        "NotFound",
-        err(
+        (
+            "NotFound",
             "An unknown dataset or resource. A dataset the caller may not read answers the same way.",
         ),
-    );
-    put(
-        "BadGateway",
-        err(
+        (
+            "BadGateway",
             "A server the request contacts on the caller's behalf failed or was refused, such as a notification channel.",
         ),
-    );
-    put(
-        "MethodNotAllowed",
-        err("The method is not allowed here, such as an update sent with GET."),
-    );
-    put(
-        "Timeout",
-        err("The request ran out of time. `timeoutSeconds` names the timeout that applied."),
-    );
-    put(
-        "Conflict",
-        err("The request conflicts with the current state."),
-    );
-    put(
-        "Gone",
-        err(
+        (
+            "MethodNotAllowed",
+            "The method is not allowed here, such as an update sent with GET.",
+        ),
+        (
+            "Timeout",
+            "The request ran out of time. `timeoutSeconds` names the timeout that applied.",
+        ),
+        ("Conflict", "The request conflicts with the current state."),
+        (
+            "Gone",
             "The commit or state is no longer kept (`history-gone`). An unresolved pruned time omits `commit` and includes its canonical `at` selector.",
         ),
-    );
-    put(
-        "PreconditionFailed",
-        err("`If-Match` or `If-None-Match` failed (`code: precondition-failed`)."),
-    );
-    put(
-        "PreconditionRequired",
-        err(
+        (
+            "PreconditionFailed",
+            "`If-Match` or `If-None-Match` failed (`code: precondition-failed`).",
+        ),
+        (
+            "PreconditionRequired",
             "The change must name the revision it starts from in `If-Match` (`code: precondition-required`).",
         ),
-    );
-    put("PayloadTooLarge", err("The body is over its ceiling."));
-    put(
-        "UnsupportedMediaType",
-        err("An unsupported `Content-Type` or `Content-Encoding`."),
-    );
-    put(
-        "Unprocessable",
-        err(
+        ("PayloadTooLarge", "The body is over its ceiling."),
+        (
+            "UnsupportedMediaType",
+            "An unsupported `Content-Type` or `Content-Encoding`.",
+        ),
+        (
+            "Unprocessable",
             "The write-time validation guard rejected the write, or the formatter refused its output.",
         ),
+        ("NotImplemented", "The build lacks the feature."),
+        ("Error", "An error. Every error has this body."),
+    ] {
+        m.insert(name.into(), err(desc));
+    }
+    m.insert("Unauthorized".into(), err("Missing or invalid credentials.").extra(
+        "headers",
+        headers! {
+            "WWW-Authenticate" => "The challenge: `Bearer realm=\"sparkles\"`, and `Basic` for browsers or when users are configured.",
+        },
+    ));
+    m.insert(
+        "TooManyRequests".into(),
+        err("Over a rate limit.").extra("headers", retry.clone()),
     );
-    let mut many = err("Over a rate limit.");
-    many["headers"] = retry.clone();
-    put("TooManyRequests", many);
-    put("NotImplemented", err("The build lacks the feature."));
-    let mut unavailable = err(
-        "Cancelled, over a concurrency limit, offline, being restored, the identity provider is unreachable, or authentication kept overlapping an authority change (`authority-changed`), which is safe to retry and is not a failed credential.",
+    m.insert(
+        "Unavailable".into(),
+        err("Cancelled, over a concurrency limit, offline, being restored, the identity provider is unreachable, or authentication kept overlapping an authority change (`authority-changed`), which is safe to retry and is not a failed credential.")
+            .extra("headers", retry),
     );
-    unavailable["headers"] = retry;
-    put("Unavailable", unavailable);
-    put(
-        "InsufficientStorage",
-        json!({
-            "description": "Over a budget (`budget`), a storage quota or the free-disk reserve.",
-            "content": { "application/json": { "schema": sref("BudgetError") } },
-        }),
-    );
-    put("Error", err("An error. Every error has this body."));
+    m.insert("InsufficientStorage".into(), props! {
+        "description": "Over a budget (`budget`), a storage quota or the free-disk reserve.".into(),
+        "content": json_media(sref("BudgetError")),
+    });
     m
 }
 
 fn parameters(setting_kinds: &[&str]) -> Map<String, J> {
-    let path = |name: &str, d: &str| json!({ "name": name, "in": "path", "required": true, "schema": { "type": "string" }, "description": d });
-    let q = |name: &str, schema: J, d: &str| json!({ "name": name, "in": "query", "schema": schema, "description": d });
-    let h = |name: &str, schema: J, d: &str| json!({ "name": name, "in": "header", "schema": schema, "description": d });
-    let s = || json!({ "type": "string" });
-    let mut m = Map::new();
-    let mut put = |k: &str, v: J| {
-        m.insert(k.into(), v);
+    let param = |loc: &str, name: &str, required: bool, schema: J, d: &str| {
+        let mut p = props! {
+            "name": name.into(),
+            "in": loc.into(),
+            "schema": schema,
+            "description": d.into(),
+        };
+        if required {
+            p = p.extra("required", true);
+        }
+        p
     };
-    let mut ds = path("ds", "The dataset name.");
-    ds["schema"]["pattern"] = "^[A-Za-z0-9_.-]+$".into();
-    put("ds", ds);
-    put(
-        "name",
-        path(
+    let mut m = Map::new();
+    for (name, schema, desc) in [
+        (
+            "ds",
+            string().pattern("^[A-Za-z0-9_.-]+$"),
+            "The dataset name.",
+        ),
+        (
             "name",
+            string(),
             "The name of the stored query, snapshot, vector index, branch, ingest profile or model secret.",
         ),
-    );
-    let mut kind = path("kind", "The dataset or server-wide settings kind.");
-    kind["schema"]["enum"] = json!(setting_kinds);
-    put("kind", kind);
-    put(
-        "id",
-        path("id", "The id of the task, token, lock or catalog resource."),
-    );
-    put(
-        "channel",
-        path("channel", "The name of a notification channel."),
-    );
-    put("task", path("task", "The id of the ingestion task."));
-    put("version", path("version", "A version of the resource."));
-    let mut commit = path("commit", "The commit sequence of the source load.");
-    commit["schema"] = json!({ "type": "integer", "minimum": 0 });
-    put("commit", commit);
-    put(
-        "prefix",
-        path("prefix", "A hosted vocabulary namespace prefix."),
-    );
-    put(
-        "local",
-        path(
+        (
+            "kind",
+            string_enum(setting_kinds),
+            "The dataset or server-wide settings kind.",
+        ),
+        (
+            "id",
+            string(),
+            "The id of the task, token, lock or catalog resource.",
+        ),
+        ("channel", string(), "The name of a notification channel."),
+        ("task", string(), "The id of the ingestion task."),
+        ("version", string(), "A version of the resource."),
+        ("commit", int0(), "The commit sequence of the source load."),
+        ("prefix", string(), "A hosted vocabulary namespace prefix."),
+        (
             "local",
+            string(),
             "The local path appended to the hosted namespace IRI.",
         ),
-    );
-    put(
-        "iri",
-        path("iri", "The absolute term IRI, percent-encoded twice."),
-    );
-    let mut relation = path("relation", "The asserted hierarchy traversal.");
-    relation["schema"]["enum"] = json!(["parents", "children", "ancestors", "descendants"]);
-    put("relation", relation);
-    put("repo", path("repo", "The backup repository."));
-    put(
-        "remote",
-        path("remote", "The configured git sync remote name."),
-    );
-    put("backup", path("backup", "The backup's id."));
-    put("policy", path("policy", "The backup policy."));
-    put(
-        "reference",
-        path("reference", "A commit: `42`, `commit:42` or `head`."),
-    );
-    put(
-        "user_code",
-        path(
+        (
+            "iri",
+            string(),
+            "The absolute term IRI, percent-encoded twice.",
+        ),
+        (
+            "relation",
+            string_enum(&["parents", "children", "ancestors", "descendants"]),
+            "The asserted hierarchy traversal.",
+        ),
+        ("repo", string(), "The backup repository."),
+        ("remote", string(), "The configured git sync remote name."),
+        ("backup", string(), "The backup's id."),
+        ("policy", string(), "The backup policy."),
+        (
+            "reference",
+            string(),
+            "A commit: `42`, `commit:42` or `head`.",
+        ),
+        (
             "user_code",
+            string(),
             "The user code of a device login, such as `WDJB-MJHT`.",
         ),
-    );
-    put(
-        "graph",
-        path(
+        (
             "graph",
+            string(),
             "The rest of the path, which may hold slashes. The graph is the one whose IRI is the request URL without its query.",
         ),
-    );
-    put(
-        "path",
-        path(
+        (
             "path",
+            string(),
             "The relative file path inside a replication capture, which may contain slashes.",
         ),
-    );
-    put(
-        "minCommit",
-        q(
+    ] {
+        m.insert(name.into(), param("path", name, true, schema, desc));
+    }
+    for (key, name, schema, desc) in [
+        (
             "minCommit",
-            json!({ "type": "integer", "minimum": 0 }),
+            "minCommit",
+            int0(),
             "Minimum commit sequence a dataset read must observe (read-your-writes).",
         ),
-    );
-    put(
-        "minCommitWait",
-        q(
+        (
             "minCommitWait",
-            json!({ "type": "integer", "minimum": 0, "maximum": 60 }),
+            "minCommitWait",
+            int_range(0, 60),
             "Maximum seconds to wait for `minCommit` before returning 503.",
         ),
-    );
-    put(
-        "sparklesMinCommit",
-        h(
-            "Sparkles-Min-Commit",
-            json!({ "type": "integer", "minimum": 0 }),
-            "Header form of `minCommit`: minimum commit sequence a read must observe.",
-        ),
-    );
-    put(
-        "sparklesMinCommitWait",
-        h(
-            "Sparkles-Min-Commit-Wait",
-            json!({ "type": "integer", "minimum": 0, "maximum": 60 }),
-            "Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`.",
-        ),
-    );
-    put(
-        "sparklesDatasetId",
-        h(
-            "Sparkles-Dataset-Id",
-            s(),
-            "Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls).",
-        ),
-    );
-    put(
-        "at",
-        q(
+        (
             "at",
-            s(),
+            "at",
+            string(),
             "The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`.",
         ),
-    );
-    put(
-        "branch",
-        q(
+        (
             "branch",
-            s(),
+            "branch",
+            string(),
             "The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree.",
         ),
-    );
-    put(
-        "timeout",
-        q(
+        (
             "timeout",
-            json!({ "type": "number" }),
+            "timeout",
+            num(),
             "Seconds. Capped at the server's `--max-timeout`.",
         ),
-    );
-    put(
-        "format",
-        q(
+        (
             "format",
-            s(),
+            "format",
+            string(),
             "The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter.",
         ),
-    );
-    put(
-        "reasoning",
-        q(
+        (
             "reasoning",
-            json!({ "type": "boolean" }),
+            "reasoning",
+            boolean(),
             "Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off.",
         ),
-    );
-    put(
-        "queryReasoning",
-        q(
+        (
+            "queryReasoning",
             "reasoning",
-            json!({ "type": "string", "enum": ["true", "false", "materialized", "demand"] }),
+            string_enum(&["true", "false", "materialized", "demand"]),
             "`true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `false` reads the asserted data alone and also turns RDFS on read off.",
         ),
-    );
-    put(
-        "reasoningProfile",
-        q(
+        (
             "reasoningProfile",
-            json!({ "type": "string", "enum": ["rdfs", "rdfs-simple", "owl-rl"] }),
+            "reasoningProfile",
+            string_enum(&["rdfs", "rdfs-simple", "owl-rl"]),
             "The rules of `reasoning=demand`. The default is the profile of the last materialization.",
         ),
-    );
-    put(
-        "maxDerived",
-        q(
+        (
             "maxDerived",
-            json!({ "type": "integer", "minimum": 1 }),
+            "maxDerived",
+            int1(),
             "The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`.",
         ),
-    );
-    put(
-        "graphSel",
-        q(
+        (
+            "graphSel",
             "graph",
-            s(),
+            string(),
             "`default`, `union` or a graph IRI. `urn:x-arq:DefaultGraph` and `urn:x-arq:UnionGraph` work too.",
         ),
-    );
-    put(
-        "limit",
-        q(
-            "limit",
-            json!({ "type": "integer", "minimum": 1 }),
-            "The page size.",
-        ),
-    );
-    put(
-        "cursor",
-        q(
+        ("limit", "limit", int1(), "The page size."),
+        (
             "cursor",
-            s(),
+            "cursor",
+            string(),
             "The `next` of the previous page. Send the same selection with it.",
         ),
-    );
-    put(
-        "dryRun",
-        q(
+        (
             "dryRun",
-            json!({ "type": "boolean" }),
+            "dryRun",
+            boolean(),
             "Run the write as a preview and roll it back. `dryRun` with no value means true.",
         ),
-    );
-    put(
-        "changes",
-        q(
+        (
             "changes",
-            json!({ "type": "integer", "minimum": 0, "maximum": 10000 }),
+            "changes",
+            int_range(0, 10000),
             "With `dryRun`: list up to this many changed quads.",
         ),
-    );
-    put(
-        "receipt",
-        q(
+        (
             "receipt",
-            json!({ "type": "boolean" }),
+            "receipt",
+            boolean(),
             "Add a commit receipt to the body.",
         ),
-    );
-    put(
-        "validate",
-        q(
+        (
             "validate",
-            json!({ "type": "boolean" }),
+            "validate",
+            boolean(),
             "`false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`).",
         ),
-    );
-    put(
-        "defaultGraphUri",
-        q(
+        (
+            "defaultGraphUri",
             "default-graph-uri",
-            json!({ "type": "array", "items": { "type": "string" } }),
+            strings(),
             "The graphs of the default graph (SPARQL Protocol).",
         ),
-    );
-    put(
-        "namedGraphUri",
-        q(
+        (
+            "namedGraphUri",
             "named-graph-uri",
-            json!({ "type": "array", "items": { "type": "string" } }),
+            strings(),
             "The named graphs (SPARQL Protocol).",
         ),
-    );
-    put(
-        "execution",
-        q(
+        (
             "execution",
-            json!({ "type": "string", "enum": ["eager", "streaming", "auto"], "default": "auto" }),
+            "execution",
+            string_enum(&["eager", "streaming", "auto"]).default_val("auto"),
             "Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams.",
         ),
-    );
-    put(
-        "profile",
-        q(
+        (
             "profile",
-            json!({ "type": "string", "enum": ["io"] }),
+            "profile",
+            string_enum(&["io"]),
             "`io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`.",
         ),
-    );
-    put(
-        "send",
-        q(
+        (
             "send",
-            json!({ "type": "integer" }),
+            "send",
+            int(),
             "The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted.",
         ),
-    );
-    put(
-        "nocache",
-        q(
+        (
             "nocache",
-            json!({ "type": "boolean" }),
+            "nocache",
+            boolean(),
             "Bypass the query result cache.",
         ),
-    );
-    put(
-        "memoryMb",
-        q(
+        (
+            "memoryMb",
             "memory-mb",
-            json!({ "type": "integer", "minimum": 1 }),
+            int1(),
             "A lower memory budget, in MiB.",
         ),
-    );
-    put(
-        "spillMb",
-        q(
+        (
+            "spillMb",
             "spill-mb",
-            json!({ "type": "integer", "minimum": 1 }),
+            int1(),
             "A lower budget of the disk this query's spill files may reserve, in MiB.",
         ),
-    );
-    put(
-        "maxRows",
-        q(
+        (
+            "maxRows",
             "max-rows",
-            json!({ "type": "integer", "minimum": 1 }),
+            int1(),
             "A lower budget of intermediate rows.",
         ),
-    );
-    put(
-        "maxRowsProduced",
-        q(
+        (
+            "maxRowsProduced",
             "max-rows-produced",
-            json!({ "type": "integer", "minimum": 1 }),
+            int1(),
             "A budget of the rows all operators produce.",
         ),
-    );
-    put(
-        "maxResultMb",
-        q(
+        (
+            "maxResultMb",
             "max-result-mb",
-            json!({ "type": "integer", "minimum": 1 }),
+            int1(),
             "A lower budget of the serialized result, in MiB.",
         ),
-    );
-    put(
-        "aggregateErrors",
-        q(
+        (
+            "aggregateErrors",
             "aggregate-errors",
-            json!({ "type": "string", "enum": ["jena", "sparkles", "spec"] }),
+            string_enum(&["jena", "sparkles", "spec"]),
             "How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting.",
         ),
-    );
-    put(
-        "describe",
-        q(
+        (
             "describe",
-            json!({ "type": "string", "enum": ["cbd", "scbd", "outgoing"] }),
+            "describe",
+            string_enum(&["cbd", "scbd", "outgoing"]),
             "The DESCRIBE mode of this query, over the dataset's setting.",
         ),
-    );
-    put(
-        "describeLabels",
-        q(
+        (
+            "describeLabels",
             "describe-labels",
-            json!({ "type": "boolean" }),
+            boolean(),
             "Add the labels of the IRIs a DESCRIBE result links to.",
         ),
-    );
-    put(
-        "describeReifiers",
-        q(
+        (
+            "describeReifiers",
             "describe-reifiers",
-            json!({ "type": "boolean" }),
+            boolean(),
             "Include the reifiers of described triples.",
         ),
-    );
-    put(
-        "describeMaxTriples",
-        q(
+        (
+            "describeMaxTriples",
             "describe-max-triples",
-            json!({ "type": "integer", "minimum": 1 }),
+            int1(),
             "A lower limit on the triples of a DESCRIBE result.",
         ),
-    );
-    put(
-        "describeMaxDepth",
-        q(
+        (
+            "describeMaxDepth",
             "describe-max-depth",
-            json!({ "type": "integer", "minimum": 1 }),
+            int1(),
             "A lower limit on the levels a DESCRIBE follows.",
         ),
-    );
-    put(
-        "gspDefault",
-        q(
+        (
+            "gspDefault",
             "default",
-            json!({ "type": "boolean" }),
+            boolean(),
             "Name the default graph (`?default`, no value needed).",
         ),
-    );
-    put(
-        "gspGraph",
-        q(
+        (
+            "gspGraph",
             "graph",
-            s(),
+            string(),
             "The graph IRI. `default` and `union` name the default graph and the union of the named graphs.",
         ),
-    );
-    put(
-        "licensePolicy",
-        h(
+    ] {
+        m.insert(key.into(), param("query", name, false, schema, desc));
+    }
+    for (key, name, schema, desc) in [
+        (
+            "sparklesMinCommit",
+            "Sparkles-Min-Commit",
+            int0(),
+            "Header form of `minCommit`: minimum commit sequence a read must observe.",
+        ),
+        (
+            "sparklesMinCommitWait",
+            "Sparkles-Min-Commit-Wait",
+            int_range(0, 60),
+            "Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`.",
+        ),
+        (
+            "sparklesDatasetId",
+            "Sparkles-Dataset-Id",
+            string(),
+            "Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls).",
+        ),
+        (
+            "licensePolicy",
             "Sparkles-License-Policy",
-            json!({ "type": "string", "enum": ["enforce"] }),
+            string_enum(&["enforce"]),
             "Request enforcement on a Graph Store read. The header cannot relax the server's policy.",
         ),
-    );
-    put(
-        "ifMatch",
-        h(
+        (
+            "ifMatch",
             "If-Match",
-            s(),
+            string(),
             "Entity tags. A write needs a tag that names the current head.",
         ),
-    );
-    put(
-        "ifNoneMatch",
-        h("If-None-Match", s(), "Entity tags, or `*`."),
-    );
-    put(
-        "commitMessage",
-        h(
+        (
+            "ifNoneMatch",
+            "If-None-Match",
+            string(),
+            "Entity tags, or `*`.",
+        ),
+        (
+            "commitMessage",
             "Sparkles-Commit-Message",
-            s(),
+            string(),
             "The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted.",
         ),
-    );
-    put(
-        "dryRunHeader",
-        h(
+        (
+            "dryRunHeader",
             "Sparkles-Dry-Run",
-            json!({ "type": "boolean" }),
+            boolean(),
             "`true` runs the write as a preview.",
         ),
-    );
-    put(
-        "acceptDatetime",
-        h(
+        (
+            "acceptDatetime",
             "Accept-Datetime",
-            s(),
+            string(),
             "An HTTP date. Read the last commit at or before it (RFC 7089).",
         ),
-    );
+    ] {
+        m.insert(key.into(), param("header", name, false, schema, desc));
+    }
     m
 }
 
@@ -1033,147 +1019,157 @@ calls free-form, such as SHACL results and GeoJSON geometries, are open objects 
 them, and a few answers, such as class profiles and MCP messages, are plain objects.";
 
 fn tags() -> J {
-    let t = |name: &str, d: &str, anchor: &str| json!({ "name": name, "description": d, "externalDocs": { "url": api_doc(anchor) } });
-    json!([
-        t(
+    const TAGS: &[(&str, &str, &str)] = &[
+        (
             "Server",
             "Liveness, readiness, metrics and server information.",
-            "server"
+            "server",
         ),
-        t(
+        (
             "Datasets",
             "Creating, listing, cloning and administering datasets.",
-            "datasets-admin"
+            "datasets-admin",
         ),
-        t(
+        (
             "SPARQL",
             "The SPARQL 1.1 Query and Update protocols, explain and stored query runs.",
-            "per-dataset-sparql-protocol-fuseki-compatible"
+            "per-dataset-sparql-protocol-fuseki-compatible",
         ),
-        t(
+        (
             "Graph Store",
             "The SPARQL 1.1 Graph Store HTTP Protocol and uploads.",
-            "per-dataset-sparql-protocol-fuseki-compatible"
+            "per-dataset-sparql-protocol-fuseki-compatible",
         ),
-        t(
+        (
             "Schema",
             "Classes, predicates, constraints and drafted shapes of a dataset.",
-            "schema-discovery"
+            "schema-discovery",
         ),
-        t(
+        (
             "Ontology",
             "The OWL 2 axioms of a dataset's graphs, their profile checks and edits.",
-            "ontology"
+            "ontology",
         ),
-        t(
+        (
             "Stored queries",
             "Named, parameterized queries of a dataset.",
-            "stored-queries"
+            "stored-queries",
         ),
-        t(
+        (
             "Stored mappings",
             "R2RML, RML, YARRRML, CSVW and template mappings kept with a dataset, and their runs.",
-            "stored-mappings"
+            "stored-mappings",
         ),
-        t(
+        (
             "Views",
             "Incremental views kept current after every commit, and live queries.",
-            "incremental-views"
+            "incremental-views",
         ),
-        t(
+        (
             "Graph algorithms",
             "PageRank, communities, similarity and embeddings on projections of a dataset.",
-            "graph-algorithms"
+            "graph-algorithms",
         ),
-        t(
+        (
             "GraphQL",
             "Read-only GraphQL over a dataset, and its mapping schema.",
-            "graphql"
+            "graphql",
         ),
-        t(
+        (
             "Branches",
             "Branches of a dataset and merges between them.",
-            "branches-and-merges"
+            "branches-and-merges",
         ),
-        t(
+        (
             "History",
             "Commits, diffs, the change feed, snapshots and retention.",
-            "commits"
+            "commits",
         ),
-        t(
+        (
             "Search",
             "Full-text, vector and spatial indexes and searches.",
-            "full-text-search"
+            "full-text-search",
         ),
-        t(
+        (
             "Reasoning",
             "Materialized inferences and RDFS on read.",
-            "reasoning-status-and-diagnostics"
+            "reasoning-status-and-diagnostics",
         ),
-        t(
+        (
             "Validation",
             "SHACL and ShEx validation, write-time validation and editing forms generated from shapes.",
-            "write-time-validation"
+            "write-time-validation",
         ),
-        t("Tasks", "Background tasks.", "datasets-admin"),
-        t(
+        ("Tasks", "Background tasks.", "datasets-admin"),
+        (
             "Catalog",
             "The resource catalog of sources, vocabularies and datasets, with licences.",
-            "resource-catalog"
+            "resource-catalog",
         ),
-        t(
+        (
             "Backups",
             "Backups of a dataset, in N-Quads files or backup repositories.",
-            "backup-repositories"
+            "backup-repositories",
         ),
-        t(
+        (
             "Replication",
             "Asynchronous primary-replica streaming, consistent captures, followed settings and failover.",
-            "replication"
+            "replication",
         ),
-        t(
+        (
             "Backup repositories",
             "Repositories on a file system or S3.",
-            "backup-repositories"
+            "backup-repositories",
         ),
-        t(
+        (
             "Backup policies",
             "Scheduled backups and their retention.",
-            "lifecycle-policies"
+            "lifecycle-policies",
         ),
-        t(
+        (
             "Formatting",
             "The formatter for SPARQL and RDF.",
-            "formatting"
+            "formatting",
         ),
-        t(
+        (
             "Authentication",
             "Signing in, sessions, CLI logins and the caller's permissions.",
-            "authentication-and-access-control"
+            "authentication-and-access-control",
         ),
-        t("Tokens", "API tokens.", "api-tokens"),
-        t(
+        ("Tokens", "API tokens.", "api-tokens"),
+        (
             "Fuseki",
             "Fuseki's admin routes: statistics, validators and backup files.",
-            "validators"
+            "validators",
         ),
-        t(
+        (
             "MCP",
             "The Model Context Protocol endpoint.",
-            "http-endpoint-mcp"
+            "http-endpoint-mcp",
         ),
-        t(
+        (
             "Models",
             "Model providers and the role lists of the question pipeline.",
-            "model-providers"
+            "model-providers",
         ),
-        t(
+        (
             "Assistant",
             "Asking a dataset questions in plain language, the history of asked questions and feedback.",
-            "asking-in-the-server"
+            "asking-in-the-server",
         ),
-        t("OpenAPI", "This description.", "openapi-description"),
-    ])
+        ("OpenAPI", "This description.", "openapi-description"),
+    ];
+    J::Array(
+        TAGS.iter()
+            .map(|(name, d, anchor)| {
+                props! {
+                    "name": (*name).into(),
+                    "description": (*d).into(),
+                    "externalDocs": props! { "url": api_doc(anchor).into() },
+                }
+            })
+            .collect(),
+    )
 }
 
 /// The whole document, with `inputs.version` as `info.version`.
