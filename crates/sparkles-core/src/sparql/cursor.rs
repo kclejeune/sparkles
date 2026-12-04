@@ -2097,9 +2097,9 @@ fn pattern_has(
     pattern: &spargebra::algebra::GraphPattern,
     call: &dyn Fn(&spargebra::algebra::Function) -> bool,
 ) -> bool {
-    use super::walk::{Algebra, visit_algebra_ordinary};
+    use super::walk::{Algebra, visit_algebra_inline};
     use spargebra::algebra::{Expression as E, GraphPattern as P};
-    visit_algebra_ordinary(Algebra::Pattern(pattern), |item| match item {
+    visit_algebra_inline(Algebra::Pattern(pattern), |item| match item {
         Algebra::Pattern(P::Service { .. }) => Err(()),
         Algebra::Expr(E::FunctionCall(function, _)) if call(function) => Err(()),
         _ => Ok(()),
@@ -5666,12 +5666,18 @@ impl Operator {
                                 input
                             }
                             None => {
-                                // Blocking input demand is independent of the requested
-                                // output prefix. The concatenated input keeps the child's
-                                // order, which lets a sort on a prefix of it skip reordering.
-                                let mut input =
-                                    collect_operator(ctx, &mut self.children[0], options)?;
+                                let mut input = Buffer::new(ctx, &self.children[0].vars, 0)?;
+                                // The concatenated input keeps the child's order, which
+                                // lets a sort on a prefix of it skip reordering.
                                 input.set_order(&self.children[0].order)?;
+                                // Blocking input demand is independent of the requested
+                                // output prefix.
+                                collect_operator_into(
+                                    ctx,
+                                    &mut self.children[0],
+                                    options,
+                                    &mut input,
+                                )?;
                                 Some(input)
                             }
                         };
@@ -5993,6 +5999,19 @@ impl PendingBuffer {
     }
 }
 
+/// Append every batch of `child` into `input`.
+fn collect_operator_into(
+    ctx: &Arc<Ctx>,
+    child: &mut Operator,
+    options: &CursorOptions,
+    input: &mut Buffer,
+) -> Result<()> {
+    while let Some(batch) = child.next(ctx, options, options.batch_rows)? {
+        merge::append(ctx, input, &batch.table, 0..batch.table.len)?;
+    }
+    Ok(())
+}
+
 /// Read every batch of `child` into one charged buffer.
 fn collect_operator(
     ctx: &Arc<Ctx>,
@@ -6000,15 +6019,14 @@ fn collect_operator(
     options: &CursorOptions,
 ) -> Result<Buffer> {
     let mut input = Buffer::new(ctx, &child.vars, 0)?;
-    while let Some(batch) = child.next(ctx, options, options.batch_rows)? {
-        merge::append(ctx, &mut input, &batch.table, 0..batch.table.len)?;
-    }
+    collect_operator_into(ctx, child, options, &mut input)?;
     Ok(input)
 }
 
 /// Pull up to `cap` rows from a resumable reader into a charged [`Buffer`], doubling
 /// column capacity from `min(cap, 64)` as rows arrive so small results avoid over-reserving.
-/// Returns `(buffer, ended)`.
+/// Returns `(buffer, ended)` before final buffer reconciliation so callers release an
+/// exhausted reader before reconciling output credit.
 fn pull_growing_batch(
     ctx: &Arc<Ctx>,
     vars: &[VarId],
@@ -6059,11 +6077,6 @@ fn pull_growing_batch(
             break;
         }
     }
-    if checked_reconcile {
-        b.reconcile_checked(ctx)?;
-    } else {
-        b.reconcile()?;
-    }
     Ok((b, ended))
 }
 
@@ -6075,7 +6088,9 @@ fn collect_input(
     child: &mut Operator,
     options: &CursorOptions,
 ) -> Result<(super::table::Materialized<'static>, PlanInfo)> {
-    let mut input = collect_operator(ctx, child, options)?;
+    let mut input = Buffer::new(ctx, &child.vars, 0)?;
+    input.set_order(&child.order)?;
+    collect_operator_into(ctx, child, options, &mut input)?;
     input.set_order(&child.order)?;
     let info = child.info.clone();
     Ok((

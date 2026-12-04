@@ -44,8 +44,9 @@ use crate::id::Id;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::enhancer::CacheMode;
 use crate::sparql::exec::{
-    self, LocalCall, RemoteAnswer, ServiceSolution, fill_cached_service_row,
-    fill_service_solution_row, map_service_columns, resolve_service_endpoint, service_cache_spec,
+    self, LocalCall, RemoteAnswer, ServiceSolution, check_service_endpoint,
+    fill_cached_service_row, fill_service_solution_row, map_service_columns, service_cache_spec,
+    service_endpoint_url,
 };
 use crate::sparql::plan::{Kind, Node, PathEnd};
 use crate::sparql::svccache::{Parts, Rows, ServiceKey, Slice};
@@ -324,7 +325,8 @@ impl Service {
 
     /// Send the request, or open the in-process call or the cache entry.
     fn open(&mut self, ctx: &Arc<Ctx>, options: &CursorOptions) -> Result<()> {
-        let url = resolve_service_endpoint(ctx, &self.endpoint)?;
+        let id = check_service_endpoint(ctx, &self.endpoint)?;
+        let url = service_endpoint_url(ctx.term(id))?;
         if let Some(target) = ctx
             .local_endpoints
             .as_ref()
@@ -1178,6 +1180,169 @@ mod tests {
                     "stalled tail",
                 ))
             }
+        }
+    }
+
+    /// Eager `exec::service` decodes the endpoint with `term_checked_into` and keeps its
+    /// `endpoint_credit` alive across `resolve`/execution, while cursor `Service::open`
+    /// keeps the existing `Ctx::term` decode envelope without retaining endpoint credit.
+    #[test]
+    fn service_endpoint_decode_budget_and_ownership_parity() {
+        use crate::sparql::{LocalEndpoints, LocalTarget};
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use std::sync::{OnceLock, Weak};
+
+        #[derive(Debug)]
+        struct ProbeEndpoint {
+            expected: String,
+            ctx: OnceLock<Weak<Ctx>>,
+            calls: AtomicUsize,
+            min_live: AtomicU64,
+            max_live: AtomicU64,
+        }
+
+        impl ProbeEndpoint {
+            fn new(expected: String) -> Arc<Self> {
+                Arc::new(Self {
+                    expected,
+                    ctx: OnceLock::new(),
+                    calls: AtomicUsize::new(0),
+                    min_live: AtomicU64::new(u64::MAX),
+                    max_live: AtomicU64::new(0),
+                })
+            }
+        }
+
+        impl LocalEndpoints for ProbeEndpoint {
+            fn resolve(&self, iri: &str) -> Option<Result<LocalTarget>> {
+                if iri != self.expected {
+                    return None;
+                }
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let live = self
+                    .ctx
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .expect("probe context attached")
+                    .memory()
+                    .live
+                    .load(Ordering::Relaxed);
+                self.min_live.fetch_min(live, Ordering::SeqCst);
+                self.max_live.fetch_max(live, Ordering::SeqCst);
+                Some(Err(Error::Service("sentinel: reached resolve".into())))
+            }
+        }
+
+        let store = Store::in_memory(StoreOptions::default());
+        let long_iri = format!("http://example.invalid/{}", "a".repeat(8_192));
+        let ttl = format!("<http://example.invalid/s> <http://example.invalid/p> <{long_iri}> .\n");
+        store
+            .load(&[crate::io::Source::from_bytes(
+                ttl.into_bytes(),
+                oxrdfio::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let endpoint_id = snap.lookup_iri(&long_iri).unwrap();
+        assert!(
+            matches!(
+                endpoint_id.tag(),
+                crate::id::Tag::Vocab | crate::id::Tag::Delta
+            ),
+            "expected Vocab or Delta id, got {:?}",
+            endpoint_id.tag()
+        );
+
+        let node = Node::leaf(
+            Kind::Service {
+                endpoint: PathEnd::Const(endpoint_id),
+                query: "SELECT ?s { ?s ?p ?o }".into(),
+                silent: false,
+                cache: CacheMode::Default,
+                key: None,
+            },
+            Vec::new(),
+            1.0,
+            "service".into(),
+        );
+
+        let make_ctx = |limit: u64, probe: Arc<ProbeEndpoint>| -> Arc<Ctx> {
+            let mut raw = Ctx::new(snap.clone());
+            raw.allow_service = true;
+            raw.mem_limit = limit;
+            raw.local_endpoints = Some(probe.clone());
+            raw.enable_cursor_accounting().unwrap();
+            let ctx = Arc::new(raw);
+            ctx.attach_owner();
+            probe.ctx.set(Arc::downgrade(&ctx)).unwrap();
+            ctx
+        };
+
+        // 1. Pre-warmed decode envelope with tight remaining headroom (< checked_decode_bytes(len)):
+        //    - Cursor `Service::open` reuses the `Ctx::term` decode envelope with 0 extra bytes
+        //      and reaches `local_endpoints.resolve`.
+        //    - Eager `exec::service` requires `term_checked_into(id, &endpoint_credit)` and
+        //      refuses with Memory BudgetExceeded before reaching `local_endpoints.resolve`.
+        {
+            let probe = ProbeEndpoint::new(long_iri.clone());
+            let ctx = make_ctx(1 << 20, probe.clone());
+            assert!(ctx.term(endpoint_id).is_some(), "warm decode envelope");
+            let hold =
+                OwnedCharge::new(&ctx, ctx.memory_remaining().saturating_sub(1_024)).unwrap();
+            let err = crate::sparql::exec::execute(&ctx, &node).err();
+            assert!(
+                matches!(
+                    err,
+                    Some(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory
+                ),
+                "eager SERVICE must refuse oversized endpoint decode under tight headroom, got {err:?}"
+            );
+            assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+            drop(hold);
+        }
+        {
+            let probe = ProbeEndpoint::new(long_iri.clone());
+            let ctx = make_ctx(1 << 20, probe.clone());
+            assert!(ctx.term(endpoint_id).is_some(), "warm decode envelope");
+            let hold =
+                OwnedCharge::new(&ctx, ctx.memory_remaining().saturating_sub(1_024)).unwrap();
+            let live_before = ctx.memory().live.load(Ordering::Relaxed);
+            let mut svc = Service::new(&ctx, &node, FallbackPolicy::RejectMaterialization);
+            let err = svc.next(&ctx, &CursorOptions::default(), 16).err();
+            assert!(
+                matches!(&err, Some(Error::Service(m)) if m.contains("sentinel: reached resolve")),
+                "cursor Service::open must reuse decode envelope and reach resolve, got {err:?}"
+            );
+            assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                probe.max_live.load(Ordering::SeqCst),
+                live_before,
+                "cursor Service::open must not retain endpoint credit across resolve"
+            );
+            drop(hold);
+        }
+
+        // 2. Generous budget: eager `exec::service` keeps `endpoint_credit` alive across
+        //    `is_local` and `fetch`, then releases it on return.
+        {
+            let probe = ProbeEndpoint::new(long_iri.clone());
+            let ctx = make_ctx(1 << 20, probe.clone());
+            assert!(ctx.term(endpoint_id).is_some(), "warm decode envelope");
+            let baseline = ctx.memory().live.load(Ordering::Relaxed);
+            let err = crate::sparql::exec::execute(&ctx, &node).err();
+            assert!(
+                matches!(&err, Some(Error::Service(m)) if m.contains("sentinel: reached resolve")),
+                "eager SERVICE must reach resolve under generous budget, got {err:?}"
+            );
+            assert!(probe.calls.load(Ordering::SeqCst) >= 1);
+            assert!(
+                probe.min_live.load(Ordering::SeqCst) >= baseline + long_iri.len() as u64,
+                "eager SERVICE must keep endpoint_credit live across resolve (min_live={}, baseline={})",
+                probe.min_live.load(Ordering::SeqCst),
+                baseline
+            );
+            assert_eq!(ctx.memory().live.load(Ordering::Relaxed), baseline);
         }
     }
 }

@@ -5,7 +5,7 @@
 //! be. A construct missing from it counts as one that may change between runs, so the
 //! comparison of grant sets refuses whatever relies on it.
 
-use super::walk::{Algebra, visit_algebra_ordinary};
+use super::walk::{Algebra, visit_algebra_inline};
 use spargebra::Query;
 use spargebra::algebra::{
     AggregateExpression, AggregateFunction, Expression, Function, GraphPattern,
@@ -31,7 +31,7 @@ fn property_functions() -> Vec<String> {
 }
 
 fn pattern_is_stable(p: &GraphPattern, pfs: &[String]) -> bool {
-    visit_algebra_ordinary(Algebra::Pattern(p), |item| match item {
+    visit_algebra_inline(Algebra::Pattern(p), |item| match item {
         Algebra::Pattern(gp) => match gp {
             GraphPattern::Bgp { patterns } if bgp_is_stable(patterns, pfs) => Ok(()),
             GraphPattern::Path { path, .. } if path_is_stable(path, pfs) => Ok(()),

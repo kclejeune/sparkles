@@ -99,13 +99,14 @@ impl PathSearch {
             return Ok(None);
         };
         let vars = &self.node.vars;
-        let (b, ended) = pull_growing_batch(ctx, vars, cap, true, |table, target| {
+        let (mut b, ended) = pull_growing_batch(ctx, vars, cap, true, |table, target| {
             reader.next(ctx, spec, vars, table, target)
         })?;
         self.counters = Some(reader.counters(spec));
         if ended {
             self.reader = None;
         }
+        b.reconcile_checked(ctx)?;
         Ok((b.table.len > 0).then_some(b))
     }
 }

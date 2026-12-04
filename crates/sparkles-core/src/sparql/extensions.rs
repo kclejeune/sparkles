@@ -918,8 +918,8 @@ impl ExtensionRegistry {
     }
 
     pub(crate) fn references(&self, p: &GraphPattern) -> bool {
-        use super::walk::{Algebra, visit_algebra_ordinary};
-        visit_algebra_ordinary(Algebra::Pattern(p), |item| match item {
+        use super::walk::{Algebra, visit_algebra_inline};
+        visit_algebra_inline(Algebra::Pattern(p), |item| match item {
             Algebra::Pattern(GraphPattern::Bgp { patterns })
                 if patterns.iter().any(|t| matches!(&t.predicate,
                     spargebra::term::NamedNodePattern::NamedNode(p) if self.properties.contains_key(p.as_str()))) =>

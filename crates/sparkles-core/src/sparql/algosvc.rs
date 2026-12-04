@@ -68,8 +68,8 @@ thread_local! {
 }
 
 fn pattern_calls(p: &GraphPattern) -> bool {
-    use super::walk::{Algebra, visit_algebra_ordinary};
-    visit_algebra_ordinary(Algebra::Pattern(p), |item| match item {
+    use super::walk::{Algebra, visit_algebra_inline};
+    visit_algebra_inline(Algebra::Pattern(p), |item| match item {
         Algebra::Pattern(GraphPattern::Service {
             name: NamedNodePattern::NamedNode(n),
             ..

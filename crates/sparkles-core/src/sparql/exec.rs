@@ -4854,7 +4854,7 @@ fn join_or_spill(
         Err(error) if hash::spills(ctx, &error) => run_spilled_in_cursor(
             ctx,
             n,
-            vec![l, r],
+            [l, r],
             "[build did not fit: partitioned to disk]",
             note,
             error,
@@ -4866,10 +4866,10 @@ fn join_or_spill(
 /// Run an eager operator (`Join` or `Group`) through its cursor spilling twin over its
 /// materialized `inputs`, after the eager attempt failed with `error`. A context that is
 /// not shared, or a node the cursor cannot run, keeps the eager failure.
-fn run_spilled_in_cursor(
+fn run_spilled_in_cursor<const N: usize>(
     ctx: &Ctx,
     n: &Node,
-    inputs: Vec<Table>,
+    inputs: [Table; N],
     spill_note: &str,
     note: &mut Option<String>,
     error: Error,
@@ -9035,7 +9035,7 @@ fn group_or_spill(
             run_spilled_in_cursor(
                 ctx,
                 n,
-                vec![t],
+                [t],
                 "[groups did not fit: partitioned to disk]",
                 note,
                 error,
@@ -13965,17 +13965,21 @@ pub(super) fn vector_search_order_charged(
 
 // ---------------------------------------------------------------- service ------
 
-/// Validate SERVICE permission and resolve a constant endpoint IRI.
-pub(super) fn resolve_service_endpoint(ctx: &Ctx, endpoint: &PathEnd) -> Result<oxrdf::NamedNode> {
+/// Validate SERVICE permission and require a constant endpoint ID.
+pub(super) fn check_service_endpoint(ctx: &Ctx, endpoint: &PathEnd) -> Result<Id> {
     super::enhancer::check_allowed(ctx)?;
     let PathEnd::Const(id) = endpoint else {
         return Err(Error::unsupported("SERVICE with a variable endpoint"));
     };
-    let endpoint_credit = ctx.charge(0)?;
-    let Some(oxrdf::Term::NamedNode(url)) = ctx.term_checked_into(*id, &endpoint_credit)? else {
-        return Err(Error::Service("invalid SERVICE endpoint".into()));
-    };
-    Ok(url)
+    Ok(*id)
+}
+
+/// Extract the IRI from a decoded SERVICE endpoint term.
+pub(super) fn service_endpoint_url(term: Option<oxrdf::Term>) -> Result<oxrdf::NamedNode> {
+    match term {
+        Some(oxrdf::Term::NamedNode(url)) => Ok(url),
+        _ => Err(Error::Service("invalid SERVICE endpoint".into())),
+    }
 }
 
 /// Cache query text and slice for a SERVICE call without `loop`.
@@ -13990,10 +13994,13 @@ pub(super) fn service_cache_spec<'a>(
 }
 
 /// Map output variable names to column positions in a cached SERVICE result.
-pub(super) fn map_service_columns(names: &[String], row_vars: &[String]) -> Vec<Option<usize>> {
+pub(super) fn map_service_columns<S: AsRef<str>>(
+    names: impl IntoIterator<Item = S>,
+    row_vars: &[String],
+) -> Vec<Option<usize>> {
     names
-        .iter()
-        .map(|n| row_vars.iter().position(|x| x == n))
+        .into_iter()
+        .map(|n| row_vars.iter().position(|x| x == n.as_ref()))
         .collect()
 }
 
@@ -14017,16 +14024,16 @@ pub(super) fn fill_cached_service_row(
 /// Fill one row of IDs from a streamed or local [`ServiceSolution`], interning remote
 /// blank nodes consistently via `bnodes`.
 #[inline]
-pub(super) fn fill_service_solution_row(
+pub(super) fn fill_service_solution_row<S: AsRef<str>>(
     ctx: &Ctx,
-    names: &[String],
+    names: impl IntoIterator<Item = S>,
     sol: &ServiceSolution<'_>,
     bnodes: &mut FxHashMap<String, Id>,
     dst: &mut [Id],
 ) {
     for (to, name) in dst.iter_mut().zip(names) {
         *to = sol
-            .get(name.as_str())
+            .get(name.as_ref())
             .map_or(Id::UNDEF, |term| ctx.intern_remote_term(term, bnodes));
     }
 }
@@ -14040,8 +14047,9 @@ fn service(
     cache_key: Option<&super::svccache::ServiceKey>,
 ) -> Result<Table> {
     use super::enhancer::CacheMode;
-    let url = resolve_service_endpoint(ctx, endpoint)?;
-    let names: Vec<String> = vars.iter().map(|v| ctx.var_name(*v)).collect();
+    let id = check_service_endpoint(ctx, endpoint)?;
+    let endpoint_credit = ctx.charge(0)?;
+    let url = service_endpoint_url(ctx.term_checked_into(id, &endpoint_credit)?)?;
     let store = &ctx.snap.results.service;
     // an in-process call reads the current data, so its answer is never cached
     if matches!(cache, CacheMode::Default | CacheMode::Clear)
@@ -14084,14 +14092,16 @@ fn service(
                 rows
             }
         };
-        let cols = map_service_columns(&names, &rows.vars);
         let mut t = Table::new(vars.to_vec());
-        let mut bnodes = FxHashMap::default();
-        let mut row = vec![Id::UNDEF; vars.len()];
-        for r in &rows.rows {
-            fill_cached_service_row(ctx, &cols, r, &mut bnodes, &mut row);
-            ctx.check()?;
-            t.push_row(&row);
+        if !rows.rows.is_empty() {
+            let cols = map_service_columns(vars.iter().map(|v| ctx.var_name(*v)), &rows.vars);
+            let mut bnodes = FxHashMap::default();
+            let mut row = vec![Id::UNDEF; vars.len()];
+            for r in &rows.rows {
+                fill_cached_service_row(ctx, &cols, r, &mut bnodes, &mut row);
+                ctx.check()?;
+                t.push_row(&row);
+            }
         }
         drop((key_credit, fetched));
         return Ok(t);
@@ -14099,9 +14109,18 @@ fn service(
     let mut t = Table::new(vars.to_vec());
     // the endpoint's blank nodes are its own: new ones here, one per label of the result
     let mut bnodes = FxHashMap::default();
-    let mut row = vec![Id::UNDEF; vars.len()];
+    let mut row = Vec::new();
     fetch(ctx, &url, query, &mut |sol| {
-        fill_service_solution_row(ctx, &names, &sol, &mut bnodes, &mut row);
+        if row.len() != vars.len() {
+            row.resize(vars.len(), Id::UNDEF);
+        }
+        fill_service_solution_row(
+            ctx,
+            vars.iter().map(|v| ctx.var_name(*v)),
+            &sol,
+            &mut bnodes,
+            &mut row,
+        );
         ctx.check()?;
         t.push_row(&row);
         Ok(())
