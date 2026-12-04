@@ -6,18 +6,26 @@
 //! against their recorded digests, retained content, passage spans and publication
 //! receipts, and atomically marks verified records under the current protection.
 
+mod common;
+
+use common::evidence::{
+    CLAIMS, DECISIONS, EV, IDENTITY, MAPS, OUTPUT, SOURCES, SUPPORTS, all, claim_input, digest_of,
+    evidence_link, evidence_ref_input, identity_input, iri, iri_of, key, local,
+    managed_code as code, matching_policy, memory_with_history_and_retention, metadata_revision,
+    method, method_v, passage_ref, passage_span, policy, propose_all as propose, rendition_text,
+    retained_revision, sha_bytes as sha256,
+};
 use oxrdf::{Literal, NamedNode, Term, Triple, vocab::xsd};
 use sparkles::access::GraphAccess;
 use sparkles::evidence::resolve::{RecordRequest, Reference, Resolution, Verified};
 use sparkles::evidence::{
     AssessmentInput, BoundaryInput, ClaimInput, ClaimKind, Confidence, ConfidenceFacets,
-    ConflictMode, DecisionInput, Disposition, EvidenceInput, EvidenceLinkInput, EvidenceRefInput,
-    EvidenceRefTarget, EvidenceRelation, IdentityInput, IdentityRelation, JSON_LEXICAL_UTF8_V1,
-    JSON_LEXICAL_UTF8_VERSION, MethodRef, NormalizationInput, NormalizationStatus, PassageInput,
-    Polarity, Policy, ProposeOptions, ReauthenticateOptions, ReauthenticateRecord, RecordKey,
-    RecordKind, RecordRef, RecordVersion, RenditionContent, RenditionInput, ReviewOptions, Scope,
-    Settings, Sha256Digest, SourceContent, SourceLineage, SourceMetadata, SourceRevisionInput,
-    SourceTimes, ValidityInput, WithdrawalInput,
+    ConflictMode, DecisionInput, Disposition, EvidenceInput, EvidenceRefInput, EvidenceRefTarget,
+    EvidenceRelation, IdentityRelation, JSON_LEXICAL_UTF8_V1, JSON_LEXICAL_UTF8_VERSION, MethodRef,
+    NormalizationInput, NormalizationStatus, Polarity, ProposeOptions, ReauthenticateOptions,
+    ReauthenticateRecord, RecordKind, RecordRef, RecordVersion, ReviewOptions, Scope, Settings,
+    Sha256Digest, SourceContent, SourceLineage, SourceMetadata, SourceRevisionInput, SourceTimes,
+    ValidityInput, WithdrawalInput,
 };
 use sparkles::managed::{ManagedError, ManagedErrorKind};
 use sparkles::task::Control;
@@ -26,64 +34,25 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const EV: &str = "urn:x-sparkles:evidence:";
-const SOURCES: &str = "urn:ev:sources";
-const CLAIMS: &str = "urn:ev:claims";
-const DECISIONS: &str = "urn:ev:decisions";
-const SUPPORTS: &str = "urn:ev:supports";
-const IDENTITY: &str = "urn:ev:identity";
-const MAPS: &str = "urn:ev:maps";
-const OUTPUT: &str = "urn:ev:accepted";
 const MAP_OUTPUT: &str = "urn:ev:identities-out";
 
-fn iri(s: &str) -> NamedNode {
-    NamedNode::new(s).unwrap()
-}
-
 fn memory_ds() -> Dataset {
-    let ds = Dataset::memory();
-    let prep = sparkles_core::access::Preparation::new(Control::none(), 64 << 20).unwrap();
-    ds.store()
-        .activate_memory_configuration_history(&prep)
-        .unwrap();
-    ds.store()
-        .set_retention(sparkles_core::history::Retention {
-            keep_commits: Some(256),
-            ..Default::default()
-        })
-        .unwrap();
-    ds
-}
-
-fn key(s: &str) -> RecordKey {
-    RecordKey::new(s).unwrap()
-}
-
-fn all() -> Option<Arc<GraphAccess>> {
-    Some(Arc::new(GraphAccess::all()))
-}
-
-fn code<T: std::fmt::Debug>(r: sparkles::Result<T>) -> &'static str {
-    match r.unwrap_err() {
-        Error::Managed(m) => m.code,
-        other => panic!("expected managed error, got {other:?}"),
-    }
+    memory_with_history_and_retention(256)
 }
 
 fn settings() -> Settings {
     let mut policies = BTreeMap::new();
     policies.insert(
         "advisories".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: vec![],
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into()],
-            decisions: DECISIONS.into(),
-            supports: SUPPORTS.into(),
-            output: OUTPUT.into(),
-        },
+        policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS],
+            DECISIONS,
+            SUPPORTS,
+            OUTPUT,
+        ),
     );
     Settings {
         enabled: true,
@@ -102,19 +71,45 @@ fn configure(ds: &Dataset) {
     evidence::configure(ds, &settings(), &Control::none()).unwrap();
 }
 
+fn reprotect(ds: &Dataset, graph: &str) {
+    evidence::detach(ds, graph).unwrap();
+    configure(ds);
+}
+
+fn reauth_rec(iri: NamedNode, expected_digest: Option<Sha256Digest>) -> ReauthenticateRecord {
+    ReauthenticateRecord {
+        iri,
+        expected_digest,
+    }
+}
+
+fn review_all(
+    ds: &Dataset,
+    policy_name: &str,
+    version: u32,
+    decisions: &[DecisionInput],
+    opts: &ReviewOptions,
+) -> sparkles::Result<evidence::Reviewed> {
+    evidence::review(
+        None,
+        ds,
+        ds,
+        policy_name,
+        version,
+        decisions,
+        opts,
+        &mut |_, _| all(),
+        &Control::none(),
+    )
+}
+
 fn identity_settings() -> Settings {
     let mut s = settings();
     s.identity = vec![IDENTITY.into(), MAPS.into()];
     s.projections = vec![OUTPUT.into(), MAP_OUTPUT.into()];
     s.matching_policies.insert(
         "people".into(),
-        sparkles::evidence::MatchingPolicy {
-            version: 1,
-            boundary: vec![IDENTITY.into()],
-            decisions: DECISIONS.into(),
-            maps: MAPS.into(),
-            output: MAP_OUTPUT.into(),
-        },
+        matching_policy(1, &[IDENTITY], DECISIONS, MAPS, MAP_OUTPUT),
     );
     s
 }
@@ -135,10 +130,6 @@ fn proposition(tag: &str) -> Triple {
     )
 }
 
-fn sha256(bytes: &[u8]) -> Sha256Digest {
-    Sha256Digest::of_bytes(bytes, &Control::none()).unwrap()
-}
-
 /// A rich batch exercising source revisions with retained JSON bytes, renditions with
 /// normalized text, passages with selectors and quotes, structured and passage evidence
 /// references, claims with confidence and C27 validity, links, assessments and identity
@@ -146,11 +137,10 @@ fn sha256(bytes: &[u8]) -> Sha256Digest {
 fn rich_batch(tag: &str) -> EvidenceInput {
     let json_text = r#"{"affected":["v1.0","v2.0"],"severity":"high"}"#;
     let json_bytes = json_text.as_bytes().to_vec();
-    let text = "Advisory: release v1.0 is affected.".to_string();
+    let text = "Advisory: release v1.0 is affected.";
     let quote = "release v1.0";
     let start = "Advisory: ".chars().count() as u64;
     let end = start + quote.chars().count() as u64;
-    let text_digest = sha256(quote.as_bytes());
     let value_digest = sparkles_core::evidence::select_json_lexical_utf8(
         json_text,
         "/affected/0",
@@ -163,131 +153,90 @@ fn rich_batch(tag: &str) -> EvidenceInput {
         "https://example.org/release".into(),
         vec![Term::NamedNode(iri("https://example.org/v1"))],
     );
+    let mut rev = retained_revision(
+        "rev",
+        "https://example.org/bulletin",
+        &format!("bulletin-{tag}"),
+        json_bytes,
+        None,
+    );
+    rev.upstream_version = Some(key("1"));
+    let mut claim = claim_input(
+        "claim",
+        &format!("claim-{tag}"),
+        "rev",
+        proposition(tag),
+        Polarity::Positive,
+        "https://example.org/publisher",
+    );
+    claim.scope = scope;
+    claim.confidence = ConfidenceFacets {
+        source: Some(Confidence {
+            scale: iri("urn:x-sparkles:evidence:ZeroToOne"),
+            value: Literal::new_typed_literal("0.9", xsd::DECIMAL),
+            evaluator: iri("https://example.org/publisher"),
+            method: None,
+        }),
+        extraction: None,
+        analyst: None,
+    };
+    claim.validity = Some(ValidityInput {
+        start: BoundaryInput::Known {
+            earliest: Literal::new_typed_literal("2026-01-01T00:00:00Z", xsd::DATE_TIME),
+            latest: Literal::new_typed_literal("2026-01-01T00:00:00Z", xsd::DATE_TIME),
+            precision: iri("urn:x-sparkles:valid-time:Second"),
+            source_value: "2026-01-01T00:00:00Z".into(),
+        },
+        end: BoundaryInput::Unbounded { source_value: None },
+        normalization: NormalizationInput {
+            status: NormalizationStatus::Normalized,
+            method: iri("https://example.org/norm"),
+            method_version: "1".into(),
+            calendar: iri("urn:x-sparkles:valid-time:Gregorian"),
+            timezone_policy: None,
+            tzdb_version: None,
+            fold_choice: None,
+        },
+    });
     EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            was_revision_of: None,
-            version: RecordVersion::V1,
-            key: key("rev"),
-            source: iri("https://example.org/bulletin"),
-            source_key: key(&format!("bulletin-{tag}")),
-            upstream_version: Some(key("1")),
-            content: SourceContent::Retained {
-                bytes: json_bytes,
-                expected_digest: None,
-            },
-            metadata: SourceMetadata::default(),
-            times: SourceTimes::default(),
-            lineage: SourceLineage::default(),
-        }],
-        renditions: vec![RenditionInput {
-            version: RecordVersion::V1,
-            key: key("rend"),
-            revision: RecordRef::Local(key("rev")),
-            occurrence_key: key("text-1"),
-            conversion: MethodRef {
-                method: iri("https://example.org/extract"),
-                version: key("1"),
-            },
-            media_type: "text/plain".into(),
-            language: Some("en".into()),
-            content: RenditionContent::NormalizedText(text),
-            expected_digest: None,
-        }],
-        passages: vec![PassageInput {
-            version: RecordVersion::V1,
-            key: key("pass"),
-            revision: RecordRef::Local(key("rev")),
-            rendition: RecordRef::Local(key("rend")),
-            occurrence_key: key("p1"),
-            start,
-            end,
-            text_digest,
-            quote: Some(quote.into()),
-        }],
+        revisions: vec![rev],
+        renditions: vec![rendition_text(
+            "rend",
+            "rev",
+            "text-1",
+            "https://example.org/extract",
+            text,
+        )],
+        passages: vec![passage_span("pass", "rev", "rend", "p1", start, end, quote)],
         references: vec![
-            EvidenceRefInput {
-                version: RecordVersion::V1,
-                key: key("pref"),
-                occurrence_key: key("pref-1"),
-                target: EvidenceRefTarget::Passage {
-                    revision: RecordRef::Local(key("rev")),
-                    rendition: RecordRef::Local(key("rend")),
-                    passage: RecordRef::Local(key("pass")),
-                },
-            },
-            EvidenceRefInput {
-                version: RecordVersion::V1,
-                key: key("sref"),
-                occurrence_key: key("sref-1"),
-                target: EvidenceRefTarget::Structured {
-                    revision: RecordRef::Local(key("rev")),
+            passage_ref("pref", "pref-1", "rev", "rend", "pass"),
+            evidence_ref_input(
+                "sref",
+                "sref-1",
+                EvidenceRefTarget::Structured {
+                    revision: local("rev"),
                     pointer: "/affected/0".into(),
-                    method: MethodRef {
-                        method: iri(JSON_LEXICAL_UTF8_V1),
-                        version: key(JSON_LEXICAL_UTF8_VERSION),
-                    },
+                    method: method_v(JSON_LEXICAL_UTF8_V1, JSON_LEXICAL_UTF8_VERSION),
                     value_digest,
                 },
-            },
+            ),
         ],
-        claims: vec![ClaimInput {
-            version: RecordVersion::V1,
-            key: key("claim"),
-            occurrence_key: key(&format!("claim-{tag}")),
-            revision: RecordRef::Local(key("rev")),
-            proposition: proposition(tag),
-            kind: ClaimKind::Reported,
-            polarity: Polarity::Positive,
-            attributed_author: iri("https://example.org/publisher"),
-            scope,
-            confidence: ConfidenceFacets {
-                source: Some(Confidence {
-                    scale: iri("urn:x-sparkles:evidence:ZeroToOne"),
-                    value: Literal::new_typed_literal("0.9", xsd::DECIMAL),
-                    evaluator: iri("https://example.org/publisher"),
-                    method: None,
-                }),
-                extraction: None,
-                analyst: None,
-            },
-            validity: Some(ValidityInput {
-                start: BoundaryInput::Known {
-                    earliest: Literal::new_typed_literal("2026-01-01T00:00:00Z", xsd::DATE_TIME),
-                    latest: Literal::new_typed_literal("2026-01-01T00:00:00Z", xsd::DATE_TIME),
-                    precision: iri("urn:x-sparkles:valid-time:Second"),
-                    source_value: "2026-01-01T00:00:00Z".into(),
-                },
-                end: BoundaryInput::Unbounded { source_value: None },
-                normalization: NormalizationInput {
-                    status: NormalizationStatus::Normalized,
-                    method: iri("https://example.org/norm"),
-                    method_version: "1".into(),
-                    calendar: iri("urn:x-sparkles:valid-time:Gregorian"),
-                    timezone_policy: None,
-                    tzdb_version: None,
-                    fold_choice: None,
-                },
-            }),
-        }],
-        links: vec![EvidenceLinkInput {
-            version: RecordVersion::V1,
-            key: key("link"),
-            occurrence_key: key("link-1"),
-            target: RecordRef::Local(key("claim")),
-            evidence: RecordRef::Local(key("pref")),
-            relation: EvidenceRelation::Supports,
-            attributed_author: iri("https://example.org/importer"),
-        }],
+        claims: vec![claim],
+        links: vec![evidence_link(
+            "link",
+            "link-1",
+            local("claim"),
+            local("pref"),
+            EvidenceRelation::Supports,
+            "https://example.org/importer",
+        )],
         assessments: vec![AssessmentInput {
             version: RecordVersion::V1,
             key: key("assess"),
             occurrence_key: key("assess-1"),
-            target: RecordRef::Local(key("claim")),
+            target: local("claim"),
             conclusion: Term::NamedNode(iri("https://example.org/confirmed")),
-            method: MethodRef {
-                method: iri("https://example.org/triage"),
-                version: key("1"),
-            },
+            method: method("https://example.org/triage"),
             configuration_digest: sha256(b"cfg"),
             evaluated_at: Literal::new_typed_literal("2026-01-02T00:00:00Z", xsd::DATE_TIME),
             attributed_evaluator: iri("https://example.org/analyst"),
@@ -298,68 +247,38 @@ fn rich_batch(tag: &str) -> EvidenceInput {
                 method: None,
             }),
             scope: Scope::new(),
-            inputs: vec![RecordRef::Local(key("claim"))],
+            inputs: vec![local("claim")],
         }],
-        identities: vec![IdentityInput {
-            version: RecordVersion::V1,
-            key: key("id"),
-            occurrence_key: key(&format!("id-{tag}")),
-            entities: vec![iri("https://example.org/e1"), iri("https://example.org/e2")],
-            relation: IdentityRelation::PossibleMatch,
-            preferred: Some(iri("https://example.org/e1")),
-            attributed_author: iri("https://example.org/matcher"),
-            method: None,
-        }],
+        identities: vec![identity_input(
+            "id",
+            &format!("id-{tag}"),
+            vec![iri("https://example.org/e1"), iri("https://example.org/e2")],
+            IdentityRelation::PossibleMatch,
+            Some(iri("https://example.org/e1")),
+            "https://example.org/matcher",
+            None,
+        )],
     }
 }
 
 fn small_batch(tag: &str, rev_key: &str) -> EvidenceInput {
     EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            was_revision_of: None,
-            version: RecordVersion::V1,
-            key: key("rev"),
-            source: iri("https://example.org/bulletin"),
-            source_key: key(rev_key),
-            upstream_version: None,
-            content: SourceContent::MetadataOnly {
-                digest: sha256(rev_key.as_bytes()),
-            },
-            metadata: SourceMetadata::default(),
-            times: SourceTimes::default(),
-            lineage: SourceLineage::default(),
-        }],
-        claims: vec![ClaimInput {
-            version: RecordVersion::V1,
-            key: key("claim"),
-            occurrence_key: key(tag),
-            revision: RecordRef::Local(key("rev")),
-            proposition: proposition(tag),
-            kind: ClaimKind::Reported,
-            polarity: Polarity::Positive,
-            attributed_author: iri("https://example.org/publisher"),
-            scope: Scope::new(),
-            confidence: ConfidenceFacets::default(),
-            validity: None,
-        }],
+        revisions: vec![metadata_revision(
+            "rev",
+            "https://example.org/bulletin",
+            rev_key,
+            rev_key,
+        )],
+        claims: vec![claim_input(
+            "claim",
+            tag,
+            "rev",
+            proposition(tag),
+            Polarity::Positive,
+            "https://example.org/publisher",
+        )],
         ..EvidenceInput::default()
     }
-}
-
-fn propose(
-    ds: &Dataset,
-    input: &EvidenceInput,
-    options: &ProposeOptions,
-) -> sparkles::Result<evidence::Proposed> {
-    evidence::propose(
-        None,
-        ds,
-        ds,
-        input,
-        options,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
 }
 
 fn resolve_record(
@@ -389,14 +308,6 @@ fn resolve_record(
     }
 }
 
-fn iri_of(p: &evidence::Proposed, k: &str) -> NamedNode {
-    p.records.iter().find(|r| r.key == k).unwrap().iri.clone()
-}
-
-fn digest_of(p: &evidence::Proposed, k: &str) -> Sha256Digest {
-    p.records.iter().find(|r| r.key == k).unwrap().digest
-}
-
 #[test]
 fn detach_and_reprotect_then_reauthenticate_restores_resolution_and_proposals() {
     let ds = memory_ds();
@@ -421,8 +332,7 @@ fn detach_and_reprotect_then_reauthenticate_restores_resolution_and_proposals() 
     // Detach all three record graphs and protect them again under new nonces.
     evidence::detach(&ds, SOURCES).unwrap();
     evidence::detach(&ds, CLAIMS).unwrap();
-    evidence::detach(&ds, IDENTITY).unwrap();
-    configure(&ds);
+    reprotect(&ds, IDENTITY);
 
     // Every earlier record now answers `origin-not-reproduced`, and re-proposing the
     // same identities refuses with `immutable-record-conflict`.
@@ -473,10 +383,7 @@ fn detach_and_reprotect_then_reauthenticate_restores_resolution_and_proposals() 
 
     // Reusing the same idempotency key with a different payload conflicts.
     let mut bad_replay = opts.clone();
-    bad_replay.records = Some(vec![ReauthenticateRecord {
-        iri: rev_iri.clone(),
-        expected_digest: None,
-    }]);
+    bad_replay.records = Some(vec![reauth_rec(rev_iri.clone(), None)]);
     assert_eq!(
         code(evidence::reauthenticate(
             &ds,
@@ -567,8 +474,7 @@ fn detach_and_reprotect_then_reauthenticate_restores_resolution_and_proposals() 
     assert!(resolve_record(&ds, &ds, &iri_of(&next, "claim2"), RecordKind::Claim).is_ok());
 
     // A second detach + re-protect cycle also re-authenticates cleanly.
-    evidence::detach(&ds, CLAIMS).unwrap();
-    configure(&ds);
+    reprotect(&ds, CLAIMS);
     assert_eq!(
         code(resolve_record(&ds, &ds, &claim_iri, RecordKind::Claim)),
         "origin-not-reproduced"
@@ -730,13 +636,9 @@ fn reauthenticate_rejects_tampered_records_atomically() {
         configure(&ds);
         let p = propose(&ds, &small_batch("c1", "r1"), &propose_options()).unwrap();
         let claim = iri_of(&p, "claim");
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
         let mut opts = reauth_options();
-        opts.records = Some(vec![ReauthenticateRecord {
-            iri: claim,
-            expected_digest: Some(sha256(b"wrong-digest")),
-        }]);
+        opts.records = Some(vec![reauth_rec(claim, Some(sha256(b"wrong-digest")))]);
         assert_eq!(
             code(evidence::reauthenticate(
                 &ds,
@@ -794,10 +696,7 @@ fn reauthenticate_rejects_tampered_records_atomically() {
         // Now the legitimate future operation publishes under the current protection!
         propose(&ds, &small_batch("fut", "rfut"), &future_opts).unwrap();
         let mut opts = reauth_options();
-        opts.records = Some(vec![ReauthenticateRecord {
-            iri: planted_claim.clone(),
-            expected_digest: None,
-        }]);
+        opts.records = Some(vec![reauth_rec(planted_claim.clone(), None)]);
         assert_eq!(
             code(evidence::reauthenticate(
                 &ds,
@@ -832,45 +731,30 @@ fn selective_reauthentication_and_partial_operation_replay_safety() {
             lineage: SourceLineage::default(),
         }],
         claims: vec![
-            ClaimInput {
-                version: RecordVersion::V1,
-                key: key("c1"),
-                occurrence_key: key("c1"),
-                revision: RecordRef::Local(key("rev")),
-                proposition: proposition("c1"),
-                kind: ClaimKind::Reported,
-                polarity: Polarity::Positive,
-                attributed_author: iri("https://example.org/pub"),
-                scope: Scope::new(),
-                confidence: ConfidenceFacets::default(),
-                validity: None,
-            },
-            ClaimInput {
-                version: RecordVersion::V1,
-                key: key("c2"),
-                occurrence_key: key("c2"),
-                revision: RecordRef::Local(key("rev")),
-                proposition: proposition("c2"),
-                kind: ClaimKind::Reported,
-                polarity: Polarity::Positive,
-                attributed_author: iri("https://example.org/pub"),
-                scope: Scope::new(),
-                confidence: ConfidenceFacets::default(),
-                validity: None,
-            },
-            ClaimInput {
-                version: RecordVersion::V1,
-                key: key("c3"),
-                occurrence_key: key("c3"),
-                revision: RecordRef::Local(key("rev")),
-                proposition: proposition("c3"),
-                kind: ClaimKind::Reported,
-                polarity: Polarity::Positive,
-                attributed_author: iri("https://example.org/pub"),
-                scope: Scope::new(),
-                confidence: ConfidenceFacets::default(),
-                validity: None,
-            },
+            claim_input(
+                "c1",
+                "c1",
+                "rev",
+                proposition("c1"),
+                Polarity::Positive,
+                "https://example.org/pub",
+            ),
+            claim_input(
+                "c2",
+                "c2",
+                "rev",
+                proposition("c2"),
+                Polarity::Positive,
+                "https://example.org/pub",
+            ),
+            claim_input(
+                "c3",
+                "c3",
+                "rev",
+                proposition("c3"),
+                Polarity::Positive,
+                "https://example.org/pub",
+            ),
         ],
         ..EvidenceInput::default()
     };
@@ -906,10 +790,7 @@ fn selective_reauthentication_and_partial_operation_replay_safety() {
 
     // Selective reconciliation of c1 with pinned expected_digest succeeds.
     let mut opts1 = reauth_options();
-    opts1.records = Some(vec![ReauthenticateRecord {
-        iri: c1.clone(),
-        expected_digest: Some(c1_digest),
-    }]);
+    opts1.records = Some(vec![reauth_rec(c1.clone(), Some(c1_digest))]);
     let r1 = evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &opts1, &Control::none()).unwrap();
     assert!(r1.committed);
     assert_eq!(r1.records.len(), 1);
@@ -936,10 +817,7 @@ fn selective_reauthentication_and_partial_operation_replay_safety() {
     // same original operation (whose nonce was already renewed in r1 with
     // `prov:wasInformedBy`).
     let mut opts3 = reauth_options();
-    opts3.records = Some(vec![ReauthenticateRecord {
-        iri: c3.clone(),
-        expected_digest: Some(c3_digest),
-    }]);
+    opts3.records = Some(vec![reauth_rec(c3.clone(), Some(c3_digest))]);
     let r3 = evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &opts3, &Control::none()).unwrap();
     assert!(r3.committed);
     assert!(resolve_record(&ds, &ds, &c3, RecordKind::Claim).is_ok());
@@ -1062,8 +940,7 @@ fn reauthenticate_survives_persistent_reopen_and_respects_authority_fence() {
         claim_iri = iri_of(&p, "claim");
         rev_iri = iri_of(&p, "rev");
         evidence::detach(&ds, CLAIMS).unwrap();
-        evidence::detach(&ds, SOURCES).unwrap();
-        configure(&ds);
+        reprotect(&ds, SOURCES);
 
         // Authority fence refusal writes nothing.
         let allowed = Arc::new(AtomicBool::new(false));
@@ -1164,8 +1041,7 @@ fn reauthenticate_handles_withdrawals_and_preserves_projection_unavailable() {
     // Detach SUPPORTS and re-protect: even after re-authenticating SUPPORTS, the
     // projection record still carries the old `supportsProtection` nonce, so reviews
     // under the policy must still answer `projection-unavailable` until reconciled.
-    evidence::detach(&ds, SUPPORTS).unwrap();
-    configure(&ds);
+    reprotect(&ds, SUPPORTS);
     let re_sup = evidence::reauthenticate(
         &ds,
         &ds,
@@ -1230,8 +1106,7 @@ fn reauthenticate_requires_configuration_history_and_refuses_detached_forgeries(
         let ds = Dataset::memory();
         configure(&ds);
         let _p = propose(&ds, &small_batch("unact", "r-unact"), &propose_options()).unwrap();
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
         let head = ds.store().head_commit().seq;
         assert_eq!(
             code(evidence::reauthenticate(
@@ -1261,13 +1136,9 @@ fn reauthenticate_requires_configuration_history_and_refuses_detached_forgeries(
         // Advance head with an unrelated write so commit 1 is no longer retained.
         ds.update("INSERT DATA { GRAPH <urn:other> { <urn:a> <urn:b> <urn:c> } }")
             .unwrap();
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
         let mut opts = reauth_options();
-        opts.records = Some(vec![ReauthenticateRecord {
-            iri: claim.clone(),
-            expected_digest: Some(claim_digest),
-        }]);
+        opts.records = Some(vec![reauth_rec(claim.clone(), Some(claim_digest))]);
         assert_eq!(
             code(evidence::reauthenticate(
                 &ds,
@@ -1595,32 +1466,22 @@ fn multi_detach_partial_reconciliation_works_in_any_order_and_rejects_unrelated_
                 lineage: SourceLineage::default(),
             }],
             claims: vec![
-                ClaimInput {
-                    version: RecordVersion::V1,
-                    key: key("c1"),
-                    occurrence_key: key("c1"),
-                    revision: RecordRef::Local(key("rev")),
-                    proposition: proposition("md1"),
-                    kind: ClaimKind::Reported,
-                    polarity: Polarity::Positive,
-                    attributed_author: iri("https://example.org/pub"),
-                    scope: Scope::new(),
-                    confidence: ConfidenceFacets::default(),
-                    validity: None,
-                },
-                ClaimInput {
-                    version: RecordVersion::V1,
-                    key: key("c2"),
-                    occurrence_key: key("c2"),
-                    revision: RecordRef::Local(key("rev")),
-                    proposition: proposition("md2"),
-                    kind: ClaimKind::Reported,
-                    polarity: Polarity::Positive,
-                    attributed_author: iri("https://example.org/pub"),
-                    scope: Scope::new(),
-                    confidence: ConfidenceFacets::default(),
-                    validity: None,
-                },
+                claim_input(
+                    "c1",
+                    "c1",
+                    "rev",
+                    proposition("md1"),
+                    Polarity::Positive,
+                    "https://example.org/pub",
+                ),
+                claim_input(
+                    "c2",
+                    "c2",
+                    "rev",
+                    proposition("md2"),
+                    Polarity::Positive,
+                    "https://example.org/pub",
+                ),
             ],
             ..EvidenceInput::default()
         };
@@ -1628,21 +1489,16 @@ fn multi_detach_partial_reconciliation_works_in_any_order_and_rejects_unrelated_
         let c1 = iri_of(&p, "c1");
         let c2 = iri_of(&p, "c2");
         // Detach #1 -> N2, selectively reconcile ONLY c1.
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
         let mut sel1 = reauth_options();
-        sel1.records = Some(vec![ReauthenticateRecord {
-            iri: c1.clone(),
-            expected_digest: None,
-        }]);
+        sel1.records = Some(vec![reauth_rec(c1.clone(), None)]);
         assert!(
             evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &sel1, &Control::none())
                 .unwrap()
                 .committed
         );
         // Detach #2 -> N3. Now c1 & OP carry N2, while c2 still carries N1.
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
         (ds, c1, c2)
     };
 
@@ -1662,20 +1518,14 @@ fn multi_detach_partial_reconciliation_works_in_any_order_and_rejects_unrelated_
     {
         let (ds, c1, c2) = setup_two_detaches();
         let mut o2 = reauth_options();
-        o2.records = Some(vec![ReauthenticateRecord {
-            iri: c2.clone(),
-            expected_digest: None,
-        }]);
+        o2.records = Some(vec![reauth_rec(c2.clone(), None)]);
         assert!(
             evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &o2, &Control::none())
                 .unwrap()
                 .committed
         );
         let mut o1 = reauth_options();
-        o1.records = Some(vec![ReauthenticateRecord {
-            iri: c1.clone(),
-            expected_digest: None,
-        }]);
+        o1.records = Some(vec![reauth_rec(c1.clone(), None)]);
         assert!(
             evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &o1, &Control::none())
                 .unwrap()
@@ -1689,20 +1539,14 @@ fn multi_detach_partial_reconciliation_works_in_any_order_and_rejects_unrelated_
     {
         let (ds, c1, c2) = setup_two_detaches();
         let mut o1 = reauth_options();
-        o1.records = Some(vec![ReauthenticateRecord {
-            iri: c1.clone(),
-            expected_digest: None,
-        }]);
+        o1.records = Some(vec![reauth_rec(c1.clone(), None)]);
         assert!(
             evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &o1, &Control::none())
                 .unwrap()
                 .committed
         );
         let mut o2 = reauth_options();
-        o2.records = Some(vec![ReauthenticateRecord {
-            iri: c2.clone(),
-            expected_digest: None,
-        }]);
+        o2.records = Some(vec![reauth_rec(c2.clone(), None)]);
         assert!(
             evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &o2, &Control::none())
                 .unwrap()
@@ -1729,20 +1573,14 @@ fn multi_detach_partial_reconciliation_works_in_any_order_and_rejects_unrelated_
         .unwrap();
         configure(&ds);
         let mut o1 = reauth_options();
-        o1.records = Some(vec![ReauthenticateRecord {
-            iri: c1.clone(),
-            expected_digest: None,
-        }]);
+        o1.records = Some(vec![reauth_rec(c1.clone(), None)]);
         assert!(
             evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &o1, &Control::none())
                 .unwrap()
                 .committed
         );
         let mut o2 = reauth_options();
-        o2.records = Some(vec![ReauthenticateRecord {
-            iri: c2.clone(),
-            expected_digest: None,
-        }]);
+        o2.records = Some(vec![reauth_rec(c2.clone(), None)]);
         assert_eq!(
             code(evidence::reauthenticate(
                 &ds,
@@ -1805,8 +1643,7 @@ fn reauthenticate_handles_reifier_anchored_blank_node_expected_triple() {
     let bref = iri_of(&p, "bref");
 
     // Detach, re-protect, and re-authenticate CLAIMS -> must succeed cleanly!
-    evidence::detach(&ds, CLAIMS).unwrap();
-    configure(&ds);
+    reprotect(&ds, CLAIMS);
     let res = evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &reauth_options(), &Control::none())
         .unwrap();
     assert!(res.committed);
@@ -1997,8 +1834,7 @@ fn reauthenticate_handles_reifier_anchored_blank_node_expected_triple() {
         t.commit().unwrap();
 
         // Untampered legacy record succeeds via its retained publication view.
-        evidence::detach(&ds2, CLAIMS).unwrap();
-        configure(&ds2);
+        reprotect(&ds2, CLAIMS);
         let res2 = evidence::reauthenticate(
             &ds2,
             &ds2,
@@ -2101,8 +1937,7 @@ fn reauthenticate_handles_multi_mib_retained_bytes_and_json_structured_reference
     let sref = iri_of(&p, "sref");
 
     evidence::detach(&ds, SOURCES).unwrap();
-    evidence::detach(&ds, CLAIMS).unwrap();
-    configure(&ds);
+    reprotect(&ds, CLAIMS);
 
     let re_src =
         evidence::reauthenticate(&ds, &ds, &iri(SOURCES), &reauth_options(), &Control::none())
@@ -2127,8 +1962,7 @@ fn reauthenticate_keyed_whole_graph_replay_and_cross_graph_idempotency() {
 
     // Detach & re-protect CLAIMS, then propose a second claim `c2` under the NEW nonce
     // so CLAIMS is mixed: `c1` stale, `c2` already authenticated.
-    evidence::detach(&ds, CLAIMS).unwrap();
-    configure(&ds);
+    reprotect(&ds, CLAIMS);
     let mut p2_opts = propose_options();
     p2_opts.idempotency_key = Some("prop-key-shared".into());
     let p2 = propose(&ds, &small_batch("m2", "rm2"), &p2_opts).unwrap();
@@ -2323,10 +2157,7 @@ fn reauthenticate_checks_passage_and_structured_dependencies_and_duplicates() {
         .unwrap();
         configure(&ds);
         let mut opts = reauth_options();
-        opts.records = Some(vec![ReauthenticateRecord {
-            iri: pass,
-            expected_digest: None,
-        }]);
+        opts.records = Some(vec![reauth_rec(pass, None)]);
         assert_eq!(
             code(evidence::reauthenticate(
                 &ds,
@@ -2354,10 +2185,7 @@ fn reauthenticate_checks_passage_and_structured_dependencies_and_duplicates() {
         .unwrap();
         configure(&ds);
         let mut opts = reauth_options();
-        opts.records = Some(vec![ReauthenticateRecord {
-            iri: pass,
-            expected_digest: None,
-        }]);
+        opts.records = Some(vec![reauth_rec(pass, None)]);
         assert_eq!(
             code(evidence::reauthenticate(
                 &ds,
@@ -2387,10 +2215,7 @@ fn reauthenticate_checks_passage_and_structured_dependencies_and_duplicates() {
         .unwrap();
         configure(&ds);
         let mut opts = reauth_options();
-        opts.records = Some(vec![ReauthenticateRecord {
-            iri: pass,
-            expected_digest: None,
-        }]);
+        opts.records = Some(vec![reauth_rec(pass, None)]);
         assert_eq!(
             code(evidence::reauthenticate(
                 &ds,
@@ -2420,10 +2245,7 @@ fn reauthenticate_checks_passage_and_structured_dependencies_and_duplicates() {
         .unwrap();
         configure(&ds);
         let mut opts = reauth_options();
-        opts.records = Some(vec![ReauthenticateRecord {
-            iri: sref,
-            expected_digest: None,
-        }]);
+        opts.records = Some(vec![reauth_rec(sref, None)]);
         assert_eq!(
             code(evidence::reauthenticate(
                 &ds,
@@ -2529,29 +2351,14 @@ fn partial_reauth_blocks_unauthenticated_replay_in_review_withdraw_and_identity_
         let mut ropts = ReviewOptions::new(iri("urn:x-sparkles:principal:reviewer"));
         ropts.if_head = Some(ds.store().head_commit().seq);
         ropts.idempotency_key = Some("review-multi-1".into());
-        let rev = evidence::review(
-            None,
-            &ds,
-            &ds,
-            "advisories",
-            1,
-            &decisions,
-            &ropts,
-            &mut |_, _| all(),
-            &Control::none(),
-        )
-        .unwrap();
+        let rev = review_all(&ds, "advisories", 1, &decisions, &ropts).unwrap();
         let dec1 = rev.decisions[0].iri.clone();
         let sup1 = rev.decisions[0].support.clone().unwrap();
 
         // Detach DECISIONS, re-protect, selectively reconcile ONLY dec1 (leaving dec2 unvouched).
-        evidence::detach(&ds, DECISIONS).unwrap();
-        configure(&ds);
+        reprotect(&ds, DECISIONS);
         let mut sel = reauth_options();
-        sel.records = Some(vec![ReauthenticateRecord {
-            iri: dec1,
-            expected_digest: None,
-        }]);
+        sel.records = Some(vec![reauth_rec(dec1, None)]);
         assert!(
             evidence::reauthenticate(&ds, &ds, &iri(DECISIONS), &sel, &Control::none())
                 .unwrap()
@@ -2559,17 +2366,7 @@ fn partial_reauth_blocks_unauthenticated_replay_in_review_withdraw_and_identity_
         );
         // Replaying the review idempotency key MUST refuse with `immutable-record-conflict`!
         assert_eq!(
-            code(evidence::review(
-                None,
-                &ds,
-                &ds,
-                "advisories",
-                1,
-                &decisions,
-                &ropts,
-                &mut |_, _| all(),
-                &Control::none(),
-            )),
+            code(review_all(&ds, "advisories", 1, &decisions, &ropts)),
             "immutable-record-conflict"
         );
 
@@ -2585,30 +2382,16 @@ fn partial_reauth_blocks_unauthenticated_replay_in_review_withdraw_and_identity_
             .unwrap()
             .committed
         );
-        evidence::detach(&ds, SUPPORTS).unwrap();
-        configure(&ds);
+        reprotect(&ds, SUPPORTS);
         let mut sel_s = reauth_options();
-        sel_s.records = Some(vec![ReauthenticateRecord {
-            iri: sup1,
-            expected_digest: None,
-        }]);
+        sel_s.records = Some(vec![reauth_rec(sup1, None)]);
         assert!(
             evidence::reauthenticate(&ds, &ds, &iri(SUPPORTS), &sel_s, &Control::none())
                 .unwrap()
                 .committed
         );
         assert_eq!(
-            code(evidence::review(
-                None,
-                &ds,
-                &ds,
-                "advisories",
-                1,
-                &decisions,
-                &ropts,
-                &mut |_, _| all(),
-                &Control::none(),
-            )),
+            code(review_all(&ds, "advisories", 1, &decisions, &ropts)),
             "immutable-record-conflict"
         );
     }
@@ -2645,8 +2428,7 @@ fn partial_reauth_blocks_unauthenticated_replay_in_review_withdraw_and_identity_
         .unwrap();
         let w1_iri = w.withdrawals[0].iri.clone().unwrap();
 
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
         // Re-authenticate both target claims AND w1 (leaving ONLY w2 unvouched) so
         // `withdraw` passes target resolution, enters its replay path with an
         // authenticated operation receipt, and must refuse because w2 is unvouched.
@@ -2660,10 +2442,7 @@ fn partial_reauth_blocks_unauthenticated_replay_in_review_withdraw_and_identity_
                 iri: iri_of(&p2, "claim"),
                 expected_digest: None,
             },
-            ReauthenticateRecord {
-                iri: w1_iri,
-                expected_digest: None,
-            },
+            reauth_rec(w1_iri, None),
         ]);
         assert!(
             evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &sel, &Control::none())
@@ -2690,26 +2469,24 @@ fn partial_reauth_blocks_unauthenticated_replay_in_review_withdraw_and_identity_
         evidence::configure(&ds, &identity_settings(), &Control::none()).unwrap();
         let batch = EvidenceInput {
             identities: vec![
-                IdentityInput {
-                    version: RecordVersion::V1,
-                    key: key("id1"),
-                    occurrence_key: key("id1"),
-                    entities: vec![iri("https://example.org/p1"), iri("https://example.org/p2")],
-                    relation: IdentityRelation::PossibleMatch,
-                    preferred: Some(iri("https://example.org/p1")),
-                    attributed_author: iri("https://example.org/matcher"),
-                    method: None,
-                },
-                IdentityInput {
-                    version: RecordVersion::V1,
-                    key: key("id2"),
-                    occurrence_key: key("id2"),
-                    entities: vec![iri("https://example.org/p3"), iri("https://example.org/p4")],
-                    relation: IdentityRelation::PossibleMatch,
-                    preferred: Some(iri("https://example.org/p3")),
-                    attributed_author: iri("https://example.org/matcher"),
-                    method: None,
-                },
+                identity_input(
+                    "id1",
+                    "id1",
+                    vec![iri("https://example.org/p1"), iri("https://example.org/p2")],
+                    IdentityRelation::PossibleMatch,
+                    Some(iri("https://example.org/p1")),
+                    "https://example.org/matcher",
+                    None,
+                ),
+                identity_input(
+                    "id2",
+                    "id2",
+                    vec![iri("https://example.org/p3"), iri("https://example.org/p4")],
+                    IdentityRelation::PossibleMatch,
+                    Some(iri("https://example.org/p3")),
+                    "https://example.org/matcher",
+                    None,
+                ),
             ],
             ..EvidenceInput::default()
         };
@@ -2735,44 +2512,20 @@ fn partial_reauth_blocks_unauthenticated_replay_in_review_withdraw_and_identity_
         let mut ropts = ReviewOptions::new(iri("urn:x-sparkles:principal:reviewer"));
         ropts.if_head = Some(ds.store().head_commit().seq);
         ropts.idempotency_key = Some("id-review-multi-1".into());
-        let rev = evidence::review(
-            None,
-            &ds,
-            &ds,
-            "people",
-            1,
-            &decisions,
-            &ropts,
-            &mut |_, _| all(),
-            &Control::none(),
-        )
-        .unwrap();
+        let rev = review_all(&ds, "people", 1, &decisions, &ropts).unwrap();
         let dec1 = rev.decisions[0].iri.clone();
 
         evidence::detach(&ds, DECISIONS).unwrap();
         evidence::configure(&ds, &identity_settings(), &Control::none()).unwrap();
         let mut sel = reauth_options();
-        sel.records = Some(vec![ReauthenticateRecord {
-            iri: dec1,
-            expected_digest: None,
-        }]);
+        sel.records = Some(vec![reauth_rec(dec1, None)]);
         assert!(
             evidence::reauthenticate(&ds, &ds, &iri(DECISIONS), &sel, &Control::none())
                 .unwrap()
                 .committed
         );
         assert_eq!(
-            code(evidence::review(
-                None,
-                &ds,
-                &ds,
-                "people",
-                1,
-                &decisions,
-                &ropts,
-                &mut |_, _| all(),
-                &Control::none(),
-            )),
+            code(review_all(&ds, "people", 1, &decisions, &ropts)),
             "immutable-record-conflict"
         );
     }
@@ -3139,10 +2892,7 @@ fn reauthenticate_refuses_detached_writes_planted_on_receipt_operation() {
         configure(&ds);
         let head = ds.store().head_commit().seq;
         let mut sel = reauth_options();
-        sel.records = Some(vec![ReauthenticateRecord {
-            iri: c1,
-            expected_digest: None,
-        }]);
+        sel.records = Some(vec![reauth_rec(c1, None)]);
         assert_eq!(
             code(evidence::reauthenticate(
                 &ds,
@@ -3410,8 +3160,7 @@ fn legacy_blank_node_proposal_supports_keyed_replay_and_equal_record_reuse_after
 
     // 4. After detach, re-protect, and re-authentication (which preserves `legacy_digest`),
     //    both keyed replay and equal-record reuse continue to succeed with `legacy_digest`.
-    evidence::detach(&ds, CLAIMS).unwrap();
-    configure(&ds);
+    reprotect(&ds, CLAIMS);
     let rec = evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &reauth_options(), &Control::none())
         .unwrap();
     assert!(rec.committed);
@@ -3453,8 +3202,7 @@ fn reauthenticate_resolves_non_main_parent_record_and_audit_at_fork_boundary_and
         let claim = iri_of(&p, "claim");
 
         // Detach and re-protect while b1 is STILL at the publication commit `seq`.
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
 
         // Fork b2 from b1 at Head (exact publication boundary), and b3 from b2 at Head.
         ds.create_branch(
@@ -3513,16 +3261,14 @@ fn reauthenticate_resolves_non_main_parent_record_and_audit_at_fork_boundary_and
         let claim = iri_of(&p, "claim");
 
         // Detach #1 -> N2, reconcile on b1 (creates audit commit A on b1 under N2).
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
         let r1 =
             evidence::reauthenticate(&ds, &b1, &iri(CLAIMS), &reauth_options(), &Control::none())
                 .unwrap();
         assert!(r1.committed);
 
         // Detach #2 -> N3 while b1 is STILL at audit commit A, then fork b2 from b1 at Head.
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
         ds.create_branch(
             "b2",
             &sparkles::branch::BranchOptions {
@@ -3664,18 +3410,7 @@ fn review_replay_refuses_missing_sibling_support_after_detach_and_allows_non_pro
         let mut ropts = ReviewOptions::new(iri("urn:x-sparkles:principal:reviewer"));
         ropts.if_head = Some(ds.store().head_commit().seq);
         ropts.idempotency_key = Some("review-missing-sup-1".into());
-        let rev = evidence::review(
-            None,
-            &ds,
-            &ds,
-            "advisories",
-            1,
-            &decisions,
-            &ropts,
-            &mut |_, _| all(),
-            &Control::none(),
-        )
-        .unwrap();
+        let rev = review_all(&ds, "advisories", 1, &decisions, &ropts).unwrap();
         let sup1 = rev.decisions[0].support.clone().unwrap();
         let sup2 = rev.decisions[1].support.clone().unwrap();
 
@@ -3688,27 +3423,14 @@ fn review_replay_refuses_missing_sibling_support_after_detach_and_allows_non_pro
         configure(&ds);
 
         let mut sel = reauth_options();
-        sel.records = Some(vec![ReauthenticateRecord {
-            iri: sup1,
-            expected_digest: None,
-        }]);
+        sel.records = Some(vec![reauth_rec(sup1, None)]);
         assert!(
             evidence::reauthenticate(&ds, &ds, &iri(SUPPORTS), &sel, &Control::none())
                 .unwrap()
                 .committed
         );
         assert_eq!(
-            code(evidence::review(
-                None,
-                &ds,
-                &ds,
-                "advisories",
-                1,
-                &decisions,
-                &ropts,
-                &mut |_, _| all(),
-                &Control::none(),
-            )),
+            code(review_all(&ds, "advisories", 1, &decisions, &ropts)),
             "immutable-record-conflict"
         );
     }
@@ -3739,30 +3461,8 @@ fn review_replay_refuses_missing_sibling_support_after_detach_and_allows_non_pro
         let mut ropts = ReviewOptions::new(iri("urn:x-sparkles:principal:reviewer"));
         ropts.if_head = Some(ds.store().head_commit().seq);
         ropts.idempotency_key = Some("review-mixed-proj-1".into());
-        let first = evidence::review(
-            None,
-            &ds,
-            &ds,
-            "advisories",
-            1,
-            &decisions,
-            &ropts,
-            &mut |_, _| all(),
-            &Control::none(),
-        )
-        .unwrap();
-        let replay = evidence::review(
-            None,
-            &ds,
-            &ds,
-            "advisories",
-            1,
-            &decisions,
-            &ropts,
-            &mut |_, _| all(),
-            &Control::none(),
-        )
-        .unwrap();
+        let first = review_all(&ds, "advisories", 1, &decisions, &ropts).unwrap();
+        let replay = review_all(&ds, "advisories", 1, &decisions, &ropts).unwrap();
         assert!(replay.replayed);
         assert_eq!(replay.decisions[0].support, first.decisions[0].support);
         assert!(replay.decisions[0].support.is_some());
@@ -3778,8 +3478,7 @@ fn reauthenticate_replay_and_lineage_enforce_full_audit_identity() {
         let ds = memory_ds();
         configure(&ds);
         let _p = propose(&ds, &small_batch("aud-cg", "r-acg"), &propose_options()).unwrap();
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
         let mut opts = reauth_options();
         opts.idempotency_key = Some("audit-cross-graph-1".into());
         let first =
@@ -3814,8 +3513,7 @@ fn reauthenticate_replay_and_lineage_enforce_full_audit_identity() {
         let ds = memory_ds();
         configure(&ds);
         let _p = propose(&ds, &small_batch("aud-br", "r-abr"), &propose_options()).unwrap();
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
         let mut opts = reauth_options();
         opts.idempotency_key = Some("audit-branch-1".into());
         let first =
@@ -3866,8 +3564,7 @@ fn reauthenticate_replay_and_lineage_enforce_full_audit_identity() {
         configure(&ds);
         let _p = propose(&ds, &small_batch("aud-lin", "r-alin"), &propose_options()).unwrap();
         // Detach #1 -> N2, reconcile under N2.
-        evidence::detach(&ds, CLAIMS).unwrap();
-        configure(&ds);
+        reprotect(&ds, CLAIMS);
         let r1 =
             evidence::reauthenticate(&ds, &ds, &iri(CLAIMS), &reauth_options(), &Control::none())
                 .unwrap();

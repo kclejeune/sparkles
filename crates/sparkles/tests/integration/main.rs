@@ -1,5 +1,8 @@
 //! Consolidated integration test harness.
 
+#[path = "../common/mod.rs"]
+mod common;
+
 #[path = "../../examples/shared_entity_replay/mod.rs"]
 mod replay;
 

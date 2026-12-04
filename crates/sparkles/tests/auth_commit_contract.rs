@@ -1,20 +1,28 @@
 //! End-to-end integration tests for the unified Authorized, Commit-Pinned Read/Write
 //! Contract (Wave D item 1; specs C25, C27, C29).
 
-use oxrdf::{Literal, NamedNode, Triple, vocab::xsd};
+mod common;
+
+use common::evidence::{
+    CLAIMS, DECISIONS, IDENTITIES, MAP, MAPS, OUTPUT, SOURCES, SUPPORTS, affected,
+    claim_batch as make_claim_batch, configured_memory_with_history, identity_input, iri,
+    jan_validity, key, mask_predicates_in, matching_policy, method, persistent_with_history,
+    policy, predicate_rule, prep_64m, read_only, rw_graphs_arc, standard_settings as settings,
+    validity_range,
+};
+use oxrdf::{Literal, NamedNode, Triple};
 use sparkles::access::authority::AuthorityRegistry;
-use sparkles::access::triples::{Caller, Limits, Protection, Rule, TripleRules};
+use sparkles::access::triples::{Caller, Limits, TripleRules};
 use sparkles::access::{Decider, GraphAccess, GraphRule, Graphs, GuardDecision, Preparation};
 use sparkles::evidence::{
-    self, ActiveGrants, AuthorityFence, BitemporalSelection, BoundaryInput, BranchPin, ClaimInput,
-    ClaimKind, ClaimState, ConflictMode, DecisionInput, Disposition, EvidenceInput, FallbackKind,
-    HeadPrecondition, IdentityInput, IdentityRelation, MatchingPolicy, MethodRef,
-    NormalizationInput, NormalizationStatus, PartialReason, Polarity, Policy, PolicyKind,
-    PolicySelection, PolicyTarget, ReadContractRequest, RecordKey, RecordRef, RecordVersion,
-    Settings, Sha256Digest, SourceContent, SourceRevisionInput, StatePin, TemporalVerdict,
-    ValidTimeSelection, ValidityInput, VerdictPolicy, WithdrawalInput, WriteContractRequest,
-    WritePrecondition, evaluate_validity, execute_propose, execute_review, execute_withdraw,
-    parse_rfc3339_ms, prepare_read_contract,
+    self, ActiveGrants, AuthorityFence, BitemporalSelection, BranchPin, ClaimInput, ClaimKind,
+    ClaimState, ConflictMode, DecisionInput, Disposition, EvidenceInput, FallbackKind,
+    HeadPrecondition, IdentityRelation, PartialReason, Polarity, PolicyKind, PolicySelection,
+    PolicyTarget, Proposed, ProposedRecord, ReadContractRequest, RecordRef, RecordVersion,
+    Reviewed, Settings, StatePin, TemporalVerdict, ValidTimeSelection, ValidityInput,
+    VerdictPolicy, WithdrawalInput, WriteContractRequest, WriteContractResponse, WritePrecondition,
+    evaluate_validity, execute_propose, execute_review, execute_withdraw, parse_rfc3339_ms,
+    prepare_read_contract,
 };
 use sparkles::history::At;
 use sparkles::managed::{ManagedError, ManagedErrorKind};
@@ -26,153 +34,87 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use uuid::Uuid;
 
-const SOURCES: &str = "urn:ev:sources";
-const CLAIMS: &str = "urn:ev:claims";
-const DECISIONS: &str = "urn:ev:decisions";
-const SUPPORTS: &str = "urn:ev:supports";
-const OUTPUT: &str = "urn:ev:accepted";
-const IDENTITIES: &str = "urn:ev:identities";
-const MAPS: &str = "urn:ev:maps";
-const MAP: &str = "urn:ev:map";
-const VT_GREGORIAN: &str = "urn:x-sparkles:valid-time:Gregorian";
-
-fn iri(s: &str) -> NamedNode {
-    NamedNode::new(s).unwrap()
-}
-
-fn key(s: &str) -> RecordKey {
-    RecordKey::new(s).unwrap()
-}
-
-fn sha(text: &str) -> Sha256Digest {
-    Sha256Digest::of_bytes(text.as_bytes(), &Control::none()).unwrap()
-}
-
-fn prep_64m() -> Preparation {
-    Preparation::new(Control::none(), 64 << 20).unwrap()
-}
-
-fn settings(version: u32) -> Settings {
-    Settings {
-        enabled: true,
-        source_records: vec![SOURCES.into()],
-        proposals: vec![CLAIMS.into()],
-        decisions: vec![DECISIONS.into()],
-        supports: vec![SUPPORTS.into()],
-        identity: vec![IDENTITIES.into(), MAPS.into()],
-        projections: vec![OUTPUT.into(), MAP.into()],
-        policies: [(
-            "main".to_string(),
-            Policy {
-                version,
-                admitted_kinds: vec![ClaimKind::Reported],
-                required_scope: Vec::new(),
-                conflicts: ConflictMode::AdmitLabelled,
-                boundary: vec![SOURCES.into(), CLAIMS.into()],
-                decisions: DECISIONS.into(),
-                supports: SUPPORTS.into(),
-                output: OUTPUT.into(),
-            },
-        )]
-        .into_iter()
-        .collect(),
-        matching_policies: [(
-            "people".to_string(),
-            MatchingPolicy {
-                version: 1,
-                boundary: vec![IDENTITIES.into()],
-                decisions: DECISIONS.into(),
-                maps: MAPS.into(),
-                output: MAP.into(),
-            },
-        )]
-        .into_iter()
-        .collect(),
-        ..Settings::default()
-    }
-}
-
 fn configured_memory_dataset() -> Dataset {
-    let ds = Dataset::memory();
-    ds.store()
-        .activate_memory_configuration_history(&prep_64m())
-        .unwrap();
-    evidence::configure(&ds, &settings(1), &Control::none()).unwrap();
-    ds
+    configured_memory_with_history(&settings(1))
 }
 
 fn configured_persistent_dataset() -> (tempfile::TempDir, Dataset) {
-    let dir = tempfile::tempdir().unwrap();
-    {
-        let ds = Dataset::open(dir.path()).unwrap();
-        evidence::configure(&ds, &settings(1), &Control::none()).unwrap();
-    }
-    sparkles::migrate::activate_configuration_history(dir.path(), false, &prep_64m()).unwrap();
-    let ds = Dataset::open(dir.path()).unwrap();
-    (dir, ds)
-}
-
-fn validity_range(start: &str, end: &str) -> ValidityInput {
-    ValidityInput {
-        start: BoundaryInput::Known {
-            earliest: Literal::new_typed_literal(start, xsd::DATE_TIME),
-            latest: Literal::new_typed_literal(start, xsd::DATE_TIME),
-            precision: iri("urn:x-sparkles:valid-time:Second"),
-            source_value: start.into(),
-        },
-        end: BoundaryInput::Known {
-            earliest: Literal::new_typed_literal(end, xsd::DATE_TIME),
-            latest: Literal::new_typed_literal(end, xsd::DATE_TIME),
-            precision: iri("urn:x-sparkles:valid-time:Second"),
-            source_value: end.into(),
-        },
-        normalization: NormalizationInput {
-            status: NormalizationStatus::Normalized,
-            method: iri("https://example.org/norm"),
-            method_version: "1".into(),
-            calendar: iri(VT_GREGORIAN),
-            timezone_policy: None,
-            tzdb_version: None,
-            fold_choice: None,
-        },
-    }
-}
-
-fn jan_validity() -> ValidityInput {
-    validity_range("2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z")
+    persistent_with_history(Some(&settings(1)))
 }
 
 fn claim_batch(source: &str, occ: &str, validity: Option<ValidityInput>) -> EvidenceInput {
-    EvidenceInput {
-        revisions: vec![SourceRevisionInput {
-            version: RecordVersion::V1,
-            key: key("rev"),
-            source: iri(&format!("urn:source:{source}")),
-            source_key: key(source),
-            upstream_version: None,
-            content: SourceContent::MetadataOnly {
-                digest: sha(&format!("body:{source}:{occ}")),
-            },
-            metadata: Default::default(),
-            times: Default::default(),
-            lineage: Default::default(),
-            was_revision_of: None,
-        }],
-        claims: vec![ClaimInput {
-            version: RecordVersion::V1,
-            key: key("claim"),
-            occurrence_key: key(occ),
-            revision: RecordRef::Local(key("rev")),
-            proposition: Triple::new(iri("urn:release"), iri("urn:affectedBy"), iri("urn:cve")),
-            kind: ClaimKind::Reported,
-            polarity: Polarity::Positive,
-            attributed_author: iri("urn:author:reporter"),
-            scope: Default::default(),
-            confidence: Default::default(),
-            validity,
-        }],
-        ..EvidenceInput::default()
+    make_claim_batch(
+        source,
+        occ,
+        affected(),
+        Polarity::Positive,
+        "urn:author:reporter",
+        &format!("body:{source}:{occ}"),
+        validity,
+    )
+}
+
+#[track_caller]
+fn proposed_record(p: &Proposed, alias: &str) -> ProposedRecord {
+    p.records
+        .iter()
+        .find(|r| r.key == alias)
+        .unwrap_or_else(|| panic!("no proposed record {alias:?}"))
+        .clone()
+}
+
+fn decision_for(
+    k: &str,
+    rec: &ProposedRecord,
+    disposition: Disposition,
+    supersedes: Option<NamedNode>,
+) -> DecisionInput {
+    DecisionInput {
+        key: k.into(),
+        target: rec.iri.clone(),
+        target_digest: rec.digest,
+        disposition,
+        supersedes,
     }
+}
+
+fn propose_default(
+    ds: &Dataset,
+    batch: &EvidenceInput,
+    req: &WriteContractRequest,
+    read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
+) -> sparkles::Result<WriteContractResponse<Proposed>> {
+    execute_propose(None, ds, ds, batch, req, None, None, None, None, read)
+}
+
+fn propose_in_identities(
+    ds: &Dataset,
+    batch: &EvidenceInput,
+    req: &WriteContractRequest,
+    identity_graph: &str,
+    read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
+) -> sparkles::Result<WriteContractResponse<Proposed>> {
+    execute_propose(
+        None,
+        ds,
+        ds,
+        batch,
+        req,
+        None,
+        None,
+        Some(iri(identity_graph)),
+        None,
+        read,
+    )
+}
+
+fn review_default(
+    ds: &Dataset,
+    decisions: &[DecisionInput],
+    req: &WriteContractRequest,
+    read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
+) -> sparkles::Result<WriteContractResponse<Reviewed>> {
+    execute_review(None, ds, ds, decisions, req, read)
 }
 
 struct LiveAuthorityFence {
@@ -229,19 +171,8 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
     };
 
     let batch = claim_batch("src-1", "occ-1", Some(jan_validity()));
-    let proposed = execute_propose(
-        None,
-        &ds,
-        &ds,
-        &batch,
-        &propose_req,
-        None,
-        None,
-        None,
-        None,
-        &mut read_all,
-    )
-    .expect("proposal commits");
+    let proposed =
+        propose_default(&ds, &batch, &propose_req, &mut read_all).expect("proposal commits");
     assert!(proposed.committed);
     assert!(!proposed.replayed);
     assert!(proposed.first_available_at.is_some());
@@ -252,29 +183,12 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
         proposed.payload.commit
     ));
 
-    let claim_rec = proposed
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .expect("claim record")
-        .clone();
+    let claim_rec = proposed_record(&proposed.payload, "claim");
 
     // 2. Idempotent replay returns the original receipt without writing a new commit.
     propose_req.precondition.head = HeadPrecondition::any();
-    let replayed = execute_propose(
-        None,
-        &ds,
-        &ds,
-        &batch,
-        &propose_req,
-        None,
-        None,
-        None,
-        None,
-        &mut read_all,
-    )
-    .expect("idempotent replay");
+    let replayed =
+        propose_default(&ds, &batch, &propose_req, &mut read_all).expect("idempotent replay");
     assert!(!replayed.committed);
     assert!(replayed.replayed);
     assert_eq!(replayed.operation, proposed.operation);
@@ -284,16 +198,10 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
     let mut dry_req = propose_req.clone();
     dry_req.precondition.idempotency_key = Some("idem-dry".into());
     dry_req.precondition.dry_run = true;
-    let dry_res = execute_propose(
-        None,
-        &ds,
+    let dry_res = propose_default(
         &ds,
         &claim_batch("src-dry", "occ-dry", None),
         &dry_req,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("dry run succeeds");
@@ -313,15 +221,9 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
         idempotency_key: Some("review-1".into()),
         dry_run: false,
     };
-    let decision = DecisionInput {
-        key: "d1".into(),
-        target: claim_rec.iri.clone(),
-        target_digest: claim_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
-    let reviewed = execute_review(None, &ds, &ds, &[decision], &review_req, &mut read_all)
-        .expect("review commits");
+    let decision = decision_for("d1", &claim_rec, Disposition::Accepted, None);
+    let reviewed =
+        review_default(&ds, &[decision], &review_req, &mut read_all).expect("review commits");
     assert!(reviewed.committed);
     let resolved_pol = reviewed.policy.as_ref().expect("resolved policy");
     assert_eq!(resolved_pol.name, "main");
@@ -454,16 +356,10 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
         WriteContractRequest::new(principal.clone(), BranchPin::main(), grants.clone());
     revoked_write.authority = Some(fence.clone());
     revoked_write.precondition.head = HeadPrecondition::at(head_before_revoked_write);
-    let err = execute_propose(
-        None,
-        &ds,
+    let err = propose_default(
         &ds,
         &claim_batch("src-revoked", "occ-revoked", None),
         &revoked_write,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .unwrap_err();
@@ -486,16 +382,10 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
     let mut drifted_req = WriteContractRequest::new(principal, BranchPin::main(), grants);
     drifted_req.authority = Some(fence);
     drifted_req.precondition.head = HeadPrecondition::at(head_before_drift);
-    let err = execute_propose(
-        None,
-        &ds,
+    let err = propose_default(
         &ds,
         &claim_batch("src-drifted", "occ-drifted", None),
         &drifted_req,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .unwrap_err();
@@ -607,10 +497,7 @@ fn active_grants_uniform_policy_hiding_bounded_refusal_and_combined_fallback_par
 
     // Caller that cannot read DECISIONS gets the same uniform error for "main" as for
     // a nonexistent policy.
-    let restricted_access = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new([SOURCES, CLAIMS, OUTPUT], &[])),
-        Graphs::none(),
-    ));
+    let restricted_access = read_only(&[SOURCES, CLAIMS, OUTPUT]);
     let restricted_grants = ActiveGrants::read_only(
         Some("user:bob".into()),
         restricted_access,
@@ -720,29 +607,14 @@ fn shared_preparation_allowance_bounds_combined_fallback_snapshot_and_triple_mas
     ds.update(&insert).unwrap();
     let snap = ds.store().snapshot();
 
-    let secret_prot = Arc::new(Protection {
-        name: "secret".into(),
-        predicates: Some(vec!["urn:p:secret".into()]),
-        classes: None,
-        subclasses: false,
-        graphs: None,
-        pattern: None,
-        prefixes: BTreeMap::new(),
-        hide_inferences: false,
-    });
-    let masked_access = Arc::new(GraphAccess::with_triples(
+    let masked_access = mask_predicates_in(
+        "secret",
+        &["urn:p:secret"],
+        None,
         Graphs::All,
         Graphs::none(),
-        TripleRules {
-            rules: vec![Rule {
-                protection: secret_prot,
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: Caller::default(),
-            limits: Limits::default(),
-        },
-    ));
+        Limits::default(),
+    );
 
     // Binary search for the smallest cap that admits the physical snapshot alone (no mask).
     let snapshot_fits = |cap: u64| -> bool {
@@ -806,40 +678,23 @@ fn review_writes_hide_policy_existence_and_version_uniformly_for_review_and_matc
         BranchPin::main(),
         ActiveGrants::unrestricted(),
     );
-    let proposed = execute_propose(
-        None,
-        &ds,
+    let proposed = propose_default(
         &ds,
         &claim_batch("src-h", "occ-h", None),
         &write_all,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("proposal");
-    let claim_rec = proposed
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap();
-    let decision = DecisionInput {
-        key: "d1".into(),
-        target: claim_rec.iri.clone(),
-        target_digest: claim_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let claim_rec = proposed_record(&proposed.payload, "claim");
+    let decision = decision_for("d1", &claim_rec, Disposition::Accepted, None);
     let head = ds.store().head_commit().seq;
 
     // Caller cannot read DECISIONS (hides review policy "main") or MAPS (hides matching
     // policy "people").
-    let restricted = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new([SOURCES, CLAIMS, OUTPUT, IDENTITIES], &[])),
-        Graphs::Only(GraphRule::new([SOURCES, CLAIMS, OUTPUT, IDENTITIES], &[])),
-    ));
+    let restricted = rw_graphs_arc(
+        &[SOURCES, CLAIMS, OUTPUT, IDENTITIES],
+        &[SOURCES, CLAIMS, OUTPUT, IDENTITIES],
+    );
     let mut read_restricted = |_: &Dataset, _: &str| Some(restricted.clone());
     let restricted_grants =
         ActiveGrants::read_write(Some("user:bob".into()), restricted.clone(), None, None);
@@ -852,9 +707,7 @@ fn review_writes_hide_policy_existence_and_version_uniformly_for_review_and_matc
         );
         req.precondition.head = HeadPrecondition::at(head);
         req.precondition.expected_policy = Some(PolicyTarget::versioned(policy_name, version));
-        let err = execute_review(
-            None,
-            &ds,
+        let err = review_default(
             &ds,
             std::slice::from_ref(&decision),
             &req,
@@ -893,15 +746,8 @@ fn review_writes_hide_policy_existence_and_version_uniformly_for_review_and_matc
         );
         req.precondition.head = HeadPrecondition::at(head);
         req.precondition.expected_policy = Some(PolicyTarget::versioned(policy_name, version));
-        let err = execute_review(
-            None,
-            &ds,
-            &ds,
-            std::slice::from_ref(&decision),
-            &req,
-            &mut read_none,
-        )
-        .unwrap_err();
+        let err =
+            review_default(&ds, std::slice::from_ref(&decision), &req, &mut read_none).unwrap_err();
         assert!(
             matches!(err, Error::Invalid(_)),
             "no-query-grant None must return uniform Invalid for {policy_name} v{version}, got {err:?}"
@@ -916,47 +762,27 @@ fn review_writes_hide_policy_existence_and_version_uniformly_for_review_and_matc
     // Matching review must invoke the mutable branch read callback only once (for both
     // uniform policy visibility and the matching writer), so the writer cannot observe a
     // different permission decision than the uniform visibility check.
-    let id_prop = execute_propose(
-        None,
-        &ds,
+    let id_prop = propose_in_identities(
         &ds,
         &EvidenceInput {
-            identities: vec![IdentityInput {
-                version: RecordVersion::V1,
-                key: key("id-p"),
-                occurrence_key: key("id-occ-1"),
-                entities: vec![iri("urn:person:a"), iri("urn:person:b")],
-                relation: IdentityRelation::PossibleMatch,
-                preferred: Some(iri("urn:person:a")),
-                attributed_author: iri("urn:matcher"),
-                method: Some(MethodRef {
-                    method: iri("urn:method:names"),
-                    version: key("1"),
-                }),
-            }],
+            identities: vec![identity_input(
+                "id-p",
+                "id-occ-1",
+                vec![iri("urn:person:a"), iri("urn:person:b")],
+                IdentityRelation::PossibleMatch,
+                Some(iri("urn:person:a")),
+                "urn:matcher",
+                Some(method("urn:method:names")),
+            )],
             ..Default::default()
         },
         &write_all,
-        None,
-        None,
-        Some(iri(IDENTITIES)),
-        None,
+        IDENTITIES,
         &mut read_all,
     )
     .expect("identity proposal");
-    let id_rec = id_prop
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "id-p")
-        .unwrap();
-    let match_decision = DecisionInput {
-        key: "md1".into(),
-        target: id_rec.iri.clone(),
-        target_digest: id_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let id_rec = proposed_record(&id_prop.payload, "id-p");
+    let match_decision = decision_for("md1", &id_rec, Disposition::Accepted, None);
     let head_after_id = ds.store().head_commit().seq;
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_ref = calls.clone();
@@ -973,9 +799,7 @@ fn review_writes_hide_policy_existence_and_version_uniformly_for_review_and_matc
         WriteContractRequest::new(principal, BranchPin::main(), ActiveGrants::unrestricted());
     match_req.precondition.head = HeadPrecondition::at(head_after_id);
     match_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
-    let reviewed = execute_review(
-        None,
-        &ds,
+    let reviewed = review_default(
         &ds,
         std::slice::from_ref(&match_decision),
         &match_req,
@@ -1008,26 +832,14 @@ fn write_envelope_captures_bound_policy_across_concurrent_settings_edit_and_exac
         ActiveGrants::unrestricted(),
     );
 
-    let proposed = execute_propose(
-        None,
-        &main,
+    let proposed = propose_default(
         &main,
         &claim_batch("src-env", "occ-env", Some(jan_validity())),
         &base_write,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("propose");
-    let claim_rec = proposed
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .clone();
+    let claim_rec = proposed_record(&proposed.payload, "claim");
 
     // 1. Concurrent settings edit between commit publication (when authority guard drops)
     // and execute_review response assembly: the response MUST report v1 (bound by the
@@ -1080,16 +892,8 @@ fn write_envelope_captures_bound_policy_across_concurrent_settings_edit_and_exac
         idempotency_key: Some("review-concurrent-edit".into()),
         dry_run: false,
     };
-    let decision = DecisionInput {
-        key: "d1".into(),
-        target: claim_rec.iri.clone(),
-        target_digest: claim_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
-    let reviewed = execute_review(
-        None,
-        &main,
+    let decision = decision_for("d1", &claim_rec, Disposition::Accepted, None);
+    let reviewed = review_default(
         &main,
         std::slice::from_ref(&decision),
         &review_req,
@@ -1119,19 +923,7 @@ fn write_envelope_captures_bound_policy_across_concurrent_settings_edit_and_exac
     );
     main_idem.precondition.idempotency_key = Some("inherited-prop-key".into());
     let batch = claim_batch("src-inh", "occ-inh", None);
-    let first = execute_propose(
-        None,
-        &main,
-        &main,
-        &batch,
-        &main_idem,
-        None,
-        None,
-        None,
-        None,
-        &mut read_all,
-    )
-    .expect("main proposal");
+    let first = propose_default(&main, &batch, &main_idem, &mut read_all).expect("main proposal");
     assert_eq!(first.coordinates.commit_time_ms, Some(prop_t1));
 
     main.create_branch("review", &sparkles::branch::BranchOptions::default())
@@ -1209,77 +1001,38 @@ fn bitemporal_claim_states_enforces_valid_time_and_tightened_first_availability_
 
     // Claim 1: published at T1 (Jan 15), valid in Jan [Jan 1, Feb 1).
     let jan = jan_validity();
-    let p1 = execute_propose(
-        None,
-        &ds,
+    let p1 = propose_default(
         &ds,
         &claim_batch("src-early", "occ-early", Some(jan.clone())),
         &write_req,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("first proposal");
-    let c1_iri = p1
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .iri
-        .clone();
+    let c1_iri = proposed_record(&p1.payload, "claim").iri.clone();
 
     // Advance deterministic store clock to T2 (Mar 1).
     clock.store(t2, Ordering::SeqCst);
 
     // Claim 2: published at T2 (Mar 1), valid in Mar [Mar 1, Apr 1).
     let mar = validity_range("2026-03-01T00:00:00Z", "2026-04-01T00:00:00Z");
-    let p2 = execute_propose(
-        None,
-        &ds,
+    let p2 = propose_default(
         &ds,
         &claim_batch("src-mar", "occ-mar", Some(mar)),
         &write_req,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("second proposal");
-    let c2_iri = p2
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .iri
-        .clone();
+    let c2_iri = proposed_record(&p2.payload, "claim").iri.clone();
 
     // Claim 3: published at T2 (Mar 1), back-reporting Jan validity [Jan 1, Feb 1).
-    let p3 = execute_propose(
-        None,
-        &ds,
+    let p3 = propose_default(
         &ds,
         &claim_batch("src-late-jan", "occ-late-jan", Some(jan.clone())),
         &write_req,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("third proposal");
-    let c3_iri = p3
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .iri
-        .clone();
+    let c3_iri = proposed_record(&p3.payload, "claim").iri.clone();
 
     assert_eq!(p1.coordinates.commit_time_ms, Some(t1));
     assert_eq!(p2.coordinates.commit_time_ms, Some(t2));
@@ -1405,16 +1158,10 @@ fn write_contract_enforces_head_and_policy_preconditions_and_branch_pin_identity
         ActiveGrants::unrestricted(),
     );
     stale.precondition.head = HeadPrecondition::at(999);
-    let err = execute_propose(
-        None,
-        &ds,
+    let err = propose_default(
         &ds,
         &claim_batch("src-stale", "occ-stale", None),
         &stale,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .unwrap_err();
@@ -1429,14 +1176,14 @@ fn write_contract_enforces_head_and_policy_preconditions_and_branch_pin_identity
         ActiveGrants::unrestricted(),
     );
     assert!(matches!(
-        execute_review(None, &ds, &ds, &[], &no_policy, &mut read_all),
+        review_default(&ds, &[], &no_policy, &mut read_all),
         Err(Error::Invalid(_))
     ));
 
     let mut no_head = no_policy.clone();
     no_head.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
     assert!(matches!(
-        execute_review(None, &ds, &ds, &[], &no_head, &mut read_all),
+        review_default(&ds, &[], &no_head, &mut read_all),
         Err(Error::Invalid(_))
     ));
 
@@ -1457,29 +1204,17 @@ fn unretained_commit_refuses_without_falling_back_to_head_and_branch_pins_stay_i
     let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
     let write_req =
         WriteContractRequest::new(principal, BranchPin::main(), ActiveGrants::unrestricted());
-    let first = execute_propose(
-        None,
-        &mem,
+    let first = propose_default(
         &mem,
         &claim_batch("src-mem-1", "occ-mem-1", None),
         &write_req,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("first memory proposal");
-    execute_propose(
-        None,
-        &mem,
+    propose_default(
         &mem,
         &claim_batch("src-mem-2", "occ-mem-2", None),
         &write_req,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("second memory proposal");
@@ -1559,79 +1294,33 @@ fn revoked_or_drifted_authority_refuses_replays_and_dry_runs() {
     let prop_batch = claim_batch("src-rep-auth", "occ-rep-auth", Some(jan_validity()));
     let mut prop_req = base_req(Some("prop-key-1"), false);
     prop_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
-    let proposed = execute_propose(
-        None,
-        &ds,
-        &ds,
-        &prop_batch,
-        &prop_req,
-        None,
-        None,
-        None,
-        None,
-        &mut read_all,
-    )
-    .expect("proposal");
-    let claim_rec = proposed
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .clone();
+    let proposed = propose_default(&ds, &prop_batch, &prop_req, &mut read_all).expect("proposal");
+    let claim_rec = proposed_record(&proposed.payload, "claim");
 
     let id_batch = EvidenceInput {
-        identities: vec![IdentityInput {
-            version: RecordVersion::V1,
-            key: key("id-auth"),
-            occurrence_key: key("id-occ-auth"),
-            entities: vec![iri("urn:ent:x"), iri("urn:ent:y")],
-            relation: IdentityRelation::PossibleMatch,
-            preferred: Some(iri("urn:ent:x")),
-            attributed_author: iri("urn:matcher"),
-            method: Some(MethodRef {
-                method: iri("urn:method:names"),
-                version: key("1"),
-            }),
-        }],
+        identities: vec![identity_input(
+            "id-auth",
+            "id-occ-auth",
+            vec![iri("urn:ent:x"), iri("urn:ent:y")],
+            IdentityRelation::PossibleMatch,
+            Some(iri("urn:ent:x")),
+            "urn:matcher",
+            Some(method("urn:method:names")),
+        )],
         ..Default::default()
     };
     let mut id_prop_req = base_req(Some("id-prop-key-1"), false);
     id_prop_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
-    let id_proposed = execute_propose(
-        None,
-        &ds,
-        &ds,
-        &id_batch,
-        &id_prop_req,
-        None,
-        None,
-        Some(iri(IDENTITIES)),
-        None,
-        &mut read_all,
-    )
-    .expect("identity proposal");
-    let id_rec = id_proposed
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "id-auth")
-        .unwrap()
-        .clone();
+    let id_proposed =
+        propose_in_identities(&ds, &id_batch, &id_prop_req, IDENTITIES, &mut read_all)
+            .expect("identity proposal");
+    let id_rec = proposed_record(&id_proposed.payload, "id-auth");
 
-    let rev_decision = DecisionInput {
-        key: "d-auth".into(),
-        target: claim_rec.iri.clone(),
-        target_digest: claim_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let rev_decision = decision_for("d-auth", &claim_rec, Disposition::Accepted, None);
     let mut rev_req = base_req(Some("rev-key-1"), false);
     rev_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     rev_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
-    execute_review(
-        None,
-        &ds,
+    review_default(
         &ds,
         std::slice::from_ref(&rev_decision),
         &rev_req,
@@ -1639,19 +1328,11 @@ fn revoked_or_drifted_authority_refuses_replays_and_dry_runs() {
     )
     .expect("review");
 
-    let match_decision = DecisionInput {
-        key: "m-auth".into(),
-        target: id_rec.iri.clone(),
-        target_digest: id_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let match_decision = decision_for("m-auth", &id_rec, Disposition::Accepted, None);
     let mut match_req = base_req(Some("match-key-1"), false);
     match_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     match_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
-    execute_review(
-        None,
-        &ds,
+    review_default(
         &ds,
         std::slice::from_ref(&match_decision),
         &match_req,
@@ -1677,41 +1358,26 @@ fn revoked_or_drifted_authority_refuses_replays_and_dry_runs() {
 
     // Sanity check: while authority is still valid, replays succeed.
     assert!(
-        execute_propose(
-            None,
-            &ds,
-            &ds,
-            &prop_batch,
-            &prop_req,
-            None,
-            None,
-            None,
-            None,
-            &mut read_all,
-        )
-        .expect("live proposal replay")
-        .replayed
+        propose_default(&ds, &prop_batch, &prop_req, &mut read_all)
+            .expect("live proposal replay")
+            .replayed
     );
     assert!(
-        execute_review(
-            None,
-            &ds,
+        review_default(
             &ds,
             std::slice::from_ref(&rev_decision),
             &rev_req,
-            &mut read_all,
+            &mut read_all
         )
         .expect("live review replay")
         .replayed
     );
     assert!(
-        execute_review(
-            None,
-            &ds,
+        review_default(
             &ds,
             std::slice::from_ref(&match_decision),
             &match_req,
-            &mut read_all,
+            &mut read_all
         )
         .expect("live matching replay")
         .replayed
@@ -1744,39 +1410,24 @@ fn revoked_or_drifted_authority_refuses_replays_and_dry_runs() {
                 matches!(r, Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged)
             }
             assert!(
-                is_auth(execute_propose(
-                    None,
-                    &ds,
-                    &ds,
-                    &prop_batch,
-                    &prop_req,
-                    None,
-                    None,
-                    None,
-                    None,
-                    read_all,
-                )),
+                is_auth(propose_default(&ds, &prop_batch, &prop_req, read_all)),
                 "{label}: proposal replay must refuse with AuthorityChanged"
             );
             assert!(
-                is_auth(execute_review(
-                    None,
-                    &ds,
+                is_auth(review_default(
                     &ds,
                     std::slice::from_ref(&rev_decision),
                     &rev_req,
-                    read_all,
+                    read_all
                 )),
                 "{label}: review replay must refuse with AuthorityChanged"
             );
             assert!(
-                is_auth(execute_review(
-                    None,
-                    &ds,
+                is_auth(review_default(
                     &ds,
                     std::slice::from_ref(&match_decision),
                     &match_req,
-                    read_all,
+                    read_all
                 )),
                 "{label}: matching review replay must refuse with AuthorityChanged"
             );
@@ -1791,19 +1442,15 @@ fn revoked_or_drifted_authority_refuses_replays_and_dry_runs() {
                 "{label}: withdrawal replay must refuse with AuthorityChanged"
             );
             assert!(
-                is_auth(execute_propose(
-                    None, &ds, &ds, &dry_batch, &dry_prop, None, None, None, None, read_all,
-                )),
+                is_auth(propose_default(&ds, &dry_batch, &dry_prop, read_all)),
                 "{label}: proposal dry run must refuse with AuthorityChanged"
             );
             assert!(
-                is_auth(execute_review(
-                    None,
-                    &ds,
+                is_auth(review_default(
                     &ds,
                     std::slice::from_ref(&rev_decision),
                     &dry_rev,
-                    read_all,
+                    read_all
                 )),
                 "{label}: review dry run must refuse with AuthorityChanged"
             );
@@ -1922,35 +1569,15 @@ fn bitemporal_cutoff_requires_claim_publication_time_and_authenticated_source_re
     );
 
     // At T1: propose revision rev1 + claim1.
-    let p1 = execute_propose(
-        None,
-        &ds,
+    let p1 = propose_default(
         &ds,
         &claim_batch("src-shared-rev", "occ-early", Some(jan_validity())),
         &write_req,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("early proposal");
-    let rev1_iri = p1
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "rev")
-        .unwrap()
-        .iri
-        .clone();
-    let claim1_iri = p1
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .iri
-        .clone();
+    let rev1_iri = proposed_record(&p1.payload, "rev").iri.clone();
+    let claim1_iri = proposed_record(&p1.payload, "claim").iri.clone();
 
     // At T2 > T1: propose a LATER claim citing the ALREADY-EXISTING earlier rev1!
     clock.store(t2, Ordering::SeqCst);
@@ -1974,27 +1601,9 @@ fn bitemporal_cutoff_requires_claim_publication_time_and_authenticated_source_re
         }],
         ..EvidenceInput::default()
     };
-    let p2 = execute_propose(
-        None,
-        &ds,
-        &ds,
-        &late_claim_batch,
-        &write_req,
-        None,
-        None,
-        None,
-        None,
-        &mut read_all,
-    )
-    .expect("later claim citing earlier revision");
-    let claim2_iri = p2
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .iri
-        .clone();
+    let p2 = propose_default(&ds, &late_claim_batch, &write_req, &mut read_all)
+        .expect("later claim citing earlier revision");
+    let claim2_iri = proposed_record(&p2.payload, "claim").iri.clone();
 
     // Under cutoff T1, claim1 is admitted (published at T1), while claim2 (published at
     // T2 citing earlier rev1 at T1) MUST be excluded instead of inheriting rev1's T1 time.
@@ -2101,70 +1710,37 @@ fn review_replay_preserves_original_policy_output_after_same_version_reconfigura
         ActiveGrants::unrestricted(),
     );
 
-    let prop = execute_propose(
-        None,
-        &ds,
+    let prop = propose_default(
         &ds,
         &claim_batch("src-rp", "occ-rp", None),
         &write_all,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("proposal");
-    let claim_rec = prop
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .clone();
+    let claim_rec = proposed_record(&prop.payload, "claim");
 
-    let id_prop = execute_propose(
-        None,
-        &ds,
+    let id_prop = propose_in_identities(
         &ds,
         &EvidenceInput {
-            identities: vec![IdentityInput {
-                version: RecordVersion::V1,
-                key: key("id-rp"),
-                occurrence_key: key("id-occ-rp"),
-                entities: vec![iri("urn:p:1"), iri("urn:p:2")],
-                relation: IdentityRelation::PossibleMatch,
-                preferred: Some(iri("urn:p:1")),
-                attributed_author: iri("urn:matcher"),
-                method: Some(MethodRef {
-                    method: iri("urn:method:names"),
-                    version: key("1"),
-                }),
-            }],
+            identities: vec![identity_input(
+                "id-rp",
+                "id-occ-rp",
+                vec![iri("urn:p:1"), iri("urn:p:2")],
+                IdentityRelation::PossibleMatch,
+                Some(iri("urn:p:1")),
+                "urn:matcher",
+                Some(method("urn:method:names")),
+            )],
             ..Default::default()
         },
         &write_all,
-        None,
-        None,
-        Some(iri(IDENTITIES)),
-        None,
+        IDENTITIES,
         &mut read_all,
     )
     .expect("identity proposal");
-    let id_rec = id_prop
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "id-rp")
-        .unwrap()
-        .clone();
+    let id_rec = proposed_record(&id_prop.payload, "id-rp");
 
-    let rev_decision = DecisionInput {
-        key: "d-rp".into(),
-        target: claim_rec.iri.clone(),
-        target_digest: claim_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let rev_decision = decision_for("d-rp", &claim_rec, Disposition::Accepted, None);
     let mut rev_req = WriteContractRequest::new(
         principal.clone(),
         BranchPin::main(),
@@ -2173,9 +1749,7 @@ fn review_replay_preserves_original_policy_output_after_same_version_reconfigura
     rev_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     rev_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
     rev_req.precondition.idempotency_key = Some("rev-replay-same-ver".into());
-    let first_rev = execute_review(
-        None,
-        &ds,
+    let first_rev = review_default(
         &ds,
         std::slice::from_ref(&rev_decision),
         &rev_req,
@@ -2184,21 +1758,13 @@ fn review_replay_preserves_original_policy_output_after_same_version_reconfigura
     .expect("first review");
     assert_eq!(first_rev.policy.as_ref().unwrap().output, iri(OUTPUT));
 
-    let match_decision = DecisionInput {
-        key: "m-rp".into(),
-        target: id_rec.iri.clone(),
-        target_digest: id_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let match_decision = decision_for("m-rp", &id_rec, Disposition::Accepted, None);
     let mut match_req =
         WriteContractRequest::new(principal, BranchPin::main(), ActiveGrants::unrestricted());
     match_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     match_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     match_req.precondition.idempotency_key = Some("match-replay-same-ver".into());
-    let first_match = execute_review(
-        None,
-        &ds,
+    let first_match = review_default(
         &ds,
         std::slice::from_ref(&match_decision),
         &match_req,
@@ -2218,9 +1784,7 @@ fn review_replay_preserves_original_policy_output_after_same_version_reconfigura
 
     // Replaying both reviews must return the ORIGINAL output graphs bound at their
     // original commits, NOT the new retry-time outputs OUTPUT_B / MAP_B.
-    let replayed_rev = execute_review(
-        None,
-        &ds,
+    let replayed_rev = review_default(
         &ds,
         std::slice::from_ref(&rev_decision),
         &rev_req,
@@ -2245,9 +1809,7 @@ fn review_replay_preserves_original_policy_output_after_same_version_reconfigura
         iri(OUTPUT)
     );
 
-    let replayed_match = execute_review(
-        None,
-        &ds,
+    let replayed_match = review_default(
         &ds,
         std::slice::from_ref(&match_decision),
         &match_req,
@@ -2307,14 +1869,7 @@ fn shared_preparation_allowance_bounds_configured_policy_claim_read() {
         &mut read_all,
     )
     .expect("proposal");
-    let claim_iri = proposed
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .iri
-        .clone();
+    let claim_iri = proposed_record(&proposed.payload, "claim").iri.clone();
 
     // Insert enough protected triples so mask construction uses substantial memory
     // alongside the evidence view and retained parsed settings.
@@ -2328,29 +1883,14 @@ fn shared_preparation_allowance_bounds_configured_policy_claim_read() {
     ds.update(&insert).unwrap();
     let snap = ds.store().snapshot();
 
-    let secret_prot = Arc::new(Protection {
-        name: "secret".into(),
-        predicates: Some(vec!["urn:p:secret".into()]),
-        classes: None,
-        subclasses: false,
-        graphs: None,
-        pattern: None,
-        prefixes: BTreeMap::new(),
-        hide_inferences: false,
-    });
-    let masked_access = Arc::new(GraphAccess::with_triples(
+    let masked_access = mask_predicates_in(
+        "secret",
+        &["urn:p:secret"],
+        None,
         Graphs::All,
         Graphs::none(),
-        TripleRules {
-            rules: vec![Rule {
-                protection: secret_prot,
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: Caller::default(),
-            limits: Limits::default(),
-        },
-    ));
+        Limits::default(),
+    );
 
     let max_remaining = |prep: &Preparation, cap: u64| -> u64 {
         let mut lo = 0u64;
@@ -2456,27 +1996,14 @@ fn read_contract_releases_authority_hold_before_caller_callbacks() {
     let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
     let write_req =
         WriteContractRequest::new(principal, BranchPin::main(), ActiveGrants::unrestricted());
-    let proposed = execute_propose(
-        None,
-        &ds,
+    let proposed = propose_default(
         &ds,
         &claim_batch("src-cb", "occ-cb", None),
         &write_req,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("proposal");
-    let claim_iri = proposed
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .iri
-        .clone();
+    let claim_iri = proposed_record(&proposed.payload, "claim").iri.clone();
 
     let grants = ActiveGrants::read_only(
         Some("user:alice".into()),
@@ -2609,77 +2136,37 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
     let prop_batch = claim_batch("src-mid-rep", "occ-mid-rep", None);
     let mut prop_seed = open_write.clone();
     prop_seed.precondition.idempotency_key = Some("mid-rep-prop".into());
-    let proposed = execute_propose(
-        None,
-        &ds,
-        &ds,
-        &prop_batch,
-        &prop_seed,
-        None,
-        None,
-        None,
-        None,
-        &mut read_all,
-    )
-    .expect("seed proposal");
-    let claim_rec = proposed
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .clone();
+    let proposed =
+        propose_default(&ds, &prop_batch, &prop_seed, &mut read_all).expect("seed proposal");
+    let claim_rec = proposed_record(&proposed.payload, "claim");
 
-    let id_prop = execute_propose(
-        None,
-        &ds,
+    let id_prop = propose_in_identities(
         &ds,
         &EvidenceInput {
-            identities: vec![IdentityInput {
-                version: RecordVersion::V1,
-                key: key("id-mid"),
-                occurrence_key: key("id-occ-mid"),
-                entities: vec![iri("urn:m:a"), iri("urn:m:b")],
-                relation: IdentityRelation::PossibleMatch,
-                preferred: Some(iri("urn:m:a")),
-                attributed_author: iri("urn:matcher"),
-                method: Some(MethodRef {
-                    method: iri("urn:method:names"),
-                    version: key("1"),
-                }),
-            }],
+            identities: vec![identity_input(
+                "id-mid",
+                "id-occ-mid",
+                vec![iri("urn:m:a"), iri("urn:m:b")],
+                IdentityRelation::PossibleMatch,
+                Some(iri("urn:m:a")),
+                "urn:matcher",
+                Some(method("urn:method:names")),
+            )],
             ..Default::default()
         },
         &open_write,
-        None,
-        None,
-        Some(iri(IDENTITIES)),
-        None,
+        IDENTITIES,
         &mut read_all,
     )
     .expect("seed identity proposal");
-    let id_rec = id_prop
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "id-mid")
-        .unwrap()
-        .clone();
+    let id_rec = proposed_record(&id_prop.payload, "id-mid");
 
-    let rev_decision = DecisionInput {
-        key: "d-mid".into(),
-        target: claim_rec.iri.clone(),
-        target_digest: claim_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let rev_decision = decision_for("d-mid", &claim_rec, Disposition::Accepted, None);
     let mut rev_seed = open_write.clone();
     rev_seed.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     rev_seed.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
     rev_seed.precondition.idempotency_key = Some("mid-rep-rev".into());
-    execute_review(
-        None,
-        &ds,
+    review_default(
         &ds,
         std::slice::from_ref(&rev_decision),
         &rev_seed,
@@ -2687,20 +2174,12 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
     )
     .expect("seed review");
 
-    let match_decision = DecisionInput {
-        key: "m-mid".into(),
-        target: id_rec.iri.clone(),
-        target_digest: id_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let match_decision = decision_for("m-mid", &id_rec, Disposition::Accepted, None);
     let mut match_seed = open_write;
     match_seed.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     match_seed.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     match_seed.precondition.idempotency_key = Some("mid-rep-match".into());
-    execute_review(
-        None,
-        &ds,
+    review_default(
         &ds,
         std::slice::from_ref(&match_decision),
         &match_seed,
@@ -2780,7 +2259,7 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
         req.precondition.idempotency_key = Some("mid-rep-prop".into());
         assert!(
             matches!(
-                execute_propose(None, &ds, &ds, &prop_batch, &req, None, None, None, None, &mut read_all),
+                propose_default(&ds, &prop_batch, &req, &mut read_all),
                 Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
             ),
             "{mode}: contract proposal replay must recheck authority after reconstruction"
@@ -2795,7 +2274,7 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
         req.precondition.idempotency_key = Some("mid-rep-rev".into());
         assert!(
             matches!(
-                execute_review(None, &ds, &ds, std::slice::from_ref(&rev_decision), &req, &mut read_all),
+                review_default(&ds, std::slice::from_ref(&rev_decision), &req, &mut read_all),
                 Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
             ),
             "{mode}: contract review replay must recheck authority after historical policy resolution"
@@ -2810,7 +2289,7 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
         req.precondition.idempotency_key = Some("mid-rep-match".into());
         assert!(
             matches!(
-                execute_review(None, &ds, &ds, std::slice::from_ref(&match_decision), &req, &mut read_all),
+                review_default(&ds, std::slice::from_ref(&match_decision), &req, &mut read_all),
                 Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
             ),
             "{mode}: contract matching replay must recheck authority after historical policy resolution"
@@ -2868,14 +2347,7 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
         // first snapshot probe (where the idempotency key is absent) and BEFORE the
         // writer lock's second probe. Inside `read`, publish the competing identical
         // proposal so execution hits the under-writer replay path directly.
-        let existing_rev_iri = proposed
-            .payload
-            .records
-            .iter()
-            .find(|r| r.key == "rev")
-            .unwrap()
-            .iri
-            .clone();
+        let existing_rev_iri = proposed_record(&proposed.payload, "rev").iri.clone();
         let make_race_batch = |tag: &str| EvidenceInput {
             claims: vec![ClaimInput {
                 version: RecordVersion::V1,
@@ -2916,19 +2388,8 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
                     );
                     comp_req.precondition.idempotency_key = Some(ok_key.into());
                     let mut inner_read = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
-                    let comp = execute_propose(
-                        None,
-                        &ds_comp,
-                        &ds_comp,
-                        &batch_comp,
-                        &comp_req,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &mut inner_read,
-                    )
-                    .expect("competing proposal commits during reference resolution");
+                    let comp = propose_default(&ds_comp, &batch_comp, &comp_req, &mut inner_read)
+                        .expect("competing proposal commits during reference resolution");
                     assert!(comp.committed);
                 }
                 Some(Arc::new(GraphAccess::all()))
@@ -2939,19 +2400,8 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
                 ActiveGrants::unrestricted(),
             );
             ok_req.precondition.idempotency_key = Some(ok_key.into());
-            let under_writer = execute_propose(
-                None,
-                &ds,
-                &ds,
-                &ok_batch,
-                &ok_req,
-                None,
-                None,
-                None,
-                None,
-                &mut racing_read,
-            )
-            .expect("under-writer replay succeeds while authority is live");
+            let under_writer = propose_default(&ds, &ok_batch, &ok_req, &mut racing_read)
+                .expect("under-writer replay succeeds while authority is live");
             assert!(fired.load(Ordering::SeqCst));
             assert!(under_writer.replayed && !under_writer.committed);
         }
@@ -2981,19 +2431,8 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
                     );
                     comp_req.precondition.idempotency_key = Some(key_comp.clone());
                     let mut inner_read = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
-                    execute_propose(
-                        None,
-                        &ds_comp,
-                        &ds_comp,
-                        &batch_comp,
-                        &comp_req,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &mut inner_read,
-                    )
-                    .expect("competing proposal");
+                    propose_default(&ds_comp, &batch_comp, &comp_req, &mut inner_read)
+                        .expect("competing proposal");
                 }
                 Some(Arc::new(GraphAccess::all()))
             };
@@ -3003,18 +2442,7 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
             req.precondition.idempotency_key = Some(uw_key);
             assert!(
                 matches!(
-                    execute_propose(
-                        None,
-                        &ds,
-                        &ds,
-                        &uw_batch,
-                        &req,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &mut racing_read,
-                    ),
+                    propose_default(&ds, &uw_batch, &req, &mut racing_read),
                     Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
                 ),
                 "{mode}: contract under-writer proposal replay must recheck authority after receipt reads"
@@ -3048,19 +2476,8 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
                     );
                     comp_req.precondition.idempotency_key = Some(key_comp.clone());
                     let mut inner_read = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
-                    execute_propose(
-                        None,
-                        &ds_comp,
-                        &ds_comp,
-                        &batch_comp,
-                        &comp_req,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &mut inner_read,
-                    )
-                    .expect("competing proposal");
+                    propose_default(&ds_comp, &batch_comp, &comp_req, &mut inner_read)
+                        .expect("competing proposal");
                 }
                 Some(Arc::new(GraphAccess::all()))
             };
@@ -3111,77 +2528,42 @@ fn preactivation_ordinary_and_matching_replays_succeed_after_history_activation(
             BranchPin::main(),
             ActiveGrants::unrestricted(),
         );
-        let prop = execute_propose(
-            None,
-            &ds,
+        let prop = propose_default(
             &ds,
             &claim_batch("src-preact", "occ-preact", None),
             &write_all,
-            None,
-            None,
-            None,
-            None,
             &mut read_all,
         )
         .expect("pre-activation proposal");
-        let claim_rec = prop
-            .payload
-            .records
-            .iter()
-            .find(|r| r.key == "claim")
-            .unwrap()
-            .clone();
+        let claim_rec = proposed_record(&prop.payload, "claim");
 
-        let id_prop = execute_propose(
-            None,
-            &ds,
+        let id_prop = propose_in_identities(
             &ds,
             &EvidenceInput {
-                identities: vec![IdentityInput {
-                    version: RecordVersion::V1,
-                    key: key("id-pre"),
-                    occurrence_key: key("id-occ-pre"),
-                    entities: vec![iri("urn:pre:1"), iri("urn:pre:2")],
-                    relation: IdentityRelation::PossibleMatch,
-                    preferred: Some(iri("urn:pre:1")),
-                    attributed_author: iri("urn:matcher"),
-                    method: Some(MethodRef {
-                        method: iri("urn:method:names"),
-                        version: key("1"),
-                    }),
-                }],
+                identities: vec![identity_input(
+                    "id-pre",
+                    "id-occ-pre",
+                    vec![iri("urn:pre:1"), iri("urn:pre:2")],
+                    IdentityRelation::PossibleMatch,
+                    Some(iri("urn:pre:1")),
+                    "urn:matcher",
+                    Some(method("urn:method:names")),
+                )],
                 ..Default::default()
             },
             &write_all,
-            None,
-            None,
-            Some(iri(IDENTITIES)),
-            None,
+            IDENTITIES,
             &mut read_all,
         )
         .expect("pre-activation identity proposal");
-        let id_rec = id_prop
-            .payload
-            .records
-            .iter()
-            .find(|r| r.key == "id-pre")
-            .unwrap()
-            .clone();
+        let id_rec = proposed_record(&id_prop.payload, "id-pre");
 
-        let rev_decision = DecisionInput {
-            key: "d-pre".into(),
-            target: claim_rec.iri.clone(),
-            target_digest: claim_rec.digest,
-            disposition: Disposition::Accepted,
-            supersedes: None,
-        };
+        let rev_decision = decision_for("d-pre", &claim_rec, Disposition::Accepted, None);
         let mut rev_req = write_all.clone();
         rev_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
         rev_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
         rev_req.precondition.idempotency_key = Some("preact-rev-key".into());
-        let first_rev = execute_review(
-            None,
-            &ds,
+        let first_rev = review_default(
             &ds,
             std::slice::from_ref(&rev_decision),
             &rev_req,
@@ -3189,20 +2571,12 @@ fn preactivation_ordinary_and_matching_replays_succeed_after_history_activation(
         )
         .expect("pre-activation review");
 
-        let match_decision = DecisionInput {
-            key: "m-pre".into(),
-            target: id_rec.iri.clone(),
-            target_digest: id_rec.digest,
-            disposition: Disposition::Accepted,
-            supersedes: None,
-        };
+        let match_decision = decision_for("m-pre", &id_rec, Disposition::Accepted, None);
         let mut match_req = write_all;
         match_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
         match_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
         match_req.precondition.idempotency_key = Some("preact-match-key".into());
-        let first_match = execute_review(
-            None,
-            &ds,
+        let first_match = review_default(
             &ds,
             std::slice::from_ref(&match_decision),
             &match_req,
@@ -3241,9 +2615,7 @@ fn preactivation_ordinary_and_matching_replays_succeed_after_history_activation(
     rev_replay_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     rev_replay_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
     rev_replay_req.precondition.idempotency_key = Some("preact-rev-key".into());
-    let replayed_rev = execute_review(
-        None,
-        &ds,
+    let replayed_rev = review_default(
         &ds,
         std::slice::from_ref(&rev_decision),
         &rev_replay_req,
@@ -3260,9 +2632,7 @@ fn preactivation_ordinary_and_matching_replays_succeed_after_history_activation(
     match_replay_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     match_replay_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     match_replay_req.precondition.idempotency_key = Some("preact-match-key".into());
-    let replayed_match = execute_review(
-        None,
-        &ds,
+    let replayed_match = review_default(
         &ds,
         std::slice::from_ref(&match_decision),
         &match_replay_req,
@@ -3332,16 +2702,10 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
     let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
     // Caller authorized for NEW decisions graph (DECISIONS_B), SUPPORTS, both outputs,
     // and proposals/sources, but NOT the original hidden DECISIONS graph.
-    let new_only_access = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, DECISIONS_B, SUPPORTS, OUTPUT, OUTPUT_B],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, DECISIONS_B, SUPPORTS, OUTPUT, OUTPUT_B],
-            &[],
-        )),
-    ));
+    let new_only_access = rw_graphs_arc(
+        &[SOURCES, CLAIMS, DECISIONS_B, SUPPORTS, OUTPUT, OUTPUT_B],
+        &[SOURCES, CLAIMS, DECISIONS_B, SUPPORTS, OUTPUT, OUTPUT_B],
+    );
     let mut read_new_only = |_: &Dataset, _: &str| Some(new_only_access.clone());
     let new_only_grants =
         ActiveGrants::read_write(Some("user:bob".into()), new_only_access.clone(), None, None);
@@ -3380,72 +2744,31 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
             BranchPin::main(),
             ActiveGrants::unrestricted(),
         );
-        let prop_pos = execute_propose(
-            None,
-            &ds,
+        let prop_pos = propose_default(
             &ds,
             &claim_batch("src-vis-pos", "occ-vis-pos", None),
             &write_all,
-            None,
-            None,
-            None,
-            None,
             &mut read_all,
         )
         .expect("positive claim proposal");
-        let pos_rec = prop_pos
-            .payload
-            .records
-            .iter()
-            .find(|r| r.key == "claim")
-            .unwrap()
-            .clone();
+        let pos_rec = proposed_record(&prop_pos.payload, "claim");
 
         let mut neg_batch = claim_batch("src-vis-neg", "occ-vis-neg", None);
         neg_batch.claims[0].polarity = Polarity::Negative;
-        let prop_neg = execute_propose(
-            None,
-            &ds,
-            &ds,
-            &neg_batch,
-            &write_all,
-            None,
-            None,
-            None,
-            None,
-            &mut read_all,
-        )
-        .expect("negative claim proposal");
-        let neg_rec = prop_neg
-            .payload
-            .records
-            .iter()
-            .find(|r| r.key == "claim")
-            .unwrap()
-            .clone();
+        let prop_neg = propose_default(&ds, &neg_batch, &write_all, &mut read_all)
+            .expect("negative claim proposal");
+        let neg_rec = proposed_record(&prop_neg.payload, "claim");
 
         let decisions = vec![
-            DecisionInput {
-                key: "d-vis-pos".into(),
-                target: pos_rec.iri.clone(),
-                target_digest: pos_rec.digest,
-                disposition: Disposition::Accepted,
-                supersedes: None,
-            },
-            DecisionInput {
-                key: "d-vis-neg".into(),
-                target: neg_rec.iri.clone(),
-                target_digest: neg_rec.digest,
-                disposition: Disposition::Accepted,
-                supersedes: None,
-            },
+            decision_for("d-vis-pos", &pos_rec, Disposition::Accepted, None),
+            decision_for("d-vis-neg", &neg_rec, Disposition::Accepted, None),
         ];
         let mut first_req = write_all.clone();
         first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
         first_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
         first_req.precondition.idempotency_key = Some("vis-unact-key".into());
-        let first = execute_review(None, &ds, &ds, &decisions, &first_req, &mut read_all)
-            .expect("first review");
+        let first =
+            review_default(&ds, &decisions, &first_req, &mut read_all).expect("first review");
         assert_eq!(first.policy.as_ref().unwrap().output, iri(OUTPUT));
         assert!(first.payload.decisions[0].support.is_some());
         assert_eq!(first.payload.decisions[0].conflicts, vec![neg_rec.iri]);
@@ -3466,32 +2789,26 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
 
         // A1: Caller authorized for new policy graphs + original SUPPORTS, but NOT
         // original DECISIONS, must receive uniform Invalid refusal (no projectionNote leak).
-        let no_orig_decisions_access = Arc::new(GraphAccess::graphs(
-            Graphs::Only(GraphRule::new(
-                [
-                    SOURCES,
-                    CLAIMS,
-                    DECISIONS_B,
-                    SUPPORTS,
-                    SUPPORTS_B,
-                    OUTPUT,
-                    OUTPUT_B,
-                ],
-                &[],
-            )),
-            Graphs::Only(GraphRule::new(
-                [
-                    SOURCES,
-                    CLAIMS,
-                    DECISIONS_B,
-                    SUPPORTS,
-                    SUPPORTS_B,
-                    OUTPUT,
-                    OUTPUT_B,
-                ],
-                &[],
-            )),
-        ));
+        let no_orig_decisions_access = rw_graphs_arc(
+            &[
+                SOURCES,
+                CLAIMS,
+                DECISIONS_B,
+                SUPPORTS,
+                SUPPORTS_B,
+                OUTPUT,
+                OUTPUT_B,
+            ],
+            &[
+                SOURCES,
+                CLAIMS,
+                DECISIONS_B,
+                SUPPORTS,
+                SUPPORTS_B,
+                OUTPUT,
+                OUTPUT_B,
+            ],
+        );
         let mut read_no_orig_decisions =
             |_: &Dataset, _: &str| Some(no_orig_decisions_access.clone());
         let mut replay_no_dec = WriteContractRequest::new(
@@ -3507,15 +2824,9 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
         replay_no_dec.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
         replay_no_dec.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
         replay_no_dec.precondition.idempotency_key = Some("vis-unact-key".into());
-        let err_no_dec = execute_review(
-            None,
-            &ds,
-            &ds,
-            &decisions,
-            &replay_no_dec,
-            &mut read_no_orig_decisions,
-        )
-        .unwrap_err();
+        let err_no_dec =
+            review_default(&ds, &decisions, &replay_no_dec, &mut read_no_orig_decisions)
+                .unwrap_err();
         assert!(
             matches!(err_no_dec, Error::Invalid(_)),
             "unactivated replay lacking original DECISIONS must return uniform Invalid refusal, got {err_no_dec:?}"
@@ -3523,32 +2834,26 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
 
         // A2: Caller authorized for original DECISIONS + new policy graphs, but NOT
         // original SUPPORTS, must receive uniform Invalid refusal (no support/conflictsWith leak).
-        let no_orig_supports_access = Arc::new(GraphAccess::graphs(
-            Graphs::Only(GraphRule::new(
-                [
-                    SOURCES,
-                    CLAIMS,
-                    DECISIONS,
-                    DECISIONS_B,
-                    SUPPORTS_B,
-                    OUTPUT,
-                    OUTPUT_B,
-                ],
-                &[],
-            )),
-            Graphs::Only(GraphRule::new(
-                [
-                    SOURCES,
-                    CLAIMS,
-                    DECISIONS,
-                    DECISIONS_B,
-                    SUPPORTS_B,
-                    OUTPUT,
-                    OUTPUT_B,
-                ],
-                &[],
-            )),
-        ));
+        let no_orig_supports_access = rw_graphs_arc(
+            &[
+                SOURCES,
+                CLAIMS,
+                DECISIONS,
+                DECISIONS_B,
+                SUPPORTS_B,
+                OUTPUT,
+                OUTPUT_B,
+            ],
+            &[
+                SOURCES,
+                CLAIMS,
+                DECISIONS,
+                DECISIONS_B,
+                SUPPORTS_B,
+                OUTPUT,
+                OUTPUT_B,
+            ],
+        );
         let mut read_no_orig_supports =
             |_: &Dataset, _: &str| Some(no_orig_supports_access.clone());
         let mut replay_no_sup = WriteContractRequest::new(
@@ -3564,15 +2869,9 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
         replay_no_sup.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
         replay_no_sup.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
         replay_no_sup.precondition.idempotency_key = Some("vis-unact-key".into());
-        let err_no_sup = execute_review(
-            None,
-            &ds,
-            &ds,
-            &decisions,
-            &replay_no_sup,
-            &mut read_no_orig_supports,
-        )
-        .unwrap_err();
+        let err_no_sup =
+            review_default(&ds, &decisions, &replay_no_sup, &mut read_no_orig_supports)
+                .unwrap_err();
         assert!(
             matches!(err_no_sup, Error::Invalid(_)),
             "unactivated replay lacking original SUPPORTS must return uniform Invalid refusal, got {err_no_sup:?}"
@@ -3585,7 +2884,7 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
         replay_full.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
         replay_full.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
         replay_full.precondition.idempotency_key = Some("vis-unact-key".into());
-        let replayed = execute_review(None, &ds, &ds, &decisions, &replay_full, &mut read_all)
+        let replayed = review_default(&ds, &decisions, &replay_full, &mut read_all)
             .expect("authorized unactivated replay succeeds with omitted unprovable policy ref");
         assert!(replayed.replayed);
         assert_eq!(replayed.coordinates.commit, first.coordinates.commit);
@@ -3617,40 +2916,20 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
             BranchPin::main(),
             ActiveGrants::unrestricted(),
         );
-        let prop = execute_propose(
-            None,
-            &ds,
+        let prop = propose_default(
             &ds,
             &claim_batch("src-vis-b", "occ-vis-b", None),
             &write_all,
-            None,
-            None,
-            None,
-            None,
             &mut read_all,
         )
         .expect("prop");
-        let claim_rec = prop
-            .payload
-            .records
-            .iter()
-            .find(|r| r.key == "claim")
-            .unwrap()
-            .clone();
-        let decision = DecisionInput {
-            key: "d-vis-b".into(),
-            target: claim_rec.iri.clone(),
-            target_digest: claim_rec.digest,
-            disposition: Disposition::Accepted,
-            supersedes: None,
-        };
+        let claim_rec = proposed_record(&prop.payload, "claim");
+        let decision = decision_for("d-vis-b", &claim_rec, Disposition::Accepted, None);
         let mut first_req = write_all.clone();
         first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
         first_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
         first_req.precondition.idempotency_key = Some("vis-act-key".into());
-        execute_review(
-            None,
-            &ds,
+        review_default(
             &ds,
             std::slice::from_ref(&decision),
             &first_req,
@@ -3670,9 +2949,7 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
         hidden_replay_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
         hidden_replay_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
         hidden_replay_req.precondition.idempotency_key = Some("vis-act-key".into());
-        let err = execute_review(
-            None,
-            &ds,
+        let err = review_default(
             &ds,
             std::slice::from_ref(&decision),
             &hidden_replay_req,
@@ -3684,9 +2961,7 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
             "hidden historical decisions graph must fail closed with uniform Invalid, got {err:?}"
         );
 
-        let full_replay = execute_review(
-            None,
-            &ds,
+        let full_replay = review_default(
             &ds,
             std::slice::from_ref(&decision),
             &first_req,
@@ -3720,16 +2995,15 @@ fn short_iri_settings_decode_peak_is_bounded_by_shared_preparation() {
         projections: vec!["urn:o:000".into()],
         policies: [(
             "main".to_string(),
-            Policy {
-                version: 1,
-                admitted_kinds: vec![ClaimKind::Reported],
-                required_scope: Vec::new(),
-                conflicts: ConflictMode::Refuse,
-                boundary: vec!["urn:g:000".into(), "urn:p:000".into()],
-                decisions: "urn:d:000".into(),
-                supports: "urn:s:000".into(),
-                output: "urn:o:000".into(),
-            },
+            policy(
+                1,
+                vec![ClaimKind::Reported],
+                ConflictMode::Refuse,
+                &["urn:g:000", "urn:p:000"],
+                "urn:d:000",
+                "urn:s:000",
+                "urn:o:000",
+            ),
         )]
         .into_iter()
         .collect(),
@@ -3833,39 +3107,31 @@ fn same_version_policy_kind_change_enforces_original_visibility_and_kind_on_repl
         s.matching_policies.clear();
         s.policies.insert(
             "shared".to_string(),
-            Policy {
-                version: 1,
-                admitted_kinds: vec![ClaimKind::Reported],
-                required_scope: Vec::new(),
-                conflicts: ConflictMode::AdmitLabelled,
-                boundary: vec![SOURCES.into(), CLAIMS.into()],
-                decisions: DECISIONS.into(),
-                supports: SUPPORTS.into(),
-                output: OUTPUT.into(),
-            },
+            policy(
+                1,
+                vec![ClaimKind::Reported],
+                ConflictMode::AdmitLabelled,
+                &[SOURCES, CLAIMS],
+                DECISIONS,
+                SUPPORTS,
+                OUTPUT,
+            ),
         );
         s.policies.insert(
             "alt-rev".to_string(),
-            Policy {
-                version: 1,
-                admitted_kinds: vec![ClaimKind::Reported],
-                required_scope: Vec::new(),
-                conflicts: ConflictMode::AdmitLabelled,
-                boundary: vec![SOURCES.into(), CLAIMS.into()],
-                decisions: DECISIONS_B.into(),
-                supports: SUPPORTS.into(),
-                output: OUTPUT_B.into(),
-            },
+            policy(
+                1,
+                vec![ClaimKind::Reported],
+                ConflictMode::AdmitLabelled,
+                &[SOURCES, CLAIMS],
+                DECISIONS_B,
+                SUPPORTS,
+                OUTPUT_B,
+            ),
         );
         s.matching_policies.insert(
             "alt-match".to_string(),
-            MatchingPolicy {
-                version: 1,
-                boundary: vec![IDENTITIES.into()],
-                decisions: DECISIONS_B.into(),
-                maps: MAPS.into(),
-                output: MAP.into(),
-            },
+            matching_policy(1, &[IDENTITIES], DECISIONS_B, MAPS, MAP),
         );
         s
     };
@@ -3881,39 +3147,31 @@ fn same_version_policy_kind_change_enforces_original_visibility_and_kind_on_repl
         s.matching_policies.clear();
         s.policies.insert(
             "alt-rev-a".to_string(),
-            Policy {
-                version: 1,
-                admitted_kinds: vec![ClaimKind::Reported],
-                required_scope: Vec::new(),
-                conflicts: ConflictMode::AdmitLabelled,
-                boundary: vec![SOURCES.into(), CLAIMS.into()],
-                decisions: DECISIONS_B.into(),
-                supports: SUPPORTS.into(),
-                output: OUTPUT.into(),
-            },
+            policy(
+                1,
+                vec![ClaimKind::Reported],
+                ConflictMode::AdmitLabelled,
+                &[SOURCES, CLAIMS],
+                DECISIONS_B,
+                SUPPORTS,
+                OUTPUT,
+            ),
         );
         s.policies.insert(
             "alt-rev-b".to_string(),
-            Policy {
-                version: 1,
-                admitted_kinds: vec![ClaimKind::Reported],
-                required_scope: Vec::new(),
-                conflicts: ConflictMode::AdmitLabelled,
-                boundary: vec![SOURCES.into(), CLAIMS.into()],
-                decisions: DECISIONS_B.into(),
-                supports: SUPPORTS.into(),
-                output: OUTPUT_B.into(),
-            },
+            policy(
+                1,
+                vec![ClaimKind::Reported],
+                ConflictMode::AdmitLabelled,
+                &[SOURCES, CLAIMS],
+                DECISIONS_B,
+                SUPPORTS,
+                OUTPUT_B,
+            ),
         );
         s.matching_policies.insert(
             "shared".to_string(),
-            MatchingPolicy {
-                version: 1,
-                boundary: vec![IDENTITIES.into()],
-                decisions: DECISIONS_B.into(),
-                maps: MAPS.into(),
-                output: MAP.into(),
-            },
+            matching_policy(1, &[IDENTITIES], DECISIONS_B, MAPS, MAP),
         );
         s
     };
@@ -3934,41 +3192,21 @@ fn same_version_policy_kind_change_enforces_original_visibility_and_kind_on_repl
         ActiveGrants::unrestricted(),
     );
 
-    let prop = execute_propose(
-        None,
-        &ds,
+    let prop = propose_default(
         &ds,
         &claim_batch("src-kind-swap", "occ-kind-swap", None),
         &write_all,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("proposal");
-    let claim_rec = prop
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .clone();
-    let decision = DecisionInput {
-        key: "d-kind-swap".into(),
-        target: claim_rec.iri.clone(),
-        target_digest: claim_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let claim_rec = proposed_record(&prop.payload, "claim");
+    let decision = decision_for("d-kind-swap", &claim_rec, Disposition::Accepted, None);
 
     let mut first_req = write_all;
     first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     first_req.precondition.expected_policy = Some(PolicyTarget::versioned("shared", 1));
     first_req.precondition.idempotency_key = Some("kind-swap-idem".into());
-    let first = execute_review(
-        None,
-        &ds,
+    let first = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &first_req,
@@ -3985,36 +3223,30 @@ fn same_version_policy_kind_change_enforces_original_visibility_and_kind_on_repl
     // (DECISIONS_B, MAPS, MAP, IDENTITIES) plus SUPPORTS/OUTPUT/CLAIMS/SOURCES, but NOT
     // the original hidden DECISIONS graph, MUST receive uniform Invalid refusal rather
     // than bypassing original review policy visibility via the retry-time matching path.
-    let restricted_access = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [
-                SOURCES,
-                CLAIMS,
-                DECISIONS_B,
-                SUPPORTS,
-                OUTPUT,
-                OUTPUT_B,
-                IDENTITIES,
-                MAPS,
-                MAP,
-            ],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new(
-            [
-                SOURCES,
-                CLAIMS,
-                DECISIONS_B,
-                SUPPORTS,
-                OUTPUT,
-                OUTPUT_B,
-                IDENTITIES,
-                MAPS,
-                MAP,
-            ],
-            &[],
-        )),
-    ));
+    let restricted_access = rw_graphs_arc(
+        &[
+            SOURCES,
+            CLAIMS,
+            DECISIONS_B,
+            SUPPORTS,
+            OUTPUT,
+            OUTPUT_B,
+            IDENTITIES,
+            MAPS,
+            MAP,
+        ],
+        &[
+            SOURCES,
+            CLAIMS,
+            DECISIONS_B,
+            SUPPORTS,
+            OUTPUT,
+            OUTPUT_B,
+            IDENTITIES,
+            MAPS,
+            MAP,
+        ],
+    );
     let mut read_restricted = |_: &Dataset, _: &str| Some(restricted_access.clone());
     let mut restricted_req = WriteContractRequest::new(
         principal,
@@ -4029,9 +3261,7 @@ fn same_version_policy_kind_change_enforces_original_visibility_and_kind_on_repl
     restricted_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     restricted_req.precondition.expected_policy = Some(PolicyTarget::versioned("shared", 1));
     restricted_req.precondition.idempotency_key = Some("kind-swap-idem".into());
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &restricted_req,
@@ -4046,9 +3276,7 @@ fn same_version_policy_kind_change_enforces_original_visibility_and_kind_on_repl
     // 2. Full-access caller receives the replay with the ORIGINAL historical kind
     // (`PolicyKind::Review`) and original output (`OUTPUT`), not `Matching` / `MAP` / `None`.
     first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
-    let full_replay = execute_review(
-        None,
-        &ds,
+    let full_replay = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &first_req,
@@ -4113,56 +3341,33 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
         ActiveGrants::unrestricted(),
     );
 
-    let prop = execute_propose(
-        None,
-        &ds,
+    let prop = propose_in_identities(
         &ds,
         &EvidenceInput {
-            identities: vec![IdentityInput {
-                version: RecordVersion::V1,
-                key: key("id-unact"),
-                occurrence_key: key("id-unact-occ"),
-                entities: vec![iri("urn:person:x"), iri("urn:person:y")],
-                relation: IdentityRelation::PossibleMatch,
-                preferred: Some(iri("urn:person:x")),
-                attributed_author: iri("urn:matcher"),
-                method: Some(MethodRef {
-                    method: iri("urn:method:names"),
-                    version: key("1"),
-                }),
-            }],
+            identities: vec![identity_input(
+                "id-unact",
+                "id-unact-occ",
+                vec![iri("urn:person:x"), iri("urn:person:y")],
+                IdentityRelation::PossibleMatch,
+                Some(iri("urn:person:x")),
+                "urn:matcher",
+                Some(method("urn:method:names")),
+            )],
             ..Default::default()
         },
         &write_all,
-        None,
-        None,
-        Some(iri(IDENTITIES)),
-        None,
+        IDENTITIES,
         &mut read_all,
     )
     .expect("identity proposal");
-    let id_rec = prop
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "id-unact")
-        .unwrap()
-        .clone();
-    let decision = DecisionInput {
-        key: "d-match-unact".into(),
-        target: id_rec.iri.clone(),
-        target_digest: id_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let id_rec = proposed_record(&prop.payload, "id-unact");
+    let decision = decision_for("d-match-unact", &id_rec, Disposition::Accepted, None);
 
     let mut first_req = write_all.clone();
     first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     first_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     first_req.precondition.idempotency_key = Some("match-unact-vis-key".into());
-    let first = execute_review(
-        None,
-        &ds,
+    let first = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &first_req,
@@ -4194,40 +3399,32 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
     // 1. Caller authorized on current matching policy graphs (DECISIONS_B, MAPS_B,
     // MAP_B, IDENTITIES) plus MAPS but lacking original DECISIONS must receive uniform
     // Invalid refusal.
-    let no_orig_decisions = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [
-                SOURCES,
-                CLAIMS,
-                IDENTITIES,
-                DECISIONS_B,
-                MAPS,
-                MAPS_B,
-                MAP,
-                MAP_B,
-                OUTPUT,
-            ],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new(
-            [
-                SOURCES,
-                CLAIMS,
-                IDENTITIES,
-                DECISIONS_B,
-                MAPS,
-                MAPS_B,
-                MAP,
-                MAP_B,
-                OUTPUT,
-            ],
-            &[],
-        )),
-    ));
+    let no_orig_decisions = rw_graphs_arc(
+        &[
+            SOURCES,
+            CLAIMS,
+            IDENTITIES,
+            DECISIONS_B,
+            MAPS,
+            MAPS_B,
+            MAP,
+            MAP_B,
+            OUTPUT,
+        ],
+        &[
+            SOURCES,
+            CLAIMS,
+            IDENTITIES,
+            DECISIONS_B,
+            MAPS,
+            MAPS_B,
+            MAP,
+            MAP_B,
+            OUTPUT,
+        ],
+    );
     let mut read_no_orig_dec = |_: &Dataset, _: &str| Some(no_orig_decisions.clone());
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &make_req(ActiveGrants::read_write(
@@ -4247,40 +3444,32 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
     // 2. Caller authorized on original DECISIONS and current matching policy graphs
     // (including new MAPS_B) but lacking original MAPS must receive uniform Invalid
     // refusal rather than dropping map_revision or disclosing MAPS.
-    let no_orig_maps = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [
-                SOURCES,
-                CLAIMS,
-                IDENTITIES,
-                DECISIONS,
-                DECISIONS_B,
-                MAPS_B,
-                MAP,
-                MAP_B,
-                OUTPUT,
-            ],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new(
-            [
-                SOURCES,
-                CLAIMS,
-                IDENTITIES,
-                DECISIONS,
-                DECISIONS_B,
-                MAPS_B,
-                MAP,
-                MAP_B,
-                OUTPUT,
-            ],
-            &[],
-        )),
-    ));
+    let no_orig_maps = rw_graphs_arc(
+        &[
+            SOURCES,
+            CLAIMS,
+            IDENTITIES,
+            DECISIONS,
+            DECISIONS_B,
+            MAPS_B,
+            MAP,
+            MAP_B,
+            OUTPUT,
+        ],
+        &[
+            SOURCES,
+            CLAIMS,
+            IDENTITIES,
+            DECISIONS,
+            DECISIONS_B,
+            MAPS_B,
+            MAP,
+            MAP_B,
+            OUTPUT,
+        ],
+    );
     let mut read_no_orig_maps = |_: &Dataset, _: &str| Some(no_orig_maps.clone());
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &make_req(ActiveGrants::read_write(
@@ -4305,20 +3494,14 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
             Graphs::All,
             Graphs::All,
             TripleRules {
-                rules: vec![Rule {
-                    protection: Arc::new(Protection {
-                        name: name.into(),
-                        predicates: Some(predicates.iter().map(|p| (*p).to_string()).collect()),
-                        classes: None,
-                        subclasses: false,
-                        graphs: Some(Graphs::Only(GraphRule::new([MAPS], &[]))),
-                        pattern: None,
-                        prefixes: BTreeMap::new(),
-                        hide_inferences: false,
-                    }),
-                    read: Graphs::none(),
-                    write: Graphs::All,
-                }],
+                rules: vec![predicate_rule(
+                    name,
+                    predicates,
+                    Some(&[MAPS]),
+                    None,
+                    Graphs::none(),
+                    Graphs::All,
+                )],
                 caller: Caller::default(),
                 limits: Limits::default(),
             },
@@ -4337,9 +3520,7 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
 
         // 3a. Masked on branch read grant, unrestricted write grant.
         let mut read_masked = |_: &Dataset, _: &str| Some(masked_grant.clone());
-        let err = execute_review(
-            None,
-            &ds,
+        let err = review_default(
             &ds,
             std::slice::from_ref(&decision),
             &make_req(ActiveGrants::unrestricted()),
@@ -4352,9 +3533,7 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
         );
 
         // 3b. Unrestricted branch read grant, masked on write grant.
-        let err = execute_review(
-            None,
-            &ds,
+        let err = review_default(
             &ds,
             std::slice::from_ref(&decision),
             &make_req(ActiveGrants::read_write(
@@ -4375,9 +3554,7 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
     // 4. Caller authorized on both original (DECISIONS, MAPS) and current (DECISIONS_B,
     // MAPS_B, MAP_B, IDENTITIES) graphs receives the authenticated replay with the
     // original map_revision preserved even after MatchingPolicy::maps moved.
-    let replayed = execute_review(
-        None,
-        &ds,
+    let replayed = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &make_req(ActiveGrants::unrestricted()),
@@ -4453,41 +3630,21 @@ fn stale_bound_graph_only_grant_is_refused_on_unactivated_replay() {
         ActiveGrants::unrestricted(),
     );
 
-    let prop = execute_propose(
-        None,
-        &ds,
+    let prop = propose_default(
         &ds,
         &claim_batch("src-stale", "occ-stale", None),
         &write_all,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("proposal");
-    let claim = prop
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .clone();
-    let decision = DecisionInput {
-        key: "d-stale".into(),
-        target: claim.iri.clone(),
-        target_digest: claim.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let claim = proposed_record(&prop.payload, "claim");
+    let decision = decision_for("d-stale", &claim, Disposition::Accepted, None);
 
     let mut first_req = write_all.clone();
     first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     first_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
     first_req.precondition.idempotency_key = Some("stale-bound-guard-key".into());
-    let first = execute_review(
-        None,
-        &ds,
+    let first = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &first_req,
@@ -4551,9 +3708,7 @@ fn stale_bound_graph_only_grant_is_refused_on_unactivated_replay() {
     // 1. Stale graph-only bound grant on branch read callback must be refused without
     // returning replay data.
     let mut read_stale = |_: &Dataset, _: &str| Some(stale_bound.clone());
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &make_req(ActiveGrants::unrestricted()),
@@ -4567,9 +3722,7 @@ fn stale_bound_graph_only_grant_is_refused_on_unactivated_replay() {
 
     // 2. Stale graph-only bound grant on write grant must also be refused without
     // returning replay data.
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &make_req(ActiveGrants::read_write(
@@ -4589,9 +3742,7 @@ fn stale_bound_graph_only_grant_is_refused_on_unactivated_replay() {
     // 3. Re-evaluating the fresh unbound guarded grant at `replay_head` denies DECISIONS
     // and returns uniform Invalid refusal.
     let mut read_fresh_guarded = |_: &Dataset, _: &str| Some(guarded.clone());
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &make_req(ActiveGrants::unrestricted()),
@@ -4604,9 +3755,7 @@ fn stale_bound_graph_only_grant_is_refused_on_unactivated_replay() {
     );
 
     // 4. An authorized grant still succeeds with the authenticated replay.
-    let replayed = execute_review(
-        None,
-        &ds,
+    let replayed = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &make_req(ActiveGrants::unrestricted()),
@@ -4671,56 +3820,33 @@ fn fallback_matching_replay_handles_detached_graphs_truncation_and_masked_candid
         ActiveGrants::unrestricted(),
     );
 
-    let prop = execute_propose(
-        None,
-        &ds,
+    let prop = propose_in_identities(
         &ds,
         &EvidenceInput {
-            identities: vec![IdentityInput {
-                version: RecordVersion::V1,
-                key: key("id-fallback"),
-                occurrence_key: key("id-fallback-occ"),
-                entities: vec![iri("urn:person:a"), iri("urn:person:b")],
-                relation: IdentityRelation::PossibleMatch,
-                preferred: Some(iri("urn:person:a")),
-                attributed_author: iri("urn:matcher"),
-                method: Some(MethodRef {
-                    method: iri("urn:method:names"),
-                    version: key("1"),
-                }),
-            }],
+            identities: vec![identity_input(
+                "id-fallback",
+                "id-fallback-occ",
+                vec![iri("urn:person:a"), iri("urn:person:b")],
+                IdentityRelation::PossibleMatch,
+                Some(iri("urn:person:a")),
+                "urn:matcher",
+                Some(method("urn:method:names")),
+            )],
             ..Default::default()
         },
         &write_all,
-        None,
-        None,
-        Some(iri(IDENTITIES)),
-        None,
+        IDENTITIES,
         &mut read_all,
     )
     .expect("identity proposal");
-    let id_rec = prop
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "id-fallback")
-        .unwrap()
-        .clone();
-    let decision = DecisionInput {
-        key: "d-match-fallback".into(),
-        target: id_rec.iri.clone(),
-        target_digest: id_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let id_rec = proposed_record(&prop.payload, "id-fallback");
+    let decision = decision_for("d-match-fallback", &id_rec, Disposition::Accepted, None);
 
     let mut first_req = write_all.clone();
     first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     first_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     first_req.precondition.idempotency_key = Some("match-fallback-edge-key".into());
-    let first = execute_review(
-        None,
-        &ds,
+    let first = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &first_req,
@@ -4759,9 +3885,7 @@ fn fallback_matching_replay_handles_detached_graphs_truncation_and_masked_candid
         req
     };
 
-    let replayed = execute_review(
-        None,
-        &ds,
+    let replayed = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &make_req(&ds, ActiveGrants::unrestricted()),
@@ -4806,20 +3930,14 @@ fn fallback_matching_replay_handles_detached_graphs_truncation_and_masked_candid
             Graphs::All,
             Graphs::All,
             TripleRules {
-                rules: vec![Rule {
-                    protection: Arc::new(Protection {
-                        name: name.into(),
-                        predicates: Some(predicates.iter().map(|p| (*p).to_string()).collect()),
-                        classes: None,
-                        subclasses: false,
-                        graphs: Some(Graphs::Only(GraphRule::new([MAPS_C], &[]))),
-                        pattern: None,
-                        prefixes: BTreeMap::new(),
-                        hide_inferences: false,
-                    }),
-                    read: Graphs::none(),
-                    write: Graphs::All,
-                }],
+                rules: vec![predicate_rule(
+                    name,
+                    predicates,
+                    Some(&[MAPS_C]),
+                    None,
+                    Graphs::none(),
+                    Graphs::All,
+                )],
                 caller: Caller::default(),
                 limits: Limits::default(),
             },
@@ -4833,9 +3951,7 @@ fn fallback_matching_replay_handles_detached_graphs_truncation_and_masked_candid
         let masked_grant = mask_maps_c(label, predicates);
 
         let mut read_masked = |_: &Dataset, _: &str| Some(masked_grant.clone());
-        let err = execute_review(
-            None,
-            &ds,
+        let err = review_default(
             &ds,
             std::slice::from_ref(&decision),
             &make_req(&ds, ActiveGrants::unrestricted()),
@@ -4851,9 +3967,7 @@ fn fallback_matching_replay_handles_detached_graphs_truncation_and_masked_candid
             "masked unauthenticated candidate error must not disclose revision IRI: {err:?}"
         );
 
-        let err = execute_review(
-            None,
-            &ds,
+        let err = review_default(
             &ds,
             std::slice::from_ref(&decision),
             &make_req(
@@ -4881,9 +3995,7 @@ fn fallback_matching_replay_handles_detached_graphs_truncation_and_masked_candid
     // 2b. With unrestricted access, the 1005 non-map decoys must NOT truncate the map scan:
     // the conflicting unauthenticated candidate `<urn:z-map:hidden-conflict>` is found and
     // fails closed with ImmutableRecordConflict.
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &make_req(&ds, ActiveGrants::unrestricted()),
@@ -4914,9 +4026,7 @@ fn fallback_matching_replay_handles_detached_graphs_truncation_and_masked_candid
     without_orig_maps.identity.retain(|g| g != MAPS);
     evidence::configure(&ds, &without_orig_maps, &Control::none()).unwrap();
 
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&decision),
         &make_req(&ds, ActiveGrants::unrestricted()),
@@ -4953,56 +4063,33 @@ fn fallback_matching_rejection_replay_preserves_none_map_with_unrelated_detached
         ActiveGrants::unrestricted(),
     );
 
-    let prop = execute_propose(
-        None,
-        &ds,
+    let prop = propose_in_identities(
         &ds,
         &EvidenceInput {
-            identities: vec![IdentityInput {
-                version: RecordVersion::V1,
-                key: key("id-reject-none"),
-                occurrence_key: key("id-reject-none-occ"),
-                entities: vec![iri("urn:person:r1"), iri("urn:person:r2")],
-                relation: IdentityRelation::PossibleMatch,
-                preferred: Some(iri("urn:person:r1")),
-                attributed_author: iri("urn:matcher"),
-                method: Some(MethodRef {
-                    method: iri("urn:method:names"),
-                    version: key("1"),
-                }),
-            }],
+            identities: vec![identity_input(
+                "id-reject-none",
+                "id-reject-none-occ",
+                vec![iri("urn:person:r1"), iri("urn:person:r2")],
+                IdentityRelation::PossibleMatch,
+                Some(iri("urn:person:r1")),
+                "urn:matcher",
+                Some(method("urn:method:names")),
+            )],
             ..Default::default()
         },
         &write_all,
-        None,
-        None,
-        Some(iri(IDENTITIES)),
-        None,
+        IDENTITIES,
         &mut read_all,
     )
     .expect("identity proposal");
-    let id_rec = prop
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "id-reject-none")
-        .unwrap()
-        .clone();
-    let rejection = DecisionInput {
-        key: "d-match-reject".into(),
-        target: id_rec.iri.clone(),
-        target_digest: id_rec.digest,
-        disposition: Disposition::Rejected,
-        supersedes: None,
-    };
+    let id_rec = proposed_record(&prop.payload, "id-reject-none");
+    let rejection = decision_for("d-match-reject", &id_rec, Disposition::Rejected, None);
 
     let mut first_req = write_all.clone();
     first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     first_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     first_req.precondition.idempotency_key = Some("match-reject-none-key".into());
-    let first = execute_review(
-        None,
-        &ds,
+    let first = review_default(
         &ds,
         std::slice::from_ref(&rejection),
         &first_req,
@@ -5022,9 +4109,7 @@ fn fallback_matching_rejection_replay_preserves_none_map_with_unrelated_detached
     retry_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     retry_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     retry_req.precondition.idempotency_key = Some("match-reject-none-key".into());
-    let replayed = execute_review(
-        None,
-        &ds,
+    let replayed = review_default(
         &ds,
         std::slice::from_ref(&rejection),
         &retry_req,
@@ -5053,9 +4138,7 @@ fn fallback_matching_rejection_replay_preserves_none_map_with_unrelated_detached
     second_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     second_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     second_req.precondition.idempotency_key = Some("match-reject-supersede-key".into());
-    let second = execute_review(
-        None,
-        &ds,
+    let second = review_default(
         &ds,
         std::slice::from_ref(&second_rejection),
         &second_req,
@@ -5087,9 +4170,7 @@ fn fallback_matching_rejection_replay_preserves_none_map_with_unrelated_detached
     retry_second.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     retry_second.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     retry_second.precondition.idempotency_key = Some("match-reject-supersede-key".into());
-    let replayed_second = execute_review(
-        None,
-        &ds,
+    let replayed_second = review_default(
         &ds,
         std::slice::from_ref(&second_rejection),
         &retry_second,
@@ -5110,9 +4191,7 @@ fn fallback_matching_rejection_replay_preserves_none_map_with_unrelated_detached
     retry_second_detached.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     retry_second_detached.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     retry_second_detached.precondition.idempotency_key = Some("match-reject-supersede-key".into());
-    let replayed_second_detached = execute_review(
-        None,
-        &ds,
+    let replayed_second_detached = review_default(
         &ds,
         std::slice::from_ref(&second_rejection),
         &retry_second_detached,
@@ -5171,41 +4250,21 @@ fn early_policy_checks_validate_stale_bounds_and_evaluate_undecided_guards_at_he
 
     // Propose one claim and one identity proposal, and perform initial reviews under
     // ordinary policy "main" v1 and matching policy "people" v1.
-    let prop_claim = execute_propose(
-        None,
-        &ds,
+    let prop_claim = propose_default(
         &ds,
         &claim_batch("src-early", "occ-early", None),
         &write_all,
-        None,
-        None,
-        None,
-        None,
         &mut read_all,
     )
     .expect("claim proposal");
-    let claim_rec = prop_claim
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "claim")
-        .unwrap()
-        .clone();
-    let claim_decision = DecisionInput {
-        key: "d-early-claim".into(),
-        target: claim_rec.iri.clone(),
-        target_digest: claim_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let claim_rec = proposed_record(&prop_claim.payload, "claim");
+    let claim_decision = decision_for("d-early-claim", &claim_rec, Disposition::Accepted, None);
 
     let mut req_claim = write_all.clone();
     req_claim.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     req_claim.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
     req_claim.precondition.idempotency_key = Some("early-claim-key".into());
-    let first_claim = execute_review(
-        None,
-        &ds,
+    let first_claim = review_default(
         &ds,
         std::slice::from_ref(&claim_decision),
         &req_claim,
@@ -5213,56 +4272,33 @@ fn early_policy_checks_validate_stale_bounds_and_evaluate_undecided_guards_at_he
     )
     .expect("initial claim review");
 
-    let prop_id = execute_propose(
-        None,
-        &ds,
+    let prop_id = propose_in_identities(
         &ds,
         &EvidenceInput {
-            identities: vec![IdentityInput {
-                version: RecordVersion::V1,
-                key: key("id-early"),
-                occurrence_key: key("id-early-occ"),
-                entities: vec![iri("urn:person:e1"), iri("urn:person:e2")],
-                relation: IdentityRelation::PossibleMatch,
-                preferred: Some(iri("urn:person:e1")),
-                attributed_author: iri("urn:matcher"),
-                method: Some(MethodRef {
-                    method: iri("urn:method:names"),
-                    version: key("1"),
-                }),
-            }],
+            identities: vec![identity_input(
+                "id-early",
+                "id-early-occ",
+                vec![iri("urn:person:e1"), iri("urn:person:e2")],
+                IdentityRelation::PossibleMatch,
+                Some(iri("urn:person:e1")),
+                "urn:matcher",
+                Some(method("urn:method:names")),
+            )],
             ..Default::default()
         },
         &write_all,
-        None,
-        None,
-        Some(iri(IDENTITIES)),
-        None,
+        IDENTITIES,
         &mut read_all,
     )
     .expect("identity proposal");
-    let id_rec = prop_id
-        .payload
-        .records
-        .iter()
-        .find(|r| r.key == "id-early")
-        .unwrap()
-        .clone();
-    let match_decision = DecisionInput {
-        key: "d-early-match".into(),
-        target: id_rec.iri.clone(),
-        target_digest: id_rec.digest,
-        disposition: Disposition::Accepted,
-        supersedes: None,
-    };
+    let id_rec = proposed_record(&prop_id.payload, "id-early");
+    let match_decision = decision_for("d-early-match", &id_rec, Disposition::Accepted, None);
 
     let mut req_match = write_all.clone();
     req_match.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     req_match.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     req_match.precondition.idempotency_key = Some("early-match-key".into());
-    let first_match = execute_review(
-        None,
-        &ds,
+    let first_match = review_default(
         &ds,
         std::slice::from_ref(&match_decision),
         &req_match,
@@ -5307,9 +4343,7 @@ fn early_policy_checks_validate_stale_bounds_and_evaluate_undecided_guards_at_he
     replay_claim_req.precondition.head = HeadPrecondition::at(c1);
     replay_claim_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
     replay_claim_req.precondition.idempotency_key = Some("early-claim-key".into());
-    let replayed_claim = execute_review(
-        None,
-        &ds,
+    let replayed_claim = review_default(
         &ds,
         std::slice::from_ref(&claim_decision),
         &replay_claim_req,
@@ -5349,9 +4383,7 @@ fn early_policy_checks_validate_stale_bounds_and_evaluate_undecided_guards_at_he
     replay_match_req.precondition.head = HeadPrecondition::at(c1);
     replay_match_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     replay_match_req.precondition.idempotency_key = Some("early-match-key".into());
-    let replayed_match = execute_review(
-        None,
-        &ds,
+    let replayed_match = review_default(
         &ds,
         std::slice::from_ref(&match_decision),
         &replay_match_req,
@@ -5391,9 +4423,7 @@ fn early_policy_checks_validate_stale_bounds_and_evaluate_undecided_guards_at_he
     req_v1_claim.precondition.idempotency_key = Some("early-claim-key".into());
 
     let mut read_stale_dec = |_: &Dataset, _: &str| Some(stale_decisions.clone());
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&claim_decision),
         &req_v1_claim,
@@ -5422,9 +4452,7 @@ fn early_policy_checks_validate_stale_bounds_and_evaluate_undecided_guards_at_he
     req_v1_claim_write.precondition.head = HeadPrecondition::at(c2);
     req_v1_claim_write.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
     req_v1_claim_write.precondition.idempotency_key = Some("early-claim-key".into());
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&claim_decision),
         &req_v1_claim_write,
@@ -5451,9 +4479,7 @@ fn early_policy_checks_validate_stale_bounds_and_evaluate_undecided_guards_at_he
     req_v1_match.precondition.idempotency_key = Some("early-match-key".into());
 
     let mut read_stale_maps = |_: &Dataset, _: &str| Some(stale_maps.clone());
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&match_decision),
         &req_v1_match,
@@ -5482,9 +4508,7 @@ fn early_policy_checks_validate_stale_bounds_and_evaluate_undecided_guards_at_he
     req_v1_match_write.precondition.head = HeadPrecondition::at(c2);
     req_v1_match_write.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     req_v1_match_write.precondition.idempotency_key = Some("early-match-key".into());
-    let err = execute_review(
-        None,
-        &ds,
+    let err = review_default(
         &ds,
         std::slice::from_ref(&match_decision),
         &req_v1_match_write,

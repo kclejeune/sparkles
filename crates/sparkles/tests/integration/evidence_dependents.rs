@@ -5,44 +5,26 @@
 //! changed identities find the assessments that depend on them. Each test states the
 //! dependents it expects independently of the operations.
 
-use oxrdf::{Literal, NamedNode, Term, Triple};
+use crate::common::evidence::{
+    CLAIMS, DECISIONS, IDENTITY, MAP, MAPS, OUTPUT, PROV_USED, SOURCES, SUPPORTS, Target, affected,
+    all, claim_batch, class_rule, configured_memory, configured_memory_with_history, decision,
+    identity_input, iri, key, mask_predicate, mask_predicates_in, matching_policy,
+    memory_with_history, method, policy, predicate_rule, prep_64m, propose_all, read_only,
+    record_of as record, review_at_head, sha, withdraw_one,
+};
+use oxrdf::{Literal, NamedNode, Term};
 use sparkles::Dataset;
-use sparkles::access::{GraphAccess, GraphRule, Graphs};
+use sparkles::access::triples::{Caller, Limits, TripleRules};
+use sparkles::access::{Decider, GraphAccess, GraphRule, Graphs};
 use sparkles::evidence::{
-    self, AssessmentInput, ClaimInput, ClaimKind, ConflictMode, DecisionInput, Dependence,
-    Disposition, EvidenceInput, IdentityInput, IdentityRelation, MatchingPolicy, MethodRef,
-    Polarity, Policy, ProposeOptions, Proposed, RecordKey, RecordRef, RecordVersion, ReviewOptions,
-    Reviewed, Settings, Sha256Digest, SourceContent, SourceRevisionInput, WithdrawalInput,
+    self, AssessmentInput, ClaimKind, ConflictMode, DecisionInput, Dependence, Disposition,
+    EvidenceInput, IdentityRelation, Polarity, ProposeOptions, Proposed, RecordRef, RecordVersion,
+    ReviewOptions, Reviewed, Settings,
 };
 use sparkles::task::Control;
 use std::sync::Arc;
 
-const SOURCES: &str = "urn:ev:sources";
-const CLAIMS: &str = "urn:ev:claims";
 const ANALYSES: &str = "urn:ev:analyses";
-const DECISIONS: &str = "urn:ev:decisions";
-const SUPPORTS: &str = "urn:ev:supports";
-const OUTPUT: &str = "urn:ev:accepted";
-const IDENTITY: &str = "urn:ev:identity";
-const MAPS: &str = "urn:ev:maps";
-const MAP: &str = "urn:ev:map";
-const PROV_USED: &str = "http://www.w3.org/ns/prov#used";
-
-fn iri(s: &str) -> NamedNode {
-    NamedNode::new(s).unwrap()
-}
-
-fn key(s: &str) -> RecordKey {
-    RecordKey::new(s).unwrap()
-}
-
-fn sha(text: &str) -> Sha256Digest {
-    Sha256Digest::of_bytes(text.as_bytes(), &Control::none()).unwrap()
-}
-
-fn all() -> Option<Arc<GraphAccess>> {
-    Some(Arc::new(GraphAccess::all()))
-}
 
 fn settings() -> Settings {
     Settings {
@@ -55,28 +37,21 @@ fn settings() -> Settings {
         projections: vec![OUTPUT.into(), MAP.into()],
         policies: [(
             "main".to_string(),
-            Policy {
-                version: 1,
-                admitted_kinds: vec![ClaimKind::Reported],
-                required_scope: Vec::new(),
-                conflicts: ConflictMode::Refuse,
-                boundary: vec![SOURCES.into(), CLAIMS.into()],
-                decisions: DECISIONS.into(),
-                supports: SUPPORTS.into(),
-                output: OUTPUT.into(),
-            },
+            policy(
+                1,
+                vec![ClaimKind::Reported],
+                ConflictMode::Refuse,
+                &[SOURCES, CLAIMS],
+                DECISIONS,
+                SUPPORTS,
+                OUTPUT,
+            ),
         )]
         .into_iter()
         .collect(),
         matching_policies: [(
             "people".to_string(),
-            MatchingPolicy {
-                version: 1,
-                boundary: vec![IDENTITY.into()],
-                decisions: DECISIONS.into(),
-                maps: MAPS.into(),
-                output: MAP.into(),
-            },
+            matching_policy(1, &[IDENTITY], DECISIONS, MAPS, MAP),
         )]
         .into_iter()
         .collect(),
@@ -85,9 +60,11 @@ fn settings() -> Settings {
 }
 
 fn configured() -> Dataset {
-    let ds = Dataset::memory();
-    evidence::configure(&ds, &settings(), &Control::none()).unwrap();
-    ds
+    configured_memory(&settings())
+}
+
+fn configured_with_history() -> Dataset {
+    configured_memory_with_history(&settings())
 }
 
 fn propose_as(ds: &Dataset, input: &EvidenceInput, graph: &str) -> sparkles::Result<Proposed> {
@@ -98,50 +75,22 @@ fn propose_as(ds: &Dataset, input: &EvidenceInput, graph: &str) -> sparkles::Res
     } else {
         o.identity_graph = Some(iri(IDENTITY));
     }
-    evidence::propose(None, ds, ds, input, &o, &mut |_, _| all(), &Control::none())
-}
-
-type Target = (NamedNode, Sha256Digest);
-
-fn record(p: &Proposed, k: &str) -> Target {
-    let r = p.records.iter().find(|r| r.key == k).unwrap();
-    (r.iri.clone(), r.digest)
+    propose_all(ds, input, &o)
 }
 
 /// One claim of one source, in the claims graph.
 fn claim(ds: &Dataset, source: &str) -> Target {
     let p = propose_as(
         ds,
-        &EvidenceInput {
-            revisions: vec![SourceRevisionInput {
-                version: RecordVersion::V1,
-                key: key("rev"),
-                source: iri(&format!("urn:source:{source}")),
-                source_key: key(source),
-                upstream_version: None,
-                content: SourceContent::MetadataOnly {
-                    digest: sha(source),
-                },
-                metadata: Default::default(),
-                times: Default::default(),
-                lineage: Default::default(),
-                was_revision_of: None,
-            }],
-            claims: vec![ClaimInput {
-                version: RecordVersion::V1,
-                key: key("claim"),
-                occurrence_key: key("c"),
-                revision: RecordRef::Local(key("rev")),
-                proposition: Triple::new(iri("urn:release"), iri("urn:affectedBy"), iri("urn:cve")),
-                kind: ClaimKind::Reported,
-                polarity: Polarity::Positive,
-                attributed_author: iri("urn:publisher"),
-                scope: Default::default(),
-                confidence: Default::default(),
-                validity: None,
-            }],
-            ..Default::default()
-        },
+        &claim_batch(
+            source,
+            "c",
+            affected(),
+            Polarity::Positive,
+            "urn:publisher",
+            source,
+            None,
+        ),
         CLAIMS,
     )
     .unwrap();
@@ -155,10 +104,7 @@ fn assessment(occurrence: &str, target: &NamedNode, inputs: Vec<RecordRef>) -> A
         occurrence_key: key(occurrence),
         target: RecordRef::Existing(target.clone()),
         conclusion: Term::Literal(Literal::new_simple_literal("holds")),
-        method: MethodRef {
-            method: iri("urn:method:analysis"),
-            version: key("1"),
-        },
+        method: method("urn:method:analysis"),
         configuration_digest: sha("configuration"),
         evaluated_at: Literal::new_typed_literal(
             "2026-01-01T00:00:00Z",
@@ -207,30 +153,7 @@ fn reviewer() -> ReviewOptions {
 }
 
 fn review(ds: &Dataset, policy: &str, decisions: &[DecisionInput]) -> Reviewed {
-    let mut o = reviewer();
-    o.if_head = Some(ds.store().head_commit().seq);
-    evidence::review(
-        None,
-        ds,
-        ds,
-        policy,
-        1,
-        decisions,
-        &o,
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap()
-}
-
-fn decision(k: &str, t: &Target, d: Disposition, supersedes: Option<&NamedNode>) -> DecisionInput {
-    DecisionInput {
-        key: k.into(),
-        target: t.0.clone(),
-        target_digest: t.1,
-        disposition: d,
-        supersedes: supersedes.cloned(),
-    }
+    review_at_head(ds, policy, 1, decisions, &reviewer(), all()).unwrap()
 }
 
 /// The dependents of `changed` as `(assessment, on, dependence, depth)`.
@@ -273,19 +196,7 @@ fn a_withdrawn_claim_finds_its_assessments() {
         ))
         .unwrap()
     );
-    let withdrawn = evidence::withdraw(
-        &ds,
-        &ds,
-        &[WithdrawalInput {
-            key: "w".into(),
-            target: c.0.clone(),
-            target_digest: c.1,
-        }],
-        &reviewer(),
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let withdrawn = withdraw_one(&ds, &c, &reviewer()).unwrap();
     assert_eq!(withdrawn.withdrawals[0].target, c.0);
     let expected = sorted(vec![
         (evaluates.clone(), c.0.clone(), Dependence::Target, 0),
@@ -310,19 +221,7 @@ fn changed_identities_find_the_consumers_of_supports_and_map_revisions() {
     );
     let support = accepted.decisions[0].support.clone().unwrap();
     let on_support = assess(&ds, "support", &c.0, &[&support]);
-    let withdrawn = evidence::withdraw(
-        &ds,
-        &ds,
-        &[WithdrawalInput {
-            key: "w".into(),
-            target: c.0.clone(),
-            target_digest: c.1,
-        }],
-        &reviewer(),
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap();
+    let withdrawn = withdraw_one(&ds, &c, &reviewer()).unwrap();
     let ended = withdrawn.changed.identities();
     assert!(ended.contains(&support), "{ended:?}");
     let found = dependents(&ds, &ended, false, all());
@@ -335,16 +234,15 @@ fn changed_identities_find_the_consumers_of_supports_and_map_revisions() {
     let p = propose_as(
         &ds,
         &EvidenceInput {
-            identities: vec![IdentityInput {
-                version: RecordVersion::V1,
-                key: key("p"),
-                occurrence_key: key("ab"),
-                entities: vec![iri("urn:person:a"), iri("urn:person:b")],
-                relation: IdentityRelation::PossibleMatch,
-                preferred: None,
-                attributed_author: iri("urn:matcher"),
-                method: None,
-            }],
+            identities: vec![identity_input(
+                "p",
+                "ab",
+                vec![iri("urn:person:a"), iri("urn:person:b")],
+                IdentityRelation::PossibleMatch,
+                None,
+                "urn:matcher",
+                None,
+            )],
             ..Default::default()
         },
         CLAIMS,
@@ -529,29 +427,7 @@ fn batch_local_inputs_resolve_in_order() {
 
 /// A caller whose view hides `predicate` in the analyses graph.
 fn masking(predicate: &str) -> Option<Arc<GraphAccess>> {
-    use sparkles::access::triples::{Caller, Limits, Protection, Rule, TripleRules};
-    Some(Arc::new(GraphAccess::with_triples(
-        Graphs::All,
-        Graphs::All,
-        TripleRules {
-            rules: vec![Rule {
-                protection: Arc::new(Protection {
-                    name: "masked".into(),
-                    predicates: Some(vec![predicate.to_string()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: Some(Graphs::Only(GraphRule::new([ANALYSES], &[]))),
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: Caller::default(),
-            limits: Limits::default(),
-        },
-    )))
+    mask_predicate(predicate, ANALYSES)
 }
 
 /// An assessment whose triples the caller's view partly hides is neither reported nor
@@ -637,6 +513,26 @@ impl sparkles::access::GuardDecision for FixedGuard {
     }
 }
 
+fn guarded_reports_read(exempt: &[&str]) -> Graphs {
+    Graphs::All.guarded_by(
+        "urn:x-sparkles:graphrag:*",
+        Decider(Arc::new(FixedGuard(
+            exempt.iter().map(|g| (*g).into()).collect(),
+        ))),
+    )
+}
+
+fn guarded_mask_reports(name: &str, predicate: &str) -> Arc<GraphAccess> {
+    mask_predicates_in(
+        name,
+        &[predicate],
+        Some(&[REPORTS]),
+        guarded_reports_read(&[REPORTS]),
+        Graphs::none(),
+        Limits::default(),
+    )
+}
+
 /// Community reports whose activity used a changed claim, decision or source revision
 /// appear in `reports`, while unrelated reports, unguarded graphs and the disclosure
 /// graph are excluded. Transitive search follows parent reports and `gr:editOf` chains.
@@ -645,36 +541,15 @@ fn reports_whose_activity_used_changed_records_are_found() {
     let ds = configured();
     let p = propose_as(
         &ds,
-        &EvidenceInput {
-            revisions: vec![SourceRevisionInput {
-                was_revision_of: None,
-                version: RecordVersion::V1,
-                key: key("rev"),
-                source: iri("urn:source:advisory"),
-                source_key: key("advisory"),
-                upstream_version: None,
-                content: SourceContent::MetadataOnly {
-                    digest: sha("advisory"),
-                },
-                metadata: Default::default(),
-                times: Default::default(),
-                lineage: Default::default(),
-            }],
-            claims: vec![ClaimInput {
-                version: RecordVersion::V1,
-                key: key("claim"),
-                occurrence_key: key("c"),
-                revision: RecordRef::Local(key("rev")),
-                proposition: Triple::new(iri("urn:release"), iri("urn:affectedBy"), iri("urn:cve")),
-                kind: ClaimKind::Reported,
-                polarity: Polarity::Positive,
-                attributed_author: iri("urn:publisher"),
-                scope: Default::default(),
-                confidence: Default::default(),
-                validity: None,
-            }],
-            ..Default::default()
-        },
+        &claim_batch(
+            "advisory",
+            "c",
+            affected(),
+            Polarity::Positive,
+            "urn:publisher",
+            "advisory",
+            None,
+        ),
         CLAIMS,
     )
     .unwrap();
@@ -851,7 +726,6 @@ fn reports_whose_activity_used_changed_records_are_found() {
 /// control report visibility without leaking hidden reports.
 #[test]
 fn report_dependents_enforce_guards_grants_and_triple_masks() {
-    use sparkles::access::{Decider, triples};
     let ds = configured();
     let c = claim(&ds, "advisory");
     let r1 = "urn:report:visible";
@@ -937,31 +811,7 @@ fn report_dependents_enforce_guards_grants_and_triple_masks() {
 
     // 5. A triple protection hiding a triple of a report or its activity omits it and
     //    does not follow it transitively.
-    let mask_report = Arc::new(GraphAccess::with_triples(
-        Graphs::All.guarded_by(
-            "urn:x-sparkles:graphrag:*",
-            Decider(Arc::new(FixedGuard(vec![REPORTS.into()]))),
-        ),
-        Graphs::none(),
-        triples::TripleRules {
-            rules: vec![triples::Rule {
-                protection: Arc::new(triples::Protection {
-                    name: "hide-community".into(),
-                    predicates: Some(vec![format!("{GR}community")]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: Some(Graphs::Only(GraphRule::new([REPORTS], &[]))),
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: triples::Caller::default(),
-            limits: triples::Limits::default(),
-        },
-    ));
+    let mask_report = guarded_mask_reports("hide-community", &format!("{GR}community"));
     let masked = evidence::find_dependents(
         &ds,
         &ds,
@@ -978,12 +828,8 @@ fn report_dependents_enforce_guards_grants_and_triple_masks() {
 /// undecided guards against the exact selected snapshot.
 #[test]
 fn report_dependents_respect_branches_and_historical_views() {
-    let ds = Dataset::memory();
-    let prep = sparkles::access::Preparation::new(Control::none(), 64 << 20).unwrap();
-    ds.store()
-        .activate_memory_configuration_history(&prep)
-        .unwrap();
-    evidence::configure(&ds, &settings(), &Control::none()).unwrap();
+    let ds = configured_with_history();
+    let prep = prep_64m();
     let c = claim(&ds, "advisory");
     let before = ds.store().head_commit().seq;
     // Capture the historical BoundEvidenceView before the report is committed.
@@ -1086,7 +932,6 @@ fn report_dependents_respect_branches_and_historical_views() {
 /// while an unproven caller never trips the bound on hidden reports.
 #[test]
 fn report_dependents_bound_counts_only_visible_candidates() {
-    use sparkles::access::Decider;
     let ds = configured();
     let c = claim(&ds, "advisory");
     let mut trig = format!("GRAPH <{REPORTS}> {{\n");
@@ -1153,14 +998,8 @@ fn report_dependents_bound_counts_only_visible_candidates() {
 /// (`find_dependents_at`) calls.
 #[test]
 fn report_dependents_require_positive_guard_proof_for_restricted_policies() {
-    use sparkles::access::{Decider, triples};
-
-    let ds = Dataset::memory();
-    let prep = sparkles::access::Preparation::new(Control::none(), 64 << 20).unwrap();
-    ds.store()
-        .activate_memory_configuration_history(&prep)
-        .unwrap();
-    evidence::configure(&ds, &settings(), &Control::none()).unwrap();
+    let ds = configured_with_history();
+    let prep = prep_64m();
     let c = claim(&ds, "advisory");
     let r = "urn:report:guarded";
     add_report(&ds, REPORTS, r, Some("urn:comm:1"), &[c.0.as_str()]);
@@ -1171,33 +1010,16 @@ fn report_dependents_require_positive_guard_proof_for_restricted_policies() {
         .unwrap();
 
     // 1. Bare restricted graph grant explicitly naming REPORTS, with no guard.
-    let bare_grant = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new([REPORTS], &[])),
-        Graphs::none(),
-    ));
+    let bare_grant = read_only(&[REPORTS]);
     // 2. Triple-masked Graphs::All with no guard (restricted because it hides triples).
-    let masked_without_guard = Arc::new(GraphAccess::with_triples(
+    let masked_without_guard = mask_predicates_in(
+        "hide-other",
+        &["urn:unrelated:pred"],
+        None,
         Graphs::All,
         Graphs::none(),
-        triples::TripleRules {
-            rules: vec![triples::Rule {
-                protection: Arc::new(triples::Protection {
-                    name: "hide-other".into(),
-                    predicates: Some(vec!["urn:unrelated:pred".into()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: None,
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: triples::Caller::default(),
-            limits: triples::Limits::default(),
-        },
-    ));
+        Limits::default(),
+    );
     // 3. Statically constructed unbound guard (not bound to a snapshot).
     let unbound_static = Arc::new(GraphAccess::graphs(
         Graphs::All.guarded("urn:x-sparkles:graphrag:*", &[REPORTS.into()]),
@@ -1266,11 +1088,8 @@ fn report_dependents_require_positive_guard_proof_for_restricted_policies() {
 /// when the evidence profile is unconfigured or disabled at the read view.
 #[test]
 fn dependents_refuses_when_profile_is_disabled_or_unconfigured() {
-    let ds = Dataset::memory();
-    let prep = sparkles::access::Preparation::new(Control::none(), 64 << 20).unwrap();
-    ds.store()
-        .activate_memory_configuration_history(&prep)
-        .unwrap();
+    let ds = memory_with_history();
+    let prep = prep_64m();
     let dummy = iri("urn:claim:any");
     add_report(&ds, REPORTS, "urn:report:early", None, &[dummy.as_str()]);
     let pre_seq = ds.store().head_commit().seq;
@@ -1385,35 +1204,7 @@ fn dependents_refuses_when_profile_is_disabled_or_unconfigured() {
 /// `incomplete-evidence` and produce the exact same result as a dataset without them.
 #[test]
 fn partially_masked_records_do_not_trigger_candidate_bound() {
-    use sparkles::access::{Decider, triples};
-
-    let hide_secret = || {
-        Arc::new(GraphAccess::with_triples(
-            Graphs::All.guarded_by(
-                "urn:x-sparkles:graphrag:*",
-                Decider(Arc::new(FixedGuard(vec![REPORTS.into()]))),
-            ),
-            Graphs::none(),
-            triples::TripleRules {
-                rules: vec![triples::Rule {
-                    protection: Arc::new(triples::Protection {
-                        name: "hide-secret".into(),
-                        predicates: Some(vec!["urn:secret:tag".into()]),
-                        classes: None,
-                        subclasses: false,
-                        graphs: Some(Graphs::Only(GraphRule::new([REPORTS], &[]))),
-                        pattern: None,
-                        prefixes: Default::default(),
-                        hide_inferences: false,
-                    }),
-                    read: Graphs::none(),
-                    write: Graphs::none(),
-                }],
-                caller: triples::Caller::default(),
-                limits: triples::Limits::default(),
-            },
-        ))
-    };
+    let hide_secret = || guarded_mask_reports("hide-secret", "urn:secret:tag");
 
     // Baseline dataset with only the one visible report (and one visible edit).
     let baseline = configured();
@@ -1561,8 +1352,6 @@ fn partially_masked_records_do_not_trigger_candidate_bound() {
 /// traversal to parents even when the report itself has no hidden triples.
 #[test]
 fn report_dependents_omit_report_when_activity_is_masked() {
-    use sparkles::access::{Decider, triples};
-
     let ds = configured();
     let c = claim(&ds, "advisory");
     let leaf = "urn:report:leaf";
@@ -1574,31 +1363,7 @@ fn report_dependents_omit_report_when_activity_is_masked() {
     ))
     .unwrap();
 
-    let mask_activity = Arc::new(GraphAccess::with_triples(
-        Graphs::All.guarded_by(
-            "urn:x-sparkles:graphrag:*",
-            Decider(Arc::new(FixedGuard(vec![REPORTS.into()]))),
-        ),
-        Graphs::none(),
-        triples::TripleRules {
-            rules: vec![triples::Rule {
-                protection: Arc::new(triples::Protection {
-                    name: "hide-model".into(),
-                    predicates: Some(vec!["urn:sparkles:model".into()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: Some(Graphs::Only(GraphRule::new([REPORTS], &[]))),
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: triples::Caller::default(),
-            limits: triples::Limits::default(),
-        },
-    ));
+    let mask_activity = guarded_mask_reports("hide-model", "urn:sparkles:model");
     let hidden = evidence::find_dependents(
         &ds,
         &ds,
@@ -1628,8 +1393,6 @@ fn report_dependents_omit_report_when_activity_is_masked() {
 /// nothing, while a visible predecessor yields its edit chain and transitive parents.
 #[test]
 fn direct_edit_lookup_requires_visible_unmasked_predecessor() {
-    use sparkles::access::{Decider, triples};
-
     let ds = configured();
     let missing = iri("urn:report:missing");
     let masked_base = iri("urn:report:masked-base");
@@ -1699,31 +1462,7 @@ fn direct_edit_lookup_requires_visible_unmasked_predecessor() {
     assert!(res_missing.reports.is_empty(), "{res_missing:?}");
 
     // 2. Masked predecessor hides its visible edit and transitive parent.
-    let mask_access = Arc::new(GraphAccess::with_triples(
-        Graphs::All.guarded_by(
-            "urn:x-sparkles:graphrag:*",
-            Decider(Arc::new(FixedGuard(vec![REPORTS.into()]))),
-        ),
-        Graphs::none(),
-        triples::TripleRules {
-            rules: vec![triples::Rule {
-                protection: Arc::new(triples::Protection {
-                    name: "hide-secret".into(),
-                    predicates: Some(vec!["urn:secret:tag".into()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: Some(Graphs::Only(GraphRule::new([REPORTS], &[]))),
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: triples::Caller::default(),
-            limits: triples::Limits::default(),
-        },
-    ));
+    let mask_access = guarded_mask_reports("hide-secret", "urn:secret:tag");
     let res_masked = evidence::find_dependents(
         &ds,
         &ds,
@@ -1913,7 +1652,7 @@ fn long_input_iri_repeated_across_reports_hits_memory_budget() {
 /// undecided controlled read guard or a triple mask that requires view preparation.
 #[test]
 fn undecided_write_guard_does_not_block_read_only_dependents() {
-    use sparkles::access::{Decider, GuardDecision, triples};
+    use sparkles::access::GuardDecision;
 
     struct LegacyWriteGuard;
     impl GuardDecision for LegacyWriteGuard {
@@ -1923,12 +1662,8 @@ fn undecided_write_guard_does_not_block_read_only_dependents() {
         // Uses default `exempt_controlled`, which returns `Error::Unsupported`.
     }
 
-    let ds = Dataset::memory();
-    let prep = sparkles::access::Preparation::new(Control::none(), 64 << 20).unwrap();
-    ds.store()
-        .activate_memory_configuration_history(&prep)
-        .unwrap();
-    evidence::configure(&ds, &settings(), &Control::none()).unwrap();
+    let ds = configured_with_history();
+    let prep = prep_64m();
     let c = claim(&ds, "advisory");
     add_report(&ds, REPORTS, "urn:report:ok", None, &[c.0.as_str()]);
     add_report(&ds, REPORTS, "urn:report:secret", None, &[c.0.as_str()]);
@@ -1986,23 +1721,17 @@ fn undecided_write_guard_does_not_block_read_only_dependents() {
     assert_eq!(hist_rg.reports.len(), 2);
 
     // 3. Legacy write guard combined with a triple mask (and controlled read guard).
-    let secret_rules = || triples::TripleRules {
-        rules: vec![triples::Rule {
-            protection: Arc::new(triples::Protection {
-                name: "hide-secret".into(),
-                predicates: Some(vec!["urn:secret:tag".into()]),
-                classes: None,
-                subclasses: false,
-                graphs: Some(Graphs::Only(GraphRule::new([REPORTS], &[]))),
-                pattern: None,
-                prefixes: Default::default(),
-                hide_inferences: false,
-            }),
-            read: Graphs::none(),
-            write: Graphs::none(),
-        }],
-        caller: triples::Caller::default(),
-        limits: triples::Limits::default(),
+    let secret_rules = || TripleRules {
+        rules: vec![predicate_rule(
+            "hide-secret",
+            &["urn:secret:tag"],
+            Some(&[REPORTS]),
+            None,
+            Graphs::none(),
+            Graphs::none(),
+        )],
+        caller: Caller::default(),
+        limits: Limits::default(),
     };
     let with_mask_and_guard = Arc::new(GraphAccess::with_triples(
         Graphs::All.guarded_by(
@@ -2145,7 +1874,7 @@ fn unreadable_long_report_type_graph_and_many_admitted_graphs_without_edits() {
 /// the exact historical snapshot rather than head.
 #[test]
 fn historical_dependents_bind_guard_and_mask_to_selected_snapshot() {
-    use sparkles::access::{Decider, GuardDecision, triples};
+    use sparkles::access::GuardDecision;
 
     struct CommitAwareGuard {
         allow_commit: u64,
@@ -2171,12 +1900,8 @@ fn historical_dependents_bind_guard_and_mask_to_selected_snapshot() {
         }
     }
 
-    let ds = Dataset::memory();
-    let prep = sparkles::access::Preparation::new(Control::none(), 64 << 20).unwrap();
-    ds.store()
-        .activate_memory_configuration_history(&prep)
-        .unwrap();
-    evidence::configure(&ds, &settings(), &Control::none()).unwrap();
+    let ds = configured_with_history();
+    let prep = prep_64m();
     let c = claim(&ds, "advisory");
     let r = "urn:report:hist";
     add_report(&ds, REPORTS, r, Some("urn:comm:1"), &[c.0.as_str()]);
@@ -2195,31 +1920,17 @@ fn historical_dependents_bind_guard_and_mask_to_selected_snapshot() {
     assert_ne!(at_v1, at_head);
 
     let mask_later = |allow_commit: u64| {
-        Arc::new(GraphAccess::with_triples(
+        mask_predicates_in(
+            "hide-secret",
+            &["urn:secret:tag"],
+            Some(&[REPORTS]),
             Graphs::All.guarded_by(
                 "urn:x-sparkles:graphrag:*",
                 Decider(Arc::new(CommitAwareGuard { allow_commit })),
             ),
             Graphs::none(),
-            triples::TripleRules {
-                rules: vec![triples::Rule {
-                    protection: Arc::new(triples::Protection {
-                        name: "hide-secret".into(),
-                        predicates: Some(vec!["urn:secret:tag".into()]),
-                        classes: None,
-                        subclasses: false,
-                        graphs: Some(Graphs::Only(GraphRule::new([REPORTS], &[]))),
-                        pattern: None,
-                        prefixes: Default::default(),
-                        hide_inferences: false,
-                    }),
-                    read: Graphs::none(),
-                    write: Graphs::none(),
-                }],
-                caller: triples::Caller::default(),
-                limits: triples::Limits::default(),
-            },
-        ))
+            Limits::default(),
+        )
     };
 
     // Guard proves at v1 (and secret tag does not exist yet at v1): historical read sees `r`,
@@ -2278,14 +1989,8 @@ fn historical_dependents_bind_guard_and_mask_to_selected_snapshot() {
 /// triples in both readable proposal graphs and admitted report graphs.
 #[test]
 fn combined_graph_restriction_and_triple_mask_skip_oversized_unreadable_graph() {
-    use sparkles::access::{Decider, triples};
-
-    let ds = Dataset::memory();
-    let prep = sparkles::access::Preparation::new(Control::none(), 64 << 20).unwrap();
-    ds.store()
-        .activate_memory_configuration_history(&prep)
-        .unwrap();
-    evidence::configure(&ds, &settings(), &Control::none()).unwrap();
+    let ds = configured_with_history();
+    let prep = prep_64m();
 
     let c = claim(&ds, "advisory");
     let a_ok = assess_in(&ds, CLAIMS, "a-visible", &c.0, &[]);
@@ -2329,39 +2034,27 @@ fn combined_graph_restriction_and_triple_mask_skip_oversized_unreadable_graph() 
         .evidence_view(&sparkles::history::At::Commit(seq), &prep)
         .unwrap();
 
-    let combined_mask_rules = || triples::TripleRules {
+    let combined_mask_rules = || TripleRules {
         rules: vec![
-            triples::Rule {
-                protection: Arc::new(triples::Protection {
-                    name: "hide-analyses-conclusion".into(),
-                    predicates: Some(vec!["urn:x-sparkles:evidence:conclusion".into()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: None,
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::Only(GraphRule::new([CLAIMS], &[])),
-                write: Graphs::none(),
-            },
-            triples::Rule {
-                protection: Arc::new(triples::Protection {
-                    name: "hide-secret-tag".into(),
-                    predicates: Some(vec!["urn:secret:tag".into()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: None,
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            },
+            predicate_rule(
+                "hide-analyses-conclusion",
+                &["urn:x-sparkles:evidence:conclusion"],
+                None,
+                None,
+                Graphs::Only(GraphRule::new([CLAIMS], &[])),
+                Graphs::none(),
+            ),
+            predicate_rule(
+                "hide-secret-tag",
+                &["urn:secret:tag"],
+                None,
+                None,
+                Graphs::none(),
+                Graphs::none(),
+            ),
         ],
-        caller: triples::Caller::default(),
-        limits: triples::Limits::default(),
+        caller: Caller::default(),
+        limits: Limits::default(),
     };
 
     // 1. Exact graph allowlist + triple mask covering predicates present in
@@ -2438,23 +2131,16 @@ fn combined_graph_restriction_and_triple_mask_skip_oversized_unreadable_graph() 
     let report_class_masked = Arc::new(GraphAccess::with_triples(
         Graphs::Only(GraphRule::new([CLAIMS, ANALYSES], &[])),
         Graphs::none(),
-        triples::TripleRules {
-            rules: vec![triples::Rule {
-                protection: Arc::new(triples::Protection {
-                    name: "hide-reports".into(),
-                    predicates: None,
-                    classes: Some(vec![format!("{GR}Report")]),
-                    subclasses: false,
-                    graphs: None,
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: triples::Caller::default(),
-            limits: triples::Limits::default(),
+        TripleRules {
+            rules: vec![class_rule(
+                "hide-reports",
+                &[&format!("{GR}Report")],
+                None,
+                Graphs::none(),
+                Graphs::none(),
+            )],
+            caller: Caller::default(),
+            limits: Limits::default(),
         },
     ));
     for res in [
@@ -2494,14 +2180,8 @@ fn combined_graph_restriction_and_triple_mask_skip_oversized_unreadable_graph() 
 /// readable proposal graphs and admitted report graphs.
 #[test]
 fn combined_graph_restriction_and_pattern_mask_bound_denied_report_graphs() {
-    use sparkles::access::{Decider, triples};
-
-    let ds = Dataset::memory();
-    let prep = sparkles::access::Preparation::new(Control::none(), 64 << 20).unwrap();
-    ds.store()
-        .activate_memory_configuration_history(&prep)
-        .unwrap();
-    evidence::configure(&ds, &settings(), &Control::none()).unwrap();
+    let ds = configured_with_history();
+    let prep = prep_64m();
 
     let c = claim(&ds, "advisory");
     let a_ok = assess_in(&ds, CLAIMS, "a-visible", &c.0, &[]);
@@ -2561,23 +2241,17 @@ fn combined_graph_restriction_and_pattern_mask_bound_denied_report_graphs() {
     let skip_policy = Arc::new(GraphAccess::with_triples(
         Graphs::Only(GraphRule::new([CLAIMS, ANALYSES], &[])),
         Graphs::none(),
-        triples::TripleRules {
-            rules: vec![triples::Rule {
-                protection: Arc::new(triples::Protection {
-                    name: "denied-only-pattern".into(),
-                    predicates: Some(vec!["urn:only-denied:tag".into()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: None,
-                    pattern: Some("FILTER(false)".into()),
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: triples::Caller::default(),
-            limits: triples::Limits::default(),
+        TripleRules {
+            rules: vec![predicate_rule(
+                "denied-only-pattern",
+                &["urn:only-denied:tag"],
+                None,
+                Some("FILTER(false)".into()),
+                Graphs::none(),
+                Graphs::none(),
+            )],
+            caller: Caller::default(),
+            limits: Limits::default(),
         },
     ));
     for res in [
@@ -2613,46 +2287,33 @@ fn combined_graph_restriction_and_pattern_mask_bound_denied_report_graphs() {
     // 2. Active cross-graph pattern protections under both narrow exact allowlist and
     //    guarded wildcard policy: witness triples live in `<witness>` (outside the
     //    caller's allowlist) and are read through the unmasked default dataset + `GRAPH`.
-    let pattern_rules = || triples::TripleRules {
+    let pat = format!(
+        "?s <urn:visible-to> ?user . GRAPH <{witness}> {{ <{witness}> <urn:active> \"true\" }}"
+    );
+    let pattern_rules = || TripleRules {
         rules: vec![
-            triples::Rule {
-                protection: Arc::new(triples::Protection {
-                    name: "pattern-conclusion".into(),
-                    predicates: Some(vec!["urn:x-sparkles:evidence:conclusion".into()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: None,
-                    pattern: Some(format!(
-                        "?s <urn:visible-to> ?user . GRAPH <{witness}> {{ <{witness}> <urn:active> \"true\" }}"
-                    )),
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            },
-            triples::Rule {
-                protection: Arc::new(triples::Protection {
-                    name: "pattern-secret-tag".into(),
-                    predicates: Some(vec!["urn:secret:tag".into()]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: None,
-                    pattern: Some(format!(
-                        "?s <urn:visible-to> ?user . GRAPH <{witness}> {{ <{witness}> <urn:active> \"true\" }}"
-                    )),
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            },
+            predicate_rule(
+                "pattern-conclusion",
+                &["urn:x-sparkles:evidence:conclusion"],
+                None,
+                Some(pat.clone()),
+                Graphs::none(),
+                Graphs::none(),
+            ),
+            predicate_rule(
+                "pattern-secret-tag",
+                &["urn:secret:tag"],
+                None,
+                Some(pat.clone()),
+                Graphs::none(),
+                Graphs::none(),
+            ),
         ],
-        caller: triples::Caller {
+        caller: Caller {
             user: Some("alice".into()),
-            ..triples::Caller::default()
+            ..Caller::default()
         },
-        limits: triples::Limits::default(),
+        limits: Limits::default(),
     };
 
     let exact_pattern = Arc::new(GraphAccess::with_triples(

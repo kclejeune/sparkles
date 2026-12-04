@@ -4,61 +4,38 @@
 //! triples the output graph must hold and the supports that must be live, and compares
 //! the store with it after every step.
 
+use crate::common::evidence::{
+    CLAIMS, DECISIONS, EV, OUTPUT, SOURCES, SUPPORTS, Target, affected, all, claim_input,
+    configured_memory, count_class as count, decision, err_code as code, iri, key,
+    mask_predicates_in, metadata_revision, policy as make_policy, propose_all,
+    read_all_write_graphs, read_graphs_write_all, read_only_opt, record_of,
+    require_protection_nonce, review_at_head, rw_graphs_arc, sha, withdraw_one, withdrawal,
+};
 use oxrdf::{NamedNode, Term, Triple};
 use sparkles::Dataset;
-use sparkles::access::{GraphAccess, GraphRule, Graphs};
+use sparkles::access::triples::Limits;
+use sparkles::access::{GraphAccess, Graphs};
 use sparkles::evidence::{
     self, ClaimInput, ClaimKind, ConflictMode, DecisionInput, Disposition, EvidenceInput,
     EvidenceLinkInput, EvidenceRefInput, EvidenceRefTarget, EvidenceRelation, Polarity, Policy,
-    ProposeOptions, Proposed, RecordKey, RecordRef, RecordVersion, ReviewOptions, Reviewed,
-    Settings, Sha256Digest, SourceContent, SourceRevisionInput, WithdrawalInput,
+    ProposeOptions, Proposed, RecordRef, RecordVersion, ReviewOptions, Reviewed, Settings,
+    Sha256Digest, SourceRevisionInput, WithdrawalInput,
 };
 use sparkles::task::Control;
 use std::sync::Arc;
 
-const SOURCES: &str = "urn:ev:sources";
-const CLAIMS: &str = "urn:ev:claims";
 const OTHER: &str = "urn:ev:other";
-const DECISIONS: &str = "urn:ev:decisions";
-const SUPPORTS: &str = "urn:ev:supports";
-const OUTPUT: &str = "urn:ev:accepted";
-const EV: &str = "urn:x-sparkles:evidence:";
-
-fn iri(s: &str) -> NamedNode {
-    NamedNode::new(s).unwrap()
-}
-
-fn key(s: &str) -> RecordKey {
-    RecordKey::new(s).unwrap()
-}
-
-fn sha(text: &str) -> Sha256Digest {
-    Sha256Digest::of_bytes(text.as_bytes(), &Control::none()).unwrap()
-}
-
-fn all() -> Option<Arc<GraphAccess>> {
-    Some(Arc::new(GraphAccess::all()))
-}
-
-#[track_caller]
-fn code<T: std::fmt::Debug>(r: sparkles::Result<T>) -> String {
-    match r {
-        Err(e) => e.code().to_string(),
-        Ok(v) => panic!("succeeded: {v:?}"),
-    }
-}
 
 fn policy(mode: ConflictMode) -> Policy {
-    Policy {
-        version: 1,
-        admitted_kinds: vec![ClaimKind::Reported, ClaimKind::Observation],
-        required_scope: Vec::new(),
-        conflicts: mode,
-        boundary: vec![SOURCES.into(), CLAIMS.into(), OTHER.into()],
-        decisions: DECISIONS.into(),
-        supports: SUPPORTS.into(),
-        output: OUTPUT.into(),
-    }
+    make_policy(
+        1,
+        vec![ClaimKind::Reported, ClaimKind::Observation],
+        mode,
+        &[SOURCES, CLAIMS, OTHER],
+        DECISIONS,
+        SUPPORTS,
+        OUTPUT,
+    )
 }
 
 fn settings(mode: ConflictMode) -> Settings {
@@ -75,46 +52,27 @@ fn settings(mode: ConflictMode) -> Settings {
 }
 
 fn configured(mode: ConflictMode) -> Dataset {
-    let ds = Dataset::memory();
-    evidence::configure(&ds, &settings(mode), &Control::none()).unwrap();
-    ds
-}
-
-fn affected() -> Triple {
-    Triple::new(iri("urn:release"), iri("urn:affectedBy"), iri("urn:cve"))
+    configured_memory(&settings(mode))
 }
 
 fn revision(source_key: &str) -> SourceRevisionInput {
-    SourceRevisionInput {
-        version: RecordVersion::V1,
-        key: key("rev"),
-        source: iri(&format!("urn:source:{source_key}")),
-        source_key: key(source_key),
-        upstream_version: None,
-        content: SourceContent::MetadataOnly {
-            digest: sha(source_key),
-        },
-        metadata: Default::default(),
-        times: Default::default(),
-        lineage: Default::default(),
-        was_revision_of: None,
-    }
+    metadata_revision(
+        "rev",
+        &format!("urn:source:{source_key}"),
+        source_key,
+        source_key,
+    )
 }
 
 fn claim(occurrence: &str, polarity: Polarity, proposition: Triple) -> ClaimInput {
-    ClaimInput {
-        version: RecordVersion::V1,
-        key: key("claim"),
-        occurrence_key: key(occurrence),
-        revision: RecordRef::Local(key("rev")),
+    claim_input(
+        "claim",
+        occurrence,
+        "rev",
         proposition,
-        kind: ClaimKind::Reported,
         polarity,
-        attributed_author: iri("urn:publisher"),
-        scope: Default::default(),
-        confidence: Default::default(),
-        validity: None,
-    }
+        "urn:publisher",
+    )
 }
 
 /// One source and one claim of it, in the claims graph.
@@ -129,32 +87,16 @@ fn occurrence(source: &str, polarity: Polarity) -> EvidenceInput {
 fn propose(ds: &Dataset, input: &EvidenceInput) -> Proposed {
     let mut o = ProposeOptions::new(iri("urn:principal:importer"));
     o.proposal_graph = Some(iri(CLAIMS));
-    evidence::propose(None, ds, ds, input, &o, &mut |_, _| all(), &Control::none()).unwrap()
+    propose_all(ds, input, &o).unwrap()
 }
 
 /// The claim of a proposal, with its record digest.
-fn claim_of(p: &Proposed) -> (NamedNode, Sha256Digest) {
-    let r = p.records.iter().find(|r| r.key == "claim").unwrap();
-    (r.iri.clone(), r.digest)
+fn claim_of(p: &Proposed) -> Target {
+    record_of(p, "claim")
 }
 
 fn reviewer() -> ReviewOptions {
     ReviewOptions::new(iri("urn:principal:reviewer"))
-}
-
-fn decision(
-    k: &str,
-    target: &(NamedNode, Sha256Digest),
-    disposition: Disposition,
-    supersedes: Option<&NamedNode>,
-) -> DecisionInput {
-    DecisionInput {
-        key: k.into(),
-        target: target.0.clone(),
-        target_digest: target.1,
-        disposition,
-        supersedes: supersedes.cloned(),
-    }
 }
 
 fn review_as(
@@ -163,41 +105,15 @@ fn review_as(
     o: &ReviewOptions,
     access: Option<Arc<GraphAccess>>,
 ) -> sparkles::Result<Reviewed> {
-    let mut o = o.clone();
-    if o.if_head.is_none() {
-        o.if_head = Some(ds.store().head_commit().seq);
-    }
-    evidence::review(
-        None,
-        ds,
-        ds,
-        "main",
-        1,
-        decisions,
-        &o,
-        &mut |_, _| access.clone(),
-        &Control::none(),
-    )
+    review_at_head(ds, "main", 1, decisions, o, access)
 }
 
 fn review(ds: &Dataset, decisions: &[DecisionInput]) -> sparkles::Result<Reviewed> {
     review_as(ds, decisions, &reviewer(), all())
 }
 
-fn withdraw(ds: &Dataset, target: &(NamedNode, Sha256Digest)) -> evidence::Withdrawn {
-    evidence::withdraw(
-        ds,
-        ds,
-        &[WithdrawalInput {
-            key: "w".into(),
-            target: target.0.clone(),
-            target_digest: target.1,
-        }],
-        &reviewer(),
-        &mut |_, _| all(),
-        &Control::none(),
-    )
-    .unwrap()
+fn withdraw(ds: &Dataset, target: &Target) -> evidence::Withdrawn {
+    withdraw_one(ds, target, &reviewer()).unwrap()
 }
 
 /// The triples of the output graph, as N-Triples lines.
@@ -223,14 +139,6 @@ fn accepted(ds: &Dataset) -> Vec<String> {
 
 fn affected_line() -> Vec<String> {
     vec!["<urn:release> <urn:affectedBy> <urn:cve>".to_string()]
-}
-
-fn count(ds: &Dataset, class: &str, graph: &str) -> usize {
-    ds.select(&format!(
-        "SELECT ?x WHERE {{ GRAPH <{graph}> {{ ?x a <{EV}{class}> }} }}"
-    ))
-    .unwrap()
-    .len()
 }
 
 /// A1 and A5: two occurrences of one proposition each own one support. Reversing or
@@ -557,13 +465,7 @@ fn hidden_evidence_answers_as_an_unavailable_target() {
         &Control::none(),
     )
     .unwrap();
-    let limited = Some(Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, DECISIONS, SUPPORTS, OUTPUT],
-            &[],
-        )),
-        Graphs::All,
-    )));
+    let limited = read_graphs_write_all(&[SOURCES, CLAIMS, DECISIONS, SUPPORTS, OUTPUT]);
     let head = ds.store().head_commit().seq;
     let answer = |target: (NamedNode, Sha256Digest)| {
         let e = review_as(
@@ -628,11 +530,7 @@ fn a_changed_protection_makes_the_projection_unavailable() {
         code(evidence::withdraw(
             &ds,
             &ds,
-            &[WithdrawalInput {
-                key: "w".into(),
-                target: a.0.clone(),
-                target_digest: a.1,
-            }],
+            &[withdrawal("w", &a)],
             &reviewer(),
             &mut |_, _| all(),
             &Control::none(),
@@ -649,10 +547,7 @@ fn a_reviewer_without_grants_is_refused() {
     let ds = configured(ConflictMode::Refuse);
     let a = claim_of(&propose(&ds, &occurrence("advisory", Polarity::Positive)));
     let mut o = reviewer();
-    o.write = Some(Arc::new(GraphAccess::graphs(
-        Graphs::All,
-        Graphs::Only(GraphRule::new([DECISIONS, SUPPORTS], &[])),
-    )));
+    o.write = read_all_write_graphs(&[DECISIONS, SUPPORTS]);
     let e = review_as(
         &ds,
         &[decision("a", &a, Disposition::Accepted, None)],
@@ -661,10 +556,7 @@ fn a_reviewer_without_grants_is_refused() {
     )
     .unwrap_err();
     assert!(matches!(e, sparkles::Error::NotPermitted(_)), "{e:?}");
-    let no_read = Some(Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new([SOURCES, CLAIMS, DECISIONS, OUTPUT], &[])),
-        Graphs::All,
-    )));
+    let no_read = read_graphs_write_all(&[SOURCES, CLAIMS, DECISIONS, OUTPUT]);
     let e = review_as(
         &ds,
         &[decision("a", &a, Disposition::Accepted, None)],
@@ -842,33 +734,16 @@ fn written_records_conform_to_the_profile_shapes() {
 /// acceptance answer exactly as an unreadable target does.
 #[test]
 fn a_hidden_proposition_answers_as_an_unavailable_target() {
-    use sparkles::access::triples::{Caller, Limits, Protection, Rule, TripleRules};
     let ds = configured(ConflictMode::Refuse);
     let a = claim_of(&propose(&ds, &occurrence("advisory", Polarity::Positive)));
-    let masked = Some(Arc::new(GraphAccess::with_triples(
+    let masked = Some(mask_predicates_in(
+        "propositions",
+        &["http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"],
+        None,
         Graphs::All,
         Graphs::All,
-        TripleRules {
-            rules: vec![Rule {
-                protection: Arc::new(Protection {
-                    name: "propositions".into(),
-                    predicates: Some(vec![
-                        "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies".into(),
-                    ]),
-                    classes: None,
-                    subclasses: false,
-                    graphs: None,
-                    pattern: None,
-                    prefixes: Default::default(),
-                    hide_inferences: false,
-                }),
-                read: Graphs::none(),
-                write: Graphs::none(),
-            }],
-            caller: Caller::default(),
-            limits: Limits::default(),
-        },
-    )));
+        Limits::default(),
+    ));
     let answer = |target: (NamedNode, Sha256Digest)| {
         let e = review_as(
             &ds,
@@ -932,11 +807,7 @@ fn a_cleared_supports_graph_keeps_the_projection_unavailable() {
     let w = evidence::withdraw(
         &ds,
         &ds,
-        &[WithdrawalInput {
-            key: "w".into(),
-            target: a.0.clone(),
-            target_digest: a.1,
-        }],
+        &[withdrawal("w", &a)],
         &reviewer(),
         &mut |_, _| all(),
         &Control::none(),
@@ -1190,11 +1061,7 @@ fn reconciling_after_output_detach_rebuilds_from_vouched_supports() {
         code(evidence::withdraw(
             &ds,
             &ds,
-            &[WithdrawalInput {
-                key: "w".into(),
-                target: a.0.clone(),
-                target_digest: a.1,
-            }],
+            &[withdrawal("w", &a)],
             &reviewer(),
             &mut |_, _| all(),
             &Control::none(),
@@ -1260,13 +1127,7 @@ fn reconciling_after_output_detach_rebuilds_from_vouched_supports() {
         ds.store().snapshot(),
         &format!("ASK {{ GRAPH <{OUTPUT}> {{ <urn:release> <urn:affectedBy> <urn:cve1> }} }}"),
         &sparkles::sparql::QueryOptions {
-            graphs: Some(Arc::new(GraphAccess::graphs(
-                Graphs::Only(GraphRule::new(
-                    [SOURCES, CLAIMS, DECISIONS, SUPPORTS, OUTPUT],
-                    &[],
-                )),
-                Graphs::none(),
-            ))),
+            graphs: read_only_opt(&[SOURCES, CLAIMS, DECISIONS, SUPPORTS, OUTPUT]),
             ..Default::default()
         },
     )
@@ -1498,16 +1359,15 @@ fn reconciliation_refusals_branches_and_restart_durability() {
     s.projections.push(output2.into());
     s.policies.insert(
         "second".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into()],
-            decisions: DECISIONS.into(),
-            supports: SUPPORTS.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS],
+            DECISIONS,
+            SUPPORTS,
+            output2,
+        ),
     );
     s.identity.push("urn:ev:id".into());
     s.identity.push("urn:ev:maps".into());
@@ -1565,18 +1425,12 @@ fn reconciliation_refusals_branches_and_restart_durability() {
     stale.if_head = Some(0);
     assert_eq!(code(reconcile(&ds, "main", None, &stale)), "head-changed");
     let mut no_write = reviewer();
-    no_write.write = Some(Arc::new(GraphAccess::graphs(
-        Graphs::All,
-        Graphs::Only(GraphRule::new([SUPPORTS], &[])),
-    )));
+    no_write.write = read_all_write_graphs(&[SUPPORTS]);
     assert!(matches!(
         reconcile(&ds, "main", None, &no_write),
         Err(sparkles::Error::NotPermitted(_))
     ));
-    let no_read = Some(Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new([SUPPORTS, OUTPUT], &[])),
-        Graphs::All,
-    )));
+    let no_read = read_graphs_write_all(&[SUPPORTS, OUTPUT]);
     assert!(matches!(
         evidence::reconcile_projection(
             &ds,
@@ -1590,31 +1444,14 @@ fn reconciliation_refusals_branches_and_restart_durability() {
         Err(sparkles::Error::NotPermitted(_))
     ));
     {
-        use sparkles::access::triples::{Caller, Limits, Protection, Rule, TripleRules};
-        let masked = Some(Arc::new(GraphAccess::with_triples(
+        let masked = Some(mask_predicates_in(
+            "propositions",
+            &["http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"],
+            None,
             Graphs::All,
             Graphs::All,
-            TripleRules {
-                rules: vec![Rule {
-                    protection: Arc::new(Protection {
-                        name: "propositions".into(),
-                        predicates: Some(vec![
-                            "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies".into(),
-                        ]),
-                        classes: None,
-                        subclasses: false,
-                        graphs: None,
-                        pattern: None,
-                        prefixes: Default::default(),
-                        hide_inferences: false,
-                    }),
-                    read: Graphs::none(),
-                    write: Graphs::none(),
-                }],
-                caller: Caller::default(),
-                limits: Limits::default(),
-            },
-        )));
+            Limits::default(),
+        ));
         assert!(matches!(
             evidence::reconcile_projection(
                 &ds,
@@ -1824,16 +1661,15 @@ fn same_version_output_swap_between_policies_is_refused() {
     s.projections.push(output2.into());
     s.policies.insert(
         "second".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into()],
-            decisions: DECISIONS.into(),
-            supports: SUPPORTS.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS],
+            DECISIONS,
+            SUPPORTS,
+            output2,
+        ),
     );
     evidence::configure(&ds, &s, &Control::none()).unwrap();
 
@@ -1897,16 +1733,15 @@ fn same_version_output_swap_between_policies_is_refused() {
     s_sep.projections.push(output2.into());
     s_sep.policies.insert(
         "second".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into()],
-            decisions: decisions2.into(),
-            supports: SUPPORTS.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS],
+            decisions2,
+            SUPPORTS,
+            output2,
+        ),
     );
     evidence::configure(&ds2, &s_sep, &Control::none()).unwrap();
 
@@ -1972,16 +1807,15 @@ fn same_version_output_swap_between_policies_is_refused() {
     s_sup.projections.push(output2.into());
     s_sup.policies.insert(
         "second".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into()],
-            decisions: DECISIONS.into(),
-            supports: supports2.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS],
+            DECISIONS,
+            supports2,
+            output2,
+        ),
     );
     evidence::configure(&ds3, &s_sup, &Control::none()).unwrap();
 
@@ -2247,13 +2081,10 @@ fn keyed_replay_refuses_metadata_from_unreadable_former_supports_graph() {
 
     // Narrow grants: caller can read/write the new policy graphs + all configured
     // proposal graphs, NOT the former supports graph SUPPORTS.
-    let narrowed = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, OTHER, DECISIONS, supports2, output2],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new([supports2, output2], &[])),
-    ));
+    let narrowed = rw_graphs_arc(
+        &[SOURCES, CLAIMS, OTHER, DECISIONS, supports2, output2],
+        &[supports2, output2],
+    );
     let mut narrow_opts = opts.clone();
     narrow_opts.write = Some(narrowed.clone());
 
@@ -2290,15 +2121,12 @@ fn keyed_replay_refuses_metadata_from_unreadable_former_supports_graph() {
 
     // With read access to the former supports graph retained, replay succeeds and returns
     // the original v1 receipt.
-    let full = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [
-                SOURCES, CLAIMS, OTHER, DECISIONS, SUPPORTS, supports2, output2,
-            ],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new([supports2, output2], &[])),
-    ));
+    let full = rw_graphs_arc(
+        &[
+            SOURCES, CLAIMS, OTHER, DECISIONS, SUPPORTS, supports2, output2,
+        ],
+        &[supports2, output2],
+    );
     let mut full_opts = opts.clone();
     full_opts.write = Some(full.clone());
     let replayed = evidence::reconcile_projection(
@@ -2480,11 +2308,7 @@ fn withdrawing_remaining_claim_after_proposal_rotation_and_reconcile_removes_tri
     evidence::withdraw(
         &ds,
         &ds,
-        &[WithdrawalInput {
-            key: "w1".into(),
-            target: c1.0.clone(),
-            target_digest: c1.1,
-        }],
+        &[withdrawal("w1", &c1)],
         &reviewer(),
         &mut |_, _| all(),
         &Control::none(),
@@ -2509,11 +2333,7 @@ fn withdrawing_remaining_claim_after_proposal_rotation_and_reconcile_removes_tri
     let w2 = evidence::withdraw(
         &ds,
         &ds,
-        &[WithdrawalInput {
-            key: "w2".into(),
-            target: c2.0.clone(),
-            target_digest: c2.1,
-        }],
+        &[withdrawal("w2", &c2)],
         &reviewer(),
         &mut |_, _| all(),
         &Control::none(),
@@ -2624,8 +2444,6 @@ fn reconciling_handles_duplicate_live_supports_and_cancellation() {
 /// without deleting the policy's accepted triples or advancing the branch head.
 #[test]
 fn same_version_supports_role_change_retaining_protection_is_refused() {
-    use sparkles::managed::OwnerKind;
-
     let ds = configured(ConflictMode::Refuse);
     let a = claim_of(&propose(
         &ds,
@@ -2641,18 +2459,7 @@ fn same_version_supports_role_change_retaining_protection_is_refused() {
         vec!["<urn:release> <urn:affectedBy> <urn:cve1>".to_string()]
     );
 
-    let nonce_before = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(SUPPORTS)
-        .copied()
-        .expect("SUPPORTS protected");
+    let nonce_before = require_protection_nonce(&ds, SUPPORTS);
 
     // Move `main.supports` from SUPPORTS to a fresh empty graph `supports2` at version 1,
     // removing SUPPORTS from `settings.supports` while keeping SUPPORTS as an extra
@@ -2664,18 +2471,7 @@ fn same_version_supports_role_change_retaining_protection_is_refused() {
     moved.policies.get_mut("main").unwrap().supports = supports2.into();
     evidence::configure(&ds, &moved, &Control::none()).unwrap();
 
-    let nonce_after = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(SUPPORTS)
-        .copied()
-        .expect("SUPPORTS still protected");
+    let nonce_after = require_protection_nonce(&ds, SUPPORTS);
     assert_eq!(
         nonce_after, nonce_before,
         "role change within managed graphs must preserve SUPPORTS protection nonce"
@@ -2710,16 +2506,15 @@ fn same_version_supports_role_change_retaining_protection_is_refused() {
     s2.projections.push(output2.into());
     s2.policies.insert(
         "second".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into()],
-            decisions: DECISIONS.into(),
-            supports: supports2.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS],
+            DECISIONS,
+            supports2,
+            output2,
+        ),
     );
     evidence::configure(&ds2, &s2, &Control::none()).unwrap();
     let c = claim_of(&propose(
@@ -2740,18 +2535,7 @@ fn same_version_supports_role_change_retaining_protection_is_refused() {
         &Control::none(),
     )
     .unwrap();
-    let s2_nonce_before = ds2
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(supports2)
-        .copied()
-        .expect("supports2 protected");
+    let s2_nonce_before = require_protection_nonce(&ds2, supports2);
 
     let mut takeover = s2.clone();
     takeover.decisions.push(supports2.into());
@@ -2760,18 +2544,7 @@ fn same_version_supports_role_change_retaining_protection_is_refused() {
     takeover.policies.get_mut("second").unwrap().supports = supports3.into();
     takeover.policies.get_mut("second").unwrap().output = OUTPUT.into();
     evidence::configure(&ds2, &takeover, &Control::none()).unwrap();
-    let s2_nonce_after = ds2
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(supports2)
-        .copied()
-        .expect("supports2 still protected");
+    let s2_nonce_after = require_protection_nonce(&ds2, supports2);
     assert_eq!(s2_nonce_after, s2_nonce_before);
 
     let head2 = ds2.store().head_commit().seq;
@@ -2804,16 +2577,15 @@ fn ordinary_review_ignores_unrelated_unreadable_supports_graph() {
     s.projections.push(output2.into());
     s.policies.insert(
         "other".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), OTHER.into()],
-            decisions: decisions2.into(),
-            supports: supports2.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, OTHER],
+            decisions2,
+            supports2,
+            output2,
+        ),
     );
     evidence::configure(&ds, &s, &Control::none()).unwrap();
 
@@ -2827,13 +2599,10 @@ fn ordinary_review_ignores_unrelated_unreadable_supports_graph() {
     ));
 
     // Caller may read/write ONLY `main`'s graphs, not `other`'s `supports2`/`output2`.
-    let main_only = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, DECISIONS, SUPPORTS, OUTPUT],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new([DECISIONS, SUPPORTS, OUTPUT], &[])),
-    ));
+    let main_only = rw_graphs_arc(
+        &[SOURCES, CLAIMS, DECISIONS, SUPPORTS, OUTPUT],
+        &[DECISIONS, SUPPORTS, OUTPUT],
+    );
 
     let review_restricted = |ds: &Dataset, key_name: &str, target: &(NamedNode, Sha256Digest)| {
         let mut opts = reviewer();
@@ -2906,16 +2675,15 @@ fn ordinary_review_ignores_unrelated_unreadable_supports_graph() {
     s_conflict.projections.push(output2.into());
     s_conflict.policies.insert(
         "other".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into()],
-            decisions: decisions2.into(),
-            supports: supports2.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS],
+            decisions2,
+            supports2,
+            output2,
+        ),
     );
     evidence::configure(&ds2, &s_conflict, &Control::none()).unwrap();
     let c1 = claim_of(&propose(
@@ -2948,13 +2716,10 @@ fn ordinary_review_ignores_unrelated_unreadable_supports_graph() {
     evidence::configure(&ds2, &swapped, &Control::none()).unwrap();
 
     // Caller has access ONLY to `main`'s new graphs (`output2`, NOT `supports2`).
-    let main_new_only = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, DECISIONS, SUPPORTS, output2],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new([DECISIONS, SUPPORTS, output2], &[])),
-    ));
+    let main_new_only = rw_graphs_arc(
+        &[SOURCES, CLAIMS, DECISIONS, SUPPORTS, output2],
+        &[DECISIONS, SUPPORTS, output2],
+    );
     let mut opts = reviewer();
     opts.if_head = Some(ds2.store().head_commit().seq);
     opts.write = Some(main_new_only.clone());
@@ -2982,8 +2747,6 @@ fn ordinary_review_ignores_unrelated_unreadable_supports_graph() {
 /// drift guard. Detaching A explicitly rotates its nonce and then allows reconciliation.
 #[test]
 fn former_supports_graph_as_dedicated_output_protects_history_and_drift() {
-    use sparkles::managed::OwnerKind;
-
     let ds = configured(ConflictMode::Refuse);
     let a = claim_of(&propose(
         &ds,
@@ -2999,18 +2762,7 @@ fn former_supports_graph_as_dedicated_output_protects_history_and_drift() {
         vec!["<urn:release> <urn:affectedBy> <urn:cve1>".to_string()]
     );
 
-    let nonce_before = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(SUPPORTS)
-        .copied()
-        .expect("SUPPORTS protected");
+    let nonce_before = require_protection_nonce(&ds, SUPPORTS);
 
     // Move `main.supports` to empty `supports2` at version 1 while removing SUPPORTS from
     // `settings.supports` and assigning SUPPORTS as the dedicated output of a new policy.
@@ -3024,31 +2776,19 @@ fn former_supports_graph_as_dedicated_output_protects_history_and_drift() {
     moved.policies.get_mut("main").unwrap().supports = supports2.into();
     moved.policies.insert(
         "other".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into()],
-            decisions: decisions2.into(),
-            supports: supports3.into(),
-            output: SUPPORTS.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS],
+            decisions2,
+            supports3,
+            SUPPORTS,
+        ),
     );
     evidence::configure(&ds, &moved, &Control::none()).unwrap();
 
-    let nonce_after = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(SUPPORTS)
-        .copied()
-        .expect("SUPPORTS still protected");
+    let nonce_after = require_protection_nonce(&ds, SUPPORTS);
     assert_eq!(nonce_after, nonce_before);
 
     let head = ds.store().head_commit().seq;
@@ -3123,16 +2863,15 @@ fn ordinary_review_skips_unrelated_unreadable_policy_rows() {
     s.projections.push(output2.into());
     s.policies.insert(
         "other".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), OTHER.into()],
-            decisions: decisions2.into(),
-            supports: supports2.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, OTHER],
+            decisions2,
+            supports2,
+            output2,
+        ),
     );
     evidence::configure(&ds, &s, &Control::none()).unwrap();
 
@@ -3145,13 +2884,10 @@ fn ordinary_review_skips_unrelated_unreadable_policy_rows() {
         &occurrence_with("s2", "urn:cve2", Polarity::Positive),
     ));
 
-    let main_only = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, DECISIONS, SUPPORTS, OUTPUT],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new([DECISIONS, SUPPORTS, OUTPUT], &[])),
-    ));
+    let main_only = rw_graphs_arc(
+        &[SOURCES, CLAIMS, DECISIONS, SUPPORTS, OUTPUT],
+        &[DECISIONS, SUPPORTS, OUTPUT],
+    );
 
     let mut opts = reviewer();
     opts.if_head = Some(ds.store().head_commit().seq);
@@ -3470,18 +3206,7 @@ fn check_keyed_replay_in_former_supports(reuse_projection: bool, legacy: Option<
             .unwrap()
     );
 
-    let nonce_before = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(SUPPORTS)
-        .copied()
-        .expect("SUPPORTS protected");
+    let nonce_before = require_protection_nonce(&ds, SUPPORTS);
 
     // Raise `main` to v2 with fresh `supports2` / `output2` while reassigning `SUPPORTS`
     // from `settings.supports` to `settings.projections` as `other`'s dedicated output.
@@ -3497,31 +3222,19 @@ fn check_keyed_replay_in_former_supports(reuse_projection: bool, legacy: Option<
     }
     s2.policies.insert(
         "other".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into()],
-            decisions: decisions2.into(),
-            supports: supports3.into(),
-            output: SUPPORTS.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS],
+            decisions2,
+            supports3,
+            SUPPORTS,
+        ),
     );
     evidence::configure(&ds, &s2, &Control::none()).unwrap();
 
-    let nonce_after = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(SUPPORTS)
-        .copied()
-        .expect("SUPPORTS still protected");
+    let nonce_after = require_protection_nonce(&ds, SUPPORTS);
     assert_eq!(nonce_after, nonce_before);
 
     let ds = if let Some(case) = legacy {
@@ -3811,13 +3524,10 @@ fn check_keyed_replay_in_former_supports(reuse_projection: bool, legacy: Option<
 
     // Narrow grants omitting SUPPORTS: payload conflict still returns idempotency-conflict,
     // and matching replay refuses with NotPermitted without advancing the head.
-    let narrowed = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, OTHER, DECISIONS, supports2, output2],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new([supports2, output2], &[])),
-    ));
+    let narrowed = rw_graphs_arc(
+        &[SOURCES, CLAIMS, OTHER, DECISIONS, supports2, output2],
+        &[supports2, output2],
+    );
     let mut narrow_opts = opts.clone();
     narrow_opts.write = Some(narrowed.clone());
     assert_eq!(
@@ -3850,15 +3560,12 @@ fn check_keyed_replay_in_former_supports(reuse_projection: bool, legacy: Option<
 
     // Full grants including SUPPORTS: replay discovers the original operation and linked
     // projection in SUPPORTS, returns the v1 receipt, and leaves the head unchanged.
-    let full = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [
-                SOURCES, CLAIMS, OTHER, DECISIONS, SUPPORTS, supports2, output2,
-            ],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new([supports2, output2], &[])),
-    ));
+    let full = rw_graphs_arc(
+        &[
+            SOURCES, CLAIMS, OTHER, DECISIONS, SUPPORTS, supports2, output2,
+        ],
+        &[supports2, output2],
+    );
     let mut full_opts = opts.clone();
     full_opts.write = Some(full.clone());
     let replayed = evidence::reconcile_projection(
@@ -3891,7 +3598,6 @@ fn check_keyed_replay_in_former_supports(reuse_projection: bool, legacy: Option<
 #[test]
 fn projected_operation_assertions_do_not_block_output_or_keyed_replay() {
     use oxrdf::Literal;
-    use sparkles::managed::OwnerKind;
 
     const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
     const PROV: &str = "http://www.w3.org/ns/prov#";
@@ -3908,16 +3614,15 @@ fn projected_operation_assertions_do_not_block_output_or_keyed_replay() {
     s.projections.push(output2.into());
     s.policies.insert(
         "other".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported, ClaimKind::Observation],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into(), OTHER.into()],
-            decisions: decisions2.into(),
-            supports: supports2.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported, ClaimKind::Observation],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS, OTHER],
+            decisions2,
+            supports2,
+            output2,
+        ),
     );
     evidence::configure(&ds, &s, &Control::none()).unwrap();
 
@@ -3928,30 +3633,8 @@ fn projected_operation_assertions_do_not_block_output_or_keyed_replay() {
     ));
     review(&ds, &[decision("init", &init, Disposition::Accepted, None)]).unwrap();
 
-    let out_nonce = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(OUTPUT)
-        .copied()
-        .expect("OUTPUT protected");
-    let out2_nonce = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(output2)
-        .copied()
-        .expect("output2 protected");
+    let out_nonce = require_protection_nonce(&ds, OUTPUT);
+    let out2_nonce = require_protection_nonce(&ds, output2);
 
     let propose_triple = |src: &str, t: Triple| {
         let input = EvidenceInput {
@@ -4071,18 +3754,7 @@ fn projected_operation_assertions_do_not_block_output_or_keyed_replay() {
     // unchanged; reconciliation must still succeed and clear the projected assertions.
     evidence::detach(&ds, DECISIONS).unwrap();
     evidence::configure(&ds, &s, &Control::none()).unwrap();
-    let out_nonce_after = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(OUTPUT)
-        .copied()
-        .expect("OUTPUT still protected");
+    let out_nonce_after = require_protection_nonce(&ds, OUTPUT);
     assert_eq!(out_nonce_after, out_nonce);
 
     let cleared = reconcile(&ds, "main", Some(1), &reviewer()).unwrap();
@@ -4134,13 +3806,10 @@ fn projected_operation_assertions_do_not_block_output_or_keyed_replay() {
     // Replay on `main` under narrow grants omitting `output2` and `supports2`: must NOT
     // treat the ordinary projected `rdf:type ev:Operation` in `output2` as an
     // unauthenticated copy (`immutable-record-conflict`) or require read access to `output2`.
-    let main_only = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, OTHER, DECISIONS, SUPPORTS, OUTPUT],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new([SUPPORTS, OUTPUT], &[])),
-    ));
+    let main_only = rw_graphs_arc(
+        &[SOURCES, CLAIMS, OTHER, DECISIONS, SUPPORTS, OUTPUT],
+        &[SUPPORTS, OUTPUT],
+    );
     let mut narrow_replay = keyed_opts.clone();
     narrow_replay.write = Some(main_only.clone());
     let head_before = ds.store().head_commit().seq;
@@ -4261,18 +3930,7 @@ fn projected_operation_assertions_do_not_block_output_or_keyed_replay() {
     // `409 idempotency-conflict` or `403 NotPermitted`.
     evidence::detach(&ds, supports2).unwrap();
     evidence::configure(&ds, &s, &Control::none()).unwrap();
-    let out2_nonce_after_retain = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(output2)
-        .copied()
-        .expect("output2 still protected");
+    let out2_nonce_after_retain = require_protection_nonce(&ds, output2);
     assert_eq!(out2_nonce_after_retain, out2_nonce);
     let head_after_s2_retain = ds.store().head_commit().seq;
     let replayed3 = evidence::reconcile_projection(
@@ -4354,18 +4012,7 @@ fn projected_operation_lookalike_empties_after_supports_rotation() {
     );
     evidence::detach(&ds, SUPPORTS).unwrap();
     evidence::configure(&ds, &s, &Control::none()).unwrap();
-    let out_nonce_1 = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(OUTPUT)
-        .copied()
-        .expect("OUTPUT still protected");
+    let out_nonce_1 = require_protection_nonce(&ds, OUTPUT);
     assert_eq!(out_nonce_1, out_nonce);
 
     let rec_retain = reconcile(&ds, "main", Some(1), &reviewer()).unwrap();
@@ -4392,18 +4039,7 @@ fn projected_operation_lookalike_empties_after_supports_rotation() {
     ))
     .unwrap();
     evidence::configure(&ds, &s, &Control::none()).unwrap();
-    let out_nonce_2 = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .unwrap()
-        .owners
-        .get(&OwnerKind::Evidence)
-        .unwrap()
-        .protections
-        .get(OUTPUT)
-        .copied()
-        .expect("OUTPUT still protected");
+    let out_nonce_2 = require_protection_nonce(&ds, OUTPUT);
     assert_eq!(out_nonce_2, out_nonce);
 
     let rec_clear = reconcile(&ds, "main", Some(1), &reviewer()).unwrap();
@@ -4478,16 +4114,15 @@ fn ordinary_review_skips_unrelated_authentic_projections_and_nonce_noise() {
     s.projections.push(output2.into());
     s.policies.insert(
         "other".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), OTHER.into()],
-            decisions: decisions2.into(),
-            supports: supports2.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, OTHER],
+            decisions2,
+            supports2,
+            output2,
+        ),
     );
     evidence::configure(&ds, &s, &Control::none()).unwrap();
 
@@ -4500,13 +4135,10 @@ fn ordinary_review_skips_unrelated_authentic_projections_and_nonce_noise() {
         &occurrence_with("s2", "urn:cve2", Polarity::Positive),
     ));
 
-    let main_only = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, DECISIONS, SUPPORTS, OUTPUT],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new([DECISIONS, SUPPORTS, OUTPUT], &[])),
-    ));
+    let main_only = rw_graphs_arc(
+        &[SOURCES, CLAIMS, DECISIONS, SUPPORTS, OUTPUT],
+        &[DECISIONS, SUPPORTS, OUTPUT],
+    );
 
     let mut opts = reviewer();
     opts.if_head = Some(ds.store().head_commit().seq);
@@ -5398,8 +5030,7 @@ fn check_legacy_output_edge(receipt: bool) {
     let mut s = settings(ConflictMode::Refuse);
     let ds = Dataset::open(&root).unwrap();
     evidence::configure(&ds, &s, &Control::none()).unwrap();
-    let nonce = ds.store().managed_graphs().unwrap().unwrap().owners[&OwnerKind::Evidence]
-        .protections[OUTPUT];
+    let nonce = require_protection_nonce(&ds, OUTPUT);
     let op = iri("urn:example:activity");
     project_lookalike(&ds, "main", "edge", op.clone(), nonce, None);
     let other = iri("urn:example:unrelated");
@@ -5549,16 +5180,15 @@ fn check_legacy_output_replay(mixed_history: Option<LegacyRecord>) {
     s.projections.push(output2.into());
     s.policies.insert(
         "other".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported, ClaimKind::Observation],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into(), OTHER.into()],
-            decisions: decisions2.into(),
-            supports: supports2.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported, ClaimKind::Observation],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS, OTHER],
+            decisions2,
+            supports2,
+            output2,
+        ),
     );
 
     if matches!(mixed_history, Some(LegacyRecord::Projection)) {
@@ -5710,13 +5340,10 @@ fn check_legacy_output_replay(mixed_history: Option<LegacyRecord>) {
     } else {
         ds
     };
-    let main_only = Arc::new(GraphAccess::graphs(
-        Graphs::Only(GraphRule::new(
-            [SOURCES, CLAIMS, OTHER, DECISIONS, SUPPORTS, OUTPUT],
-            &[],
-        )),
-        Graphs::Only(GraphRule::new([SUPPORTS, OUTPUT], &[])),
-    ));
+    let main_only = rw_graphs_arc(
+        &[SOURCES, CLAIMS, OTHER, DECISIONS, SUPPORTS, OUTPUT],
+        &[SUPPORTS, OUTPUT],
+    );
     let mut narrow_replay = keyed_opts.clone();
     narrow_replay.write = Some(main_only.clone());
     let head_before_replay = ds.store().head_commit().seq;
@@ -5993,16 +5620,15 @@ fn legacy_format2_matching_policy_output_preserves_nonce_across_configure() {
     edited.projections.push(output2.into());
     edited.policies.insert(
         "secondary".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into()],
-            decisions: decisions2.into(),
-            supports: supports2.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS],
+            decisions2,
+            supports2,
+            output2,
+        ),
     );
     evidence::configure(&ds, &edited, &Control::none()).unwrap();
     let entry_after_edit = ds
@@ -6080,16 +5706,15 @@ fn legacy_format2_review_output_preserves_rival_drift_on_takeover_and_detach() {
     s.projections.push(output2.into());
     s.policies.insert(
         "second".into(),
-        Policy {
-            version: 1,
-            admitted_kinds: vec![ClaimKind::Reported],
-            required_scope: Vec::new(),
-            conflicts: ConflictMode::Refuse,
-            boundary: vec![SOURCES.into(), CLAIMS.into()],
-            decisions: DECISIONS.into(),
-            supports: supports2.into(),
-            output: output2.into(),
-        },
+        make_policy(
+            1,
+            vec![ClaimKind::Reported],
+            ConflictMode::Refuse,
+            &[SOURCES, CLAIMS],
+            DECISIONS,
+            supports2,
+            output2,
+        ),
     );
 
     let legacy_out2_nonce = uuid::Uuid::new_v4();
@@ -6265,8 +5890,7 @@ fn legacy_format2_pre_upgrade_supports_reset_reconciles_cleanly() {
         let s = settings(ConflictMode::Refuse);
         let ds = Dataset::open(&root).unwrap();
         evidence::configure(&ds, &s, &Control::none()).unwrap();
-        let nonce = ds.store().managed_graphs().unwrap().unwrap().owners[&OwnerKind::Evidence]
-            .protections[OUTPUT];
+        let nonce = require_protection_nonce(&ds, OUTPUT);
         let op = evidence::operation_iri(uuid::Uuid::new_v4());
         project_lookalike(&ds, "main", "pre-reset", op, nonce, None);
         assert_eq!(accepted(&ds).len(), 9);
@@ -6327,8 +5951,7 @@ fn check_legacy_dual_origin(case: DualOrigin) {
     let s = settings(ConflictMode::Refuse);
     let ds = Dataset::open(&root).unwrap();
     evidence::configure(&ds, &s, &Control::none()).unwrap();
-    let nonce = ds.store().managed_graphs().unwrap().unwrap().owners[&OwnerKind::Evidence]
-        .protections[OUTPUT];
+    let nonce = require_protection_nonce(&ds, OUTPUT);
     let principal = iri("urn:principal:importer");
     let key = "dual-origin";
     let op = evidence::operation_iri(evidence::operation_id(ds.dataset_id(), &principal, key));

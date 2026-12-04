@@ -3,8 +3,11 @@
 //! current names before a read, and records resolve only as authenticated profile
 //! records of the protected evidence graphs.
 
-use oxrdf::{NamedNode, Triple};
-use sparkles::access::GraphAccess;
+use crate::common::evidence::{
+    CLAIMS, EV, SOURCES, all, configured_memory, err_code as code, err_message as message, iri,
+    protection_nonce, read_only,
+};
+use oxrdf::Triple;
 use sparkles::evidence::resolve::{
     GraphIdentity, RecordKind, RecordRequest, Reference, Resolution, StoredFactRef, Verified,
 };
@@ -15,34 +18,6 @@ use sparkles::{Catalog, Dataset};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
-
-const SOURCES: &str = "urn:ev:sources";
-const CLAIMS: &str = "urn:ev:claims";
-const EV: &str = "urn:x-sparkles:evidence:";
-
-fn iri(s: &str) -> NamedNode {
-    NamedNode::new(s).unwrap()
-}
-
-fn all() -> Option<Arc<GraphAccess>> {
-    Some(Arc::new(GraphAccess::all()))
-}
-
-#[track_caller]
-fn code<T: std::fmt::Debug>(r: sparkles::Result<T>) -> String {
-    match r {
-        Err(e) => e.code().to_string(),
-        Ok(v) => panic!("verified: {v:?}"),
-    }
-}
-
-#[track_caller]
-fn message<T: std::fmt::Debug>(r: sparkles::Result<T>) -> String {
-    match r {
-        Err(e) => e.to_string(),
-        Ok(v) => panic!("verified: {v:?}"),
-    }
-}
 
 fn ab() -> Triple {
     Triple::new(iri("urn:a"), iri("urn:p"), iri("urn:b"))
@@ -154,15 +129,12 @@ fn stored_facts_resolve_by_dataset_and_branch_identity_across_renames() {
 }
 
 fn configured() -> Dataset {
-    let ds = Dataset::memory();
-    let settings = Settings {
+    configured_memory(&Settings {
         enabled: true,
         source_records: vec![SOURCES.into()],
         proposals: vec![CLAIMS.into()],
         ..Settings::default()
-    };
-    evidence::configure(&ds, &settings, &Control::none()).unwrap();
-    ds
+    })
 }
 
 /// Publish `trig` through the evidence owner's typed writer. `{receipt}` in the text is
@@ -207,13 +179,7 @@ fn marked(ds: &Dataset, quad: oxrdf::Quad) -> Vec<oxrdf::Quad> {
     let oxrdf::GraphName::NamedNode(g) = &quad.graph_name else {
         return out;
     };
-    let Some(nonce) = ds
-        .store()
-        .managed_graphs()
-        .unwrap()
-        .and_then(|r| r.owners.get(&OwnerKind::Evidence).cloned())
-        .and_then(|e| e.protections.get(g.as_str()).copied())
-    else {
+    let Some(nonce) = protection_nonce(ds, g.as_str()) else {
         return out;
     };
     let p = quad.predicate.as_str();
@@ -295,10 +261,7 @@ fn records_resolve_only_as_authenticated_profile_records() {
         "immutable-record-conflict"
     );
     // a caller that cannot read the graph gets the answer of a missing record
-    let claims_only = Arc::new(GraphAccess::graphs(
-        sparkles::access::Graphs::Only(sparkles::access::GraphRule::new([CLAIMS], &[])),
-        sparkles::access::Graphs::none(),
-    ));
+    let claims_only = read_only(&[CLAIMS]);
     let hidden = message(Resolution::new(Control::none()).unwrap().record(
         "r",
         &ds,
