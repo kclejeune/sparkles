@@ -7,9 +7,12 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "text")]
+pub mod bm25f;
+#[cfg(feature = "text")]
 pub mod cjk;
 #[cfg(feature = "cjk-dict")]
 pub mod dict;
+pub mod entity;
 #[cfg(feature = "text")]
 pub mod filters;
 #[cfg(feature = "text")]
@@ -38,6 +41,13 @@ pub mod standard;
 #[cfg(feature = "text")]
 #[rustfmt::skip]
 mod standard_tables;
+
+#[cfg(feature = "text")]
+pub use entity::EntityIndex;
+pub use entity::{
+    Bm25fParams, EntityConfig, EntityDocument, EntityError, EntityFieldConfig, EntityHit, EntityId,
+    EntityMemoryBudget, EntitySearchOptions, FieldStats, GraphFilter,
+};
 
 /// Errors returned while compiling, installing, or loading CJK text dictionaries.
 #[derive(Debug, thiserror::Error)]
@@ -477,6 +487,20 @@ impl HighlightOpts {
     }
 }
 
+/// The standard Sparkles full-text analyzer: `SimpleTokenizer`, token length cap
+/// [`MAX_TOKEN`], lowercasing, and ASCII folding (`café` → `cafe`).
+#[cfg(feature = "text")]
+pub fn standard_analyzer() -> tantivy::tokenizer::TextAnalyzer {
+    use tantivy::tokenizer::{
+        AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer,
+    };
+    TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(RemoveLongFilter::limit(MAX_TOKEN))
+        .filter(LowerCaser)
+        .filter(AsciiFoldingFilter)
+        .build()
+}
+
 #[cfg(feature = "text")]
 pub fn language_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
     use tantivy::tokenizer::{
@@ -733,20 +757,13 @@ fn lucene_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
 /// stemmed.
 #[cfg(feature = "text")]
 pub fn normalizer(analyzer: Option<Analyzer>) -> tantivy::tokenizer::TextAnalyzer {
-    let zh_smartcn = if analyzer == Some(Analyzer::ZhDict) {
-        #[cfg(feature = "cjk-dict")]
-        {
-            dict::load("zh-dict")
-                .ok()
-                .is_some_and(|d| d.layout() == dict::Layout::SmartCn)
-        }
-        #[cfg(not(feature = "cjk-dict"))]
-        {
-            false
-        }
-    } else {
-        false
-    };
+    #[cfg(feature = "cjk-dict")]
+    let zh_smartcn = analyzer == Some(Analyzer::ZhDict)
+        && dict::load("zh-dict")
+            .ok()
+            .is_some_and(|d| d.layout() == dict::Layout::SmartCn);
+    #[cfg(not(feature = "cjk-dict"))]
+    let zh_smartcn = false;
     normalizer_for_zh_smartcn(analyzer, zh_smartcn)
 }
 

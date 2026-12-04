@@ -110,6 +110,42 @@ impl Matchers {
     }
 }
 
+/// A parsed multi-field query string: the BM25F Tantivy query and per-field matchers
+/// for highlighting, keyed by logical field name.
+pub struct MultiFieldParsed {
+    pub query: Box<dyn Query>,
+    pub matchers: rustc_hash::FxHashMap<String, Matchers>,
+}
+
+/// A searchable text field passed to [`parse_multi_field`].
+#[derive(Clone, Debug)]
+pub struct QueryField {
+    /// Logical field name used in field-qualified clauses (e.g. `title:foo`).
+    pub name: String,
+    /// Underlying Tantivy schema field.
+    pub field: Field,
+    /// Language analyzer of this field (`None` for the standard analyzer).
+    pub analyzer: Option<super::Analyzer>,
+    /// BM25F field boost weight `w_f` (must be finite and `> 0.0`).
+    pub boost: f32,
+    /// BM25F field length normalization `b_f` in `0.0..=1.0`.
+    pub b: f32,
+}
+
+/// Configuration for [`parse_multi_field`] and [`parse_multi_field_adjusted`].
+pub struct MultiFieldQueryConfig<'a> {
+    /// Searchable fields (unqualified clauses search all of these with BM25F).
+    pub fields: &'a [QueryField],
+    /// BM25F saturation parameter `k1`.
+    pub k1: f32,
+    /// Optional marker term whose document frequency gives entity collection size `N`
+    /// (for example `_doc_kind = "entity"`).
+    pub doc_count_term: Option<Term>,
+    /// Optional raw string field recording non-empty field names per entity so `field:*`
+    /// executes in O(1) without scanning the term dictionary.
+    pub present_field: Option<Field>,
+}
+
 /// Parse a `text:query` string into a query over `field`. Fuzzy terms are expanded
 /// against the terms of `searcher`.
 pub fn parse(
@@ -130,7 +166,11 @@ pub fn parse_adjusted(
     check: Option<&dyn Fn() -> Res<()>>,
 ) -> Res<Parsed> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        allow_fields: false,
+    };
     let ast = p.query(0)?;
     if let Some(t) = p.toks.get(p.pos) {
         return Err(format!("unexpected {}", t.tok.describe()));
@@ -160,6 +200,89 @@ pub fn parse_adjusted(
     }
     match b.clauses(&ast)? {
         Some(query) => Ok(Parsed {
+            query,
+            matchers: b.matchers.into_inner(),
+        }),
+        None => Err("the query has no word to search for".into()),
+    }
+}
+
+/// Parse a multi-field Lucene query string with BM25F scoring across `cfg.fields`.
+///
+/// Unqualified clauses search across all fields in `cfg.fields` using each field's own
+/// analyzer and BM25F weight/length normalization. Field-qualified clauses (`title:foo`,
+/// `title:(a OR b)`, `name:quokka AND body:marsupial`) restrict their sub-expression to
+/// the named field. Unknown field names are rejected with an error.
+pub fn parse_multi_field(
+    src: &str,
+    searcher: &Searcher,
+    cfg: &MultiFieldQueryConfig<'_>,
+) -> Res<MultiFieldParsed> {
+    parse_multi_field_adjusted(src, searcher, cfg, None, None)
+}
+
+/// Like [`parse_multi_field`], with optional uncommitted overlay searcher and cooperative
+/// cancellation callback for fuzzy expansion.
+pub fn parse_multi_field_adjusted(
+    src: &str,
+    searcher: &Searcher,
+    cfg: &MultiFieldQueryConfig<'_>,
+    overlay: Option<&Searcher>,
+    check: Option<&dyn Fn() -> Res<()>>,
+) -> Res<MultiFieldParsed> {
+    if cfg.fields.is_empty() {
+        return Err("no searchable fields configured".into());
+    }
+    let toks = lex(src)?;
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        allow_fields: true,
+    };
+    let ast = p.query(0)?;
+    if let Some(t) = p.toks.get(p.pos) {
+        return Err(format!("unexpected {}", t.tok.describe()));
+    }
+    if ast.clauses.is_empty() {
+        return Err("empty query".into());
+    }
+    if !ast.clauses.iter().any(|(o, _)| *o != Occur::MustNot) {
+        return Err("the query needs a word that is not excluded".into());
+    }
+
+    let mut resolved = Vec::with_capacity(cfg.fields.len());
+    for qf in cfg.fields {
+        let tokenizer = searcher
+            .index()
+            .tokenizer_for_field(qf.field)
+            .map_err(|e| e.to_string())?;
+        let zh_smartcn =
+            qf.analyzer == Some(super::Analyzer::ZhDict) && is_smartcn_tokenizer(&tokenizer);
+        resolved.push(ResolvedField {
+            name: qf.name.clone(),
+            field: qf.field,
+            analyzer: qf.analyzer,
+            tokenizer,
+            zh_smartcn,
+            boost: qf.boost,
+            b: qf.b,
+        });
+    }
+
+    let b = MultiFieldBuilder {
+        searcher,
+        overlay,
+        check,
+        fields: resolved,
+        k1: cfg.k1,
+        doc_count_term: cfg.doc_count_term.clone(),
+        present_field: cfg.present_field,
+        matchers: Default::default(),
+        positive: std::cell::Cell::new(true),
+        active_field: std::cell::Cell::new(None),
+    };
+    match b.clauses(&ast)? {
+        Some(query) => Ok(MultiFieldParsed {
             query,
             matchers: b.matchers.into_inner(),
         }),
@@ -440,6 +563,7 @@ fn range(lo_incl: bool, s: &str) -> Res<(Tok, usize)> {
 #[derive(Debug, PartialEq)]
 enum Ast {
     Group(Clauses),
+    Field(String, Box<Ast>),
     Boost(Box<Ast>, f32),
     /// a word, analyzed
     Word(String),
@@ -470,6 +594,7 @@ struct Clauses {
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    allow_fields: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -562,19 +687,45 @@ impl Parser {
             Some(Tok::Colon)
         );
         if field {
-            if self.peek() == Some(&Tok::Term(vec![('*', false)])) {
-                // in Jena, *:* matches every document of the index, whatever the
-                // predicates of the call
-                return Err(
-                    "*:* is not supported; * alone matches every literal of the call's predicates"
-                        .into(),
-                );
+            if !self.allow_fields {
+                if self.peek() == Some(&Tok::Term(vec![('*', false)])) {
+                    // in Jena, *:* matches every document of the index, whatever the
+                    // predicates of the call
+                    return Err(
+                        "*:* is not supported; * alone matches every literal of the call's predicates"
+                            .into(),
+                    );
+                }
+                let name = self.peek().map(Tok::describe).unwrap_or_default();
+                return Err(format!(
+                    "field names ({name}:) are not supported; the predicates of text:query select what is searched (write \\: for a literal colon)"
+                ));
             }
-            let name = self.peek().map(Tok::describe).unwrap_or_default();
-            return Err(format!(
-                "field names ({name}:) are not supported; the predicates of text:query select what is searched (write \\: for a literal colon)"
-            ));
+            if self.peek() == Some(&Tok::Term(vec![('*', false)])) {
+                if matches!(
+                    self.toks.get(self.pos + 2).map(|t| &t.tok),
+                    Some(Tok::Term(c)) if c.as_slice() == [('*', false)]
+                ) {
+                    self.pos += 3;
+                    return Ok(self.boost(Ast::All));
+                }
+                return Err("'*:' is only supported as '*:*'".into());
+            }
+            let name = match self.peek() {
+                Some(Tok::Term(chars)) if !chars.is_empty() && chars.iter().all(|&(_, e)| !e) => {
+                    chars.iter().map(|(c, _)| *c).collect::<String>()
+                }
+                Some(other) => return Err(format!("invalid field name {}", other.describe())),
+                None => return Err("unexpected ':'".into()),
+            };
+            self.pos += 2;
+            let inner = self.clause_body(depth)?;
+            return Ok(Ast::Field(name, Box::new(inner)));
         }
+        self.clause_body(depth)
+    }
+
+    fn clause_body(&mut self, depth: usize) -> Res<Ast> {
         if self.peek() == Some(&Tok::LParen) {
             self.pos += 1;
             let inner = self.query(depth + 1)?;
@@ -755,6 +906,7 @@ impl Builder<'_> {
     fn build(&self, ast: &Ast) -> Res<Option<Box<dyn Query>>> {
         Ok(match ast {
             Ast::Group(c) => self.clauses(c)?,
+            Ast::Field(..) => unreachable!("field clauses are refused in single-field mode"),
             Ast::Boost(q, b) => self
                 .build(q)?
                 .map(|q| Box::new(BoostQuery::new(q, *b)) as Box<dyn Query>),
@@ -883,78 +1035,457 @@ impl Builder<'_> {
     /// Lucene's `FuzzyQuery`: the terms of the index within the edit distance (with
     /// transpositions), at most [`FUZZY_EXPANSIONS`] of them, the most similar first.
     fn fuzzy(&self, w: &str, sim: f32) -> Res<Box<dyn Query>> {
-        let len = w.chars().count();
-        // Lucene's FuzzyQuery.floatToEdits
-        let edits = if sim >= 1.0 {
-            if sim.fract() != 0.0 {
-                return Err(format!(
-                    "fractional edit distances are not allowed (~{sim})"
-                ));
-            }
-            sim.min(2.0) as u8
-        } else if sim == 0.0 {
-            0
-        } else {
-            ((1.0 - f64::from(sim)) * len as f64).min(2.0) as u8
-        };
-        if edits == 0 {
-            self.mark_words([w]);
-            return Ok(self.term_query(w));
+        let terms =
+            expand_fuzzy_terms(self.searcher, self.overlay, self.check, self.field, w, sim)?;
+        self.mark_words(terms.iter().map(String::as_str));
+        if terms.len() == 1 && sim == 0.0 {
+            return Ok(self.term_query(&terms[0]));
         }
-        let dfa = automaton(edits).build_dfa(w);
-        let mut scored: Vec<(f32, String)> = Vec::with_capacity(FUZZY_EXPANSIONS);
-        for seg in self
-            .searcher
-            .segment_readers()
-            .iter()
-            .chain(self.overlay.into_iter().flat_map(Searcher::segment_readers))
-        {
-            let inv = seg.inverted_index(self.field).map_err(|e| e.to_string())?;
-            let mut s = inv
-                .terms()
-                .search(Dfa(&dfa))
-                .into_stream()
-                .map_err(|e| e.to_string())?;
-            let mut visited = 0usize;
-            while s.advance() {
-                if visited.is_multiple_of(256)
-                    && let Some(check) = self.check
-                {
-                    check()?;
-                }
-                visited += 1;
-                let Ok(term) = std::str::from_utf8(s.key()) else {
-                    continue;
-                };
-                let Distance::Exact(d) = dfa.eval(term) else {
-                    continue;
-                };
-                // Lucene's similarity is 1 - edits / the shorter length.
-                let similarity = if d == 0 {
-                    1.0
-                } else {
-                    1.0 - f32::from(d) / term.chars().count().min(len) as f32
-                };
-                if let Err(at) = scored.binary_search_by(|(value, word)| {
-                    similarity
-                        .total_cmp(value)
-                        .then_with(|| word.as_str().cmp(term))
-                }) && at < FUZZY_EXPANSIONS
-                {
-                    if scored.len() == FUZZY_EXPANSIONS {
-                        scored.pop();
-                    }
-                    scored.insert(at, (similarity, term.to_owned()));
-                }
-            }
-        }
-        self.mark_words(scored.iter().map(|(_, t)| t.as_str()));
         Ok(Box::new(BooleanQuery::new(
-            scored
+            terms
                 .iter()
-                .map(|(_, t)| (Occur::Should, self.term_query(t)))
+                .map(|t| (Occur::Should, self.term_query(t)))
                 .collect(),
         )))
+    }
+}
+
+fn expand_fuzzy_terms(
+    searcher: &Searcher,
+    overlay: Option<&Searcher>,
+    check: Option<&dyn Fn() -> Res<()>>,
+    field: Field,
+    w: &str,
+    sim: f32,
+) -> Res<Vec<String>> {
+    let len = w.chars().count();
+    // Lucene's FuzzyQuery.floatToEdits
+    let edits = if sim >= 1.0 {
+        if sim.fract() != 0.0 {
+            return Err(format!(
+                "fractional edit distances are not allowed (~{sim})"
+            ));
+        }
+        sim.min(2.0) as u8
+    } else if sim == 0.0 {
+        0
+    } else {
+        ((1.0 - f64::from(sim)) * len as f64).min(2.0) as u8
+    };
+    if edits == 0 {
+        return Ok(vec![w.to_owned()]);
+    }
+    let dfa = automaton(edits).build_dfa(w);
+    let mut scored: Vec<(f32, String)> = Vec::with_capacity(FUZZY_EXPANSIONS);
+    for seg in searcher
+        .segment_readers()
+        .iter()
+        .chain(overlay.into_iter().flat_map(Searcher::segment_readers))
+    {
+        let inv = seg.inverted_index(field).map_err(|e| e.to_string())?;
+        let mut s = inv
+            .terms()
+            .search(Dfa(&dfa))
+            .into_stream()
+            .map_err(|e| e.to_string())?;
+        let mut visited = 0usize;
+        while s.advance() {
+            if visited.is_multiple_of(256)
+                && let Some(check) = check
+            {
+                check()?;
+            }
+            visited += 1;
+            let Ok(term) = std::str::from_utf8(s.key()) else {
+                continue;
+            };
+            let Distance::Exact(d) = dfa.eval(term) else {
+                continue;
+            };
+            // Lucene's similarity is 1 - edits / the shorter length.
+            let similarity = if d == 0 {
+                1.0
+            } else {
+                1.0 - f32::from(d) / term.chars().count().min(len) as f32
+            };
+            if let Err(at) = scored.binary_search_by(|(value, word)| {
+                similarity
+                    .total_cmp(value)
+                    .then_with(|| word.as_str().cmp(term))
+            }) && at < FUZZY_EXPANSIONS
+            {
+                if scored.len() == FUZZY_EXPANSIONS {
+                    scored.pop();
+                }
+                scored.insert(at, (similarity, term.to_owned()));
+            }
+        }
+    }
+    Ok(scored.into_iter().map(|(_, t)| t).collect())
+}
+
+// --------------------------------------------------------- multi-field builder --
+
+struct ResolvedField {
+    name: String,
+    field: Field,
+    analyzer: Option<super::Analyzer>,
+    tokenizer: TextAnalyzer,
+    zh_smartcn: bool,
+    boost: f32,
+    b: f32,
+}
+
+impl ResolvedField {
+    fn term(&self, t: &str) -> Term {
+        Term::from_field_text(self.field, t)
+    }
+
+    fn tokens(&self, text: &str) -> Vec<(usize, String)> {
+        let mut a = self.tokenizer.clone();
+        let mut stream = a.token_stream(text);
+        let mut out = Vec::new();
+        while let Some(t) = stream.next() {
+            out.push((t.position, t.text.clone()));
+        }
+        out
+    }
+
+    fn normalize(&self, s: &str) -> String {
+        normalize_with(s, self.analyzer, self.zh_smartcn)
+    }
+
+    fn boost_query(&self, q: Box<dyn Query>) -> Box<dyn Query> {
+        if (self.boost - 1.0).abs() <= f32::EPSILON {
+            q
+        } else {
+            Box::new(BoostQuery::new(q, self.boost))
+        }
+    }
+}
+
+struct MultiFieldBuilder<'a> {
+    searcher: &'a Searcher,
+    overlay: Option<&'a Searcher>,
+    check: Option<&'a dyn Fn() -> Res<()>>,
+    fields: Vec<ResolvedField>,
+    k1: f32,
+    doc_count_term: Option<Term>,
+    present_field: Option<Field>,
+    matchers: std::cell::RefCell<rustc_hash::FxHashMap<String, Matchers>>,
+    positive: std::cell::Cell<bool>,
+    active_field: std::cell::Cell<Option<usize>>,
+}
+
+impl MultiFieldBuilder<'_> {
+    fn mark(&self, field_name: &str, f: impl FnOnce(&mut Matchers)) {
+        if self.positive.get() {
+            let mut map = self.matchers.borrow_mut();
+            let entry = map.entry(field_name.to_owned()).or_default();
+            f(entry);
+        }
+    }
+
+    fn mark_words<'a>(&self, field_name: &str, words: impl IntoIterator<Item = &'a str>) {
+        self.mark(field_name, |m| {
+            m.words.extend(words.into_iter().map(str::to_string));
+        });
+    }
+
+    fn mark_pattern(&self, field_name: &str, re: &str) {
+        if let Ok(r) = regex::Regex::new(&format!("^(?:{re})$")) {
+            self.mark(field_name, |m| m.patterns.push(r));
+        }
+    }
+
+    fn target_indices(&self) -> Vec<usize> {
+        match self.active_field.get() {
+            Some(idx) => vec![idx],
+            None => (0..self.fields.len()).collect(),
+        }
+    }
+
+    fn combine_disjunction(mut parts: Vec<Box<dyn Query>>) -> Option<Box<dyn Query>> {
+        match parts.len() {
+            0 => None,
+            1 => parts.pop(),
+            _ => Some(Box::new(BooleanQuery::new(
+                parts.into_iter().map(|q| (Occur::Should, q)).collect(),
+            ))),
+        }
+    }
+
+    fn clauses(&self, c: &Clauses) -> Res<Option<Box<dyn Query>>> {
+        let mut out: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for (o, ast) in &c.clauses {
+            let positive = self.positive.get();
+            self.positive.set(positive && *o != Occur::MustNot);
+            let q = self.build(ast);
+            self.positive.set(positive);
+            if let Some(q) = q? {
+                out.push((*o, q));
+            }
+        }
+        if out.is_empty() {
+            return Ok(None);
+        }
+        if out.len() == 1 && out[0].0 != Occur::MustNot {
+            return Ok(out.pop().map(|(_, q)| q));
+        }
+        let must = out.iter().any(|(o, _)| *o == Occur::Must);
+        let should = out.iter().any(|(o, _)| *o == Occur::Should);
+        let min = usize::from(!must && should);
+        Ok(Some(Box::new(BooleanQuery::with_minimum_required_clauses(
+            out, min,
+        ))))
+    }
+
+    fn build(&self, ast: &Ast) -> Res<Option<Box<dyn Query>>> {
+        Ok(match ast {
+            Ast::Group(c) => self.clauses(c)?,
+            Ast::Field(name, inner) => {
+                let idx = self
+                    .fields
+                    .iter()
+                    .position(|f| f.name == *name)
+                    .ok_or_else(|| {
+                        let avail: Vec<&str> =
+                            self.fields.iter().map(|f| f.name.as_str()).collect();
+                        format!("unknown field '{name}' (available: {})", avail.join(", "))
+                    })?;
+                let prev = self.active_field.replace(Some(idx));
+                let res = self.build(inner);
+                self.active_field.set(prev);
+                res?
+            }
+            Ast::Boost(q, b) => self
+                .build(q)?
+                .map(|q| Box::new(BoostQuery::new(q, *b)) as Box<dyn Query>),
+            Ast::All => {
+                if let Some(idx) = self.active_field.get() {
+                    let f = &self.fields[idx];
+                    self.mark(&f.name, |m| m.all = true);
+                    if let Some(present_field) = self.present_field {
+                        let q: Box<dyn Query> = Box::new(TermQuery::new(
+                            Term::from_field_text(present_field, &f.name),
+                            IndexRecordOption::Basic,
+                        ));
+                        Some(f.boost_query(q))
+                    } else {
+                        Some(f.boost_query(Box::new(AllQuery)))
+                    }
+                } else {
+                    for f in &self.fields {
+                        self.mark(&f.name, |m| m.all = true);
+                    }
+                    match &self.doc_count_term {
+                        Some(marker) => Some(Box::new(TermQuery::new(
+                            marker.clone(),
+                            IndexRecordOption::Basic,
+                        ))),
+                        None => Some(Box::new(AllQuery)),
+                    }
+                }
+            }
+            Ast::Word(w) => {
+                let mut specs = Vec::new();
+                for idx in self.target_indices() {
+                    let f = &self.fields[idx];
+                    let toks = f.tokens(w);
+                    self.mark_words(&f.name, toks.iter().map(|(_, t)| t.as_str()));
+                    if !toks.is_empty() {
+                        let terms = toks.into_iter().map(|(_, t)| f.term(&t)).collect();
+                        specs.push(super::bm25f::Bm25fFieldSpec {
+                            field: f.field,
+                            terms,
+                            weight: f.boost,
+                            b: f.b,
+                        });
+                    }
+                }
+                if specs.is_empty() {
+                    None
+                } else {
+                    Some(Box::new(super::bm25f::Bm25fTermQuery::new(
+                        specs,
+                        self.k1,
+                        self.doc_count_term.clone(),
+                    )))
+                }
+            }
+            Ast::Phrase { text, slop, prefix } => {
+                let mut single_term_specs = Vec::new();
+                let mut parts: Vec<Box<dyn Query>> = Vec::new();
+                for idx in self.target_indices() {
+                    let f = &self.fields[idx];
+                    let toks = f.tokens(text);
+                    let first = toks.first().map_or(0, |(p, _)| *p);
+                    let terms: Vec<(usize, Term)> =
+                        toks.iter().map(|(p, t)| (p - first, f.term(t))).collect();
+                    if toks.len() > 1 && *slop == 0 {
+                        self.mark(&f.name, |m| {
+                            m.phrases.push((
+                                toks.iter().map(|(p, t)| (p - first, t.clone())).collect(),
+                                *prefix,
+                            ));
+                        });
+                    } else if *prefix {
+                        let last = toks.len().saturating_sub(1);
+                        self.mark_words(&f.name, toks[..last].iter().map(|(_, t)| t.as_str()));
+                        if let Some((_, t)) = toks.get(last) {
+                            self.mark(&f.name, |m| m.prefixes.push(t.clone()));
+                        }
+                    } else {
+                        self.mark_words(&f.name, toks.iter().map(|(_, t)| t.as_str()));
+                    }
+                    match (terms.len(), prefix) {
+                        (0, _) => {}
+                        (1, false) => {
+                            single_term_specs.push(super::bm25f::Bm25fFieldSpec {
+                                field: f.field,
+                                terms: vec![f.term(&toks[0].1)],
+                                weight: f.boost,
+                                b: f.b,
+                            });
+                        }
+                        (1, true) => {
+                            let re = format!("{}.*", regex::escape(&toks[0].1));
+                            let q =
+                                Box::new(RegexQuery::from_pattern(&re, f.field).map_err(|e| {
+                                    format!("invalid regular expression /{re}/: {e}")
+                                })?);
+                            parts.push(f.boost_query(q));
+                        }
+                        (_, true) => {
+                            parts.push(
+                                f.boost_query(Box::new(PhrasePrefixQuery::new_with_offset(terms))),
+                            );
+                        }
+                        (_, false) if *slop == 0 => {
+                            parts
+                                .push(f.boost_query(Box::new(PhraseQuery::new_with_offset(terms))));
+                        }
+                        (_, false) => {
+                            parts.push(f.boost_query(Box::new(
+                                super::sloppy::SloppyPhraseQuery::new(terms, *slop)?,
+                            )));
+                        }
+                    }
+                }
+                if !single_term_specs.is_empty() {
+                    parts.push(Box::new(super::bm25f::Bm25fTermQuery::new(
+                        single_term_specs,
+                        self.k1,
+                        self.doc_count_term.clone(),
+                    )));
+                }
+                Self::combine_disjunction(parts)
+            }
+            Ast::Wildcard(chars) => {
+                let mut parts: Vec<Box<dyn Query>> = Vec::new();
+                for idx in self.target_indices() {
+                    let f = &self.fields[idx];
+                    let mut re = String::new();
+                    let mut lit = String::new();
+                    let flush = |lit: &mut String, re: &mut String| {
+                        re.push_str(&regex::escape(&f.normalize(lit)));
+                        lit.clear();
+                    };
+                    for &(c, escaped) in chars {
+                        match (c, escaped) {
+                            ('*', false) => {
+                                flush(&mut lit, &mut re);
+                                re.push_str(".*");
+                            }
+                            ('?', false) => {
+                                flush(&mut lit, &mut re);
+                                re.push('.');
+                            }
+                            (c, _) => lit.push(c),
+                        }
+                    }
+                    flush(&mut lit, &mut re);
+                    self.mark_pattern(&f.name, &re);
+                    let q = Box::new(
+                        RegexQuery::from_pattern(&re, f.field)
+                            .map_err(|e| format!("invalid regular expression /{re}/: {e}"))?,
+                    );
+                    parts.push(f.boost_query(q));
+                }
+                Self::combine_disjunction(parts)
+            }
+            Ast::Fuzzy(w, sim) => {
+                let mut specs = Vec::new();
+                for idx in self.target_indices() {
+                    let f = &self.fields[idx];
+                    let norm = f.normalize(w);
+                    let expanded = expand_fuzzy_terms(
+                        self.searcher,
+                        self.overlay,
+                        self.check,
+                        f.field,
+                        &norm,
+                        *sim,
+                    )?;
+                    self.mark_words(&f.name, expanded.iter().map(String::as_str));
+                    if !expanded.is_empty() {
+                        let terms = expanded.into_iter().map(|t| f.term(&t)).collect();
+                        specs.push(super::bm25f::Bm25fFieldSpec {
+                            field: f.field,
+                            terms,
+                            weight: f.boost,
+                            b: f.b,
+                        });
+                    }
+                }
+                if specs.is_empty() {
+                    Some(Box::new(BooleanQuery::new(Vec::new())))
+                } else {
+                    Some(Box::new(super::bm25f::Bm25fTermQuery::new(
+                        specs,
+                        self.k1,
+                        self.doc_count_term.clone(),
+                    )))
+                }
+            }
+            Ast::Regex(r) => {
+                lucene_regex(r)?;
+                let mut parts: Vec<Box<dyn Query>> = Vec::new();
+                for idx in self.target_indices() {
+                    let f = &self.fields[idx];
+                    let norm = f.normalize(r);
+                    let q = Box::new(
+                        RegexQuery::from_pattern(&norm, f.field)
+                            .map_err(|e| format!("invalid regular expression /{norm}/: {e}"))?,
+                    );
+                    self.mark_pattern(&f.name, &norm);
+                    parts.push(f.boost_query(q));
+                }
+                Self::combine_disjunction(parts)
+            }
+            Ast::Range {
+                lo,
+                hi,
+                lo_incl,
+                hi_incl,
+            } => {
+                let mut parts: Vec<Box<dyn Query>> = Vec::new();
+                for idx in self.target_indices() {
+                    let f = &self.fields[idx];
+                    let bound = |b: &Option<String>, incl: bool| match b {
+                        None => Bound::Unbounded,
+                        Some(b) if incl => Bound::Included(f.normalize(b)),
+                        Some(b) => Bound::Excluded(f.normalize(b)),
+                    };
+                    let (lo_b, hi_b) = (bound(lo, *lo_incl), bound(hi, *hi_incl));
+                    let to_term = |b: &Bound<String>| b.as_ref().map(|s| f.term(s));
+                    let q = Box::new(RangeQuery::new(to_term(&lo_b), to_term(&hi_b)));
+                    self.mark(&f.name, |m| m.ranges.push((lo_b, hi_b)));
+                    parts.push(f.boost_query(q));
+                }
+                Self::combine_disjunction(parts)
+            }
+        })
     }
 }
 
@@ -1061,7 +1592,23 @@ mod tests {
 
     fn ast(s: &str) -> Clauses {
         let toks = lex(s).unwrap();
-        let mut p = Parser { toks, pos: 0 };
+        let mut p = Parser {
+            toks,
+            pos: 0,
+            allow_fields: false,
+        };
+        let q = p.query(0).unwrap();
+        assert_eq!(p.pos, p.toks.len(), "{s}");
+        q
+    }
+
+    fn ast_multi(s: &str) -> Clauses {
+        let toks = lex(s).unwrap();
+        let mut p = Parser {
+            toks,
+            pos: 0,
+            allow_fields: true,
+        };
         let q = p.query(0).unwrap();
         assert_eq!(p.pos, p.toks.len(), "{s}");
         q
@@ -1156,7 +1703,11 @@ mod tests {
             "(a", "a)", "\"a", "AND a", "a AND", "name:ada", "a^", "[a b]", "/a", "a\\",
         ] {
             let r = lex(q).and_then(|toks| {
-                let mut p = Parser { toks, pos: 0 };
+                let mut p = Parser {
+                    toks,
+                    pos: 0,
+                    allow_fields: false,
+                };
                 let a = p.query(0)?;
                 match p.toks.get(p.pos) {
                     Some(t) => Err(format!("unexpected {}", t.tok.describe())),
@@ -1169,6 +1720,65 @@ mod tests {
         assert!(lucene_regex("^a").is_err());
         assert!(lucene_regex("[^a]b").is_ok());
         assert!(lucene_regex("a\\@").is_ok());
+    }
+
+    #[test]
+    fn parses_multi_field_clauses() {
+        let q = ast_multi("name:quokka AND body:marsupial");
+        assert_eq!(q.clauses.len(), 2);
+        assert_eq!(q.clauses[0].0, Occur::Must);
+        assert_eq!(
+            q.clauses[0].1,
+            Ast::Field("name".into(), Box::new(word("quokka")))
+        );
+        assert_eq!(q.clauses[1].0, Occur::Must);
+        assert_eq!(
+            q.clauses[1].1,
+            Ast::Field("body".into(), Box::new(word("marsupial")))
+        );
+
+        let g = ast_multi("title:(quick OR brown)^2");
+        assert_eq!(g.clauses.len(), 1);
+        match &g.clauses[0].1 {
+            Ast::Field(name, inner) => {
+                assert_eq!(name, "title");
+                match inner.as_ref() {
+                    Ast::Boost(grp, b) => {
+                        assert_eq!(*b, 2.0);
+                        assert!(matches!(grp.as_ref(), Ast::Group(_)));
+                    }
+                    other => panic!("expected Boost(Group), got {other:?}"),
+                }
+            }
+            other => panic!("expected Field, got {other:?}"),
+        }
+
+        assert_eq!(ast_multi("*:*").clauses[0].1, Ast::All);
+        assert_eq!(
+            ast_multi("title:*").clauses[0].1,
+            Ast::Field("title".into(), Box::new(Ast::All))
+        );
+        assert_eq!(
+            ast_multi("a\\:b").clauses[0].1,
+            word("a:b"),
+            "escaped colon stays an unqualified literal"
+        );
+
+        for bad in ["title:", ":foo", "a:b:c", "*:foo"] {
+            let r = lex(bad).and_then(|toks| {
+                let mut p = Parser {
+                    toks,
+                    pos: 0,
+                    allow_fields: true,
+                };
+                let a = p.query(0)?;
+                match p.toks.get(p.pos) {
+                    Some(t) => Err(format!("unexpected {}", t.tok.describe())),
+                    None => Ok(a),
+                }
+            });
+            assert!(r.is_err(), "{bad} should fail: {r:?}");
+        }
     }
 
     #[test]
