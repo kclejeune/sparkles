@@ -54,40 +54,18 @@ pub struct HoldPublication(
 pub struct PublishedWriter {
     writer: Option<parking_lot::ArcMutexGuard<parking_lot::RawMutex, super::WriterState>>,
     mutex: Arc<parking_lot::Mutex<super::WriterState>>,
-    cleanup: Arc<super::branching::WriterCleanup>,
-}
-
-impl PublishedWriter {
-    fn apply_cleanup(cleanup: &super::branching::WriterCleanup, w: &mut super::WriterState) {
-        if cleanup.deleted.load(Ordering::Acquire) {
-            w.poisoned = true;
-            w.tap = None;
-        } else if cleanup.retired.load(Ordering::Acquire)
-            || w.tap
-                .as_ref()
-                .is_some_and(|tap| !tap.active.load(Ordering::Acquire))
-        {
-            w.tap = None;
-        }
-    }
+    cleanup: super::WriterCleanupContext,
 }
 
 impl Drop for PublishedWriter {
     fn drop(&mut self) {
         if let Some(mut w) = self.writer.take() {
-            if self.cleanup.pending.swap(false, Ordering::SeqCst) {
-                Self::apply_cleanup(&self.cleanup, &mut w);
+            if self.cleanup.take_pending() {
+                self.cleanup.apply(&mut w);
             }
             drop(w);
         }
-        while self.cleanup.pending.load(Ordering::SeqCst) {
-            let Some(mut w) = self.mutex.try_lock() else {
-                return;
-            };
-            self.cleanup.pending.store(false, Ordering::SeqCst);
-            Self::apply_cleanup(&self.cleanup, &mut w);
-            drop(w);
-        }
+        self.cleanup.drain_if_free(&self.mutex);
     }
 }
 
@@ -407,7 +385,7 @@ impl Store {
         let pinned = PublishedWriter {
             writer: Some(writer),
             mutex: self.writer.clone(),
-            cleanup: self.branching.writer_cleanup.clone(),
+            cleanup: self.writer_cleanup_context(),
         };
         ok.then_some(pinned)
     }

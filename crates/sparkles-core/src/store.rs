@@ -4369,6 +4369,7 @@ impl Store {
             catalog: Arc::downgrade(&self.catalog),
             clock: Arc::downgrade(&self.clock),
             history: Arc::downgrade(self.history.as_ref()?),
+            cleanup: self.writer_cleanup_context(),
         })
     }
 
@@ -5844,10 +5845,7 @@ impl Store {
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
         let mut w = loop {
             o.check()?;
-            if let Some(w) = self
-                .writer
-                .try_lock_for(std::time::Duration::from_millis(20))
-            {
+            if let Some(w) = self.try_lock_writer_mutex_for(std::time::Duration::from_millis(20)) {
                 break w;
             }
         };
@@ -6729,6 +6727,15 @@ impl Store {
     }
     pub fn result_cache(&self) -> &Arc<crate::sparql::cache::ResultCache> {
         &self.results
+    }
+
+    fn writer_cleanup_context(&self) -> WriterCleanupContext {
+        WriterCleanupContext {
+            cleanup: self.branching.writer_cleanup.clone(),
+            current: Arc::downgrade(&self.current),
+            catalog: Arc::downgrade(&self.catalog),
+            group: self.group.as_ref().map(Arc::downgrade),
+        }
     }
 
     fn wrap_writer_guard<'a>(&'a self, guard: MutexGuard<'a, WriterState>) -> WriterLockGuard<'a> {
@@ -9195,7 +9202,7 @@ impl Store {
         // Register the admitted direct publication tail BEFORE `publish_committed` drops
         // `fences` so branch deletion/retirement waits for `CommitGuard::committed`,
         // snapshot installation, vector rebuild scheduling, and history collection.
-        let _publish_tail = self.branching.publish_tails.enter();
+        let _publish_tail = self.branching.publish_tails.enter(self.dataset_id());
         self.publish_committed(Publication::Commit(Committed {
             info: head,
             snapshot: published_snap.clone(),
@@ -9650,7 +9657,10 @@ impl Store {
     #[cfg(any(test, feature = "failpoints"))]
     #[doc(hidden)]
     pub fn wal_direct_active(&self) -> bool {
-        matches!(self.writer.lock().tail.lock().direct, wal::Direct::Open(_))
+        matches!(
+            self.lock_writer_mutex().tail.lock().direct,
+            wal::Direct::Open(_)
+        )
     }
 
     /// Whether the current generation's delta vocabulary has its write-through handle
@@ -9841,6 +9851,113 @@ fn apply(generation: &Generation, delta: &mut Delta, q: &[Id; 4], insert: bool, 
         &crate::budgeted::Unlimited,
         0,
     );
+}
+
+/// Full writer-state reconciliation context usable by both borrowed (`&Store`) and
+/// detached/owned (`PublishedWriter`, `Collector`, geo installer, text recovery) writer
+/// mutex guards without retaining `Store`.
+#[derive(Clone)]
+struct WriterCleanupContext {
+    cleanup: Arc<branching::WriterCleanup>,
+    current: std::sync::Weak<ArcSwap<Snapshot>>,
+    catalog: std::sync::Weak<Mutex<Catalog>>,
+    group: Option<std::sync::Weak<group::Coordinator>>,
+}
+
+impl WriterCleanupContext {
+    fn take_pending(&self) -> bool {
+        self.cleanup.pending.swap(false, Ordering::SeqCst)
+    }
+
+    fn apply(&self, w: &mut WriterState) {
+        let deleted = self.cleanup.deleted.load(Ordering::Acquire);
+        let retired = self.cleanup.retired.load(Ordering::Acquire);
+        if deleted {
+            w.poisoned = true;
+            w.tap = None;
+        } else if retired
+            || w.tap
+                .as_ref()
+                .is_some_and(|tap| !tap.active.load(Ordering::Acquire))
+        {
+            w.tap = None;
+        }
+        if (deleted || retired)
+            && let Some(group) = self.group.as_ref().and_then(std::sync::Weak::upgrade)
+            && group.drained()
+        {
+            if group.failed() {
+                if deleted {
+                    w.poisoned = true;
+                }
+                if let (Some(current), Some(catalog)) =
+                    (self.current.upgrade(), self.catalog.upgrade())
+                {
+                    let durable = current.load().commit;
+                    if let Some(head) = catalog.lock().get(durable) {
+                        w.head = head;
+                    }
+                }
+            }
+            w.staged = None;
+        }
+    }
+
+    fn drain_if_free(&self, mutex: &Mutex<WriterState>) {
+        while self.cleanup.pending.load(Ordering::SeqCst) {
+            let Some(mut w) = mutex.try_lock() else {
+                return;
+            };
+            self.cleanup.pending.store(false, Ordering::SeqCst);
+            self.apply(&mut w);
+            drop(w);
+        }
+    }
+
+    fn wrap<'a>(
+        &'a self,
+        mutex: &'a Mutex<WriterState>,
+        guard: MutexGuard<'a, WriterState>,
+    ) -> OwnedWriterGuard<'a> {
+        OwnedWriterGuard {
+            mutex,
+            cleanup: self,
+            guard: Some(guard),
+        }
+    }
+}
+
+/// Detached/owned writer mutex guard whose `Drop` performs the same full post-unlock
+/// cleanup handoff as [`WriterLockGuard`].
+struct OwnedWriterGuard<'a> {
+    mutex: &'a Mutex<WriterState>,
+    cleanup: &'a WriterCleanupContext,
+    guard: Option<MutexGuard<'a, WriterState>>,
+}
+
+impl std::ops::Deref for OwnedWriterGuard<'_> {
+    type Target = WriterState;
+    fn deref(&self) -> &WriterState {
+        self.guard.as_ref().expect("writer mutex held")
+    }
+}
+
+impl std::ops::DerefMut for OwnedWriterGuard<'_> {
+    fn deref_mut(&mut self) -> &mut WriterState {
+        self.guard.as_mut().expect("writer mutex held")
+    }
+}
+
+impl Drop for OwnedWriterGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut w) = self.guard.take() {
+            if self.cleanup.take_pending() {
+                self.cleanup.apply(&mut w);
+            }
+            drop(w);
+        }
+        self.cleanup.drain_if_free(self.mutex);
+    }
 }
 
 /// Writer mutex guard whose `Drop` performs the race-free post-unlock cleanup handoff
@@ -11173,7 +11290,11 @@ impl WriteTxn<'_> {
         // Register the admitted direct publication tail BEFORE `publish_committed` drops
         // `fences` so branch deletion/retirement waits for `CommitGuard::committed`,
         // snapshot installation, and control-state publication.
-        let _publish_tail = self.store.branching.publish_tails.enter();
+        let _publish_tail = self
+            .store
+            .branching
+            .publish_tails
+            .enter(self.store.dataset_id());
         self.store.publish_committed(Publication::Commit(Committed {
             info: c,
             snapshot: snap.clone(),
@@ -11778,6 +11899,7 @@ pub(crate) struct Collector {
     catalog: std::sync::Weak<Mutex<Catalog>>,
     clock: std::sync::Weak<Mutex<Option<Clock>>>,
     history: std::sync::Weak<Mutex<crate::history::HistoryState>>,
+    cleanup: WriterCleanupContext,
 }
 
 impl Collector {
@@ -11804,9 +11926,10 @@ impl Collector {
         };
         // the store's drop marks the writer closed under this lock, so the directory is
         // still this store's (and locked) while the collection runs
-        let Some(mut w) = writer.try_lock() else {
+        let Some(w) = writer.try_lock() else {
             return;
         };
+        let mut w = self.cleanup.wrap(&writer, w);
         // A completed idle group needs no later write to resume collection.
         if w.staged.is_some() && current.load().commit == w.head.seq {
             w.staged = None;

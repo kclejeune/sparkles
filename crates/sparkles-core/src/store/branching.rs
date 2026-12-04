@@ -752,6 +752,15 @@ pub(crate) enum SetRef {
     Member(Arc<super::lifecycle::WeakLink<BranchSet>>),
 }
 
+thread_local! {
+    static ACTIVE_PUBLISH_TAILS: std::cell::RefCell<Vec<uuid::Uuid>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn owns_publish_tail_id(id: uuid::Uuid) -> bool {
+    ACTIVE_PUBLISH_TAILS.with(|active| active.borrow().contains(&id))
+}
+
 /// Shared atomic handoff state for writer-mutex cleanup after branch deletion,
 /// retirement, or compaction tap abandonment.
 #[derive(Default)]
@@ -773,14 +782,22 @@ pub(crate) struct PublishTails {
 /// RAII guard for one admitted direct publication tail.
 pub(crate) struct PublishTailGuard<'a> {
     tails: &'a PublishTails,
+    id: uuid::Uuid,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl PublishTails {
-    /// Register an admitted publication tail. Call while still holding `publish_fence`
-    /// so any subsequent branch deletion or retirement is guaranteed to wait for it.
-    pub(crate) fn enter(&self) -> PublishTailGuard<'_> {
+    /// Register an admitted publication tail for branch/dataset `id`. Call while still
+    /// holding `publish_fence` so any subsequent branch deletion or retirement is
+    /// guaranteed to wait for it (or refuse reentrant deletion on the same thread).
+    pub(crate) fn enter(&self, id: uuid::Uuid) -> PublishTailGuard<'_> {
         *self.count.lock() += 1;
-        PublishTailGuard { tails: self }
+        ACTIVE_PUBLISH_TAILS.with(|active| active.borrow_mut().push(id));
+        PublishTailGuard {
+            tails: self,
+            id,
+            _thread: std::marker::PhantomData,
+        }
     }
 
     /// Wait until every admitted direct publication tail has finished.
@@ -794,6 +811,12 @@ impl PublishTails {
 
 impl Drop for PublishTailGuard<'_> {
     fn drop(&mut self) {
+        ACTIVE_PUBLISH_TAILS.with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(pos) = active.iter().rposition(|id| *id == self.id) {
+                active.remove(pos);
+            }
+        });
         let mut count = self.tails.count.lock();
         *count -= 1;
         if *count == 0 {
@@ -1392,7 +1415,7 @@ impl BranchSet {
             let t = self.table.lock();
             let Some(live_entry) = t.any_by_id(id) else {
                 store.branching.deleted.store(true, Ordering::Release);
-                store.writer.lock().poisoned = true;
+                store.lock_writer_mutex().poisoned = true;
                 return Err(branch::no_such_branch(&entry.name));
             };
             let now_retired = t.by_id(id).is_none();
@@ -2787,17 +2810,20 @@ impl Store {
         Ok(out)
     }
 
-    /// Refuse before a branch operation waits for this thread's own transaction or compaction.
-    /// Other threads retain the ordinary writer-mutex serialization.
+    /// Refuse before a branch operation waits for this thread's own transaction,
+    /// compaction, or admitted direct publication tail. Other threads retain the
+    /// ordinary writer-mutex / drain serialization.
     fn check_branch_writer(&self, set: &BranchSet, id: uuid::Uuid) -> Result<()> {
-        let held = if id == self.dataset_id() {
-            crate::sparql::extensions::owns_writer(self) || super::compaction::owns_compaction(self)
-        } else {
-            set.stores.lock().get(&id).is_some_and(|store| {
-                crate::sparql::extensions::owns_writer(store)
-                    || super::compaction::owns_compaction(store)
-            })
-        };
+        let held = owns_publish_tail_id(id)
+            || if id == self.dataset_id() {
+                crate::sparql::extensions::owns_writer(self)
+                    || super::compaction::owns_compaction(self)
+            } else {
+                set.stores.lock().get(&id).is_some_and(|store| {
+                    crate::sparql::extensions::owns_writer(store)
+                        || super::compaction::owns_compaction(store)
+                })
+            };
         if held {
             return Err(Error::Conflict(
                 "branch operation would wait for this thread's open write transaction".into(),
@@ -2812,16 +2838,18 @@ impl Store {
         id: uuid::Uuid,
         o: &crate::guard::WriteOptions,
     ) -> Result<()> {
-        let held = if id == self.dataset_id() {
-            crate::sparql::extensions::owns_writer(self) || super::compaction::owns_compaction(self)
-        } else {
-            crate::budgeted::Control::lock(o, &set.stores)?
-                .get(&id)
-                .is_some_and(|store| {
-                    crate::sparql::extensions::owns_writer(store)
-                        || super::compaction::owns_compaction(store)
-                })
-        };
+        let held = owns_publish_tail_id(id)
+            || if id == self.dataset_id() {
+                crate::sparql::extensions::owns_writer(self)
+                    || super::compaction::owns_compaction(self)
+            } else {
+                crate::budgeted::Control::lock(o, &set.stores)?
+                    .get(&id)
+                    .is_some_and(|store| {
+                        crate::sparql::extensions::owns_writer(store)
+                            || super::compaction::owns_compaction(store)
+                    })
+            };
         if held {
             return Err(Error::Conflict(
                 "branch operation would wait for this thread's open write transaction".into(),
@@ -8093,6 +8121,8 @@ mod source_tests {
         let (cmp_waiting_tx, cmp_waiting_rx) = mpsc::channel();
         let (trigger_del_tx, trigger_del_rx) = mpsc::channel();
         let trigger_del_rx = Mutex::new(trigger_del_rx);
+        let del_outcome = Arc::new(Mutex::new(None));
+        let del_outcome_hook = del_outcome.clone();
         let main_for_hook = main.clone();
         dev.set_failpoint(
             "before-publish-gate",
@@ -8102,13 +8132,13 @@ mod source_tests {
                     .lock()
                     .recv_timeout(Duration::from_secs(30))
                     .expect("test should trigger deletion after compaction starts waiting");
+                let (del_tx, del_rx) = mpsc::channel();
                 let main_del = main_for_hook.clone();
-                std::thread::spawn(move || main_del.delete_branch("dev", true))
-                    .join()
-                    .expect("delete thread should not panic")
-                    .expect(
-                        "forced deletion must complete while writer waits and compaction contends",
-                    );
+                std::thread::spawn(move || {
+                    let _ = del_tx.send(main_del.delete_branch("dev", true));
+                });
+                // Bounded wait releases the writer on regression instead of hanging the test runner.
+                *del_outcome_hook.lock() = Some(del_rx.recv_timeout(Duration::from_secs(10)));
             })),
         );
 
@@ -8149,6 +8179,12 @@ mod source_tests {
         dev.set_failpoint("before-publish-gate", None);
         dev.set_failpoint("writer-acquiring", None);
 
+        del_outcome
+            .lock()
+            .take()
+            .expect("before-publish-gate hook should have recorded deletion outcome")
+            .expect("forced deletion must not deadlock while writer waits and compaction contends")
+            .expect("forced deletion must succeed");
         let w_err = writer_res.expect_err("writer resuming after forced deletion must fail");
         assert_eq!(w_err.code(), "no-such-branch", "{w_err:?}");
         let c_err = cmp_res.expect_err("compaction waiting on writer must abort on forced delete");
@@ -8348,8 +8384,16 @@ mod source_tests {
                 "snapshot must not yet reflect the commit while paused in CommitGuard::committed"
             );
 
+            let (tombstone_tx, tombstone_rx) = mpsc::channel();
+            main.set_failpoint(
+                "branch-delete-committed",
+                Some(Arc::new(move |_| {
+                    let _ = tombstone_tx.send(());
+                })),
+            );
             let (del_done_tx, del_done_rx) = mpsc::channel();
             let main_del = main.clone();
+            let target_at_del = target.clone();
             let del_thread = std::thread::spawn(move || {
                 let res = main_del.delete_branch_with(
                     "target",
@@ -8359,10 +8403,16 @@ mod source_tests {
                         release_holds: false,
                     },
                 );
-                let _ = del_done_tx.send(res);
+                let snap_at_return = target_at_del.snapshot().commit;
+                let _ = del_done_tx.send((res, snap_at_return));
             });
 
-            // Forced deletion/retirement must wait for the admitted direct publish tail.
+            // Wait until deletion has actually committed the tombstone and reached the
+            // post-tombstone drain phase, then prove it stays blocked on the publish tail.
+            tombstone_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("deletion should reach post-tombstone drain phase while callback pauses");
+            main.set_failpoint("branch-delete-committed", None);
             assert!(
                 del_done_rx
                     .recv_timeout(Duration::from_millis(250))
@@ -8371,7 +8421,7 @@ mod source_tests {
             );
 
             go_tx.send(()).unwrap();
-            let del_res = del_done_rx
+            let (del_res, snap_at_del_return) = del_done_rx
                 .recv_timeout(Duration::from_secs(30))
                 .expect("deletion should complete once CommitGuard::committed finishes");
             del_thread.join().unwrap();
@@ -8380,14 +8430,341 @@ mod source_tests {
             target.set_guard(None);
 
             assert_eq!(
-                target.snapshot().commit,
-                committed_seq,
-                "persistent={persistent} retire={retire}: snapshot must already be installed before deletion returns"
+                snap_at_del_return, committed_seq,
+                "persistent={persistent} retire={retire}: snapshot must already be installed when deletion returns"
             );
             if persistent && !retire {
                 let branch_dir = root.join(BRANCHES_DIR).join(info.id.to_string());
                 assert!(!branch_dir.exists(), "deleted branch dir must be removed");
             }
+        }
+    }
+
+    #[test]
+    fn bulk_committed_callback_self_delete_returns_conflict_before_tombstone() {
+        use crate::guard::{
+            Candidate, CommitGuard, GuardMode, GuardStatus, Severity, ValidationSummary,
+        };
+
+        struct SelfDeleteGuard {
+            main: Arc<Store>,
+            reparent: bool,
+            outcome: Mutex<Option<Result<()>>>,
+        }
+        impl CommitGuard for SelfDeleteGuard {
+            fn check(&self, _: &Candidate<'_>) -> Result<ValidationSummary> {
+                Ok(ValidationSummary::empty(
+                    GuardStatus::Passed,
+                    GuardMode::Reject,
+                    Severity::Violation,
+                ))
+            }
+            fn committed(&self, _: u64) {
+                let res = self.main.delete_branch_with(
+                    "target",
+                    &branch::DeleteOptions {
+                        force: true,
+                        reparent: self.reparent,
+                        release_holds: false,
+                    },
+                );
+                *self.outcome.lock() = Some(res);
+            }
+            fn describe(&self) -> String {
+                "self-delete inside bulk CommitGuard::committed".into()
+            }
+        }
+
+        for reparent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("db");
+            let main = Arc::new(
+                Store::open(
+                    &root,
+                    StoreOptions {
+                        bulk_threshold: 0,
+                        ..StoreOptions::default()
+                    },
+                )
+                .unwrap(),
+            );
+            crate::sparql::update::update(
+                &main,
+                "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+                &Default::default(),
+            )
+            .unwrap();
+            let info = main
+                .create_branch("target", &BranchOptions::default())
+                .unwrap();
+            if reparent {
+                main.create_branch(
+                    "child",
+                    &BranchOptions {
+                        from: "target".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            let target = main.branch("target").unwrap().shared().unwrap();
+            let seq_before = target.snapshot().commit;
+            let guard = Arc::new(SelfDeleteGuard {
+                main: main.clone(),
+                reparent,
+                outcome: Mutex::new(None),
+            });
+            target.set_guard(Some(guard.clone()));
+
+            let loaded = target
+                .load(&[crate::io::Source::from_bytes(
+                    concat!(
+                        "<urn:reentrant:1> <urn:p> \"bulk-1\" .\n",
+                        "<urn:reentrant:2> <urn:p> \"bulk-2\" .\n",
+                        "<urn:reentrant:3> <urn:p> \"bulk-3\" .\n",
+                        "<urn:reentrant:4> <urn:p> \"bulk-4\" .\n",
+                    )
+                    .as_bytes()
+                    .to_vec(),
+                    oxrdfio::RdfFormat::NTriples,
+                    None,
+                )])
+                .expect("admitted bulk commit must complete cleanly");
+            assert_eq!(loaded, 4);
+            assert_eq!(target.snapshot().commit, seq_before + 1);
+
+            let del_err = guard
+                .outcome
+                .lock()
+                .take()
+                .expect("CommitGuard::committed must have executed")
+                .expect_err("reentrant self-delete inside bulk CommitGuard::committed must refuse");
+            assert!(
+                matches!(del_err, Error::Conflict(_)),
+                "reparent={reparent}: expected Conflict, got {del_err:?}"
+            );
+            // Branch table must not have been tombstoned or retired.
+            let still_listed = main
+                .branch_info("target")
+                .expect("target branch must remain listed after reentrant conflict");
+            assert_eq!(still_listed.id, info.id);
+            target.set_guard(None);
+        }
+    }
+
+    #[test]
+    fn controlled_head_read_and_rejected_pin_reconcile_writer_cleanup() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // 1. Controlled `head_commit_until` holds the writer mutex while forced deletion
+        //    commits and calls `request_writer_cleanup()`. When `head_commit_until`
+        //    unlocks, its `WriterLockGuard::drop` must drain full cleanup immediately.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("db");
+            let main = Arc::new(
+                Store::open(
+                    &root,
+                    StoreOptions {
+                        group_commit: true,
+                        ..StoreOptions::default()
+                    },
+                )
+                .unwrap(),
+            );
+            crate::sparql::update::update(
+                &main,
+                "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+                &Default::default(),
+            )
+            .unwrap();
+            main.create_branch("raw", &BranchOptions::default())
+                .unwrap();
+            let raw = main.branch("raw").unwrap().shared().unwrap();
+            let durable_before = raw.snapshot().commit;
+
+            let (enq_tx, enq_rx) = mpsc::channel();
+            let (enq_go_tx, enq_go_rx) = mpsc::channel();
+            let enq_go_rx = Mutex::new(enq_go_rx);
+            raw.set_failpoint(
+                "group-appended",
+                Some(Arc::new(move |_| {
+                    let _ = enq_tx.send(());
+                    let _ = enq_go_rx.lock().recv_timeout(Duration::from_secs(30));
+                })),
+            );
+            let raw_w = raw.clone();
+            let writer_thread = std::thread::spawn(move || {
+                crate::sparql::update::update(
+                    &raw_w,
+                    "INSERT DATA { <urn:raw> <urn:p> \"pending\" }",
+                    &Default::default(),
+                )
+            });
+            enq_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("grouped commit should pause at group-appended after releasing writer");
+
+            // Now `head_commit_until` takes the controlled writer lock and pauses at
+            // `group-settling` while STILL holding `WriterLockGuard`.
+            let (settling_tx, settling_rx) = mpsc::channel();
+            let (settling_go_tx, settling_go_rx) = mpsc::channel();
+            let settling_go_rx = Mutex::new(settling_go_rx);
+            raw.set_failpoint(
+                "group-settling",
+                Some(Arc::new(move |_| {
+                    let _ = settling_tx.send(());
+                    let _ = settling_go_rx.lock().recv_timeout(Duration::from_secs(30));
+                })),
+            );
+            let raw_reader = raw.clone();
+            let head_thread = std::thread::spawn(move || {
+                raw_reader.head_commit_until(&crate::guard::WriteOptions {
+                    deadline: Some(std::time::Instant::now() + Duration::from_secs(30)),
+                    ..Default::default()
+                })
+            });
+            settling_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("head_commit_until should hold writer at group-settling");
+
+            // Forced deletion drains and fails the queued commit, calls
+            // `request_writer_cleanup()` (which misses `try_lock` while
+            // `head_commit_until` holds the mutex), and completes.
+            main.delete_branch("raw", true).unwrap();
+            assert!(
+                raw.branching.writer_cleanup.pending.load(Ordering::SeqCst),
+                "cleanup must remain pending while head_commit_until holds the writer mutex"
+            );
+
+            settling_go_tx.send(()).unwrap();
+            enq_go_tx.send(()).unwrap();
+            let _ = head_thread.join().unwrap();
+            let w_err = writer_thread
+                .join()
+                .unwrap()
+                .expect_err("unsynced grouped commit must fail after forced deletion");
+            assert_eq!(w_err.code(), "no-such-branch", "{w_err:?}");
+            raw.set_failpoint("group-appended", None);
+            raw.set_failpoint("group-settling", None);
+
+            // Inspect raw writer state directly BEFORE any other operation can repair it.
+            assert!(
+                !raw.branching.writer_cleanup.pending.load(Ordering::SeqCst),
+                "head_commit_until release must have drained pending cleanup"
+            );
+            let w = raw.writer.lock();
+            assert!(w.poisoned, "deleted branch writer must be poisoned");
+            assert!(w.tap.is_none(), "deleted branch tap must be cleared");
+            assert!(
+                w.staged.is_none(),
+                "rejected speculative snapshot must be cleared from w.staged"
+            );
+            assert_eq!(
+                w.head.seq, durable_before,
+                "writer head must reconcile to durable commit"
+            );
+        }
+
+        // 2. Rejected `try_pin_published_writer` consuming `pending` must still perform
+        //    full reconciliation (`w.poisoned`, `w.tap`, `w.staged`, `w.head`).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("db");
+            let main = Arc::new(
+                Store::open(
+                    &root,
+                    StoreOptions {
+                        group_commit: true,
+                        ..StoreOptions::default()
+                    },
+                )
+                .unwrap(),
+            );
+            crate::sparql::update::update(
+                &main,
+                "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+                &Default::default(),
+            )
+            .unwrap();
+            main.create_branch("pin", &BranchOptions::default())
+                .unwrap();
+            let pin = main.branch("pin").unwrap().shared().unwrap();
+            let durable_before = pin.snapshot().commit;
+
+            let (enq_tx, enq_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel();
+            let go_rx = Mutex::new(go_rx);
+            pin.set_failpoint(
+                "group-enqueued-writer-held",
+                Some(Arc::new(move |_| {
+                    let _ = enq_tx.send(());
+                    let _ = go_rx.lock().recv_timeout(Duration::from_secs(30));
+                })),
+            );
+            let pin_w = pin.clone();
+            let writer_thread = std::thread::spawn(move || {
+                crate::sparql::update::update(
+                    &pin_w,
+                    "INSERT DATA { <urn:pin> <urn:p> \"speculative\" }",
+                    &Default::default(),
+                )
+            });
+            enq_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("grouped writer should pause after setting w.staged and w.head");
+
+            // Fail the coordinator via branch closure BEFORE setting `writer_cleanup.pending`,
+            // then let the grouped writer unlock with `w.staged` and speculative `w.head`
+            // still present on `w` (the exact window before deleter calls `request_writer_cleanup`).
+            pin.branching.deleted.store(true, Ordering::Release);
+            let _ = pin.group.as_ref().unwrap().close_and_drain(&pin);
+            go_tx.send(()).unwrap();
+            let err = writer_thread
+                .join()
+                .unwrap()
+                .expect_err("unsynced grouped write must fail");
+            assert_eq!(err.code(), "no-such-branch", "{err:?}");
+            pin.set_failpoint("group-enqueued-writer-held", None);
+
+            // Confirm speculative state is still on `w` before the rejected pin runs.
+            {
+                let w = pin.writer.lock();
+                assert!(w.staged.is_some());
+                assert_eq!(w.head.seq, durable_before + 1);
+            }
+
+            // Simulate deleter arming `writer_cleanup` right as a rejected pin drops.
+            pin.branching
+                .writer_cleanup
+                .deleted
+                .store(true, Ordering::Release);
+            pin.branching
+                .writer_cleanup
+                .pending
+                .store(true, Ordering::SeqCst);
+            assert!(
+                pin.try_pin_published_writer().is_none(),
+                "pin on deleted/speculative branch must be rejected"
+            );
+
+            // Inspect writer state directly BEFORE any other operation can repair it.
+            assert!(
+                !pin.branching.writer_cleanup.pending.load(Ordering::SeqCst),
+                "rejected PublishedWriter::drop must have drained pending cleanup"
+            );
+            let w = pin.writer.lock();
+            assert!(w.poisoned, "rejected pin must poison deleted branch writer");
+            assert!(w.tap.is_none(), "rejected pin must clear tap");
+            assert!(
+                w.staged.is_none(),
+                "rejected pin must clear rejected w.staged instead of leaving it behind"
+            );
+            assert_eq!(
+                w.head.seq, durable_before,
+                "rejected pin must reconcile speculative w.head to durable commit"
+            );
         }
     }
 }

@@ -1939,7 +1939,7 @@ impl Store {
                 }));
             }
         }
-        let _publish_tail = self.branching.publish_tails.enter();
+        let _publish_tail = self.branching.publish_tails.enter(self.dataset_id());
         drop(publish_fence);
 
         // Update history's current generation end.
@@ -2588,7 +2588,7 @@ impl Store {
                 rollback_annotations_file.as_deref(),
             );
         }
-        let _publish_tail = self.branching.publish_tails.enter();
+        let _publish_tail = self.branching.publish_tails.enter(self.dataset_id());
         drop(publish_fence);
 
         // Register adopted generation in history outside `publish_fence` and BEFORE
