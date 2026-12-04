@@ -16,10 +16,14 @@
 //! * **Unified mixed-analyzer phrases:** [`Bm25fPhraseQuery`] accepts both single-token
 //!   and multi-token per-field specs (e.g. when one field's analyzer drops a stop word in
 //!   `"the quick"`), combining all field contributions under a single `k1` saturation.
-//! * **Per-segment prefix bounds:** Phrase-prefix queries (`"quick bro"*`) expand up to
-//!   50 completions per segment independently (matching Tantivy's per-segment bound).
+//! * **Per-segment prefix bounds:** Multi-token phrase-prefix queries (`"quick bro"*`)
+//!   expand up to 50 completions per segment independently (matching Tantivy's per-segment
+//!   bound), while single-token quoted prefixes (`"bro"*` or analyzer-collapsed `"the bro"*`)
+//!   preserve full prefix coverage via a min-heap k-way postings union.
 //! * **Numerical stability:** All intermediates use `f64` and `(k1 + 1) / (1 + k1 / pseudo_tf)`.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::postings::{Postings, SegmentPostings};
@@ -177,6 +181,119 @@ fn collection_doc_counts(
 
 /// Counts live distinct documents containing at least one of `terms` within a single
 /// segment, using an O(1) frequency shortcut for delete-free single-term segments.
+/// Min-heap k-way union over an arbitrary number of `SegmentPostings` cursors.
+///
+/// Only advances cursors positioned at the current minimum `DocId` (or below a `seek`
+/// target), giving `O(total_postings * log(active_cursors))` work instead of `O(docs * cursors)`.
+struct PostingsUnion {
+    postings: Vec<SegmentPostings>,
+    heap: BinaryHeap<Reverse<(DocId, usize)>>,
+    doc: DocId,
+    /// Cursor indices currently positioned at `self.doc`.
+    at_doc: Vec<usize>,
+    size_hint: u32,
+}
+
+impl PostingsUnion {
+    fn new(postings: Vec<SegmentPostings>) -> Option<Self> {
+        let mut size_hint = 0u32;
+        let mut entries = Vec::with_capacity(postings.len());
+        for (idx, p) in postings.iter().enumerate() {
+            let d = p.doc();
+            if d != TERMINATED {
+                size_hint = size_hint.max(p.size_hint());
+                entries.push(Reverse((d, idx)));
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let mut union = Self {
+            postings,
+            heap: BinaryHeap::from(entries),
+            doc: TERMINATED,
+            at_doc: Vec::new(),
+            size_hint,
+        };
+        union.pull_min();
+        (union.doc != TERMINATED).then_some(union)
+    }
+
+    fn pull_min(&mut self) {
+        self.at_doc.clear();
+        let Some(Reverse((min_doc, first_idx))) = self.heap.pop() else {
+            self.doc = TERMINATED;
+            return;
+        };
+        self.doc = min_doc;
+        self.at_doc.push(first_idx);
+        while let Some(&Reverse((d, _))) = self.heap.peek() {
+            if d != min_doc {
+                break;
+            }
+            let Reverse((_, idx)) = self.heap.pop().unwrap();
+            self.at_doc.push(idx);
+        }
+    }
+
+    #[inline]
+    fn doc(&self) -> DocId {
+        self.doc
+    }
+
+    #[inline]
+    fn term_freq(&self) -> u32 {
+        self.at_doc
+            .iter()
+            .map(|&idx| self.postings[idx].term_freq())
+            .sum()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> u32 {
+        self.size_hint
+    }
+
+    fn advance(&mut self) -> DocId {
+        if self.doc == TERMINATED {
+            return TERMINATED;
+        }
+        for &idx in &self.at_doc {
+            let next = self.postings[idx].advance();
+            if next != TERMINATED {
+                self.heap.push(Reverse((next, idx)));
+            }
+        }
+        self.pull_min();
+        self.doc
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        if target <= self.doc || self.doc == TERMINATED {
+            return self.doc;
+        }
+        for &idx in &self.at_doc {
+            let next = self.postings[idx].seek(target);
+            if next != TERMINATED {
+                self.heap.push(Reverse((next, idx)));
+            }
+        }
+        self.at_doc.clear();
+        while let Some(&Reverse((d, _))) = self.heap.peek() {
+            if d >= target {
+                break;
+            }
+            let Reverse((_, idx)) = self.heap.pop().unwrap();
+            let next = self.postings[idx].seek(target);
+            if next != TERMINATED {
+                self.heap.push(Reverse((next, idx)));
+            }
+        }
+        self.pull_min();
+        self.doc
+    }
+}
+
 fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Result<u64> {
     if terms.is_empty() {
         return Ok(0);
@@ -213,24 +330,17 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
             postings.push(p);
         }
     }
-    if postings.is_empty() {
+    let Some(mut union) = PostingsUnion::new(postings) else {
         return Ok(0);
-    }
+    };
 
     let mut count = 0u64;
-    let mut cur = postings.iter().map(DocSet::doc).min().unwrap_or(TERMINATED);
+    let mut cur = union.doc();
     while cur != TERMINATED {
         if alive.is_none_or(|a| a.is_alive(cur)) {
             count = count.saturating_add(1);
         }
-        let mut next_min = TERMINATED;
-        for p in &mut postings {
-            let d = if p.doc() == cur { p.advance() } else { p.doc() };
-            if d < next_min {
-                next_min = d;
-            }
-        }
-        cur = next_min;
+        cur = union.advance();
     }
     Ok(count)
 }
@@ -932,8 +1042,9 @@ enum FieldMatcherKind {
     /// Single exact term (no positions needed; used when a field's analyzer collapsed a
     /// multi-word phrase to 1 token, e.g. by removing stop words).
     SingleTerm(Box<SegmentPostings>),
-    /// Single prefix slot expanded per segment (e.g. `"the bro"*` after stop-word removal).
-    SinglePrefix(Vec<SegmentPostings>),
+    /// Single prefix slot expanded per segment with min-heap k-way postings union
+    /// (e.g. `"bro"*` or `"the bro"*` after stop-word removal).
+    SinglePrefix(Box<PostingsUnion>),
     /// Multi-token exact, sloppy, or prefix phrase requiring position intersection.
     Multi {
         exact: Vec<(i64, SegmentPostings)>,
@@ -998,7 +1109,7 @@ impl PhraseFieldMatcher {
             }));
         }
 
-        // Case 2: single prefix slot (no head exact terms -> full prefix coverage)
+        // Case 2: single prefix slot (no head exact terms -> full prefix coverage via min-heap union)
         if pf.exact_terms.is_empty()
             && let Some((_, ref prefix_str)) = pf.prefix_slot
         {
@@ -1011,21 +1122,18 @@ impl PhraseFieldMatcher {
                     ps.push(p);
                 }
             }
-            if ps.is_empty() {
+            let Some(union) = PostingsUnion::new(ps) else {
                 return Ok(None);
-            }
-            let doc = ps.iter().map(DocSet::doc).min().unwrap_or(TERMINATED);
+            };
+            let doc = union.doc();
             let phrase_tf = if scoring_enabled {
-                ps.iter()
-                    .filter(|p| p.doc() == doc)
-                    .map(Postings::term_freq)
-                    .sum()
+                union.term_freq()
             } else {
                 1
             };
             return Ok(Some(Self {
                 field_idx,
-                kind: FieldMatcherKind::SinglePrefix(ps),
+                kind: FieldMatcherKind::SinglePrefix(Box::new(union)),
                 doc,
                 phrase_tf,
                 fieldnorms,
@@ -1184,22 +1292,10 @@ impl PhraseFieldMatcher {
                 }
                 self.doc
             }
-            FieldMatcherKind::SinglePrefix(ps) => {
-                let cur = self.doc;
-                let mut min_doc = TERMINATED;
-                for p in ps.iter_mut() {
-                    let d = if p.doc() == cur { p.advance() } else { p.doc() };
-                    if d < min_doc {
-                        min_doc = d;
-                    }
-                }
-                self.doc = min_doc;
+            FieldMatcherKind::SinglePrefix(union) => {
+                self.doc = union.advance();
                 if self.doc != TERMINATED && scoring_enabled {
-                    self.phrase_tf = ps
-                        .iter()
-                        .filter(|p| p.doc() == min_doc)
-                        .map(Postings::term_freq)
-                        .sum();
+                    self.phrase_tf = union.term_freq();
                 }
                 self.doc
             }
@@ -1223,25 +1319,10 @@ impl PhraseFieldMatcher {
                 }
                 self.doc
             }
-            FieldMatcherKind::SinglePrefix(ps) => {
-                let mut min_doc = TERMINATED;
-                for p in ps.iter_mut() {
-                    let d = if p.doc() < target {
-                        p.seek(target)
-                    } else {
-                        p.doc()
-                    };
-                    if d < min_doc {
-                        min_doc = d;
-                    }
-                }
-                self.doc = min_doc;
+            FieldMatcherKind::SinglePrefix(union) => {
+                self.doc = union.seek(target);
                 if self.doc != TERMINATED && scoring_enabled {
-                    self.phrase_tf = ps
-                        .iter()
-                        .filter(|p| p.doc() == min_doc)
-                        .map(Postings::term_freq)
-                        .sum();
+                    self.phrase_tf = union.term_freq();
                 }
                 self.doc
             }
@@ -1255,9 +1336,7 @@ impl PhraseFieldMatcher {
     fn size_hint(&self) -> u32 {
         match &self.kind {
             FieldMatcherKind::SingleTerm(p) => p.size_hint(),
-            FieldMatcherKind::SinglePrefix(ps) => {
-                ps.iter().map(DocSet::size_hint).max().unwrap_or(0)
-            }
+            FieldMatcherKind::SinglePrefix(union) => union.size_hint(),
             FieldMatcherKind::Multi { exact, .. } => {
                 exact.iter().map(|(_, p)| p.size_hint()).min().unwrap_or(0)
             }

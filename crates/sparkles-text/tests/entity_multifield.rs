@@ -2534,3 +2534,181 @@ fn create_retains_exclusive_writer_against_competing_open() {
         );
     }
 }
+
+/// R4 P2 #1: An abandoned partial init (simulating an abrupt exit between publication and
+/// the final `entity.meta` rename) is safely recovered on retry, while unrelated sentinel
+/// files and live locked inits are never touched.
+#[test]
+fn abandoned_partial_init_recovers_on_retry_while_preserving_sentinels_and_live_locks() {
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
+
+    // 1. Simulated abrupt exit leaving only init-owned files and an unlocked `.entity.init.lock`
+    let abandoned = TempDir::new("abandoned-init");
+    std::fs::write(abandoned.path().join("meta.json"), b"{}").unwrap();
+    std::fs::write(abandoned.path().join(".entity.meta.staged"), b"partial").unwrap();
+    std::fs::write(abandoned.path().join(".entity.init.lock"), b"").unwrap();
+
+    assert!(EntityIndex::open(abandoned.path()).is_err());
+    {
+        let mut idx =
+            EntityIndex::create_with_budget(abandoned.path(), cfg.clone(), test_budget()).unwrap();
+        idx.upsert_entity(
+            EntityDocument::new(EntityId::new("ex:recovered")).with_field("title", "clean"),
+        )
+        .unwrap();
+        idx.commit().unwrap();
+    }
+    assert_eq!(
+        subjects(
+            &EntityIndex::open_read_only(abandoned.path())
+                .unwrap()
+                .search("clean", &EntitySearchOptions::new())
+                .unwrap()
+        ),
+        vec!["ex:recovered"]
+    );
+
+    // 2. Same init files PLUS an unrelated sentinel file -> create MUST refuse and preserve sentinel
+    let with_sentinel = TempDir::new("abandoned-with-sentinel");
+    std::fs::write(with_sentinel.path().join("meta.json"), b"{}").unwrap();
+    std::fs::write(with_sentinel.path().join(".entity.meta.staged"), b"partial").unwrap();
+    std::fs::write(with_sentinel.path().join(".entity.init.lock"), b"").unwrap();
+    std::fs::write(with_sentinel.path().join("sentinel.txt"), b"keep me").unwrap();
+
+    assert!(
+        EntityIndex::create_with_budget(with_sentinel.path(), cfg.clone(), test_budget()).is_err()
+    );
+    assert_eq!(
+        std::fs::read(with_sentinel.path().join("sentinel.txt")).unwrap(),
+        b"keep me"
+    );
+
+    // 3. Actively locked `.entity.init.lock` (simulating a live concurrent creator) ->
+    //    create MUST refuse without deleting any file
+    let live_locked = TempDir::new("live-init-lock");
+    std::fs::write(live_locked.path().join("meta.json"), b"{}").unwrap();
+    std::fs::write(live_locked.path().join(".entity.meta.staged"), b"in-flight").unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(live_locked.path().join(".entity.init.lock"))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    assert!(EntityIndex::create_with_budget(live_locked.path(), cfg, test_budget()).is_err());
+    assert!(live_locked.path().join("meta.json").exists());
+    assert!(live_locked.path().join(".entity.meta.staged").exists());
+    drop(lock_file);
+}
+
+/// R4 P2 #2: Broad 1-token quoted prefixes with 1,000+ distinct completions in one segment
+/// execute via min-heap k-way postings union (no quadratic cursor scan), preserving full
+/// coverage, multi-term frequency summation, bounded top-k, and conjunction seek.
+#[test]
+fn broad_one_token_prefix_scales_past_1000_completions_in_one_segment() {
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["ex:title"])]);
+    let mut idx = EntityIndex::in_ram_with_budget(cfg, test_budget()).unwrap();
+    idx.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy))
+        .unwrap();
+
+    // 1,200 distinct entities in ONE segment with unique prefix completions `bro0000..bro1199`.
+    // Entity `ex:e0600` has TWO distinct prefix completions (`bro0600 bro9999`) so its summed
+    // term frequency across heap cursors strictly outscores single-completion matches.
+    let docs = (0..1_200).map(|i| {
+        let graph = if i % 100 == 0 {
+            "ex:g_special"
+        } else {
+            DEFAULT_GRAPH_IRI
+        };
+        let text = if i == 600 {
+            format!("bro{i:04} bro9999")
+        } else {
+            format!("bro{i:04} filler")
+        };
+        EntityDocument::new(EntityId::in_graph(format!("ex:e{i:04}"), graph))
+            .with_field("title", text)
+    });
+    idx.index_entities_streaming(docs).unwrap();
+    idx.commit().unwrap();
+
+    // Full coverage across all 1,200 completions
+    let all = idx
+        .search(r#"title:"bro"*"#, &EntitySearchOptions::new())
+        .unwrap();
+    assert_eq!(all.len(), 1_200);
+    assert_eq!(all[0].id.subject, "ex:e0600");
+    assert!(all[0].score > all[1].score);
+    assert!(all.iter().all(|h| h.score.is_finite() && h.score > 0.0));
+
+    // Bounded top-k with limit=5
+    let top5 = idx
+        .search(r#"title:"bro"*"#, &EntitySearchOptions::new().with_limit(5))
+        .unwrap();
+    assert_eq!(top5.len(), 5);
+    assert_eq!(top5[0].id.subject, "ex:e0600");
+
+    // Conjunction + graph filter exercises `PostingsUnion::seek` skipping non-matching docs
+    let filtered = idx
+        .search(
+            r#"title:"bro"*"#,
+            &EntitySearchOptions::new().with_graph(GraphFilter::Only(vec!["ex:g_special".into()])),
+        )
+        .unwrap();
+    assert_eq!(filtered.len(), 12);
+    assert_eq!(filtered[0].id.subject, "ex:e0600");
+}
+
+/// R4 P2 #3: Valid non-UTF-8 Unix directory names (containing byte `0xff`) succeed cleanly
+/// for both non-existent and pre-created empty destinations.
+#[cfg(unix)]
+#[test]
+fn create_and_open_support_non_utf8_unix_directory_names() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent = TempDir::new("non-utf8-parent");
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
+
+    // 1. Non-existent target with raw `0xff` byte in leaf name
+    let missing_leaf = parent.path().join(OsStr::from_bytes(b"index-\xff-new"));
+    {
+        let mut idx =
+            EntityIndex::create_with_budget(&missing_leaf, cfg.clone(), test_budget()).unwrap();
+        idx.upsert_entity(
+            EntityDocument::new(EntityId::new("ex:raw1")).with_field("title", "bytes"),
+        )
+        .unwrap();
+        idx.commit().unwrap();
+    }
+    let reopened1 = EntityIndex::open_read_only(&missing_leaf).unwrap();
+    assert_eq!(
+        subjects(
+            &reopened1
+                .search("bytes", &EntitySearchOptions::new())
+                .unwrap()
+        ),
+        vec!["ex:raw1"]
+    );
+
+    // 2. Existing empty directory with raw `0xff` byte in leaf name
+    let existing_leaf = parent.path().join(OsStr::from_bytes(b"index-\xff-empty"));
+    std::fs::create_dir(&existing_leaf).unwrap();
+    {
+        let mut idx = EntityIndex::create_with_budget(&existing_leaf, cfg, test_budget()).unwrap();
+        idx.upsert_entity(
+            EntityDocument::new(EntityId::new("ex:raw2")).with_field("title", "unix"),
+        )
+        .unwrap();
+        idx.commit().unwrap();
+    }
+    let reopened2 = EntityIndex::open_read_only(&existing_leaf).unwrap();
+    assert_eq!(
+        subjects(
+            &reopened2
+                .search("unix", &EntitySearchOptions::new())
+                .unwrap()
+        ),
+        vec!["ex:raw2"]
+    );
+}

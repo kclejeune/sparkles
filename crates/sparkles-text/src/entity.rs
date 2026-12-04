@@ -1481,9 +1481,90 @@ mod index_impl {
         }
     }
 
-    /// Resolves `dir` into an absolute path with no trailing `.` components, verifying
-    /// that an existing target is an empty directory.
-    fn resolve_create_target(dir: &Path) -> Result<PathBuf> {
+    const STAGED_META_FILE_NAME: &str = ".entity.meta.staged";
+    const INIT_LOCK_FILE_NAME: &str = ".entity.init.lock";
+    const INIT_OWNED_FILES: &[&str] = &[
+        "meta.json",
+        ".managed.json",
+        STAGED_META_FILE_NAME,
+        INIT_LOCK_FILE_NAME,
+        ".tantivy-meta.lock",
+        ".tantivy-writer.lock",
+    ];
+
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static TEST_FAIL_STAGE_META: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static TEST_FAIL_AFTER_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    struct CreateTarget {
+        path: PathBuf,
+        existed_as_empty_dir: bool,
+    }
+
+    /// Cleans up an abandoned `create` directory left behind by an abrupt process exit
+    /// between directory publication and the final `entity.meta` rename.
+    ///
+    /// Returns `Ok(true)` only when:
+    /// 1. `entity.meta` does not exist (never touches a committed index),
+    /// 2. `.entity.init.lock` exists and is unlocked (never interferes with a live creator),
+    /// 3. every entry in `dir` belongs to `INIT_OWNED_FILES` (never deletes unrelated files).
+    fn recover_abandoned_init(dir: &Path) -> Result<bool> {
+        if dir.join(META_FILE_NAME).exists() {
+            return Ok(false);
+        }
+        let lock_path = dir.join(INIT_LOCK_FILE_NAME);
+        if !lock_path.exists() {
+            return Ok(false);
+        }
+        let all_entries_owned = |d: &Path| -> Result<bool> {
+            for entry in std::fs::read_dir(d)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else {
+                    return Ok(false);
+                };
+                if !INIT_OWNED_FILES.contains(&s) || !entry.file_type()?.is_file() {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        if !all_entries_owned(dir)? {
+            return Ok(false);
+        }
+
+        let lock_file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(EntityError::Io(e)),
+        };
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::fs::TryLockError::Error(e)) => return Err(EntityError::Io(e)),
+        }
+
+        // Re-verify invariants while holding the exclusive lock to rule out races with a
+        // creator that completed and unlinked `.entity.init.lock` just before `try_lock`.
+        if dir.join(META_FILE_NAME).exists() || !lock_path.exists() || !all_entries_owned(dir)? {
+            return Ok(false);
+        }
+        for &name in INIT_OWNED_FILES {
+            if name != INIT_LOCK_FILE_NAME {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+        }
+        let _ = std::fs::remove_file(&lock_path);
+        drop(lock_file);
+        Ok(true)
+    }
+
+    /// Resolves `dir` into an absolute byte-preserving path with no trailing `.`
+    /// components, verifying that an existing target is an empty directory (or an
+    /// abandoned partial init left by an abrupt process exit).
+    fn resolve_create_target(dir: &Path) -> Result<CreateTarget> {
         if dir.exists() {
             if !dir.is_dir() {
                 return Err(EntityError::Index(format!(
@@ -1492,15 +1573,22 @@ mod index_impl {
                 )));
             }
             if std::fs::read_dir(dir)?.next().is_some() {
-                return Err(EntityError::Index(format!(
-                    "target directory {} is not empty",
-                    dir.display()
-                )));
+                let recovered = recover_abandoned_init(dir)?;
+                if !recovered || std::fs::read_dir(dir)?.next().is_some() {
+                    return Err(EntityError::Index(format!(
+                        "target directory {} is not empty",
+                        dir.display()
+                    )));
+                }
             }
-            return Ok(std::fs::canonicalize(dir)?);
+            return Ok(CreateTarget {
+                path: std::fs::canonicalize(dir)?,
+                existed_as_empty_dir: true,
+            });
         }
 
-        // Normalize away `.` components without requiring the leaf directory to exist yet.
+        // Normalize away `.` components without requiring the leaf directory to exist yet
+        // and without requiring UTF-8 directory names.
         let mut norm = PathBuf::new();
         for comp in dir.components() {
             if comp != std::path::Component::CurDir {
@@ -1520,12 +1608,16 @@ mod index_impl {
             }
             _ => std::fs::canonicalize(std::env::current_dir()?)?,
         };
-        Ok(parent.join(leaf))
+        Ok(CreateTarget {
+            path: parent.join(leaf),
+            existed_as_empty_dir: false,
+        })
     }
 
     /// RAII guard owning an isolated sibling staging directory used during `create`.
-    /// Retries sequence numbers on `AlreadyExists` (handling stale orphans across PID
-    /// reuse) and never modifies or deletes anything inside the caller's target directory.
+    /// Preserves non-UTF-8 Unix path bytes, retries sequence numbers on `AlreadyExists`
+    /// (handling stale orphans across PID reuse), and never modifies or deletes anything
+    /// inside the caller's target directory.
     struct StageDirGuard {
         stage_dir: PathBuf,
         active: bool,
@@ -1533,15 +1625,12 @@ mod index_impl {
 
     impl StageDirGuard {
         fn create_sibling(resolved_target: &Path) -> Result<Self> {
-            let base_name = resolved_target
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| {
-                    EntityError::Index(format!(
-                        "cannot allocate staging directory for target {}",
-                        resolved_target.display()
-                    ))
-                })?;
+            let base_name = resolved_target.file_name().ok_or_else(|| {
+                EntityError::Index(format!(
+                    "cannot allocate staging directory for target {}",
+                    resolved_target.display()
+                ))
+            })?;
             let parent = resolved_target.parent().ok_or_else(|| {
                 EntityError::Index(format!(
                     "target directory {} has no parent directory",
@@ -1549,9 +1638,17 @@ mod index_impl {
                 ))
             })?;
             let pid = std::process::id();
+            let use_base = base_name.len() <= 200;
             for _ in 0..10_000 {
                 let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-                let stage_dir = parent.join(format!(".{base_name}.init.{pid}.{seq}"));
+                let mut name = std::ffi::OsString::from(".");
+                if use_base {
+                    name.push(base_name);
+                } else {
+                    name.push("sparkles-text");
+                }
+                name.push(format!(".init.{pid}.{seq}"));
+                let stage_dir = parent.join(name);
                 match std::fs::create_dir(&stage_dir) {
                     Ok(()) => {
                         return Ok(Self {
@@ -1582,6 +1679,64 @@ mod index_impl {
         fn drop(&mut self) {
             if self.active {
                 let _ = std::fs::remove_dir_all(&self.stage_dir);
+            }
+        }
+    }
+
+    /// RAII rollback guard for files published into the target directory during `create`.
+    /// Removes only the exact init-owned files created by this invocation (never unrelated
+    /// files) and removes the target directory itself (non-recursively) only when `create`
+    /// created it.
+    struct PublishedRollbackGuard {
+        dir: PathBuf,
+        remove_dir_on_rollback: bool,
+        files: Vec<PathBuf>,
+        active: bool,
+    }
+
+    impl PublishedRollbackGuard {
+        fn new(dir: PathBuf, remove_dir_on_rollback: bool) -> Self {
+            Self {
+                dir,
+                remove_dir_on_rollback,
+                files: Vec::new(),
+                active: false,
+            }
+        }
+
+        fn arm_owned_files(&mut self) {
+            self.files.clear();
+            // Track `.entity.init.lock` first so reverse-order drop removes it last
+            // (keeping the init lock file in place while other init files are unlinked).
+            self.files.push(self.dir.join(INIT_LOCK_FILE_NAME));
+            for &name in INIT_OWNED_FILES {
+                if name != INIT_LOCK_FILE_NAME {
+                    self.files.push(self.dir.join(name));
+                }
+            }
+            self.active = true;
+        }
+
+        fn track_file(&mut self, path: PathBuf) {
+            self.active = true;
+            self.files.push(path);
+        }
+
+        fn disarm(&mut self) {
+            self.active = false;
+        }
+    }
+
+    impl Drop for PublishedRollbackGuard {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            for path in self.files.iter().rev() {
+                let _ = std::fs::remove_file(path);
+            }
+            if self.remove_dir_on_rollback {
+                let _ = std::fs::remove_dir(&self.dir);
             }
         }
     }
@@ -1839,42 +1994,26 @@ mod index_impl {
         }
     }
 
-    fn write_meta_atomic(
-        dir: &Path,
+    fn write_staged_meta(
+        stage_dir: &Path,
         version: u32,
         config: &EntityConfig,
         dictionaries: &BTreeMap<String, String>,
     ) -> Result<()> {
+        #[cfg(test)]
+        if TEST_FAIL_STAGE_META.with(|f| f.replace(false)) {
+            return Err(EntityError::Io(std::io::Error::other(
+                "injected pre-publish metadata write failure",
+            )));
+        }
         let bytes = encode_meta_with_dictionaries(version, config, dictionaries)?;
-        let pid = std::process::id();
-        let dst = dir.join(META_FILE_NAME);
-        let mut created_tmp = None;
-        for _ in 0..10_000 {
-            let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-            let tmp = dir.join(format!("{META_FILE_NAME}.tmp.{pid}.{seq}"));
-            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-                Ok(mut file) => {
-                    if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-                        let _ = std::fs::remove_file(&tmp);
-                        return Err(EntityError::Io(e));
-                    }
-                    created_tmp = Some(tmp);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(EntityError::Io(e)),
-            }
-        }
-        let tmp = created_tmp.ok_or_else(|| {
-            EntityError::Index(format!(
-                "exhausted temporary metadata file attempts in {}",
-                dir.display()
-            ))
-        })?;
-        if let Err(e) = std::fs::rename(&tmp, &dst) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(EntityError::Io(e));
-        }
+        let staged = stage_dir.join(STAGED_META_FILE_NAME);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
         Ok(())
     }
 
@@ -2032,20 +2171,33 @@ mod index_impl {
                 tokenizers: dict_tokenizers,
             } = resolve_dictionaries(&config, None)?;
 
-            let resolved_dir = resolve_create_target(dir.as_ref())?;
+            let target = resolve_create_target(dir.as_ref())?;
+            let resolved_dir = target.path;
             let is_cwd = std::env::current_dir()
                 .and_then(std::fs::canonicalize)
                 .ok()
                 .as_deref()
                 == Some(resolved_dir.as_path());
 
-            // Build the initial Tantivy metadata and format-3 commit inside an owned
-            // sibling staging directory so any failure or abrupt exit never leaves partial
-            // state or deletes pre-existing files in `dir`. `entity.meta` is withheld
-            // until we hold the exclusive writer lock on the published directory so a
-            // competing `open()` cannot race in and steal `.tantivy-writer.lock` before
-            // `create` finishes.
+            // Build the initial Tantivy metadata, format-3 commit, and full synced
+            // `.entity.meta.staged` payload inside an owned sibling staging directory.
+            // Any I/O error (including EFBIG/ENOSPC writing `entity.meta`) fails here
+            // before touching `resolved_dir`. An OS-locked `.entity.init.lock` travels
+            // with the staged directory into `resolved_dir` so:
+            //   - a competing `open()` fails closed on missing `entity.meta` until we hold
+            //     the exclusive Tantivy writer lock and rename `.entity.meta.staged`,
+            //   - a competing `create()` sees the live lock and never interferes, and
+            //   - if a process crashes (SIGKILL) in the post-publish window, the OS releases
+            //     the lock so the next `create()` can safely recover and retry.
             let mut stage = StageDirGuard::create_sibling(&resolved_dir)?;
+            let init_lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(stage.path().join(INIT_LOCK_FILE_NAME))?;
+            init_lock_file.try_lock().map_err(|e| {
+                EntityError::Index(format!("failed to lock staging init file: {e}"))
+            })?;
             {
                 let (schema, _) = build_v3_schema(&config);
                 let stage_index =
@@ -2058,42 +2210,67 @@ mod index_impl {
                 prepared.set_payload(&v3_payload(&config));
                 prepared.commit().map_err(tantivy_err)?;
                 drop(stage_writer);
+                write_staged_meta(stage.path(), ENTITY_FORMAT_VERSION, &config, &dictionaries)?;
             }
+
+            // Declared AFTER `init_lock_file` and BEFORE `index`/`writer`/`reader` so on
+            // any post-publish error the Tantivy handles drop first, rollback unlinks only
+            // our init-owned files while `.entity.init.lock` is still held, and the OS lock
+            // drops last.
+            let mut rollback = PublishedRollbackGuard::new(
+                resolved_dir.clone(),
+                !is_cwd && !target.existed_as_empty_dir,
+            );
 
             if is_cwd {
                 // Replacing the current working directory via `rename` would unlink the
                 // cwd inode so subsequent relative `.` lookups fail. Preserve the cwd
-                // inode by atomically claiming `meta.json` with `hard_link` (no-clobber)
-                // and linking any remaining non-lock metadata files.
-                std::fs::hard_link(
-                    stage.path().join("meta.json"),
-                    resolved_dir.join("meta.json"),
-                )
-                .map_err(|e| {
+                // inode by atomically claiming `.entity.init.lock` and `meta.json` with
+                // `hard_link` (no-clobber) and linking the remaining staged metadata files.
+                let dst_lock = resolved_dir.join(INIT_LOCK_FILE_NAME);
+                std::fs::hard_link(stage.path().join(INIT_LOCK_FILE_NAME), &dst_lock).map_err(
+                    |e| {
+                        EntityError::Index(format!(
+                            "failed to publish entity index at {} (concurrent creation or existing index): {e}",
+                            resolved_dir.display()
+                        ))
+                    },
+                )?;
+                rollback.track_file(dst_lock);
+
+                let dst_meta = resolved_dir.join("meta.json");
+                std::fs::hard_link(stage.path().join("meta.json"), &dst_meta).map_err(|e| {
                     EntityError::Index(format!(
                         "failed to publish entity index at {} (concurrent creation or existing index): {e}",
                         resolved_dir.display()
                     ))
                 })?;
+                rollback.track_file(dst_meta);
+
                 for entry in std::fs::read_dir(stage.path())? {
                     let entry = entry?;
                     let name = entry.file_name();
                     let name_str = name.to_string_lossy();
-                    if name_str == "meta.json" || name_str.ends_with(".lock") {
+                    if name_str == "meta.json"
+                        || name_str == INIT_LOCK_FILE_NAME
+                        || name_str.ends_with(".lock")
+                    {
                         continue;
                     }
                     if entry.file_type()?.is_file() {
-                        std::fs::hard_link(entry.path(), resolved_dir.join(&name)).map_err(
-                            |e| {
-                                EntityError::Index(format!(
-                                    "failed to publish {} into {}: {e}",
-                                    name_str,
-                                    resolved_dir.display()
-                                ))
-                            },
-                        )?;
+                        let dst = resolved_dir.join(&name);
+                        std::fs::hard_link(entry.path(), &dst).map_err(|e| {
+                            EntityError::Index(format!(
+                                "failed to publish {} into {}: {e}",
+                                name_str,
+                                resolved_dir.display()
+                            ))
+                        })?;
+                        rollback.track_file(dst);
                     }
                 }
+                rollback.track_file(resolved_dir.join(".tantivy-meta.lock"));
+                rollback.track_file(resolved_dir.join(".tantivy-writer.lock"));
             } else {
                 // Atomically publish `stage` into `resolved_dir`. On POSIX this fails with
                 // ENOTEMPTY / EEXIST if a concurrent creator or unrelated file populated
@@ -2106,10 +2283,11 @@ mod index_impl {
                     )));
                 }
                 stage.disarm();
+                rollback.arm_owned_files();
             }
 
             // Open the published Tantivy index using the already-validated tokenizer
-            // instances and acquire exclusive writer ownership BEFORE publishing
+            // instances and acquire exclusive writer + reader ownership BEFORE publishing
             // `entity.meta`. Until `entity.meta` exists, any concurrent `EntityIndex::open`
             // fails closed on the format-3 commit payload check without ever attempting
             // to lock `.tantivy-writer.lock`.
@@ -2119,12 +2297,26 @@ mod index_impl {
             let writer = index
                 .writer_with_num_threads(1, budgets.writer_heap_bytes)
                 .map_err(tantivy_err)?;
-            write_meta_atomic(&resolved_dir, ENTITY_FORMAT_VERSION, &config, &dictionaries)?;
             let reader = index
                 .reader_builder()
                 .reload_policy(ReloadPolicy::Manual)
                 .try_into()
                 .map_err(tantivy_err)?;
+
+            #[cfg(test)]
+            if TEST_FAIL_AFTER_PUBLISH.with(|f| f.replace(false)) {
+                return Err(EntityError::Io(std::io::Error::other(
+                    "injected post-publish create failure",
+                )));
+            }
+
+            std::fs::rename(
+                resolved_dir.join(STAGED_META_FILE_NAME),
+                resolved_dir.join(META_FILE_NAME),
+            )?;
+            let _ = std::fs::remove_file(resolved_dir.join(INIT_LOCK_FILE_NAME));
+            rollback.disarm();
+            drop(init_lock_file);
 
             Ok(Self {
                 dir: Some(resolved_dir),
@@ -3746,5 +3938,121 @@ mod tests {
             decode_legacy_literal_key(b"\"Plain String\xFF"),
             Some("Plain String".into())
         );
+    }
+
+    /// R4 P2 #1: Both pre-publish (`write_staged_meta`) and post-publish (after `rename`
+    /// or `hard_link`) failures leave regular targets and `"."` clean and retryable.
+    #[cfg(feature = "text")]
+    #[test]
+    fn create_failure_injection_leaves_target_retryable_for_regular_and_cwd() {
+        const CHILD_ENV: &str = "SPARKLES_TEXT_ENTITY_CWD_RETRY_CHILD";
+        let budget = EntityMemoryBudget {
+            writer_heap_bytes: MIN_WRITER_HEAP_BYTES,
+            ..EntityMemoryBudget::default()
+        };
+        let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // Running inside a fresh empty working directory: inject both pre-publish
+            // and post-publish failures on `create(".")`, verifying `.` is left empty
+            // and an immediate retry succeeds and reopens via `"."`.
+            for (fail_stage, fail_post) in [(true, false), (false, true)] {
+                index_impl::TEST_FAIL_STAGE_META.with(|f| f.set(fail_stage));
+                index_impl::TEST_FAIL_AFTER_PUBLISH.with(|f| f.set(fail_post));
+                assert!(EntityIndex::create_with_budget(".", cfg.clone(), budget).is_err());
+                assert!(
+                    std::fs::read_dir(".").unwrap().next().is_none(),
+                    "failed create(\".\") must leave cwd empty (stage={fail_stage}, post={fail_post})"
+                );
+            }
+            {
+                let mut idx = EntityIndex::create_with_budget(".", cfg, budget).unwrap();
+                idx.upsert_entity(
+                    EntityDocument::new(EntityId::new("ex:cwd_retry")).with_field("title", "ok"),
+                )
+                .unwrap();
+                idx.commit().unwrap();
+            }
+            let reopened = EntityIndex::open(".").unwrap();
+            assert_eq!(reopened.num_entities().unwrap(), 1);
+            return;
+        }
+
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("sparkles-text-fail-inject-{pid}"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Existing empty directory: both pre-publish and post-publish failures leave
+        //    the directory empty and immediately retryable.
+        let existing = base.join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        for (fail_stage, fail_post) in [(true, false), (false, true)] {
+            index_impl::TEST_FAIL_STAGE_META.with(|f| f.set(fail_stage));
+            index_impl::TEST_FAIL_AFTER_PUBLISH.with(|f| f.set(fail_post));
+            assert!(EntityIndex::create_with_budget(&existing, cfg.clone(), budget).is_err());
+            assert!(existing.is_dir());
+            assert!(std::fs::read_dir(&existing).unwrap().next().is_none());
+        }
+        {
+            let mut idx = EntityIndex::create_with_budget(&existing, cfg.clone(), budget).unwrap();
+            idx.upsert_entity(
+                EntityDocument::new(EntityId::new("ex:existing")).with_field("title", "retry"),
+            )
+            .unwrap();
+            idx.commit().unwrap();
+        }
+        assert_eq!(
+            EntityIndex::open_read_only(&existing)
+                .unwrap()
+                .num_entities()
+                .unwrap(),
+            1
+        );
+
+        // 2. Non-existent target directory: both pre-publish and post-publish failures
+        //    restore target to non-existent and immediate retry succeeds.
+        let missing = base.join("missing");
+        for (fail_stage, fail_post) in [(true, false), (false, true)] {
+            index_impl::TEST_FAIL_STAGE_META.with(|f| f.set(fail_stage));
+            index_impl::TEST_FAIL_AFTER_PUBLISH.with(|f| f.set(fail_post));
+            assert!(EntityIndex::create_with_budget(&missing, cfg.clone(), budget).is_err());
+            assert!(
+                !missing.exists(),
+                "non-existent target must be restored on failure (stage={fail_stage}, post={fail_post})"
+            );
+        }
+        {
+            let mut idx = EntityIndex::create_with_budget(&missing, cfg, budget).unwrap();
+            idx.upsert_entity(
+                EntityDocument::new(EntityId::new("ex:missing")).with_field("title", "retry"),
+            )
+            .unwrap();
+            idx.commit().unwrap();
+        }
+        assert_eq!(
+            EntityIndex::open_read_only(&missing)
+                .unwrap()
+                .num_entities()
+                .unwrap(),
+            1
+        );
+
+        // 3. Isolated child process tests `create(".")` failure + retry in its own cwd.
+        let cwd_dir = base.join("cwd");
+        std::fs::create_dir(&cwd_dir).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "entity::tests::create_failure_injection_leaves_target_retryable_for_regular_and_cwd",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .current_dir(&cwd_dir)
+            .env(CHILD_ENV, "1")
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(status.success(), "cwd retry child failed with {status}");
     }
 }
