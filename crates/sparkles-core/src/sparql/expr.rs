@@ -1463,8 +1463,7 @@ pub(super) fn eval_charged<'c>(
                     }
                 }
                 let y = vc.value(ctx)?;
-                return arith_values(op, &Value::Integer(ia.into()), &y)
-                    .map(ChargedVal::uncharged);
+                return arith_values(op, &Value::Integer(ia.into()), &y).map(ChargedVal::uncharged);
             }
             let x = va.value(ctx)?;
             let y = eval(c, row, ctx)?.value(ctx)?;
@@ -2258,7 +2257,7 @@ fn builtin_charged<'c>(
             }
         }
         F::Rand => Val::V(Value::Double(rand::random::<f64>().into())),
-        F::Abs => builtin_abs(a0()?.as_ref())?,
+        F::Abs => builtin_abs(&*a0()?)?,
         F::Ceil => Val::V(match Num::of(&*a0()?)? {
             Num::Integer(i) => Value::Integer(i),
             Num::BigInteger(i) => Value::from_bigint(i.clone()),
