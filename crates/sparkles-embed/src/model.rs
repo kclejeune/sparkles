@@ -71,14 +71,18 @@ impl Loaded {
             .map_err(|e| Error::Snapshot(format!("tokenizer.json: {e}")))?;
         tokenizer.with_padding(None);
 
-        // SAFETY: model weight files are staged into a temporary directory and published
-        // once without in-place mutation by Sparkles; this read-only mapping assumes no
-        // external process modifies or truncates the files while mapped.
+        // SAFETY: read-only mapping of safetensors weight files; assumes the backing files
+        // remain unchanged and untruncated while mapped (including for caller-supplied
+        // `ModelSpec::dir` paths and any writer in this process or externally). Sparkles-managed
+        // snapshots satisfy its side by staging files in a temporary directory and publishing
+        // them once without in-place mutation.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&cfg.weights, dtype, &device) }
             .map_err(cerr)?;
         let weight_bytes = {
-            // SAFETY: read-only mapping of published model weight files that Sparkles never
-            // mutates in place; assumes no external process modifies or truncates them while mapped.
+            // SAFETY: read-only mapping of safetensors weight files; assumes the backing files
+            // remain unchanged and untruncated while mapped (including for caller-supplied
+            // `ModelSpec::dir` paths and any writer in this process or externally). Sparkles-managed
+            // snapshots satisfy its side by staging files once without in-place mutation.
             let st = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&cfg.weights) }
                 .map_err(cerr)?;
             st.tensors()

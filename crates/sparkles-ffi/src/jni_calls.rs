@@ -639,8 +639,9 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     txn: jlong,
 ) {
     call(env, (), || {
-        // SAFETY: Kotlin transfers ownership of a live UniFFI `FfiReadTxn` handle (or 0)
-        // exactly once when the wrapper's call counter reaches zero.
+        // SAFETY: Kotlin's clean action (triggered on explicit close or GC collection)
+        // hands ownership of the live UniFFI `FfiReadTxn` handle (or 0) over once, after
+        // all active borrowers have finished.
         unsafe { free::<FfiReadTxn>(txn) };
         Ok(())
     })
@@ -654,8 +655,9 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     query: jlong,
 ) {
     call(env, (), || {
-        // SAFETY: Kotlin transfers ownership of a live UniFFI `FfiQuery` handle (or 0)
-        // exactly once when the wrapper's call counter reaches zero.
+        // SAFETY: Kotlin's clean action (triggered on explicit close or GC collection)
+        // hands ownership of the live UniFFI `FfiQuery` handle (or 0) over once, after
+        // all active borrowers have finished.
         unsafe { free::<FfiQuery>(query) };
         Ok(())
     })
@@ -669,8 +671,9 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     cursor: jlong,
 ) {
     call(env, (), || {
-        // SAFETY: Kotlin transfers ownership of a live UniFFI `FfiCursor` handle (or 0)
-        // exactly once when the wrapper's call counter reaches zero.
+        // SAFETY: Kotlin's clean action (triggered on explicit close or GC collection)
+        // hands ownership of the live UniFFI `FfiCursor` handle (or 0) over once, after
+        // all active borrowers have finished.
         unsafe { free::<FfiCursor>(cursor) };
         Ok(())
     })
@@ -787,7 +790,9 @@ mod tests {
             static STATE: RefCell<MockState> = RefCell::new(MockState::default());
         }
 
-        // SAFETY: test mock JNI function matching the JNI table ABI; panics if reached.
+        // SAFETY: zero-arg placeholder installed into unused mock JNI slots only; it is NOT
+        // ABI-compatible with arbitrary JNI signatures, so untouched slots must stay unreachable
+        // and every slot exercised by tests must be overwritten with a correctly typed mock.
         unsafe extern "system" fn unimplemented_jni() {
             panic!("unexpected JNI table call in test");
         }
@@ -934,8 +939,11 @@ mod tests {
                     std::mem::size_of::<JNINativeInterface_>() / std::mem::size_of::<usize>();
                 let mut raw = vec![unimplemented_jni as *const () as usize; words];
                 // SAFETY: `JNINativeInterface_` is a C struct of pointer-sized function/data
-                // slots, `raw` has exact size `size_of::<JNINativeInterface_>()`, and copying
-                // non-null function pointers initializes every slot before `assume_init`.
+                // slots and `raw` has exact size `size_of::<JNINativeInterface_>()`, so copying
+                // initializes every slot to a non-null pointer before `assume_init`. Because
+                // `unimplemented_jni` is not ABI-compatible with arbitrary JNI signatures,
+                // every slot called by tests must be replaced below with a correctly typed mock
+                // and all untouched slots must remain unreachable.
                 let mut table: Box<JNINativeInterface_> = unsafe {
                     let mut boxed = Box::<JNINativeInterface_>::new_uninit();
                     std::ptr::copy_nonoverlapping(
