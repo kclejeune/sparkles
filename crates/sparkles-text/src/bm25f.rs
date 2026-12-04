@@ -27,7 +27,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tantivy::fastfield::AliveBitSet;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::index::SegmentId;
@@ -300,18 +300,21 @@ struct BlockMaxEntry {
 
 /// Drop guard attached to a shared `TermBlockMax` so evicted or obsolete summaries remain
 /// charged in `Bm25fStatsCache::block_max_live_bytes` until after the last `Arc` owner
-/// deallocates its `blocks` vector.
+/// deallocates its `blocks` vector. Holds a `Weak` cache reference to avoid an
+/// `Arc<Bm25fStatsCache>` <-> `Arc<TermBlockMax>` reference cycle.
 #[derive(Debug)]
 struct BlockMaxLiveCharge {
-    cache: Arc<Bm25fStatsCache>,
+    cache: Weak<Bm25fStatsCache>,
     bytes: usize,
 }
 
 impl Drop for BlockMaxLiveCharge {
     fn drop(&mut self) {
-        self.cache
-            .block_max_live_bytes
-            .fetch_sub(self.bytes, AtomicOrdering::AcqRel);
+        if let Some(cache) = self.cache.upgrade() {
+            cache
+                .block_max_live_bytes
+                .fetch_sub(self.bytes, AtomicOrdering::AcqRel);
+        }
     }
 }
 
@@ -364,23 +367,31 @@ struct BlockMaxReservation {
 
 impl BlockMaxReservation {
     /// Commits `summary` into the cache under `key`, returning the shared `Arc<TermBlockMax>`
-    /// handle. On a racing duplicate commit, drops the duplicate and returns the winning
-    /// cached handle so no uncharged private copy survives.
+    /// handle. On a racing duplicate commit or refusal, drops `summary` *before* releasing
+    /// the reservation so no third thread can allocate while the losing buffer is still live.
     fn commit(mut self, key: BlockMaxKey, mut summary: TermBlockMax) -> Option<Arc<TermBlockMax>> {
         summary.blocks.shrink_to_fit();
         let actual_bytes =
             block_max_entry_bytes_len(key.term_bytes.capacity(), summary.blocks.capacity());
         let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.block_max_reserved_bytes = state
+        let other_reserved = state
             .block_max_reserved_bytes
             .saturating_sub(self.reserved_bytes);
-        self.committed = true;
 
-        // Racing duplicate commit: drop our duplicate and return the winning cached handle!
-        if let Some(existing) = state.block_max.get(&key) {
-            return Some(Arc::clone(existing));
+        // Racing duplicate commit: drop our duplicate *before* releasing the reservation,
+        // and return the winning cached handle!
+        if let Some(existing) = state.block_max.get(&key).cloned() {
+            drop(summary);
+            drop(key);
+            state.block_max_reserved_bytes = other_reserved;
+            self.committed = true;
+            return Some(existing);
         }
         if actual_bytes > self.cache.max_block_max_bytes {
+            drop(summary);
+            drop(key);
+            state.block_max_reserved_bytes = other_reserved;
+            self.committed = true;
             self.cache.record_block_max_refusal();
             return None;
         }
@@ -389,7 +400,7 @@ impl BlockMaxReservation {
             .block_max_live_bytes
             .load(AtomicOrdering::Acquire);
         if live
-            .saturating_add(state.block_max_reserved_bytes)
+            .saturating_add(other_reserved)
             .saturating_add(actual_bytes)
             > self.cache.max_block_max_bytes
         {
@@ -402,10 +413,14 @@ impl BlockMaxReservation {
             .block_max_live_bytes
             .load(AtomicOrdering::Acquire);
         if live_after
-            .saturating_add(state.block_max_reserved_bytes)
+            .saturating_add(other_reserved)
             .saturating_add(actual_bytes)
             > self.cache.max_block_max_bytes
         {
+            drop(summary);
+            drop(key);
+            state.block_max_reserved_bytes = other_reserved;
+            self.committed = true;
             self.cache.record_block_max_refusal();
             return None;
         }
@@ -414,11 +429,15 @@ impl BlockMaxReservation {
                 .block_max_seen_bytes
                 .saturating_sub(block_max_seen_key_bytes(&key));
         }
+        // Transfer charge to `block_max_live_bytes` before releasing `block_max_reserved_bytes`
+        // so peak memory never has an uncharged window.
         self.cache
             .block_max_live_bytes
             .fetch_add(actual_bytes, AtomicOrdering::AcqRel);
+        state.block_max_reserved_bytes = other_reserved;
+        self.committed = true;
         summary._charge = Some(BlockMaxLiveCharge {
-            cache: Arc::clone(&self.cache),
+            cache: Arc::downgrade(&self.cache),
             bytes: actual_bytes,
         });
         let arc = Arc::new(summary);
@@ -1229,6 +1248,7 @@ fn exact_live_union_doc_freq(
             cache.record_union_df_refusal();
             let mut total = 0u64;
             for seg in searcher.segment_readers() {
+                cache.union_df_misses.fetch_add(1, AtomicOrdering::Relaxed);
                 total = total.saturating_add(segment_live_union_df(seg, terms)?);
             }
             return Ok(total.min(live_total_docs));
@@ -1617,11 +1637,13 @@ fn build_term_block_max(
 /// are released right away.
 struct BlockMaxRecorder {
     key: BlockMaxKey,
-    reservation: BlockMaxReservation,
     recorded: Vec<BlockMaxEntry>,
     recorded_max: f64,
     last_block_end: Option<DocId>,
     expected_blocks: usize,
+    // Declared last so `key` and `recorded` are deallocated before `reservation` releases
+    // its byte charge when abandoned or dropped.
+    reservation: BlockMaxReservation,
 }
 
 /// Block-aware postings cursor for one `(field, term)` inside a segment.
@@ -4901,6 +4923,11 @@ mod tests {
         assert_eq!(df, 10);
         assert_eq!(tiny_cache.stats().union_df_refusals, 1);
         assert_eq!(
+            tiny_cache.stats().union_df_misses,
+            searcher.segment_readers().len() as u64,
+            "oversized refusal path must still record per-segment union_df_misses"
+        );
+        assert_eq!(
             UNION_DF_OWNED_KEY_BUILDS.with(|c| c.get()),
             0,
             "over-budget union-DF signature must not clone owned key bytes"
@@ -4923,5 +4950,60 @@ mod tests {
         assert_eq!(key.terms[0].2.capacity(), key.terms[0].2.len());
         assert_eq!(charged, union_df_key_bytes(&key));
         assert!(charged <= 512);
+    }
+
+    /// Round 3 P2 #1 regression: `Bm25fStatsCache` must have no `Arc` reference cycle with
+    /// populated `TermBlockMax` summaries — dropping all external owners deallocates the
+    /// cache cleanly even while a separately held summary remains alive and later drops.
+    #[test]
+    fn stats_cache_deallocates_cleanly_without_arc_cycle_even_with_held_summary() {
+        let mut sb = Schema::builder();
+        let f_body = sb.add_text_field("body", TEXT);
+        let schema = sb.build();
+        let index = Index::create_in_ram(schema);
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        for _ in 0..200 {
+            let mut doc = TantivyDocument::default();
+            doc.add_text(f_body, "alpha");
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let seg = &searcher.segment_readers()[0];
+        let fn_reader = seg.fieldnorms_readers().get_field(f_body).unwrap().unwrap();
+        let term = Term::from_field_text(f_body, "alpha");
+        let pf = PreparedField::new(f_body, vec![term.clone()], 1.0, 0.75, 1.0);
+
+        let cache = Arc::new(Bm25fStatsCache::new());
+        // Pass 1 marks seen; pass 2 populates `state.block_max` and returns an Arc handle.
+        {
+            let _c1 = Bm25fFieldCursor::open(0, seg, &pf, &term, fn_reader.clone(), Some(&cache))
+                .unwrap()
+                .unwrap();
+        }
+        let cursor = Bm25fFieldCursor::open(0, seg, &pf, &term, fn_reader, Some(&cache))
+            .unwrap()
+            .unwrap();
+        let held_summary = cursor
+            .cached_blocks
+            .as_ref()
+            .expect("summary must be populated")
+            .clone();
+        drop(cursor);
+        assert!(cache.block_max_live_bytes() > 0);
+
+        // Downgrade cache to Weak and drop all external owners: with no Arc cycle, the
+        // cache MUST deallocate immediately even while `held_summary` is still alive.
+        let weak_cache = Arc::downgrade(&cache);
+        drop(cache);
+        assert!(
+            weak_cache.upgrade().is_none(),
+            "Bm25fStatsCache leaked via Arc cycle with populated TermBlockMax summary"
+        );
+
+        // Dropping the separately held summary after cache teardown must succeed cleanly.
+        assert!(!held_summary.blocks.is_empty());
+        drop(held_summary);
     }
 }
