@@ -5882,17 +5882,15 @@ impl Saturation {
                     .peak_memory
                     .max(held.saturating_add(meter.peak()));
                 match res {
-                    Ok((maybe_cov, refs)) => {
+                    Ok(Some((cov, refs))) => {
                         #[cfg(test)]
                         retained_norm::COVERAGE_BUILDS.with(|x| x.set(x.get() + 1));
-                        if let Some(cov) = maybe_cov {
-                            let cov_bytes = cov.bytes();
-                            let with_cov = held.saturating_add(cov_bytes);
-                            admitted.classification.stats.memory = with_cov;
-                            admitted.classification.stats.peak_memory =
-                                admitted.classification.stats.peak_memory.max(with_cov);
-                            self.retained_coverage = Some(cov);
-                        }
+                        let cov_bytes = cov.bytes();
+                        let with_cov = held.saturating_add(cov_bytes);
+                        admitted.classification.stats.memory = with_cov;
+                        admitted.classification.stats.peak_memory =
+                            admitted.classification.stats.peak_memory.max(with_cov);
+                        self.retained_coverage = Some(cov);
                         let consistency_known = refs.consistency_known;
                         let over_budget = refs.over_budget;
                         if !refs.incomplete.is_empty() {
@@ -5932,6 +5930,12 @@ impl Saturation {
                             admitted.classification.consistency = Consistency::Unknown;
                         }
                         admitted.classification.stats.coverage_over = over_budget;
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        // Trivial pass or cold work bound unprovable: fall back cleanly to
+                        // deterministic cold `admitted.cover`.
+                        admitted.cover(axioms, &self.excluded, None)?;
                         Ok(())
                     }
                     Err(crate::transform::Stopped::Caller) => {

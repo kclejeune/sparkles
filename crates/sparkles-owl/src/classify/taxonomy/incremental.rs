@@ -1273,7 +1273,9 @@ impl RetainedTaxonomy {
             .classes
             .iter()
             .map(|&(cid, _)| k.interner.classes[cid as usize].as_str().len())
-            .sum();
+            .sum::<usize>()
+            .saturating_add(crate::vocab::OWL_THING.len())
+            .saturating_add(crate::vocab::OWL_NOTHING.len());
         let links: usize = self.node_parents.iter().map(Vec::len).sum();
         let tax_bytes = std::mem::size_of::<Taxonomy>()
             .saturating_add(num_nodes.saturating_mul(std::mem::size_of::<Node>()))
@@ -1296,8 +1298,13 @@ impl RetainedTaxonomy {
             );
         // When `par_map` runs with multiple chunks, `joined(parts)` holds the worker
         // `Vec<Node>`s alongside the destination `Vec<Node>` while moving nodes across.
-        let ids_bytes = num_nodes.saturating_mul(std::mem::size_of::<usize>());
-        let joined_overlap = if threads > 1 && num_nodes >= super::super::MIN_CLASSES {
+        // When `par_map` runs with a single chunk, `joined` moves the sole worker `Vec<Node>`
+        // out directly without allocating a second node buffer.
+        let chunk_count = threads.clamp(1, num_nodes.div_ceil(super::super::MIN_CLASSES).max(1));
+        let ids_bytes = num_nodes
+            .saturating_mul(std::mem::size_of::<usize>())
+            .saturating_add(chunk_count.saturating_mul(std::mem::size_of::<Vec<Node>>()));
+        let joined_overlap = if chunk_count > 1 {
             num_nodes.saturating_mul(std::mem::size_of::<Node>())
         } else {
             0
@@ -1373,6 +1380,7 @@ impl RetainedTaxonomy {
             meter.free(peak_extra);
             return Err(Halt::Stopped);
         }
+        debug_assert!(parts.len() <= 1 || joined_overlap > 0);
         let nodes = joined(parts);
         let at = self.at.clone();
         meter.free(ids_bytes.saturating_add(joined_overlap));

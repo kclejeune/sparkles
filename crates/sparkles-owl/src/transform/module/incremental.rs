@@ -76,8 +76,18 @@ pub(crate) struct RetainedCoverage {
     axioms: Vec<Option<Slot>>,
     free_slots: Vec<u32>,
     axiom_map: FxHashMap<Arc<AxiomKind>, (u32, u32)>,
+    /// Monotonic physical bucket capacity of `axiom_map` (independent of usable `capacity()`,
+    /// which shrinks as hashbrown tombstones accumulate while the backing table stays in place).
+    axiom_map_phys_cap: usize,
     axiom_map_table_bytes: usize,
-    axiom_map_tombstones: usize,
+    /// Total indexed logical non-declaration axioms currently live, including multiplicity.
+    indexed_count: usize,
+    /// Number of duplicate occurrences (`indexed_count - live_unique_slots`).
+    duplicate_count: usize,
+    /// Total entries across all `by_trigger` adjacency lists (unique slots).
+    total_trigger_edges: usize,
+    /// Total entries across all `by_entity` adjacency lists (unique slots).
+    total_entity_edges: usize,
     ids: FxHashMap<Arc<str>, u32>,
     ids_table_bytes: usize,
     names: Vec<Arc<str>>,
@@ -123,6 +133,12 @@ impl RetainedCoverage {
 
     #[cfg(test)]
     pub(crate) fn compute_bytes_full(&self) -> usize {
+        let map_entry = size_of::<(Arc<AxiomKind>, (u32, u32))>();
+        debug_assert!(self.axiom_map_phys_cap >= self.axiom_map.capacity());
+        debug_assert_eq!(
+            self.axiom_map_table_bytes,
+            hash_table_size(self.axiom_map_phys_cap, map_entry)
+        );
         let mut total = size_of::<Self>()
             .saturating_add(
                 self.axioms
@@ -168,6 +184,25 @@ impl RetainedCoverage {
             total = total.saturating_add(list.capacity().saturating_mul(size_of::<(u32, u32)>()));
         }
         total
+    }
+
+    fn cold_mult(&self) -> usize {
+        1usize.saturating_add(self.duplicate_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn axiom_map_table_bytes(&self) -> usize {
+        self.axiom_map_table_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn axiom_map_phys_cap(&self) -> usize {
+        self.axiom_map_phys_cap
+    }
+
+    #[cfg(test)]
+    pub(crate) fn full_work_used(&self) -> usize {
+        self.full_work_used
     }
 
     fn id(&self, iri: &str) -> Option<u32> {
@@ -289,6 +324,8 @@ impl RetainedCoverage {
     ) -> Result<Option<u32>, Stopped> {
         if let Some((_, count)) = self.axiom_map.get_mut(k) {
             *count = count.saturating_add(1);
+            self.indexed_count = self.indexed_count.saturating_add(1);
+            self.duplicate_count = self.duplicate_count.saturating_add(1);
             return Ok(None);
         }
         let walk = walk_bound(k);
@@ -444,19 +481,18 @@ impl RetainedCoverage {
         self.bytes = self.bytes.saturating_add(payload_bytes);
         let kind = Arc::new(k.clone());
 
-        // Tombstone-aware hash-table growth admission: hashbrown can rehash when
-        // `len + tombstones >= capacity`, overlapping old and new bucket allocations.
+        // Physical hash-table growth admission: hashbrown rehashes when `growth_left == 0`
+        // (i.e. `len >= usable_capacity`), overlapping the live physical backing table
+        // (`axiom_map_phys_cap`) with a doubled table. Usable `capacity()` shrinks across
+        // tombstones while the backing table stays in place, so `axiom_map_phys_cap` and
+        // `axiom_map_table_bytes` remain monotonic until the table actually shrinks or drops.
         let map_entry = size_of::<(Arc<AxiomKind>, (u32, u32))>();
-        let old_cap = self.axiom_map.capacity();
+        let old_usable_cap = self.axiom_map.capacity();
         let mut admitted_map = None;
-        if self
-            .axiom_map
-            .len()
-            .saturating_add(self.axiom_map_tombstones)
-            >= old_cap
-        {
+        if self.axiom_map.len() >= old_usable_cap {
             let old = self.axiom_map_table_bytes;
-            let new = next_hash_table_bytes(old_cap, map_entry).unwrap_or(usize::MAX);
+            let new =
+                next_hash_table_bytes(self.axiom_map_phys_cap, map_entry).unwrap_or(usize::MAX);
             if !meter.regrow(old, new) {
                 meter.free(walk);
                 return Err(Stopped::Memory);
@@ -465,11 +501,9 @@ impl RetainedCoverage {
         }
         self.axiom_map.insert(Arc::clone(&kind), (slot_id, 1));
         if let Some((old, new)) = admitted_map {
-            let new_cap = self.axiom_map.capacity();
-            let actual = hash_table_size(new_cap, map_entry);
-            if new_cap != old_cap || self.axiom_map_tombstones > 0 {
-                self.axiom_map_tombstones = 0;
-            }
+            let new_phys_cap = self.axiom_map_phys_cap.max(self.axiom_map.capacity());
+            let actual = hash_table_size(new_phys_cap, map_entry);
+            debug_assert!(actual >= old);
             if actual < new {
                 meter.free(new - actual);
             } else if actual > new && !meter.grow(actual - new) {
@@ -477,8 +511,13 @@ impl RetainedCoverage {
                 return Err(Stopped::Memory);
             }
             self.bytes = self.bytes.saturating_sub(old).saturating_add(actual);
+            self.axiom_map_phys_cap = new_phys_cap;
             self.axiom_map_table_bytes = actual;
         }
+
+        self.indexed_count = self.indexed_count.saturating_add(1);
+        self.total_entity_edges = self.total_entity_edges.saturating_add(sig.len());
+        self.total_trigger_edges = self.total_trigger_edges.saturating_add(triggers.len());
 
         let mut slot = Slot {
             kind,
@@ -523,17 +562,21 @@ impl RetainedCoverage {
     ///
     /// Returns `Ok(Some((slot_id, removed_slot)))` if the axiom was completely removed,
     /// `Ok(None)` if multiplicity remained > 0, or `Err(RemoveErr::Missing)` if not found.
-    fn remove_axiom(
+    /// The returned [`RemovedSlot`] keeps `slot.heap_bytes()` charged as live scratch on `meter`
+    /// until the caller finishes inspecting `slot` and drops it.
+    fn remove_axiom<'m, 'a>(
         &mut self,
         k: &AxiomKind,
         stop: &dyn Fn() -> bool,
-        meter: &Meter<'_>,
-    ) -> Result<Option<(u32, Slot)>, RemoveErr> {
+        meter: &'m Meter<'a>,
+    ) -> Result<Option<(u32, RemovedSlot<'m, 'a>)>, RemoveErr> {
         let Some((slot_id, count)) = self.axiom_map.get_mut(k) else {
             return Err(RemoveErr::Missing);
         };
         if *count > 1 {
             *count -= 1;
+            self.indexed_count = self.indexed_count.saturating_sub(1);
+            self.duplicate_count = self.duplicate_count.saturating_sub(1);
             return Ok(None);
         }
         let slot_id = *slot_id;
@@ -543,18 +586,22 @@ impl RetainedCoverage {
             .map_err(RemoveErr::Stopped)?;
 
         // Physical hash-table bytes stay allocated across tombstones; do NOT subtract
-        // `axiom_map_table_bytes`.
+        // `axiom_map_table_bytes` or shrink `axiom_map_phys_cap`.
         self.axiom_map.remove(k);
-        self.axiom_map_tombstones = self.axiom_map_tombstones.saturating_add(1);
 
         let slot = self.axioms[slot_id as usize]
             .take()
             .ok_or(RemoveErr::Missing)?;
         let slot_bytes = slot.heap_bytes();
         self.bytes = self.bytes.saturating_sub(slot_bytes);
-        meter.free(slot_bytes);
+        self.indexed_count = self.indexed_count.saturating_sub(1);
+        self.total_entity_edges = self.total_entity_edges.saturating_sub(slot.sig.len());
+        self.total_trigger_edges = self.total_trigger_edges.saturating_sub(slot.triggers.len());
+        // Keep `slot_bytes` charged as live scratch on `meter` until `live_slot` is dropped
+        // after the caller finishes reading `slot.triggers`.
+        let live_slot = RemovedSlot::new(slot, slot_bytes, meter);
 
-        for (i, (&e, &pos)) in slot.sig.iter().zip(&slot.entity_pos).enumerate() {
+        for (i, (&e, &pos)) in live_slot.sig.iter().zip(&live_slot.entity_pos).enumerate() {
             if polled(i, stop) {
                 return Err(RemoveErr::Stopped(Stopped::Caller));
             }
@@ -569,7 +616,12 @@ impl RetainedCoverage {
                 }
             }
         }
-        for (i, (&t, &pos)) in slot.triggers.iter().zip(&slot.trigger_pos).enumerate() {
+        for (i, (&t, &pos)) in live_slot
+            .triggers
+            .iter()
+            .zip(&live_slot.trigger_pos)
+            .enumerate()
+        {
             if polled(i, stop) {
                 return Err(RemoveErr::Stopped(Stopped::Caller));
             }
@@ -584,35 +636,38 @@ impl RetainedCoverage {
                 }
             }
         }
-        if slot.empty_pos != NO_EMPTY_POS {
-            let p = slot.empty_pos as usize;
+        if live_slot.empty_pos != NO_EMPTY_POS {
+            let p = live_slot.empty_pos as usize;
             debug_assert!(p < self.empty_triggers.len() && self.empty_triggers[p] == slot_id);
             self.empty_triggers.swap_remove(p);
             if p < self.empty_triggers.len() {
                 let moved_slot = self.empty_triggers[p];
                 if let Some(ms) = self.axioms[moved_slot as usize].as_mut() {
-                    ms.empty_pos = slot.empty_pos;
+                    ms.empty_pos = live_slot.empty_pos;
                 }
             }
         }
         if let Some(top_op_id) = self.id(vocab::OWL_TOP_OBJECT_PROPERTY)
-            && slot.sig.contains(&top_op_id)
+            && live_slot.sig.contains(&top_op_id)
         {
             self.top_op_count = self.top_op_count.saturating_sub(1);
         }
-        if slot.assertion_or_key {
+        if live_slot.assertion_or_key {
             self.assertion_count = self.assertion_count.saturating_sub(1);
-        } else if slot.names_nominal {
+        } else if live_slot.names_nominal {
             self.tbox_nominal_count = self.tbox_nominal_count.saturating_sub(1);
         }
-        Ok(Some((slot_id, slot)))
+        Ok(Some((slot_id, live_slot)))
     }
 
     /// Builds a fresh [`RetainedCoverage`] from `axioms` and runs the full coverage pass.
-    /// Returns `(Some(cov), refs)` when the cache is valid and did not hit `over_budget`,
-    /// or `(None, refs)` when the pass is trivial, inconsistent, or hit `over_budget`.
+    /// Returns `Ok(Some((cov, refs)))` when the cache is valid and the cold work upper bound
+    /// is proven within `budget`, or `Ok(None)` when the pass is trivial, inconsistent, or
+    /// cannot prove the cold work bound (in which case the caller falls back to deterministic
+    /// cold [`super::coverage_refs`]).
     ///
-    /// On `Ok((Some(cov), refs))`, `meter` settles to retain `cov.bytes() + refs_incomplete_bytes`.
+    /// On `Ok(Some((cov, refs)))`, `meter` settles to retain
+    /// `cov.bytes() + refs_incomplete_bytes`.
     pub(crate) fn build_and_cover<'c>(
         axioms: &[&AxiomKind],
         left_out: &[&AxiomKind],
@@ -621,17 +676,16 @@ impl RetainedCoverage {
         budget: usize,
         stop: &dyn Fn() -> bool,
         meter: &Meter<'_>,
-    ) -> Result<(Option<RetainedCoverage>, CoverageRefs<'c>), Stopped> {
+    ) -> Result<Option<(RetainedCoverage, CoverageRefs<'c>)>, Stopped> {
         let given = classes.capacity().saturating_mul(size_of::<&Class>());
         let mark = meter.mark();
         let res =
             Self::build_and_cover_inner(axioms, left_out, consistent, classes, budget, stop, meter);
         let kept = match &res {
-            Ok((cov, c)) => cov
-                .as_ref()
-                .map_or(0, |r| r.bytes())
+            Ok(Some((cov, c))) => cov
+                .bytes()
                 .saturating_add(c.incomplete.capacity().saturating_mul(size_of::<&Class>())),
-            Err(_) => 0,
+            Ok(None) | Err(_) => 0,
         };
         meter.settle(mark, given, kept);
         res
@@ -645,16 +699,10 @@ impl RetainedCoverage {
         budget: usize,
         stop: &dyn Fn() -> bool,
         meter: &Meter<'_>,
-    ) -> Result<(Option<RetainedCoverage>, CoverageRefs<'c>), Stopped> {
+    ) -> Result<Option<(RetainedCoverage, CoverageRefs<'c>)>, Stopped> {
         classes.retain(|c| c.as_str() != vocab::OWL_THING && c.as_str() != vocab::OWL_NOTHING);
         if !consistent || left_out.is_empty() {
-            return Ok((
-                None,
-                CoverageRefs {
-                    consistency_known: true,
-                    ..CoverageRefs::default()
-                },
-            ));
+            return Ok(None);
         }
         if !meter.grow(size_of::<RetainedCoverage>()) {
             return Err(Stopped::Memory);
@@ -663,8 +711,12 @@ impl RetainedCoverage {
             axioms: Vec::new(),
             free_slots: Vec::new(),
             axiom_map: FxHashMap::default(),
+            axiom_map_phys_cap: 0,
             axiom_map_table_bytes: 0,
-            axiom_map_tombstones: 0,
+            indexed_count: 0,
+            duplicate_count: 0,
+            total_trigger_edges: 0,
+            total_entity_edges: 0,
             ids: FxHashMap::default(),
             ids_table_bytes: 0,
             names: Vec::new(),
@@ -698,12 +750,13 @@ impl RetainedCoverage {
                 let _ = cov.insert_axiom(k, stop, meter)?;
             }
         }
-        cov.sync_left_out(left_out, stop, meter)?;
-        let out = cov.recompute_all(&classes, budget, stop, meter)?;
-        if out.over_budget {
-            return Ok((None, out));
-        }
-        Ok((Some(cov), out))
+        let toggled = cov.sync_left_out(left_out, stop, meter)?;
+        meter.free(toggled.capacity().saturating_mul(size_of::<u32>()));
+        drop(toggled);
+        let Some(out) = cov.recompute_all(&classes, budget, stop, meter)? else {
+            return Ok(None);
+        };
+        Ok(Some((cov, out)))
     }
 
     /// Updates `left` flags on all slots from `left_out`, returning the list of toggled
@@ -793,13 +846,17 @@ impl RetainedCoverage {
 
     /// Recomputes Layer 2 consistency, Layer 3 terminology base, and per-class coverage
     /// on the current mutable index without rebuilding the index.
+    ///
+    /// Returns `Ok(None)` when the pass hits `over_budget` or when the traversal-order-independent
+    /// cold work upper bound exceeds `budget` (so the caller falls back to deterministic cold
+    /// [`super::coverage_refs`]).
     fn recompute_all<'c>(
         &mut self,
         classes: &[&'c Class],
         budget: usize,
         stop: &dyn Fn() -> bool,
         meter: &Meter<'_>,
-    ) -> Result<CoverageRefs<'c>, Stopped> {
+    ) -> Result<Option<CoverageRefs<'c>>, Stopped> {
         let all = |classes: &[&'c Class]| -> Result<Vec<&'c Class>, Stopped> {
             if !meter.grow(std::mem::size_of_val(classes)) {
                 return Err(Stopped::Memory);
@@ -818,11 +875,11 @@ impl RetainedCoverage {
             Self::drop_retained_vec(&mut self.layer2_sig, &mut self.bytes, meter);
             Self::drop_retained_vec(&mut self.status, &mut self.bytes, meter);
             self.full_work_used = 0;
-            return Ok(CoverageRefs {
+            return Ok(Some(CoverageRefs {
                 consistency_known: false,
                 incomplete: all(classes)?,
                 over_budget: false,
-            });
+            }));
         }
         // Place left-out axioms first in each trigger/entity list so hits stop early,
         // and refresh O(1) positional indices right after sorting.
@@ -909,21 +966,19 @@ impl RetainedCoverage {
             halted: Cell::new(None),
             meter,
         };
-        let halted_err = |work: &Work<'_>| -> Result<CoverageRefs<'c>, Stopped> {
+        let halted_err = |work: &Work<'_>| -> Result<Option<CoverageRefs<'c>>, Stopped> {
             match work.halted.get() {
                 Some(Halt::Stopped) => Err(Stopped::Caller),
                 Some(Halt::Memory) => Err(Stopped::Memory),
-                Some(Halt::Budget) | None => Ok(CoverageRefs {
-                    consistency_known: false,
-                    incomplete: all(classes)?,
-                    over_budget: true,
-                }),
+                Some(Halt::Budget) | None => Ok(None),
             }
         };
+        let mult = self.cold_mult();
+        let mut cold_upper = 0usize;
 
         // Layer 1 base & Layer 2 consistency check
         let mut bottom = self.new_extraction(Mode::Bottom, false, &work)?;
-        let Some(bottom_hit) = self.extract_hits(&mut bottom, &work) else {
+        let Some((bottom_hit, bottom_edges)) = self.extract_hits(&mut bottom, &work) else {
             meter.free(
                 bottom
                     .sig
@@ -932,10 +987,17 @@ impl RetainedCoverage {
             );
             return halted_err(&work);
         };
+        cold_upper = cold_upper
+            .saturating_add(self.indexed_count)
+            .saturating_add(mult.saturating_mul(if bottom_hit {
+                self.total_trigger_edges
+            } else {
+                bottom_edges
+            }));
         self.bottom_hit = bottom_hit;
         if bottom_hit {
             let mut top = self.new_extraction(Mode::Top, false, &work)?;
-            let Some(top_hit) = self.extract_hits(&mut top, &work) else {
+            let Some((top_hit, _)) = self.extract_hits(&mut top, &work) else {
                 meter.free(
                     top.sig
                         .capacity()
@@ -945,6 +1007,9 @@ impl RetainedCoverage {
                 );
                 return halted_err(&work);
             };
+            cold_upper = cold_upper
+                .saturating_add(self.indexed_count)
+                .saturating_add(mult.saturating_mul(self.total_entity_edges));
             meter.free(top.sig.capacity().saturating_add(top.in_mod.capacity()));
             drop(top);
             if top_hit {
@@ -961,12 +1026,15 @@ impl RetainedCoverage {
                 Self::drop_retained_vec(&mut self.base_mod, &mut self.bytes, meter);
                 Self::drop_retained_vec(&mut self.layer2_sig, &mut self.bytes, meter);
                 Self::drop_retained_vec(&mut self.status, &mut self.bytes, meter);
-                self.full_work_used = work.done.get();
-                return Ok(CoverageRefs {
+                self.full_work_used = cold_upper;
+                if cold_upper > budget {
+                    return Ok(None);
+                }
+                return Ok(Some(CoverageRefs {
                     consistency_known: false,
                     incomplete: all(classes)?,
                     over_budget: false,
-                });
+                }));
             }
         }
         self.consistency_known = true;
@@ -988,10 +1056,17 @@ impl RetainedCoverage {
             }
             drop(bottom);
             let mut t = self.new_extraction(Mode::Bottom, true, &work)?;
-            let Some(hit) = self.extract_hits(&mut t, &work) else {
+            let Some((hit, base_edges)) = self.extract_hits(&mut t, &work) else {
                 meter.free(t.sig.capacity().saturating_add(t.in_mod.capacity()));
                 return halted_err(&work);
             };
+            cold_upper = cold_upper
+                .saturating_add(self.indexed_count)
+                .saturating_add(mult.saturating_mul(if hit {
+                    self.total_trigger_edges
+                } else {
+                    base_edges
+                }));
             (t, hit)
         } else {
             Self::drop_retained_vec(&mut self.layer2_sig, &mut self.bytes, meter);
@@ -1002,12 +1077,18 @@ impl RetainedCoverage {
         Self::replace_retained(&mut self.base_mod, base.in_mod, &mut self.bytes, meter);
         if base_hit {
             Self::drop_retained_vec(&mut self.status, &mut self.bytes, meter);
-            self.full_work_used = work.done.get();
-            return Ok(CoverageRefs {
+            self.full_work_used = cold_upper;
+            if cold_upper > budget {
+                return Ok(None);
+            }
+            return Ok(Some(CoverageRefs {
                 consistency_known: true,
                 incomplete: all(classes)?,
                 over_budget: false,
-            });
+            }));
+        }
+        if cold_upper > budget {
+            return Ok(None);
         }
         self.ensure_stamps(meter)?;
 
@@ -1021,7 +1102,6 @@ impl RetainedCoverage {
         }
 
         let mut incomplete: Vec<&'c Class> = Vec::new();
-        let mut over_budget = false;
         let mut added_ents: Vec<u32> = Vec::new();
         let mut queue: Vec<u32> = Vec::new();
         for (i, &c) in classes.iter().enumerate() {
@@ -1033,22 +1113,6 @@ impl RetainedCoverage {
                         .saturating_mul(size_of::<u32>()),
                 );
                 return Err(Stopped::Caller);
-            }
-            if over_budget {
-                if self
-                    .id(c.as_str())
-                    .is_some_and(|id| self.status[id as usize] != 1)
-                    && !meter.push(&mut incomplete, c)
-                {
-                    meter.free(
-                        added_ents
-                            .capacity()
-                            .saturating_add(queue.capacity())
-                            .saturating_mul(size_of::<u32>()),
-                    );
-                    return Err(Stopped::Memory);
-                }
-                continue;
             }
             let Some(id) = self.id(c.as_str()) else {
                 continue;
@@ -1069,43 +1133,26 @@ impl RetainedCoverage {
                 }
                 _ => {}
             }
-            let dirty = self.extend_frozen_class(id, &work, &mut added_ents, &mut queue);
+            let (dirty, popped_edges) =
+                self.extend_frozen_class(id, &work, &mut added_ents, &mut queue);
             if let Some(h) = work.halted.get()
                 && !dirty
             {
-                match h {
-                    Halt::Stopped => {
-                        meter.free(
-                            added_ents
-                                .capacity()
-                                .saturating_add(queue.capacity())
-                                .saturating_mul(size_of::<u32>()),
-                        );
-                        return Err(Stopped::Caller);
-                    }
-                    Halt::Memory => {
-                        meter.free(
-                            added_ents
-                                .capacity()
-                                .saturating_add(queue.capacity())
-                                .saturating_mul(size_of::<u32>()),
-                        );
-                        return Err(Stopped::Memory);
-                    }
-                    Halt::Budget => {}
-                }
-                over_budget = true;
-                if !meter.push(&mut incomplete, c) {
-                    meter.free(
-                        added_ents
-                            .capacity()
-                            .saturating_add(queue.capacity())
-                            .saturating_mul(size_of::<u32>()),
-                    );
-                    return Err(Stopped::Memory);
-                }
+                meter.free(
+                    added_ents
+                        .capacity()
+                        .saturating_add(queue.capacity())
+                        .saturating_mul(size_of::<u32>()),
+                );
+                return match h {
+                    Halt::Stopped => Err(Stopped::Caller),
+                    Halt::Memory => Err(Stopped::Memory),
+                    Halt::Budget => Ok(None),
+                };
             } else if dirty {
                 self.status[id as usize] = 2;
+                cold_upper =
+                    cold_upper.saturating_add(mult.saturating_mul(self.total_trigger_edges));
                 if !meter.push(&mut incomplete, c) {
                     meter.free(
                         added_ents
@@ -1116,10 +1163,38 @@ impl RetainedCoverage {
                     return Err(Stopped::Memory);
                 }
             } else {
-                for &e in &added_ents {
-                    self.status[e as usize] = 1;
+                let mut newly_clean = 0usize;
+                for (ai, &e) in added_ents.iter().enumerate() {
+                    if polled(ai, stop) {
+                        meter.free(
+                            added_ents
+                                .capacity()
+                                .saturating_add(queue.capacity())
+                                .saturating_mul(size_of::<u32>()),
+                        );
+                        return Err(Stopped::Caller);
+                    }
+                    if self.status[e as usize] == 0 {
+                        self.status[e as usize] = 1;
+                        newly_clean += 1;
+                    }
                 }
-                self.status[id as usize] = 1;
+                if self.status[id as usize] == 0 {
+                    self.status[id as usize] = 1;
+                    newly_clean += 1;
+                }
+                let class_upper = mult.saturating_mul(popped_edges);
+                cold_upper =
+                    cold_upper.saturating_add(class_upper.saturating_mul(newly_clean.max(1)));
+            }
+            if cold_upper > budget {
+                meter.free(
+                    added_ents
+                        .capacity()
+                        .saturating_add(queue.capacity())
+                        .saturating_mul(size_of::<u32>()),
+                );
+                return Ok(None);
             }
         }
         meter.free(
@@ -1130,12 +1205,12 @@ impl RetainedCoverage {
         );
         incomplete.sort_unstable();
         incomplete.dedup();
-        self.full_work_used = work.done.get();
-        Ok(CoverageRefs {
+        self.full_work_used = cold_upper;
+        Ok(Some(CoverageRefs {
             consistency_known: true,
             incomplete,
-            over_budget,
-        })
+            over_budget: false,
+        }))
     }
 
     /// Incrementally updates this [`RetainedCoverage`] for an edit `(added, removed)` and
@@ -1188,10 +1263,14 @@ impl RetainedCoverage {
         }
         let prev_terminology = self.terminology_mode;
         let prev_assertions = self.assertion_count;
+        let prev_indexed = self.indexed_count;
+        let prev_dups = self.duplicate_count;
+        let prev_trigger_edges = self.total_trigger_edges;
         let mut base_invalidated = !self.consistency_known || self.base_hit;
         let mut layer2_invalidated = false;
         let mut any_removed = false;
         let mut touched_triggers: Vec<u32> = Vec::new();
+        let mut trigger_poll_steps = 0usize;
 
         // Apply removals first
         for (i, &k) in removed.iter().enumerate() {
@@ -1240,12 +1319,19 @@ impl RetainedCoverage {
                 // Removing an assertion when Layer 3 is active does not touch O \ A.
                 continue;
             }
+            // `slot` stays charged as live scratch on `meter` until dropped at end of scope.
             for &t in &slot.triggers {
+                if polled(trigger_poll_steps, stop) {
+                    meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
+                    return Err(Stopped::Caller);
+                }
+                trigger_poll_steps = trigger_poll_steps.saturating_add(1);
                 if !meter.push(&mut touched_triggers, t) {
                     meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
                     return Err(Stopped::Memory);
                 }
             }
+            drop(slot);
         }
 
         // Apply additions
@@ -1307,6 +1393,16 @@ impl RetainedCoverage {
                     base_invalidated = true;
                 } else {
                     for &t in &slot.triggers {
+                        if polled(trigger_poll_steps, stop) {
+                            meter.free(
+                                touched_triggers
+                                    .capacity()
+                                    .saturating_add(newly_added_slots.capacity())
+                                    .saturating_mul(size_of::<u32>()),
+                            );
+                            return Err(Stopped::Caller);
+                        }
+                        trigger_poll_steps = trigger_poll_steps.saturating_add(1);
                         if !meter.push(&mut touched_triggers, t) {
                             meter.free(
                                 touched_triggers
@@ -1373,8 +1469,7 @@ impl RetainedCoverage {
                     .saturating_mul(size_of::<u32>()),
             );
             drop((touched_triggers, toggled_left));
-            let out = self.recompute_all(&classes, budget, stop, meter)?;
-            return Ok(Some(out));
+            return self.recompute_all(&classes, budget, stop, meter);
         }
         for (i, &s) in toggled_left.iter().enumerate() {
             if polled(i, stop) {
@@ -1397,6 +1492,16 @@ impl RetainedCoverage {
                     layer2_invalidated = true;
                 }
                 for &t in &slot.triggers {
+                    if polled(trigger_poll_steps, stop) {
+                        meter.free(
+                            touched_triggers
+                                .capacity()
+                                .saturating_add(toggled_left.capacity())
+                                .saturating_mul(size_of::<u32>()),
+                        );
+                        return Err(Stopped::Caller);
+                    }
+                    trigger_poll_steps = trigger_poll_steps.saturating_add(1);
                     if !meter.push(&mut touched_triggers, t) {
                         meter.free(
                             touched_triggers
@@ -1413,27 +1518,32 @@ impl RetainedCoverage {
         drop(toggled_left);
 
         let new_terminology = self.top_op_count == 0 && self.tbox_nominal_count == 0;
-        if new_terminology != prev_terminology || base_invalidated || layer2_invalidated {
+        if new_terminology != prev_terminology
+            || base_invalidated
+            || layer2_invalidated
+            || self.duplicate_count > prev_dups
+        {
             meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
             drop(touched_triggers);
-            let out = self.recompute_all(&classes, budget, stop, meter)?;
-            if out.over_budget {
-                return Ok(None);
-            }
-            return Ok(Some(out));
+            return self.recompute_all(&classes, budget, stop, meter);
         }
 
-        // Preserve cold bounded results identically: if the current work budget shrank below
-        // the recorded cold work upper bound, fall back to a fresh deterministic pass.
-        if budget < self.full_work_used {
+        // Preserve cold bounded results identically: account for any initial-scan growth from
+        // newly added indexed axioms, and if `budget` is below the conservative cold upper
+        // bound, fall back to a fresh deterministic cold pass.
+        let added_indexed = self.indexed_count.saturating_sub(prev_indexed);
+        let base_cold_used = self
+            .full_work_used
+            .saturating_add(added_indexed.saturating_mul(3));
+        if budget < base_cold_used {
             meter.free(touched_triggers.capacity().saturating_mul(size_of::<u32>()));
             return Ok(None);
         }
 
         // Fast incremental path: base, terminology gate, and Layer 2 consistency are provably
         // unchanged. Bound both backward reachability and incremental re-extraction against
-        // the remaining cold-work headroom `budget - self.full_work_used`.
-        let remaining_budget = budget.saturating_sub(self.full_work_used);
+        // the remaining cold-work headroom `budget - base_cold_used`.
+        let remaining_budget = budget.saturating_sub(base_cold_used);
         let work = Work {
             done: Cell::new(0),
             budget: remaining_budget,
@@ -1452,11 +1562,7 @@ impl RetainedCoverage {
             BackwardOutcome::Affected(v) => v,
             BackwardOutcome::OverCap => {
                 // Affected closure exceeded threshold: run full extraction on the patched index.
-                let out = self.recompute_all(&classes, budget, stop, meter)?;
-                if out.over_budget {
-                    return Ok(None);
-                }
-                return Ok(Some(out));
+                return self.recompute_all(&classes, budget, stop, meter);
             }
             BackwardOutcome::Budget => return Ok(None),
         };
@@ -1475,6 +1581,9 @@ impl RetainedCoverage {
         drop(affected);
 
         // Re-extract ONLY classes whose status is 0 (affected or newly introduced).
+        let mult = self.cold_mult();
+        let added_trigger_edges = self.total_trigger_edges.saturating_sub(prev_trigger_edges);
+        let mut inc_cold_upper = 0usize;
         let mut incomplete: Vec<&'c Class> = Vec::new();
         let mut added_ents: Vec<u32> = Vec::new();
         let mut queue: Vec<u32> = Vec::new();
@@ -1494,6 +1603,17 @@ impl RetainedCoverage {
             match self.status[id as usize] {
                 1 => continue,
                 2 => {
+                    inc_cold_upper =
+                        inc_cold_upper.saturating_add(mult.saturating_mul(added_trigger_edges));
+                    if base_cold_used.saturating_add(inc_cold_upper) > budget {
+                        meter.free(
+                            added_ents
+                                .capacity()
+                                .saturating_add(queue.capacity())
+                                .saturating_mul(size_of::<u32>()),
+                        );
+                        return Ok(None);
+                    }
                     if !meter.push(&mut incomplete, c) {
                         meter.free(
                             added_ents
@@ -1507,7 +1627,8 @@ impl RetainedCoverage {
                 }
                 _ => {}
             }
-            let dirty = self.extend_frozen_class(id, &work, &mut added_ents, &mut queue);
+            let (dirty, popped_edges) =
+                self.extend_frozen_class(id, &work, &mut added_ents, &mut queue);
             if let Some(h) = work.halted.get()
                 && !dirty
             {
@@ -1526,6 +1647,8 @@ impl RetainedCoverage {
             }
             if dirty {
                 self.status[id as usize] = 2;
+                inc_cold_upper =
+                    inc_cold_upper.saturating_add(mult.saturating_mul(self.total_trigger_edges));
                 if !meter.push(&mut incomplete, c) {
                     meter.free(
                         added_ents
@@ -1536,10 +1659,38 @@ impl RetainedCoverage {
                     return Err(Stopped::Memory);
                 }
             } else {
-                for &e in &added_ents {
-                    self.status[e as usize] = 1;
+                let mut newly_clean = 0usize;
+                for (ai, &e) in added_ents.iter().enumerate() {
+                    if polled(ai, stop) {
+                        meter.free(
+                            added_ents
+                                .capacity()
+                                .saturating_add(queue.capacity())
+                                .saturating_mul(size_of::<u32>()),
+                        );
+                        return Err(Stopped::Caller);
+                    }
+                    if self.status[e as usize] == 0 {
+                        self.status[e as usize] = 1;
+                        newly_clean += 1;
+                    }
                 }
-                self.status[id as usize] = 1;
+                if self.status[id as usize] == 0 {
+                    self.status[id as usize] = 1;
+                    newly_clean += 1;
+                }
+                let class_upper = mult.saturating_mul(popped_edges);
+                inc_cold_upper =
+                    inc_cold_upper.saturating_add(class_upper.saturating_mul(newly_clean.max(1)));
+            }
+            if base_cold_used.saturating_add(inc_cold_upper) > budget {
+                meter.free(
+                    added_ents
+                        .capacity()
+                        .saturating_add(queue.capacity())
+                        .saturating_mul(size_of::<u32>()),
+                );
+                return Ok(None);
             }
         }
         meter.free(
@@ -1550,8 +1701,8 @@ impl RetainedCoverage {
         );
         incomplete.sort_unstable();
         incomplete.dedup();
-        // Maintain the sound upper bound `cold_work <= full_work_used <= budget`.
-        self.full_work_used = self.full_work_used.saturating_add(work.done.get());
+        // Maintain the sound traversal-order-independent upper bound `cold_work <= full_work_used <= budget`.
+        self.full_work_used = base_cold_used.saturating_add(inc_cold_upper);
         Ok(Some(CoverageRefs {
             consistency_known: true,
             incomplete,
@@ -1712,11 +1863,14 @@ impl RetainedCoverage {
         })
     }
 
-    /// Runs an unfrozen extraction from the empty signature; returns `Some(hit_left)` or
-    /// `None` if `work` halted before hitting a left-out axiom.
-    fn extract_hits(&self, x: &mut BaseExtraction, work: &Work<'_>) -> Option<bool> {
+    /// Runs an unfrozen extraction from the empty signature; returns `Some((hit_left, popped_edges))`
+    /// where `popped_edges` is the sum of adjacency lengths over entities popped from the queue,
+    /// or `None` if `work` halted before hitting a left-out axiom.
+    fn extract_hits(&self, x: &mut BaseExtraction, work: &Work<'_>) -> Option<(bool, usize)> {
         let mut queue: Vec<u32> = Vec::new();
         let mut hit = false;
+        let mut popped_edges = 0usize;
+        let mut poll_steps = 0usize;
         (|| {
             if work.halted.get().is_some() {
                 return;
@@ -1724,7 +1878,14 @@ impl RetainedCoverage {
             match x.mode {
                 Mode::Bottom => {
                     for &j in &self.empty_triggers {
-                        if !self.take_base(x, j as usize, work, &mut queue, &mut hit) {
+                        if !self.take_base(
+                            x,
+                            j as usize,
+                            work,
+                            &mut queue,
+                            &mut hit,
+                            &mut poll_steps,
+                        ) {
                             return;
                         }
                     }
@@ -1732,9 +1893,14 @@ impl RetainedCoverage {
                 Mode::Top => {
                     for j in 0..self.axioms.len() {
                         if self.axioms[j].is_none() {
+                            if polled(poll_steps, work.stop) {
+                                work.halted.set(Some(Halt::Stopped));
+                                return;
+                            }
+                            poll_steps = poll_steps.saturating_add(1);
                             continue;
                         }
-                        if !self.take_base(x, j, work, &mut queue, &mut hit) {
+                        if !self.take_base(x, j, work, &mut queue, &mut hit, &mut poll_steps) {
                             return;
                         }
                     }
@@ -1745,8 +1911,10 @@ impl RetainedCoverage {
                 Mode::Top => &self.by_entity,
             };
             while let Some(e) = queue.pop() {
-                for &(j, _) in &lists[e as usize] {
-                    if !self.take_base(x, j as usize, work, &mut queue, &mut hit) {
+                let adj = &lists[e as usize];
+                popped_edges = popped_edges.saturating_add(adj.len());
+                for &(j, _) in adj {
+                    if !self.take_base(x, j as usize, work, &mut queue, &mut hit, &mut poll_steps) {
                         return;
                     }
                 }
@@ -1757,7 +1925,7 @@ impl RetainedCoverage {
         if !hit && work.halted.get().is_some() {
             None
         } else {
-            Some(hit)
+            Some((hit, popped_edges))
         }
     }
 
@@ -1768,14 +1936,30 @@ impl RetainedCoverage {
         work: &Work<'_>,
         queue: &mut Vec<u32>,
         hit: &mut bool,
+        poll_steps: &mut usize,
     ) -> bool {
         if x.in_mod[j] {
+            if polled(*poll_steps, work.stop) {
+                work.halted.set(Some(Halt::Stopped));
+                return false;
+            }
+            *poll_steps = poll_steps.saturating_add(1);
             return true;
         }
         let Some(slot) = self.axioms[j].as_ref() else {
+            if polled(*poll_steps, work.stop) {
+                work.halted.set(Some(Halt::Stopped));
+                return false;
+            }
+            *poll_steps = poll_steps.saturating_add(1);
             return true;
         };
         if x.terminology_only && slot.assertion_or_key {
+            if polled(*poll_steps, work.stop) {
+                work.halted.set(Some(Halt::Stopped));
+                return false;
+            }
+            *poll_steps = poll_steps.saturating_add(1);
             return true;
         }
         if !work.step() {
@@ -1805,6 +1989,11 @@ impl RetainedCoverage {
         }
         x.in_mod[j] = true;
         for &e in &slot.sig {
+            if polled(*poll_steps, work.stop) {
+                work.halted.set(Some(Halt::Stopped));
+                return false;
+            }
+            *poll_steps = poll_steps.saturating_add(1);
             if x.sig[e as usize] {
                 continue;
             }
@@ -1818,17 +2007,18 @@ impl RetainedCoverage {
 
     /// Extends the frozen base module with single class entity `seed_id`, stopping early
     /// if a left-out axiom or an entity with `status == 2` is reached. Populates
-    /// `added_ents` with the non-base entities added during this extension. Returns `true`
-    /// if the class is dirty (hits a left-out axiom or a dirty entity).
+    /// `added_ents` with the non-base entities added during this extension. Returns
+    /// `(dirty, popped_trigger_edges)` where `popped_trigger_edges` is the sum of
+    /// `by_trigger[e].len()` across all entities popped from `queue`.
     fn extend_frozen_class(
         &mut self,
         seed_id: u32,
         work: &Work<'_>,
         added_ents: &mut Vec<u32>,
         queue: &mut Vec<u32>,
-    ) -> bool {
+    ) -> (bool, usize) {
         if work.halted.get().is_some() {
-            return false;
+            return (false, 0);
         }
         if self.stamp == u32::MAX {
             self.sig_stamp.fill(0);
@@ -1841,31 +2031,50 @@ impl RetainedCoverage {
         queue.clear();
 
         if self.status[seed_id as usize] == 2 {
-            return true;
+            return (true, 0);
         }
         if !self.base_sig[seed_id as usize] {
             if !work.push(added_ents, seed_id) || !work.push(queue, seed_id) {
-                return false;
+                return (false, 0);
             }
             self.sig_stamp[seed_id as usize] = stamp;
         }
 
         let terminology_only = self.terminology_mode;
+        let mut popped_edges = 0usize;
+        let mut poll_steps = 0usize;
         while let Some(e) = queue.pop() {
-            for idx in 0..self.by_trigger[e as usize].len() {
+            let adj_len = self.by_trigger[e as usize].len();
+            popped_edges = popped_edges.saturating_add(adj_len);
+            for idx in 0..adj_len {
                 let (j_u32, _) = self.by_trigger[e as usize][idx];
                 let j = j_u32 as usize;
                 if self.base_mod[j] || self.mod_stamp[j] == stamp {
+                    if polled(poll_steps, work.stop) {
+                        work.halted.set(Some(Halt::Stopped));
+                        return (false, popped_edges);
+                    }
+                    poll_steps = poll_steps.saturating_add(1);
                     continue;
                 }
                 let Some(slot) = self.axioms[j].as_ref() else {
+                    if polled(poll_steps, work.stop) {
+                        work.halted.set(Some(Halt::Stopped));
+                        return (false, popped_edges);
+                    }
+                    poll_steps = poll_steps.saturating_add(1);
                     continue;
                 };
                 if terminology_only && slot.assertion_or_key {
+                    if polled(poll_steps, work.stop) {
+                        work.halted.set(Some(Halt::Stopped));
+                        return (false, popped_edges);
+                    }
+                    poll_steps = poll_steps.saturating_add(1);
                     continue;
                 }
                 if !work.step() {
-                    return false;
+                    return (false, popped_edges);
                 }
                 if let Some(alts) = &slot.needs
                     && !alts.iter().any(|set| {
@@ -1888,25 +2097,63 @@ impl RetainedCoverage {
                     continue;
                 }
                 if slot.left {
-                    return true;
+                    return (true, popped_edges);
                 }
                 self.mod_stamp[j] = stamp;
                 for si in 0..slot.sig.len() {
+                    if polled(poll_steps, work.stop) {
+                        work.halted.set(Some(Halt::Stopped));
+                        return (false, popped_edges);
+                    }
+                    poll_steps = poll_steps.saturating_add(1);
                     let x = slot.sig[si];
                     if self.base_sig[x as usize] || self.sig_stamp[x as usize] == stamp {
                         continue;
                     }
                     if self.status[x as usize] == 2 {
-                        return true;
+                        return (true, popped_edges);
                     }
                     if !work.push(added_ents, x) || !work.push(queue, x) {
-                        return false;
+                        return (false, popped_edges);
                     }
                     self.sig_stamp[x as usize] = stamp;
                 }
             }
         }
-        false
+        (false, popped_edges)
+    }
+}
+
+/// Keeps a removed [`Slot`]'s heap payload charged as live scratch on `meter` until the
+/// caller finishes inspecting its triggers and drops it (deallocating the `Slot` first).
+struct RemovedSlot<'m, 'a> {
+    slot: Option<Slot>,
+    bytes: usize,
+    meter: &'m Meter<'a>,
+}
+
+impl<'m, 'a> RemovedSlot<'m, 'a> {
+    fn new(slot: Slot, bytes: usize, meter: &'m Meter<'a>) -> Self {
+        Self {
+            slot: Some(slot),
+            bytes,
+            meter,
+        }
+    }
+}
+
+impl std::ops::Deref for RemovedSlot<'_, '_> {
+    type Target = Slot;
+
+    fn deref(&self) -> &Slot {
+        self.slot.as_ref().expect("RemovedSlot alive until Drop")
+    }
+}
+
+impl Drop for RemovedSlot<'_, '_> {
+    fn drop(&mut self) {
+        drop(self.slot.take());
+        self.meter.free(self.bytes);
     }
 }
 

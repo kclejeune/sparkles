@@ -1236,8 +1236,13 @@ fn sort_by_iri(mut v: Vec<(&Class, Ex)>, threads: usize) -> Vec<(&Class, Ex)> {
     joined(sorted)
 }
 
-/// The vectors joined in order, by moving their items.
-fn joined<T>(parts: Vec<Vec<T>>) -> Vec<T> {
+/// The vectors joined in order, by moving their items. When only one worker chunk exists
+/// (serial execution or inputs within `MIN_CLASSES`), returns that vector directly without
+/// allocating a second full buffer.
+fn joined<T>(mut parts: Vec<Vec<T>>) -> Vec<T> {
+    if parts.len() == 1 {
+        return parts.pop().unwrap();
+    }
     let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
     for p in parts {
         out.extend(p);

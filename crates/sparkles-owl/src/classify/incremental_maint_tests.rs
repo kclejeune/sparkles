@@ -674,23 +674,12 @@ fn layer2_empty_top_module_stale_consistency_regression() {
 
 #[test]
 fn coverage_default_work_budget_shrink_matches_cold() {
-    // Exact reproducer from Sol Review r1 (P2 #4): removing independent declarations
-    // shrinks the default work budget without altering any module, so warm status reuse
-    // must prove the cold run still fits within budget or fall back to cold.
+    // Exact reproducers from Sol Review r1 (2,500 pairs) and r2 (2,044 pairs,
+    // `work-budget-r2.rs`): removing independent declarations shrinks the default work
+    // budget without altering any module. At 2,044 pairs the default budget sits strictly
+    // between retained empty-trigger extraction work and cold full-scan work, so both a
+    // warm shrink and a direct warm build must match cold `coverage_over` and `incomplete`.
     use std::fmt::Write as _;
-
-    let mut source = String::from(
-        "Prefix(:=<urn:coverage-budget:>)\nOntology(\nInverseObjectProperties(:r :q)\n",
-    );
-    for i in 0..2500 {
-        writeln!(
-            source,
-            "SubClassOf(:X{i} :S)\nSubClassOf(ObjectIntersectionOf(:X{i} :S) :Y)"
-        )
-        .unwrap();
-    }
-    source.push(')');
-    let base = crate::ofn_read::parse(&source).unwrap();
 
     let mut pad_src = String::from("Prefix(:=<urn:coverage-budget:>)\nOntology(\n");
     for i in 0..2000 {
@@ -705,23 +694,94 @@ fn coverage_default_work_budget_shrink_matches_cold() {
         ..Limits::default()
     };
 
-    let mut warm = Classifier::of(base.axioms.iter().chain(&padding.axioms));
-    let before = warm.classify(&limits).unwrap();
-    assert!(!before.stats.coverage_over);
-    assert!(before.incomplete.is_empty());
+    for pairs in [2044usize, 2500] {
+        let mut source = String::from(
+            "Prefix(:=<urn:coverage-budget:>)\nOntology(\nInverseObjectProperties(:r :q)\n",
+        );
+        for i in 0..pairs {
+            writeln!(
+                source,
+                "SubClassOf(:X{i} :S)\nSubClassOf(ObjectIntersectionOf(:X{i} :S) :Y)"
+            )
+            .unwrap();
+        }
+        source.push(')');
+        let base = crate::ofn_read::parse(&source).unwrap();
 
-    warm.remove(&padding.axioms);
-    let after = warm.classify(&limits).unwrap();
+        let kinds: Vec<&AxiomKind> = base.axioms.iter().map(|a| &a.kind).collect();
+        let pad_kinds: Vec<&AxiomKind> = padding.axioms.iter().map(|a| &a.kind).collect();
+        let all_kinds: Vec<&AxiomKind> = kinds
+            .iter()
+            .copied()
+            .chain(pad_kinds.iter().copied())
+            .collect();
+        let cold = Saturation::new().classify(&kinds, None, &limits).unwrap();
+        assert!(
+            cold.stats.coverage_over,
+            "pairs={pairs}: expected cold to hit default work budget"
+        );
 
-    let kinds: Vec<&AxiomKind> = base.axioms.iter().map(|a| &a.kind).collect();
-    let cold = Saturation::new().classify(&kinds, None, &limits).unwrap();
+        // 1. `Saturation` API (identical axiom slice order): warm shrink matches cold
+        //    bit-for-bit on `coverage_over`, `incomplete`, `consistency`, and `taxonomy`.
+        let mut warm_sat = Saturation::new();
+        let sat_before = warm_sat.classify(&all_kinds, None, &limits).unwrap();
+        assert!(!sat_before.stats.coverage_over, "pairs={pairs} sat before");
+        assert!(sat_before.incomplete.is_empty(), "pairs={pairs} sat before");
+        let sat_after = warm_sat
+            .classify(
+                &kinds,
+                Some(Changes {
+                    added: &[],
+                    removed: &pad_kinds,
+                }),
+                &limits,
+            )
+            .unwrap();
+        assert_eq!(
+            sat_after.stats.coverage_over, cold.stats.coverage_over,
+            "pairs={pairs} sat warm shrink vs cold"
+        );
+        assert_exact_classification(
+            &sat_after,
+            &cold,
+            &format!("sat work budget shrink pairs={pairs}"),
+        );
 
-    assert_eq!(after.stats.coverage_over, cold.stats.coverage_over);
-    assert!(
-        cold.stats.coverage_over,
-        "expected cold to hit default work budget"
-    );
-    assert_exact_classification(&after, &cold, "work budget shrink");
+        // 2. `Classifier` API (`work-budget-r2.rs`): both warm shrink and direct `Classifier`
+        //    report `coverage_over = true` and non-empty `incomplete` matching cold
+        //    (note `Classifier` stores axioms in `FxHashMap`, so axiom order differs slightly
+        //    from input slice order when cold runs out of work at the exact budget edge).
+        let mut warm = Classifier::of(base.axioms.iter().chain(&padding.axioms));
+        let before = warm.classify(&limits).unwrap();
+        assert!(!before.stats.coverage_over, "pairs={pairs} before");
+        assert!(before.incomplete.is_empty(), "pairs={pairs} before");
+
+        warm.remove(&padding.axioms);
+        let after = warm.classify(&limits).unwrap();
+        assert_eq!(
+            after.stats.coverage_over, cold.stats.coverage_over,
+            "pairs={pairs} warm shrink vs cold"
+        );
+        assert!(
+            !after.incomplete.is_empty(),
+            "pairs={pairs} warm incomplete"
+        );
+        assert_eq!(after.consistency, cold.consistency);
+        assert_eq!(after.taxonomy, cold.taxonomy);
+
+        let mut direct = Classifier::of(&base.axioms);
+        let direct_out = direct.classify(&limits).unwrap();
+        assert_eq!(
+            direct_out.stats.coverage_over, cold.stats.coverage_over,
+            "pairs={pairs} direct warm vs cold"
+        );
+        assert!(
+            !direct_out.incomplete.is_empty(),
+            "pairs={pairs} direct incomplete"
+        );
+        assert_eq!(direct_out.consistency, cold.consistency);
+        assert_eq!(direct_out.taxonomy, cold.taxonomy);
+    }
 }
 
 #[test]
@@ -809,6 +869,40 @@ fn taxonomy_patch_and_capture_memory_refusal_at_growth_sites() {
             "expected PatchMeter Halt::Memory at growth site, got {:?}",
             res_ref.as_ref().map(|o| o.is_some())
         );
+
+        // 2b. Serial materialization budget test (Sol Review r2 P1):
+        //     Measure exact serial peak (`single_peak`), verify a cap strictly between the
+        //     single-buffer peak and the double-buffer (`+ num_nodes * size_of::<Node>()`)
+        //     peak succeeds because `joined` returns the sole worker vector directly, and
+        //     verify `single_peak - 1` refuses cleanly (accounting for built-in IRIs too).
+        let single_peak = AtomicUsize::new(0);
+        let ok_res = ret
+            .patch(&k_dir.sat, true, &[s2_ex], 1, &|| false, &|used| {
+                single_peak.fetch_max(used, Ordering::SeqCst);
+                true
+            })
+            .unwrap()
+            .expect("serial patch succeeded");
+        let node_array_bytes = std::mem::size_of_val(ok_res.0.nodes());
+        let exact_single_peak = single_peak.load(Ordering::SeqCst);
+        let between_cap = exact_single_peak + node_array_bytes / 2;
+        assert!(between_cap < exact_single_peak + node_array_bytes);
+
+        let mid_ok = ret.patch(&k_dir.sat, true, &[s2_ex], 1, &|| false, &|used| {
+            used <= between_cap
+        });
+        assert!(
+            matches!(mid_ok, Ok(Some(_))),
+            "serial materialization must succeed within cap between single-buffer and overlap peaks"
+        );
+        let below_exact = exact_single_peak - 1;
+        let below_res = ret.patch(&k_dir.sat, true, &[s2_ex], 1, &|| false, &|used| {
+            used <= below_exact
+        });
+        assert!(
+            matches!(below_res, Err(taxonomy::Halt::Memory(used)) if used == exact_single_peak),
+            "cap 1 byte below serial materialization peak (including built-in IRIs) must refuse"
+        );
     }
 
     let cap_below_patch = fresh_eq.stats.peak_memory;
@@ -877,7 +971,7 @@ fn coverage_meter_free_list_resizes_tombstones_and_running_bytes() {
     let class_refs: Vec<&Class> = all_classes.iter().collect();
 
     let meter0 = Meter::new(None);
-    let (cov_opt, _) = RetainedCoverage::build_and_cover(
+    let (mut cov, _) = RetainedCoverage::build_and_cover(
         &refs,
         &left_refs,
         true,
@@ -886,8 +980,8 @@ fn coverage_meter_free_list_resizes_tombstones_and_running_bytes() {
         &|| false,
         &meter0,
     )
-    .unwrap();
-    let mut cov = cov_opt.expect("RetainedCoverage built");
+    .unwrap()
+    .expect("RetainedCoverage built");
     assert_eq!(
         cov.bytes(),
         cov.compute_bytes_full(),
@@ -972,7 +1066,7 @@ fn coverage_meter_free_list_resizes_tombstones_and_running_bytes() {
 
     // Rebuild cleanly and run two successive growth patches with headroom, checking exact bytes.
     let meter_fresh = Meter::new(None);
-    let (cov2_opt, _) = RetainedCoverage::build_and_cover(
+    let (mut cov2, _) = RetainedCoverage::build_and_cover(
         &refs,
         &left_refs,
         true,
@@ -981,8 +1075,8 @@ fn coverage_meter_free_list_resizes_tombstones_and_running_bytes() {
         &|| false,
         &meter_fresh,
     )
+    .unwrap()
     .unwrap();
-    let mut cov2 = cov2_opt.unwrap();
     assert_eq!(cov2.bytes(), cov2.compute_bytes_full());
     for chunk in add_batch.chunks(20) {
         let meter_step = Meter::new_with_live(None, cov2.bytes());
@@ -1005,37 +1099,189 @@ fn coverage_meter_free_list_resizes_tombstones_and_running_bytes() {
             "running bytes after successive retained resizes must match exact physical capacity"
         );
     }
+
+    // 4. Sol Review r2 (P1): physical hash-table backing capacity must stay monotonic across
+    //    heavy tombstones (224 entries -> remove 219 -> re-insert across tombstone rehash).
+    let mut tomb_axioms: Vec<AxiomKind> = Vec::with_capacity(300);
+    tomb_axioms.push(left_ax.clone());
+    let mut tomb_classes: Vec<Class> = vec![cls("S")];
+    for i in 0..290 {
+        let name = format!("T{i:03}");
+        tomb_classes.push(cls(&name));
+        tomb_axioms.push(AxiomKind::SubClassOf(ce(&name), ce("S")));
+    }
+    let init_224: Vec<&AxiomKind> = tomb_axioms[..224].iter().collect();
+    let meter_t0 = Meter::new(None);
+    let (mut cov_t, _) = RetainedCoverage::build_and_cover(
+        &init_224,
+        &left_refs,
+        true,
+        tomb_classes.iter().collect(),
+        1_000_000,
+        &|| false,
+        &meter_t0,
+    )
+    .unwrap()
+    .expect("built 224-entry RetainedCoverage");
+    let peak_table_bytes = cov_t.axiom_map_table_bytes();
+    let peak_phys_cap = cov_t.axiom_map_phys_cap();
+    assert!(peak_phys_cap >= 224 && peak_table_bytes >= 4096);
+
+    // Remove 219 of 224 entries (leaving 5 live entries, 219 tombstones).
+    let rem_219: Vec<&AxiomKind> = tomb_axioms[1..220].iter().collect();
+    let meter_t1 = Meter::new_with_live(None, cov_t.bytes());
+    let out_rem = cov_t
+        .patch_and_cover(
+            &[],
+            &rem_219,
+            &left_refs,
+            true,
+            tomb_classes.iter().collect(),
+            1_000_000,
+            &|| false,
+            &meter_t1,
+        )
+        .unwrap();
+    assert!(out_rem.is_some());
+    assert_eq!(cov_t.axiom_map_table_bytes(), peak_table_bytes);
+    assert_eq!(cov_t.axiom_map_phys_cap(), peak_phys_cap);
+    assert_eq!(cov_t.bytes(), cov_t.compute_bytes_full());
+
+    // Insert 60 new entries one-by-one across the usable-capacity -> rehash boundary:
+    // physical backing size must NEVER shrink below `peak_table_bytes`.
+    for ax_new in &tomb_axioms[224..284] {
+        let meter_ti = Meter::new_with_live(None, cov_t.bytes());
+        let out_i = cov_t
+            .patch_and_cover(
+                &[ax_new],
+                &[],
+                &left_refs,
+                true,
+                tomb_classes.iter().collect(),
+                1_000_000,
+                &|| false,
+                &meter_ti,
+            )
+            .unwrap();
+        assert!(out_i.is_some());
+        assert!(
+            cov_t.axiom_map_table_bytes() >= peak_table_bytes,
+            "physical table bytes shrank from {peak_table_bytes} to {}",
+            cov_t.axiom_map_table_bytes()
+        );
+        assert!(cov_t.axiom_map_phys_cap() >= peak_phys_cap);
+        assert_eq!(cov_t.bytes(), cov_t.compute_bytes_full());
+    }
+
+    // 5. Sol Review r2 (P1): removed slot stays charged as live scratch on `meter` until
+    //    `touched_triggers` finishes copying `slot.triggers` and `slot` is dropped.
+    let mut wide_ops = Vec::with_capacity(128);
+    let mut wide_classes = vec![cls("WideDst"), cls("WarmA"), cls("WarmB")];
+    for i in 0..128 {
+        let name = format!("WR{i:03}");
+        wide_classes.push(cls(&name));
+        wide_ops.push(ce(&name));
+    }
+    let wide_rm = AxiomKind::SubClassOf(ClassExpression::and(wide_ops), ce("WideDst"));
+    let warm_slot = AxiomKind::SubClassOf(ce("WarmA"), ce("WarmB"));
+    let rm_base = [&left_ax, &wide_rm, &warm_slot];
+    let meter_w0 = Meter::new(None);
+    let (mut cov_w, _) = RetainedCoverage::build_and_cover(
+        &rm_base,
+        &left_refs,
+        true,
+        wide_classes.iter().collect(),
+        1_000_000,
+        &|| false,
+        &meter_w0,
+    )
+    .unwrap()
+    .expect("built wide-removal RetainedCoverage");
+    // Pre-allocate `free_slots` capacity by removing & re-adding `warm_slot`, so removing
+    // `wide_rm` allocates ONLY `touched_triggers` while `wide_rm`'s `Slot` is still live.
+    let m_warm1 = Meter::new_with_live(None, cov_w.bytes());
+    cov_w
+        .patch_and_cover(
+            &[],
+            &[&warm_slot],
+            &left_refs,
+            true,
+            wide_classes.iter().collect(),
+            1_000_000,
+            &|| false,
+            &m_warm1,
+        )
+        .unwrap();
+    let m_warm2 = Meter::new_with_live(None, cov_w.bytes());
+    cov_w
+        .patch_and_cover(
+            &[&warm_slot],
+            &[],
+            &left_refs,
+            true,
+            wide_classes.iter().collect(),
+            1_000_000,
+            &|| false,
+            &m_warm2,
+        )
+        .unwrap();
+    // Cap is `cov_w.bytes() + 32`: plenty if `wide_rm`'s >1 KiB slot were prematurely freed,
+    // but too small for `wide_rm` live + 128-entry `touched_triggers` (`>= 512` bytes).
+    let overlap_cap = cov_w.bytes() + 32;
+    let admit_overlap = |live: usize| live <= overlap_cap;
+    let m_overlap = Meter::new_with_live(Some(&admit_overlap), cov_w.bytes());
+    let res_overlap = cov_w.patch_and_cover(
+        &[],
+        &[&wide_rm],
+        &left_refs,
+        true,
+        wide_classes.iter().collect(),
+        1_000_000,
+        &|| false,
+        &m_overlap,
+    );
+    assert!(
+        matches!(res_overlap, Err(Stopped::Memory)),
+        "expected Stopped::Memory when removed slot + touched_triggers overlap exceeds cap, got {res_overlap:?}"
+    );
 }
 
 #[test]
 fn wide_row_and_already_visited_trigger_list_cancellation() {
     use crate::transform::{Meter, RetainedCoverage, Stopped};
 
-    // 1. Coverage backward walk: one wide axiom with > 5,000 triggers where all triggers
-    //    are already visited (via a prior wide axiom), plus an edit touching its RHS.
-    //    Cancellation fires inside the inner already-visited trigger scan!
-    const WIDE: usize = 5_000;
+    // 1. Coverage backward walk (Sol Review r2 P2): use 256 distinct triggers repeated
+    //    across 32 distinct slots (`256 + 32 = 288 << 4,096` affected cap so `OverCap`
+    //    can NEVER fire). Scanning `Hub`'s 32 incoming slots performs 32 * 257 = 8,224
+    //    steps, of which 7,936 are already-visited triggers, forcing both cancellation and
+    //    tight-budget exhaustion strictly inside the already-visited trigger scan.
+    const SHARED_TRIGS: usize = 256;
+    const SLOTS: usize = 32;
     let left_ax = AxiomKind::InverseObjectProperties(prop("p"), prop("q"));
-    let mut wide_conj_ops = Vec::with_capacity(WIDE);
-    let mut classes = Vec::with_capacity(WIDE + 2);
-    for i in 0..WIDE {
-        let name = format!("W{i:04}");
+    let mut shared_ops = Vec::with_capacity(SHARED_TRIGS);
+    let mut classes = Vec::with_capacity(SHARED_TRIGS + SLOTS + 2);
+    for i in 0..SHARED_TRIGS {
+        let name = format!("W{i:03}");
         classes.push(cls(&name));
-        wide_conj_ops.push(ce(&name));
+        shared_ops.push(ce(&name));
     }
     classes.push(cls("Hub"));
     classes.push(cls("Sink"));
-    // Two DISTINCT wide axioms over the same 5,000 triggers: first visits all 5,000
-    // triggers, second re-scans all 5,000 already-visited triggers via `Hub`.
-    let wide1 = AxiomKind::SubClassOf(ClassExpression::and(wide_conj_ops.clone()), ce("Hub"));
-    wide_conj_ops.push(ce("ExtraTrig"));
-    classes.push(cls("ExtraTrig"));
-    let wide2 = AxiomKind::SubClassOf(ClassExpression::and(wide_conj_ops), ce("Hub"));
-    let base_ax = [&left_ax, &wide1, &wide2];
+    let mut repeated_axioms: Vec<AxiomKind> = Vec::with_capacity(SLOTS);
+    for s in 0..SLOTS {
+        let uname = format!("U{s:02}");
+        classes.push(cls(&uname));
+        let mut ops = shared_ops.clone();
+        ops.push(ce(&uname));
+        repeated_axioms.push(AxiomKind::SubClassOf(ClassExpression::and(ops), ce("Hub")));
+    }
+    let mut base_ax: Vec<&AxiomKind> = Vec::with_capacity(SLOTS + 1);
+    base_ax.push(&left_ax);
+    base_ax.extend(repeated_axioms.iter());
     let left_refs = [&left_ax];
 
     let meter0 = Meter::new(None);
-    let (cov_opt, _) = RetainedCoverage::build_and_cover(
+    let (mut cov, _) = RetainedCoverage::build_and_cover(
         &base_ax,
         &left_refs,
         true,
@@ -1044,12 +1290,10 @@ fn wide_row_and_already_visited_trigger_list_cancellation() {
         &|| false,
         &meter0,
     )
-    .unwrap();
-    let mut cov = cov_opt.expect("built coverage for wide trigger test");
+    .unwrap()
+    .expect("built coverage for repeated already-visited trigger test");
 
-    // Add `SubClassOf(:Hub :Sink)` so `Hub` is seeded in `backward_can_reach` and visits
-    // both `wide1` (5,000 triggers) and `wide2` (5,000 already-visited triggers).
-    // Stop returns true only on the 2nd poll (inside the inner trigger list after 4096 steps).
+    // 1a. Cancellation fires strictly inside the already-visited trigger scan (after 4,096 steps).
     let polls = AtomicUsize::new(0);
     let stop_mid = || polls.fetch_add(1, Ordering::Relaxed) >= 1;
     let trigger_edit = AxiomKind::SubClassOf(ce("Hub"), ce("Sink"));
@@ -1066,11 +1310,132 @@ fn wide_row_and_already_visited_trigger_list_cancellation() {
     );
     assert!(
         matches!(res, Err(Stopped::Caller)),
-        "expected prompt cancellation inside wide trigger list scan, got {res:?}"
+        "expected prompt cancellation inside already-visited trigger scan, got {res:?}"
     );
     assert!(polls.load(Ordering::Relaxed) >= 2);
 
-    // 2. Taxonomy patch: wide subsumer row (5,000 classes above `:Leaf`) with a counting
+    // 1b. Tight work budget exhausts inside the already-visited trigger scan (`BackwardOutcome::Budget` -> `Ok(None)`).
+    let meter_b0 = Meter::new(None);
+    let (mut cov_b, _) = RetainedCoverage::build_and_cover(
+        &base_ax,
+        &left_refs,
+        true,
+        classes.iter().collect(),
+        2_000_000,
+        &|| false,
+        &meter_b0,
+    )
+    .unwrap()
+    .expect("built coverage for budget check");
+    let tight_budget = cov_b.full_work_used() + 2_000;
+    let meter_b1 = Meter::new_with_live(None, cov_b.bytes());
+    let res_b = cov_b
+        .patch_and_cover(
+            &[&trigger_edit],
+            &[],
+            &left_refs,
+            true,
+            classes.iter().collect(),
+            tight_budget,
+            &|| false,
+            &meter_b1,
+        )
+        .unwrap();
+    assert!(
+        res_b.is_none(),
+        "expected BackwardOutcome::Budget (Ok(None)) inside already-visited trigger scan"
+    );
+
+    // 2. Wide trigger-collection polling on removal and addition, plus wide RHS forward-scan
+    //    signature polling (Sol Review r2 P2).
+    const WIDE: usize = 5_000;
+    let mut wide_conj_ops = Vec::with_capacity(WIDE);
+    let mut wide_classes = Vec::with_capacity(WIDE + 4);
+    for i in 0..WIDE {
+        let name = format!("WT{i:04}");
+        wide_classes.push(cls(&name));
+        wide_conj_ops.push(ce(&name));
+    }
+    wide_classes.push(cls("WideHead"));
+    wide_classes.push(cls("WideSeed"));
+    let wide_lhs =
+        AxiomKind::SubClassOf(ClassExpression::and(wide_conj_ops.clone()), ce("WideHead"));
+    let wide_rhs = AxiomKind::SubClassOf(ce("WideSeed"), ClassExpression::and(wide_conj_ops));
+
+    // 2a. Removal trigger-collection cancellation: build with `wide_lhs`, then remove it with
+    //     a stop that allows `remove_axiom`'s two polls (sig + triggers) and fires on poll #2
+    //     strictly inside `patch_and_cover`'s removal trigger collection (`for &t in &slot.triggers`).
+    let m_rm0 = Meter::new(None);
+    let (mut cov_rm, _) = RetainedCoverage::build_and_cover(
+        &[&left_ax, &wide_lhs],
+        &left_refs,
+        true,
+        wide_classes.iter().collect(),
+        2_000_000,
+        &|| false,
+        &m_rm0,
+    )
+    .unwrap()
+    .expect("built wide-lhs coverage");
+    let rm_polls = AtomicUsize::new(0);
+    let stop_rm = || rm_polls.fetch_add(1, Ordering::Relaxed) >= 2;
+    let m_rm1 = Meter::new_with_live(None, cov_rm.bytes());
+    let res_rm = cov_rm.patch_and_cover(
+        &[],
+        &[&wide_lhs],
+        &left_refs,
+        true,
+        wide_classes.iter().collect(),
+        2_000_000,
+        &stop_rm,
+        &m_rm1,
+    );
+    assert!(
+        matches!(res_rm, Err(Stopped::Caller)),
+        "expected prompt cancellation inside removal trigger collection, got {res_rm:?}"
+    );
+    assert_eq!(rm_polls.load(Ordering::Relaxed), 3);
+
+    // 2b. Forward extraction wide RHS signature polling: `WideSeed ⊑ and(WT0000..WT4999)`
+    //     has 1 trigger and 5,000 RHS signature entities. Build unconstrained first, then
+    //     touch `WideSeed` with a 1-axiom edit so `patch_and_cover` runs `extend_frozen_class`
+    //     on `wide_rhs` and cancels strictly inside `for si in 0..slot.sig.len()`.
+    let m_fwd0 = Meter::new(None);
+    let (mut cov_fwd, _) = RetainedCoverage::build_and_cover(
+        &[&left_ax, &wide_rhs],
+        &left_refs,
+        true,
+        vec![&wide_classes[WIDE + 1]],
+        2_000_000,
+        &|| false,
+        &m_fwd0,
+    )
+    .unwrap()
+    .expect("built wide-rhs coverage");
+    let touch_seed = AxiomKind::SubClassOf(ce("WideSeed"), ce("WideHead"));
+    let fwd_polls = AtomicUsize::new(0);
+    // Poll #0 fires on `work.step()` inside `backward_can_reach`; poll #1 fires inside
+    // `extend_frozen_class` while scanning the 5,001-entity `slot.sig` of `wide_rhs`.
+    let stop_fwd = || fwd_polls.fetch_add(1, Ordering::Relaxed) >= 1;
+    let m_fwd1 = Meter::new_with_live(None, cov_fwd.bytes());
+    let res_fwd = cov_fwd.patch_and_cover(
+        &[&touch_seed],
+        &[],
+        &left_refs,
+        true,
+        vec![&wide_classes[WIDE + 1]],
+        2_000_000,
+        &stop_fwd,
+        &m_fwd1,
+    );
+    assert!(
+        matches!(res_fwd, Err(Stopped::Caller)),
+        "expected prompt cancellation inside wide RHS signature scan, got {:?}",
+        res_fwd.as_ref().map(|o| o.is_some())
+    );
+    assert_eq!(fwd_polls.load(Ordering::Relaxed), 2);
+
+    // 3. Taxonomy patch: wide subsumer row (5,000 classes above `:Leaf`) with a counting
     //    `stop` invoked directly on `RetainedTaxonomy::patch`, letting the initial checks
     //    pass and firing `Halt::Stopped` inside the wide row copy (`read_visible_subs`).
     let mut tax_ax = Vec::with_capacity(WIDE + 4);
