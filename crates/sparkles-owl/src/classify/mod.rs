@@ -79,6 +79,7 @@ mod copy;
 mod coverage_memory_tests;
 mod data;
 mod dl;
+mod dl_card;
 mod dl_clause;
 mod dl_data;
 mod dl_eq;
@@ -11763,6 +11764,7 @@ impl Saturation {
                     per_holder: !self.no_per_holder,
                     automata: limits.dl_automata_level(),
                     data: data_attempt,
+                    algebraic: counts,
                 },
             );
             if let Some(err) = stopped.into_inner() {

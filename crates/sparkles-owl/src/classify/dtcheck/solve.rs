@@ -315,13 +315,19 @@ fn solve(
             }
         }
     }
-    let mut val = vec![0u128; nvars];
-    let mut assigned = vec![false; nvars];
     if nodes != 0 && stop() {
         return Run::Stopped;
     }
+    // For large cardinality bounds (`ub > 64`), use the exact algebraic Simplex +
+    // Branch-and-Bound ILP solver so runtime is independent of the magnitude of `n` and `m`.
+    let has_large_bound = vars.iter().any(|&v| ub[v] > 64);
+    if nodes != 0 && has_large_bound {
+        return solve_algebraic(&vars, &cons, &ub, nodes, stop, &mut scope);
+    }
+    let mut val = vec![0u128; nvars];
+    let mut assigned = vec![false; nvars];
     let mut budget = nodes;
-    search(
+    let res = search(
         &vars,
         0,
         &cons,
@@ -331,7 +337,79 @@ fn solve(
         &mut assigned,
         &mut budget,
         &mut Scan::new(stop, SEARCH_POLL),
-    )
+    );
+    if matches!(res, Run::Bound) && nodes != 0 {
+        return solve_algebraic(&vars, &cons, &ub, nodes, stop, &mut scope);
+    }
+    res
+}
+
+/// Solves the preprocessed data-cardinality integer linear system via exact two-phase
+/// rational Simplex + Branch-and-Bound, admitting an upper bound on tableau scratch first.
+fn solve_algebraic(
+    vars: &[usize],
+    cons: &[Lin],
+    ub: &[u128],
+    nodes: u64,
+    stop: &dyn Fn() -> bool,
+    scope: &mut MemScope<'_>,
+) -> Run {
+    use super::super::dl_card::{IlpStatus, LinConstraint, Sense, SolveBudget, solve_ilp};
+
+    if vars.is_empty() {
+        return if cons.iter().any(|c| c.at_least && c.n > 0) {
+            Run::Unsat
+        } else {
+            Run::Sat
+        };
+    }
+    let nv = vars.len();
+    let max_var = vars.iter().copied().max().unwrap_or(0);
+    // Estimate temporary memory for compact variable mapping, constraint list, and simplex tableau.
+    let nrows = cons.len().saturating_add(nv);
+    let ncols = nv.saturating_add(nrows.saturating_mul(2)).saturating_add(1);
+    let tableau_est = nrows
+        .saturating_mul(ncols)
+        .saturating_mul(std::mem::size_of::<super::super::dl_card::Rat>())
+        .saturating_mul(2)
+        .saturating_add(max_var.saturating_mul(std::mem::size_of::<usize>()))
+        .saturating_add(4096);
+    if !scope.take(tableau_est) {
+        return Run::Stopped;
+    }
+
+    let mut remap = vec![usize::MAX; max_var + 1];
+    for (local, &orig) in vars.iter().enumerate() {
+        remap[orig] = local;
+    }
+
+    let mut lin_cons: Vec<LinConstraint> = Vec::with_capacity(cons.len() + nv);
+    for c in cons {
+        let local_vars: Vec<usize> = c
+            .vars
+            .iter()
+            .filter_map(|&v| remap.get(v).copied().filter(|&lv| lv != usize::MAX))
+            .collect();
+        let sense = if c.at_least { Sense::Ge } else { Sense::Le };
+        lin_cons.push(LinConstraint::unit_sum(&local_vars, sense, c.n));
+    }
+    for (local, &orig) in vars.iter().enumerate() {
+        if ub[orig] < u128::MAX {
+            lin_cons.push(LinConstraint::unit_sum(&[local], Sense::Le, ub[orig]));
+        }
+    }
+
+    let budget = SolveBudget {
+        max_pivots: (nodes.min(16_384) as usize).max(1024),
+        max_bb_nodes: (nodes.min(4096) as usize).max(64),
+        ..SolveBudget::default()
+    };
+    match solve_ilp(nv, &lin_cons, budget, stop) {
+        IlpStatus::Sat(_) => Run::Sat,
+        IlpStatus::Unsat => Run::Unsat,
+        IlpStatus::Budget => Run::Bound,
+        IlpStatus::Stopped => Run::Stopped,
+    }
 }
 
 /// Whether a partial assignment can still satisfy every constraint, each alone and each

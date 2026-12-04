@@ -305,6 +305,8 @@ pub struct DlIx {
     /// in a rooted run with counting and at-most restrictions, the numbering of the
     /// auxiliary constants that the Nom rule introduces (roadmap item 1283)
     pub(super) nom: Option<Box<NomIx>>,
+    /// Algebraic cardinality index for QCR clash detection and forced entailment (item 603).
+    pub(super) card: Option<Box<super::dl_card::CardIx>>,
 }
 
 /// The default bound Λ on the depth of the auxiliary constants of the Nom rule.
@@ -812,6 +814,32 @@ impl DlIx {
         d.rdis.dedup();
         if d.counting {
             d.carry = d.carried(ix, &roles);
+            if !dl.card.is_empty() {
+                let mut told_subs = Vec::new();
+                let mut conj_operands = Vec::new();
+                for e in 0..nodes as Ex {
+                    let h = ix.head(e);
+                    if let Node::Conj(a, b) = h.node {
+                        conj_operands.push((e, a, b));
+                    }
+                    for &t in ix.told_of(h) {
+                        told_subs.push((e, t));
+                    }
+                }
+                let built = super::dl_card::CardIx::build(
+                    &dl.card,
+                    &ix.roles.sup,
+                    &d.rdis,
+                    &ix.roles.range,
+                    &told_subs,
+                    sets,
+                    &dl.clauses,
+                    &conj_operands,
+                );
+                if !built.is_empty() {
+                    d.card = Some(Box::new(built));
+                }
+            }
         }
         d
     }
@@ -1119,6 +1147,7 @@ impl DlIx {
             && self.skip_weaken.is_empty()
             && self.witnesses.is_empty()
             && self.nom.is_none()
+            && self.card.is_none()
     }
 
     /// Whether a Tier D run may retain its contexts for incremental comparison across
@@ -1225,6 +1254,19 @@ impl DlIx {
             if old.witnesses.get(k) != Some(v) {
                 return Some(false);
             }
+        }
+        let same_card = match (&self.card, &old.card) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.premises == b.premises
+                    && a.targets == b.targets
+                    && a.overlap_exists == b.overlap_exists
+                    && a.single_exists == b.single_exists
+            }
+            _ => false,
+        };
+        if !same_card {
+            return Some(false);
         }
         Some(true)
     }
@@ -1407,7 +1449,8 @@ impl DlIx {
             + self.least.capacity()
             + self.top_pure_univ.capacity() * 4
             + self.top_emit.capacity() * 4
-            + self.top_alls.capacity() * 8;
+            + self.top_alls.capacity() * 8
+            + self.card.as_deref().map_or(0, super::dl_card::CardIx::bytes);
         for (_, _, _, h) in &self.lazy {
             tick(1)?;
             total += h.len() * 4;
@@ -1520,6 +1563,10 @@ impl DlIx {
                 .sum::<usize>()
             + table_bytes(self.witnesses.len(), 8)
             + self.least.len()
+            + self
+                .card
+                .as_deref()
+                .map_or(0, super::dl_card::CardIx::logical_bytes)
     }
 
     /// Whether the optional generated weakening `d → t` is skipped on non-unit premises.
@@ -10066,6 +10113,19 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
         }
     }
     if dx.counting {
+        if let Some(card) = dx.card.as_deref() {
+            match algebraic_card(ix, card, st, d, &mut found, &mut found_guard) {
+                AlgebraicOutcome::Continue => {}
+                AlgebraicOutcome::Clash => {
+                    found_guard.release_to(0);
+                    return;
+                }
+                AlgebraicOutcome::Stopped => {
+                    mark_interrupted(st);
+                    return;
+                }
+            }
+        }
         if let Some(&(n, q)) = dx.atmost.get(&d)
             && !at_most(
                 ix,
@@ -10318,6 +10378,245 @@ fn rooted_unit<S: Sink>(
         }
     }
     true
+}
+
+enum AlgebraicOutcome {
+    Continue,
+    Clash,
+    Stopped,
+}
+
+/// Evaluates the context's active unit cardinality constraints (`≥n R.C`, `≤m R.D`, `∀R.G`,
+/// `∃R.C`) using the exact Venn-region LP/ILP solver (`dl_card::solve_qcr`).
+///
+/// Detects unsatisfiable QCR combinations in polynomial time independent of the magnitude of
+/// `n` and `m`, and emits forced target subsumptions / overlap existentials.
+fn algebraic_card<S: Sink>(
+    ix: &Index,
+    card: &super::dl_card::CardIx,
+    st: &State,
+    d: Ex,
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> AlgebraicOutcome {
+    use super::dl_card::{
+        CardConstraint, CardKind, CardQuery, FillerExpr, QcrOutcome, SolveBudget, solve_qcr,
+    };
+
+    let h = ix.head(d);
+    let triggers = card.by_holder.contains_key(&d)
+        || card.target_guards.contains(&d)
+        || matches!(
+            h.node,
+            Node::Forall(r, g)
+                if card.tracked_roles.contains(&r)
+                    && (g == BOTTOM || card.ex_to_atom.contains_key(&g))
+        )
+        || matches!(
+            h.node,
+            Node::Exist(r, f)
+                if card.tracked_roles.contains(&r)
+                    && (f == TOP || card.ex_to_atom.contains_key(&f))
+        );
+    if !triggers {
+        return AlgebraicOutcome::Continue;
+    }
+    if guard.stopped() {
+        return AlgebraicOutcome::Stopped;
+    }
+
+    // Collect all active unit cardinality constraints in this context.
+    let mut active_cons: Vec<CardConstraint> = Vec::new();
+    let mut active_roles: FxHashSet<Role> = FxHashSet::default();
+    let mut has_max = false;
+    let mut has_min = false;
+
+    for &e in &st.subs {
+        if let Some(ids) = card.by_holder.get(&e) {
+            for &id in ids {
+                let p = &card.premises[id as usize];
+                if p.kind == CardKind::Max {
+                    has_max = true;
+                } else {
+                    has_min = true;
+                }
+                active_roles.insert(p.role);
+                active_cons.push(CardConstraint {
+                    role: p.role,
+                    filler: p.filler.clone(),
+                    kind: p.kind,
+                    n: p.n,
+                });
+            }
+        }
+        match ix.head(e).node {
+            Node::Forall(r, g) if card.tracked_roles.contains(&r) => {
+                if g == BOTTOM {
+                    has_max = true;
+                    active_roles.insert(r);
+                    active_cons.push(CardConstraint {
+                        role: r,
+                        filler: FillerExpr::Top,
+                        kind: CardKind::Max,
+                        n: 0,
+                    });
+                } else if let Some(&aid) = card.ex_to_atom.get(&g) {
+                    has_max = true;
+                    active_roles.insert(r);
+                    active_cons.push(CardConstraint {
+                        role: r,
+                        filler: FillerExpr::not(FillerExpr::Atom(aid)),
+                        kind: CardKind::Max,
+                        n: 0,
+                    });
+                }
+            }
+            Node::Exist(r, f) if card.tracked_roles.contains(&r) => {
+                if f == TOP {
+                    has_min = true;
+                    active_roles.insert(r);
+                    active_cons.push(CardConstraint {
+                        role: r,
+                        filler: FillerExpr::Top,
+                        kind: CardKind::Min,
+                        n: 1,
+                    });
+                } else if let Some(&aid) = card.ex_to_atom.get(&f) {
+                    has_min = true;
+                    active_roles.insert(r);
+                    active_cons.push(CardConstraint {
+                        role: r,
+                        filler: FillerExpr::Atom(aid),
+                        kind: CardKind::Min,
+                        n: 1,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if active_cons.is_empty() {
+        return AlgebraicOutcome::Continue;
+    }
+
+    // Collect relevant queries: targets whose role interacts with active_roles and whose
+    // head is not yet satisfied, plus overlap/single existentials when an upper bound is active.
+    enum Action {
+        Target(usize),
+        Exist(Ex),
+    }
+    let mut actions: Vec<Action> = Vec::new();
+    let mut queries: Vec<CardQuery> = Vec::new();
+
+    // Expand active_roles to include their superroles for target lookup.
+    let mut reachable_roles: FxHashSet<Role> = active_roles.clone();
+    for &r in &active_roles {
+        if let Some(sups) = card.bg.role_supers.get(&r) {
+            reachable_roles.extend(sups.iter().copied());
+        }
+    }
+
+    for &r in &reachable_roles {
+        let Some(tids) = card.targets_by_role.get(&r) else {
+            continue;
+        };
+        for &tid in tids {
+            let t = &card.targets[tid as usize];
+            if let Some(g) = t.guard
+                && !st.subs.contains(&g)
+            {
+                continue;
+            }
+            if t.head.iter().any(|h| *h == TOP || st.subs.contains(h)) {
+                continue;
+            }
+            actions.push(Action::Target(tid as usize));
+            queries.push(t.query.clone());
+        }
+    }
+
+    if has_max && has_min {
+        for &(r, aid, ex) in &card.single_exists {
+            if active_roles.contains(&r) && !st.subs.contains(&ex) {
+                actions.push(Action::Exist(ex));
+                queries.push(CardQuery::AtLeast {
+                    role: r,
+                    filler: FillerExpr::Atom(aid),
+                    n: 1,
+                });
+            }
+        }
+        for &(r, a1, a2, ex) in &card.overlap_exists {
+            if active_roles.contains(&r) && !st.subs.contains(&ex) {
+                actions.push(Action::Exist(ex));
+                queries.push(CardQuery::AtLeast {
+                    role: r,
+                    filler: FillerExpr::and(vec![FillerExpr::Atom(a1), FillerExpr::Atom(a2)]),
+                    n: 1,
+                });
+            }
+        }
+    }
+
+    // Fast skip: if there is no upper bound (cannot clash) and no active target queries, nothing to solve.
+    if !has_max && queries.is_empty() {
+        return AlgebraicOutcome::Continue;
+    }
+
+    let stop = || guard.stopped();
+    match solve_qcr(
+        &active_cons,
+        &queries,
+        &card.bg,
+        SolveBudget::default(),
+        &stop,
+    ) {
+        QcrOutcome::Unsat => {
+            guard.me(Concl::Sub(BOTTOM));
+            AlgebraicOutcome::Clash
+        }
+        QcrOutcome::Sat { entailed } => {
+            for qi in entailed {
+                match actions[qi] {
+                    Action::Exist(ex) => {
+                        guard.me(Concl::Sub(ex));
+                    }
+                    Action::Target(ti) => {
+                        let head = &card.targets[ti].head;
+                        if head.len() == 1 {
+                            let atom = head[0];
+                            guard.me(Concl::Sub(atom));
+                            if atom == BOTTOM {
+                                return AlgebraicOutcome::Clash;
+                            }
+                        } else if !head.is_empty() {
+                            let Some(bytes) = side_exact_bytes(0, head.len()) else {
+                                guard.speculative_overflow();
+                                return AlgebraicOutcome::Stopped;
+                            };
+                            let ok = found.push_admitted(
+                                bytes,
+                                || (Vec::new(), head.iter().map(|&a| Lit::x(a)).collect()),
+                                guard,
+                            );
+                            if !ok {
+                                return AlgebraicOutcome::Stopped;
+                            }
+                        }
+                    }
+                }
+            }
+            AlgebraicOutcome::Continue
+        }
+        QcrOutcome::Unknown => {
+            if guard.stopped() {
+                AlgebraicOutcome::Stopped
+            } else {
+                AlgebraicOutcome::Continue
+            }
+        }
+    }
 }
 
 /// Hyper of a rooted run's own clauses on a premise of `d(x)`: `N_u(x) → x ≈ u`, and

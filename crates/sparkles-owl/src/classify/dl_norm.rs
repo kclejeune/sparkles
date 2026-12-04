@@ -27,6 +27,7 @@
 //! Irresistible SROIQ*, KR 2006), a fresh class for each state, with the Horn tier's role
 //! box. A run whose role inclusions are not regular takes nothing.
 
+use super::dl_card::{CardAx, CardKind, CardPremise, CardQuery, CardTarget, FillerExpr};
 use super::horn::RoleBox;
 use super::index::{Axioms, BOTTOM, Ex, Halt, Interner, NO_ROLE, Node, Role, RoleName, Scope, TOP};
 use crate::model::*;
@@ -93,6 +94,8 @@ pub struct DlAx {
     /// its own `S_B`-neighbour, `S(x, x) ∧ B(x)`: the diagonal of S, or its conjunction
     /// with B
     pub self_counts: Vec<(Role, Ex, Ex)>,
+    /// Algebraic cardinality premises, negative targets, and filler atom table (item 603).
+    pub(crate) card: CardAx,
 }
 
 impl DlAx {
@@ -136,6 +139,7 @@ impl DlAx {
             tick(1)?;
             total += v.capacity() * 4;
         }
+        total = total.saturating_add(self.card.bytes_poll(tick)?);
         Ok(total)
     }
 
@@ -172,6 +176,7 @@ impl DlAx {
                 .values()
                 .map(|v| v.len() * 4)
                 .sum::<usize>()
+            + self.card.logical_bytes()
     }
 }
 
@@ -377,8 +382,11 @@ struct Out {
     functional: Vec<Role>,
     /// the disjoint pairs of checker properties of such a run (roadmap item 1388)
     dt_disjoint: Vec<(Role, Role)>,
+    /// Algebraic cardinality premises and negative targets recorded when algebraic mode is enabled.
+    card_premises: Vec<CardPremise>,
+    card_targets: Vec<CardTarget>,
     /// Incrementally maintained inner-buffer bytes matching [`Out::bytes_poll`] for
-    /// `disjoint`, `chains`, `clauses`, `ne`, and `lazy`.
+    /// `disjoint`, `chains`, `clauses`, `ne`, `lazy`, `card_premises`, and `card_targets`.
     inner_bytes: usize,
 }
 
@@ -402,6 +410,8 @@ struct OutMark {
     dt_ranges: usize,
     functional: usize,
     dt_disjoint: usize,
+    card_premises: usize,
+    card_targets: usize,
     inner_bytes: usize,
 }
 
@@ -458,6 +468,8 @@ impl Out {
             dt_ranges: self.dt_ranges.len(),
             functional: self.functional.len(),
             dt_disjoint: self.dt_disjoint.len(),
+            card_premises: self.card_premises.len(),
+            card_targets: self.card_targets.len(),
             inner_bytes: self.inner_bytes,
         }
     }
@@ -481,6 +493,8 @@ impl Out {
         self.dt_ranges.truncate(m.dt_ranges);
         self.functional.truncate(m.functional);
         self.dt_disjoint.truncate(m.dt_disjoint);
+        self.card_premises.truncate(m.card_premises);
+        self.card_targets.truncate(m.card_targets);
         self.inner_bytes = m.inner_bytes;
     }
 
@@ -522,6 +536,19 @@ impl Out {
         self.lazy.push(ax);
     }
 
+    fn push_card_premise(&mut self, p: CardPremise) {
+        self.inner_bytes = self.inner_bytes.saturating_add(p.filler.bytes());
+        self.card_premises.push(p);
+    }
+
+    fn push_card_target(&mut self, t: CardTarget) {
+        self.inner_bytes = self
+            .inner_bytes
+            .saturating_add(t.query.filler().bytes())
+            .saturating_add(t.head.capacity().saturating_mul(4));
+        self.card_targets.push(t);
+    }
+
     fn flat_bytes(&self) -> usize {
         self.subs.capacity() * 8
             + self.disjoint.capacity() * 24
@@ -539,6 +566,8 @@ impl Out {
             + self.dt_ranges.capacity() * 8
             + self.functional.capacity() * 4
             + self.dt_disjoint.capacity() * 8
+            + self.card_premises.capacity() * std::mem::size_of::<CardPremise>()
+            + self.card_targets.capacity() * std::mem::size_of::<CardTarget>()
     }
 
     fn bytes_fast(&self) -> usize {
@@ -573,6 +602,8 @@ impl Out {
         {
             add(vec_grow_for(&self.dt_disjoint, o.dt_disjoint.len()))?;
         }
+        add(vec_grow_for(&self.card_premises, o.card_premises.len()))?;
+        add(vec_grow_for(&self.card_targets, o.card_targets.len()))?;
         Some(total)
     }
 
@@ -604,6 +635,16 @@ impl Out {
             tick(1)?;
             total += head.capacity() * 4;
         }
+        for p in &self.card_premises {
+            tick(1)?;
+            total = total.saturating_add(p.filler.bytes());
+        }
+        for t in &self.card_targets {
+            tick(1)?;
+            total = total
+                .saturating_add(t.query.filler().bytes())
+                .saturating_add(t.head.capacity() * 4);
+        }
         Ok(total)
     }
 
@@ -634,6 +675,8 @@ impl Out {
         } else {
             self.dt_disjoint.extend(o.dt_disjoint);
         }
+        self.card_premises.extend(o.card_premises);
+        self.card_targets.extend(o.card_targets);
         self.inner_bytes = self.inner_bytes.saturating_add(o.inner_bytes);
     }
 }
@@ -669,6 +712,79 @@ enum SubRhs<'e> {
     ),
 }
 
+/// Interner for exact filler concept atoms used by algebraic cardinality reasoning.
+#[derive(Default)]
+struct CardAtomInterner {
+    ex_to_atom: FxHashMap<Ex, u32>,
+    expr_to_atom: FxHashMap<ClassExpression, u32>,
+    atom_to_ex: Vec<Option<Ex>>,
+}
+
+impl CardAtomInterner {
+    fn intern_ex(&mut self, ex: Ex) -> u32 {
+        if let Some(&id) = self.ex_to_atom.get(&ex) {
+            return id;
+        }
+        let id = self.atom_to_ex.len() as u32;
+        self.atom_to_ex.push(Some(ex));
+        self.ex_to_atom.insert(ex, id);
+        id
+    }
+
+    fn intern_opaque(&mut self, expr: &ClassExpression) -> u32 {
+        if let Some(&id) = self.expr_to_atom.get(expr) {
+            return id;
+        }
+        let id = self.atom_to_ex.len() as u32;
+        self.atom_to_ex.push(None);
+        self.expr_to_atom.insert(expr.clone(), id);
+        id
+    }
+
+    fn lower_filler(&mut self, it: &mut Interner, c: Option<&ClassExpression>, depth: usize) -> FillerExpr {
+        let Some(c) = c else {
+            return FillerExpr::Top;
+        };
+        self.lower_expr(it, c, depth)
+    }
+
+    fn lower_expr(&mut self, it: &mut Interner, c: &ClassExpression, depth: usize) -> FillerExpr {
+        if depth > 64 {
+            return FillerExpr::Atom(self.intern_opaque(c));
+        }
+        use ClassExpression as C;
+        match c {
+            C::Class(cls) => match cls.as_str() {
+                vocab::OWL_THING => FillerExpr::Top,
+                vocab::OWL_NOTHING => FillerExpr::Bot,
+                _ => {
+                    let ex = it.class(cls);
+                    FillerExpr::Atom(self.intern_ex(ex))
+                }
+            },
+            C::ObjectComplementOf(inner) => {
+                FillerExpr::not(self.lower_expr(it, inner, depth + 1))
+            }
+            C::ObjectIntersectionOf(cs) => {
+                let parts = cs
+                    .iter()
+                    .map(|x| self.lower_expr(it, x, depth + 1))
+                    .collect();
+                FillerExpr::and(parts)
+            }
+            C::ObjectUnionOf(cs) => {
+                let parts = cs
+                    .iter()
+                    .map(|x| self.lower_expr(it, x, depth + 1))
+                    .collect();
+                FillerExpr::or(parts)
+            }
+            C::ObjectMinCardinality(0, ..) => FillerExpr::Top,
+            other => FillerExpr::Atom(self.intern_opaque(other)),
+        }
+    }
+}
+
 struct Norm<'a, 'b> {
     it: &'a mut Interner,
     out: Out,
@@ -689,6 +805,9 @@ struct Norm<'a, 'b> {
     /// whether the run's data properties are all the checker's, whose restrictions are
     /// atoms of the clauses (roadmap item 768)
     data: bool,
+    /// When `Some`, records algebraic cardinality premises/targets and accepts large
+    /// cardinality bounds (`n > MAX_MIN`) via compact algebraic encoding.
+    card_atoms: Option<&'a mut CardAtomInterner>,
     budget: Option<&'a mut super::horn::PairBudget<'b>>,
     /// Live scratch buffer bytes held by enclosing normalization frames on the call stack.
     scratch_bytes: usize,
@@ -1413,10 +1532,103 @@ impl Norm<'_, '_> {
                 let m = self.fresh_class_checked(Some(0))?;
                 self.check_budget(vec_grow_for(&self.out.atmost, 1))?;
                 self.out.atmost.push((m, n, r, b));
+                self.record_card_premise(m, r, f, CardKind::Max, u64::from(n))?;
                 m
             });
         }
         Err("a maximum cardinality above zero in a positive position")
+    }
+
+    fn lower_card_filler(&mut self, f: Option<&ClassExpression>) -> Option<FillerExpr> {
+        let atoms = self.card_atoms.as_deref_mut()?;
+        Some(atoms.lower_filler(self.it, f, 0))
+    }
+
+    fn record_card_premise(
+        &mut self,
+        holder: Ex,
+        role: Role,
+        f: Option<&ClassExpression>,
+        kind: CardKind,
+        n: u64,
+    ) -> Result<(), Why> {
+        let Some(filler) = self.lower_card_filler(f) else {
+            return Ok(());
+        };
+        let extra = sum_bytes(&[
+            vec_grow_for(&self.out.card_premises, 1),
+            Some(filler.bytes()),
+        ]);
+        self.check_budget(extra)?;
+        self.out.push_card_premise(CardPremise {
+            holder,
+            role,
+            filler,
+            kind,
+            n,
+        });
+        Ok(())
+    }
+
+    fn record_card_target(
+        &mut self,
+        guard: Option<Ex>,
+        query: CardQuery,
+        head: Vec<Ex>,
+    ) -> Result<(), Why> {
+        if self.card_atoms.is_none() || head.is_empty() {
+            return Ok(());
+        }
+        let extra = sum_bytes(&[
+            vec_grow_for(&self.out.card_targets, 1),
+            Some(query.filler().bytes()),
+            vec_bytes(&head),
+        ]);
+        self.check_budget(extra)?;
+        self.out.push_card_target(CardTarget { guard, query, head });
+        Ok(())
+    }
+
+    fn rhs_dual_query(&mut self, item: SubRhs<'_>) -> Result<Option<CardQuery>, Why> {
+        if self.card_atoms.is_none() || !self.counting {
+            return Ok(None);
+        }
+        use ClassExpression as C;
+        Ok(match item {
+            SubRhs::Dual(C::ObjectMaxCardinality(n, p, f)) => {
+                let r = self.role(p)?;
+                self.lower_card_filler(f.as_deref()).map(|filler| CardQuery::AtMost {
+                    role: r,
+                    filler,
+                    n: u64::from(*n),
+                })
+            }
+            SubRhs::Dual(C::ObjectMinCardinality(n, p, f)) if *n >= 2 => {
+                let r = self.role(p)?;
+                self.lower_card_filler(f.as_deref()).map(|filler| CardQuery::AtLeast {
+                    role: r,
+                    filler,
+                    n: u64::from(*n),
+                })
+            }
+            SubRhs::Dual(C::ObjectAllValuesFrom(p, f)) => {
+                let r = self.role(p)?;
+                self.lower_card_filler(Some(f)).map(|filler| CardQuery::AtMost {
+                    role: r,
+                    filler: FillerExpr::not(filler),
+                    n: 0,
+                })
+            }
+            SubRhs::MinCard(n1, p, f) if n1 >= 1 => {
+                let r = self.role(p)?;
+                self.lower_card_filler(f).map(|filler| CardQuery::AtMost {
+                    role: r,
+                    filler,
+                    n: u64::from(n1 - 1),
+                })
+            }
+            _ => None,
+        })
     }
 
     fn pos_rhs(&mut self, rhs: SubRhs<'_>, d: usize) -> Result<Ex, Why> {
@@ -1532,7 +1744,25 @@ impl Norm<'_, '_> {
     ) -> Result<Ex, Why> {
         self.poll()?;
         if n > MAX_MIN {
-            return Err("a minimum cardinality above 64");
+            if self.card_atoms.is_none() {
+                return Err("a minimum cardinality above 64");
+            }
+            // Compact algebraic encoding: 1 holder + 1 existential witness (O(1) in `n`)
+            // plus an exact algebraic cardinality premise `holder ⊑ ≥n r.F`.
+            let r = self.role(p)?;
+            let fill = match f {
+                Some(f) => self.pos(f, d)?,
+                None => TOP,
+            };
+            if fill == BOTTOM {
+                return Ok(BOTTOM);
+            }
+            let g = self.fresh_class_checked(Some(0))?;
+            let e = self.node_checked(Node::Exist(r, fill), Some(0))?;
+            self.check_budget(vec_grow_for(&self.out.subs, 1))?;
+            self.out.subs.push((g, e));
+            self.record_card_premise(g, r, f, CardKind::Min, u64::from(n))?;
+            return Ok(g);
         }
         let r = self.role(p)?;
         let fill = match f {
@@ -1613,6 +1843,7 @@ impl Norm<'_, '_> {
             ]))?;
             self.out.subs.push((m, all));
             self.out.push_ne(m, es);
+            self.record_card_premise(m, r, f, CardKind::Min, u64::from(n))?;
             return Ok(m);
         }
         self.out.witnesses |= n >= 2;
@@ -1624,6 +1855,7 @@ impl Norm<'_, '_> {
         self.out.push_disjoint(bs);
         let h = self.conj_checked(es, Some(0))?;
         if !self.order {
+            self.record_card_premise(h, r, f, CardKind::Min, u64::from(n))?;
             return Ok(h);
         }
         // a name of the minimum's own, which no rule builds from the witnesses, so that
@@ -1635,6 +1867,7 @@ impl Norm<'_, '_> {
         )?;
         self.out.subs.push((g, h));
         self.out.least.push((g, h, n, r, fill));
+        self.record_card_premise(g, r, f, CardKind::Min, u64::from(n))?;
         Ok(g)
     }
 
@@ -1831,8 +2064,24 @@ impl Norm<'_, '_> {
             C::ObjectMinCardinality(n, p, f) if self.counting && self.rooted => {
                 // ≥n p.f ⊑ y is ⊤ ⊑ y ⊔ ≤(n-1) p.f, with a holder for the maximum: a rooted
                 // run keeps its rules (F24, item 728)
+                let r = self.role(p)?;
                 let m = self.pos_max_card(n - 1, p, f.as_deref(), d)?;
-                self.global_or(m)?
+                let y = self.global_or(m)?;
+                if y != TOP
+                    && y != BOTTOM
+                    && let Some(filler) = self.lower_card_filler(f.as_deref())
+                {
+                    self.record_card_target(
+                        None,
+                        CardQuery::AtLeast {
+                            role: r,
+                            filler,
+                            n: u64::from(*n),
+                        },
+                        vec![y],
+                    )?;
+                }
+                y
             }
             C::ObjectMinCardinality(n, p, f) if self.counting => {
                 // ≥n p.f ⊑ y is ⊤ ⊑ y ⊔ ≤(n-1) p.f, written as the paper's at-most clause
@@ -1849,6 +2098,17 @@ impl Norm<'_, '_> {
                 ]);
                 self.check_budget(lazy_grow)?;
                 self.out.push_lazy((None, n - 1, r, b, vec![y]));
+                if let Some(filler) = self.lower_card_filler(f.as_deref()) {
+                    self.record_card_target(
+                        None,
+                        CardQuery::AtLeast {
+                            role: r,
+                            filler,
+                            n: u64::from(*n),
+                        },
+                        vec![y],
+                    )?;
+                }
                 y
             }
             C::ObjectMinCardinality(..) => {
@@ -1870,6 +2130,19 @@ impl Norm<'_, '_> {
                 ]);
                 self.check_budget(clause_grow)?;
                 self.out.push_clause(Vec::new(), vec![e, y]);
+                if self.counting
+                    && let Some(filler) = self.lower_card_filler(Some(f))
+                {
+                    self.record_card_target(
+                        None,
+                        CardQuery::AtMost {
+                            role: r,
+                            filler: FillerExpr::not(filler),
+                            n: 0,
+                        },
+                        vec![y],
+                    )?;
+                }
                 y
             }
             C::ObjectMaxCardinality(n, p, f) => {
@@ -1880,16 +2153,51 @@ impl Norm<'_, '_> {
                     None if self.counting => return Err("a cardinality too large"),
                     None => *n,
                 };
+                let r = self.role(p)?;
                 let m = self.pos_min_card(n1, p, f.as_deref(), d)?;
-                self.global_or(m)?
+                let y = self.global_or(m)?;
+                if self.counting
+                    && y != TOP
+                    && y != BOTTOM
+                    && let Some(filler) = self.lower_card_filler(f.as_deref())
+                {
+                    self.record_card_target(
+                        None,
+                        CardQuery::AtMost {
+                            role: r,
+                            filler,
+                            n: u64::from(*n),
+                        },
+                        vec![y],
+                    )?;
+                }
+                y
             }
             C::ObjectExactCardinality(0, p, f) => {
+                let r = self.role(p)?;
                 let m = self.pos_min_card(1, p, f.as_deref(), d)?;
-                self.global_or(m)?
+                let y = self.global_or(m)?;
+                if self.counting
+                    && y != TOP
+                    && y != BOTTOM
+                    && let Some(filler) = self.lower_card_filler(f.as_deref())
+                {
+                    self.record_card_target(
+                        None,
+                        CardQuery::AtMost {
+                            role: r,
+                            filler,
+                            n: 0,
+                        },
+                        vec![y],
+                    )?;
+                }
+                y
             }
             C::ObjectExactCardinality(n, p, f) if self.counting && self.rooted => {
                 // =n p.f ⊑ y is ⊤ ⊑ y ⊔ ≤(n-1) p.f ⊔ ≥(n+1) p.f, with a holder for the
                 // maximum: a rooted run keeps its rules (F24, item 728)
+                let r = self.role(p)?;
                 let lo = self.pos_max_card(n - 1, p, f.as_deref(), d)?;
                 let n1 = n.checked_add(1).ok_or("a cardinality too large")?;
                 let hi = self.pos_min_card(n1, p, f.as_deref(), d)?;
@@ -1916,6 +2224,17 @@ impl Norm<'_, '_> {
                 ]);
                 self.check_budget(clause_grow)?;
                 self.out.push_clause(Vec::new(), head);
+                if let Some(filler) = self.lower_card_filler(f.as_deref()) {
+                    self.record_card_target(
+                        None,
+                        CardQuery::Exact {
+                            role: r,
+                            filler,
+                            n: u64::from(*n),
+                        },
+                        vec![y],
+                    )?;
+                }
                 y
             }
             C::ObjectExactCardinality(n, p, f) if self.counting => {
@@ -1966,6 +2285,17 @@ impl Norm<'_, '_> {
                     let lazy_grow = sum_bytes(&[vec_grow_for(&self.out.lazy, 1), vec_bytes(&head)]);
                     self.check_budget(lazy_grow)?;
                     self.out.push_lazy((None, n - 1, r, b, head));
+                }
+                if let Some(filler) = self.lower_card_filler(f.as_deref()) {
+                    self.record_card_target(
+                        None,
+                        CardQuery::Exact {
+                            role: r,
+                            filler,
+                            n: u64::from(*n),
+                        },
+                        vec![y],
+                    )?;
                 }
                 y
             }
@@ -2256,13 +2586,18 @@ impl Norm<'_, '_> {
                 Ok(body)
             })?;
         drop(left);
+        let mut dual_targets: Vec<(CardQuery, Ex)> = Vec::new();
         let mut head =
             self.with_scratch(sum_bytes(&[vec_bytes(&body), vec_bytes(&right)]), |this| {
                 let mut head = this.alloc_vec(right.len())?;
                 let head_bytes = vec_bytes(&head);
                 this.with_scratch(head_bytes, |this| {
                     for &item in &right {
-                        head.push(this.pos_rhs(item, 0)?);
+                        let h = this.pos_rhs(item, 0)?;
+                        head.push(h);
+                        if let Some(q) = this.rhs_dual_query(item)? {
+                            dual_targets.push((q, h));
+                        }
                     }
                     Ok(())
                 })?;
@@ -2280,6 +2615,15 @@ impl Norm<'_, '_> {
         body.dedup();
         if head.iter().any(|h| body.contains(h)) {
             return Ok(());
+        }
+        if !dual_targets.is_empty() && body.len() <= 1 && head.len() >= 2 {
+            let guard = body.first().copied();
+            for (q, h_dual) in dual_targets {
+                let rest: Vec<Ex> = head.iter().copied().filter(|&x| x != h_dual).collect();
+                if !rest.is_empty() {
+                    self.record_card_target(guard, q, rest)?;
+                }
+            }
         }
         if head.len() <= 1 {
             let x = head.first().copied().unwrap_or(BOTTOM);
@@ -2544,6 +2888,7 @@ impl Norm<'_, '_> {
             }
             "memory limit"
         })?;
+        let mut min_queries: Vec<((u32, Role, Ex), CardQuery, Option<Ex>)> = Vec::new();
         let mut norm_mins: Vec<(u32, Role, Ex)> = self.with_scratch(
             sum_bytes(&[
                 vec_bytes(&mins_l),
@@ -2559,6 +2904,17 @@ impl Norm<'_, '_> {
                         let r = this.role(p)?;
                         let b = this.qualifier(f, cd)?;
                         norm_mins.push((n, r, b));
+                        if let Some(filler) = this.lower_card_filler(f) {
+                            min_queries.push((
+                                (n, r, b),
+                                CardQuery::AtLeast {
+                                    role: r,
+                                    filler,
+                                    n: u64::from(n),
+                                },
+                                None,
+                            ));
+                        }
                     }
                     Ok(())
                 })?;
@@ -2572,6 +2928,7 @@ impl Norm<'_, '_> {
             }
             "memory limit"
         })?;
+        let mut dual_targets: Vec<(CardQuery, Ex)> = Vec::new();
         let mut head = self.with_scratch(
             sum_bytes(&[
                 vec_bytes(&exacts_l),
@@ -2586,6 +2943,9 @@ impl Norm<'_, '_> {
                     for &(item, cd) in &right {
                         let h = this.pos_rhs(item, cd)?;
                         head.push(h);
+                        if let Some(q) = this.rhs_dual_query(item)? {
+                            dual_targets.push((q, h));
+                        }
                     }
                     Ok(())
                 })?;
@@ -2617,6 +2977,17 @@ impl Norm<'_, '_> {
                     body.push(this.node_checked(Node::Exist(r, b), Some(0))?);
                 } else {
                     norm_mins.push((n, r, b));
+                    if let Some(filler) = this.lower_card_filler(f) {
+                        min_queries.push((
+                            (n, r, b),
+                            CardQuery::Exact {
+                                role: r,
+                                filler,
+                                n: u64::from(n),
+                            },
+                            Some(h),
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -2655,6 +3026,15 @@ impl Norm<'_, '_> {
         };
         if norm_mins.is_empty() {
             drop(norm_mins);
+            if !dual_targets.is_empty() && body.len() <= 1 && head.len() >= 2 {
+                let guard = body.first().copied();
+                for (q, h_dual) in dual_targets {
+                    let rest: Vec<Ex> = head.iter().copied().filter(|&x| x != h_dual).collect();
+                    if !rest.is_empty() {
+                        self.record_card_target(guard, q, rest)?;
+                    }
+                }
+            }
             if head.len() <= 1 {
                 let x = head.first().copied().unwrap_or(BOTTOM);
                 drop(head);
@@ -2697,6 +3077,14 @@ impl Norm<'_, '_> {
             self.check_budget(step_grow)?;
             self.out
                 .push_lazy((base_guard, n_i - 1, r_i, b_i, vec![y_i]));
+            if let Some((_, q, _)) = min_queries.iter().find(|(k, _, _)| *k == (n_i, r_i, b_i)) {
+                let q_at_least = CardQuery::AtLeast {
+                    role: q.role(),
+                    filler: q.filler().clone(),
+                    n: u64::from(n_i),
+                };
+                self.record_card_target(base_guard, q_at_least, vec![y_i])?;
+            }
             body.push(y_i);
         }
         let (n_0, r_0, b_0) = norm_mins[0];
@@ -2707,6 +3095,22 @@ impl Norm<'_, '_> {
         } else {
             Some(self.conj_checked(body, vec_bytes(&head))?)
         };
+        if let Some((_, q, drop_hi)) = min_queries.iter().find(|(k, _, _)| *k == (n_0, r_0, b_0)) {
+            let target_head: Vec<Ex> = match drop_hi {
+                Some(hi) => {
+                    let rest: Vec<Ex> = head.iter().copied().filter(|&x| x != *hi).collect();
+                    if rest.is_empty() { vec![BOTTOM] } else { rest }
+                }
+                None => {
+                    if head.is_empty() {
+                        vec![BOTTOM]
+                    } else {
+                        head.clone()
+                    }
+                }
+            };
+            self.record_card_target(primary_guard, q.clone(), target_head)?;
+        }
         let lazy_grow = sum_bytes(&[vec_grow_for(&self.out.lazy, 1), vec_bytes(&head)]);
         self.check_budget(lazy_grow)?;
         self.out.push_lazy((primary_guard, n_0 - 1, r_0, b_0, head));
@@ -2811,6 +3215,7 @@ impl Norm<'_, '_> {
                 let m = self.it.fresh_class();
                 self.out.atmost.push((m, 1, r, TOP));
                 self.out.subs.push((TOP, m));
+                self.record_card_premise(m, r, None, CardKind::Max, 1)?;
             }
             K::DisjointObjectProperties(ps) => {
                 let other_bytes = self
@@ -3149,6 +3554,8 @@ pub struct Allowed {
     /// the data restrictions and data axioms of a run whose data properties are all the
     /// datatype checker's, as atoms that [`super::dl_data`] relates (roadmap item 768)
     pub data: bool,
+    /// Enable algebraic cardinality reasoning and compact encoding of large cardinalities (`n > MAX_MIN`).
+    pub algebraic: bool,
 }
 
 impl Default for Allowed {
@@ -3160,6 +3567,7 @@ impl Default for Allowed {
             per_holder: true,
             automata: 2,
             data: false,
+            algebraic: false,
         }
     }
 }
@@ -3304,6 +3712,7 @@ fn normalize_within(
     if per_holder {
         emit_per_holder_phase(PerHolderPhase::RolePassEntry);
     }
+    let mut card_atoms = (counting && allowed.algebraic).then(CardAtomInterner::default);
     for (i, k) in axioms.iter().enumerate() {
         poll_step(&mut work, stop)?;
         if !Norm::is_role_axiom(k) {
@@ -3326,6 +3735,7 @@ fn normalize_within(
             per_holder,
             order,
             data: allowed.data,
+            card_atoms: card_atoms.as_mut(),
             budget: Some(&mut budget),
             scratch_bytes: 0,
             stop,
@@ -3405,6 +3815,7 @@ fn normalize_within(
             per_holder,
             order,
             data: allowed.data,
+            card_atoms: card_atoms.as_mut(),
             budget: Some(&mut budget),
             scratch_bytes: 0,
             stop,
@@ -3667,6 +4078,69 @@ fn normalize_within(
         Default::default()
     };
     let seen = unfold(it, ax, &all.clauses, &all.lazy, &mut rb, allowed.automata);
+    // Keep only algebraic cardinality premises/targets on simple roles and pre-intern
+    // pairwise filler overlap existentials (bounded per role) when large bounds are present.
+    let card = if let Some(atoms) = card_atoms {
+        let mut premises = std::mem::take(&mut all.card_premises);
+        let mut targets = std::mem::take(&mut all.card_targets);
+        premises.retain(|p| rb.simple(p.role));
+        targets.retain(|t| rb.simple(t.query.role()));
+        let mut overlap_exists: Vec<(Role, u32, u32, Ex)> = Vec::new();
+        let mut single_exists: Vec<(Role, u32, Ex)> = Vec::new();
+        if !premises.is_empty() && limit.is_none() {
+            // Collect named-class filler atoms per role that has a large bound (> MAX_MIN),
+            // capped at 8 atoms per role.
+            let mut role_atoms: FxHashMap<Role, Vec<(u32, Ex)>> = FxHashMap::default();
+            let mut role_has_large_min: FxHashSet<Role> = FxHashSet::default();
+            for p in &premises {
+                if p.kind == CardKind::Min && p.n > u64::from(MAX_MIN) {
+                    role_has_large_min.insert(p.role);
+                }
+                let mut ids = Vec::new();
+                p.filler.collect_atoms(&mut ids);
+                let entry = role_atoms.entry(p.role).or_default();
+                for aid in ids {
+                    if let Some(Some(ex)) = atoms.atom_to_ex.get(aid as usize)
+                        && *ex != TOP
+                        && *ex != BOTTOM
+                        && !entry.iter().any(|&(a, _)| a == aid)
+                    {
+                        entry.push((aid, *ex));
+                    }
+                }
+            }
+            for (r, mut list) in role_atoms {
+                if !role_has_large_min.contains(&r) || list.is_empty() || list.len() > 8 {
+                    continue;
+                }
+                list.sort_unstable_by_key(|&(aid, _)| aid);
+                for &(a1, ex1) in &list {
+                    let exist = it.node(Node::Exist(r, ex1));
+                    single_exists.push((r, a1, exist));
+                }
+                if list.len() >= 2 {
+                    for i in 0..list.len() {
+                        for j in (i + 1)..list.len() {
+                            let (a1, ex1) = list[i];
+                            let (a2, ex2) = list[j];
+                            let conj = it.conj(ex1, ex2);
+                            let exist = it.node(Node::Exist(r, conj));
+                            overlap_exists.push((r, a1, a2, exist));
+                        }
+                    }
+                }
+            }
+        }
+        CardAx {
+            premises,
+            targets,
+            atom_to_ex: atoms.atom_to_ex,
+            overlap_exists,
+            single_exists,
+        }
+    } else {
+        CardAx::default()
+    };
     drop(rb);
     let self_counts = if diagonal_rules {
         #[cfg(test)]
@@ -3712,6 +4186,7 @@ fn normalize_within(
             .map(|l| (l.0, (!spared.contains(&l.0)).then_some(l.1)))
             .collect(),
         self_counts,
+        card,
         per_holder,
         ..DlAx::default()
     };
@@ -7776,6 +8251,7 @@ mod tests {
             per_holder: true,
             order: false,
             data: false,
+            card_atoms: None,
             budget: Some(&mut budget_u),
             scratch_bytes: 0,
             stop: &|| false,
@@ -7815,6 +8291,7 @@ mod tests {
             per_holder: true,
             order: false,
             data: false,
+            card_atoms: None,
             budget: Some(&mut budget_ur),
             scratch_bytes: 0,
             stop: &|| false,
@@ -7853,6 +8330,7 @@ mod tests {
             per_holder: true,
             order: false,
             data: false,
+            card_atoms: None,
             budget: Some(&mut budget_o),
             scratch_bytes: 0,
             stop: &|| false,
@@ -7908,6 +8386,7 @@ mod tests {
             per_holder: true,
             order: false,
             data: false,
+            card_atoms: None,
             budget: Some(&mut budget_p),
             scratch_bytes: 0,
             stop: &|| false,

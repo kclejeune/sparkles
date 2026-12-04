@@ -1,6 +1,7 @@
 mod anonymous_individuals;
 mod coverage;
 mod disjoint_duplicates;
+mod dl_algebraic_cardinality;
 mod dl_automata;
 mod dl_fixtures;
 mod dl_ground_body_cut_contain;
