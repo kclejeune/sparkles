@@ -5854,6 +5854,51 @@ impl Charge<'_> {
             result => result,
         }
     }
+
+    /// Resize this charge to `target`, atomically transferring already-admitted credit
+    /// from `source` on the same context before admitting any remaining shortfall so the
+    /// payload is never uncovered or double-charged. On error neither charge changes.
+    pub(super) fn resize_with(&self, target: u64, source: &mut Option<Charge<'_>>) -> Result<()> {
+        let current = self.bytes.get();
+        if target <= current {
+            return self.resize(target);
+        }
+        let shortfall = target - current;
+        let Some(src) = source.as_ref().filter(|s| s.bytes.get() > 0) else {
+            return self.add(shortfall);
+        };
+        assert!(
+            std::ptr::eq(self.ctx, src.ctx),
+            "transferred credit belongs to this query"
+        );
+        let take = shortfall.min(src.bytes.get());
+        let extra = shortfall - take;
+        let prev_owner = self.owner.get();
+        if prev_owner.is_none() {
+            self.owner.set(src.owner.get());
+        }
+        if extra > 0
+            && let Err(error) = self.add(extra)
+        {
+            self.owner.set(prev_owner);
+            return Err(error);
+        }
+        if let (Some(from_id), Some(to_id)) = (src.owner.get(), self.owner.get())
+            && from_id != to_id
+        {
+            self.ctx.memory().move_ordinary(from_id, to_id, take);
+        }
+        self.bytes.set(self.bytes.get() + take);
+        let rem = src.bytes.get() - take;
+        src.bytes.set(rem);
+        if rem == 0 {
+            source
+                .take()
+                .expect("drained source charge")
+                .into_disarmed();
+        }
+        Ok(())
+    }
     fn disarm(&self) -> Option<u64> {
         self.bytes.set(0);
         self.owner.take()
@@ -6205,6 +6250,71 @@ impl RetainedCharge {
         }
     }
 
+    /// Resize this retained charge to `target`, atomically transferring already-admitted
+    /// credit from `source` on the same context before admitting any remaining shortfall.
+    /// On error neither charge changes.
+    pub(super) fn resize_with(
+        &mut self,
+        target: u64,
+        source: &mut Option<Charge<'_>>,
+    ) -> Result<()> {
+        if target <= self.bytes {
+            return self.resize(target);
+        }
+        let Some(src) = source.as_ref().filter(|s| s.bytes.get() > 0) else {
+            return self.resize(target);
+        };
+        assert!(
+            std::ptr::eq(self.owner.as_ptr(), src.ctx),
+            "transferred credit belongs to this query"
+        );
+        let shortfall = target - self.bytes;
+        let take = shortfall.min(src.bytes.get());
+        let extra = shortfall - take;
+        let prev_id = self.id;
+        if prev_id.is_none() {
+            self.id = src.owner.get();
+        }
+        if extra > 0
+            && let Err(error) = self.resize(self.bytes.saturating_add(extra))
+        {
+            self.id = prev_id;
+            return Err(error);
+        }
+        if let (Some(from_id), Some(to_id)) = (src.owner.get(), self.id)
+            && from_id != to_id
+        {
+            src.ctx.memory().move_ordinary(from_id, to_id, take);
+        }
+        self.bytes = self.bytes.saturating_add(take);
+        let rem = src.bytes.get() - take;
+        src.bytes.set(rem);
+        if rem == 0 {
+            source
+                .take()
+                .expect("drained source charge")
+                .into_disarmed();
+        }
+        Ok(())
+    }
+
+    /// Like [`RetainedCharge::cover`], transferring already-admitted credit from `source`
+    /// so the payload stays covered continuously during handoff.
+    pub(super) fn cover_with(
+        &mut self,
+        bytes: u64,
+        step: u64,
+        source: &mut Option<Charge<'_>>,
+    ) -> Result<()> {
+        if bytes <= self.bytes {
+            return Ok(());
+        }
+        match self.resize_with(bytes.saturating_add(step), source) {
+            Err(Error::BudgetExceeded(_)) if step > 0 => self.resize_with(bytes, source),
+            result => result,
+        }
+    }
+
     /// An empty charge on this charge's owner in `ctx`, the context the charge belongs
     /// to, which a parallel piece of work grows on its own thread and
     /// [`RetainedCharge::absorb`] takes back.
@@ -6302,6 +6412,46 @@ impl OwnedCharge {
     }
     pub(crate) fn resize(&mut self, bytes: u64) -> Result<()> {
         self.lease.resize(self.ctx.mem_limit, bytes)
+    }
+
+    /// Resize this owned charge to `target`, atomically transferring already-admitted
+    /// credit from `source` on the same context before admitting any remaining shortfall.
+    pub(crate) fn resize_with(
+        &mut self,
+        target: u64,
+        source: &mut Option<Charge<'_>>,
+    ) -> Result<()> {
+        if target <= self.lease.bytes {
+            return self.resize(target);
+        }
+        let Some(src) = source.as_ref().filter(|s| s.bytes.get() > 0) else {
+            return self.resize(target);
+        };
+        assert!(
+            std::ptr::eq(Arc::as_ptr(&self.ctx), src.ctx),
+            "transferred credit belongs to this query"
+        );
+        let shortfall = target - self.lease.bytes;
+        let take = shortfall.min(src.bytes.get());
+        let extra = shortfall - take;
+        if extra > 0 {
+            self.resize(self.lease.bytes.saturating_add(extra))?;
+        }
+        if let Some(from_id) = src.owner.get() {
+            self.lease
+                .ledger
+                .move_ordinary(from_id, self.lease.owner.id, take);
+        }
+        self.lease.bytes = self.lease.bytes.saturating_add(take);
+        let rem = src.bytes.get() - take;
+        src.bytes.set(rem);
+        if rem == 0 {
+            source
+                .take()
+                .expect("drained source charge")
+                .into_disarmed();
+        }
+        Ok(())
     }
     pub(super) fn cover(&mut self, bytes: u64, step: u64) -> Result<()> {
         if bytes <= self.lease.bytes {

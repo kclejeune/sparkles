@@ -1899,6 +1899,56 @@ impl QueryMemoryLedger {
         };
         account.retire(returned)
     }
+
+    /// Atomically move already-admitted ordinary live bytes between two accounts on this
+    /// ledger without creating a release interval or double-charging.
+    pub(crate) fn move_ordinary(&self, from_id: u64, to_id: u64, bytes: u64) {
+        if bytes == 0 || from_id == to_id {
+            return;
+        }
+        let mut state = self.lock();
+        let from_idx = state
+            .owners
+            .iter()
+            .position(|a| a.owner.id == from_id)
+            .expect("source owner");
+        let to_idx = state
+            .owners
+            .iter()
+            .position(|a| a.owner.id == to_id)
+            .expect("destination owner");
+        let (from, to) = if from_idx < to_idx {
+            let (left, right) = state.owners.split_at_mut(to_idx);
+            (&mut left[from_idx], &mut right[0])
+        } else {
+            let (left, right) = state.owners.split_at_mut(from_idx);
+            (&mut right[0], &mut left[to_idx])
+        };
+        assert!(
+            bytes <= from.live - from.decode - from.prefetch,
+            "move only owned nondecode bytes"
+        );
+        from.live = from.live.checked_sub(bytes).expect("source live bytes");
+        to.live = to.live.checked_add(bytes).expect("destination live bytes");
+        let to_need = to.live.saturating_sub(to.eager);
+        if to_need > 0 {
+            from.eager = from
+                .eager
+                .checked_sub(to_need)
+                .expect("source eager covers moved live bytes");
+            to.eager = to
+                .eager
+                .checked_add(to_need)
+                .expect("destination eager fits moved bytes");
+            if let (Some(from_lease), Some(to_lease)) = (&mut from.lease, &mut to.lease) {
+                let mut part = from_lease
+                    .split(to_need)
+                    .expect("source lease covers moved bytes");
+                to_lease.try_merge(&mut part).expect("same upstream parent");
+            }
+        }
+    }
+
     fn release_envelope_locked(
         &self,
         state: &mut State,

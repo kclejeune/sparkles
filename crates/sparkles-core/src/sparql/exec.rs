@@ -8336,19 +8336,24 @@ fn first_key_candidates(
     Ok((cand.len() < t.len()).then_some(cand))
 }
 
-/// Evaluate a column with one variable map and one set of EXISTS answers.
-fn with_key_evaluator<T>(
-    ctx: &Ctx,
+/// Evaluate a column with one variable map and one set of EXISTS answers, returning
+/// each freshly computed value together with its live expression memory charge so
+/// callers can transfer credit into retained or spill sort accounts without uncovering
+/// the payload.
+fn with_key_evaluator<'c, T>(
+    ctx: &'c Ctx,
     t: &Table,
     e: &Expr,
     dec: Option<&super::expr::DecodedCols>,
-    run: impl FnOnce(&(dyn Fn(usize) -> Result<Option<Value>> + Sync)) -> Result<T>,
+    run: impl FnOnce(
+        &(dyn Fn(usize) -> Result<(Option<Value>, Option<super::ctx::Charge<'c>>)> + Sync),
+    ) -> Result<T>,
 ) -> Result<T> {
     let _map_charge = ctx.charge(ctx.nvars() as u64 * 16 + 128)?;
     let nested = super::exists::nested(ctx, t, &[e])?;
     let exists = nested.as_ref().map(|n| &n.answers);
     let map = t.var_map(ctx.nvars());
-    let result = run(&|i| match eval(
+    let result = run(&|i| match super::expr::eval_charged(
         e,
         &Row {
             table: t,
@@ -8359,25 +8364,28 @@ fn with_key_evaluator<T>(
         },
         ctx,
     ) {
-        Ok(Val::Id(id)) => ctx.cursor_value_checked(id),
-        Ok(Val::V(v) | Val::Dec(_, v)) => Ok(Some(v)),
+        Ok(charged) => match charged.val {
+            Val::Id(id) => Ok((ctx.cursor_value_checked(id)?, None)),
+            Val::V(v) | Val::Dec(_, v) => Ok((Some(v), charged.charge)),
+        },
         Err(_) => {
             if ctx.has_memory_failure() {
                 ctx.check()?;
             }
-            Ok(None)
+            Ok((None, None))
         }
     })?;
     ctx.check()?;
     Ok(result)
 }
 
-/// Classify each spill merge key after admitting its owned payload.
-pub(super) fn spill_order_keys(
-    ctx: &Ctx,
+/// Classify each spill merge key after admitting its owned payload while transferring
+/// any live expression charge into the caller's sort account.
+pub(super) fn spill_order_keys<'c>(
+    ctx: &'c Ctx,
     t: &Table,
     e: &Expr,
-    mut admit: impl FnMut(u64) -> Result<()>,
+    mut admit: impl FnMut(u64, &mut Option<super::ctx::Charge<'c>>) -> Result<()>,
 ) -> Result<Vec<super::sortkey::SortKey>> {
     with_key_evaluator(ctx, t, e, None, |eval| {
         let mut values = Vec::with_capacity(t.len());
@@ -8385,8 +8393,9 @@ pub(super) fn spill_order_keys(
             if i.is_multiple_of(MAP_POLL_ROWS) {
                 ctx.check()?;
             }
-            let value = eval(i)?;
-            admit(key_payload(&value))?;
+            let (value, mut expr_charge) = eval(i)?;
+            admit(key_payload(&value), &mut expr_charge)?;
+            drop(expr_charge);
             values.push(super::sortkey::SortKey::new(value));
         }
         Ok(values)
@@ -8448,11 +8457,12 @@ fn key_rows_retained(
                 if i.is_multiple_of(MAP_POLL_ROWS) {
                     ctx.check()?;
                 }
-                let value = eval(i)?;
+                let (value, mut expr_charge) = eval(i)?;
                 *bytes = bytes.saturating_add(key_payload(&value));
                 if let Some(charge) = charge {
-                    charge.cover(*bytes, step)?;
+                    charge.cover_with(*bytes, step, &mut expr_charge)?;
                 }
+                drop(expr_charge);
                 Ok::<_, Error>(value)
             };
         // Fill the final slots directly. Bound the number of pieces so each can
@@ -8498,7 +8508,7 @@ fn key_rows_retained(
                             if offset.is_multiple_of(MAP_POLL_ROWS) {
                                 ctx.check()?;
                             }
-                            let value = if repeatable {
+                            let (value, mut expr_charge) = if repeatable {
                                 // Parallel scratch and sibling piece reservations can
                                 // make a transient expression charge fail before the
                                 // serial suffix releases them. Keep the refusal scoped
@@ -8516,9 +8526,11 @@ fn key_rows_retained(
                             let needed = payload.saturating_add(key_bytes);
                             if let Some(part) = &part
                                 && needed > part.bytes()
-                                && part.resize(needed.saturating_add(step)).is_err()
+                                && part
+                                    .resize_with(needed.saturating_add(step), &mut expr_charge)
+                                    .is_err()
                             {
-                                match part.resize(needed) {
+                                match part.resize_with(needed, &mut expr_charge) {
                                     Ok(()) => {}
                                     Err(Error::BudgetExceeded(_)) if key_bytes <= TRANSIENT => {
                                         *slot = value;
@@ -8532,6 +8544,7 @@ fn key_rows_retained(
                                     Err(error) => return Err(error),
                                 }
                             }
+                            drop(expr_charge);
                             payload = needed;
                             *slot = value;
                         }
@@ -18781,7 +18794,7 @@ fn parallel_full_sort_fits_without_a_second_key_column() {
         ArithOp::Mul,
     );
     let payload = with_key_evaluator(&ctx, &table, &expr, None, |eval| {
-        (0..rows).try_fold(0, |bytes, i| Ok(bytes + key_payload(&eval(i)?)))
+        (0..rows).try_fold(0, |bytes, i| Ok(bytes + key_payload(&eval(i)?.0)))
     })
     .unwrap();
     let slots = (rows * size_of::<Option<Value>>()) as u64;
@@ -18826,7 +18839,7 @@ fn parallel_full_sort_fits_without_a_second_key_column() {
     with_key_evaluator(&ctx, &table, &expr, None, |eval| {
         for i in 0..rows {
             assert_eq!(
-                order_cmp(keys.get(i).as_ref(), eval(i)?.as_ref()),
+                order_cmp(keys.get(i).as_ref(), eval(i)?.0.as_ref()),
                 Ordering::Equal
             );
         }
@@ -19205,7 +19218,7 @@ fn assert_parallel_full_sort_at_budget(
 ) {
     let rows = table.len();
     let payload = with_key_evaluator(&ctx, &table, &expr, None, |eval| {
-        (0..rows).try_fold(0, |bytes, i| Ok(bytes + key_payload(&eval(i)?)))
+        (0..rows).try_fold(0, |bytes, i| Ok(bytes + key_payload(&eval(i)?.0)))
     })
     .unwrap();
     let slots = (rows * size_of::<Option<Value>>()) as u64;

@@ -1223,6 +1223,8 @@ fn per_row_knn_admits_single_and_accumulated_secondary_sort_keys() {
     //     SpatialKnn are refused before exceeding the budget.
     let s = Store::in_memory(StoreOptions::default());
     let spaces_4k = " ".repeat(4096);
+    // U+0130 ('İ') is 2 UTF-8 bytes and expands to 3 UTF-8 bytes under LCASE ('i' + U+0307).
+    let dotted_4k = "İ".repeat(2048);
     let big_16k = "b".repeat(16_384);
     let huge_600k = "h".repeat(600_000);
     let mut nt = String::new();
@@ -1241,6 +1243,7 @@ fn per_row_knn_admits_single_and_accumulated_secondary_sort_keys() {
         nt.push_str(&format!(
             "<http://example.org/rtie{t}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/RTie> .\n\
              <http://example.org/rtie{t}> <http://example.org/pad> \"{spaces_4k}\" .\n\
+             <http://example.org/rtie{t}> <http://example.org/dotted> \"{dotted_4k}\" .\n\
              <http://example.org/rtie{t}> <http://www.opengis.net/ont/geosparql#asWKT> \"POINT(0 0)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
         ));
     }
@@ -1311,6 +1314,144 @@ fn per_row_knn_admits_single_and_accumulated_secondary_sort_keys() {
         peak_16 < budget as usize,
         "16×4 KiB nested secondary key allocated {peak_16} bytes (budget {budget}), \
          expected refusal before allocating the 320 KiB buffer"
+    );
+
+    // Part A2 (r6 P1 #1): `xsd:string(...)` between the two ENCODE_FOR_URI calls must
+    // preserve the 144 KiB input charge across the identity cast. With 12×4 KiB spaces,
+    // CONCAT = 48 KiB -> inner ENCODE_FOR_URI = 144 KiB -> outer ENCODE_FOR_URI needs
+    // 240 KiB buffer + 240 KiB Arc = 480 KiB alongside the live 144 KiB input (624 KiB > 512 KiB).
+    let repeat_12 = (0..12).map(|_| "?p").collect::<Vec<_>>().join(", ");
+    let q_cast_12 = format!(
+        "{P}SELECT ?l ?r ?d {{ \
+           ?l a ex:L ; geo:asWKT ?wl . \
+           LATERAL {{ \
+             SELECT ?wl ?r ?d {{ \
+               ?r a ex:RTie ; ex:pad ?p ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+               FILTER(BOUND(?d)) \
+             }} ORDER BY ?d STRLEN(ENCODE_FOR_URI(xsd:string(ENCODE_FOR_URI(CONCAT({repeat_12}))))) LIMIT 1 \
+           }} \
+         }}"
+    );
+    let (res_cast_12, peak_cast_12) = heap::peak(|| query(snap.clone(), &q_cast_12, &budgeted));
+    let err_cast_12 = res_cast_12.err().expect(
+        "expected 12×4 KiB nested ENCODE_FOR_URI across xsd:string cast to exceed 512 KiB budget",
+    );
+    assert!(
+        matches!(
+            err_cast_12,
+            sparkles_core::Error::BudgetExceeded(ref b)
+                if b.kind == sparkles_core::BudgetKind::Memory
+        ),
+        "expected BudgetExceeded(Memory) across xsd:string cast, got {err_cast_12:?}"
+    );
+    assert!(
+        peak_cast_12 < budget as usize,
+        "12×4 KiB nested secondary key across xsd:string cast allocated {peak_cast_12} bytes \
+         (budget {budget}), expected refusal before allocating the 240 KiB buffer"
+    );
+
+    // Part A3 (r6 P1 #2): non-ASCII LCASE expansion on repeated 'İ' (U+0130, 2 -> 3 UTF-8 bytes)
+    // must allocate exact capacity without geometric buffer doubling.
+    // Measure baseline parse/plan heap on a 1×4 KiB LCASE query so string peak is isolated:
+    // - 30×4 KiB (120 KiB input + 180 KiB exact buffer + 180 KiB Arc = 480 KiB): fits 512 KiB
+    //   with delta <= 496 KiB (previously `str::to_lowercase` doubled to 240 KiB -> 540 KiB),
+    //   and refuses cleanly before allocating under a 480 KiB budget.
+    // - 32×4 KiB (128 KiB input + 192 KiB exact buffer + 192 KiB Arc = 512 KiB + headers):
+    //   refuses cleanly under the 512 KiB budget with total heap peak < 512 KiB.
+    let q_lcase_1 = format!(
+        "{P}SELECT ?l ?r ?d {{ \
+           ?l a ex:L ; geo:asWKT ?wl . \
+           LATERAL {{ \
+             SELECT ?wl ?r ?d {{ \
+               ?r a ex:RTie ; ex:dotted ?u ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+               FILTER(BOUND(?d)) \
+             }} ORDER BY ?d STRLEN(LCASE(?u)) LIMIT 1 \
+           }} \
+         }}"
+    );
+    let (res_lcase_1, baseline_lcase_peak) =
+        heap::peak(|| query(snap.clone(), &q_lcase_1, &budgeted));
+    let _ = res_lcase_1.expect("1×4 KiB LCASE baseline failed");
+
+    let repeat_30 = (0..30).map(|_| "?u").collect::<Vec<_>>().join(", ");
+    let q_lcase_30 = format!(
+        "{P}SELECT ?l ?r ?d {{ \
+           ?l a ex:L ; geo:asWKT ?wl . \
+           LATERAL {{ \
+             SELECT ?wl ?r ?d {{ \
+               ?r a ex:RTie ; ex:dotted ?u ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+               FILTER(BOUND(?d)) \
+             }} ORDER BY ?d STRLEN(LCASE(CONCAT({repeat_30}))) LIMIT 1 \
+           }} \
+         }}"
+    );
+    let (res_lcase_30, peak_lcase_30) = heap::peak(|| query(snap.clone(), &q_lcase_30, &budgeted));
+    let ok_lcase_30 = res_lcase_30.expect("30×4 KiB exact-capacity LCASE should fit 512 KiB");
+    assert!(
+        ok_lcase_30.mem_peak_bytes <= budget,
+        "30×4 KiB LCASE tracked mem_peak_bytes {} exceeded {budget}",
+        ok_lcase_30.mem_peak_bytes
+    );
+    let delta_lcase_30 = peak_lcase_30.saturating_sub(baseline_lcase_peak);
+    assert!(
+        delta_lcase_30 <= (496 << 10),
+        "30×4 KiB non-ASCII LCASE heap delta was {delta_lcase_30} bytes (total {peak_lcase_30}, \
+         baseline {baseline_lcase_peak}); expected <= 496 KiB without geometric buffer doubling"
+    );
+
+    let mut budgeted_480 = budgeted.clone();
+    budgeted_480.max_memory_bytes = Some(480 << 10);
+    let (res_lcase_30_tight, peak_lcase_30_tight) =
+        heap::peak(|| query(snap.clone(), &q_lcase_30, &budgeted_480));
+    let err_lcase_30_tight = res_lcase_30_tight
+        .err()
+        .expect("expected 30×4 KiB non-ASCII LCASE to exceed 480 KiB budget");
+    assert!(
+        matches!(
+            err_lcase_30_tight,
+            sparkles_core::Error::BudgetExceeded(ref b)
+                if b.kind == sparkles_core::BudgetKind::Memory
+        ),
+        "expected BudgetExceeded(Memory) for 30×4 KiB LCASE under 480 KiB, got {err_lcase_30_tight:?}"
+    );
+    assert!(
+        peak_lcase_30_tight < (480 << 10),
+        "30×4 KiB LCASE under 480 KiB allocated {peak_lcase_30_tight} bytes, \
+         expected refusal before allocating the 180 KiB buffer"
+    );
+
+    let repeat_32_d = (0..32).map(|_| "?u").collect::<Vec<_>>().join(", ");
+    let q_lcase_32 = format!(
+        "{P}SELECT ?l ?r ?d {{ \
+           ?l a ex:L ; geo:asWKT ?wl . \
+           LATERAL {{ \
+             SELECT ?wl ?r ?d {{ \
+               ?r a ex:RTie ; ex:dotted ?u ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+               FILTER(BOUND(?d)) \
+             }} ORDER BY ?d STRLEN(LCASE(CONCAT({repeat_32_d}))) LIMIT 1 \
+           }} \
+         }}"
+    );
+    let (res_lcase_32, peak_lcase_32) = heap::peak(|| query(snap.clone(), &q_lcase_32, &budgeted));
+    let err_lcase_32 = res_lcase_32
+        .err()
+        .expect("expected 32×4 KiB non-ASCII LCASE under STRLEN to exceed 512 KiB budget");
+    assert!(
+        matches!(
+            err_lcase_32,
+            sparkles_core::Error::BudgetExceeded(ref b)
+                if b.kind == sparkles_core::BudgetKind::Memory
+        ),
+        "expected BudgetExceeded(Memory) for 32×4 KiB non-ASCII LCASE, got {err_lcase_32:?}"
+    );
+    assert!(
+        peak_lcase_32 < budget as usize,
+        "32×4 KiB non-ASCII LCASE allocated {peak_lcase_32} bytes (budget {budget}), \
+         expected refusal before allocating the 192 KiB buffer"
     );
 
     let repeat_32 = (0..32).map(|_| "?p").collect::<Vec<_>>().join(", ");
