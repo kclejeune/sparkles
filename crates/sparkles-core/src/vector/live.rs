@@ -40,7 +40,9 @@ use crate::store::keyset::KeySet;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockUpgradableReadGuard};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::ops::Bound;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Rows inserted per batch.
 pub const BATCH: usize = 512;
@@ -56,6 +58,10 @@ pub(crate) type Item = ((u64, u64), Option<Arc<[f32]>>);
 #[derive(Default)]
 pub struct Live {
     state: RwLock<LiveState>,
+    /// Cumulative delta rows inspected by [`catch_up`] across all passes.
+    catch_up_rows_scanned: AtomicU64,
+    /// Cumulative delta rows scanned by [`overlay_split`] when not caught up.
+    overlay_split_rows_scanned: AtomicU64,
 }
 
 /// The nodes inserted since the build.
@@ -93,6 +99,9 @@ struct Caught {
     commit: u64,
     /// its inserted rows under the predicate
     rows: u64,
+    /// exact count of rows in `ins` under the predicate whose (s, o) is a live node, so
+    /// `overlay_split` answers in O(log N) without rescanning when caught up
+    indexed: u64,
     /// its inserted keys in PSO order, which identify the delta: a transaction's view at
     /// the same commit that changed the delta, or an access view that masks part of it,
     /// has another root. Holding the set keeps its root alive, so a later tree cannot
@@ -109,7 +118,19 @@ impl Live {
                 dim,
                 ..Default::default()
             }),
+            catch_up_rows_scanned: AtomicU64::new(0),
+            overlay_split_rows_scanned: AtomicU64::new(0),
         }
+    }
+
+    /// Total delta rows scanned by [`catch_up`] over this layer's lifetime.
+    pub fn catch_up_rows_scanned(&self) -> u64 {
+        self.catch_up_rows_scanned.load(Ordering::Relaxed)
+    }
+
+    /// Total delta rows scanned by [`overlay_split`] over this layer's lifetime.
+    pub fn overlay_split_rows_scanned(&self) -> u64 {
+        self.overlay_split_rows_scanned.load(Ordering::Relaxed)
     }
 
     /// The layer as it stands (searches hold this while they walk the graph).
@@ -242,6 +263,17 @@ impl LiveState {
             c.commit == snap.commit
                 && c.rows == rows
                 && c.ins.same(&snap.delta.ins[Perm::Pso.index()])
+        })
+    }
+
+    /// When the layer has already caught up with `snap`'s exact delta `KeySet`, return
+    /// the cached count of indexed rows under the predicate in O(1) without scanning.
+    pub(crate) fn caught_up_indexed(&self, snap: &Snapshot, rows: u64) -> Option<u64> {
+        self.caught.as_ref().and_then(|c| {
+            (c.commit == snap.commit
+                && c.rows == rows
+                && c.ins.same(&snap.delta.ins[Perm::Pso.index()]))
+            .then_some(c.indexed)
         })
     }
 
@@ -537,27 +569,179 @@ pub(crate) fn pred_in(b: &Built, snap: &Snapshot) -> Option<u64> {
         .or_else(|| snap.lookup_iri(&b.config.predicate).map(|i| i.0))
 }
 
+/// Insert `keys` into `b`'s live layer within the vector memory budget, returning
+/// `(nodes_added, budget_exhausted)`.
+fn insert_batch_budgeted(
+    snap: &Snapshot,
+    b: &Built,
+    p: &Params,
+    keys: Vec<(u64, u64)>,
+) -> (usize, bool) {
+    let gv = &snap.generation.vectors;
+    let dim = b.segment.dim;
+    let per_row = row_bytes(b, p);
+    let room = super::budget().saturating_sub(gv.used_bytes());
+    let mut fit = room / per_row.max(1);
+    let mut items: Vec<Item> = Vec::with_capacity(keys.len());
+    let mut left = false;
+    for key in keys {
+        let v = gv.overlay_vector(snap, key.1);
+        if v.as_ref().is_some_and(|v| v.len() == dim) {
+            if fit == 0 {
+                left = true;
+                continue;
+            }
+            fit -= 1;
+        }
+        items.push((key, v));
+    }
+    let added = if !items.is_empty() {
+        b.live.insert(b, items, p)
+    } else {
+        0
+    };
+    (added, left)
+}
+
 /// Insert the rows of `snap`'s delta that `b`'s graph lacks, in batches, until none is
 /// left, `cancel` says stop, or the next batch would pass the vector memory budget, which
 /// the layer counts against. Returns the nodes added.
+///
+/// Incremental catch-up avoids rescanning already-indexed rows in two ways:
+/// 1. When a prior caught-up watermark (`Caught::ins`) exists, [`KeySet::symmetric_difference`]
+///    skips every shared B+ tree leaf without reading its keys, inspecting only modified
+///    leaves under `pred`.
+/// 2. On an initial cold pass (no watermark yet), a forward `Bound<[u64; 4]>` cursor
+///    advances across batches so `N` rows are scanned once (`O(N)`) instead of restarting
+///    from the start on every batch (`O(N² / BATCH)`).
 pub(crate) fn catch_up(snap: &Snapshot, b: &Built, cancel: &dyn Fn() -> bool) -> usize {
     let (Some(_), Some(pred), Some(p)) = (b.graph.as_ref(), pred_in(b, snap), params_of(b)) else {
         return 0;
     };
-    let gv = &snap.generation.vectors;
     let pi = Perm::Pso.index();
+    let ins_set = &snap.delta.ins[pi];
     let (lo, hi) = ([pred, 0, 0, 0], [pred, u64::MAX, u64::MAX, u64::MAX]);
-    let mut total = 0;
+
+    let prev_caught = b.live.read().caught.clone();
+
+    // Fast path 1: identical delta KeySet as the last caught-up pass -> zero rows scanned.
+    if let Some(ref prev) = prev_caught
+        && prev.ins.same(ins_set)
+    {
+        if prev.commit < snap.commit {
+            let mut st = b.live.state.write();
+            if st.caught.as_ref().is_none_or(|c| c.commit <= snap.commit) {
+                st.caught = Some(Caught {
+                    commit: snap.commit,
+                    rows: prev.rows,
+                    indexed: prev.indexed,
+                    ins: ins_set.clone(),
+                });
+            }
+        }
+        return 0;
+    }
+
+    // Fast path 2: incremental diff against the previous caught-up watermark KeySet.
+    // Shared leaves in the persistent B+ tree are skipped without touching their keys.
+    if let Some(prev) = prev_caught {
+        if cancel() {
+            return 0;
+        }
+        let mut scanned = 0u64;
+        let mut cancelled = false;
+        let mut added_rows: Vec<(u64, u64)> = Vec::new();
+        let mut removed_rows: Vec<(u64, u64)> = Vec::new();
+        let mut new_pairs: Vec<(u64, u64)> = Vec::new();
+        {
+            let st = b.live.read();
+            let mut batch_seen: FxHashSet<(u64, u64)> = FxHashSet::default();
+            ins_set.symmetric_difference(&prev.ins, |k| {
+                if k[0] > pred {
+                    return false;
+                }
+                if k[0] != pred {
+                    return true;
+                }
+                if scanned & 255 == 255 && cancel() {
+                    cancelled = true;
+                    return false;
+                }
+                scanned += 1;
+                let pair = (k[1], k[2]);
+                if ins_set.contains(k) {
+                    added_rows.push(pair);
+                    if !st.seen(pair.0, pair.1) && batch_seen.insert(pair) {
+                        new_pairs.push(pair);
+                    }
+                } else {
+                    removed_rows.push(pair);
+                }
+                true
+            });
+        }
+        b.live
+            .catch_up_rows_scanned
+            .fetch_add(scanned, Ordering::Relaxed);
+        if cancelled {
+            return 0;
+        }
+        let mut total = 0;
+        for chunk in new_pairs.chunks(BATCH) {
+            if cancel() {
+                return total;
+            }
+            let (added, left) = insert_batch_budgeted(snap, b, &p, chunk.to_vec());
+            total += added;
+            if left {
+                return total;
+            }
+        }
+        let rows = ins_set.count_between(&lo, &hi) as u64;
+        let mut st = b.live.state.write();
+        let mut indexed = prev.indexed;
+        for (s, o) in added_rows {
+            if st.node_of(s, o).is_some() {
+                indexed = indexed.saturating_add(1);
+            }
+        }
+        for (s, o) in removed_rows {
+            if st.node_of(s, o).is_some() {
+                indexed = indexed.saturating_sub(1);
+            }
+        }
+        if st.caught.as_ref().is_none_or(|c| c.commit <= snap.commit) {
+            st.caught = Some(Caught {
+                commit: snap.commit,
+                rows,
+                indexed,
+                ins: ins_set.clone(),
+            });
+        }
+        return total;
+    }
+
+    // Cold pass (no prior caught-up watermark): advance a forward cursor across batches
+    // so every row in `[lo, hi]` is scanned at most once.
+    let mut total = 0usize;
+    let mut indexed_total = 0u64;
+    let mut cursor: Bound<[u64; 4]> = Bound::Included(lo);
     loop {
         if cancel() {
             return total;
         }
+        let mut scanned = 0u64;
+        let mut last_key: Option<[u64; 4]> = None;
+        let mut visited_rows: Vec<(u64, u64)> = Vec::new();
         let keys: Vec<(u64, u64)> = {
             let st = b.live.read();
             let mut seen: FxHashSet<(u64, u64)> = FxHashSet::default();
             let mut out = Vec::new();
-            for k in snap.delta.ins[pi].range(lo..=hi) {
+            for k in ins_set.range((cursor, Bound::Included(hi))) {
+                scanned += 1;
+                last_key = Some(*k);
                 let key = (k[1], k[2]);
+                visited_rows.push(key);
                 if !st.seen(key.0, key.1) && seen.insert(key) {
                     out.push(key);
                     if out.len() >= BATCH {
@@ -567,43 +751,41 @@ pub(crate) fn catch_up(snap: &Snapshot, b: &Built, cancel: &dyn Fn() -> bool) ->
             }
             out
         };
-        if keys.is_empty() {
-            let rows = snap.delta.ins[pi].count_between(&lo, &hi) as u64;
-            let mut st = b.live.state.write();
-            if st.caught.as_ref().is_none_or(|c| c.commit <= snap.commit) {
-                st.caught = Some(Caught {
-                    commit: snap.commit,
-                    rows,
-                    ins: snap.delta.ins[pi].clone(),
-                });
+        b.live
+            .catch_up_rows_scanned
+            .fetch_add(scanned, Ordering::Relaxed);
+
+        let batch_full = keys.len() >= BATCH;
+        if !keys.is_empty() {
+            let (added, left) = insert_batch_budgeted(snap, b, &p, keys);
+            total += added;
+            if left {
+                return total;
             }
-            return total;
         }
-        // the rows that become nodes, as many as fit in the budget; the others stay
-        // unseen for a later pass
-        let dim = b.segment.dim;
-        let per_row = row_bytes(b, &p);
-        let room = super::budget().saturating_sub(gv.used_bytes());
-        let mut fit = room / per_row.max(1);
-        let mut items: Vec<Item> = Vec::with_capacity(keys.len());
-        let mut left = false;
-        for key in keys {
-            let v = gv.overlay_vector(snap, key.1);
-            if v.as_ref().is_some_and(|v| v.len() == dim) {
-                if fit == 0 {
-                    left = true;
-                    continue;
+        {
+            let st = b.live.read();
+            for (s, o) in visited_rows {
+                if st.node_of(s, o).is_some() {
+                    indexed_total += 1;
                 }
-                fit -= 1;
             }
-            items.push((key, v));
         }
-        if !items.is_empty() {
-            total += b.live.insert(b, items, &p);
+        if batch_full && let Some(lk) = last_key {
+            cursor = Bound::Excluded(lk);
+            continue;
         }
-        if left {
-            return total;
+        let rows = ins_set.count_between(&lo, &hi) as u64;
+        let mut st = b.live.state.write();
+        if st.caught.as_ref().is_none_or(|c| c.commit <= snap.commit) {
+            st.caught = Some(Caught {
+                commit: snap.commit,
+                rows,
+                indexed: indexed_total,
+                ins: ins_set.clone(),
+            });
         }
+        return total;
     }
 }
 
@@ -627,11 +809,20 @@ pub(crate) fn overlay_split(snap: &Snapshot, b: &Built) -> (u64, u64) {
     let (Some(_), Some(pred)) = (b.graph.as_ref(), pred_in(b, snap)) else {
         return (0, 0);
     };
-    let gv = &snap.generation.vectors;
-    let st = b.live.read();
     let pi = Perm::Pso.index();
-    let (mut indexed, mut pending) = (0, 0);
-    for k in snap.delta.ins[pi].range([pred, 0, 0, 0]..=[pred, u64::MAX, u64::MAX, u64::MAX]) {
+    let (lo, hi) = ([pred, 0, 0, 0], [pred, u64::MAX, u64::MAX, u64::MAX]);
+    let rows = snap.delta.ins[pi].count_between(&lo, &hi) as u64;
+    if rows == 0 {
+        return (0, 0);
+    }
+    let st = b.live.read();
+    if let Some(indexed) = st.caught_up_indexed(snap, rows) {
+        return (indexed, 0);
+    }
+    let gv = &snap.generation.vectors;
+    let (mut indexed, mut pending, mut scanned) = (0u64, 0u64, 0u64);
+    for k in snap.delta.ins[pi].range(lo..=hi) {
+        scanned += 1;
         if st.node_of(k[1], k[2]).is_some() {
             indexed += 1;
         } else if !st.seen(k[1], k[2])
@@ -642,5 +833,106 @@ pub(crate) fn overlay_split(snap: &Snapshot, b: &Built) -> (u64, u64) {
             pending += 1;
         }
     }
+    b.live
+        .overlay_split_rows_scanned
+        .fetch_add(scanned, Ordering::Relaxed);
     (indexed, pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::Source;
+    use crate::store::{Store, StoreOptions};
+    use crate::vector::{HnswConfig, VectorIndexConfig};
+    use oxrdfio::RdfFormat;
+
+    #[test]
+    fn incremental_catch_up_scans_only_new_rows_and_skips_caught_up_overlay_walk() {
+        let store = Store::in_memory(StoreOptions::default());
+        store.sequential_vector_builds(true);
+        store.pause_vector_catch_up(true);
+
+        // Load base vectors and build index.
+        let mut base = String::new();
+        for i in 0..64usize {
+            let v = [1.0, (i as f32) * 0.01, 0.2, 0.3];
+            base.push_str(&format!(
+                "<urn:b:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(base.into_bytes(), RdfFormat::NTriples, None)])
+            .unwrap();
+        store.compact().unwrap();
+        let cfg = VectorIndexConfig {
+            hnsw: Some(HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 32,
+            }),
+            exact_threshold: 0,
+            ..VectorIndexConfig::new("urn:emb", 4)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+
+        // Commit 1: insert 1,200 new vectors (> 2 * BATCH = 1024) into the delta.
+        let mut c1 = String::new();
+        for i in 0..1_200usize {
+            let v = [(i as f32 * 0.03).cos(), (i as f32 * 0.03).sin(), 0.5, 0.1];
+            c1.push_str(&format!(
+                "<urn:d1:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(c1.into_bytes(), RdfFormat::NTriples, None)])
+            .unwrap();
+
+        let snap1 = store.snapshot();
+        let built = snap1.generation.vectors.built("emb").unwrap();
+        let added1 = catch_up(&snap1, &built, &|| false);
+        assert_eq!(added1, 1_200);
+        // Forward cursor scans each row exactly once (1,200), NOT 512 + 1024 + 1200 = 2,736!
+        assert_eq!(
+            built.live.catch_up_rows_scanned(),
+            1_200,
+            "cold cursor catch-up must scan each delta row once"
+        );
+
+        // Once caught up, overlay_split answers in O(log N) with zero rows scanned.
+        assert_eq!(overlay_split(&snap1, &built), (1_200, 0));
+        assert_eq!(built.live.overlay_split_rows_scanned(), 0);
+
+        // Repeat catch_up on the exact same snapshot: 0 additional rows scanned.
+        assert_eq!(catch_up(&snap1, &built, &|| false), 0);
+        assert_eq!(built.live.catch_up_rows_scanned(), 1_200);
+
+        // Commit 2: add just 25 new vectors on top of the 1,200 existing delta vectors.
+        let mut c2 = String::new();
+        for i in 0..25usize {
+            let v = [(i as f32 * 0.11).cos(), (i as f32 * 0.11).sin(), 0.8, 0.2];
+            c2.push_str(&format!(
+                "<urn:d2:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(c2.into_bytes(), RdfFormat::NTriples, None)])
+            .unwrap();
+
+        let snap2 = store.snapshot();
+        let before_scan = built.live.catch_up_rows_scanned();
+        let added2 = catch_up(&snap2, &built, &|| false);
+        let delta_scanned = built.live.catch_up_rows_scanned() - before_scan;
+        assert_eq!(added2, 25);
+        assert_eq!(
+            delta_scanned, 25,
+            "incremental watermark diff must inspect only the 25 newly added keys, not rescan all 1,225"
+        );
+        assert_eq!(overlay_split(&snap2, &built), (1_225, 0));
+        assert_eq!(built.live.overlay_split_rows_scanned(), 0);
+    }
 }

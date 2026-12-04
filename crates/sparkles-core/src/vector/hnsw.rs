@@ -28,7 +28,7 @@
 //!   sorted node numbers plus `M + 1` words per node. Both can be mapped from a file.
 
 use super::persist::Slice;
-use super::quant::Sq8Table;
+use super::quant::QuantTable;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -113,8 +113,8 @@ pub struct Graph {
     pub level0: Slice<u32>,
     /// per upper layer (1..=top): its sorted nodes, and `M + 1` words per node
     pub upper: Vec<(Slice<u32>, Slice<u32>)>,
-    /// optional in-memory SQ8 quantized copy of the base nodes for fast SIMD traversal
-    pub(crate) quant: Option<Arc<Sq8Table>>,
+    /// optional quantized copy of the base nodes (SQ8, F16, BQ, or PQ) for fast traversal
+    pub(crate) quant: Option<Arc<QuantTable>>,
 }
 
 /// Compact node-indexed predicate bitmask (1 bit per node; 1M nodes = 125 KiB in L2 cache).

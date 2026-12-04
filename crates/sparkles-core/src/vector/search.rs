@@ -6,11 +6,14 @@
 //! depend on the path. The graph only chooses which base rows are scored: with it, the
 //! result is the best rows among the graph's candidates and the inserted rows.
 
+use super::cache::{
+    CachedResult, FilterSignature, MAX_CACHED_DELTA_ROWS, MAX_CACHED_GRAPHS, MAX_CACHED_SUBJECTS,
+    VectorCacheKey,
+};
 use super::config::SearchMode;
 use super::hnsw::{self, NodeMask};
 use super::index::{Built, Segment};
 use super::live::{LiveState, View};
-use super::quant::Sq8Table;
 use super::{Metric, budget, graph_dist, norm, score};
 use crate::error::{Error, Result};
 use crate::index::Perm;
@@ -407,6 +410,26 @@ pub(crate) fn search_with_admit(
     let lo = [q.pred, 0, 0, 0];
     let hi = [q.pred, u64::MAX, u64::MAX, u64::MAX];
     let del_count = snap.delta.del[pi].count_between(&lo, &hi);
+    let ins_count_cache = snap.delta.ins[pi].count_between(&lo, &hi);
+
+    // Per-generation bounded vector result cache lookup (skipped for uncacheable /
+    // historical snapshots, indexes still building, or oversized filters/deltas).
+    let cache_key = build_cache_key(
+        snap,
+        q,
+        configured.is_some(),
+        &base,
+        dim,
+        ins_count_cache,
+        del_count,
+    );
+    if let Some(ref key) = cache_key
+        && let Some(cached) = gv.result_cache().get(key)
+    {
+        check()?;
+        admit((cached.hits.len() as u64).saturating_mul(size_of::<Hit>() as u64))?;
+        return Ok((cached.hits, cached.info));
+    }
     let del_est_bytes = table_bytes(table_capacity(del_count), size_of::<[u64; 3]>()) as u64;
     admit(del_est_bytes)?;
     let mut deleted: FxHashSet<[u64; 3]> = FxHashSet::default();
@@ -616,7 +639,115 @@ pub(crate) fn search_with_admit(
         out.shrink_to_fit();
     }
     admit(hit_bytes(&out))?;
+    if let Some(key) = cache_key {
+        let effective_budget = budget().saturating_sub(gv.used_bytes());
+        gv.result_cache().insert_with_limit(
+            key,
+            CachedResult {
+                hits: out.clone(),
+                info: info.clone(),
+            },
+            effective_budget,
+        );
+    }
     Ok((out, info))
+}
+
+/// Construct a sound per-generation [`VectorCacheKey`] if this query is eligible for
+/// result caching; returns `None` if uncacheable (historical/uncommitted view, index
+/// still building, or oversized subject/graph/delta sets).
+fn build_cache_key(
+    snap: &Snapshot,
+    q: &Search<'_>,
+    has_configured: bool,
+    base: &Base,
+    dim: usize,
+    ins_count: usize,
+    del_count: usize,
+) -> Option<VectorCacheKey> {
+    if !snap.cacheable || snap.historical {
+        return None;
+    }
+    if q.subjects.is_some_and(|s| s.len() > MAX_CACHED_SUBJECTS) {
+        return None;
+    }
+    if ins_count.saturating_add(del_count) > MAX_CACHED_DELTA_ROWS {
+        return None;
+    }
+    let (index_build_id, index_config_hash, live_nodes, base_graphs): (u64, u64, usize, Vec<u64>) =
+        match base {
+            Base::Index(b) => {
+                if b.hnsw_pending {
+                    return None;
+                }
+                if b.graph_rows.len() > MAX_CACHED_GRAPHS {
+                    return None;
+                }
+                let graphs: Vec<u64> = b.graph_rows.iter().map(|&(g, _)| g).collect();
+                (b.build_id, b.config.build_hash(), b.live.read().nodes(), graphs)
+            }
+            Base::Implicit(pv) => {
+                if has_configured {
+                    // Configured index is still building its base segment.
+                    return None;
+                }
+                let graphs = match pv.by_dim.get(&dim) {
+                    Some(seg) => {
+                        if seg.graphs.len() > MAX_CACHED_GRAPHS {
+                            return None;
+                        }
+                        seg.graphs.clone()
+                    }
+                    None => Vec::new(),
+                };
+                (0, 0, 0, graphs)
+            }
+        };
+
+    let mut all_graphs = base_graphs;
+    if ins_count > 0 || del_count > 0 {
+        let pi = Perm::Pso.index();
+        let lo = [q.pred, 0, 0, 0];
+        let hi = [q.pred, u64::MAX, u64::MAX, u64::MAX];
+        if ins_count > 0 {
+            for k in snap.delta.ins[pi].range(lo..=hi) {
+                all_graphs.push(k[3]);
+            }
+        }
+        if del_count > 0 {
+            for k in snap.delta.del[pi].range(lo..=hi) {
+                all_graphs.push(k[3]);
+            }
+        }
+        all_graphs.sort_unstable();
+        all_graphs.dedup();
+        if all_graphs.len() > MAX_CACHED_GRAPHS {
+            return None;
+        }
+    }
+
+    let accepted_graphs: Vec<u64> = all_graphs
+        .into_iter()
+        .filter(|&g| (q.graph)(g))
+        .collect();
+    let filter = FilterSignature::new(accepted_graphs, q.subjects.map(|s| s.to_vec()));
+    Some(VectorCacheKey::new(
+        snap.generation.uid,
+        snap.version,
+        snap.commit,
+        q.pred,
+        index_build_id,
+        index_config_hash,
+        live_nodes,
+        q.query,
+        q.metric,
+        q.k,
+        q.mode.exact,
+        q.mode.ef,
+        q.dedup,
+        q.distinct_subject,
+        filter,
+    ))
 }
 
 fn hit_bytes(hits: &Vec<Hit>) -> u64 {
@@ -1656,19 +1787,21 @@ impl Ctx<'_> {
         let base = live.base();
         let nodes = &b.node_rows;
         let quant = g.quant.as_deref();
-        let mut quant_q_bytes = quant.map_or(0, |_| Sq8Table::query_bytes(seg.dim, q.metric));
+        let mut quant_q_bytes = quant.map_or(0, |qt| qt.query_bytes(seg.dim, q.metric));
         if quant_q_bytes > 0 {
             admit(quant_q_bytes)?;
         }
-        let sq8_query = quant.and_then(|sq8| sq8.prepare_query(q.query, self.qnorm));
-        let use_quant = sq8_query.is_some();
+        let quant_query = quant.and_then(|qt| qt.prepare_query(q.query, self.qnorm));
+        let use_quant = quant_query.is_some();
         if !use_quant {
             quant_q_bytes = 0;
         }
+        let bq_sq8 = quant.and_then(|qt| qt.bq_sq8_rescore());
+        let bq_sq8_query = bq_sq8.and_then(|sq8| sq8.prepare_query(q.query, self.qnorm));
         let dist = |x: u32| {
             if x < base {
-                if let (Some(sq8), Some(sq)) = (quant, sq8_query.as_ref()) {
-                    let d = sq8.dist(x, sq);
+                if let (Some(qt), Some(qq)) = (quant, quant_query.as_ref()) {
+                    let d = qt.dist(x, qq);
                     if d.is_finite() {
                         return d;
                     }
@@ -1682,8 +1815,8 @@ impl Ctx<'_> {
         };
         let prefetch = |x: u32| {
             if x < base {
-                if use_quant && let Some(sq8) = quant {
-                    sq8.prefetch(x);
+                if use_quant && let Some(qt) = quant {
+                    qt.prefetch(x);
                 } else {
                     #[cfg(target_arch = "x86_64")]
                     {
@@ -1730,12 +1863,11 @@ impl Ctx<'_> {
         let mut ef = plan.ef;
         loop {
             check()?;
-            let search_ef = if use_quant {
-                ef.saturating_add((ef / 4).min(16)).min(max_ef)
-            } else {
-                ef
+            let search_ef = match quant.filter(|_| use_quant) {
+                Some(qt) => qt.search_ef(ef, q.k, max_ef, b.config.quantization.rerank_k()),
+                None => ef,
             };
-            let found = hnsw::search_with_admit(
+            let mut found = hnsw::search_with_admit(
                 &view,
                 &dist,
                 &prefetch,
@@ -1747,6 +1879,29 @@ impl Ctx<'_> {
                 check,
                 &mut |bytes| admit(quant_q_bytes.saturating_add(bytes)),
             )?;
+            // Optional intermediate SQ8 rescoring stage for BQ: narrow the oversampled
+            // Hamming candidate pool using fast SQ8 distances before exact f32 scoring.
+            if let (Some(sq8), Some(sq8_q)) = (bq_sq8, bq_sq8_query.as_ref()) {
+                let keep = ef.max(q.k.saturating_mul(2));
+                if found.len() > keep {
+                    for (d, x) in &mut found {
+                        *d = if *x < base {
+                            let sd = sq8.dist(*x, sq8_q);
+                            if sd.is_finite() {
+                                sd
+                            } else {
+                                let r = nodes[*x as usize] as usize;
+                                graph_dist(q.metric, q.query, self.qnorm, seg.row(r), seg.norms[r])
+                            }
+                        } else {
+                            let (v, n) = live.vector(*x);
+                            graph_dist(q.metric, q.query, self.qnorm, v, n)
+                        };
+                    }
+                    found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    found.truncate(keep);
+                }
+            }
             let found_bytes = (found.capacity() as u64)
                 .saturating_mul(size_of::<(f32, u32)>() as u64)
                 .saturating_add(quant_q_bytes);
@@ -1951,6 +2106,7 @@ mod tests {
         };
         let (hits, info) = search(&snap, &q, &|| Ok(())).unwrap();
         assert_eq!((hits.len(), info.method, info.scored), (2, "exact", 9000));
+        snap.generation.vectors.clear_result_cache();
 
         let checks = AtomicUsize::new(0);
         let err = search_with_admit(
@@ -3990,5 +4146,337 @@ mod tests {
             peak <= limit,
             "peak={peak} must stay below mask_bytes={mask_bytes}"
         );
+    }
+
+    #[test]
+    fn bq_and_pq_hnsw_end_to_end_recall_and_exact_score_parity() {
+        let dim = 128;
+        let all = clustered_vecs(2_030, dim, 25, 342_026);
+        let (data, queries) = all.split_at(2_000);
+
+        let build_with_quant = |quant: crate::vector::Quantization, metric: Metric| -> (Store, u64) {
+            let store = Store::in_memory(StoreOptions::default());
+            store.sequential_vector_builds(true);
+            let mut nq = String::with_capacity(data.len() * dim * 10);
+            for (i, (_, v)) in data.iter().enumerate() {
+                nq.push_str(&format!(
+                    "<urn:q:{i:06}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:0> .\n",
+                    crate::vector::canonical(v),
+                ));
+            }
+            store
+                .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+                .unwrap();
+            store.compact().unwrap();
+            let cfg = crate::vector::VectorIndexConfig {
+                hnsw: Some(crate::vector::HnswConfig {
+                    m: 16,
+                    ef_construction: 96,
+                    ef_search: 64,
+                }),
+                exact_threshold: 0,
+                metric,
+                quantization: quant,
+                ..crate::vector::VectorIndexConfig::new("urn:emb", dim)
+            };
+            store.create_vector_index("emb", cfg).unwrap();
+            assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+            let pred = store.snapshot().lookup_iri("urn:emb").unwrap().0;
+            (store, pred)
+        };
+
+        let all_graphs = |_: u64| true;
+        let cases = [
+            ("bq-f32-cosine", crate::vector::Quantization::bq(Some(256), false), Metric::Cosine, 0.90),
+            ("bq-sq8-cosine", crate::vector::Quantization::bq(Some(256), true), Metric::Cosine, 0.90),
+            ("pq-cosine", crate::vector::Quantization::pq(16, 8, Some(128)), Metric::Cosine, 0.92),
+            ("pq-euclidean", crate::vector::Quantization::pq(16, 8, Some(128)), Metric::Euclidean, 0.92),
+            ("pq-dot", crate::vector::Quantization::pq(16, 8, Some(128)), Metric::Dot, 0.92),
+            ("f16-cosine", crate::vector::Quantization::F16, Metric::Cosine, 0.95),
+        ];
+
+        for (label, quant, metric, min_recall) in cases {
+            let (store, pred) = build_with_quant(quant, metric);
+            let snap = store.snapshot();
+            let mut recall_sum = 0.0;
+            let t0 = std::time::Instant::now();
+            for (_, qv) in queries {
+                let (exact, _) = search(
+                    &snap,
+                    &Search {
+                        pred,
+                        query: qv,
+                        k: 10,
+                        metric,
+                        graph: &all_graphs,
+                        dedup: false,
+                        distinct_subject: false,
+                        subjects: None,
+                        mode: SearchMode {
+                            exact: true,
+                            ef: None,
+                        },
+                    },
+                    &|| Ok(()),
+                )
+                .unwrap();
+                let (got, info) = search(
+                    &snap,
+                    &Search {
+                        pred,
+                        query: qv,
+                        k: 10,
+                        metric,
+                        graph: &all_graphs,
+                        dedup: false,
+                        distinct_subject: false,
+                        subjects: None,
+                        mode: SearchMode::default(),
+                    },
+                    &|| Ok(()),
+                )
+                .unwrap();
+                assert_eq!(info.method, "hnsw", "{label}");
+                // Every returned hit must have the exact f32 score of the exact path.
+                for g in &got {
+                    if let Some(e) = exact.iter().find(|e| (e.s, e.o, e.g) == (g.s, g.o, g.g)) {
+                        assert_eq!(
+                            g.score.to_bits(),
+                            e.score.to_bits(),
+                            "{label}: rescored hit must match exact f32 score bit-for-bit"
+                        );
+                    }
+                }
+                recall_sum += hit_recall(&got, &exact);
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let recall = recall_sum / queries.len() as f64;
+            eprintln!("[{label} 2k x {dim}D] recall@10={recall:.4} total={elapsed_ms:.2}ms");
+            assert!(
+                recall >= min_recall,
+                "{label}: recall@10={recall:.4} below {min_recall:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_generation_vector_result_cache_hits_misses_invalidates_and_bounds_memory() {
+        let dim = 32;
+        let all = clustered_vecs(520, dim, 10, 34_999);
+        let (data, queries) = all.split_at(500);
+        let (store, pred, ids) = indexed_clustered_store(data, Metric::Cosine, 8, 64);
+        let snap1 = store.snapshot();
+        let all_graphs = |_: u64| true;
+        let g0 = snap1.lookup_iri("urn:g:0").unwrap().0;
+        let only_g0 = |g: u64| g == g0;
+
+        let q0 = &queries[0].1;
+        let q1 = &queries[1].1;
+        let q2 = &queries[2].1;
+
+        // 1) First query misses, second identical query hits with identical results.
+        let s0 = snap1.generation.vectors.result_cache_stats();
+        assert_eq!((s0.hits, s0.misses, s0.entries), (0, 0, 0));
+
+        let (hits_a, info_a) = search(
+            &snap1,
+            &Search {
+                pred,
+                query: q0,
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        let s1 = snap1.generation.vectors.result_cache_stats();
+        assert_eq!((s1.hits, s1.misses, s1.entries), (0, 1, 1));
+
+        let (hits_b, info_b) = search(
+            &snap1,
+            &Search {
+                pred,
+                query: q0,
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        let s2 = snap1.generation.vectors.result_cache_stats();
+        assert_eq!((s2.hits, s2.misses, s2.entries), (1, 1, 1));
+        assert_eq!(hits_a.len(), hits_b.len());
+        assert_eq!(info_a.method, info_b.method);
+        for (a, b) in hits_a.iter().zip(&hits_b) {
+            assert_eq!((a.s, a.o, a.g, a.score.to_bits()), (b.s, b.o, b.g, b.score.to_bits()));
+        }
+
+        // 2) Different graph filter, different k, different metric, different subjects all miss.
+        let _ = search(
+            &snap1,
+            &Search {
+                pred,
+                query: q0,
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &only_g0,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        let _ = search(
+            &snap1,
+            &Search {
+                pred,
+                query: q0,
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        let _ = search(
+            &snap1,
+            &Search {
+                pred,
+                query: q0,
+                k: 10,
+                metric: Metric::Euclidean,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        let mut sub_slice = ids[..20].to_vec();
+        sub_slice.sort_unstable();
+        let _ = search(
+            &snap1,
+            &Search {
+                pred,
+                query: q0,
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: Some(&sub_slice),
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        let s3 = snap1.generation.vectors.result_cache_stats();
+        assert_eq!(s3.hits, 1);
+        assert_eq!(s3.misses, 5);
+        assert_eq!(s3.entries, 5);
+
+        // 3) Memory bound enforcement evicts LRU entries.
+        let one_entry_bytes = s1.used_bytes;
+        snap1
+            .generation
+            .vectors
+            .set_result_cache_budget(one_entry_bytes * 2);
+        let s_trim = snap1.generation.vectors.result_cache_stats();
+        assert!(s_trim.used_bytes <= one_entry_bytes * 2);
+        assert!(s_trim.evictions >= 3);
+        let _ = search(
+            &snap1,
+            &Search {
+                pred,
+                query: q1,
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        let _ = search(
+            &snap1,
+            &Search {
+                pred,
+                query: q2,
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(snap1.generation.vectors.result_cache_stats().used_bytes <= one_entry_bytes * 2);
+
+        // 4) New commit invalidates cached results (snapshot version advances).
+        let new_quad = format!(
+            "<urn:new:1> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:0> .\n",
+            crate::vector::canonical(q0)
+        );
+        store
+            .load(&[Source::from_bytes(
+                new_quad.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let snap2 = store.snapshot();
+        let new_s = snap2.lookup_iri("urn:new:1").unwrap().0;
+        let (hits_after_commit, _) = search(
+            &snap2,
+            &Search {
+                pred,
+                query: q0,
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            hits_after_commit[0].s, new_s,
+            "cache must never serve stale pre-commit results"
+        );
+
+        // 5) Compaction switches generation -> brand new empty cache automatically.
+        store.compact().unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+        let snap3 = store.snapshot();
+        assert_ne!(snap3.generation.uid, snap1.generation.uid);
+        let s_gen = snap3.generation.vectors.result_cache_stats();
+        assert_eq!((s_gen.hits, s_gen.misses, s_gen.entries, s_gen.used_bytes), (0, 0, 0, 0));
     }
 }

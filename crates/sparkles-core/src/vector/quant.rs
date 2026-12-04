@@ -11,7 +11,19 @@
 //! counted in [`super::hnsw::Graph::bytes`], keeping the on-disk `.spkv` format unchanged.
 
 use super::Metric;
+use super::bq::{BqBuild, BqQuery, BqTable};
+use super::config::Quantization;
 use super::index::Segment;
+use super::persist::Slice;
+use super::pq::{PqBuild, PqQuery, PqTable};
+use std::sync::Arc;
+
+/// `.spkv` v2 quantization payload tag for half-precision (F16) tables.
+pub(crate) const QUANT_TAG_F16: u64 = 1;
+/// `.spkv` v2 quantization payload tag for 1-bit Binary Quantization (BQ) tables.
+pub(crate) const QUANT_TAG_BQ: u64 = 2;
+/// `.spkv` v2 quantization payload tag for Product Quantization (PQ) tables.
+pub(crate) const QUANT_TAG_PQ: u64 = 3;
 
 /// Minimum vector dimension for building an SQ8 table. Shorter vectors already fit in one
 /// cache line in `f32`, where quantization overhead does not pay off.
@@ -579,6 +591,434 @@ mod x86 {
     }
 }
 
+/// Overhead of `Arc<F16Table>` plus struct size.
+const F16_OVERHEAD_BYTES: u64 = (2 * size_of::<usize>() + size_of::<F16Table>()) as u64;
+
+/// Outcome of building an [`F16Table`].
+pub(crate) enum F16Build {
+    Ready(F16Table),
+    Ineligible,
+    Cancelled,
+}
+
+/// Half-precision IEEE 754 binary16 traversal table, indexed by graph node number.
+pub(crate) struct F16Table {
+    dim: usize,
+    nodes: usize,
+    metric: Metric,
+    codes: Slice<u16>,
+}
+
+/// Query prepared once per search against an [`F16Table`].
+pub(crate) struct F16Query {
+    q_f16: Vec<u16>,
+}
+
+impl F16Table {
+    pub(crate) fn estimated_bytes(nodes: usize, dim: usize) -> Option<u64> {
+        let codes = (nodes as u64)
+            .checked_mul(dim as u64)?
+            .checked_mul(size_of::<u16>() as u64)?;
+        codes.checked_add(F16_OVERHEAD_BYTES)
+    }
+
+    pub(crate) fn query_bytes(dim: usize) -> u64 {
+        (dim as u64).saturating_mul(size_of::<u16>() as u64)
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        (self.codes.len() as u64)
+            .saturating_mul(size_of::<u16>() as u64)
+            .saturating_add(F16_OVERHEAD_BYTES)
+    }
+
+    pub(crate) fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub(crate) fn nodes(&self) -> usize {
+        self.nodes
+    }
+
+    pub(crate) fn codes_slice(&self) -> &[u16] {
+        &self.codes
+    }
+
+    pub(crate) fn from_mapped(
+        dim: usize,
+        nodes: usize,
+        metric: Metric,
+        codes: Slice<u16>,
+    ) -> Option<F16Table> {
+        if dim == 0 || codes.len() != nodes.checked_mul(dim)? {
+            return None;
+        }
+        Some(F16Table {
+            dim,
+            nodes,
+            metric,
+            codes,
+        })
+    }
+
+    pub(crate) fn build(
+        seg: &Segment,
+        node_rows: &[u32],
+        metric: Metric,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> F16Build {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        if cancel() {
+            return F16Build::Cancelled;
+        }
+        let dim = seg.dim;
+        let n = node_rows.len();
+        if dim == 0 || n == 0 {
+            return F16Build::Ineligible;
+        }
+        let Some(total) = n.checked_mul(dim) else {
+            return F16Build::Ineligible;
+        };
+        let cancelled = AtomicBool::new(false);
+        let ineligible = AtomicBool::new(false);
+        let mut codes = vec![0u16; total];
+        codes
+            .par_chunks_mut(dim)
+            .zip(node_rows.par_iter())
+            .enumerate()
+            .for_each_init(
+                || vec![0.0f32; dim],
+                |buf, (idx, (out, &r))| {
+                    if cancelled.load(Ordering::Relaxed) || ineligible.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if idx & 63 == 0 && cancel() {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let row = seg.row(r as usize);
+                    if metric == Metric::Cosine {
+                        let nm = seg.norms[r as usize];
+                        if nm == 0.0 || !nm.is_finite() {
+                            ineligible.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        for (b, &x) in buf.iter_mut().zip(row) {
+                            let v = x / nm;
+                            if !v.is_finite() {
+                                ineligible.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            *b = v;
+                        }
+                        super::fast::to_f16(buf, out);
+                    } else {
+                        if row.iter().any(|x| !x.is_finite() || x.abs() > 65_000.0) {
+                            ineligible.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        super::fast::to_f16(row, out);
+                    }
+                },
+            );
+        if cancelled.load(Ordering::Relaxed) || cancel() {
+            return F16Build::Cancelled;
+        }
+        if ineligible.load(Ordering::Relaxed) {
+            return F16Build::Ineligible;
+        }
+        F16Build::Ready(F16Table {
+            dim,
+            nodes: n,
+            metric,
+            codes: Slice::Owned(codes),
+        })
+    }
+
+    pub(crate) fn prepare_query(&self, query: &[f32], qnorm: f32) -> Option<F16Query> {
+        if query.len() != self.dim {
+            return None;
+        }
+        let mut q_f16 = vec![0u16; self.dim];
+        if self.metric == Metric::Cosine {
+            if qnorm == 0.0 || !qnorm.is_finite() {
+                return None;
+            }
+            let mut buf = Vec::with_capacity(self.dim);
+            for &x in query {
+                let v = x / qnorm;
+                if !v.is_finite() {
+                    return None;
+                }
+                buf.push(v);
+            }
+            super::fast::to_f16(&buf, &mut q_f16);
+        } else {
+            if query.iter().any(|x| !x.is_finite() || x.abs() > 65_000.0) {
+                return None;
+            }
+            super::fast::to_f16(query, &mut q_f16);
+        }
+        Some(F16Query { q_f16 })
+    }
+
+    #[inline]
+    fn row(&self, x: u32) -> &[u16] {
+        let start = x as usize * self.dim;
+        &self.codes[start..start + self.dim]
+    }
+
+    #[inline]
+    pub(crate) fn dist(&self, x: u32, q: &F16Query) -> f32 {
+        let r = self.row(x);
+        let d = match self.metric {
+            Metric::Cosine => 1.0 - super::fast::dot_f16(r, &q.q_f16),
+            Metric::Dot => -super::fast::dot_f16(r, &q.q_f16),
+            Metric::Euclidean => super::fast::l2sq_f16(r, &q.q_f16),
+        };
+        if d.is_nan() { f32::INFINITY } else { d }
+    }
+
+    #[inline]
+    pub(crate) fn prefetch(&self, x: u32) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            if (x as usize) < self.nodes {
+                let row = self.row(x);
+                let p = row.as_ptr().cast::<i8>();
+                let bytes = std::mem::size_of_val(row);
+                let mut o = 0;
+                while o < bytes {
+                    // SAFETY: prefetch is a non-faulting hint inside `row`.
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(p.add(o)) };
+                    o += 64;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = x;
+    }
+}
+
+/// Outcome of building any [`QuantTable`] variant.
+pub(crate) enum QuantBuild {
+    Ready(QuantTable),
+    None,
+    Cancelled,
+}
+
+/// Unified quantization table attached to a [`super::hnsw::Graph`].
+pub(crate) enum QuantTable {
+    Sq8(Sq8Table),
+    F16(F16Table),
+    Bq(BqTable),
+    Pq(PqTable),
+}
+
+/// Query prepared once per HNSW search against a [`QuantTable`].
+pub(crate) enum QuantQuery<'a> {
+    Sq8(Sq8Query<'a>),
+    F16(F16Query),
+    Bq(BqQuery),
+    Pq(PqQuery),
+}
+
+impl QuantTable {
+    /// Resident / mapped memory bytes counted against the vector budget.
+    pub(crate) fn bytes(&self) -> u64 {
+        match self {
+            QuantTable::Sq8(t) => t.bytes(),
+            QuantTable::F16(t) => t.bytes(),
+            QuantTable::Bq(t) => t.bytes(),
+            QuantTable::Pq(t) => t.bytes(),
+        }
+    }
+
+    /// Build the requested quantization table within `budget` (taking `used_bytes` into
+    /// account).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
+        mode: Quantization,
+        seg: &Segment,
+        node_rows: &[u32],
+        metric: Metric,
+        used_bytes: u64,
+        budget: u64,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> QuantBuild {
+        if cancel() {
+            return QuantBuild::Cancelled;
+        }
+        match mode {
+            Quantization::F32 => QuantBuild::None,
+            Quantization::Sq8 => {
+                let Some(est) = Sq8Table::estimated_bytes(node_rows.len(), seg.dim) else {
+                    return QuantBuild::None;
+                };
+                if used_bytes.saturating_add(est) > budget {
+                    return QuantBuild::None;
+                }
+                match Sq8Table::build(seg, node_rows, metric, cancel) {
+                    Sq8Build::Ready(t) => QuantBuild::Ready(QuantTable::Sq8(t)),
+                    Sq8Build::Ineligible => QuantBuild::None,
+                    Sq8Build::Cancelled => QuantBuild::Cancelled,
+                }
+            }
+            Quantization::F16 => {
+                let Some(est) = F16Table::estimated_bytes(node_rows.len(), seg.dim) else {
+                    return QuantBuild::None;
+                };
+                if used_bytes.saturating_add(est) > budget {
+                    return QuantBuild::None;
+                }
+                match F16Table::build(seg, node_rows, metric, cancel) {
+                    F16Build::Ready(t) => QuantBuild::Ready(QuantTable::F16(t)),
+                    F16Build::Ineligible => QuantBuild::None,
+                    F16Build::Cancelled => QuantBuild::Cancelled,
+                }
+            }
+            Quantization::Bq { sq8_rescore, .. } => {
+                let Some(bq_est) = BqTable::estimated_bytes(node_rows.len(), seg.dim) else {
+                    return QuantBuild::None;
+                };
+                if used_bytes.saturating_add(bq_est) > budget {
+                    return QuantBuild::None;
+                }
+                let mut table = match BqTable::build(seg, node_rows, metric, cancel) {
+                    BqBuild::Ready(t) => t,
+                    BqBuild::Ineligible => return QuantBuild::None,
+                    BqBuild::Cancelled => return QuantBuild::Cancelled,
+                };
+                if sq8_rescore
+                    && let Some(sq8_est) = Sq8Table::estimated_bytes(node_rows.len(), seg.dim)
+                    && used_bytes
+                        .saturating_add(table.bytes())
+                        .saturating_add(sq8_est)
+                        <= budget
+                {
+                    match Sq8Table::build(seg, node_rows, metric, cancel) {
+                        Sq8Build::Ready(sq8) => table.set_sq8(Some(Arc::new(sq8))),
+                        Sq8Build::Ineligible => {}
+                        Sq8Build::Cancelled => return QuantBuild::Cancelled,
+                    }
+                }
+                QuantBuild::Ready(QuantTable::Bq(table))
+            }
+            Quantization::Pq {
+                subspaces, bits, ..
+            } => {
+                let Some(est) =
+                    PqTable::estimated_bytes(node_rows.len(), seg.dim, subspaces, bits)
+                else {
+                    return QuantBuild::None;
+                };
+                if used_bytes.saturating_add(est) > budget {
+                    return QuantBuild::None;
+                }
+                match PqTable::build(seg, node_rows, metric, subspaces, bits, cancel) {
+                    PqBuild::Ready(t) => QuantBuild::Ready(QuantTable::Pq(t)),
+                    PqBuild::Ineligible => QuantBuild::None,
+                    PqBuild::Cancelled => QuantBuild::Cancelled,
+                }
+            }
+        }
+    }
+
+    /// Bytes required to hold a prepared [`QuantQuery`].
+    pub(crate) fn query_bytes(&self, dim: usize, metric: Metric) -> u64 {
+        match self {
+            QuantTable::Sq8(_) => Sq8Table::query_bytes(dim, metric),
+            QuantTable::F16(_) => F16Table::query_bytes(dim),
+            QuantTable::Bq(bq) => {
+                let mut b = BqTable::query_bytes(dim);
+                if bq.sq8().is_some() {
+                    b = b.saturating_add(Sq8Table::query_bytes(dim, metric));
+                }
+                b
+            }
+            QuantTable::Pq(pq) => pq.query_bytes(),
+        }
+    }
+
+    /// Prepare a query for traversal against this table.
+    pub(crate) fn prepare_query<'a>(
+        &self,
+        query: &'a [f32],
+        qnorm: f32,
+    ) -> Option<QuantQuery<'a>> {
+        match self {
+            QuantTable::Sq8(t) => t.prepare_query(query, qnorm).map(QuantQuery::Sq8),
+            QuantTable::F16(t) => t.prepare_query(query, qnorm).map(QuantQuery::F16),
+            QuantTable::Bq(t) => t.prepare_query(query, qnorm).map(QuantQuery::Bq),
+            QuantTable::Pq(t) => t.prepare_query(query, qnorm).map(QuantQuery::Pq),
+        }
+    }
+
+    /// Approximate graph distance from node `x` to `q` (lower is nearer).
+    #[inline]
+    pub(crate) fn dist(&self, x: u32, q: &QuantQuery<'_>) -> f32 {
+        match (self, q) {
+            (QuantTable::Sq8(t), QuantQuery::Sq8(qq)) => t.dist(x, qq),
+            (QuantTable::F16(t), QuantQuery::F16(qq)) => t.dist(x, qq),
+            (QuantTable::Bq(t), QuantQuery::Bq(qq)) => t.dist(x, qq),
+            (QuantTable::Pq(t), QuantQuery::Pq(qq)) => t.dist(x, qq),
+            _ => unreachable!("QuantQuery variant must match QuantTable variant"),
+        }
+    }
+
+    /// Prefetch node `x`'s quantized representation into L1 cache.
+    #[inline]
+    pub(crate) fn prefetch(&self, x: u32) {
+        match self {
+            QuantTable::Sq8(t) => t.prefetch(x),
+            QuantTable::F16(t) => t.prefetch(x),
+            QuantTable::Bq(t) => t.prefetch(x),
+            QuantTable::Pq(t) => t.prefetch(x),
+        }
+    }
+
+    /// Compute the widened traversal `ef` (oversampled candidate pool) before exact `f32`
+    /// rescoring.
+    pub(crate) fn search_ef(
+        &self,
+        ef: usize,
+        k: usize,
+        max_ef: usize,
+        rerank_k_override: Option<usize>,
+    ) -> usize {
+        let base = match self {
+            QuantTable::Sq8(_) => ef.saturating_add((ef / 4).min(16)),
+            QuantTable::F16(_) => ef.saturating_add((ef / 8).min(16)),
+            QuantTable::Bq(_) => rerank_k_override
+                .unwrap_or_else(|| ef.saturating_mul(4).max(k.saturating_mul(8)))
+                .max(ef),
+            QuantTable::Pq(_) => rerank_k_override
+                .unwrap_or_else(|| ef.saturating_mul(2).max(k.saturating_mul(4)))
+                .max(ef),
+        };
+        base.min(max_ef)
+    }
+
+    /// Optional SQ8 table attached to a BQ table for two-stage BQ -> SQ8 -> f32 rescoring.
+    pub(crate) fn bq_sq8_rescore(&self) -> Option<&Sq8Table> {
+        match self {
+            QuantTable::Bq(bq) => bq.sq8(),
+            _ => None,
+        }
+    }
+
+    /// Whether this table persists its payload into `.spkv` v2 files.
+    pub(crate) fn persists_in_spkv(&self) -> bool {
+        matches!(
+            self,
+            QuantTable::F16(_) | QuantTable::Bq(_) | QuantTable::Pq(_)
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,6 +1040,7 @@ mod tests {
             ids: Slice::Owned(ids),
             norms: Slice::Owned(norms),
             data: Slice::Owned(data),
+            graphs: vec![0],
         }
     }
 

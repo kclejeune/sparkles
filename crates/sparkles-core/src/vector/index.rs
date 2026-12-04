@@ -1,10 +1,16 @@
 //! Packed vectors of a generation: the implicit partitions packed on a predicate's first
 //! search, and the configured indexes built in the background ([`build_index`]).
 
-use super::config::{VectorIndexConfig, VectorSkipped};
+use super::bq::BqTable;
+use super::cache::{CacheStats, VectorResultCache};
+use super::config::{Quantization, VectorIndexConfig, VectorSkipped};
 use super::hnsw::{self, Graph};
-use super::persist::{self, Identity, Mapped, Out, Problem, Slice};
-use super::quant::{Sq8Build, Sq8Table};
+use super::persist::{self, FILE_VERSION_V1, FILE_VERSION_V2, Identity, Mapped, Out, Problem, Slice};
+use super::pq::PqTable;
+use super::quant::{
+    F16Table, QUANT_TAG_BQ, QUANT_TAG_F16, QUANT_TAG_PQ, QuantBuild, QuantTable, Sq8Build,
+    Sq8Table,
+};
 use super::{Metric, from_key, graph_dist, norm};
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
@@ -15,6 +21,13 @@ use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_BUILD_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_build_id() -> u64 {
+    NEXT_BUILD_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Packed vectors of one dimension: rows in PSO order, so the rows of one subject are
 /// adjacent, and so are those of one (subject, vector) pair in several graphs.
@@ -26,6 +39,8 @@ pub struct Segment {
     pub norms: Slice<f32>,
     /// row-major, `dim` values per row
     pub data: Slice<f32>,
+    /// sorted unique graph ids present in `ids`, for exact graph-filter caching
+    pub graphs: Vec<u64>,
 }
 
 impl Segment {
@@ -80,6 +95,8 @@ pub struct PackedStatus {
 
 /// A configured index as built for one generation.
 pub struct Built {
+    /// unique monotonic identifier of this built instance (prevents cache ABA)
+    pub(crate) build_id: u64,
     pub name: String,
     pub config: VectorIndexConfig,
     /// the predicate's id in the generation (`None`: not in it, so no rows)
@@ -145,6 +162,8 @@ pub struct GenerationVectors {
     declined: Mutex<rustc_hash::FxHashSet<String>>,
     /// the store's embedding state (environment and cache), for searches with text
     embedder: RwLock<Option<std::sync::Weak<super::embed::Embedder>>>,
+    /// per-generation memory-bounded LRU cache for repeated vector search results
+    result_cache: VectorResultCache,
 }
 
 /// Parsed delta vectors by literal id, and their bytes.
@@ -215,6 +234,27 @@ impl GenerationVectors {
 
     pub fn set_configured(&self, c: Arc<BTreeMap<String, VectorIndexConfig>>) {
         *self.configured.write() = c;
+        self.result_cache.clear();
+    }
+
+    /// Access this generation's bounded vector result cache.
+    pub fn result_cache(&self) -> &VectorResultCache {
+        &self.result_cache
+    }
+
+    /// Snapshot of this generation's vector result cache statistics.
+    pub fn result_cache_stats(&self) -> CacheStats {
+        self.result_cache.stats()
+    }
+
+    /// Set the byte budget of this generation's vector result cache.
+    pub fn set_result_cache_budget(&self, max_bytes: u64) {
+        self.result_cache.set_max_bytes(max_bytes);
+    }
+
+    /// Clear all cached vector search results for this generation.
+    pub fn clear_result_cache(&self) {
+        self.result_cache.clear();
     }
 
     pub fn configured(&self) -> Arc<BTreeMap<String, VectorIndexConfig>> {
@@ -252,6 +292,9 @@ impl GenerationVectors {
     pub(crate) fn install(&self, b: Arc<Built>) {
         if let Some(p) = b.pred {
             self.by_pred.lock().remove(&p);
+            self.result_cache.invalidate_pred(p);
+        } else {
+            self.result_cache.clear();
         }
         self.built.write().insert(b.name.clone(), b);
     }
@@ -262,7 +305,15 @@ impl GenerationVectors {
     }
 
     pub(crate) fn remove_built(&self, name: &str) -> Option<Arc<Built>> {
-        self.built.write().remove(name)
+        let removed = self.built.write().remove(name);
+        if let Some(ref b) = removed {
+            if let Some(p) = b.pred {
+                self.result_cache.invalidate_pred(p);
+            } else {
+                self.result_cache.clear();
+            }
+        }
+        removed
     }
 
     /// Mark the generation replaced: no index file is written for it any more.
@@ -451,6 +502,9 @@ fn pack(
         by_dim: by_dim
             .into_iter()
             .map(|(d, (ids, norms, data))| {
+                let mut graphs: Vec<u64> = ids.iter().map(|r| r[2]).collect();
+                graphs.sort_unstable();
+                graphs.dedup();
                 (
                     d,
                     Segment {
@@ -458,6 +512,7 @@ fn pack(
                         ids: Slice::Owned(ids),
                         norms: Slice::Owned(norms),
                         data: Slice::Owned(data),
+                        graphs,
                     },
                 )
             })
@@ -527,8 +582,53 @@ pub(crate) struct HalfSpace {
 }
 
 impl HalfSpace {
+    /// Maximum tolerated `max_abs / span` ratio across active dimensions for non-Cosine
+    /// binary16 builds. Above 64, more than 6 of binary16's 10 mantissa bits are consumed
+    /// by a common offset (leaving ≤ 16 quantization levels across the cluster spread),
+    /// so building over `f32` avoids recall collapse.
+    const MAX_OFFSET_RATIO: f32 = 64.0;
+
+    /// Check whether non-Cosine data suffers severe common-offset precision loss in
+    /// binary16 across a deterministic sample of up to 512 rows.
+    pub(crate) fn has_severe_offset(seg: &Segment, rows: &[u32]) -> bool {
+        let dim = seg.dim;
+        let n = rows.len();
+        if dim == 0 || n < 2 {
+            return false;
+        }
+        let sample = n.min(512);
+        let mut mins = vec![f32::INFINITY; dim];
+        let mut maxs = vec![f32::NEG_INFINITY; dim];
+        for s in 0..sample {
+            let idx = (s as u64 * n as u64 / sample as u64) as usize;
+            let row = seg.row(rows[idx] as usize);
+            for (d, &x) in row.iter().enumerate() {
+                if x < mins[d] {
+                    mins[d] = x;
+                }
+                if x > maxs[d] {
+                    maxs[d] = x;
+                }
+            }
+        }
+        let mut active = 0usize;
+        let mut degraded = 0usize;
+        for d in 0..dim {
+            let span = maxs[d] - mins[d];
+            if span > 0.0 && span.is_finite() {
+                active += 1;
+                let max_abs = mins[d].abs().max(maxs[d].abs());
+                if max_abs > Self::MAX_OFFSET_RATIO * span {
+                    degraded += 1;
+                }
+            }
+        }
+        active > 0 && degraded.saturating_mul(2) >= active
+    }
+
     /// The copies of `rows` of `seg` (`None`: the CPU has no fast half-precision path,
-    /// or a value is beyond binary16's range for the dot or euclidean metric).
+    /// a value is beyond binary16's range for dot or euclidean, or a large common offset
+    /// would destroy binary16 relative precision).
     pub(crate) fn new(seg: &Segment, rows: &[u32], metric: Metric) -> Option<HalfSpace> {
         use rayon::prelude::*;
         let dim = seg.dim;
@@ -536,12 +636,21 @@ impl HalfSpace {
             return None;
         }
         if metric != Metric::Cosine
-            && rows
-                .par_iter()
-                .any(|&r| seg.row(r as usize).iter().any(|x| x.abs() > 65_000.0))
+            && (Self::has_severe_offset(seg, rows)
+                || rows
+                    .par_iter()
+                    .any(|&r| seg.row(r as usize).iter().any(|x| x.abs() > 65_000.0)))
         {
             return None;
         }
+        Some(Self::build_unchecked(seg, rows, metric))
+    }
+
+    /// Unconditional binary16 conversion (used internally and by recall measurement tests
+    /// to quantify raw f16 recall on Euclidean and offset dot-product distributions).
+    fn build_unchecked(seg: &Segment, rows: &[u32], metric: Metric) -> HalfSpace {
+        use rayon::prelude::*;
+        let dim = seg.dim;
         let mut data = vec![0u16; rows.len() * dim];
         data.par_chunks_mut(dim).zip(rows.par_iter()).for_each_init(
             || vec![0f32; dim],
@@ -558,7 +667,12 @@ impl HalfSpace {
                 }
             },
         );
-        Some(HalfSpace { dim, metric, data })
+        HalfSpace { dim, metric, data }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_raw_for_test(seg: &Segment, rows: &[u32], metric: Metric) -> HalfSpace {
+        Self::build_unchecked(seg, rows, metric)
     }
 
     #[inline]
@@ -915,7 +1029,7 @@ pub(crate) fn build_index(
         match read_file(&path, ident, name, cfg, pred) {
             Ok(mut b) => {
                 let used = gv.used_bytes_without(name, pred);
-                if !attach_sq8(&mut b, used, ctl.budget, ctl.cancel) || cancelled() {
+                if !attach_quant(&mut b, used, ctl.budget, ctl.cancel) || cancelled() {
                     return Ok(Outcome::Cancelled);
                 }
                 return Ok(Outcome::Ready(Arc::new(b)));
@@ -1020,6 +1134,7 @@ pub(crate) fn build_index(
     let segment = Arc::new(segment);
     let graph_rows = Arc::new(graph_rows(&segment));
     let mut built = Built {
+        build_id: next_build_id(),
         name: name.to_string(),
         config: cfg.clone(),
         pred,
@@ -1103,18 +1218,22 @@ pub(crate) fn build_index(
             },
         };
         drop(half);
-        if let Some(sq8_bytes) = Sq8Table::estimated_bytes(nodes.len(), segment.dim) {
-            let base_bytes = segment
-                .bytes()
-                .saturating_add(g.bytes())
-                .saturating_add((nodes.len() as u64).saturating_mul(4));
-            if used.saturating_add(base_bytes).saturating_add(sq8_bytes) <= ctl.budget {
-                match Sq8Table::build(&segment, &nodes, cfg.metric, ctl.cancel) {
-                    Sq8Build::Ready(table) => g.quant = Some(Arc::new(table)),
-                    Sq8Build::Ineligible => {}
-                    Sq8Build::Cancelled => return Ok(Outcome::Cancelled),
-                }
-            }
+        let base_bytes = segment
+            .bytes()
+            .saturating_add(g.bytes())
+            .saturating_add((nodes.len() as u64).saturating_mul(4));
+        match QuantTable::build(
+            cfg.quantization,
+            &segment,
+            &nodes,
+            cfg.metric,
+            used.saturating_add(base_bytes),
+            ctl.budget,
+            ctl.cancel,
+        ) {
+            QuantBuild::Ready(table) => g.quant = Some(Arc::new(table)),
+            QuantBuild::None => {}
+            QuantBuild::Cancelled => return Ok(Outcome::Cancelled),
         }
         if cancelled() {
             return Ok(Outcome::Cancelled);
@@ -1137,21 +1256,35 @@ pub(crate) fn build_index(
             let r = write_file(&path, ident, &built)
                 .map_err(|e| e.to_string())
                 .and_then(|()| read_file(&path, ident, name, cfg, pred).map_err(|p| p.to_string()));
-            if r.is_err() {
+            if r.is_err() || cancelled() {
                 persist::remove(dir, Some(name));
+                if cancelled() {
+                    return None;
+                }
             }
             Some(r)
         });
         match written.flatten() {
             Some(Ok(mut b)) => {
                 if cancelled() {
+                    gv.with_files(|| persist::remove(dir, Some(name)));
                     return Ok(Outcome::Cancelled);
                 }
+                // Keep in-memory quantization tables that are not persisted in `.spkv`
+                // (SQ8, or the optional SQ8 rescore table attached to a mapped BQ table).
                 if let (Some(src), Some(dst)) = (
                     built.graph.as_ref().and_then(|g| g.quant.clone()),
                     b.graph.as_mut().and_then(Arc::get_mut),
                 ) {
-                    dst.quant = Some(src);
+                    if dst.quant.is_none() {
+                        dst.quant = Some(src);
+                    } else if let (
+                        QuantTable::Bq(src_bq),
+                        Some(QuantTable::Bq(dst_bq)),
+                    ) = (src.as_ref(), dst.quant.as_mut().and_then(Arc::get_mut))
+                    {
+                        dst_bq.set_sq8(src_bq.sq8_arc());
+                    }
                 }
                 b.opened = false;
                 b.built_ms = built.built_ms;
@@ -1172,9 +1305,9 @@ pub(crate) fn build_index(
     Ok(Outcome::Ready(Arc::new(built)))
 }
 
-/// Attach an in-memory SQ8 table to `b`'s graph when it fits in `budget`.
-/// Returns `false` if `cancel` tripped while building the table.
-fn attach_sq8(
+/// Attach or complete the configured quantization table on `b`'s graph when it fits in
+/// `budget`. Returns `false` if `cancel` tripped while building the table.
+fn attach_quant(
     b: &mut Built,
     used_without: u64,
     budget: u64,
@@ -1183,31 +1316,70 @@ fn attach_sq8(
     if cancel() {
         return false;
     }
-    let Some(sq8_bytes) = Sq8Table::estimated_bytes(b.node_rows.len(), b.segment.dim) else {
-        return true;
-    };
-    if used_without
-        .saturating_add(b.bytes())
-        .saturating_add(sq8_bytes)
-        > budget
-    {
+    if b.graph.is_none() {
         return true;
     }
-    match Sq8Table::build(&b.segment, &b.node_rows, b.config.metric, cancel) {
-        Sq8Build::Ready(table) => {
+    // If `.spkv` v2 already mapped a BQ table and `sq8_rescore` is enabled, attach its
+    // optional in-memory SQ8 rescore table within budget.
+    if let Quantization::Bq {
+        sq8_rescore: true, ..
+    } = b.config.quantization
+        && let Some(g) = b.graph.as_ref()
+        && let Some(QuantTable::Bq(bq)) = g.quant.as_deref()
+    {
+        if bq.sq8().is_some() {
+            return true;
+        }
+        let Some(sq8_est) = Sq8Table::estimated_bytes(b.node_rows.len(), b.segment.dim) else {
+            return true;
+        };
+        if used_without
+            .saturating_add(b.bytes())
+            .saturating_add(sq8_est)
+            > budget
+        {
+            return true;
+        }
+        return match Sq8Table::build(&b.segment, &b.node_rows, b.config.metric, cancel) {
+            Sq8Build::Ready(table) => {
+                if let Some(g) = b.graph.as_mut().and_then(Arc::get_mut)
+                    && let Some(QuantTable::Bq(bq)) = g.quant.as_mut().and_then(Arc::get_mut)
+                {
+                    bq.set_sq8(Some(Arc::new(table)));
+                }
+                true
+            }
+            Sq8Build::Ineligible => true,
+            Sq8Build::Cancelled => false,
+        };
+    }
+    if b.graph.as_ref().is_some_and(|g| g.quant.is_some()) {
+        return true;
+    }
+    match QuantTable::build(
+        b.config.quantization,
+        &b.segment,
+        &b.node_rows,
+        b.config.metric,
+        used_without.saturating_add(b.bytes()),
+        budget,
+        cancel,
+    ) {
+        QuantBuild::Ready(table) => {
             if let Some(g) = b.graph.as_mut().and_then(Arc::get_mut) {
                 g.quant = Some(Arc::new(table));
             }
             true
         }
-        Sq8Build::Ineligible => true,
-        Sq8Build::Cancelled => false,
+        QuantBuild::None => true,
+        QuantBuild::Cancelled => false,
     }
 }
 
 /// A copy of `b` sharing its parts.
 fn clone_meta(b: &Built) -> Built {
     Built {
+        build_id: b.build_id,
         name: b.name.clone(),
         config: b.config.clone(),
         pred: b.pred,
@@ -1227,11 +1399,12 @@ fn clone_meta(b: &Built) -> Built {
 
 impl Built {
     /// The same build with another configuration of equal [`build_hash`] (a new
-    /// `efSearch` or exact threshold).
+    /// `efSearch`, `rerankK` or exact threshold).
     ///
     /// [`build_hash`]: VectorIndexConfig::build_hash
     pub(crate) fn reconfigured(&self, cfg: &VectorIndexConfig) -> Built {
         Built {
+            build_id: next_build_id(),
             config: cfg.clone(),
             ..clone_meta(self)
         }
@@ -1260,6 +1433,34 @@ fn write_file(path: &std::path::Path, ident: &Identity, b: &Built) -> Result<()>
     for (gid, n) in b.graph_rows.iter() {
         meta.extend([*gid, *n]);
     }
+    let mut quant_meta: Vec<u64> = Vec::new();
+    let persist_quant = g.and_then(|g| g.quant.as_deref()).filter(|q| q.persists_in_spkv());
+    if let Some(q) = persist_quant {
+        match q {
+            QuantTable::F16(f16) => {
+                quant_meta.extend([QUANT_TAG_F16, f16.dim() as u64, f16.nodes() as u64]);
+            }
+            QuantTable::Bq(bq) => {
+                quant_meta.extend([
+                    QUANT_TAG_BQ,
+                    bq.dim() as u64,
+                    bq.nodes() as u64,
+                    bq.words() as u64,
+                ]);
+            }
+            QuantTable::Pq(pq) => {
+                quant_meta.extend([
+                    QUANT_TAG_PQ,
+                    pq.dim() as u64,
+                    pq.nodes() as u64,
+                    pq.subspaces() as u64,
+                    pq.k_centroids() as u64,
+                    pq.bits() as u64,
+                ]);
+            }
+            QuantTable::Sq8(_) => {}
+        }
+    }
     let mut sections = vec![
         Out::of(&meta),
         Out::of(&seg.ids),
@@ -1274,7 +1475,26 @@ fn write_file(path: &std::path::Path, ident: &Identity, b: &Built) -> Result<()>
             sections.push(Out::of(ls));
         }
     }
-    persist::write(path, ident, seg.rows() as u64, &sections)
+    if let Some(q) = persist_quant {
+        sections.push(Out::of(&quant_meta));
+        match q {
+            QuantTable::F16(f16) => {
+                sections.push(Out::of(f16.codes_slice()));
+            }
+            QuantTable::Bq(bq) => {
+                sections.push(Out::of(bq.means_slice()));
+                sections.push(Out::of(bq.codes_slice()));
+            }
+            QuantTable::Pq(pq) => {
+                sections.push(Out::of(pq.centroids_slice()));
+                sections.push(Out::of(pq.codes_slice()));
+            }
+            QuantTable::Sq8(_) => {}
+        }
+        persist::write_version(path, FILE_VERSION_V2, ident, seg.rows() as u64, &sections)
+    } else {
+        persist::write(path, ident, seg.rows() as u64, &sections)
+    }
 }
 
 fn read_file(
@@ -1302,12 +1522,14 @@ fn read_file(
     let graph_rows: Vec<(u64, u64)> = (0..ngraphs)
         .map(|i| (meta[META_WORDS + 1 + 2 * i], meta[META_WORDS + 2 + 2 * i]))
         .collect();
+    let graphs: Vec<u64> = graph_rows.iter().map(|&(g, _)| g).collect();
     let rows = f.rows as usize;
     let seg = Segment {
         dim,
         ids: f.slice(1).ok_or_else(|| bad("bad ids section"))?,
         norms: f.slice(2).ok_or_else(|| bad("bad norms section"))?,
         data: f.slice(3).ok_or_else(|| bad("bad data section"))?,
+        graphs,
     };
     if seg.ids.len() != rows || seg.norms.len() != rows || seg.data.len() != rows * dim {
         return Err(bad("sections disagree with the row count"));
@@ -1323,7 +1545,11 @@ fn read_file(
             meta[8] as usize,
             meta[9] as usize,
         );
-        if f.sections() != 6 + 2 * top {
+        let base_sections = 6 + 2 * top;
+        if f.version == FILE_VERSION_V1 && f.sections() != base_sections {
+            return Err(bad("bad graph sections"));
+        }
+        if f.sections() < base_sections {
             return Err(bad("bad graph sections"));
         }
         let node_rows: Slice<u32> = f.slice(4).ok_or_else(|| bad("bad node section"))?;
@@ -1337,6 +1563,105 @@ fn read_file(
                 f.slice(7 + 2 * l).ok_or_else(|| bad("bad graph layer"))?,
             ));
         }
+        let quant = if f.version == FILE_VERSION_V2 && f.sections() > base_sections {
+            let qmeta: Slice<u64> = f
+                .slice(base_sections)
+                .ok_or_else(|| bad("bad quantization meta section"))?;
+            let Some(&tag) = qmeta.first() else {
+                return Err(bad("empty quantization meta section"));
+            };
+            let table = match tag {
+                QUANT_TAG_F16 => {
+                    if qmeta.len() != 3 || f.sections() != base_sections + 2 {
+                        return Err(bad("bad f16 quantization sections"));
+                    }
+                    if !matches!(cfg.quantization, Quantization::F16) {
+                        return Err(bad("built for another quantization mode"));
+                    }
+                    let qdim = qmeta[1] as usize;
+                    let qnodes = qmeta[2] as usize;
+                    if qdim != dim || qnodes != nodes {
+                        return Err(bad("f16 quantization dimensions disagree"));
+                    }
+                    let codes: Slice<u16> = f
+                        .slice(base_sections + 1)
+                        .ok_or_else(|| bad("bad f16 codes section"))?;
+                    QuantTable::F16(
+                        F16Table::from_mapped(qdim, qnodes, cfg.metric, codes)
+                            .ok_or_else(|| bad("invalid f16 quantization payload"))?,
+                    )
+                }
+                QUANT_TAG_BQ => {
+                    if qmeta.len() != 4 || f.sections() != base_sections + 3 {
+                        return Err(bad("bad bq quantization sections"));
+                    }
+                    if !matches!(cfg.quantization, Quantization::Bq { .. }) {
+                        return Err(bad("built for another quantization mode"));
+                    }
+                    let qdim = qmeta[1] as usize;
+                    let qnodes = qmeta[2] as usize;
+                    let words = qmeta[3] as usize;
+                    if qdim != dim || qnodes != nodes {
+                        return Err(bad("bq quantization dimensions disagree"));
+                    }
+                    let means: Slice<f32> = f
+                        .slice(base_sections + 1)
+                        .ok_or_else(|| bad("bad bq means section"))?;
+                    let codes: Slice<u64> = f
+                        .slice(base_sections + 2)
+                        .ok_or_else(|| bad("bad bq codes section"))?;
+                    QuantTable::Bq(
+                        BqTable::from_mapped(qdim, qnodes, words, cfg.metric, means, codes)
+                            .ok_or_else(|| bad("invalid bq quantization payload"))?,
+                    )
+                }
+                QUANT_TAG_PQ => {
+                    if qmeta.len() != 6 || f.sections() != base_sections + 3 {
+                        return Err(bad("bad pq quantization sections"));
+                    }
+                    let Quantization::Pq {
+                        subspaces, bits, ..
+                    } = cfg.quantization
+                    else {
+                        return Err(bad("built for another quantization mode"));
+                    };
+                    let qdim = qmeta[1] as usize;
+                    let qnodes = qmeta[2] as usize;
+                    let qm = qmeta[3] as usize;
+                    let qk = qmeta[4] as usize;
+                    let qbits = qmeta[5] as u8;
+                    if qdim != dim
+                        || qnodes != nodes
+                        || qm != PqTable::resolve_subspaces(dim, subspaces)
+                        || qbits != bits
+                    {
+                        return Err(bad("pq quantization parameters disagree"));
+                    }
+                    let centroids: Slice<f32> = f
+                        .slice(base_sections + 1)
+                        .ok_or_else(|| bad("bad pq centroids section"))?;
+                    let codes: Slice<u8> = f
+                        .slice(base_sections + 2)
+                        .ok_or_else(|| bad("bad pq codes section"))?;
+                    QuantTable::Pq(
+                        PqTable::from_mapped(
+                            qdim, qnodes, qm, qk, qbits, cfg.metric, centroids, codes,
+                        )
+                        .ok_or_else(|| bad("invalid pq quantization payload"))?,
+                    )
+                }
+                other => {
+                    return Err(Problem::Unusable(format!(
+                        "unknown quantization tag {other}"
+                    )));
+                }
+            };
+            Some(Arc::new(table))
+        } else if f.sections() != base_sections {
+            return Err(bad("unexpected trailing sections"));
+        } else {
+            None
+        };
         let g = Graph {
             m,
             entry,
@@ -1344,7 +1669,7 @@ fn read_file(
             nodes,
             level0: f.slice(5).ok_or_else(|| bad("bad graph layer"))?,
             upper,
-            quant: None,
+            quant,
         };
         if !g.check() {
             return Err(bad("damaged graph"));
@@ -1362,6 +1687,7 @@ fn read_file(
         dim,
     ));
     Ok(Built {
+        build_id: next_build_id(),
         name: name.to_string(),
         config: cfg.clone(),
         pred,
@@ -1516,5 +1842,379 @@ mod tests {
             "mapped build must return Cancelled when cancelled during SQ8 quantization"
         );
         assert!(mapped_polls.load(Ordering::Relaxed) > 3);
+    }
+
+    #[test]
+    fn spkv_v2_persists_bq_pq_f16_and_keeps_v1_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let dim = 64;
+        let n = 300usize;
+        let mut nt = String::new();
+        for i in 0..n {
+            let v: Vec<f32> = (0..dim)
+                .map(|d| ((i * 29 + d * 13) as f32 * 0.07).sin() + ((i % 7) as f32) * 0.2)
+                .collect();
+            nt.push_str(&format!(
+                "<urn:q:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let files_dir = persist::dir_of(dir.path());
+
+        let cases = [
+            ("idx_sq8", Quantization::Sq8, FILE_VERSION_V1),
+            ("idx_f16", Quantization::F16, FILE_VERSION_V2),
+            ("idx_bq", Quantization::bq(Some(96), true), FILE_VERSION_V2),
+            ("idx_pq", Quantization::pq(8, 6, Some(96)), FILE_VERSION_V2),
+        ];
+
+        for (name, quant, expected_ver) in cases {
+            let cfg = VectorIndexConfig {
+                hnsw: Some(HnswConfig {
+                    m: 8,
+                    ef_construction: 32,
+                    ef_search: 32,
+                }),
+                exact_threshold: 0,
+                quantization: quant,
+                ..VectorIndexConfig::new("urn:emb", dim)
+            };
+            let ident = Identity {
+                config_hash: cfg.build_hash(),
+                base_seq: 1,
+                quads: n as u64,
+                terms: n as u64,
+            };
+            let ctl_write = BuildCtl {
+                budget: crate::vector::budget(),
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((files_dir.clone(), ident)),
+                load: false,
+                write: true,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            };
+            let built = match build_index(&snap, name, &cfg, &ctl_write, &|_| {}).unwrap() {
+                Outcome::Ready(b) => b,
+                _ => panic!("expected Ready for {name}"),
+            };
+            assert!(built.graph.as_ref().unwrap().quant.is_some());
+
+            // Verify on-disk version matches expected (v1 for Sq8, v2 for F16/BQ/PQ).
+            let path = persist::file_of(&files_dir, name);
+            let mapped = Mapped::open(&path, Some(&ident), true).unwrap();
+            assert_eq!(mapped.version, expected_ver, "file version for {name}");
+
+            // Reload from disk via `load: true` and verify mapped quantization is present.
+            let ctl_load = BuildCtl {
+                budget: crate::vector::budget(),
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((files_dir.clone(), ident)),
+                load: true,
+                write: false,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            };
+            let reloaded = match build_index(&snap, name, &cfg, &ctl_load, &|_| {}).unwrap() {
+                Outcome::Ready(b) => b,
+                _ => panic!("expected Ready on reload for {name}"),
+            };
+            assert!(reloaded.opened, "{name} should have been opened from disk");
+            let g = reloaded.graph.as_ref().unwrap();
+            match quant {
+                Quantization::Sq8 => assert!(matches!(g.quant.as_deref(), Some(QuantTable::Sq8(_)))),
+                Quantization::F16 => assert!(matches!(g.quant.as_deref(), Some(QuantTable::F16(_)))),
+                Quantization::Bq { sq8_rescore, .. } => {
+                    let Some(QuantTable::Bq(bq)) = g.quant.as_deref() else {
+                        panic!("expected mapped BQ table");
+                    };
+                    assert_eq!(bq.sq8().is_some(), sq8_rescore);
+                }
+                Quantization::Pq { .. } => {
+                    assert!(matches!(g.quant.as_deref(), Some(QuantTable::Pq(_))));
+                }
+                Quantization::F32 => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn f16_recall_measured_on_euclidean_and_offset_dot_product_distributions() {
+        let dim = 64;
+        let n = 1_200usize;
+        let n_queries = 30usize;
+        let clusters = 20usize;
+        let k = 10usize;
+        let ef = 64usize;
+
+        let mut z = 822_026u64;
+        let mut next_f32 = || -> f32 {
+            z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut x = z;
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (((x ^ (x >> 31)) >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+        let centres: Vec<Vec<f32>> = (0..clusters)
+            .map(|_| (0..dim).map(|_| next_f32() * 2.0 - 1.0).collect())
+            .collect();
+        let base_vecs: Vec<Vec<f32>> = (0..(n + n_queries))
+            .map(|_| {
+                let c = (next_f32() * clusters as f32) as usize % clusters;
+                centres[c]
+                    .iter()
+                    .map(|x| x + (next_f32() - 0.5) * 0.45)
+                    .collect()
+            })
+            .collect();
+
+        let measure = |metric: Metric, offset: f32| -> (f64, f64, bool) {
+            let shifted: Vec<Vec<f32>> = base_vecs
+                .iter()
+                .map(|v| v.iter().map(|x| x + offset).collect())
+                .collect();
+            let (data, queries) = shifted.split_at(n);
+            let mut ids = Vec::with_capacity(n);
+            let mut norms = Vec::with_capacity(n);
+            let mut flat = Vec::with_capacity(n * dim);
+            for (i, v) in data.iter().enumerate() {
+                ids.push([i as u64 + 1, i as u64 + 1000, 0]);
+                norms.push(norm(v));
+                flat.extend_from_slice(v);
+            }
+            let seg = Segment {
+                dim,
+                ids: Slice::Owned(ids),
+                norms: Slice::Owned(norms),
+                data: Slice::Owned(flat),
+                graphs: vec![0],
+            };
+            let nodes: Vec<u32> = (0..n as u32).collect();
+            let severe = HalfSpace::has_severe_offset(&seg, &nodes);
+
+            let params = hnsw::Params {
+                m: 12,
+                ef_construction: 64,
+                seed: SEED,
+                sequential: true,
+            };
+            let hctl = hnsw::Ctl {
+                progress: &|_| {},
+                cancel: &|| false,
+            };
+            let seg_space = SegSpace {
+                seg: &seg,
+                nodes: &nodes,
+                metric,
+            };
+            let g_f32 = Graph::build(&seg_space, &params, &hctl).unwrap();
+            let raw_half = HalfSpace::new_raw_for_test(&seg, &nodes, metric);
+            let g_f16 = Graph::build(&raw_half, &params, &hctl).unwrap();
+
+            let eval = |g: &Graph| -> f64 {
+                let mut sum = 0.0;
+                for q in queries {
+                    let qn = norm(q);
+                    let mut exact: Vec<(f32, u32)> = (0..n as u32)
+                        .map(|i| {
+                            (
+                                graph_dist(metric, q, qn, seg.row(i as usize), seg.norms[i as usize]),
+                                i,
+                            )
+                        })
+                        .collect();
+                    exact.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    exact.truncate(k);
+
+                    let dist = |x: u32| {
+                        graph_dist(metric, q, qn, seg.row(x as usize), seg.norms[x as usize])
+                    };
+                    let mut got = g.search(&dist, ef, &|_| true);
+                    got.truncate(k);
+                    let hits = got
+                        .iter()
+                        .filter(|g| exact.iter().any(|e| e.1 == g.1))
+                        .count();
+                    sum += hits as f64 / k as f64;
+                }
+                sum / queries.len() as f64
+            };
+            (eval(&g_f32), eval(&g_f16), severe)
+        };
+
+        // Centered Euclidean: f16 preserves high recall and is NOT flagged as severe offset.
+        let (euc0_f32, euc0_f16, euc0_severe) = measure(Metric::Euclidean, 0.0);
+        eprintln!("[f16-recall] Euclidean offset=0: f32={euc0_f32:.4}, raw_f16={euc0_f16:.4}, severe_offset={euc0_severe}");
+        assert!(!euc0_severe);
+        assert!(euc0_f32 >= 0.95 && euc0_f16 >= 0.95);
+
+        // Large-offset Euclidean (offset=5000: binary16 ULP=4.0 destroys ±0.5 spread):
+        // guard flags severe offset so production build falls back to f32 and keeps recall >= 0.95.
+        let (euc5k_f32, euc5k_f16, euc5k_severe) = measure(Metric::Euclidean, 5000.0);
+        eprintln!("[f16-recall] Euclidean offset=5000: f32={euc5k_f32:.4}, raw_f16={euc5k_f16:.4}, severe_offset={euc5k_severe}");
+        assert!(euc5k_severe, "offset=5000 Euclidean must trigger HalfSpace f32 fallback");
+        assert!(euc5k_f32 >= 0.95);
+        assert!(euc5k_f16 < euc5k_f32, "raw f16 degrades on extreme Euclidean offset");
+
+        // Centered Dot: f16 preserves high recall and is NOT flagged.
+        let (dot0_f32, dot0_f16, dot0_severe) = measure(Metric::Dot, 0.0);
+        eprintln!("[f16-recall] Dot offset=0: f32={dot0_f32:.4}, raw_f16={dot0_f16:.4}, severe_offset={dot0_severe}");
+        assert!(!dot0_severe);
+        assert!(dot0_f32 >= 0.95 && dot0_f16 >= 0.95);
+
+        // Large-offset Dot (offset=5000): guard flags severe offset so production build
+        // falls back to f32 and keeps recall >= 0.95.
+        let (dot5k_f32, dot5k_f16, dot5k_severe) = measure(Metric::Dot, 5000.0);
+        eprintln!("[f16-recall] Dot offset=5000: f32={dot5k_f32:.4}, raw_f16={dot5k_f16:.4}, severe_offset={dot5k_severe}");
+        assert!(dot5k_severe, "offset=5000 Dot must trigger HalfSpace f32 fallback");
+        assert!(dot5k_f32 >= 0.95);
+        let _ = dot5k_f16;
+    }
+
+    #[test]
+    fn carry_cancellation_leaves_no_partial_or_tmp_index_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        store.sequential_vector_builds(true);
+
+        let dim = 16;
+        let mut nt = String::new();
+        for i in 0..400usize {
+            let v: Vec<f32> = (0..dim)
+                .map(|d| ((i * 19 + d * 11) as f32 * 0.08).sin() + 1.0)
+                .collect();
+            nt.push_str(&format!(
+                "<urn:cc:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+
+        let cfg = VectorIndexConfig {
+            hnsw: Some(HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 32,
+            }),
+            exact_threshold: 0,
+            ..VectorIndexConfig::new("urn:emb", dim)
+        };
+        store.create_vector_index("emb", cfg.clone()).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+        let prev_snap = store.snapshot();
+        let old_built = prev_snap.generation.vectors.built("emb").unwrap();
+
+        // Add a small delta (10 rows = 2.5% < 30% carry threshold) and compact into a new gen.
+        let mut delta_nt = String::new();
+        for i in 400..410usize {
+            let v: Vec<f32> = (0..dim)
+                .map(|d| ((i * 19 + d * 11) as f32 * 0.08).sin() + 1.0)
+                .collect();
+            delta_nt.push_str(&format!(
+                "<urn:cc:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                delta_nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let new_snap = store.snapshot();
+
+        // First measure total cancel polls during a clean carry_only build to an isolated dir.
+        let clean_dir = tempfile::tempdir().unwrap();
+        let ident = Identity {
+            config_hash: cfg.build_hash(),
+            base_seq: 99,
+            quads: new_snap.generation.meta.quads,
+            terms: new_snap.generation.meta.terms,
+        };
+        let total_polls = AtomicUsize::new(0);
+        let ctl_measure = BuildCtl {
+            budget: crate::vector::budget(),
+            progress: &|_| {},
+            cancel: &|| {
+                total_polls.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+            files: Some((clean_dir.path().to_path_buf(), ident)),
+            load: false,
+            write: true,
+            sequential: true,
+            carry: Some(Carry {
+                old: old_built.clone(),
+                snap: prev_snap.clone(),
+            }),
+            carry_only: true,
+        };
+        let ok = build_index(&new_snap, "emb", &cfg, &ctl_measure, &|_| {}).unwrap();
+        match ok {
+            Outcome::Ready(b) => assert!(b.carried, "carry_only build must carry old graph"),
+            _ => panic!("expected Ready on uncancelled carry"),
+        }
+        let max_polls = total_polls.load(Ordering::Relaxed);
+        assert!(max_polls >= 4, "expected multiple cancel polls, got {max_polls}");
+
+        // Deterministically cancel at every single poll point 0..max_polls and verify:
+        // 1) Outcome::Cancelled is returned;
+        // 2) No `.spkv` or `.spkv.tmp` file remains in the target generation directory.
+        for trip_at in 0..max_polls {
+            let target_dir = tempfile::tempdir().unwrap();
+            let polls = AtomicUsize::new(0);
+            let cancel = || polls.fetch_add(1, Ordering::Relaxed) >= trip_at;
+            let ctl = BuildCtl {
+                budget: crate::vector::budget(),
+                progress: &|_| {},
+                cancel: &cancel,
+                files: Some((target_dir.path().to_path_buf(), ident)),
+                load: false,
+                write: true,
+                sequential: true,
+                carry: Some(Carry {
+                    old: old_built.clone(),
+                    snap: prev_snap.clone(),
+                }),
+                carry_only: true,
+            };
+            let res = build_index(&new_snap, "emb", &cfg, &ctl, &|_| {}).unwrap();
+            assert!(
+                matches!(res, Outcome::Cancelled),
+                "carry cancelled at poll {trip_at}/{max_polls} must return Cancelled"
+            );
+            let entries: Vec<_> = std::fs::read_dir(target_dir.path())
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert!(
+                entries.is_empty(),
+                "carry cancelled at poll {trip_at}/{max_polls} left files behind: {entries:?}"
+            );
+        }
     }
 }
