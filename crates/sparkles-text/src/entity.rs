@@ -1651,6 +1651,10 @@ mod index_impl {
         // Windows (`FILE_SHARE_DELETE`) deletion targets this exact file object and can
         // never delete a replacement created after release.
         let _ = std::fs::remove_file(&lock_path);
+        #[cfg(all(test, windows))]
+        if let Some(hook) = TEST_ON_ROLLBACK_LOCK_REMOVE.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
         drop(lock_file);
         Ok(true)
     }
@@ -1869,7 +1873,8 @@ mod index_impl {
     ///
     /// Prefers `hard_link` on NTFS. When hard links are unsupported (e.g. exFAT / FAT32,
     /// returning `Unsupported`, `ERROR_INVALID_FUNCTION` (1), or `ERROR_NOT_SUPPORTED` (50)),
-    /// falls back to no-clobber `rename`, and across volumes to `create_new` + `io::copy`.
+    /// falls back directly to atomic no-clobber `OpenOptions::create_new` + `std::io::copy`
+    /// + `sync_all`.
     #[cfg(windows)]
     fn publish_staged_file_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
         match std::fs::hard_link(src, dst) {
@@ -1878,32 +1883,16 @@ mod index_impl {
                 if e.kind() == std::io::ErrorKind::Unsupported
                     || matches!(e.raw_os_error(), Some(1 | 50)) =>
             {
-                if dst.exists() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!("destination file {} already exists", dst.display()),
-                    ));
+                let mut reader = std::fs::File::open(src)?;
+                let mut writer = OpenOptions::new().write(true).create_new(true).open(dst)?;
+                if let Err(copy_err) =
+                    std::io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all())
+                {
+                    drop(writer);
+                    let _ = std::fs::remove_file(dst);
+                    return Err(copy_err);
                 }
-                match std::fs::rename(src, dst) {
-                    Ok(()) => Ok(()),
-                    Err(rename_err)
-                        if rename_err.kind() == std::io::ErrorKind::CrossesDevices
-                            || rename_err.raw_os_error() == Some(17) =>
-                    {
-                        let mut reader = std::fs::File::open(src)?;
-                        let mut writer =
-                            OpenOptions::new().write(true).create_new(true).open(dst)?;
-                        if let Err(copy_err) =
-                            std::io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all())
-                        {
-                            drop(writer);
-                            let _ = std::fs::remove_file(dst);
-                            return Err(copy_err);
-                        }
-                        Ok(())
-                    }
-                    Err(rename_err) => Err(rename_err),
-                }
+                Ok(())
             }
             Err(e) => Err(e),
         }
@@ -4601,7 +4590,8 @@ mod tests {
         assert!(handle_a.join().unwrap().is_err());
 
         {
-            let mut idx = EntityIndex::create_with_budget(&interleave, cfg, budget).unwrap();
+            let mut idx =
+                EntityIndex::create_with_budget(&interleave, cfg.clone(), budget).unwrap();
             assert!(!interleave.join(".entity.init.lock").exists());
             idx.upsert_entity(
                 EntityDocument::new(EntityId::new("ex:win-interleave")).with_field("title", "ok"),
@@ -4611,6 +4601,81 @@ mod tests {
         }
         assert_eq!(
             EntityIndex::open_read_only(&interleave)
+                .unwrap()
+                .num_entities()
+                .unwrap(),
+            1
+        );
+
+        // 5. Pause `recover_abandoned_init` right after `remove_file(.entity.init.lock)`
+        //    while the recovery handle is still open: a competing creator cannot claim
+        //    the destination while paused, and after recovery finishes a replacement
+        //    creator's abandoned marker remains recoverable.
+        let rec_interleave = base.join("rec-interleave");
+        std::fs::create_dir(&rec_interleave).unwrap();
+        std::fs::write(rec_interleave.join("meta.json"), b"old-abandoned-meta").unwrap();
+        std::fs::write(
+            rec_interleave.join(".entity.meta.staged"),
+            b"old-abandoned-staged",
+        )
+        .unwrap();
+        std::fs::write(rec_interleave.join(".entity.init.lock"), b"old-abandoned-a").unwrap();
+
+        let rec_paused = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let rec_resume = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let dir_rec = rec_interleave.clone();
+        let cfg_rec = cfg.clone();
+        let rec_paused_a = std::sync::Arc::clone(&rec_paused);
+        let rec_resume_a = std::sync::Arc::clone(&rec_resume);
+        let handle_rec = std::thread::spawn(move || {
+            index_impl::TEST_ON_ROLLBACK_LOCK_REMOVE.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    rec_paused_a.wait();
+                    rec_resume_a.wait();
+                }));
+            });
+            // Stop after recovery during staging so we can test a replacement creator's
+            // abandoned marker immediately afterwards.
+            index_impl::TEST_FAIL_STAGE_META.with(|f| f.set(true));
+            EntityIndex::create_with_budget(&dir_rec, cfg_rec, budget)
+        });
+
+        rec_paused.wait();
+        assert!(
+            EntityIndex::create_with_budget(&rec_interleave, cfg.clone(), budget).is_err(),
+            "competing creator must not claim destination while recovery handle is delete-pending"
+        );
+        rec_resume.wait();
+        assert!(handle_rec.join().unwrap().is_err());
+        assert!(std::fs::read_dir(&rec_interleave).unwrap().next().is_none());
+
+        // Replacement creator abandons a fresh nonempty marker; subsequent create recovers it
+        let repl_lock_path = rec_interleave.join(".entity.init.lock");
+        let mut repl_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(&repl_lock_path)
+            .unwrap();
+        repl_lock.try_lock().unwrap();
+        repl_lock.write_all(b"replacement-abandoned-b").unwrap();
+        std::fs::write(rec_interleave.join("meta.json"), b"repl-meta").unwrap();
+        std::fs::write(rec_interleave.join(".entity.meta.staged"), b"repl-staged").unwrap();
+        drop(repl_lock);
+        assert!(repl_lock_path.exists());
+
+        {
+            let mut idx = EntityIndex::create_with_budget(&rec_interleave, cfg, budget).unwrap();
+            assert!(!repl_lock_path.exists());
+            idx.upsert_entity(
+                EntityDocument::new(EntityId::new("ex:win-rec-repl")).with_field("title", "ok"),
+            )
+            .unwrap();
+            idx.commit().unwrap();
+        }
+        assert_eq!(
+            EntityIndex::open_read_only(&rec_interleave)
                 .unwrap()
                 .num_entities()
                 .unwrap(),
