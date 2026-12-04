@@ -4414,7 +4414,11 @@ mod tests {
         let all = clustered_vecs(520, dim, 10, 34_999);
         let (data, queries) = all.split_at(500);
         let (store, pred, ids) = indexed_clustered_store(data, Metric::Cosine, 8, 64);
+        store.pause_vector_catch_up(true);
         let snap1 = store.snapshot();
+        if let Some(b) = snap1.generation.vectors.built("emb") {
+            let _ = super::super::live::catch_up(&snap1, &b, &|| false);
+        }
         let all_graphs = |_: u64| true;
         let g0 = snap1.lookup_iri("urn:g:0").unwrap().0;
         let only_g0 = |g: u64| g == g0;

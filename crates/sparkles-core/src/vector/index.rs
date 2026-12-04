@@ -123,10 +123,21 @@ pub struct Built {
 }
 
 impl Built {
+    /// Heap bytes retained by the per-graph metadata vectors (`graph_rows` and
+    /// `segment.graphs`).
+    fn graph_meta_bytes(&self) -> u64 {
+        (self.graph_rows.capacity() as u64)
+            .saturating_mul(size_of::<(u64, u64)>() as u64)
+            .saturating_add(
+                (self.segment.graphs.capacity() as u64).saturating_mul(size_of::<u64>() as u64),
+            )
+    }
+
     /// Heap and mapped bytes: for mapped `.spkv` files, the full mapped file size plus any
     /// separately heap-allocated quantization table (such as SQ8 on v1 or a BQ table's SQ8
-    /// rescore table on v2); for in-memory builds, the segment, graph, and node-row map;
-    /// plus the live layer of nodes inserted since the build. Takes the live layer's read lock.
+    /// rescore table on v2) and retained per-graph metadata vectors; for in-memory builds,
+    /// the segment, graph, and node-row map; plus the live layer of nodes inserted since
+    /// the build. Takes the live layer's read lock.
     pub fn bytes(&self) -> u64 {
         let resident = if self.mapped() {
             let extra_quant = self
@@ -134,7 +145,9 @@ impl Built {
                 .as_ref()
                 .and_then(|g| g.quant.as_deref())
                 .map_or(0, QuantTable::heap_bytes);
-            self.file_bytes.saturating_add(extra_quant)
+            self.file_bytes
+                .saturating_add(extra_quant)
+                .saturating_add(self.graph_meta_bytes())
         } else {
             self.segment
                 .bytes()
@@ -663,6 +676,7 @@ fn pack(
                 let mut graphs: Vec<u64> = ids.iter().map(|r| r[2]).collect();
                 graphs.sort_unstable();
                 graphs.dedup();
+                graphs.shrink_to_fit();
                 (
                     d,
                     Segment {
@@ -1806,10 +1820,12 @@ fn read_file(
     if meta.len() != expected_meta {
         return Err(bad("bad meta section"));
     }
-    let graph_rows: Vec<(u64, u64)> = (0..ngraphs)
+    let mut graph_rows: Vec<(u64, u64)> = (0..ngraphs)
         .map(|i| (meta[META_WORDS + 1 + 2 * i], meta[META_WORDS + 2 + 2 * i]))
         .collect();
-    let graphs: Vec<u64> = graph_rows.iter().map(|&(g, _)| g).collect();
+    graph_rows.shrink_to_fit();
+    let mut graphs: Vec<u64> = graph_rows.iter().map(|&(g, _)| g).collect();
+    graphs.shrink_to_fit();
     let rows = usize::try_from(f.rows).map_err(|_| bad("bad row count"))?;
     let expected_data = rows
         .checked_mul(dim)
@@ -3599,12 +3615,16 @@ mod tests {
         assert!(probed.mapped());
         assert_eq!(probed.segment.bytes(), 36);
         let file_bytes = probed.file_bytes;
+        let meta_bytes = probed.graph_meta_bytes();
+        assert_eq!(meta_bytes, 24);
+        let exact_bytes = file_bytes + meta_bytes;
+        assert_eq!(probed.bytes(), exact_bytes);
         assert!(
             file_bytes > 36,
             "expected .spkv file ({file_bytes}) > logical segment (36)"
         );
 
-        for tight in [36u64, file_bytes - 1] {
+        for tight in [36u64, file_bytes, exact_bytes - 1] {
             let fresh_dir = tempfile::tempdir().unwrap();
             let res = build_index(
                 &snap1,
@@ -3626,18 +3646,18 @@ mod tests {
             .unwrap();
             assert!(
                 matches!(res, Outcome::OverBudget(_)),
-                "fresh mapping of {file_bytes} B must return OverBudget under cap {tight}"
+                "fresh mapping of {exact_bytes} B must return OverBudget under cap {tight}"
             );
         }
 
-        // Exact file_bytes budget must succeed.
+        // Exact file_bytes + graph metadata heap bytes budget must succeed.
         let exact_dir = tempfile::tempdir().unwrap();
         let exact = match build_index(
             &snap1,
             "one",
             &cfg1,
             &BuildCtl {
-                budget: file_bytes,
+                budget: exact_bytes,
                 progress: &|_| {},
                 cancel: &|| false,
                 files: Some((exact_dir.path().to_path_buf(), ident1)),
@@ -3652,9 +3672,9 @@ mod tests {
         .unwrap()
         {
             Outcome::Ready(b) => b,
-            _ => panic!("expected Ready at exact file_bytes {file_bytes}"),
+            _ => panic!("expected Ready at exact budget {exact_bytes}"),
         };
-        assert_eq!(exact.bytes(), file_bytes);
+        assert_eq!(exact.bytes(), exact_bytes);
 
         // 2) Reopened mapped v1 SQ8 and mapped v2 BQ+SQ8 must report `file_bytes + sq8.bytes()`
         //    additively, and decline the separate heap SQ8 table when `file_bytes + sq8` exceeds
@@ -3724,6 +3744,7 @@ mod tests {
             _ => panic!("expected Ready for SQ8 build"),
         };
         assert!(built_sq8.mapped());
+        let sq8_meta = built_sq8.graph_meta_bytes();
         let sq8_heap = built_sq8
             .graph
             .as_ref()
@@ -3734,7 +3755,7 @@ mod tests {
             .bytes();
         assert_eq!(
             built_sq8.bytes(),
-            built_sq8.file_bytes + sq8_heap,
+            built_sq8.file_bytes + sq8_meta + sq8_heap,
             "fresh mapped v1 + SQ8 must account additively"
         );
 
@@ -3763,11 +3784,11 @@ mod tests {
         assert!(reopened_sq8.mapped());
         assert_eq!(
             reopened_sq8.bytes(),
-            reopened_sq8.file_bytes + sq8_heap,
+            reopened_sq8.file_bytes + sq8_meta + sq8_heap,
             "reopened mapped v1 + SQ8 must account additively"
         );
 
-        let tight_sq8 = reopened_sq8.file_bytes + sq8_heap - 1;
+        let tight_sq8 = reopened_sq8.file_bytes + sq8_meta + sq8_heap - 1;
         let reopened_sq8_tight = match build_index(
             &snap2,
             "emb_sq8",
@@ -3791,7 +3812,10 @@ mod tests {
             _ => panic!("expected Ready without SQ8 when file fits"),
         };
         assert!(reopened_sq8_tight.graph.as_ref().unwrap().quant.is_none());
-        assert_eq!(reopened_sq8_tight.bytes(), reopened_sq8_tight.file_bytes);
+        assert_eq!(
+            reopened_sq8_tight.bytes(),
+            reopened_sq8_tight.file_bytes + sq8_meta
+        );
 
         // (b) Mapped v2 BQ + separate heap SQ8 rescore table.
         let bq_cfg = VectorIndexConfig {
@@ -3834,6 +3858,7 @@ mod tests {
             _ => panic!("expected Ready for BQ+SQ8 build"),
         };
         assert!(built_bq.mapped());
+        let bq_meta = built_bq.graph_meta_bytes();
         let bq_sq8_heap = match built_bq.graph.as_ref().unwrap().quant.as_deref() {
             Some(QuantTable::Bq(bq)) => {
                 assert!(bq.is_mapped());
@@ -3845,7 +3870,7 @@ mod tests {
         };
         assert_eq!(
             built_bq.bytes(),
-            built_bq.file_bytes + bq_sq8_heap,
+            built_bq.file_bytes + bq_meta + bq_sq8_heap,
             "fresh mapped v2 BQ + SQ8 rescore must account additively"
         );
 
@@ -3873,11 +3898,11 @@ mod tests {
         };
         assert_eq!(
             reopened_bq.bytes(),
-            reopened_bq.file_bytes + bq_sq8_heap,
+            reopened_bq.file_bytes + bq_meta + bq_sq8_heap,
             "reopened mapped v2 BQ + SQ8 rescore must account additively"
         );
 
-        let tight_bq = reopened_bq.file_bytes + bq_sq8_heap - 1;
+        let tight_bq = reopened_bq.file_bytes + bq_meta + bq_sq8_heap - 1;
         let reopened_bq_tight = match build_index(
             &snap2,
             "emb_bq",
@@ -3910,7 +3935,172 @@ mod tests {
             }
             _ => panic!("expected mapped BQ table"),
         }
-        assert_eq!(reopened_bq_tight.bytes(), reopened_bq_tight.file_bytes);
+        assert_eq!(
+            reopened_bq_tight.bytes(),
+            reopened_bq_tight.file_bytes + bq_meta
+        );
+
+        // 3) Many-graph index (4,096 distinct named graphs): retained heap graph metadata
+        //    vectors (`graph_rows` + `segment.graphs`, 96 KiB) must be enforced on both
+        //    fresh mapped builds and reopens at the exact boundary.
+        let dir3 = tempfile::tempdir().unwrap();
+        let store3 = Store::open(dir3.path(), StoreOptions::default()).unwrap();
+        let n_graphs = 4_096usize;
+        let v_lit = crate::vector::canonical(&[1.0, 0.0]);
+        let mut nq = String::with_capacity(n_graphs * 96);
+        for i in 0..n_graphs {
+            nq.push_str(&format!(
+                "<urn:mg:{i:04}> <urn:emb> \"{v_lit}\"^^<urn:x-sparkles:vector> <urn:g:{i:04}> .\n"
+            ));
+        }
+        store3
+            .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+            .unwrap();
+        store3.compact().unwrap();
+        let snap3 = store3.snapshot();
+        let mg_cfg = VectorIndexConfig {
+            hnsw: None,
+            exact_threshold: 0,
+            ..VectorIndexConfig::new("urn:emb", 2)
+        };
+        let mg_ident = Identity {
+            config_hash: mg_cfg.build_hash(),
+            base_seq: 1,
+            quads: n_graphs as u64,
+            terms: (n_graphs * 2 + 2) as u64,
+        };
+        let mg_probe_dir = tempfile::tempdir().unwrap();
+        let probed_mg = match build_index(
+            &snap3,
+            "many_graphs",
+            &mg_cfg,
+            &BuildCtl {
+                budget: 8 << 20,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((mg_probe_dir.path().to_path_buf(), mg_ident)),
+                load: false,
+                write: true,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready for 4,096-graph probe"),
+        };
+        assert!(probed_mg.mapped());
+        assert_eq!(probed_mg.graph_rows.len(), n_graphs);
+        assert_eq!(probed_mg.segment.graphs.len(), n_graphs);
+        let mg_meta = probed_mg.graph_meta_bytes();
+        assert_eq!(mg_meta, (n_graphs as u64) * 24);
+        let exact_mg = probed_mg.file_bytes + mg_meta;
+        assert_eq!(probed_mg.bytes(), exact_mg);
+
+        // Fresh build below `file_bytes + mg_meta` (including exact `file_bytes`) must refuse.
+        for tight in [probed_mg.file_bytes, exact_mg - 1] {
+            let fresh_mg_dir = tempfile::tempdir().unwrap();
+            let res = build_index(
+                &snap3,
+                "many_graphs",
+                &mg_cfg,
+                &BuildCtl {
+                    budget: tight,
+                    progress: &|_| {},
+                    cancel: &|| false,
+                    files: Some((fresh_mg_dir.path().to_path_buf(), mg_ident)),
+                    load: false,
+                    write: true,
+                    sequential: true,
+                    carry: None,
+                    carry_only: false,
+                },
+                &|_| {},
+            )
+            .unwrap();
+            assert!(
+                matches!(res, Outcome::OverBudget(_)),
+                "4,096-graph fresh mapping ({exact_mg} B) must refuse budget {tight}"
+            );
+        }
+
+        // Fresh build at exact `file_bytes + mg_meta` must succeed.
+        let exact_mg_dir = tempfile::tempdir().unwrap();
+        let fresh_mg = match build_index(
+            &snap3,
+            "many_graphs",
+            &mg_cfg,
+            &BuildCtl {
+                budget: exact_mg,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((exact_mg_dir.path().to_path_buf(), mg_ident)),
+                load: false,
+                write: true,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready for 4,096-graph fresh build at exact budget {exact_mg}"),
+        };
+        assert_eq!(fresh_mg.bytes(), exact_mg);
+
+        // Reopen below `file_bytes + mg_meta` must refuse; exact boundary must succeed.
+        for tight in [probed_mg.file_bytes, exact_mg - 1] {
+            let res = build_index(
+                &snap3,
+                "many_graphs",
+                &mg_cfg,
+                &BuildCtl {
+                    budget: tight,
+                    progress: &|_| {},
+                    cancel: &|| false,
+                    files: Some((exact_mg_dir.path().to_path_buf(), mg_ident)),
+                    load: true,
+                    write: false,
+                    sequential: true,
+                    carry: None,
+                    carry_only: false,
+                },
+                &|_| {},
+            )
+            .unwrap();
+            assert!(
+                matches!(res, Outcome::OverBudget(_)),
+                "4,096-graph reopen ({exact_mg} B) must refuse budget {tight}"
+            );
+        }
+        let reopened_mg = match build_index(
+            &snap3,
+            "many_graphs",
+            &mg_cfg,
+            &BuildCtl {
+                budget: exact_mg,
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((exact_mg_dir.path().to_path_buf(), mg_ident)),
+                load: true,
+                write: false,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            },
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready for 4,096-graph reopen at exact budget {exact_mg}"),
+        };
+        assert_eq!(reopened_mg.bytes(), exact_mg);
     }
 
     #[cfg(unix)]
