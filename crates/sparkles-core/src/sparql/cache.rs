@@ -744,6 +744,13 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
             }
             j.probes.iter().all(|p| p.filter.iter().all(deterministic))
         }
+        Kind::MultiwayJoin(spec) => {
+            let _ = write!(s, "mw{:?}:", spec.vars);
+            for a in &spec.atoms {
+                let _ = write!(s, "{:?}{:?}{:?}{:?};", a.perm, a.prefix, a.cols, a.graph);
+            }
+            true
+        }
         Kind::Lateral(l) => {
             // the right side's text and the constants in force; its blank node labels
             // and generated names are local to it

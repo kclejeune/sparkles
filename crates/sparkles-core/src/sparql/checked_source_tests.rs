@@ -3318,10 +3318,11 @@ fn checked_graph_r12_refuses_or_cancels_join_order_admissions() {
     // run learns, and `usize::MAX` for an admission of a copy, whose allocations are
     // not told apart. Growth events 0 to 2 make room before the inputs are entered, and
     // later ones as subsets are planned. An event of `usize::MAX` stands for the last.
-    // The greedy plan alone orders a chain of 20 and a star of 40, and the program's
-    // bound is the greedy plan of the chain of 12.
-    let wide = checked_chain_fixture(40);
-    let chain20 = checked_chain_query(20).replacen("SELECT *", "SELECT ?g ?x0", 1);
+    // The greedy plan alone orders a chain of 52 (above DP_MAX_ITEMS = 48) and a single
+    // star of 40, while chains up to 48 run DPccp and the program's bound is the greedy
+    // plan of the chain of 12.
+    let wide = checked_chain_fixture(52);
+    let chain52 = checked_chain_query(52).replacen("SELECT *", "SELECT ?g ?x0", 1);
     let star40 = checked_star_query(40).replacen("SELECT *", "SELECT ?g ?x0", 1);
     let apart20 = checked_apart_query(20).replacen("SELECT *", "SELECT ?g ?x0", 1);
     // The last filter list each of these admits: the keyed join's condition, the late
@@ -3341,20 +3342,20 @@ fn checked_graph_r12_refuses_or_cancels_join_order_admissions() {
         (&store, &chain, GREEDY_LEAF_PHASE, 0, usize::MAX),
         (&store, &chain, GREEDY_LEAF_PHASE, usize::MAX, usize::MAX),
         (&store, &chain, GREEDY_GROW_PHASE, 0, 0),
-        (&wide, &chain20, GREEDY_PHASE, 0, 0),
-        (&wide, &chain20, GREEDY_UNIT_PHASE, usize::MAX, usize::MAX),
-        (&wide, &chain20, GREEDY_BUILD_PHASE, 0, 0),
-        (&wide, &chain20, GREEDY_BUILD_PHASE, 1, 0),
+        (&wide, &chain52, GREEDY_PHASE, 0, 0),
+        (&wide, &chain52, GREEDY_UNIT_PHASE, usize::MAX, usize::MAX),
+        (&wide, &chain52, GREEDY_BUILD_PHASE, 0, 0),
+        (&wide, &chain52, GREEDY_BUILD_PHASE, 1, 0),
         (&wide, &star40, GREEDY_GROW_PHASE, 0, 0),
         (&wide, &star40, GREEDY_GROW_PHASE, usize::MAX, 0),
         (&wide, &star40, GREEDY_BUILD_PHASE, 0, 0),
-        (&wide, &chain20, JOIN_BUILD_PHASE, 0, usize::MAX),
-        (&wide, &chain20, JOIN_BUILD_PHASE, usize::MAX, usize::MAX),
+        (&wide, &chain52, JOIN_BUILD_PHASE, 0, usize::MAX),
+        (&wide, &chain52, JOIN_BUILD_PHASE, usize::MAX, usize::MAX),
         (&wide, &star40, JOIN_BUILD_PHASE, usize::MAX, usize::MAX),
         // the last join of the greedy plan joins its disconnected parts
         (&wide, &apart20, JOIN_BUILD_PHASE, usize::MAX, usize::MAX),
-        (&wide, &chain20, FILTER_PHASE, 0, usize::MAX),
-        (&wide, &chain20, FILTER_PHASE, usize::MAX, usize::MAX),
+        (&wide, &chain52, FILTER_PHASE, 0, usize::MAX),
+        (&wide, &chain52, FILTER_PHASE, usize::MAX, usize::MAX),
         (&wide, &apart20, FILTER_PHASE, usize::MAX, usize::MAX),
     ]
     .into_iter()

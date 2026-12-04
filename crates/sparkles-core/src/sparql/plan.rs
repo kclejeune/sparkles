@@ -658,6 +658,8 @@ pub enum Kind {
     PatternCount(Box<super::patternplan::PatternCountSpec>),
     /// `spk:hasPredicate` read from the predicate patterns
     PatternScan(Box<super::patternplan::PatternScanSpec>),
+    /// Worst-case optimal multiway Leapfrog Triejoin over sorted permutation tries
+    MultiwayJoin(Box<super::join::leapfrog::MultiwayJoinSpec>),
 }
 
 #[derive(Clone)]
@@ -835,6 +837,7 @@ impl Node {
             Kind::AlgoCall(_) => "AlgoCall",
             Kind::PatternCount(_) => "PatternCount",
             Kind::PatternScan(_) => "PatternScan",
+            Kind::MultiwayJoin(_) => "MultiwayJoin",
         }
     }
 }
@@ -5885,6 +5888,10 @@ pub(super) fn one_input_binds(n: &Node, keys: &[VarId]) -> bool {
                 .any(|p| keys.iter().all(|k| p.scan.cols.iter().any(|c| c.1 == *k)))
                 || one_input_binds(&n.children[0], keys)
         }
+        Kind::MultiwayJoin(spec) => spec.atoms.iter().any(|a| {
+            let av = a.vars(&spec.vars);
+            keys.iter().all(|k| av.contains(k))
+        }),
         _ => keys.iter().all(|k| n.vars.contains(k)),
     }
 }
@@ -5904,6 +5911,12 @@ pub(super) fn input_vars(n: &Node, f: &mut dyn FnMut(&[VarId])) {
                 f(&vars);
             }
             input_vars(&n.children[0], f);
+        }
+        Kind::MultiwayJoin(spec) => {
+            for a in &spec.atoms {
+                let vars = a.vars(&spec.vars);
+                f(&vars);
+            }
         }
         _ => f(&n.vars),
     }

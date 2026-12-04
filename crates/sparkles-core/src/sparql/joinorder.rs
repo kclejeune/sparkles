@@ -39,8 +39,18 @@ use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-/// Groups with more inputs keep the greedy plan.
-const DP_MAX_ITEMS: usize = 16;
+/// Exhaustive dense bitmask DP limit (`2^n` subset array).
+const DP_BITMASK_MAX: usize = 16;
+
+/// Maximum inputs planned by star-collapsing DPccp (`u64` subset masks). Groups with
+/// more non-collapsible inputs keep the greedy plan.
+const DP_MAX_ITEMS: usize = 48;
+
+/// Maximum connected subgraphs enumerated in a single DPccp pass.
+const DPCCP_MAX_CSGS: usize = 1 << 13;
+
+/// Maximum `(csg, cmp)` pairs evaluated in a single DPccp pass.
+const DPCCP_MAX_PAIRS: u64 = 1 << 15;
 
 /// The splits a round of the program enumerates at most. Every group of up to ten
 /// inputs fits (a star of ten patterns, where every subset is connected, has about
@@ -1033,6 +1043,28 @@ thread_local! {
     /// the credit it kept, and the storage it keeps (see `Greedy::storage`).
     pub(super) static GREEDY_RELEASED: std::cell::Cell<(usize, usize, usize)> =
         const { std::cell::Cell::new((0, 0, 0)) };
+    /// Force `Kind::MultiwayJoin` on every eligible cyclic biconnected component regardless
+    /// of the cost threshold, for equivalence testing.
+    pub(crate) static FORCE_MULTIWAY_JOIN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Number of plans built by `DpCcp::build` on this thread, for verifying DPccp selection.
+    pub(crate) static DPCCP_PLANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Number of times cyclic-collapse pre-clone `GraphFilter::Set` admission refused on
+    /// this thread, for pinning the refusal boundary in budget tests.
+    pub(crate) static MULTIWAY_GRAPH_CLONE_REFUSALS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Number of owned `GraphFilter::Set` clones executed inside `collapse_cyclic_multiway`
+    /// on this thread, for verifying zero clones occur on pre-clone budget refusal.
+    pub(crate) static MULTIWAY_GRAPH_CLONES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+fn force_multiway_join() -> bool {
+    #[cfg(test)]
+    return FORCE_MULTIWAY_JOIN.with(|f| f.get());
+    #[cfg(not(test))]
+    false
 }
 
 /// The set bits of `m`.
@@ -1047,14 +1079,42 @@ fn bits_of(mut m: u32) -> impl Iterator<Item = usize> + Clone {
 }
 
 /// The plan for a connected group of inputs (each with its access paths), placing the
-/// filters it can and removing them from `filters`. A group that the program cannot
-/// track, with more than 16 inputs or more than 128 variables shared between inputs,
-/// keeps the greedy plan.
+/// filters it can and removing them from `filters`. Cyclic 2-core biconnected components
+/// are priced as worst-case optimal [`Kind::MultiwayJoin`] operators against binary join
+/// trees via AGM/characteristic-set bounds. Groups of up to 16 inputs run dense bitmask
+/// DP, larger groups collapse subject stars and run DPccp up to [`DP_MAX_ITEMS`], and
+/// wider groups keep the greedy plan.
 pub(super) fn order(
     pl: &Planner,
     mut items: Vec<Vec<Node>>,
     filters: &mut Vec<Expr>,
 ) -> Result<Node> {
+    if pl.ctx.opt.multiway_join && items.len() >= 3 {
+        collapse_cyclic_multiway(pl, &mut items, filters)?;
+        if items.len() == 1 {
+            let only = items
+                .into_iter()
+                .next()
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            return pl.place_filters(only, filters);
+        }
+    }
+    if items.len() > DP_BITMASK_MAX {
+        collapse_stars(pl, &mut items, filters)?;
+        if items.len() == 1 {
+            let only = items
+                .into_iter()
+                .next()
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            return pl.place_filters(only, filters);
+        }
+    }
     let g = Group::new(&items, filters, pl)?;
     let dp = Dp::prepare(&g, &items, pl)?;
     let greedy = Greedy::run(&g, &items, filters, pl)?;
@@ -1069,6 +1129,26 @@ pub(super) fn order(
                 "plan dearer than the bound"
             );
             // the program places only the first 64 filters (see `place_masked`)
+            remove_placed(filters, plan_filters.as_ref(), |i| {
+                i < 64 && applied & (1u64 << i) != 0
+            })?;
+            pl.retain_plan_scratch(plan_filters)?;
+            return Ok(node);
+        }
+    } else if items.len() <= DP_MAX_ITEMS
+        && g.jvars.len() <= DP_MAX_JOIN_VARS
+        && let Some(mut ccp) = DpCcp::prepare(&g, &items, pl)?
+    {
+        let bound = greedy.cost();
+        if let Some(best) = ccp.run(&items, filters, bound, pl)? {
+            drop(greedy);
+            let plan_filters = pl.plan_scratch(|_| Ok(()))?;
+            let (node, applied) =
+                ccp.build(best, &mut items, filters, pl, plan_filters.as_ref())?;
+            debug_assert!(
+                node.cost <= bound.unwrap_or(f64::INFINITY),
+                "dpccp plan dearer than the bound"
+            );
             remove_placed(filters, plan_filters.as_ref(), |i| {
                 i < 64 && applied & (1u64 << i) != 0
             })?;
@@ -2073,7 +2153,7 @@ impl Dp {
         #[cfg(test)]
         let _stage = crate::test_alloc::Stage::enter(2);
         let n = items.len();
-        if n > DP_MAX_ITEMS || g.jvars.len() > DP_MAX_JOIN_VARS {
+        if n > DP_BITMASK_MAX || g.jvars.len() > DP_MAX_JOIN_VARS {
             return Ok(None);
         }
         let full: u32 = (1u32 << n) - 1;
@@ -2978,6 +3058,224 @@ pub(super) const GREEDY_GROW_PHASE: &str = "growing greedy join order heap";
 pub(super) const GREEDY_BUILD_PHASE: &str = "reserving greedy join order rebuild";
 /// The phase a checked plan reports before it admits a join of its rebuilt plan.
 pub(super) const JOIN_BUILD_PHASE: &str = "reserving join order join";
+/// Phases for DPccp and collapse-pass planner reservations.
+pub(crate) const DPCCP_PREPARE_PHASE: &str = "reserving dpccp join order tables";
+pub(crate) const DPCCP_SINGLETON_PHASE: &str = "reserving dpccp singletons";
+pub(crate) const DPCCP_CSG_SETUP_PHASE: &str = "reserving dpccp connected subgraph scratch";
+pub(crate) const DPCCP_CSG_PHASE: &str = "growing dpccp connected subgraphs";
+pub(crate) const DPCCP_PAIRS_SETUP_PHASE: &str = "reserving dpccp pair buckets";
+pub(crate) const DPCCP_PAIRS_PHASE: &str = "growing dpccp pair buckets";
+pub(crate) const DPCCP_CUR_SETUP_PHASE: &str = "reserving dpccp current alternatives";
+pub(crate) const DPCCP_CUR_PHASE: &str = "growing dpccp current alternatives";
+pub(crate) const DPCCP_TABLE_PHASE: &str = "growing dpccp subset table";
+pub(crate) const DPCCP_STATE_PHASE: &str = "growing dpccp finalized entries";
+pub(crate) const DPCCP_BUILD_PHASE: &str = "reserving dpccp join order rebuild";
+pub(crate) const MULTIWAY_PLAN_PHASE: &str = "reserving multiway join planning";
+pub(crate) const STAR_COLLAPSE_PHASE: &str = "reserving star collapse planning";
+
+/// Combined scratch credit covering both checked-preparation (`Reservation`) and ordinary
+/// query-budgeted (`Charge`) planning paths. Declare before local buffers (or as the last
+/// struct field) so buffers always drop before their credit is released.
+struct PlanCredit<'a> {
+    prep: Option<Reservation>,
+    plan: Option<Charge<'a>>,
+}
+
+impl<'a> PlanCredit<'a> {
+    fn new(
+        pl: &Planner<'a>,
+        phase: &str,
+        measure: impl Fn(&mut super::checked_layout::Layout<'_>) -> Result<()>,
+    ) -> Result<Self> {
+        let prep = refused(
+            pl.planning_stage(phase)
+                .and_then(|()| pl.planning_scratch(&measure)),
+        )?;
+        let plan = match pl.plan_scratch(&measure)? {
+            Some(c) => Some(c),
+            None if prep.is_none() && (pl.ctx.mem_limit < u64::MAX || pl.ctx.grant().is_some()) => {
+                pl.ctx.check()?;
+                let mut layout = super::checked_layout::Layout::unchecked(false);
+                measure(&mut layout)?;
+                Some(pl.ctx.charge(layout.bytes())?)
+            }
+            None => None,
+        };
+        Ok(Self { prep, plan })
+    }
+
+    #[inline]
+    fn is_budgeted(&self) -> bool {
+        self.prep.is_some() || self.plan.is_some()
+    }
+
+    fn exhausted_err(&self) -> Error {
+        match self.prep.as_ref() {
+            Some(prep) => prep.preparation().exhausted(),
+            None => Error::BudgetExceeded(crate::error::Budget {
+                kind: crate::error::BudgetKind::Memory,
+                limit: 0,
+                requested: u64::MAX,
+            }),
+        }
+    }
+
+    /// Admit `extra` bytes against all active budgets BEFORE allocating.
+    fn grow_by(&mut self, extra: u64, phase: &str) -> Result<()> {
+        if extra == 0 {
+            return Ok(());
+        }
+        if let Some(prep) = self.prep.as_mut() {
+            let preparation = prep.preparation().clone();
+            refused(preparation.stage(phase))?;
+            refused(prep.grow_by(extra))?;
+        }
+        if let Some(plan) = self.plan.as_ref()
+            && let Err(err) = plan.add(extra)
+        {
+            if let Some(prep) = self.prep.as_mut() {
+                let cur = prep.bytes();
+                prep.release_to(cur.saturating_sub(extra));
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Release `delta` bytes AFTER the corresponding backing storage has been dropped.
+    fn release_by(&mut self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(prep) = self.prep.as_mut() {
+            let cur = prep.bytes();
+            prep.release_to(cur.saturating_sub(delta));
+        }
+        if let Some(plan) = self.plan.as_ref() {
+            let cur = plan.bytes();
+            let _ = plan.resize(cur.saturating_sub(delta));
+        }
+    }
+
+    /// Admit a layout-measured allocation into this credit and return the admitted bytes.
+    fn add_layout(
+        &mut self,
+        phase: &str,
+        measure: impl FnOnce(&mut super::checked_layout::Layout<'_>) -> Result<()>,
+    ) -> Result<u64> {
+        if !self.is_budgeted() {
+            return Ok(0);
+        }
+        let bytes = if let Some(prep) = self.prep.as_ref() {
+            let mut layout = super::checked_layout::Layout::new(prep.preparation());
+            measure(&mut layout)?;
+            layout.bytes()
+        } else {
+            let mut layout = super::checked_layout::Layout::unchecked(false);
+            measure(&mut layout)?;
+            layout.bytes()
+        };
+        self.grow_by(bytes, phase)?;
+        Ok(bytes)
+    }
+
+    /// Grow `v` to hold `need` additional elements, admitting the new backing capacity
+    /// BEFORE reallocation and releasing the old capacity AFTER.
+    #[inline]
+    fn make_room<T>(&mut self, v: &mut Vec<T>, need: usize, phase: &str) -> Result<()> {
+        if !self.is_budgeted() || v.capacity() - v.len() >= need {
+            return Ok(());
+        }
+        self.grow_vec_admitted(v, need, phase)
+    }
+
+    #[cold]
+    fn grow_vec_admitted<T>(&mut self, v: &mut Vec<T>, need: usize, phase: &str) -> Result<()> {
+        let size = std::mem::size_of::<T>();
+        let bytes = |n: usize| -> Result<u64> {
+            n.checked_mul(size)
+                .and_then(|b| u64::try_from(b).ok())
+                .ok_or_else(|| self.exhausted_err())
+        };
+        let want = v
+            .len()
+            .checked_add(need)
+            .ok_or_else(|| self.exhausted_err())?;
+        let capacity = want.max(v.capacity().saturating_mul(2)).max(4);
+        let (old, new) = (bytes(v.capacity())?, bytes(capacity)?);
+        #[cfg(test)]
+        DP_GROWTH.with(|n| n.set(new as usize));
+        self.grow_by(new, phase)?;
+        if v.try_reserve_exact(capacity - v.len()).is_err()
+            || (size != 0 && v.capacity() != capacity)
+        {
+            self.release_by(new);
+            return Err(self.exhausted_err());
+        }
+        self.release_by(old);
+        Ok(())
+    }
+
+    /// Grow `map` to accept `need` additional entries, admitting the new table BEFORE
+    /// rehashing and releasing the old table AFTER.
+    #[inline]
+    fn make_map_room<K: Eq + std::hash::Hash, V>(
+        &mut self,
+        map: &mut FxHashMap<K, V>,
+        need: usize,
+        phase: &str,
+    ) -> Result<()> {
+        if !self.is_budgeted() || map.capacity() - map.len() >= need {
+            return Ok(());
+        }
+        self.grow_map_admitted(map, need, phase)
+    }
+
+    #[cold]
+    fn grow_map_admitted<K: Eq + std::hash::Hash, V>(
+        &mut self,
+        map: &mut FxHashMap<K, V>,
+        need: usize,
+        phase: &str,
+    ) -> Result<()> {
+        let old_cap = map.capacity();
+        let want = map
+            .len()
+            .checked_add(need)
+            .ok_or_else(|| self.exhausted_err())?;
+        let target_cap = want.max(old_cap.saturating_mul(2)).max(8);
+        let preparation = self.prep.as_ref().map(|p| p.preparation().clone());
+        let map_bytes = |cap: usize| -> Result<u64> {
+            if cap == 0 {
+                return Ok(0);
+            }
+            let mut layout = match preparation.as_ref() {
+                Some(prep) => super::checked_layout::Layout::new(prep),
+                None => super::checked_layout::Layout::unchecked(false),
+            };
+            layout.map::<K, V>(cap)?;
+            Ok(layout.bytes())
+        };
+        let old_bytes = map_bytes(old_cap)?;
+        let new_bytes = map_bytes(target_cap)?;
+        self.grow_by(new_bytes, phase)?;
+        if map.try_reserve(target_cap - map.len()).is_err() {
+            self.release_by(new_bytes);
+            return Err(self.exhausted_err());
+        }
+        let actual_bytes = map_bytes(map.capacity())?;
+        if actual_bytes > new_bytes {
+            if let Err(err) = self.grow_by(actual_bytes - new_bytes, phase) {
+                self.release_by(new_bytes);
+                return Err(err);
+            }
+        } else if actual_bytes < new_bytes {
+            self.release_by(new_bytes - actual_bytes);
+        }
+        self.release_by(old_bytes);
+        Ok(())
+    }
+}
 
 /// Record, for the tests of the program's admission, the bytes of the first storage
 /// that the next admission covers.
@@ -3154,4 +3452,2244 @@ fn dp_filter_vars<'a>(filters: &[Expr], pl: &Planner<'a>) -> Result<FilterVars<'
         _plan_held: plan_held,
         _held: held,
     })
+}
+
+// ------------------------------------------------------------------------------
+// Worst-case optimal multiway join detection & AGM/characteristic-set pricing
+// ------------------------------------------------------------------------------
+
+/// Extracted triple-pattern metadata for one WCOJ-eligible `Kind::Scan` item.
+/// Borrows `ScanSpec.graph` so slot inspection never clones large `GraphFilter::Set` vectors.
+struct ScanAtomInfo<'a> {
+    item: usize,
+    slots: [Option<super::join::leapfrog::AtomSlot>; 4],
+    graph: std::borrow::Cow<'a, plan::GraphFilter>,
+    src: Option<std::sync::Arc<super::exec::PlanPattern>>,
+    /// Distinct variables appearing in S, P, O (excluding pure graph variable).
+    spo_vars: Vec<VarId>,
+    /// Optional graph variable (`GRAPH ?g`).
+    graph_var: Option<VarId>,
+    est: f64,
+}
+
+/// Detect cyclic 2-core biconnected components among plain `Kind::Scan` items in `items`,
+/// price each component as a `Kind::MultiwayJoin` against its best binary join tree via
+/// AGM fractional edge cover and characteristic-set/binary intermediates, and replace
+/// admitted cyclic subsets in-place with a single `Kind::MultiwayJoin` item.
+fn collapse_cyclic_multiway(
+    pl: &Planner,
+    items: &mut Vec<Vec<Node>>,
+    filters: &[Expr],
+) -> Result<()> {
+    use super::join::leapfrog::{self, AtomSlot, MultiwayJoinSpec};
+    use crate::index::{G, O, P, S};
+
+    let n = items.len();
+    let mut pass_credit = PlanCredit::new(pl, MULTIWAY_PLAN_PHASE, |layout| {
+        layout.slots::<ScanAtomInfo<'_>>(n)?;
+        layout.slots::<VarId>(n.saturating_mul(3))?;
+        layout.slots::<usize>(n)?;
+        layout.slots::<bool>(n)
+    })?;
+    let mut used_item = vec![false; n];
+    let mut replacements: Vec<(Vec<usize>, Node)> = Vec::new();
+
+    {
+        let mut atoms: Vec<ScanAtomInfo<'_>> = Vec::with_capacity(n);
+        for (idx, opts) in items.iter().enumerate() {
+            let Some(first) = opts.first() else {
+                continue;
+            };
+            if !opts.iter().all(|n| matches!(n.kind, plan::Kind::Scan(_))) {
+                continue;
+            }
+            let plan::Kind::Scan(spec) = &first.kind else {
+                continue;
+            };
+            let (slots, graph) = leapfrog::extract_atom_slots(spec);
+            let mut spo_vars = Vec::with_capacity(3);
+            for &c in &[S, P, O] {
+                if let Some(AtomSlot::Var(v)) = slots[c]
+                    && !spo_vars.contains(&v)
+                {
+                    spo_vars.push(v);
+                }
+            }
+            let graph_var = match slots[G] {
+                Some(AtomSlot::Var(v)) => Some(v),
+                _ => None,
+            };
+            atoms.push(ScanAtomInfo {
+                item: idx,
+                slots,
+                graph,
+                src: spec.src.clone(),
+                spo_vars,
+                graph_var,
+                est: first.est,
+            });
+        }
+
+        let mut multi_indices: Vec<usize> = Vec::with_capacity(atoms.len());
+        for (i, a) in atoms.iter().enumerate() {
+            if a.spo_vars.len() >= 2 {
+                multi_indices.push(i);
+            }
+        }
+        if multi_indices.len() < 3 {
+            return Ok(());
+        }
+
+        // Keep `components_credit` declared BEFORE `components` so surviving component
+        // vectors stay charged through the entire costing loop and drop before their credit.
+        let mut components_credit;
+        let components;
+        {
+            let (comps, credit) = find_cyclic_biconnected(&atoms, &multi_indices, pl)?;
+            components_credit = credit;
+            components = comps;
+        }
+        if components.is_empty() {
+            return Ok(());
+        }
+
+        for mut comp_atoms in components {
+            pl.ctx.check()?;
+            // Skip any atom already claimed by an earlier cyclic component (e.g., 3-var bridge).
+            comp_atoms.retain(|&ai| !used_item[atoms[ai].item]);
+            if comp_atoms.len() < 3 {
+                continue;
+            }
+
+            let mut comp_credit = PlanCredit::new(pl, MULTIWAY_PLAN_PHASE, |layout| {
+                let max_atoms = atoms.len();
+                let max_vars = max_atoms.saturating_mul(4);
+                layout.map::<VarId, usize>(max_vars)?;
+                layout.slots::<VarId>(max_vars)?;
+                layout.slots::<VarId>(max_atoms)?;
+                layout.map::<VarId, f64>(max_vars)?;
+                layout.slots::<usize>(max_atoms)?;
+                layout.slots::<leapfrog::MultiwayAtom>(max_atoms)?;
+                layout.slots::<u64>(max_atoms.saturating_mul(4))
+            })?;
+
+            // Core SPO variables appearing in at least 2 multi-var atoms of this component.
+            let mut var_deg: FxHashMap<VarId, usize> = FxHashMap::with_capacity_and_hasher(
+                comp_atoms.len().saturating_mul(3),
+                Default::default(),
+            );
+            for &ai in &comp_atoms {
+                for &v in &atoms[ai].spo_vars {
+                    *var_deg.entry(v).or_insert(0) += 1;
+                }
+            }
+            let core_vars: Vec<VarId> = {
+                let mut vs: Vec<VarId> = Vec::with_capacity(var_deg.len());
+                for (&v, &deg) in &var_deg {
+                    if deg >= 2 {
+                        vs.push(v);
+                    }
+                }
+                vs.sort_unstable();
+                vs
+            };
+            if core_vars.len() < 2 {
+                continue;
+            }
+
+            // Attach eligible unary atoms (1 SPO variable in `core_vars`, no foreign graph var)
+            // so class/type filters (e.g. LUBM q2/q9 `rdf:type`) prune inside leapfrog directly.
+            let mut comp_gvars: Vec<VarId> = Vec::with_capacity(comp_atoms.len());
+            for &ai in &comp_atoms {
+                if let Some(gv) = atoms[ai].graph_var {
+                    comp_gvars.push(gv);
+                }
+            }
+            comp_gvars.sort_unstable();
+            comp_gvars.dedup();
+            for (ai, a) in atoms.iter().enumerate() {
+                if ai & 0xFF == 0 {
+                    pl.ctx.check()?;
+                }
+                if a.spo_vars.len() == 1
+                    && !used_item[a.item]
+                    && core_vars.binary_search(&a.spo_vars[0]).is_ok()
+                    && a.graph_var.is_none_or(|gv| {
+                        comp_gvars.binary_search(&gv).is_ok()
+                            || core_vars.binary_search(&gv).is_ok()
+                    })
+                {
+                    components_credit.make_room(&mut comp_atoms, 1, MULTIWAY_PLAN_PHASE)?;
+                    comp_atoms.push(ai);
+                }
+            }
+            comp_atoms.sort_unstable_by_key(|&ai| atoms[ai].item);
+
+            // Domain estimate per variable across this component's atoms.
+            let mut dom: FxHashMap<VarId, f64> = FxHashMap::with_capacity_and_hasher(
+                comp_atoms.len().saturating_mul(4),
+                Default::default(),
+            );
+            for &ai in &comp_atoms {
+                let item_node = &items[atoms[ai].item][0];
+                for &v in &atoms[ai].spo_vars {
+                    let d = if atoms[ai].spo_vars.len() == 1 {
+                        item_node.est.min(item_node.d(v)).max(1.0)
+                    } else {
+                        item_node.d(v).max(1.0)
+                    };
+                    dom.entry(v)
+                        .and_modify(|cur| *cur = cur.min(d))
+                        .or_insert(d);
+                }
+                if let Some(gv) = atoms[ai].graph_var {
+                    let d = item_node.d(gv).max(1.0);
+                    dom.entry(gv)
+                        .and_modify(|cur| *cur = cur.min(d))
+                        .or_insert(d);
+                }
+            }
+
+            // Keep `_var_order_credit` declared BEFORE `var_order` so the returned exact-capacity
+            // vector stays charged until `node_credit` takes over ownership (or rejection drops it).
+            let _var_order_credit;
+            let var_order;
+            {
+                let (order, credit) = choose_var_order(&atoms, &comp_atoms, &core_vars, &dom, pl)?;
+                _var_order_credit = credit;
+                var_order = order;
+            }
+
+            // Admit every owned `GraphFilter::Set` copy BEFORE cloning into `build_atom`.
+            let graph_clone_bytes: usize = comp_atoms
+                .iter()
+                .map(|&ai| leapfrog::graph_filter_clone_bytes(atoms[ai].graph.as_ref()))
+                .sum();
+            comp_credit
+                .add_layout(MULTIWAY_PLAN_PHASE, |layout| layout.add(graph_clone_bytes))
+                .inspect_err(|_| {
+                    #[cfg(test)]
+                    if graph_clone_bytes > 0 {
+                        MULTIWAY_GRAPH_CLONE_REFUSALS.with(|n| n.set(n.get() + 1));
+                    }
+                })?;
+
+            let mut mw_atoms = Vec::with_capacity(comp_atoms.len());
+            let mut ok = true;
+            for &ai in &comp_atoms {
+                let a = &atoms[ai];
+                #[cfg(test)]
+                if leapfrog::graph_filter_clone_bytes(a.graph.as_ref()) > 0 {
+                    MULTIWAY_GRAPH_CLONES.with(|n| n.set(n.get() + 1));
+                }
+                match leapfrog::build_atom(
+                    a.slots,
+                    a.graph.as_ref().clone(),
+                    &var_order,
+                    a.src.clone(),
+                ) {
+                    Some(ma) => mw_atoms.push(ma),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+
+            let mut member_items: Vec<usize> = Vec::with_capacity(comp_atoms.len());
+            for &ai in &comp_atoms {
+                member_items.push(atoms[ai].item);
+            }
+            let agm = agm_bound(&atoms, &comp_atoms, &var_order, &dom, pl)?;
+            let Some((bin_cost, bin_est, bin_inter)) =
+                price_binary_subset(pl, items, &member_items, filters)?
+            else {
+                continue;
+            };
+
+            let wcoj_est = bin_est.min(agm).max(0.0);
+            let wcoj_cost = estimate_wcoj_cost(
+                &atoms,
+                &comp_atoms,
+                &mw_atoms,
+                &var_order,
+                &dom,
+                agm,
+                wcoj_est,
+                pl,
+            )?;
+
+            // If other items remain outside this cyclic component, require enough savings to
+            // cover an outer re-sort if needed so total plan cost never rises above binary DP.
+            let outer_margin = if member_items.len() < items.len() {
+                plan::sort_cost(wcoj_est)
+            } else {
+                0.0
+            };
+            let admitted = force_multiway_join()
+                || (bin_inter >= 64.0
+                    && bin_inter > 4.0 * wcoj_est.max(1.0)
+                    && wcoj_cost + outer_margin < bin_cost);
+            if !admitted {
+                continue;
+            }
+
+            // Compute exact description length without allocating, then admit the retained
+            // MultiwayJoin node payload (including moved capacities and `desc`) BEFORE building it.
+            let desc_cap = {
+                let names = pl.ctx.var_names.read();
+                let mut len = 32usize; // "<count> atoms ()"
+                for (i, &v) in var_order.iter().enumerate() {
+                    if i > 0 {
+                        len = len.saturating_add(2);
+                    }
+                    let s = &names[v as usize];
+                    len = len.saturating_add(if s.starts_with(' ') { 2 } else { 1 + s.len() });
+                }
+                len
+            };
+            let node_credit = PlanCredit::new(pl, MULTIWAY_PLAN_PHASE, |layout| {
+                layout.slots::<MultiwayJoinSpec>(1)?;
+                // 3 fresh clones (`spec.vars`, `node.vars`, `node.certain`) plus moved `node.sorted`.
+                layout.slots::<VarId>(
+                    var_order
+                        .len()
+                        .saturating_mul(3)
+                        .saturating_add(var_order.capacity()),
+                )?;
+                layout.slots::<leapfrog::MultiwayAtom>(mw_atoms.capacity())?;
+                for atom in &mw_atoms {
+                    layout.slots::<u64>(atom.prefix.capacity())?;
+                    if let plan::GraphFilter::Set(ids) = &atom.graph {
+                        layout.slots::<u64>(ids.capacity())?;
+                    }
+                }
+                layout.map::<VarId, f64>(var_order.len())?;
+                layout.add(desc_cap)
+            })?;
+            let desc = {
+                use std::fmt::Write;
+                let names = pl.ctx.var_names.read();
+                let mut s = String::with_capacity(desc_cap);
+                let _ = write!(s, "{} atoms (", mw_atoms.len());
+                for (i, &v) in var_order.iter().enumerate() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    let nm = &names[v as usize];
+                    if nm.starts_with(' ') {
+                        s.push_str("?_");
+                    } else {
+                        s.push('?');
+                        s.push_str(nm);
+                    }
+                }
+                s.push(')');
+                s
+            };
+            let mut dist = FxHashMap::with_capacity_and_hasher(var_order.len(), Default::default());
+            for &v in &var_order {
+                let d = dom
+                    .get(&v)
+                    .copied()
+                    .unwrap_or(1.0)
+                    .min(wcoj_est.max(1.0))
+                    .max(1.0);
+                dist.insert(v, d);
+            }
+            let spec = MultiwayJoinSpec {
+                vars: var_order.clone(),
+                atoms: mw_atoms,
+            };
+            let node = Node {
+                kind: plan::Kind::MultiwayJoin(Box::new(spec)),
+                children: Vec::new(),
+                vars: var_order.clone(),
+                certain: var_order.clone(),
+                sorted: var_order,
+                est: wcoj_est,
+                cost: wcoj_cost,
+                dist,
+                desc,
+            };
+            if let Some(prep) = node_credit.prep {
+                pl.retain_planning(prep);
+            }
+            pl.retain_plan_scratch(node_credit.plan)?;
+
+            pass_credit.make_room(&mut replacements, 1, MULTIWAY_PLAN_PHASE)?;
+            pass_credit.add_layout(MULTIWAY_PLAN_PHASE, |layout| {
+                layout.slots::<usize>(member_items.capacity())
+            })?;
+            for &mi in &member_items {
+                used_item[mi] = true;
+            }
+            replacements.push((member_items, node));
+        }
+    }
+
+    if replacements.is_empty() {
+        return Ok(());
+    }
+
+    // Update `items` in place with zero outer-vector or singleton-option reallocation:
+    // each anchor slot already owns a `Vec<Node>` of capacity >= 1.
+    for (members, mw) in replacements {
+        let anchor = members[0];
+        items[anchor].clear();
+        items[anchor].push(mw);
+        used_item[anchor] = false;
+    }
+    let mut idx = 0usize;
+    items.retain(|_| {
+        let keep = !used_item[idx];
+        idx += 1;
+        keep
+    });
+    Ok(())
+}
+
+/// Find biconnected components containing `>= 3` multi-variable atoms in the bipartite
+/// SPO variable-atom incidence graph using iterative Tarjan DFS.
+///
+/// Returns both the component vectors and a [`PlanCredit`] backing their surviving storage
+/// so the caller retains that credit until the components drop.
+fn find_cyclic_biconnected<'a>(
+    atoms: &[ScanAtomInfo<'_>],
+    multi_indices: &[usize],
+    pl: &Planner<'a>,
+) -> Result<(Vec<Vec<usize>>, PlanCredit<'a>)> {
+    let num_atoms = multi_indices.len();
+    let max_vars = num_atoms.saturating_mul(3);
+    let max_nodes = max_vars.saturating_add(num_atoms);
+    let max_edges = num_atoms.saturating_mul(3);
+
+    // Surviving credit returned to the caller alongside `result`.
+    let mut out_credit = PlanCredit::new(pl, MULTIWAY_PLAN_PHASE, |_| Ok(()))?;
+    let mut result: Vec<Vec<usize>> = Vec::new();
+
+    // Scoped DFS scratch so transient tables drop before returning `(result, out_credit)`.
+    {
+        let _dfs_credit = PlanCredit::new(pl, MULTIWAY_PLAN_PHASE, |layout| {
+            layout.map::<VarId, usize>(max_vars)?;
+            layout.slots::<Vec<usize>>(max_nodes)?;
+            layout.slots::<usize>(max_edges.saturating_mul(2))?;
+            layout.slots::<usize>(max_nodes.saturating_mul(3))?;
+            layout.slots::<(usize, usize)>(max_edges)?;
+            layout.slots::<(usize, usize)>(max_nodes)?;
+            layout.map::<usize, usize>(num_atoms)
+        })?;
+
+        let mut var_to_id: FxHashMap<VarId, usize> =
+            FxHashMap::with_capacity_and_hasher(max_vars, Default::default());
+        let mut num_vars = 0usize;
+        for (idx, &ai) in multi_indices.iter().enumerate() {
+            if idx & 0xFF == 0 {
+                pl.ctx.check()?;
+            }
+            for &v in &atoms[ai].spo_vars {
+                var_to_id.entry(v).or_insert_with(|| {
+                    let id = num_vars;
+                    num_vars += 1;
+                    id
+                });
+            }
+        }
+        let n = num_vars + num_atoms;
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (local_a, &ai) in multi_indices.iter().enumerate() {
+            if local_a & 0xFF == 0 {
+                pl.ctx.check()?;
+            }
+            let au = num_vars + local_a;
+            for &v in &atoms[ai].spo_vars {
+                let vu = var_to_id[&v];
+                adj[vu].push(au);
+                adj[au].push(vu);
+            }
+        }
+
+        let mut disc = vec![0usize; n];
+        let mut low = vec![0usize; n];
+        let mut parent = vec![usize::MAX; n];
+        let mut timer = 0usize;
+        let mut edge_stack: Vec<(usize, usize)> = Vec::with_capacity(max_edges);
+
+        // Iterative Tarjan DFS to avoid stack overflow on wide graphs.
+        struct Frame {
+            u: usize,
+            next: usize,
+        }
+        let mut stack: Vec<Frame> = Vec::with_capacity(n);
+        let mut steps = 0usize;
+
+        for root in 0..n {
+            if disc[root] != 0 {
+                continue;
+            }
+            pl.ctx.check()?;
+            timer += 1;
+            disc[root] = timer;
+            low[root] = timer;
+            stack.push(Frame { u: root, next: 0 });
+
+            while let Some(top) = stack.last_mut() {
+                steps = steps.wrapping_add(1);
+                if steps & 0xFF == 0 {
+                    pl.ctx.check()?;
+                }
+                let u = top.u;
+                if top.next < adj[u].len() {
+                    let v = adj[u][top.next];
+                    top.next += 1;
+                    if disc[v] == 0 {
+                        parent[v] = u;
+                        edge_stack.push((u, v));
+                        timer += 1;
+                        disc[v] = timer;
+                        low[v] = timer;
+                        stack.push(Frame { u: v, next: 0 });
+                    } else if v != parent[u] && disc[v] < disc[u] {
+                        edge_stack.push((u, v));
+                        low[u] = low[u].min(disc[v]);
+                    }
+                } else {
+                    stack.pop();
+                    let p = parent[u];
+                    if p != usize::MAX {
+                        low[p] = low[p].min(low[u]);
+                        if low[u] >= disc[p] {
+                            // Pop edges of this biconnected component up to `(p, u)`.
+                            let mut atom_edge_count: FxHashMap<usize, usize> = FxHashMap::default();
+                            while let Some((x, y)) = edge_stack.pop() {
+                                steps = steps.wrapping_add(1);
+                                if steps & 0xFF == 0 {
+                                    pl.ctx.check()?;
+                                }
+                                if x >= num_vars {
+                                    *atom_edge_count.entry(x - num_vars).or_insert(0) += 1;
+                                }
+                                if y >= num_vars {
+                                    *atom_edge_count.entry(y - num_vars).or_insert(0) += 1;
+                                }
+                                if (x == p && y == u) || (x == u && y == p) {
+                                    break;
+                                }
+                            }
+                            let comp_len =
+                                atom_edge_count.values().filter(|&&deg| deg >= 2).count();
+                            if comp_len >= 3 {
+                                out_credit.add_layout(MULTIWAY_PLAN_PHASE, |layout| {
+                                    layout.slots::<usize>(comp_len)
+                                })?;
+                                let mut comp: Vec<usize> = Vec::with_capacity(comp_len);
+                                for (local_a, deg) in atom_edge_count {
+                                    if deg >= 2 {
+                                        comp.push(multi_indices[local_a]);
+                                    }
+                                }
+                                comp.sort_unstable();
+                                out_credit.make_room(&mut result, 1, MULTIWAY_PLAN_PHASE)?;
+                                result.push(comp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    result.sort_unstable_by_key(|c| c[0]);
+    Ok((result, out_credit))
+}
+
+/// Choose a min-domain, cycle-closing variable elimination order for a cyclic component.
+/// Core variables come first, followed by dangling SPO variables and pure graph variables.
+///
+/// Returns an exact-capacity `Vec<VarId>` together with its backing [`PlanCredit`] so the
+/// caller retains credit for the returned vector until ownership transfers to the plan node.
+fn choose_var_order<'a>(
+    atoms: &[ScanAtomInfo<'_>],
+    comp_atoms: &[usize],
+    core_vars: &[VarId],
+    dom: &FxHashMap<VarId, f64>,
+    pl: &Planner<'a>,
+) -> Result<(Vec<VarId>, PlanCredit<'a>)> {
+    let ctx = pl.ctx;
+    let max_vars = comp_atoms.len().saturating_mul(4).max(core_vars.len());
+    // Declare `out_credit` before `exact_order` so `exact_order` drops before its credit.
+    let out_credit;
+    let exact_order;
+    {
+        let _order_credit = PlanCredit::new(pl, MULTIWAY_PLAN_PHASE, |layout| {
+            layout.slots::<VarId>(max_vars.saturating_mul(3))?;
+            layout.slots::<usize>(core_vars.len())?;
+            layout.slots::<bool>(core_vars.len())?;
+            layout.map::<VarId, ()>(max_vars)
+        })?;
+
+        let mut order: Vec<VarId> = Vec::with_capacity(max_vars);
+        let mut remaining: Vec<usize> = (0..core_vars.len()).collect();
+        let mut placed = vec![false; core_vars.len()];
+        let mut steps = 0usize;
+
+        // First core variable: smallest domain, tie-broken by highest degree then VarId.
+        if !remaining.is_empty() {
+            let mut best_pos = 0;
+            let mut best_key = (f64::INFINITY, 0usize, VarId::MAX);
+            for (pos, &ci) in remaining.iter().enumerate() {
+                let v = core_vars[ci];
+                let d = dom.get(&v).copied().unwrap_or(f64::INFINITY);
+                let mut deg = 0usize;
+                for &ai in comp_atoms {
+                    steps = steps.wrapping_add(1);
+                    if steps & 0xFF == 0 {
+                        ctx.check()?;
+                    }
+                    if atoms[ai].spo_vars.contains(&v) {
+                        deg += 1;
+                    }
+                }
+                let key = (d, usize::MAX - deg, v);
+                if key.0 < best_key.0
+                    || (key.0.to_bits() == best_key.0.to_bits()
+                        && (key.1, key.2) < (best_key.1, best_key.2))
+                {
+                    best_key = key;
+                    best_pos = pos;
+                }
+            }
+            let first_ci = remaining.remove(best_pos);
+            placed[first_ci] = true;
+            order.push(core_vars[first_ci]);
+        }
+
+        // Subsequent core variables: prefer closing atoms early, maximizing bound neighbors,
+        // and minimizing domain size. Uses `core_vars` binary search + `placed[ci]` for O(log V)
+        // membership and polls cancellation every 256 inner atom scans.
+        while !remaining.is_empty() {
+            ctx.check()?;
+            let mut best_pos = 0;
+            let mut best_score = (0usize, 0usize, f64::NEG_INFINITY, VarId::MAX);
+            for (pos, &ci) in remaining.iter().enumerate() {
+                let v = core_vars[ci];
+                let mut closes = 0usize;
+                let mut connected = 0usize;
+                for &ai in comp_atoms {
+                    steps = steps.wrapping_add(1);
+                    if steps & 0xFF == 0 {
+                        ctx.check()?;
+                    }
+                    let sv = &atoms[ai].spo_vars;
+                    if sv.len() < 2 || !sv.contains(&v) {
+                        continue;
+                    }
+                    let mut already = 0usize;
+                    let mut remaining_core = 0usize;
+                    for &x in sv {
+                        if let Ok(xi) = core_vars.binary_search(&x) {
+                            if placed[xi] {
+                                already += 1;
+                            } else if x != v {
+                                remaining_core += 1;
+                            }
+                        }
+                    }
+                    if already > 0 {
+                        connected += 1;
+                        if remaining_core == 0 {
+                            closes += 1;
+                        }
+                    }
+                }
+                let neg_dom = -dom.get(&v).copied().unwrap_or(f64::INFINITY);
+                let score = (closes, connected, neg_dom, v);
+                let better = (score.0, score.1) > (best_score.0, best_score.1)
+                    || ((score.0, score.1) == (best_score.0, best_score.1)
+                        && (score.2 > best_score.2
+                            || (score.2.to_bits() == best_score.2.to_bits()
+                                && score.3 < best_score.3)));
+                if pos == 0 || better {
+                    best_score = score;
+                    best_pos = pos;
+                }
+            }
+            let next_ci = remaining.remove(best_pos);
+            placed[next_ci] = true;
+            order.push(core_vars[next_ci]);
+        }
+
+        // Track already-ordered variables in O(1) to avoid O(V^2) membership scans.
+        let mut seen: FxHashMap<VarId, ()> =
+            FxHashMap::with_capacity_and_hasher(max_vars, Default::default());
+        for &v in &order {
+            seen.insert(v, ());
+        }
+
+        // Dangling SPO variables (appear in only 1 atom of the component).
+        let mut dangling: Vec<VarId> = Vec::with_capacity(comp_atoms.len().saturating_mul(3));
+        for &ai in comp_atoms {
+            steps = steps.wrapping_add(1);
+            if steps & 0xFF == 0 {
+                ctx.check()?;
+            }
+            for &v in &atoms[ai].spo_vars {
+                if seen.insert(v, ()).is_none() {
+                    dangling.push(v);
+                }
+            }
+        }
+        dangling.sort_unstable_by(|a, b| {
+            let da = dom.get(a).copied().unwrap_or(f64::INFINITY);
+            let db = dom.get(b).copied().unwrap_or(f64::INFINITY);
+            da.total_cmp(&db).then_with(|| a.cmp(b))
+        });
+        order.extend(dangling);
+
+        // Pure graph variables placed last so all 6 SPO permutations remain valid.
+        let mut gvars: Vec<VarId> = Vec::with_capacity(comp_atoms.len());
+        for &ai in comp_atoms {
+            steps = steps.wrapping_add(1);
+            if steps & 0xFF == 0 {
+                ctx.check()?;
+            }
+            if let Some(gv) = atoms[ai].graph_var
+                && seen.insert(gv, ()).is_none()
+            {
+                gvars.push(gv);
+            }
+        }
+        gvars.sort_unstable_by(|a, b| {
+            let da = dom.get(a).copied().unwrap_or(f64::INFINITY);
+            let db = dom.get(b).copied().unwrap_or(f64::INFINITY);
+            da.total_cmp(&db).then_with(|| a.cmp(b))
+        });
+        order.extend(gvars);
+
+        out_credit = PlanCredit::new(pl, MULTIWAY_PLAN_PHASE, |layout| {
+            layout.slots::<VarId>(order.len())
+        })?;
+        let mut exact = Vec::with_capacity(order.len());
+        exact.extend_from_slice(&order);
+        exact_order = exact;
+    }
+    Ok((exact_order, out_credit))
+}
+
+/// Tight AGM fractional edge cover upper bound on the output cardinality of `comp_atoms`.
+fn agm_bound(
+    atoms: &[ScanAtomInfo<'_>],
+    comp_atoms: &[usize],
+    vars: &[VarId],
+    dom: &FxHashMap<VarId, f64>,
+    pl: &Planner,
+) -> Result<f64> {
+    let m = comp_atoms.len();
+    let nv = vars.len();
+    if m == 0 || nv == 0 {
+        return Ok(0.0);
+    }
+    let _agm_credit = PlanCredit::new(pl, MULTIWAY_PLAN_PHASE, |layout| {
+        layout.slots::<f64>(m.saturating_mul(2).saturating_add(nv))?;
+        layout.slots::<Vec<usize>>(m)?;
+        layout.slots::<usize>(m.saturating_mul(4).saturating_add(nv))?;
+        layout.slots::<bool>(nv)
+    })?;
+    let mut log_sizes = Vec::with_capacity(m);
+    for &ai in comp_atoms {
+        let e = atoms[ai].est;
+        if e <= 0.0 {
+            return Ok(0.0);
+        }
+        log_sizes.push(e.max(1.0).ln());
+    }
+
+    // Per-atom variable index lists.
+    let mut atom_vars: Vec<Vec<usize>> = Vec::with_capacity(m);
+    let mut deg = vec![0usize; nv];
+    let mut steps = 0usize;
+    for &ai in comp_atoms {
+        let mut vs = Vec::with_capacity(4);
+        for (vi, &v) in vars.iter().enumerate() {
+            steps = steps.wrapping_add(1);
+            if steps & 0xFF == 0 {
+                pl.ctx.check()?;
+            }
+            if atoms[ai].spo_vars.contains(&v) || atoms[ai].graph_var == Some(v) {
+                vs.push(vi);
+                deg[vi] += 1;
+            }
+        }
+        atom_vars.push(vs);
+    }
+
+    // Bound 1: product of variable domains.
+    let mut best_log: f64 = vars
+        .iter()
+        .map(|v| dom.get(v).copied().unwrap_or(1.0).max(1.0).ln())
+        .sum();
+
+    // Bound 2: greedy integral edge cover.
+    {
+        let mut covered = vec![false; nv];
+        let mut rem = nv;
+        let mut integral_log = 0.0;
+        while rem > 0 {
+            let mut pick = None;
+            let mut best_ratio = f64::INFINITY;
+            for (ei, vs) in atom_vars.iter().enumerate() {
+                steps = steps.wrapping_add(1);
+                if steps & 0xFF == 0 {
+                    pl.ctx.check()?;
+                }
+                let gain = vs.iter().filter(|&&vi| !covered[vi]).count();
+                if gain > 0 {
+                    let ratio = log_sizes[ei] / gain as f64;
+                    if ratio < best_ratio {
+                        best_ratio = ratio;
+                        pick = Some(ei);
+                    }
+                }
+            }
+            let Some(ei) = pick else {
+                break;
+            };
+            integral_log += log_sizes[ei];
+            for &vi in &atom_vars[ei] {
+                if !covered[vi] {
+                    covered[vi] = true;
+                    rem -= 1;
+                }
+            }
+        }
+        if rem == 0 {
+            best_log = best_log.min(integral_log);
+        }
+    }
+
+    // Bound 3: uniform degree-based fractional cover (exact on triangles, cycles, cliques).
+    {
+        let mut w = vec![0.0f64; m];
+        let mut cov = vec![0.0f64; nv];
+        for (ei, vs) in atom_vars.iter().enumerate() {
+            let mut max_share = 0.0f64;
+            for &vi in vs {
+                if deg[vi] > 0 {
+                    max_share = max_share.max(1.0 / deg[vi] as f64);
+                }
+            }
+            w[ei] = max_share;
+            for &vi in vs {
+                cov[vi] += max_share;
+            }
+        }
+        let min_cov = cov.iter().copied().fold(f64::INFINITY, f64::min);
+        if min_cov > 0.0 && min_cov.is_finite() {
+            let scale = (1.0 / min_cov).max(1.0);
+            let frac_log: f64 = w
+                .iter()
+                .zip(&log_sizes)
+                .map(|(&wi, &li)| wi * scale * li)
+                .sum();
+            best_log = best_log.min(frac_log);
+        }
+    }
+
+    // Bound 4: iterative greedy fractional cover (handles skewed edge sizes in cycles).
+    {
+        let mut w = vec![0.0f64; m];
+        let mut cov = vec![0.0f64; nv];
+        const STEP: f64 = 0.25;
+        for _ in 0..64 {
+            let mut min_v = None;
+            let mut min_c = 1.0 - 1e-9;
+            for (vi, &c) in cov.iter().enumerate() {
+                if c < min_c {
+                    min_c = c;
+                    min_v = Some(vi);
+                }
+            }
+            let Some(target_v) = min_v else {
+                break;
+            };
+            let mut pick = None;
+            let mut best_ratio = f64::INFINITY;
+            for (ei, vs) in atom_vars.iter().enumerate() {
+                steps = steps.wrapping_add(1);
+                if steps & 0xFF == 0 {
+                    pl.ctx.check()?;
+                }
+                if !vs.contains(&target_v) {
+                    continue;
+                }
+                let gain: f64 = vs.iter().map(|&vi| (1.0 - cov[vi]).clamp(0.0, STEP)).sum();
+                if gain > 0.0 {
+                    let ratio = log_sizes[ei] / gain;
+                    if ratio < best_ratio {
+                        best_ratio = ratio;
+                        pick = Some(ei);
+                    }
+                }
+            }
+            let Some(ei) = pick else {
+                break;
+            };
+            w[ei] += STEP;
+            for &vi in &atom_vars[ei] {
+                cov[vi] += STEP;
+            }
+        }
+        let min_cov = cov.iter().copied().fold(f64::INFINITY, f64::min);
+        if min_cov > 0.0 && min_cov.is_finite() {
+            let scale = (1.0 / min_cov).max(1.0);
+            let frac_log: f64 = w
+                .iter()
+                .zip(&log_sizes)
+                .map(|(&wi, &li)| wi * scale * li)
+                .sum();
+            best_log = best_log.min(frac_log);
+        }
+    }
+
+    Ok(if best_log >= 700.0 {
+        f64::MAX / 4.0
+    } else {
+        best_log.exp()
+    })
+}
+
+/// Estimate the work cost of `MultiwayJoin` along variable order `vars`, in the planner's
+/// row-read cost units, bounded by the AGM worst-case guarantee.
+///
+/// Derives conditional fanouts directly from each `MultiwayAtom`'s at-most-four variable
+/// columns in `O(|comp_atoms| + |vars|)` time, polling cancellation every 256 iterations.
+#[allow(clippy::too_many_arguments)]
+fn estimate_wcoj_cost(
+    atoms: &[ScanAtomInfo],
+    comp_atoms: &[usize],
+    mw_atoms: &[super::join::leapfrog::MultiwayAtom],
+    vars: &[VarId],
+    dom: &FxHashMap<VarId, f64>,
+    agm: f64,
+    wcoj_est: f64,
+    pl: &Planner,
+) -> Result<f64> {
+    let nv = vars.len();
+    let _cost_credit = PlanCredit::new(pl, MULTIWAY_PLAN_PHASE, |layout| {
+        layout.slots::<f64>(nv.saturating_mul(2))?;
+        layout.slots::<usize>(nv)
+    })?;
+    let mut min_branch = vec![f64::INFINITY; nv];
+    let mut max_branch = vec![1.0f64; nv];
+    let mut k = vec![0usize; nv];
+
+    for (idx, (&ai, ma)) in comp_atoms.iter().zip(mw_atoms).enumerate() {
+        if idx & 0xFF == 0 {
+            pl.ctx.check()?;
+        }
+        let a = &atoms[ai];
+        // Collect distinct variable depths participating in this atom (at most 4 columns),
+        // sorted in elimination-order depth so each prefix product is computed in O(1).
+        let mut depths = [0u16; 4];
+        let mut n_depths = 0usize;
+        for col in ma.cols {
+            if let super::join::leapfrog::AtomCol::Var(depth) = col
+                && !depths[..n_depths].contains(&depth)
+            {
+                depths[n_depths] = depth;
+                n_depths += 1;
+            }
+        }
+        depths[..n_depths].sort_unstable();
+        let mut bound_denom = 1.0f64;
+        for &depth in &depths[..n_depths] {
+            let d = depth as usize;
+            let v = vars[d];
+            k[d] += 1;
+            let branch = if bound_denom <= 1.0 {
+                dom.get(&v).copied().unwrap_or(a.est).max(1.0)
+            } else {
+                (a.est / bound_denom).max(1.0)
+            };
+            min_branch[d] = min_branch[d].min(branch);
+            max_branch[d] = max_branch[d].max(branch);
+            bound_denom *= dom.get(&v).copied().unwrap_or(1.0).max(1.0);
+        }
+    }
+
+    let mut prefix_rows = 1.0f64;
+    let mut total_seeks = 0.0f64;
+    for d in 0..nv {
+        if d & 0xFF == 0 {
+            pl.ctx.check()?;
+        }
+        if k[d] == 0 || !min_branch[d].is_finite() {
+            continue;
+        }
+        let log_factor = 1.0 + (max_branch[d] / min_branch[d].max(1.0)).max(1.0).log2() * 0.25;
+        let level_seeks = prefix_rows * min_branch[d] * log_factor * (k[d] as f64).min(3.0);
+        total_seeks += level_seeks;
+        // Estimate prefixes surviving to the next level.
+        let next_prefix = (prefix_rows * min_branch[d]).min(agm.max(1.0));
+        prefix_rows = if d + 1 == nv { wcoj_est } else { next_prefix };
+    }
+    Ok((total_seeks * 0.25).min(agm * 2.0) + wcoj_est)
+}
+
+/// Price the best binary join tree over the subset `member_items` of `items`, returning
+/// `(bin_cost, bin_est, bin_intermediates)` without mutating `items` or `filters`.
+fn price_binary_subset(
+    pl: &Planner,
+    items: &[Vec<Node>],
+    member_items: &[usize],
+    filters: &[Expr],
+) -> Result<Option<(f64, f64, f64)>> {
+    let _sub_credit = PlanCredit::new(pl, MULTIWAY_PLAN_PHASE, |layout| {
+        layout.slots::<Vec<Node>>(member_items.len())?;
+        for &i in member_items {
+            layout.slots::<Node>(items[i].len())?;
+            for nd in &items[i] {
+                layout.node(nd)?;
+            }
+        }
+        layout.slots::<usize>(member_items.len().saturating_mul(2))
+    })?;
+    let mut sub: Vec<Vec<Node>> = Vec::with_capacity(member_items.len());
+    for &i in member_items {
+        sub.push(items[i].clone());
+    }
+    let g = Group::new(&sub, filters, pl)?;
+    let dp = Dp::prepare(&g, &sub, pl)?;
+    let greedy = Greedy::run(&g, &sub, filters, pl)?;
+    if let Some(mut dp) = dp {
+        let bound = greedy.cost();
+        if let Some(root) = dp.run(&sub, filters, bound, pl)? {
+            let r = dp.ents[root as usize];
+            // Sum estimated rows of every non-root intermediate join in the chosen tree.
+            let mut inter = 0.0f64;
+            let mut stack = Vec::with_capacity(member_items.len().saturating_mul(2));
+            if !r.mask.is_power_of_two() {
+                stack.push(r.a);
+                stack.push(r.b);
+            }
+            while let Some(id) = stack.pop() {
+                let e = dp.ents[id as usize];
+                if !e.mask.is_power_of_two() {
+                    inter += e.sum.est;
+                    stack.push(e.a);
+                    stack.push(e.b);
+                }
+            }
+            return Ok(Some((r.sum.cost, r.sum.est, inter)));
+        }
+    }
+    let Some(root_u) = (match greedy.alive.as_slice() {
+        [u] => Some(*u),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let root_sum = greedy.units[root_u].sum;
+    let mut inter = 0.0f64;
+    let mut stack = Vec::with_capacity(member_items.len().saturating_mul(2));
+    if let From::Join(la, lb, _) = greedy.units[root_u].from {
+        stack.push(la);
+        stack.push(lb);
+    }
+    while let Some(u) = stack.pop() {
+        if let From::Join(la, lb, _) = greedy.units[u].from {
+            inter += greedy.units[u].sum.est;
+            stack.push(la);
+            stack.push(lb);
+        }
+    }
+    Ok(Some((root_sum.cost, root_sum.est, inter)))
+}
+
+// ------------------------------------------------------------------------------
+// Star-collapsing pre-pass for large BGPs (> DP_BITMASK_MAX)
+// ------------------------------------------------------------------------------
+
+/// Collapse subject stars of `>= 3` degree-1 leaf `Kind::Scan` spokes into a single
+/// composite star node before DPccp when `items.len() > DP_BITMASK_MAX`.
+///
+/// A spoke qualifies when it is a plain triple-pattern scan with constant predicate,
+/// variable subject `hub`, and all other non-graph variables appearing exclusively in
+/// that spoke (degree 1 in the group), with no multi-item filter referencing its leaf
+/// variable. Collapsing stars dramatically shrinks star-heavy BGPs (e.g. Wikidata/WatDiv
+/// templates with 20–50 patterns) so DPccp can find the globally optimal join order over
+/// the collapsed hypernodes.
+fn collapse_stars(pl: &Planner, items: &mut Vec<Vec<Node>>, filters: &mut Vec<Expr>) -> Result<()> {
+    use super::join::leapfrog::{self, AtomSlot};
+    use crate::index::{O, P, S};
+
+    let n = items.len();
+    if n <= DP_BITMASK_MAX {
+        return Ok(());
+    }
+
+    let total_item_vars: usize = items.iter().map(|opts| opts[0].vars.len()).sum();
+    let total_filter_vars: usize = filters
+        .iter()
+        .filter(|f| !f.has_exists())
+        .map(var_count)
+        .sum();
+    let mut star_credit = PlanCredit::new(pl, STAR_COLLAPSE_PHASE, |layout| {
+        layout.map::<VarId, usize>(total_item_vars)?;
+        layout.map::<VarId, usize>(total_filter_vars)?;
+        layout.map::<VarId, Vec<usize>>(n)?;
+        layout.slots::<(VarId, Vec<usize>)>(n)?;
+        layout.slots::<bool>(n)?;
+        layout.slots::<(usize, Node)>(n)
+    })?;
+
+    // Count how many items mention each variable.
+    let mut var_item_count: FxHashMap<VarId, usize> =
+        FxHashMap::with_capacity_and_hasher(total_item_vars, Default::default());
+    for opts in items.iter() {
+        for &v in &opts[0].vars {
+            *var_item_count.entry(v).or_insert(0) += 1;
+        }
+    }
+    // Variables referenced by multi-variable filters cannot be hidden inside an isolated
+    // spoke if the other variable is outside the star.
+    let mut multi_filter_vars: FxHashMap<VarId, usize> =
+        FxHashMap::with_capacity_and_hasher(total_filter_vars, Default::default());
+    for f in filters.iter() {
+        if f.has_exists() {
+            continue;
+        }
+        let vs = f.var_set();
+        if vs.len() > 1 {
+            for v in vs {
+                *multi_filter_vars.entry(v).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // Group eligible star spokes by subject hub variable without cloning `GraphFilter`.
+    let mut by_hub: FxHashMap<VarId, Vec<usize>> =
+        FxHashMap::with_capacity_and_hasher(n, Default::default());
+    for (i, opts) in items.iter().enumerate() {
+        if i & 0xFF == 0 {
+            pl.ctx.check()?;
+        }
+        if !opts.iter().all(|nd| matches!(nd.kind, plan::Kind::Scan(_))) {
+            continue;
+        }
+        let plan::Kind::Scan(spec) = &opts[0].kind else {
+            continue;
+        };
+        if !spec.eqs.is_empty() {
+            continue;
+        }
+        let (slots, _) = leapfrog::extract_atom_slots(spec);
+        // Require variable subject, constant predicate, and either constant object or a
+        // degree-1 leaf object variable not referenced by multi-variable filters.
+        let Some(AtomSlot::Var(hub)) = slots[S] else {
+            continue;
+        };
+        if !matches!(slots[P], Some(AtomSlot::Const(_))) {
+            continue;
+        }
+        let leaf_ok = match slots[O] {
+            Some(AtomSlot::Const(_)) => true,
+            Some(AtomSlot::Var(ov)) => {
+                ov != hub
+                    && var_item_count.get(&ov).copied().unwrap_or(0) == 1
+                    && !multi_filter_vars.contains_key(&ov)
+            }
+            None => false,
+        };
+        if !leaf_ok {
+            continue;
+        }
+        let spokes = by_hub.entry(hub).or_default();
+        star_credit.make_room(spokes, 1, STAR_COLLAPSE_PHASE)?;
+        spokes.push(i);
+    }
+
+    let mut hubs: Vec<(VarId, Vec<usize>)> = Vec::with_capacity(by_hub.len());
+    for (hub, spokes) in by_hub {
+        if spokes.len() >= 3 {
+            hubs.push((hub, spokes));
+        }
+    }
+    // A single pure star (all items sharing one hub with nothing outside) is already
+    // ordered with full characteristic-set models by Greedy; collapsing pays off when
+    // multiple stars or star+chain combinations shrink the group for DP/DPccp.
+    if hubs.is_empty() || (hubs.len() == 1 && hubs[0].1.len() == n) {
+        return Ok(());
+    }
+    hubs.sort_unstable_by_key(|(v, spokes)| (spokes[0], *v));
+
+    let mut consumed = vec![false; n];
+    let mut collapsed: Vec<(usize, Node)> = Vec::with_capacity(hubs.len());
+
+    for (hub, mut spokes) in hubs {
+        pl.ctx.check()?;
+        // Sort spokes by estimated cardinality ascending (most selective first).
+        spokes.sort_unstable_by(|&a, &b| {
+            items[a][0]
+                .est
+                .total_cmp(&items[b][0].est)
+                .then_with(|| a.cmp(&b))
+        });
+
+        let mut acc: Option<Node> = None;
+        for &si in &spokes {
+            // Move the access path sorted on `hub` out of `items[si]` without cloning.
+            let pos = items[si]
+                .iter()
+                .position(|nd| nd.sorted.first() == Some(&hub))
+                .unwrap_or(0);
+            let chosen = std::mem::replace(&mut items[si][pos], Node::unit());
+            let leaf = pl.place_filters(chosen, filters)?;
+            acc = Some(match acc {
+                None => leaf,
+                Some(left) => {
+                    // Pick cheapest binary join between `left` and `leaf` (index join / merge / hash).
+                    let joined = cheapest_star_step(left, leaf, hub, pl)?;
+                    pl.place_filters(joined, filters)?
+                }
+            });
+            consumed[si] = true;
+        }
+        if let Some(star_node) = acc {
+            let anchor = *spokes.iter().min().unwrap();
+            collapsed.push((anchor, star_node));
+        }
+    }
+
+    if collapsed.is_empty() {
+        return Ok(());
+    }
+    // Update `items` in place with zero outer-vector or singleton-option reallocation.
+    for (anchor, star) in collapsed {
+        items[anchor].clear();
+        items[anchor].push(star);
+        consumed[anchor] = false;
+    }
+    let mut idx = 0usize;
+    items.retain(|_| {
+        let keep = !consumed[idx];
+        idx += 1;
+        keep
+    });
+    Ok(())
+}
+
+/// Join one spoke `leaf` onto a growing subject star `left` on `hub`, picking the
+/// cheapest valid physical join (`IndexJoin` / `Merge` / `Hash`).
+fn cheapest_star_step(left: Node, leaf: Node, hub: VarId, pl: &Planner) -> Result<Node> {
+    let ctx = pl.ctx;
+    let batched = plan::Costing::of(ctx);
+    let key_count = shared_vars(&left, &leaf).count();
+    let _step_credit = PlanCredit::new(pl, STAR_COLLAPSE_PHASE, |layout| {
+        layout.slots::<VarId>(key_count)?;
+        layout.slots::<Shared>(key_count)?;
+        layout.slots::<Cand>(key_count + 3)
+    })?;
+    let mut keys: Vec<VarId> = Vec::with_capacity(key_count);
+    keys.extend(shared_vars(&left, &leaf));
+    let mut best_how = How::Hash;
+    let mut best_cost = f64::INFINITY;
+
+    let est = plan::join_est_with(&left, &leaf, &keys, ctx).0;
+    let sa = Sum::of(&left);
+    let sb = Sum::of(&leaf);
+    let mut shared: Vec<Shared> = Vec::with_capacity(keys.len());
+    for (j, &v) in keys.iter().enumerate() {
+        shared.push(Shared {
+            v,
+            j: j as u32,
+            da: left.d(v),
+            db: leaf.d(v),
+            doma: plan::domain(ctx, &left, v),
+            domb: plan::domain(ctx, &leaf, v),
+            ca: left.certain.contains(&v),
+            cb: leaf.certain.contains(&v),
+        });
+    }
+    let pa = batched
+        .index_joins
+        .then(|| indexjoin::probe_side(&left, ctx))
+        .flatten();
+    let pb = batched
+        .index_joins
+        .then(|| indexjoin::probe_side(&leaf, ctx))
+        .flatten();
+    let mut cands = Vec::with_capacity(keys.len() + 3);
+    let mut keep = |_: f64, _: Option<VarId>| true;
+    joins(
+        &sa,
+        pa.as_ref(),
+        &sb,
+        pb.as_ref(),
+        &shared,
+        est,
+        batched,
+        &mut keep,
+        &mut cands,
+    );
+    for c in cands {
+        if c.cost < best_cost {
+            best_cost = c.cost;
+            best_how = c.how;
+        }
+    }
+    let _ = hub;
+    build_join(left, leaf, best_how, pl)
+}
+
+// ------------------------------------------------------------------------------
+// DPccp (Moerkotte & Neumann 2006) for large connected groups (17..=DP_MAX_ITEMS)
+// ------------------------------------------------------------------------------
+
+/// Per-filter descriptor kept by [`DpCcp`]: placeable variable indices, sampled
+/// selectivity, and optional expression-cache variable + item mask.
+type CcpFilter = (Vec<u32>, Option<f64>, Option<(VarId, u64)>);
+
+/// Connected-subgraph-complement-pair dynamic program over `u64` subset masks
+/// (`DP_BITMASK_MAX < n <= DP_MAX_ITEMS`), bounded by [`DPCCP_MAX_CSGS`] and
+/// [`DPCCP_MAX_PAIRS`].
+struct DpCcp<'a> {
+    n: usize,
+    /// Per-item join-variable bitmask and certain-variable bitmask.
+    jb: Vec<u128>,
+    cb: Vec<u128>,
+    /// Per-item adjacency bitmask (`u64`) of items sharing a join variable.
+    adj: Vec<u64>,
+    /// Per-variable item bitmask (`u64`) for filter coverage checks.
+    var_items: Vec<u64>,
+    /// First 64 placeable filter descriptors.
+    filters: Vec<CcpFilter>,
+    jvar: Vec<VarId>,
+    models: Models,
+    ents: Vec<CcpEnt>,
+    dval: Vec<f64>,
+    ddom: Vec<f64>,
+    /// Declared last so every table above drops before its reservation is released.
+    credit: PlanCredit<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct CcpEnt {
+    sum: Sum,
+    mask: u64,
+    jm: u128,
+    cm: u128,
+    fcov: u64,
+    /// Start index in `dval` / `ddom` for the boundary join variables of `mask`.
+    d: u32,
+    how: How,
+    a: u32,
+    b: u32,
+    probe: Option<ProbeSide>,
+}
+
+/// Iterate set bit positions of a `u64` mask.
+fn bits_of_u64(mut m: u64) -> impl Iterator<Item = usize> + Clone {
+    std::iter::from_fn(move || {
+        (m != 0).then(|| {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            i
+        })
+    })
+}
+
+impl<'a> DpCcp<'a> {
+    fn prepare(g: &Group, items: &[Vec<Node>], pl: &Planner<'a>) -> Result<Option<DpCcp<'a>>> {
+        let n = items.len();
+        if n <= DP_BITMASK_MAX || n > DP_MAX_ITEMS || g.jvars.len() > DP_MAX_JOIN_VARS {
+            return Ok(None);
+        }
+        let fcount = g.filters.len().min(64);
+        let credit = PlanCredit::new(pl, DPCCP_PREPARE_PHASE, |layout| {
+            layout.slots::<u128>(2 * n)?;
+            layout.slots::<u64>(n + g.vars.len())?;
+            layout.slots::<VarId>(g.jvars.len())?;
+            layout.slots::<CcpFilter>(fcount)?;
+            for fi in g.filters.iter().take(fcount) {
+                if fi.placeable {
+                    layout.slots::<u32>(fi.vars.len())?;
+                }
+            }
+            g.models.measure(layout)
+        })?;
+        let jvar: Vec<VarId> = g.jvars.iter().map(|&l| g.vars[l as usize]).collect();
+        let mut var_items = vec![0u64; g.vars.len()];
+        let mut jb = vec![0u128; n];
+        let mut cb = vec![0u128; n];
+        for (i, iv) in g.item_vars.iter().enumerate() {
+            for &l in iv {
+                var_items[l as usize] |= 1u64 << i;
+                let j = g.join[l as usize];
+                if j != u32::MAX {
+                    jb[i] |= 1u128 << j;
+                    if items[i][0].certain.contains(&g.vars[l as usize]) {
+                        cb[i] |= 1u128 << j;
+                    }
+                }
+            }
+        }
+        let mut adj = vec![0u64; n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if jb[i] & jb[j] != 0 {
+                    adj[i] |= 1u64 << j;
+                    adj[j] |= 1u64 << i;
+                }
+            }
+        }
+        let filters = g
+            .filters
+            .iter()
+            .take(fcount)
+            .map(|fi| {
+                let cached = fi
+                    .cached
+                    .map(|l| (g.vars[l as usize], var_items[l as usize]));
+                let vars = if fi.placeable {
+                    fi.vars.clone()
+                } else {
+                    Vec::new()
+                };
+                (vars, fi.sel, cached)
+            })
+            .collect();
+        Ok(Some(DpCcp {
+            n,
+            jb,
+            cb,
+            adj,
+            var_items,
+            filters,
+            jvar,
+            models: g.models.clone(),
+            ents: Vec::new(),
+            dval: Vec::new(),
+            ddom: Vec::new(),
+            credit,
+        }))
+    }
+
+    #[inline]
+    fn jm_of(&self, mask: u64) -> u128 {
+        let mut m = 0u128;
+        for i in bits_of_u64(mask) {
+            m |= self.jb[i];
+        }
+        m
+    }
+
+    #[inline]
+    fn bnd(&self, mask: u64, jm_mask: u128) -> u128 {
+        let full = (1u64 << self.n) - 1;
+        jm_mask & self.jm_of(full ^ mask)
+    }
+
+    fn fcov_of(&self, mask: u64) -> u64 {
+        let mut f = 0u64;
+        for (x, (vs, _, _)) in self.filters.iter().enumerate() {
+            if !vs.is_empty() && vs.iter().all(|&l| self.var_items[l as usize] & mask != 0) {
+                f |= 1u64 << x;
+            }
+        }
+        f
+    }
+
+    #[inline]
+    fn neighborhood(&self, s: u64, excl: u64) -> u64 {
+        let mut nb = 0u64;
+        for i in bits_of_u64(s) {
+            nb |= self.adj[i];
+        }
+        nb & !(s | excl)
+    }
+
+    /// Enumerate connected subgraphs and `(csg, cmp)` pairs within budget, keeping the
+    /// cheapest plan per `(subset, first_sort_var)`.
+    fn run(
+        &mut self,
+        items: &[Vec<Node>],
+        filters: &[Expr],
+        bound: Option<f64>,
+        pl: &Planner<'a>,
+    ) -> Result<Option<u32>> {
+        let ctx = pl.ctx;
+        let ub = bound.unwrap_or(f64::INFINITY);
+        let batched = plan::Costing::of(ctx);
+        let fvars = dp_filter_vars(filters, pl)?;
+        let fvars = &fvars.vars[..];
+
+        let leaves: usize = items.iter().map(Vec::len).sum();
+        let cached_cnt = self.filters.iter().filter(|f| f.2.is_some()).count();
+        let keys_bound = 1 + self.jvar.len() + leaves;
+
+        // Credit for `table` and `sc` (declared before them so they drop before credit).
+        let mut table_credit = PlanCredit::new(pl, DPCCP_SINGLETON_PHASE, |layout| {
+            Scratch::measure(layout, self.jvar.len(), cached_cnt, keys_bound)
+        })?;
+        let mut sc = if table_credit.is_budgeted() {
+            Scratch::with_capacity(self.jvar.len(), cached_cnt, keys_bound)
+        } else {
+            Scratch::default()
+        };
+        let mut table: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+
+        // Initialize singleton plans, admitting leaf filter copies and table growth.
+        for (i, opts) in items.iter().enumerate() {
+            ctx.check()?;
+            let m = 1u64 << i;
+            let jm = self.jb[i];
+            let cm = self.cb[i];
+            let bnd = self.bnd(m, jm);
+            let bnd_cnt = bnd.count_ones() as usize;
+            let fcov = self.fcov_of(m);
+            table_credit.add_layout(DPCCP_SINGLETON_PHASE, |l| l.slots::<u32>(opts.len()))?;
+            let mut ids = Vec::with_capacity(opts.len());
+            self.credit
+                .make_room(&mut self.ents, opts.len(), DPCCP_SINGLETON_PHASE)?;
+            let vals = opts.len().saturating_mul(bnd_cnt);
+            self.credit
+                .make_room(&mut self.dval, vals, DPCCP_SINGLETON_PHASE)?;
+            self.credit
+                .make_room(&mut self.ddom, vals, DPCCP_SINGLETON_PHASE)?;
+            for (k, o) in opts.iter().enumerate() {
+                let _copy;
+                let _kept;
+                let plan_filters;
+                let filtered;
+                let o = if fvars
+                    .iter()
+                    .take(64)
+                    .any(|fv| !fv.is_empty() && fv.iter().all(|v| o.vars.contains(v)))
+                {
+                    _copy = if self.credit.prep.is_some() {
+                        refused(
+                            pl.planning_stage(LEAF_PHASE)
+                                .and_then(|()| pl.planning_scratch(|layout| layout.node(o))),
+                        )?
+                    } else {
+                        None
+                    };
+                    plan_filters = pl.plan_scratch(|layout| layout.node(o))?;
+                    let placed =
+                        place_masked(pl, o.clone(), 0, filters, fvars, plan_filters.as_ref())?;
+                    _kept = leaf_kept(placed.2);
+                    filtered = placed.0;
+                    &filtered
+                } else {
+                    o
+                };
+                let d = self.dval.len() as u32;
+                let mut rest = bnd;
+                while rest != 0 {
+                    let j = rest.trailing_zeros();
+                    rest &= rest - 1;
+                    self.dval.push(o.d(self.jvar[j as usize]));
+                    self.ddom.push(plan::domain(ctx, o, self.jvar[j as usize]));
+                }
+                ids.push(self.ents.len() as u32);
+                self.ents.push(CcpEnt {
+                    sum: Sum::of(o),
+                    mask: m,
+                    jm,
+                    cm,
+                    fcov,
+                    d,
+                    how: How::Hash,
+                    a: i as u32,
+                    b: k as u32,
+                    probe: if batched.index_joins {
+                        indexjoin::probe_side(o, ctx)
+                    } else {
+                        None
+                    },
+                });
+            }
+            table_credit.make_map_room(&mut table, 1, DPCCP_SINGLETON_PHASE)?;
+            table.insert(m, ids);
+        }
+
+        // Pair buckets credit (declared before `pairs_by_size`).
+        let mut pairs_credit = PlanCredit::new(pl, DPCCP_PAIRS_SETUP_PHASE, |layout| {
+            layout.slots::<Vec<(u64, u64)>>(self.n + 1)
+        })?;
+        let mut pairs_by_size: Vec<Vec<(u64, u64)>> = vec![Vec::new(); self.n + 1];
+
+        // Enumerate connected subgraphs (`DPCCP_CSG_PHASE`) and complement pairs
+        // (`DPCCP_PAIRS_PHASE`) in a scoped block so `csgs` and its reservation drop
+        // BEFORE bottom-up DP evaluation begins.
+        {
+            let mut csgs_credit = PlanCredit::new(pl, DPCCP_CSG_SETUP_PHASE, |_| Ok(()))?;
+            let mut csgs: Vec<u64> = Vec::new();
+            let mut exceeded = false;
+            for i in (0..self.n).rev() {
+                ctx.check()?;
+                let s = 1u64 << i;
+                let bi = (1u64 << (i + 1)) - 1;
+                if csgs.len() >= DPCCP_MAX_CSGS {
+                    exceeded = true;
+                    break;
+                }
+                csgs_credit.make_room(&mut csgs, 1, DPCCP_CSG_PHASE)?;
+                csgs.push(s);
+                self.enumerate_csg_rec(s, bi, &mut csgs, &mut csgs_credit, &mut exceeded, pl)?;
+                if exceeded {
+                    break;
+                }
+            }
+            if exceeded {
+                return Ok(None);
+            }
+
+            let mut pair_count = 0u64;
+            for &s1 in &csgs {
+                ctx.check()?;
+                let min_v = s1.trailing_zeros() as usize;
+                let bi = (1u64 << (min_v + 1)) - 1;
+                let x = bi | s1;
+                let nb = self.neighborhood(s1, x);
+                let mut nbits = nb;
+                while nbits != 0 {
+                    let v = 63 - nbits.leading_zeros() as usize;
+                    let s2 = 1u64 << v;
+                    nbits &= !(1u64 << v);
+                    if pair_count >= DPCCP_MAX_PAIRS {
+                        return Ok(None);
+                    }
+                    let sz = (s1 | s2).count_ones() as usize;
+                    pairs_credit.make_room(&mut pairs_by_size[sz], 1, DPCCP_PAIRS_PHASE)?;
+                    pairs_by_size[sz].push((s1, s2));
+                    pair_count += 1;
+                    let bv = (1u64 << (v + 1)) - 1;
+                    self.enumerate_cmp_rec(
+                        s1,
+                        s2,
+                        x | (nb & bv),
+                        &mut pairs_by_size,
+                        &mut pairs_credit,
+                        &mut pair_count,
+                        pl,
+                    )?;
+                    if pair_count > DPCCP_MAX_PAIRS {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        // Bottom-up DP over pairs grouped by target subset size `2..=n`.
+        let mut cur_credit = PlanCredit::new(pl, DPCCP_CUR_SETUP_PHASE, |_| Ok(()))?;
+        let mut cur_map: FxHashMap<u64, Vec<Best>> = FxHashMap::default();
+        let mut eval_steps = 0usize;
+        for pairs in pairs_by_size.into_iter().take(self.n + 1).skip(2) {
+            ctx.check()?;
+            cur_map.clear();
+            for &(s1, s2) in &pairs {
+                eval_steps = eval_steps.wrapping_add(1);
+                if eval_steps & 0xFF == 0 {
+                    ctx.check()?;
+                }
+                let (Some(la), Some(lb)) = (table.get(&s1), table.get(&s2)) else {
+                    continue;
+                };
+                if la.is_empty() || lb.is_empty() {
+                    continue;
+                }
+                let u = s1 | s2;
+                if !cur_map.contains_key(&u) {
+                    cur_credit.make_map_room(&mut cur_map, 1, DPCCP_CUR_PHASE)?;
+                }
+                let cur = cur_map.entry(u).or_default();
+                self.eval_pair(
+                    s1,
+                    s2,
+                    u,
+                    la,
+                    lb,
+                    ub,
+                    batched,
+                    ctx,
+                    cur,
+                    &mut sc,
+                    &mut cur_credit,
+                    &mut eval_steps,
+                )?;
+            }
+            let pairs_bytes = (pairs.capacity() * std::mem::size_of::<(u64, u64)>()) as u64;
+            drop(pairs);
+            pairs_credit.release_by(pairs_bytes);
+
+            // Commit finalized entries for all unions of size `sz` in deterministic order.
+            let unions_credit = PlanCredit::new(pl, DPCCP_CUR_SETUP_PHASE, |layout| {
+                layout.slots::<u64>(cur_map.len())
+            })?;
+            let mut unions: Vec<u64> = Vec::with_capacity(cur_map.len());
+            unions.extend(cur_map.keys().copied());
+            unions.sort_unstable();
+            for (ui, u) in unions.iter().copied().enumerate() {
+                if ui & 0xFF == 0 {
+                    ctx.check()?;
+                }
+                let mut bests = cur_map.remove(&u).unwrap();
+                let bests_bytes = (bests.capacity() * std::mem::size_of::<Best>()) as u64;
+                if bests.is_empty() {
+                    drop(bests);
+                    cur_credit.release_by(bests_bytes);
+                    continue;
+                }
+                bests.sort_unstable_by_key(|b| b.sorted);
+                let jm = self.jm_of(u);
+                let cm = bits_of_u64(u).fold(0u128, |acc, i| acc | self.cb[i]);
+                let fcov = self.fcov_of(u);
+                let bnd = self.bnd(u, jm);
+                let vals = bests.len().saturating_mul(bnd.count_ones() as usize);
+                self.credit
+                    .make_room(&mut self.ents, bests.len(), DPCCP_STATE_PHASE)?;
+                self.credit
+                    .make_room(&mut self.dval, vals, DPCCP_STATE_PHASE)?;
+                self.credit
+                    .make_room(&mut self.ddom, vals, DPCCP_STATE_PHASE)?;
+                table_credit.add_layout(DPCCP_TABLE_PHASE, |l| l.slots::<u32>(bests.len()))?;
+                let mut ids = Vec::with_capacity(bests.len());
+                for b in &bests {
+                    let ea = self.ents[b.a as usize];
+                    let eb = self.ents[b.b as usize];
+                    let ba = self.bnd(ea.mask, ea.jm);
+                    let bb = self.bnd(eb.mask, eb.jm);
+                    let d = self.dval.len() as u32;
+                    let mut rest = bnd;
+                    while rest != 0 {
+                        let j = rest.trailing_zeros();
+                        rest &= rest - 1;
+                        let da =
+                            (ea.jm >> j & 1 == 1).then(|| self.dval[(ea.d + rank(ba, j)) as usize]);
+                        let db =
+                            (eb.jm >> j & 1 == 1).then(|| self.dval[(eb.d + rank(bb, j)) as usize]);
+                        let x = match (da, db) {
+                            (Some(x), Some(y)) => match b.model {
+                                Some((s, m)) if s == j => m.distinct(x, y),
+                                _ => x.min(y),
+                            },
+                            (Some(x), None) | (None, Some(x)) => x,
+                            (None, None) => unreachable!(),
+                        };
+                        let mut x = x.min(b.est).max(1.0);
+                        if b.filtered {
+                            x = x.min(b.rows.max(1.0));
+                        }
+                        self.dval.push(x);
+                        let doma =
+                            (ea.jm >> j & 1 == 1).then(|| self.ddom[(ea.d + rank(ba, j)) as usize]);
+                        let domb =
+                            (eb.jm >> j & 1 == 1).then(|| self.ddom[(eb.d + rank(bb, j)) as usize]);
+                        self.ddom.push(doma.unwrap_or(0.0).max(domb.unwrap_or(0.0)));
+                    }
+                    ids.push(self.ents.len() as u32);
+                    self.ents.push(CcpEnt {
+                        sum: Sum {
+                            chain: b.chain,
+                            ..Sum::new(b.cost, b.rows, b.sorted)
+                        },
+                        mask: u,
+                        jm,
+                        cm,
+                        fcov,
+                        d,
+                        how: b.how,
+                        a: b.a,
+                        b: b.b,
+                        probe: None,
+                    });
+                }
+                drop(bests);
+                cur_credit.release_by(bests_bytes);
+                table_credit.make_map_room(&mut table, 1, DPCCP_TABLE_PHASE)?;
+                table.insert(u, ids);
+            }
+            drop(unions);
+            drop(unions_credit);
+        }
+
+        let full = (1u64 << self.n) - 1;
+        let Some(root_ids) = table.get(&full) else {
+            return Ok(None);
+        };
+        let mut best: Option<u32> = None;
+        for &e in root_ids {
+            if best.is_none_or(|b| self.ents[e as usize].sum.cost < self.ents[b as usize].sum.cost)
+            {
+                best = Some(e);
+            }
+        }
+        Ok(best)
+    }
+
+    fn enumerate_csg_rec(
+        &self,
+        s: u64,
+        x: u64,
+        out: &mut Vec<u64>,
+        out_credit: &mut PlanCredit<'_>,
+        exceeded: &mut bool,
+        pl: &Planner<'_>,
+    ) -> Result<()> {
+        let nb = self.neighborhood(s, x);
+        if nb == 0 {
+            return Ok(());
+        }
+        // Iterate non-empty subsets of `nb`, admitting per-frame storage before allocation.
+        let mut frame_credit = PlanCredit::new(pl, DPCCP_CSG_SETUP_PHASE, |_| Ok(()))?;
+        let mut subsets = Vec::new();
+        let mut sub = nb;
+        let mut steps = 0usize;
+        while sub != 0 {
+            steps = steps.wrapping_add(1);
+            if steps & 0xFF == 0 {
+                pl.ctx.check()?;
+            }
+            if out.len() + subsets.len() >= DPCCP_MAX_CSGS {
+                *exceeded = true;
+                return Ok(());
+            }
+            frame_credit.make_room(&mut subsets, 1, DPCCP_CSG_SETUP_PHASE)?;
+            subsets.push(sub);
+            sub = (sub - 1) & nb;
+        }
+        out_credit.make_room(out, subsets.len(), DPCCP_CSG_PHASE)?;
+        for &sub in subsets.iter().rev() {
+            steps = steps.wrapping_add(1);
+            if steps & 0xFF == 0 {
+                pl.ctx.check()?;
+            }
+            out.push(s | sub);
+        }
+        let next_x = x | nb;
+        for &sub in subsets.iter().rev() {
+            pl.ctx.check()?;
+            self.enumerate_csg_rec(s | sub, next_x, out, out_credit, exceeded, pl)?;
+            if *exceeded {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enumerate_cmp_rec(
+        &self,
+        s1: u64,
+        s2: u64,
+        x: u64,
+        pairs_by_size: &mut [Vec<(u64, u64)>],
+        pairs_credit: &mut PlanCredit<'_>,
+        pair_count: &mut u64,
+        pl: &Planner<'_>,
+    ) -> Result<()> {
+        let nb = self.neighborhood(s2, x);
+        if nb == 0 {
+            return Ok(());
+        }
+        let mut frame_credit = PlanCredit::new(pl, DPCCP_PAIRS_SETUP_PHASE, |_| Ok(()))?;
+        let mut subsets = Vec::new();
+        let mut sub = nb;
+        let mut steps = 0usize;
+        while sub != 0 {
+            steps = steps.wrapping_add(1);
+            if steps & 0xFF == 0 {
+                pl.ctx.check()?;
+            }
+            if *pair_count + subsets.len() as u64 >= DPCCP_MAX_PAIRS {
+                *pair_count = DPCCP_MAX_PAIRS + 1;
+                return Ok(());
+            }
+            frame_credit.make_room(&mut subsets, 1, DPCCP_PAIRS_SETUP_PHASE)?;
+            subsets.push(sub);
+            sub = (sub - 1) & nb;
+        }
+        for &sub in subsets.iter().rev() {
+            steps = steps.wrapping_add(1);
+            if steps & 0xFF == 0 {
+                pl.ctx.check()?;
+            }
+            let next_s2 = s2 | sub;
+            let sz = (s1 | next_s2).count_ones() as usize;
+            pairs_credit.make_room(&mut pairs_by_size[sz], 1, DPCCP_PAIRS_PHASE)?;
+            pairs_by_size[sz].push((s1, next_s2));
+            *pair_count += 1;
+        }
+        let next_x = x | nb;
+        for &sub in subsets.iter().rev() {
+            pl.ctx.check()?;
+            self.enumerate_cmp_rec(
+                s1,
+                s2 | sub,
+                next_x,
+                pairs_by_size,
+                pairs_credit,
+                pair_count,
+                pl,
+            )?;
+            if *pair_count > DPCCP_MAX_PAIRS {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pair(
+        &self,
+        s1: u64,
+        s2: u64,
+        u: u64,
+        la: &[u32],
+        lb: &[u32],
+        ub: f64,
+        batched: plan::Costing,
+        ctx: &Ctx,
+        cur: &mut Vec<Best>,
+        sc: &mut Scratch,
+        cur_credit: &mut PlanCredit<'_>,
+        eval_steps: &mut usize,
+    ) -> Result<()> {
+        let ea0 = self.ents[la[0] as usize];
+        let eb0 = self.ents[lb[0] as usize];
+        let sh = ea0.jm & eb0.jm;
+        if sh == 0 {
+            return Ok(());
+        }
+        let model = if sh.count_ones() == 1 {
+            let j = sh.trailing_zeros();
+            self.models
+                .of(
+                    ctx,
+                    self.jvar[j as usize],
+                    j,
+                    bits_of_u64(s1),
+                    bits_of_u64(s2),
+                )
+                .map(|m| (j, m))
+        } else {
+            None
+        };
+        let (ba, bb) = (self.bnd(s1, ea0.jm), self.bnd(s2, eb0.jm));
+        sc.shared.clear();
+        sc.pos.clear();
+        let mut bits = sh;
+        while bits != 0 {
+            let j = bits.trailing_zeros();
+            bits &= bits - 1;
+            sc.shared.push(Shared {
+                v: self.jvar[j as usize],
+                j,
+                da: 0.0,
+                doma: 0.0,
+                domb: 0.0,
+                db: 0.0,
+                ca: ea0.cm >> j & 1 == 1,
+                cb: eb0.cm >> j & 1 == 1,
+            });
+            sc.pos.push((rank(ba, j), rank(bb, j)));
+        }
+        let newf = self.fcov_of(u) & !(ea0.fcov | eb0.fcov);
+        let nf = newf.count_ones();
+        let mut fbits = newf;
+        let sel = super::sample::combine(std::iter::from_fn(|| {
+            (fbits != 0).then(|| {
+                let f = fbits.trailing_zeros();
+                fbits &= fbits - 1;
+                self.filters[f as usize].1
+            })
+        }));
+        sc.cached.clear();
+        let mut fb = newf;
+        while fb != 0 {
+            let f = fb.trailing_zeros();
+            fb &= fb - 1;
+            if let Some((v, fmask)) = self.filters[f as usize].2
+                && fmask & u != 0
+            {
+                sc.cached.push(v);
+            }
+        }
+        let capped = ctx.opt.key_backoff
+            && sc.shared.len() > 1
+            && self.models.one_binds(bits_of_u64(s1), &sc.shared)
+            && self.models.one_binds(bits_of_u64(s2), &sc.shared);
+        let Scratch {
+            shared,
+            pos,
+            cached,
+            cands,
+            ..
+        } = sc;
+        for &ea_id in la {
+            let a = &self.ents[ea_id as usize];
+            for &eb_id in lb {
+                *eval_steps = eval_steps.wrapping_add(1);
+                if *eval_steps & 0xFF == 0 {
+                    ctx.check()?;
+                }
+                let b = &self.ents[eb_id as usize];
+                for (s, &(pa, pb)) in shared.iter_mut().zip(pos.iter()) {
+                    s.da = self.dval[(a.d + pa) as usize];
+                    s.db = self.dval[(b.d + pb) as usize];
+                    s.doma = self.ddom[(a.d + pa) as usize];
+                    s.domb = self.ddom[(b.d + pb) as usize];
+                }
+                let est = pair_est(
+                    &a.sum,
+                    &b.sum,
+                    shared,
+                    model.map(|(_, m)| m),
+                    ctx.opt.key_backoff,
+                    capped,
+                );
+                let probe_a = batched.index_joins && a.probe.is_some();
+                let probe_b = batched.index_joins && b.probe.is_some();
+                let mut floor = pair_floor(&a.sum, probe_a, &b.sum, probe_b, est);
+                if nf > 0 {
+                    floor += est;
+                }
+                if floor > ub {
+                    continue;
+                }
+                let unsorted = |key: Option<VarId>| cached.iter().any(|&v| key != Some(v));
+                let after = |cost: f64, key: Option<VarId>| {
+                    if nf > 0 {
+                        filtered(cost, est, sel, unsorted(key))
+                    } else {
+                        (cost, est)
+                    }
+                };
+                let mut keep = |lb_cost: f64, key: Option<VarId>| {
+                    let lb_cost = after(lb_cost, key).0;
+                    lb_cost <= ub
+                        && cur
+                            .iter()
+                            .find(|x| x.sorted == key)
+                            .is_none_or(|x| x.cost > lb_cost)
+                };
+                joins(
+                    &a.sum,
+                    a.probe.as_ref(),
+                    &b.sum,
+                    b.probe.as_ref(),
+                    shared,
+                    est,
+                    batched,
+                    &mut keep,
+                    cands,
+                );
+                for c in cands.iter() {
+                    let (cost, e) = after(c.cost, c.sorted);
+                    if cost > ub {
+                        continue;
+                    }
+                    let new = Best {
+                        cost,
+                        rows: e,
+                        sorted: c.sorted,
+                        est,
+                        filtered: nf > 0,
+                        how: c.how,
+                        a: ea_id,
+                        b: eb_id,
+                        model,
+                        chain: c.chain,
+                    };
+                    match cur.iter_mut().find(|x| x.sorted == c.sorted) {
+                        Some(x) if x.cost <= cost => {}
+                        Some(x) => *x = new,
+                        None => {
+                            cur_credit.make_room(cur, 1, DPCCP_CUR_PHASE)?;
+                            cur.push(new);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build(
+        &self,
+        root: u32,
+        items: &mut [Vec<Node>],
+        filters: &[Expr],
+        pl: &Planner,
+        plan_filters: Option<&Charge<'_>>,
+    ) -> Result<(Node, u64)> {
+        #[cfg(test)]
+        DPCCP_PLANS.with(|n| n.set(n.get() + 1));
+        let ctx = pl.ctx;
+        let fvars = dp_filter_vars(filters, pl)?;
+        let fvars = &fvars.vars[..];
+        let _build_credit = PlanCredit::new(pl, DPCCP_BUILD_PHASE, |layout| {
+            layout.slots::<u32>(2 * self.n - 1)?;
+            layout.map::<u32, (Node, u64)>(self.n)
+        })?;
+        let mut need = Vec::with_capacity(2 * self.n - 1);
+        need.push(root);
+        let mut i = 0;
+        while i < need.len() {
+            let e = self.ents[need[i] as usize];
+            if !e.mask.is_power_of_two() {
+                need.push(e.a);
+                need.push(e.b);
+            }
+            i += 1;
+        }
+        need.sort_unstable();
+        let mut built: FxHashMap<u32, (Node, u64)> =
+            FxHashMap::with_capacity_and_hasher(self.n, Default::default());
+        for &x in &need {
+            ctx.check()?;
+            let e = self.ents[x as usize];
+            let (n, f, kept) = if e.mask.is_power_of_two() {
+                let leaf = std::mem::replace(&mut items[e.a as usize][e.b as usize], Node::unit());
+                place_masked(pl, leaf, 0, filters, fvars, plan_filters)?
+            } else {
+                let (na, fa) = built.remove(&e.a).unwrap();
+                let (nb, fb) = built.remove(&e.b).unwrap();
+                place_masked(
+                    pl,
+                    build_join(na, nb, e.how, pl)?,
+                    fa | fb,
+                    filters,
+                    fvars,
+                    plan_filters,
+                )?
+            };
+            if let Some(kept) = kept {
+                pl.retain_planning(kept);
+            }
+            built.insert(x, (n, f));
+        }
+        Ok(built.remove(&root).unwrap())
+    }
+}
+
+#[cfg(test)]
+mod wcoj_tests {
+    use super::*;
+    use crate::sparql::join::leapfrog::{self, AtomSlot};
+    use crate::store::{Store, StoreOptions};
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    /// Regression for r3 P1 & P2: `choose_var_order` returns an exact-capacity `Vec<VarId>`
+    /// backed by a surviving `PlanCredit` (no 4x spare capacity leak), and `estimate_wcoj_cost`
+    /// runs in linear time over `mw_atoms` while honoring cancellation.
+    #[test]
+    fn choose_var_order_exact_capacity_and_wcoj_cost_cancellation() {
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+        let mut ctx = Ctx::new(snap.clone());
+        ctx.mem_limit = 1 << 20;
+        let pl = Planner::new(&ctx);
+
+        // Build a 12-atom ring with constant predicates (12 distinct vars, max_vars = 48).
+        let n = 12usize;
+        let mut atoms = Vec::with_capacity(n);
+        let mut comp_atoms = Vec::with_capacity(n);
+        let mut core_vars = Vec::with_capacity(n);
+        let mut dom: FxHashMap<VarId, f64> = FxHashMap::default();
+        for i in 0..n {
+            let v0 = i as VarId;
+            let v1 = ((i + 1) % n) as VarId;
+            atoms.push(ScanAtomInfo {
+                item: i,
+                slots: [
+                    Some(AtomSlot::Var(v0)),
+                    Some(AtomSlot::Const(100 + i as u64)),
+                    Some(AtomSlot::Var(v1)),
+                    None,
+                ],
+                graph: Cow::Owned(plan::GraphFilter::Default),
+                src: None,
+                spo_vars: vec![v0, v1],
+                graph_var: None,
+                est: 100.0,
+            });
+            comp_atoms.push(i);
+            core_vars.push(v0);
+            dom.insert(v0, 20.0);
+        }
+
+        assert_eq!(ctx.live_bytes(), 0);
+        let (order, order_credit) =
+            choose_var_order(&atoms, &comp_atoms, &core_vars, &dom, &pl).unwrap();
+        assert_eq!(order.len(), n);
+        assert_eq!(
+            order.capacity(),
+            order.len(),
+            "choose_var_order must return exact capacity without 4x scratch slack"
+        );
+        let expected_bytes = (n * std::mem::size_of::<VarId>()) as u64;
+        assert_eq!(
+            ctx.live_bytes(),
+            expected_bytes,
+            "returned PlanCredit must cover the surviving order while dropping scratch"
+        );
+
+        let mw_atoms: Vec<leapfrog::MultiwayAtom> = comp_atoms
+            .iter()
+            .map(|&ai| {
+                leapfrog::build_atom(atoms[ai].slots, plan::GraphFilter::Default, &order, None)
+                    .unwrap()
+            })
+            .collect();
+        for ma in &mw_atoms {
+            assert_eq!(ma.prefix.len(), 1);
+            assert_eq!(ma.prefix.capacity(), 1);
+        }
+
+        // Normal cost estimate succeeds and returns finite positive cost.
+        let cost = estimate_wcoj_cost(
+            &atoms,
+            &comp_atoms,
+            &mw_atoms,
+            &order,
+            &dom,
+            1000.0,
+            100.0,
+            &pl,
+        )
+        .unwrap();
+        assert!(cost.is_finite() && cost > 0.0);
+
+        // Cancelled context must fail inside `estimate_wcoj_cost`.
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let mut cancel_ctx = Ctx::new(snap);
+        cancel_ctx.cancel = cancel_flag;
+        let cancel_pl = Planner::new(&cancel_ctx);
+        let err = estimate_wcoj_cost(
+            &atoms,
+            &comp_atoms,
+            &mw_atoms,
+            &order,
+            &dom,
+            1000.0,
+            100.0,
+            &cancel_pl,
+        );
+        assert!(
+            matches!(err, Err(Error::Cancelled)),
+            "expected Cancelled from estimate_wcoj_cost, got {err:?}"
+        );
+
+        drop(order);
+        drop(order_credit);
+        assert_eq!(ctx.live_bytes(), 0);
+    }
 }

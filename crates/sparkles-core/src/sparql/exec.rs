@@ -884,6 +884,14 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
                     patterns.push(p.clone());
                 }
             }
+            Kind::MultiwayJoin(spec) => {
+                for atom in &spec.atoms {
+                    if let Some(p) = &atom.src {
+                        patterns.push(p.clone());
+                    }
+                }
+                join_vars.extend_from_slice(&spec.vars);
+            }
             // the variable a count join holds is the count's: the key is what its two
             // inputs share
             Kind::CountJoin { .. }
@@ -932,7 +940,8 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
         | Kind::Minus
         | Kind::HalfJoin { .. }
         | Kind::PatternCount(_)
-        | Kind::PatternScan(_) => of(ctx, n),
+        | Kind::PatternScan(_)
+        | Kind::MultiwayJoin(_) => of(ctx, n),
         _ => None,
     }
 }
@@ -1421,6 +1430,12 @@ fn run_node<'ctx>(
         Kind::Scan(spec) => {
             note = column_note(spec);
             let (table, credit) = scan(ctx, spec, &n.vars, &n.sorted)?.into_fast_parts()?;
+            output_fast = Some(credit);
+            table
+        }
+        Kind::MultiwayJoin(spec) => {
+            let (t, _) = multiway_join_limited(ctx, spec, &n.vars, &n.sorted, None)?;
+            let (table, credit) = t.into_fast_parts()?;
             output_fast = Some(credit);
             table
         }
@@ -2010,6 +2025,7 @@ fn run_node<'ctx>(
         n.kind,
         Kind::Scan(_)
             | Kind::RangeScan(..)
+            | Kind::MultiwayJoin(_)
             | Kind::Sort(_)
             | Kind::Join {
                 algo: JoinAlgo::Merge,
@@ -3170,6 +3186,11 @@ pub(super) fn leaf_rows<'ctx>(
                 .inspect_err(|_| fail(ctx, n, start, Vec::new()))?;
             finish(t, Vec::new(), !truncated)
         }
+        Kind::MultiwayJoin(spec) => {
+            let (t, truncated) = multiway_join_limited(ctx, spec, &n.vars, &n.sorted, Some(want))
+                .inspect_err(|_| fail(ctx, n, start, Vec::new()))?;
+            finish(t, Vec::new(), !truncated)
+        }
         Kind::GraphNames(names) => {
             let count = want.min(names.table.len());
             let mut out = Materialized::empty_fast(ctx, &n.vars, &[])?;
@@ -3245,6 +3266,44 @@ pub(super) fn whole_or_refused<'ctx>(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Execute a worst-case optimal multiway join with an optional row limit; returns `(table, truncated)`.
+pub(super) fn multiway_join_limited<'ctx>(
+    ctx: &'ctx Ctx,
+    spec: &super::join::leapfrog::MultiwayJoinSpec,
+    vars: &[VarId],
+    sorted: &[VarId],
+    limit: Option<usize>,
+) -> Result<(Materialized<'ctx>, bool)> {
+    let mut t = Materialized::empty_fast(ctx, vars, sorted)?;
+    let base_bytes =
+        super::join::leapfrog::LeapfrogJoin::estimated_state_bytes(&ctx.snap, spec, false);
+    let state_charge = ctx.charge(base_bytes)?;
+    let mut reader = super::join::leapfrog::LeapfrogJoin::new(&ctx.snap, spec, base_bytes);
+    let max_rows = limit.unwrap_or(usize::MAX);
+    let done = reader.run_into(
+        ctx,
+        max_rows,
+        &mut |bytes| state_charge.resize(bytes),
+        |bindings| {
+            let rows = t
+                .table
+                .len
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("multiway join output rows overflow"))?;
+            ctx.check_output_rows(rows)?;
+            t.reserve_rows(ctx, rows)?;
+            for (c, &v) in bindings.iter().enumerate() {
+                t.table.cols[c].push(Id(v));
+            }
+            t.table.len = rows;
+            Ok(())
+        },
+    )?;
+    drop(reader);
+    drop(state_charge);
+    Ok((t, !done))
 }
 
 /// Scan with an optional row limit; returns `(table, truncated)`.

@@ -353,6 +353,7 @@ fn plain(node: &Node, left: &mut usize) -> bool {
         | Kind::GraphNames(_)
         | Kind::Empty
         | Kind::PatternScan(_)
+        | Kind::MultiwayJoin(_)
         | Kind::Join { .. }
         | Kind::Union
         | Kind::Project(_)
@@ -431,6 +432,7 @@ fn first_cost(node: &Node, want: f64, left: &mut usize) -> f64 {
         Kind::Scan(_)
         | Kind::RangeScan(..)
         | Kind::PatternScan(_)
+        | Kind::MultiwayJoin(_)
         | Kind::Values(_)
         | Kind::GraphNames(_) => whole * share(want, node.est),
         Kind::Empty => 0.0,

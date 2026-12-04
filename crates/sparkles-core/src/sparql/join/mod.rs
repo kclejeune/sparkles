@@ -8,6 +8,7 @@
 
 pub(crate) mod gallop;
 pub(crate) mod hash;
+pub(crate) mod leapfrog;
 pub(crate) mod merge;
 pub(crate) mod zipper;
 

@@ -786,6 +786,16 @@ impl<'a> Layout<'a> {
                 self.vector(&spec.counts)
             }
             Kind::PatternScan(_) => self.slots::<super::patternplan::PatternScanSpec>(1),
+            Kind::MultiwayJoin(spec) => {
+                self.slots::<super::join::leapfrog::MultiwayJoinSpec>(1)?;
+                self.vector(&spec.vars)?;
+                self.vector(&spec.atoms)?;
+                for atom in &spec.atoms {
+                    self.vector(&atom.prefix)?;
+                    self.graph(&atom.graph)?;
+                }
+                Ok(())
+            }
         }
     }
 }
