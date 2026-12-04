@@ -769,7 +769,7 @@ administrators. This is the part of §2.5 that roadmap item 64 needs only for
 format refusals. Other open failures still stop the catalog.
 
 **`sparkles migrate`.** `crates/sparkles-core/src/migrate.rs` holds the step registry,
-`plan`, `migrate` and `recover`, and `crates/sparkles-server/src/migrate_cmd.rs` the
+`plan`, `migrate` and `recover`, and `crates/sparkles-server/src/cli/commands/migrate.rs` the
 command of §4.4 with `--data`, `--loc`, `--dataset`, `--check`, `--keep-old` and `--format
 json`. The swap is not the catalog's `swap.rs`, which needs a live catalog. The command
 works on a stopped data directory, so it takes the catalog lock and the database's own

@@ -2392,7 +2392,7 @@ impl Ontologies {
     fn apply_edit_in_txn(
         &self,
         mut txn: crate::store::WriteTxn<'_>,
-        input: ApplyEditRequest<'_>,
+        input: ApplyEditRequest<'_, '_>,
     ) -> Result<EditOutcome> {
         let ApplyEditRequest {
             head,
@@ -2670,7 +2670,7 @@ impl Ontologies {
     }
 }
 
-struct ApplyEditRequest<'a> {
+struct ApplyEditRequest<'a, 'e> {
     head: Arc<Snapshot>,
     opened: Opened,
     req: &'a OntologyRequest,
@@ -2678,7 +2678,7 @@ struct ApplyEditRequest<'a> {
     target_id: Id,
     entity: Option<&'a str>,
     opts: &'a QueryOptions,
-    extra: Extra<'a>,
+    extra: Extra<'e>,
 }
 
 /// What an edit does besides its axioms, for callers inside the handle.

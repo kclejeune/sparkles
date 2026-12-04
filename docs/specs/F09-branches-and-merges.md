@@ -1934,7 +1934,7 @@ leaves the existing value unchanged, as
 Tier 5, [ROADMAP](../ROADMAP.md)).
 
 * **`sparkles branch relink --server`.** The subcommand takes a required `--loc` and
-  refuses a server (`crates/sparkles-server/src/branch_cmd.rs`), although
+  refuses a server (`crates/sparkles-server/src/cli/commands/branch.rs`), although
   `POST /$/branches/{ds}/{name}/relink` exists. With `--server URL --dataset DS`, it
   sends that request with `Prefer: respond-async`, follows the `relink` task with the
   CLI's usual task progress, and prints the `RelinkResult` in the same text and JSON
