@@ -3,14 +3,16 @@
 //! inner pattern or one the outer rows do not always bind, so the condition is evaluated
 //! by substitution, as a one-off query evaluates it, for the rows it can have changed.
 //!
-//! The state holds each input row with its weight and the condition's last answer. A
-//! commit changes an answer only through the quads the condition's patterns read, so a
-//! pass outside their footprint keeps every answer. A pass inside it scopes the rows to
-//! evaluate again: each changed quad is matched against the condition's triple patterns,
-//! and a match binds the outer variables the pattern names, so only rows with those
-//! bindings, or without them, can have a new answer. A pattern that no triple pattern
-//! scopes, such as a property path, a property function, a `GRAPH` whose body reads no
-//! triple or that holds another `GRAPH`, or one of ARQ's special graphs, sends every row
+//! The state holds each input row with its weight and the condition's last answer, indexed
+//! by every distinct outer-variable projection its probes read (including partially unbound
+//! rows) so a scoped pass looks up candidate rows by projected key instead of scanning
+//! every stored row. A commit changes an answer only through the quads the condition's
+//! patterns read, so a pass outside their footprint keeps every answer. A pass inside it
+//! scopes the rows to evaluate again: each changed quad is matched against the condition's
+//! triple patterns, and a match binds the outer variables the pattern names, so only rows
+//! with those bindings, or without them, can have a new answer. A pattern that no triple
+//! pattern scopes, such as a property path, a property function, a `GRAPH` whose body reads
+//! no triple or that holds another `GRAPH`, or one of ARQ's special graphs, sends every row
 //! to the engine again. The rows the input changes are evaluated when they are new, and
 //! keep their answer otherwise.
 //!
@@ -20,18 +22,462 @@
 //! provenance setting every row's derivations are unknown, as they are for a `recompute`
 //! node.
 
+use super::super::budget::ScratchLease;
 use super::super::footprint::{Footprint, Resolved};
 use super::super::pass::Pass;
 use super::super::persist::{Reader, Writer};
 use super::super::prov::{self, AChanges, Ann, Provenance};
-use super::super::zset::{Changes, Row, consolidate, row_bytes};
+use super::super::zset::{Changes, Row};
 use super::Node;
+use hashbrown::{HashMap as HbMap, HashSet as HbSet, HashTable};
 use oxrdf::Term;
-use rustc_hash::FxHashMap;
+use rustc_hash::FxBuildHasher;
 use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
 use spargebra::term::{NamedNodePattern, TermPattern};
-use sparkles_core::error::Result;
+use sparkles_budget::sizes::{table_bytes_for, table_grown, vec_grown};
+use sparkles_core::error::{Error, Result};
 use sparkles_core::id::Id;
+use std::hash::{BuildHasher, Hash};
+
+type FxHbMap<K, V> = HbMap<K, V, FxBuildHasher>;
+type FxHbSet<T> = HbSet<T, FxBuildHasher>;
+
+#[inline]
+fn hash_row(row: &[Id]) -> u64 {
+    FxBuildHasher.hash_one(row)
+}
+
+/// Fixed-size key for a probe's projected outer columns (at most 4: graph, subject,
+/// predicate, object). Unused trailing slots (`arity..4`) are always [`Id::UNDEF`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ProjKey([Id; 4]);
+
+impl ProjKey {
+    #[inline]
+    fn masked(self, mask: u8) -> ProjKey {
+        ProjKey([
+            if (mask & 1) != 0 {
+                self.0[0]
+            } else {
+                Id::UNDEF
+            },
+            if (mask & 2) != 0 {
+                self.0[1]
+            } else {
+                Id::UNDEF
+            },
+            if (mask & 4) != 0 {
+                self.0[2]
+            } else {
+                Id::UNDEF
+            },
+            if (mask & 8) != 0 {
+                self.0[3]
+            } else {
+                Id::UNDEF
+            },
+        ])
+    }
+}
+
+/// Compact posting list for one projected key: stores a single live row id inline with no
+/// heap allocation and spills to a `Vec<u32>` only when 2 or more rows share the key.
+#[derive(Clone, Debug)]
+enum PostingList {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl PostingList {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            PostingList::One(id) => std::slice::from_ref(id),
+            PostingList::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+/// One live row stored in [`ExistsOp`].
+#[derive(Clone, Debug)]
+struct RowEntry {
+    row: Row,
+    weight: i64,
+    held: bool,
+}
+
+/// Projection-indexed posting table over live left rows for a distinct sorted set of
+/// 1..=4 outer column indices.
+///
+/// Each live row is indexed once under its exact projected tuple (with [`Id::UNDEF`] for
+/// unbound columns). Lookup expands a concrete quad binding across only the boundness
+/// masks currently present among live rows (`present_masks`), so partially unbound rows
+/// match every compatible binding while fully bound workloads perform a single hash probe.
+#[derive(Clone, Debug)]
+struct ProjectionIndex {
+    /// Sorted unique input column indices (`0..arity` are active).
+    cols: [usize; 4],
+    arity: u8,
+    /// Projected key -> live `RowId`s in `ExistsOp::entries`.
+    postings: FxHbMap<ProjKey, PostingList>,
+    /// High-water capacity of `postings` so tombstones never under-report table bytes.
+    postings_cap: usize,
+    /// Conservative upper bound on tombstones in `postings` for rehash pre-admission.
+    postings_tombstones: usize,
+    /// Parallel to `ExistsOp::entries`: each live `row_id`'s index in its posting list.
+    positions: Vec<u32>,
+    /// Live row count per 4-bit boundness mask (`0..(1 << arity)`).
+    mask_counts: [usize; 16],
+    /// Bitset of masks with a non-zero count in `mask_counts`.
+    present_masks: u16,
+    /// Sum of `Vec::capacity()` across all `PostingList::Many` entries in `postings`.
+    posting_cap_total: usize,
+}
+
+impl ProjectionIndex {
+    fn new(cols: [usize; 4], arity: u8) -> ProjectionIndex {
+        debug_assert!((1..=4).contains(&arity));
+        ProjectionIndex {
+            cols,
+            arity,
+            postings: FxHbMap::default(),
+            postings_cap: 0,
+            postings_tombstones: 0,
+            positions: Vec::new(),
+            mask_counts: [0; 16],
+            present_masks: 0,
+            posting_cap_total: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.postings = FxHbMap::default();
+        self.postings_cap = 0;
+        self.postings_tombstones = 0;
+        self.positions = Vec::new();
+        self.mask_counts = [0; 16];
+        self.present_masks = 0;
+        self.posting_cap_total = 0;
+    }
+
+    #[inline]
+    fn key_and_mask(&self, row: &[Id]) -> (ProjKey, u8) {
+        let mut vals = [Id::UNDEF; 4];
+        let mut mask = 0u8;
+        let n = self.arity as usize;
+        for j in 0..n {
+            let v = row[self.cols[j]];
+            vals[j] = v;
+            if !v.is_undef() {
+                mask |= 1u8 << j;
+            }
+        }
+        (ProjKey(vals), mask)
+    }
+
+    fn bytes(&self) -> u64 {
+        let table = table_bytes_for::<(ProjKey, PostingList)>(self.postings_cap) as u64;
+        let postings =
+            (self.posting_cap_total as u64).saturating_mul(std::mem::size_of::<u32>() as u64);
+        let positions =
+            (self.positions.capacity() as u64).saturating_mul(std::mem::size_of::<u32>() as u64);
+        table.saturating_add(postings).saturating_add(positions)
+    }
+
+    /// Extra transient/peak bytes needed before inserting `row` into this index.
+    fn extra_peak_for_insert(&self, row: &[Id]) -> u64 {
+        let mut extra = 0u64;
+        let pos_cap = self.positions.capacity();
+        let next_pos_cap = vec_grown(pos_cap, self.positions.len(), 1, std::mem::size_of::<u32>());
+        if next_pos_cap > pos_cap {
+            extra = extra.saturating_add(
+                (next_pos_cap as u64).saturating_mul(std::mem::size_of::<u32>() as u64),
+            );
+        }
+        let (key, _) = self.key_and_mask(row);
+        match self.postings.get(&key) {
+            None => {
+                let p_cap = self.postings.capacity();
+                let p_used = self.postings.len().saturating_add(self.postings_tombstones);
+                if p_used >= p_cap {
+                    let next_p_cap = table_grown(self.postings_cap.max(p_cap), p_used, 1);
+                    extra = extra.saturating_add(table_bytes_for::<(ProjKey, PostingList)>(
+                        next_p_cap,
+                    ) as u64);
+                }
+            }
+            Some(PostingList::One(_)) => {
+                let init_cap = vec_grown(0, 0, 2, std::mem::size_of::<u32>());
+                extra = extra.saturating_add(
+                    (init_cap as u64).saturating_mul(std::mem::size_of::<u32>() as u64),
+                );
+            }
+            Some(PostingList::Many(v)) => {
+                let v_cap = v.capacity();
+                let next_v_cap = vec_grown(v_cap, v.len(), 1, std::mem::size_of::<u32>());
+                if next_v_cap > v_cap {
+                    extra = extra.saturating_add(
+                        (next_v_cap as u64).saturating_mul(std::mem::size_of::<u32>() as u64),
+                    );
+                }
+            }
+        }
+        extra
+    }
+
+    fn insert(&mut self, row: &[Id], row_id: u32) {
+        debug_assert_eq!(self.positions.len(), row_id as usize);
+        let (key, mask) = self.key_and_mask(row);
+        let pos = if let Some(slot) = self.postings.get_mut(&key) {
+            match slot {
+                PostingList::One(first) => {
+                    let first = *first;
+                    let init_cap = vec_grown(0, 0, 2, std::mem::size_of::<u32>());
+                    let mut v = Vec::with_capacity(init_cap);
+                    v.push(first);
+                    v.push(row_id);
+                    self.posting_cap_total += v.capacity();
+                    *slot = PostingList::Many(v);
+                    1u32
+                }
+                PostingList::Many(v) => {
+                    let old_cap = v.capacity();
+                    let idx = v.len() as u32;
+                    v.push(row_id);
+                    self.posting_cap_total += v.capacity() - old_cap;
+                    idx
+                }
+            }
+        } else {
+            let old_cap = self.postings.capacity();
+            self.postings.insert(key, PostingList::One(row_id));
+            let new_cap = self.postings.capacity();
+            if new_cap != old_cap {
+                self.postings_tombstones = 0;
+            } else {
+                self.postings_tombstones = self.postings_tombstones.saturating_sub(1);
+            }
+            self.postings_cap = self.postings_cap.max(new_cap);
+            0u32
+        };
+        self.positions.push(pos);
+        self.mask_counts[mask as usize] += 1;
+        self.present_masks |= 1u16 << mask;
+    }
+
+    fn detach(&mut self, row: &[Id], row_id: u32) {
+        let (key, mask) = self.key_and_mask(row);
+        let pos = self.positions[row_id as usize] as usize;
+        let remove_key = {
+            let slot = self
+                .postings
+                .get_mut(&key)
+                .expect("indexed row missing from posting");
+            match slot {
+                PostingList::One(id) => {
+                    debug_assert_eq!(*id, row_id);
+                    debug_assert_eq!(pos, 0);
+                    true
+                }
+                PostingList::Many(v) => {
+                    debug_assert_eq!(v[pos], row_id);
+                    v.swap_remove(pos);
+                    if pos < v.len() {
+                        let swapped = v[pos];
+                        self.positions[swapped as usize] = pos as u32;
+                    }
+                    if v.len() == 1 {
+                        let only = v[0];
+                        debug_assert_eq!(self.positions[only as usize], 0);
+                        let old_cap = v.capacity();
+                        self.posting_cap_total -= old_cap;
+                        *slot = PostingList::One(only);
+                    }
+                    false
+                }
+            }
+        };
+        if remove_key {
+            self.postings.remove(&key);
+            self.postings_tombstones = self.postings_tombstones.saturating_add(1);
+        }
+        self.mask_counts[mask as usize] -= 1;
+        if self.mask_counts[mask as usize] == 0 {
+            self.present_masks &= !(1u16 << mask);
+        }
+    }
+
+    fn relocate(&mut self, moved_row: &[Id], new_id: u32, old_id: u32) {
+        let _ = self.positions.swap_remove(new_id as usize);
+        let moved_pos = self.positions[new_id as usize] as usize;
+        let (key, _) = self.key_and_mask(moved_row);
+        let slot = self
+            .postings
+            .get_mut(&key)
+            .expect("relocated row missing from posting");
+        match slot {
+            PostingList::One(id) => {
+                debug_assert_eq!(*id, old_id);
+                debug_assert_eq!(moved_pos, 0);
+                *id = new_id;
+            }
+            PostingList::Many(v) => {
+                debug_assert_eq!(v[moved_pos], old_id);
+                v[moved_pos] = new_id;
+            }
+        }
+    }
+
+    fn pop_position(&mut self) {
+        self.positions.pop();
+    }
+}
+
+/// A value paired with the [`ScratchLease`] covering its heap allocation.
+/// `value` is declared before `lease` so Rust always drops the allocation before
+/// releasing credit on normal exit, early `?`, or unwind.
+#[derive(Debug)]
+struct Guarded<T> {
+    value: T,
+    #[allow(dead_code)]
+    lease: ScratchLease,
+}
+
+impl<T> Guarded<T> {
+    fn new(value: T, lease: ScratchLease) -> Self {
+        Self { value, lease }
+    }
+}
+
+/// A `Vec<T>` guarded by a [`ScratchLease`]. `inner` drops before `lease`.
+struct TrackedVec<T> {
+    inner: Vec<T>,
+    lease: ScratchLease,
+}
+
+impl<T> TrackedVec<T> {
+    fn new(p: &Pass) -> Self {
+        Self {
+            inner: Vec::new(),
+            lease: p.scratch_lease(),
+        }
+    }
+
+    fn with_capacity(p: &Pass, cap: usize) -> Result<Self> {
+        let mut lease = p.scratch_lease();
+        let bytes = (cap as u64).saturating_mul(std::mem::size_of::<T>() as u64);
+        lease.try_set(bytes)?;
+        Ok(Self {
+            inner: Vec::with_capacity(cap),
+            lease,
+        })
+    }
+
+    fn push(&mut self, val: T) -> Result<()> {
+        let slot = std::mem::size_of::<T>();
+        let old_cap = self.inner.capacity();
+        let next_cap = vec_grown(old_cap, self.inner.len(), 1, slot);
+        if next_cap > old_cap {
+            let peak = (old_cap.saturating_add(next_cap) as u64).saturating_mul(slot as u64);
+            if peak > self.lease.bytes() {
+                self.lease.try_set(peak)?;
+            }
+        }
+        self.inner.push(val);
+        let settled = (self.inner.capacity() as u64).saturating_mul(slot as u64);
+        if settled < self.lease.bytes() {
+            self.lease.release(self.lease.bytes() - settled);
+        }
+        Ok(())
+    }
+
+    fn into_parts(self) -> (Vec<T>, ScratchLease) {
+        (self.inner, self.lease)
+    }
+}
+
+/// A `hashbrown::HashSet` guarded by a [`ScratchLease`]. `inner` drops before `lease`.
+struct TrackedSet<T> {
+    inner: FxHbSet<T>,
+    cap: usize,
+    lease: ScratchLease,
+}
+
+impl<T: Eq + Hash> TrackedSet<T> {
+    fn new(p: &Pass) -> Self {
+        Self {
+            inner: FxHbSet::default(),
+            cap: 0,
+            lease: p.scratch_lease(),
+        }
+    }
+
+    fn insert(&mut self, val: T) -> Result<bool> {
+        if self.inner.contains(&val) {
+            return Ok(false);
+        }
+        if self.inner.len() >= self.inner.capacity() {
+            let next_cap = table_grown(self.cap.max(self.inner.capacity()), self.inner.len(), 1);
+            let cur_bytes = table_bytes_for::<T>(self.cap) as u64;
+            let next_bytes = table_bytes_for::<T>(next_cap) as u64;
+            let peak = cur_bytes.saturating_add(next_bytes);
+            if peak > self.lease.bytes() {
+                self.lease.try_set(peak)?;
+            }
+        }
+        let inserted = self.inner.insert(val);
+        self.cap = self.cap.max(self.inner.capacity());
+        let settled = table_bytes_for::<T>(self.cap) as u64;
+        if settled < self.lease.bytes() {
+            self.lease.release(self.lease.bytes() - settled);
+        }
+        Ok(inserted)
+    }
+}
+
+/// A `hashbrown::HashMap` guarded by a [`ScratchLease`]. `inner` drops before `lease`.
+struct TrackedMap<K, V> {
+    inner: FxHbMap<K, V>,
+    cap: usize,
+    lease: ScratchLease,
+}
+
+impl<K: Eq + Hash, V> TrackedMap<K, V> {
+    fn new(p: &Pass) -> Self {
+        Self {
+            inner: FxHbMap::default(),
+            cap: 0,
+            lease: p.scratch_lease(),
+        }
+    }
+
+    fn insert(&mut self, key: K, val: V) -> Result<Option<V>> {
+        if !self.inner.contains_key(&key) && self.inner.len() >= self.inner.capacity() {
+            let next_cap = table_grown(self.cap.max(self.inner.capacity()), self.inner.len(), 1);
+            let cur_bytes = table_bytes_for::<(K, V)>(self.cap) as u64;
+            let next_bytes = table_bytes_for::<(K, V)>(next_cap) as u64;
+            let peak = cur_bytes.saturating_add(next_bytes);
+            if peak > self.lease.bytes() {
+                self.lease.try_set(peak)?;
+            }
+        }
+        let prev = self.inner.insert(key, val);
+        self.cap = self.cap.max(self.inner.capacity());
+        let settled = table_bytes_for::<(K, V)>(self.cap) as u64;
+        if settled < self.lease.bytes() {
+            self.lease.release(self.lease.bytes() - settled);
+        }
+        Ok(prev)
+    }
+}
+
+fn take_leases_since(p: &mut Pass, mark: usize) -> ScratchLease {
+    let mut total = 0u64;
+    for mut l in p.take_output_leases_since(mark) {
+        total = total.saturating_add(l.take_bytes());
+    }
+    ScratchLease::from_reserved(p.budget_handle(), total)
+}
 
 /// The graph a probe's quads are in.
 #[derive(Clone, Debug)]
@@ -65,6 +511,30 @@ struct Probe {
     o: Slot,
 }
 
+impl Probe {
+    /// Sorted unique input column indices referenced by this probe (`0..arity`).
+    fn cols(&self) -> ([usize; 4], u8) {
+        let mut cols = [0usize; 4];
+        let mut n = 0usize;
+        let mut push = |c: usize| {
+            if !cols[..n].contains(&c) {
+                cols[n] = c;
+                n += 1;
+            }
+        };
+        if let PGraph::Var(c) = self.g {
+            push(c);
+        }
+        for slot in [&self.s, &self.p, &self.o] {
+            if let Slot::Col(c) = *slot {
+                push(c);
+            }
+        }
+        cols[..n].sort_unstable();
+        (cols, n as u8)
+    }
+}
+
 /// A probe with its constants resolved to ids of a snapshot.
 #[derive(Clone, Copy, Debug)]
 enum RSlot {
@@ -87,6 +557,8 @@ struct RProbe {
     s: RSlot,
     p: RSlot,
     o: RSlot,
+    /// Index into `ExistsOp::projections`, or `None` when the probe binds 0 outer columns.
+    proj: Option<usize>,
 }
 
 /// The triple patterns of `patterns` as probes, and whether a part of them escapes the
@@ -345,6 +817,78 @@ pub fn exists_patterns<'a>(e: &'a Expression, out: &mut Vec<&'a GraphPattern>) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum AskTarget {
+    Existing(u32),
+    Inserted(usize),
+}
+
+/// Output buffer built in Phase 1 of [`ExistsOp::apply_core`] before mutating operator state.
+enum ApplyOutput {
+    Plain {
+        rows: Changes,
+        lease: ScratchLease,
+    },
+    Annotated {
+        rows: AChanges,
+        ann_bytes: u64,
+        lease: ScratchLease,
+        mode: Provenance,
+    },
+}
+
+impl ApplyOutput {
+    fn new(p: &Pass, prov: Option<Provenance>) -> Self {
+        match prov {
+            None => ApplyOutput::Plain {
+                rows: Changes::new(),
+                lease: p.scratch_lease(),
+            },
+            Some(mode) => ApplyOutput::Annotated {
+                rows: AChanges::new(),
+                ann_bytes: 0,
+                lease: p.scratch_lease(),
+                mode,
+            },
+        }
+    }
+
+    fn push(&mut self, p: &Pass, width: usize, row: Row, weight: i64) -> Result<()> {
+        match self {
+            ApplyOutput::Plain { rows, lease } => {
+                p.preadmit_changes_push(rows, width, lease)?;
+                rows.push((row, weight));
+            }
+            ApplyOutput::Annotated {
+                rows,
+                ann_bytes,
+                lease,
+                mode,
+            } => {
+                let ann = Ann::unknown(*mode, weight);
+                p.preadmit_achanges_push(rows, width, ann_bytes, ann.bytes(), lease)?;
+                rows.push((row, weight, ann));
+            }
+        }
+        Ok(())
+    }
+
+    fn for_each_case_a_row(&self, count: usize, mut f: impl FnMut(&[Id])) {
+        match self {
+            ApplyOutput::Plain { rows, .. } => {
+                for (r, _) in &rows[..count] {
+                    f(r);
+                }
+            }
+            ApplyOutput::Annotated { rows, .. } => {
+                for (r, _, _) in &rows[..count] {
+                    f(r);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExistsOp {
     pub inner: Node,
@@ -353,24 +897,65 @@ pub struct ExistsOp {
     /// the footprint of the condition's patterns
     pub footprint: Footprint,
     probes: Vec<Probe>,
+    /// For each probe in `probes`, its deduplicated projection index in `projections`
+    /// (`None` when `unscoped` or when the probe binds 0 outer columns).
+    probe_proj: Vec<Option<usize>>,
     unscoped: bool,
-    /// the input rows: weight and whether the condition held
-    rows: FxHashMap<Row, (i64, bool)>,
+    /// Dense table of live input rows (`weight != 0`) and whether the condition held.
+    entries: Vec<RowEntry>,
+    /// Lookup from row slice to dense `RowId` in `entries` (no duplicate `Row` allocation).
+    row_index: HashTable<u32>,
+    /// High-water capacity of `row_index` for exact table byte accounting.
+    row_index_cap: usize,
+    /// Conservative upper bound on tombstones in `row_index` for rehash pre-admission.
+    row_index_tombstones: usize,
+    /// Projection-indexed posting tables, one per distinct non-empty probe column tuple.
+    projections: Vec<ProjectionIndex>,
     resolved: Option<Resolved>,
     prov: Provenance,
+    /// Number of left rows inspected by the most recent `affected` call, for tests.
+    #[cfg(test)]
+    last_inspected: u64,
 }
 
 impl ExistsOp {
     pub fn new(inner: Node, expr: Expression, footprint: Footprint, probes: Probes) -> ExistsOp {
+        let mut projections: Vec<ProjectionIndex> = Vec::new();
+        let mut probe_proj: Vec<Option<usize>> = Vec::with_capacity(probes.probes.len());
+        if probes.unscoped {
+            probe_proj.resize(probes.probes.len(), None);
+        } else {
+            for pr in &probes.probes {
+                let (cols, arity) = pr.cols();
+                if arity == 0 {
+                    probe_proj.push(None);
+                } else if let Some(idx) = projections.iter().position(|p| {
+                    p.arity == arity && p.cols[..arity as usize] == cols[..arity as usize]
+                }) {
+                    probe_proj.push(Some(idx));
+                } else {
+                    let idx = projections.len();
+                    projections.push(ProjectionIndex::new(cols, arity));
+                    probe_proj.push(Some(idx));
+                }
+            }
+        }
         ExistsOp {
             inner,
             expr,
             footprint,
             probes: probes.probes,
+            probe_proj,
             unscoped: probes.unscoped,
-            rows: FxHashMap::default(),
+            entries: Vec::new(),
+            row_index: HashTable::new(),
+            row_index_cap: 0,
+            row_index_tombstones: 0,
+            projections,
             resolved: None,
             prov: Provenance::None,
+            #[cfg(test)]
+            last_inspected: 0,
         }
     }
 
@@ -383,21 +968,241 @@ impl ExistsOp {
         !self.unscoped
     }
 
-    /// The condition for each of `rows`.
-    fn answers(&self, p: &mut Pass, rows: &[Row]) -> Result<Vec<bool>> {
-        if rows.is_empty() {
-            return Ok(Vec::new());
+    #[cfg(test)]
+    pub(crate) fn last_inspected(&self) -> u64 {
+        self.last_inspected
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_rows(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_invariants(&self) {
+        assert_eq!(self.entries.len(), self.row_index.len());
+        assert!(self.row_index_cap >= self.row_index.capacity());
+        for (idx, entry) in self.entries.iter().enumerate() {
+            assert_ne!(entry.weight, 0, "zero-weight row stored at {idx}");
+            assert_eq!(
+                entry.row.len(),
+                self.inner.schema.len(),
+                "row width mismatch at {idx}"
+            );
+            assert_eq!(
+                self.find_row(&entry.row),
+                Some(idx as u32),
+                "row_index mismatch at {idx}"
+            );
         }
-        let refs: Vec<&[Id]> = rows.iter().map(|r| &r[..]).collect();
-        let v = p.eval(&self.inner.schema, &refs, &self.expr, true)?;
-        Ok(v.into_iter()
+        for (p_idx, proj) in self.projections.iter().enumerate() {
+            assert_eq!(
+                proj.positions.len(),
+                self.entries.len(),
+                "projection {p_idx} positions length mismatch"
+            );
+            assert!(proj.postings_cap >= proj.postings.capacity());
+            let mut total_ids = 0usize;
+            let mut total_cap = 0usize;
+            for list in proj.postings.values() {
+                match list {
+                    PostingList::One(_) => total_ids += 1,
+                    PostingList::Many(v) => {
+                        assert!(
+                            v.len() >= 2,
+                            "projection {p_idx} Many posting must hold >= 2 ids"
+                        );
+                        total_ids += v.len();
+                        total_cap += v.capacity();
+                    }
+                }
+            }
+            assert_eq!(
+                total_ids,
+                self.entries.len(),
+                "projection {p_idx} posting id count mismatch"
+            );
+            assert_eq!(
+                total_cap, proj.posting_cap_total,
+                "projection {p_idx} posting_cap_total drift"
+            );
+            let mut expected_masks = [0usize; 16];
+            for (id, entry) in self.entries.iter().enumerate() {
+                let (key, mask) = proj.key_and_mask(&entry.row);
+                expected_masks[mask as usize] += 1;
+                let pos = proj.positions[id] as usize;
+                let slice = proj
+                    .postings
+                    .get(&key)
+                    .expect("live row missing from projection")
+                    .as_slice();
+                assert_eq!(
+                    slice[pos], id as u32,
+                    "projection {p_idx} position mismatch for row {id}"
+                );
+            }
+            assert_eq!(
+                proj.mask_counts, expected_masks,
+                "projection {p_idx} mask_counts mismatch"
+            );
+            let mut expected_bits = 0u16;
+            for (m, &c) in expected_masks.iter().enumerate() {
+                if c > 0 {
+                    expected_bits |= 1u16 << m;
+                }
+            }
+            assert_eq!(
+                proj.present_masks, expected_bits,
+                "projection {p_idx} present_masks mismatch"
+            );
+        }
+    }
+
+    #[inline]
+    fn find_row(&self, row: &[Id]) -> Option<u32> {
+        let h = hash_row(row);
+        self.row_index
+            .find(h, |&id| self.entries[id as usize].row.as_ref() == row)
+            .copied()
+    }
+
+    fn clear_state(&mut self) {
+        self.entries = Vec::new();
+        self.row_index = HashTable::new();
+        self.row_index_cap = 0;
+        self.row_index_tombstones = 0;
+        for proj in &mut self.projections {
+            proj.clear();
+        }
+    }
+
+    fn bytes_for_insert(&self, row: &[Id]) -> u64 {
+        let mut peak = self.bytes();
+        let width_bytes = (self.inner.schema.len() as u64).saturating_mul(8);
+        peak = peak.saturating_add(width_bytes);
+
+        let entry_sz = std::mem::size_of::<RowEntry>();
+        let entries_cap = self.entries.capacity();
+        let next_entries_cap = vec_grown(entries_cap, self.entries.len(), 1, entry_sz);
+        if next_entries_cap > entries_cap {
+            peak = peak.saturating_add((next_entries_cap as u64).saturating_mul(entry_sz as u64));
+        }
+
+        let ri_cap = self.row_index.capacity();
+        let ri_used = self
+            .row_index
+            .len()
+            .saturating_add(self.row_index_tombstones);
+        if ri_used >= ri_cap {
+            let next_ri_cap = table_grown(self.row_index_cap.max(ri_cap), ri_used, 1);
+            peak = peak.saturating_add(table_bytes_for::<u32>(next_ri_cap) as u64);
+        }
+
+        for proj in &self.projections {
+            peak = peak.saturating_add(proj.extra_peak_for_insert(row));
+        }
+        peak
+    }
+
+    fn insert_row(&mut self, row: Row, weight: i64, held: bool) {
+        debug_assert_ne!(weight, 0);
+        debug_assert!(self.find_row(&row).is_none());
+        let row_id = self.entries.len() as u32;
+        let h = hash_row(&row);
+        for proj in &mut self.projections {
+            proj.insert(&row, row_id);
+        }
+        self.entries.push(RowEntry { row, weight, held });
+        let entries = &self.entries;
+        let old_cap = self.row_index.capacity();
+        self.row_index
+            .insert_unique(h, row_id, |&other| hash_row(&entries[other as usize].row));
+        let new_cap = self.row_index.capacity();
+        if new_cap != old_cap {
+            self.row_index_tombstones = 0;
+        } else {
+            self.row_index_tombstones = self.row_index_tombstones.saturating_sub(1);
+        }
+        self.row_index_cap = self.row_index_cap.max(new_cap);
+    }
+
+    fn remove_row(&mut self, row: &[Id]) {
+        let h = hash_row(row);
+        let entry = self
+            .row_index
+            .find_entry(h, |&id| self.entries[id as usize].row.as_ref() == row)
+            .expect("removing missing row from ExistsOp");
+        let row_id = *entry.get();
+        entry.remove();
+        self.row_index_tombstones = self.row_index_tombstones.saturating_add(1);
+
+        let last_id = (self.entries.len() - 1) as u32;
+        {
+            let removed_row = &self.entries[row_id as usize].row;
+            for proj in &mut self.projections {
+                proj.detach(removed_row, row_id);
+            }
+        }
+        self.entries.swap_remove(row_id as usize);
+        if row_id != last_id {
+            let moved_row = &self.entries[row_id as usize].row;
+            let moved_h = hash_row(moved_row);
+            let slot = self
+                .row_index
+                .find_mut(moved_h, |&id| id == last_id)
+                .expect("relocated row missing from ExistsOp::row_index");
+            *slot = row_id;
+            for proj in &mut self.projections {
+                proj.relocate(moved_row, row_id, last_id);
+            }
+        } else {
+            for proj in &mut self.projections {
+                proj.pop_position();
+            }
+        }
+    }
+
+    fn rollback_apply(
+        &mut self,
+        dl: &[(Row, i64)],
+        deleted_undo: &[(usize, bool)],
+        applied_inserts: &[(usize, bool)],
+        p: &mut Pass,
+        tracked: &mut u64,
+        base: u64,
+    ) {
+        for &(dl_idx, _) in applied_inserts.iter().rev() {
+            self.remove_row(&dl[dl_idx].0);
+        }
+        for &(dl_idx, old_held) in deleted_undo {
+            let (r, dw) = &dl[dl_idx];
+            self.insert_row(r.clone(), -*dw, old_held);
+        }
+        let target = self.bytes().max(base);
+        if target < *tracked {
+            let _ = p.sync_op_state(tracked, target);
+        }
+    }
+
+    /// Evaluate the condition on borrowed row slices, pre-admitting the returned flags.
+    fn eval_refs(&self, p: &mut Pass, refs: &[&[Id]]) -> Result<Guarded<Vec<bool>>> {
+        let mut lease = p.scratch_lease();
+        if refs.is_empty() {
+            return Ok(Guarded::new(Vec::new(), lease));
+        }
+        lease.try_set(refs.len() as u64)?;
+        let v = p.eval(&self.inner.schema, refs, &self.expr, true)?;
+        let out: Vec<bool> = v
+            .into_iter()
             .map(|b| b == Some(Id::from_bool(true)))
-            .collect())
+            .collect();
+        lease.try_set(out.capacity() as u64)?;
+        Ok(Guarded::new(out, lease))
     }
 
     /// The probes with their constants as ids of the pass's new snapshot. A probe whose
     /// constant the snapshot lacks matches nothing.
-    fn resolved_probes(&self, p: &Pass) -> Vec<RProbe> {
+    fn resolved_probes(&self, p: &Pass) -> Result<TrackedVec<RProbe>> {
         let slot = |s: &Slot| -> Option<RSlot> {
             Some(match s {
                 Slot::Any => RSlot::Any,
@@ -405,36 +1210,59 @@ impl ExistsOp {
                 Slot::Const(t) => RSlot::Const(p.constant(t)?),
             })
         };
-        self.probes
-            .iter()
-            .filter_map(|pr| {
-                let g = match &pr.g {
-                    PGraph::Default => RGraph::Default,
-                    PGraph::Named => RGraph::Named,
-                    PGraph::Var(c) => RGraph::Var(*c),
-                    PGraph::Graph(t) => RGraph::Graph(p.constant(t)?),
-                };
-                Some(RProbe {
-                    g,
-                    s: slot(&pr.s)?,
-                    p: slot(&pr.p)?,
-                    o: slot(&pr.o)?,
-                })
-            })
-            .collect()
+        let mut out = TrackedVec::with_capacity(p, self.probes.len())?;
+        for (pr, &proj) in self.probes.iter().zip(&self.probe_proj) {
+            let g = match &pr.g {
+                PGraph::Default => RGraph::Default,
+                PGraph::Named => RGraph::Named,
+                PGraph::Var(c) => RGraph::Var(*c),
+                PGraph::Graph(t) => match p.constant(t) {
+                    Some(id) => RGraph::Graph(id),
+                    None => continue,
+                },
+            };
+            let (Some(s), Some(pred), Some(o)) = (slot(&pr.s), slot(&pr.p), slot(&pr.o)) else {
+                continue;
+            };
+            out.push(RProbe {
+                g,
+                s,
+                p: pred,
+                o,
+                proj,
+            })?;
+        }
+        Ok(out)
     }
 
-    /// The input columns a quad matching `pr` binds, or `None` when it does not match.
-    fn bindings(pr: &RProbe, q: &[Id; 4], union: bool) -> Option<Vec<(usize, Id)>> {
-        let mut out: Vec<(usize, Id)> = Vec::new();
+    /// Match quad `q` against resolved probe `pr`. For a probe with `arity > 0`, returns
+    /// its projected key ordered by `cols[0..arity]`. For `arity == 0`, returns
+    /// `Some(ProjKey::EMPTY)` when `q` matches.
+    fn match_probe(
+        pr: &RProbe,
+        cols: &[usize; 4],
+        arity: u8,
+        q: &[Id; 4],
+        union: bool,
+    ) -> Option<ProjKey> {
+        let mut vals = [Id::UNDEF; 4];
+        let mut bound = 0u8;
+        let n = arity as usize;
         let mut bind = |c: usize, v: Id| -> bool {
-            match out.iter().find(|(x, _)| *x == c) {
-                Some((_, w)) => *w == v,
-                None => {
-                    out.push((c, v));
-                    true
+            let mut j = 0;
+            while j < n {
+                if cols[j] == c {
+                    let bit = 1u8 << j;
+                    if (bound & bit) != 0 {
+                        return vals[j] == v;
+                    }
+                    vals[j] = v;
+                    bound |= bit;
+                    return true;
                 }
+                j += 1;
             }
+            unreachable!("probe column missing from projection")
         };
         let ok = match pr.g {
             RGraph::Default => q[3] == Id::DEFAULT_GRAPH || (union && q[3] != Id::DEFAULT_GRAPH),
@@ -455,197 +1283,525 @@ impl ExistsOp {
                 return None;
             }
         }
-        Some(out)
+        Some(ProjKey(vals))
     }
 
-    /// The rows whose answer the pass can have changed: none when its changes miss the
-    /// condition's footprint, and otherwise those whose bindings a changed quad touches.
-    fn affected(&mut self, p: &mut Pass) -> Result<Vec<Row>> {
-        if p.full || (p.added.is_empty() && p.removed.is_empty()) {
-            return Ok(Vec::new());
+    /// The live row ids whose answer the pass can have changed: none when its changes miss
+    /// the condition's footprint, all live rows on an unscoped change, and otherwise the
+    /// deduplicated union of projection-indexed posting lists for every compatible binding
+    /// (including partially unbound rows).
+    fn affected(&mut self, p: &mut Pass) -> Result<Guarded<Vec<u32>>> {
+        #[cfg(test)]
+        {
+            self.last_inspected = 0;
+        }
+        if p.full || (p.added.is_empty() && p.removed.is_empty()) || self.entries.is_empty() {
+            return Ok(Guarded::new(Vec::new(), p.scratch_lease()));
         }
         if !self.resolved.as_ref().is_some_and(|r| r.current(&p.new)) {
             self.resolved = Some(self.footprint.resolve(&p.new));
         }
         let r = self.resolved.as_ref().expect("resolved above");
         if !r.touches(p.added.iter().chain(p.removed.iter())) {
-            return Ok(Vec::new());
+            return Ok(Guarded::new(Vec::new(), p.scratch_lease()));
         }
+
         let mut all = self.unscoped;
-        let mut sets: Vec<Vec<(usize, Id)>> = Vec::new();
+        let mut matched_postings: TrackedSet<(u32, ProjKey)> = TrackedSet::new(p);
         if !all {
-            let probes = self.resolved_probes(p);
+            let probes = self.resolved_probes(p)?;
             let union = p.new.union_default_graph;
             'quads: for q in p.added.iter().chain(p.removed.iter()) {
-                for pr in &probes {
-                    if let Some(b) = Self::bindings(pr, q, union) {
-                        if b.is_empty() {
-                            all = true;
-                            break 'quads;
+                p.tick()?;
+                for pr in &probes.inner {
+                    match pr.proj {
+                        None => {
+                            if Self::match_probe(pr, &[0; 4], 0, q, union).is_some() {
+                                all = true;
+                                break 'quads;
+                            }
                         }
-                        if !sets.contains(&b) {
-                            sets.push(b);
+                        Some(pidx) => {
+                            let proj = &self.projections[pidx];
+                            if proj.present_masks == 0 {
+                                continue;
+                            }
+                            if let Some(binding) =
+                                Self::match_probe(pr, &proj.cols, proj.arity, q, union)
+                            {
+                                let full_mask = (1u8 << proj.arity) - 1;
+                                if proj.present_masks == (1u16 << full_mask) {
+                                    if proj.postings.contains_key(&binding) {
+                                        matched_postings.insert((pidx as u32, binding))?;
+                                    }
+                                } else {
+                                    let mut masks = proj.present_masks;
+                                    while masks != 0 {
+                                        let mask = masks.trailing_zeros() as u8;
+                                        masks &= masks - 1;
+                                        let probe_key = binding.masked(mask);
+                                        if proj.postings.contains_key(&probe_key) {
+                                            matched_postings.insert((pidx as u32, probe_key))?;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+            drop(probes);
         }
-        let mut out = Vec::new();
-        for (row, (w, _)) in &self.rows {
-            p.tick()?;
-            if *w == 0 {
-                continue;
+
+        if all {
+            drop(matched_postings);
+            let mut out = TrackedVec::with_capacity(p, self.entries.len())?;
+            for (id, entry) in self.entries.iter().enumerate() {
+                p.tick()?;
+                #[cfg(test)]
+                {
+                    self.last_inspected += 1;
+                }
+                if entry.weight != 0 {
+                    out.push(id as u32)?;
+                }
             }
-            let hit = all
-                || sets
-                    .iter()
-                    .any(|s| s.iter().all(|(c, v)| row[*c] == *v || row[*c].is_undef()));
-            if hit {
-                out.push(row.clone());
+            let (rows, lease) = out.into_parts();
+            return Ok(Guarded::new(rows, lease));
+        }
+
+        if matched_postings.inner.is_empty() {
+            drop(matched_postings);
+            return Ok(Guarded::new(Vec::new(), p.scratch_lease()));
+        }
+
+        // Single posting list: live row ids inside one posting list are already unique.
+        if matched_postings.inner.len() == 1 {
+            let &(pidx, key) = matched_postings.inner.iter().next().expect("len == 1");
+            let slice = self.projections[pidx as usize]
+                .postings
+                .get(&key)
+                .expect("verified posting key")
+                .as_slice();
+            let mut out = TrackedVec::with_capacity(p, slice.len())?;
+            for &row_id in slice {
+                p.tick()?;
+                #[cfg(test)]
+                {
+                    self.last_inspected += 1;
+                }
+                out.push(row_id)?;
+            }
+            drop(matched_postings);
+            let (rows, lease) = out.into_parts();
+            return Ok(Guarded::new(rows, lease));
+        }
+
+        // Multiple posting lists: union and deduplicate candidate row ids before weight updates.
+        let mut seen_rows: TrackedSet<u32> = TrackedSet::new(p);
+        let mut out: TrackedVec<u32> = TrackedVec::new(p);
+        for &(pidx, key) in &matched_postings.inner {
+            let slice = self.projections[pidx as usize]
+                .postings
+                .get(&key)
+                .expect("verified posting key")
+                .as_slice();
+            for &row_id in slice {
+                p.tick()?;
+                #[cfg(test)]
+                {
+                    self.last_inspected += 1;
+                }
+                if seen_rows.insert(row_id)? {
+                    out.push(row_id)?;
+                }
             }
         }
-        Ok(out)
+        drop(seen_rows);
+        drop(matched_postings);
+        let (rows, lease) = out.into_parts();
+        Ok(Guarded::new(rows, lease))
     }
 
-    fn apply(&mut self, p: &mut Pass, dl: Changes, affected: Vec<Row>) -> Result<Changes> {
-        let mut out = Changes::new();
-        // the rows to ask the engine about: those a change touched, and new input rows
-        let mut ask: Vec<Row> = affected;
-        let mut seen: rustc_hash::FxHashSet<Row> = ask.iter().cloned().collect();
-        for (r, _) in &dl {
-            if !self.rows.contains_key(r) && seen.insert(r.clone()) {
-                ask.push(r.clone());
-            }
-        }
-        let answers = self.answers(p, &ask)?;
-        let mut held: FxHashMap<Row, bool> = ask.into_iter().zip(answers).collect();
-        // rows whose answer changed, with their weight unchanged so far
-        for (r, h) in &held {
-            if let Some((w, old)) = self.rows.get_mut(r)
-                && *old != *h
+    fn apply_core(
+        &mut self,
+        p: &mut Pass,
+        dl: Guarded<Changes>,
+        affected: Guarded<Vec<u32>>,
+        prov_out: Option<Provenance>,
+    ) -> Result<ApplyOutput> {
+        let width = self.inner.schema.len();
+
+        // Phase 1: read-only analysis, evaluation, and output construction. Any error or
+        // memory refusal here leaves `self` completely untouched.
+        let mut dl_by_id: TrackedMap<u32, usize> = TrackedMap::new(p);
+        for (dl_idx, (r, dw)) in dl.value.iter().enumerate() {
+            if *dw != 0
+                && let Some(id) = self.find_row(r)
             {
-                out.push((r.clone(), if *h { *w } else { -*w }));
-                *old = *h;
+                dl_by_id.insert(id, dl_idx)?;
             }
         }
-        // the input's own changes
-        let mut tracked = self.bytes();
-        for (i, (r, dw)) in dl.into_iter().enumerate() {
-            let (ow, oh) = self.rows.get(&r).copied().unwrap_or((0, false));
-            let nw = ow + dw;
-            let nh = held.remove(&r).unwrap_or(oh);
-            let before = if oh { ow } else { 0 };
-            let after = if nh { nw } else { 0 };
-            if after != before {
-                out.push((r.clone(), after - before));
+
+        let mut ask_targets: TrackedVec<AskTarget> = TrackedVec::new(p);
+        let mut ask_refs: TrackedVec<&[Id]> = TrackedVec::new(p);
+        for &row_id in &affected.value {
+            if let Some(&dl_idx) = dl_by_id.inner.get(&row_id)
+                && self.entries[row_id as usize].weight + dl.value[dl_idx].1 == 0
+            {
+                // Row is deleted in this pass; its new `EXISTS` answer does not affect output.
+                continue;
             }
-            if nw == 0 {
-                self.rows.remove(&r);
-            } else {
-                self.rows.insert(r, (nw, nh));
-            }
-            if i % 1024 == 1023 {
-                p.tick()?;
-                p.sync_op_state(&mut tracked, self.bytes())?;
+            ask_targets.push(AskTarget::Existing(row_id))?;
+            ask_refs.push(&self.entries[row_id as usize].row[..])?;
+        }
+        for (dl_idx, (r, dw)) in dl.value.iter().enumerate() {
+            if *dw != 0 && self.find_row(r).is_none() {
+                ask_targets.push(AskTarget::Inserted(dl_idx))?;
+                ask_refs.push(&r[..])?;
             }
         }
-        p.sync_op_state(&mut tracked, self.bytes())?;
-        Ok(consolidate(out))
+
+        let answers = self.eval_refs(p, &ask_refs.inner)?;
+        drop(ask_refs);
+        drop(affected);
+
+        let mut affected_in_dl: TrackedMap<u32, bool> = TrackedMap::new(p);
+        let mut insert_answers: TrackedVec<(usize, bool)> = TrackedVec::new(p);
+        let mut deleted_undo: TrackedVec<(usize, bool)> = TrackedVec::new(p);
+        let mut surviving_dl: TrackedVec<(usize, bool)> = TrackedVec::new(p);
+        let mut output = ApplyOutput::new(p, prov_out);
+        let mut case_a_count = 0usize;
+
+        for (target, &nh) in ask_targets.inner.iter().zip(&answers.value) {
+            match *target {
+                AskTarget::Existing(id) => {
+                    if dl_by_id.inner.contains_key(&id) {
+                        affected_in_dl.insert(id, nh)?;
+                    } else {
+                        let entry = &self.entries[id as usize];
+                        if entry.held != nh {
+                            let delta_w = if nh { entry.weight } else { -entry.weight };
+                            output.push(p, width, entry.row.clone(), delta_w)?;
+                            case_a_count += 1;
+                        }
+                    }
+                }
+                AskTarget::Inserted(dl_idx) => {
+                    insert_answers.push((dl_idx, nh))?;
+                }
+            }
+        }
+
+        drop(ask_targets);
+        drop(answers);
+        drop(dl_by_id);
+
+        let mut ins_pos = 0usize;
+        for (dl_idx, (r, dw)) in dl.value.iter().enumerate() {
+            if *dw == 0 {
+                continue;
+            }
+            match self.find_row(r) {
+                Some(id) => {
+                    let entry = &self.entries[id as usize];
+                    let ow = entry.weight;
+                    let oh = entry.held;
+                    let nw = ow + *dw;
+                    let nh = if nw == 0 {
+                        false
+                    } else {
+                        affected_in_dl.inner.get(&id).copied().unwrap_or(oh)
+                    };
+                    let before = if oh { ow } else { 0 };
+                    let after = if nh { nw } else { 0 };
+                    if after != before {
+                        output.push(p, width, r.clone(), after - before)?;
+                    }
+                    if nw == 0 {
+                        deleted_undo.push((dl_idx, oh))?;
+                    } else {
+                        surviving_dl.push((dl_idx, nh))?;
+                    }
+                }
+                None => {
+                    let (ins_dl_idx, nh) = insert_answers.inner[ins_pos];
+                    debug_assert_eq!(ins_dl_idx, dl_idx);
+                    ins_pos += 1;
+                    if nh {
+                        output.push(p, width, r.clone(), *dw)?;
+                    }
+                }
+            }
+        }
+        drop(affected_in_dl);
+
+        // Phase 2: mutate live state with exact pre-admission and full rollback on failure.
+        let base = self.bytes();
+        let mut tracked = base;
+
+        for &(dl_idx, _) in &deleted_undo.inner {
+            self.remove_row(&dl.value[dl_idx].0);
+        }
+
+        for (idx, &(dl_idx, nh)) in insert_answers.inner.iter().enumerate() {
+            if idx % 1024 == 1023
+                && let Err(e) = p.tick()
+            {
+                self.rollback_apply(
+                    &dl.value,
+                    &deleted_undo.inner,
+                    &insert_answers.inner[..idx],
+                    p,
+                    &mut tracked,
+                    base,
+                );
+                return Err(e);
+            }
+            if self.entries.len() >= u32::MAX as usize {
+                self.rollback_apply(
+                    &dl.value,
+                    &deleted_undo.inner,
+                    &insert_answers.inner[..idx],
+                    p,
+                    &mut tracked,
+                    base,
+                );
+                return Err(Error::BudgetExceeded(sparkles_core::error::Budget {
+                    kind: sparkles_core::error::BudgetKind::Memory,
+                    limit: u64::MAX,
+                    requested: u64::MAX,
+                }));
+            }
+            let (r, dw) = &dl.value[dl_idx];
+            let peak = self.bytes_for_insert(r);
+            if peak > tracked
+                && let Err(e) = p.sync_op_state(&mut tracked, peak)
+            {
+                self.rollback_apply(
+                    &dl.value,
+                    &deleted_undo.inner,
+                    &insert_answers.inner[..idx],
+                    p,
+                    &mut tracked,
+                    base,
+                );
+                return Err(e);
+            }
+            self.insert_row(r.clone(), *dw, nh);
+            let settled = self.bytes().max(base);
+            if settled < tracked {
+                let _ = p.sync_op_state(&mut tracked, settled);
+            }
+        }
+
+        // In-place updates on surviving pre-existing rows (infallible, zero allocation).
+        for &(dl_idx, nh) in &surviving_dl.inner {
+            let (r, dw) = &dl.value[dl_idx];
+            let id = self.find_row(r).expect("surviving dl row missing");
+            let entry = &mut self.entries[id as usize];
+            entry.weight += *dw;
+            entry.held = nh;
+        }
+        output.for_each_case_a_row(case_a_count, |r| {
+            let id = self.find_row(r).expect("surviving affected row missing");
+            self.entries[id as usize].held = !self.entries[id as usize].held;
+        });
+
+        if self.entries.is_empty() {
+            self.clear_state();
+        }
+        p.sync_op_state(&mut tracked, self.bytes().max(base))?;
+
+        drop(deleted_undo);
+        drop(insert_answers);
+        drop(surviving_dl);
+        drop(dl);
+        Ok(output)
+    }
+
+    fn extract_plain_changes(
+        &self,
+        p: &Pass,
+        width: usize,
+        c: AChanges,
+    ) -> Result<Guarded<Changes>> {
+        let mut plain = Changes::new();
+        let mut lease = p.scratch_lease();
+        for (r, w, _) in c {
+            if w != 0 {
+                p.preadmit_changes_push(&plain, width, &mut lease)?;
+                plain.push((r, w));
+            }
+        }
+        Ok(Guarded::new(plain, lease))
     }
 
     pub fn init(&mut self, p: &mut Pass) -> Result<Changes> {
-        self.rows.clear();
+        self.clear_state();
         let mark = p.output_lease_mark();
         let raw = self.inner.init(p)?;
-        let leases = p.take_output_leases_since(mark);
-        let c = consolidate(raw);
-        let out = self.apply(p, c, Vec::new())?;
-        drop(leases);
-        Ok(out)
+        let mut dl_lease = take_leases_since(p, mark);
+        let dl = crate::circuit::consolidate_budgeted(
+            raw,
+            self.inner.schema.len(),
+            p.budget_handle(),
+            &mut dl_lease,
+        )?;
+        let dl = Guarded::new(dl, dl_lease);
+        let empty = Guarded::new(Vec::new(), p.scratch_lease());
+        let out = self.apply_core(p, dl, empty, None)?;
+        match out {
+            ApplyOutput::Plain { rows, lease } => {
+                p.push_output_lease(lease);
+                Ok(rows)
+            }
+            ApplyOutput::Annotated { .. } => unreachable!(),
+        }
     }
 
     pub fn delta(&mut self, p: &mut Pass) -> Result<Changes> {
         let mark = p.output_lease_mark();
         let raw = self.inner.delta(p)?;
-        let leases = p.take_output_leases_since(mark);
-        let dl = consolidate(raw);
+        let mut dl_lease = take_leases_since(p, mark);
+        let dl = crate::circuit::consolidate_budgeted(
+            raw,
+            self.inner.schema.len(),
+            p.budget_handle(),
+            &mut dl_lease,
+        )?;
+        let dl = Guarded::new(dl, dl_lease);
         let affected = self.affected(p)?;
-        if dl.is_empty() && affected.is_empty() {
-            drop(leases);
-            return Ok(dl);
+        if dl.value.is_empty() && affected.value.is_empty() {
+            return Ok(Changes::new());
         }
-        let out = self.apply(p, dl, affected)?;
-        drop(leases);
-        Ok(out)
+        let out = self.apply_core(p, dl, affected, None)?;
+        match out {
+            ApplyOutput::Plain { rows, lease } => {
+                p.push_output_lease(lease);
+                Ok(rows)
+            }
+            ApplyOutput::Annotated { .. } => unreachable!(),
+        }
     }
 
     /// [`init`](Self::init) with annotations. The engine does not report why the
     /// condition holds, so every derivation's atoms are unknown.
     pub fn init_a(&mut self, p: &mut Pass) -> Result<AChanges> {
         let mode = p.prov;
-        self.rows.clear();
-        let c = prov::consolidate(self.inner.init_a(p)?);
-        let plain: Changes = c
-            .into_iter()
-            .filter(|(_, w, _)| *w != 0)
-            .map(|(r, w, _)| (r, w))
-            .collect();
-        Ok(self
-            .apply(p, plain, Vec::new())?
-            .into_iter()
-            .map(|(r, w)| (r, w, Ann::unknown(mode, w)))
-            .collect())
+        let width = self.inner.schema.len();
+        self.clear_state();
+        let mark = p.output_lease_mark();
+        let raw = self.inner.init_a(p)?;
+        let raw_lease = take_leases_since(p, mark);
+        let c = prov::consolidate(raw);
+        let plain = self.extract_plain_changes(p, width, c)?;
+        drop(raw_lease);
+        let empty = Guarded::new(Vec::new(), p.scratch_lease());
+        let out = self.apply_core(p, plain, empty, Some(mode))?;
+        match out {
+            ApplyOutput::Annotated { rows, lease, .. } => {
+                p.push_output_lease(lease);
+                Ok(rows)
+            }
+            ApplyOutput::Plain { .. } => unreachable!(),
+        }
     }
 
     pub fn delta_a(&mut self, p: &mut Pass) -> Result<AChanges> {
         let mode = p.prov;
-        let c = prov::consolidate(self.inner.delta_a(p)?);
-        let dl: Changes = c
-            .into_iter()
-            .filter(|(_, w, _)| *w != 0)
-            .map(|(r, w, _)| (r, w))
-            .collect();
+        let width = self.inner.schema.len();
+        let mark = p.output_lease_mark();
+        let raw = self.inner.delta_a(p)?;
+        let raw_lease = take_leases_since(p, mark);
+        let c = prov::consolidate(raw);
+        let dl = self.extract_plain_changes(p, width, c)?;
+        drop(raw_lease);
         let affected = self.affected(p)?;
-        if dl.is_empty() && affected.is_empty() {
+        if dl.value.is_empty() && affected.value.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self
-            .apply(p, dl, affected)?
-            .into_iter()
-            .map(|(r, w)| (r, w, Ann::unknown(mode, w)))
-            .collect())
+        let out = self.apply_core(p, dl, affected, Some(mode))?;
+        match out {
+            ApplyOutput::Annotated { rows, lease, .. } => {
+                p.push_output_lease(lease);
+                Ok(rows)
+            }
+            ApplyOutput::Plain { .. } => unreachable!(),
+        }
     }
 
     pub fn bytes(&self) -> u64 {
-        self.rows.len() as u64 * (row_bytes(self.inner.schema.len()) + 16)
+        let width_bytes = (self.inner.schema.len() as u64).saturating_mul(8);
+        let entries_buf =
+            (self.entries.capacity() as u64).saturating_mul(std::mem::size_of::<RowEntry>() as u64);
+        let row_payloads = (self.entries.len() as u64).saturating_mul(width_bytes);
+        let row_index = table_bytes_for::<u32>(self.row_index_cap) as u64;
+        let proj_bytes: u64 = self
+            .projections
+            .iter()
+            .fold(0u64, |acc, proj| acc.saturating_add(proj.bytes()));
+        entries_buf
+            .saturating_add(row_payloads)
+            .saturating_add(row_index)
+            .saturating_add(proj_bytes)
     }
 
     pub fn clear(&mut self) {
-        self.rows = FxHashMap::default();
+        self.clear_state();
         self.resolved = None;
     }
 
     pub fn save(&self, w: &mut Writer) -> Result<()> {
-        w.u64(self.rows.len() as u64);
-        for (r, (n, h)) in &self.rows {
-            w.row(r)?;
-            w.i64(*n);
-            w.u64(u64::from(*h));
+        w.u64(self.entries.len() as u64);
+        for e in &self.entries {
+            w.row(&e.row)?;
+            w.i64(e.weight);
+            w.u64(u64::from(e.held));
         }
         Ok(())
     }
 
     pub fn load(&mut self, r: &mut Reader) -> Result<()> {
-        self.rows = FxHashMap::default();
-        let per = row_bytes(self.inner.schema.len()) + 16;
+        self.clear_state();
+        let width = self.inner.schema.len();
+        let mut charged = 0u64;
         for _ in 0..r.u64()? {
             let row = r.row()?;
+            if row.len() != width {
+                return Err(Error::Corrupt(
+                    "an EXISTS operator state holds a row of another width".into(),
+                ));
+            }
             let n = r.i64()?;
             let h = r.u64()? != 0;
-            r.charge_state(per)?;
-            self.rows.insert(row, (n, h));
+            if n == 0 {
+                continue;
+            }
+            if self.find_row(&row).is_some() {
+                return Err(Error::Corrupt(
+                    "an EXISTS operator state holds a duplicate row".into(),
+                ));
+            }
+            if self.entries.len() >= u32::MAX as usize {
+                return Err(Error::BudgetExceeded(sparkles_core::error::Budget {
+                    kind: sparkles_core::error::BudgetKind::Memory,
+                    limit: u64::MAX,
+                    requested: u64::MAX,
+                }));
+            }
+            let peak = self.bytes_for_insert(&row);
+            if peak > charged {
+                r.charge_state(peak - charged)?;
+                charged = peak;
+            }
+            self.insert_row(row, n, h);
         }
         self.resolved = None;
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "exists_tests.rs"]
+mod tests;
