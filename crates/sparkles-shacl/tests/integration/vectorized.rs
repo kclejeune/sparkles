@@ -1,0 +1,796 @@
+//! Equivalence, regression, budget/deadline, and micro-benchmark tests for SHACL
+//! set-oriented vectorized execution, batched `sh:sparql` / ASK components, and
+//! bounded cross-focus `conforms` memoization.
+
+use oxrdf::{NamedNode, Term};
+use sparkles_core::io::{RdfFormat, Source};
+use sparkles_core::sparql::QueryOptions;
+use sparkles_core::store::{Store, StoreOptions};
+use sparkles_shacl::{
+    Shapes, TooManyResults, ValidateOptions, ValidationReport, ValidationResult, validate,
+    validate_controlled, validate_node,
+};
+use std::fmt::Write;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+type NormalizedResult = (
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    String,
+    Vec<String>,
+);
+
+fn normalize(report: &ValidationReport) -> (bool, Vec<NormalizedResult>) {
+    let mut rows: Vec<NormalizedResult> = report
+        .results
+        .iter()
+        .map(|r: &ValidationResult| {
+            let mut msgs: Vec<String> = r.messages.iter().map(|m| m.to_string()).collect();
+            msgs.sort();
+            (
+                r.focus_node.to_string(),
+                r.result_path.as_ref().map(|p| p.to_sparql()),
+                r.value.as_ref().map(|v| v.to_string()),
+                r.source_shape.to_string(),
+                r.source_constraint_component.as_str().to_string(),
+                r.severity.as_str().to_string(),
+                msgs,
+            )
+        })
+        .collect();
+    rows.sort();
+    (report.conforms, rows)
+}
+
+fn per_focus_oracle(
+    snap: &Arc<sparkles_core::store::Snapshot>,
+    shapes: &Shapes,
+    focus_iris: &[String],
+    opts: &ValidateOptions,
+) -> ValidationReport {
+    let mut results = Vec::new();
+    for iri in focus_iris {
+        let term = Term::NamedNode(NamedNode::new_unchecked(iri));
+        let r = validate_node(snap, shapes, &term, opts).unwrap();
+        results.extend(r.results);
+    }
+    ValidationReport {
+        conforms: results.is_empty(),
+        results,
+    }
+}
+
+#[test]
+fn vectorized_core_sweep_matches_per_focus_across_constraints_and_paths() {
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    });
+
+    // Multi-level class hierarchy, 20 shared departments, 600 employees spanning base
+    // index + delta inserts/deletes + extra/excluded graphs.
+    let mut nq = String::new();
+    writeln!(
+        nq,
+        "<http://ex.org/SubDept> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex.org/Dept> ."
+    )
+    .unwrap();
+    for d in 0..20 {
+        let cls = if d % 2 == 0 { "Dept" } else { "SubDept" };
+        writeln!(
+            nq,
+            "<http://ex.org/dept{d}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/{cls}> ."
+        )
+        .unwrap();
+        if d % 3 != 0 {
+            writeln!(
+                nq,
+                "<http://ex.org/dept{d}> <http://ex.org/title> \"Dept {d}\" ."
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        nq,
+        "<http://ex.org/badDept> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/Other> ."
+    )
+    .unwrap();
+
+    let mut focus_iris = Vec::with_capacity(600);
+    for i in 0..600 {
+        let emp = format!("http://ex.org/emp{i}");
+        focus_iris.push(emp.clone());
+        writeln!(
+            nq,
+            "<{emp}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/Emp> ."
+        )
+        .unwrap();
+
+        // ex:age: inline integers, out-of-range, wrong datatype, missing, duplicate in extra graph.
+        if i % 15 == 0 {
+            // missing -> sh:minCount failure
+        } else if i % 15 == 1 {
+            writeln!(
+                nq,
+                "<{emp}> <http://ex.org/age> \"not-an-int\"^^<http://www.w3.org/2001/XMLSchema#integer> ."
+            )
+            .unwrap();
+        } else if i % 15 == 2 {
+            writeln!(
+                nq,
+                "<{emp}> <http://ex.org/age> \"-5\"^^<http://www.w3.org/2001/XMLSchema#integer> ."
+            )
+            .unwrap();
+        } else if i % 15 == 3 {
+            writeln!(
+                nq,
+                "<{emp}> <http://ex.org/age> \"25\"^^<http://www.w3.org/2001/XMLSchema#integer> ."
+            )
+            .unwrap();
+            writeln!(
+                nq,
+                "<{emp}> <http://ex.org/age> \"30\"^^<http://www.w3.org/2001/XMLSchema#integer> ."
+            )
+            .unwrap();
+        } else {
+            let age = 18 + (i % 60);
+            writeln!(
+                nq,
+                "<{emp}> <http://ex.org/age> \"{age}\"^^<http://www.w3.org/2001/XMLSchema#integer> ."
+            )
+            .unwrap();
+            // Duplicate in extra graph should deduplicate in RDF merge (not violate maxCount 1).
+            writeln!(
+                nq,
+                "<{emp}> <http://ex.org/age> \"{age}\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://ex.org/extra> ."
+            )
+            .unwrap();
+        }
+        // Excluded graph noise that must be ignored.
+        writeln!(
+            nq,
+            "<{emp}> <http://ex.org/age> \"999\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://ex.org/excluded> ."
+        )
+        .unwrap();
+
+        // ex:dept: valid dept, badDept (class mismatch), or literal (nodeKind mismatch).
+        if i % 11 == 0 {
+            writeln!(nq, "<{emp}> <http://ex.org/dept> <http://ex.org/badDept> .").unwrap();
+        } else if i % 11 == 1 {
+            writeln!(nq, "<{emp}> <http://ex.org/dept> \"literal-dept\" .").unwrap();
+        } else {
+            writeln!(
+                nq,
+                "<{emp}> <http://ex.org/dept> <http://ex.org/dept{}> .",
+                i % 20
+            )
+            .unwrap();
+        }
+
+        // ex:code: tests sh:in (>16 items), sh:pattern, sh:minLength.
+        let code = if i % 13 == 0 {
+            "BAD".to_string()
+        } else {
+            format!("C{:02}", i % 20)
+        };
+        writeln!(nq, "<{emp}> <http://ex.org/code> \"{code}\" .").unwrap();
+
+        // Inverse path (^ex:manages): some employees have 0, 1, or 2 managers.
+        if i % 5 != 0 {
+            writeln!(
+                nq,
+                "<http://ex.org/mgr{}> <http://ex.org/manages> <{emp}> .",
+                i % 10
+            )
+            .unwrap();
+        }
+        if i % 17 == 0 {
+            writeln!(
+                nq,
+                "<http://ex.org/mgr99> <http://ex.org/manages> <{emp}> ."
+            )
+            .unwrap();
+        }
+
+        // Qualified value shape targets (ex:badge).
+        writeln!(
+            nq,
+            "<{emp}> <http://ex.org/badge> <http://ex.org/gold{}> .",
+            i % 4
+        )
+        .unwrap();
+        if i % 4 == 0 {
+            writeln!(
+                nq,
+                "<{emp}> <http://ex.org/badge> <http://ex.org/silver{}> .",
+                i % 4
+            )
+            .unwrap();
+        }
+    }
+    for b in 0..4 {
+        writeln!(
+            nq,
+            "<http://ex.org/gold{b}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/Gold> ."
+        )
+        .unwrap();
+        writeln!(
+            nq,
+            "<http://ex.org/silver{b}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/Silver> ."
+        )
+        .unwrap();
+    }
+
+    store
+        .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+        .unwrap();
+    store.compact().unwrap();
+
+    // Add live delta inserts and deletes so the sweep exercises base + delta merge.
+    let before = store.snapshot();
+    let mut tx = store.write();
+    let emp5 = before.lookup_iri("http://ex.org/emp5").unwrap();
+    let age_p = before.lookup_iri("http://ex.org/age").unwrap();
+    let emp7 = before.lookup_iri("http://ex.org/emp7").unwrap();
+    let extra_age = sparkles_core::id::Id::from_i64(200).unwrap();
+    tx.insert([sparkles_core::id::Id::DEFAULT_GRAPH, emp5, age_p, extra_age])
+        .unwrap();
+    for key in before
+        .scan_keys(sparkles_core::index::Perm::Spo, &[emp7.0, age_p.0])
+        .unwrap()
+    {
+        let q = sparkles_core::index::Perm::Spo.to_quad(&key);
+        if q[0] == sparkles_core::id::Id::DEFAULT_GRAPH {
+            tx.delete(q).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    let snap = store.snapshot();
+
+    let in_list: String = (0..20)
+        .map(|k| format!("\"C{k:02}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let shapes_ttl = format!(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+         ex:DeptShape a sh:NodeShape ;
+             sh:property [ sh:path ex:title ; sh:minCount 1 ; sh:datatype xsd:string ] .
+
+         ex:GoldShape a sh:NodeShape ; sh:class ex:Gold .
+         ex:SilverShape a sh:NodeShape ; sh:class ex:Silver .
+
+         ex:EmpShape a sh:NodeShape ;
+             sh:targetClass ex:Emp ;
+             sh:nodeKind sh:IRI ;
+             sh:property [
+                 sh:path ex:age ;
+                 sh:minCount 1 ;
+                 sh:maxCount 1 ;
+                 sh:datatype xsd:integer ;
+                 sh:minInclusive 0 ;
+                 sh:maxInclusive 150 ;
+             ] ;
+             sh:property [
+                 sh:path ex:dept ;
+                 sh:nodeKind sh:IRI ;
+                 sh:class ex:Dept ;
+                 sh:node ex:DeptShape ;
+             ] ;
+             sh:property [
+                 sh:path ex:code ;
+                 sh:in ( {in_list} ) ;
+                 sh:pattern \"^C[0-9]{{2}}$\" ;
+                 sh:minLength 3 ;
+             ] ;
+             sh:property [
+                 sh:path [ sh:inversePath ex:manages ] ;
+                 sh:minCount 1 ;
+                 sh:maxCount 1 ;
+             ] ;
+             sh:property [
+                 sh:path ex:badge ;
+                 sh:qualifiedValueShape ex:GoldShape ;
+                 sh:qualifiedMinCount 1 ;
+                 sh:qualifiedValueShapesDisjoint true ;
+             ] ;
+             sh:property [
+                 sh:path ex:badge ;
+                 sh:qualifiedValueShape ex:SilverShape ;
+                 sh:qualifiedMinCount 1 ;
+                 sh:qualifiedValueShapesDisjoint true ;
+             ] ."
+    );
+    let shapes = Shapes::parse(&shapes_ttl, RdfFormat::Turtle, None).unwrap();
+
+    let base_opts = ValidateOptions {
+        data_graph: None,
+        extra_graphs: vec!["http://ex.org/extra".into()],
+        exclude_graphs: vec!["http://ex.org/excluded".into()],
+        parallel: false,
+        ..Default::default()
+    };
+    let par_opts = ValidateOptions {
+        parallel: true,
+        ..base_opts.clone()
+    };
+    // Tight budget disables class-instance pre-materialization & conforms memoization,
+    // exercising the zero-alloc Subclasses scan fallback as well.
+    let tight_opts = ValidateOptions {
+        query_memory: Some(64 * 1024),
+        ..base_opts.clone()
+    };
+
+    let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &base_opts);
+    let vec_serial = validate(&snap, &shapes, &base_opts).unwrap();
+    let vec_par = validate(&snap, &shapes, &par_opts).unwrap();
+    let vec_tight = validate(&snap, &shapes, &tight_opts).unwrap();
+
+    assert!(!oracle.conforms);
+    assert_eq!(normalize(&vec_serial), normalize(&oracle));
+    assert_eq!(normalize(&vec_par), normalize(&oracle));
+    assert_eq!(normalize(&vec_tight), normalize(&oracle));
+}
+
+#[test]
+fn vectorized_recursion_and_qualified_value_shape_match_per_focus() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    let mut node_iris = Vec::new();
+    let mut holder_iris = Vec::new();
+    for i in 0..320 {
+        let u = format!("http://ex.org/n{i}");
+        node_iris.push(u);
+        writeln!(ttl, "ex:n{i} a ex:Node .").unwrap();
+        match i % 4 {
+            0 => writeln!(ttl, "ex:n{i} ex:next ex:n{} .", i + 1).unwrap(),
+            1 => writeln!(ttl, "ex:n{i} ex:next ex:n{} .", i - 1).unwrap(), // 2-cycle
+            2 => writeln!(ttl, "ex:n{i} ex:next ex:n{i} .").unwrap(),       // self-loop
+            _ => {}                                                         // leaf
+        }
+        let h = format!("http://ex.org/h{i}");
+        holder_iris.push(h);
+        writeln!(
+            ttl,
+            "ex:h{i} a ex:Holder ; ex:ref ex:n{} , ex:n{} .",
+            i % 16,
+            (i + 2) % 16
+        )
+        .unwrap();
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+
+    let shapes_ttl = "@prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix ex: <http://ex.org/> .
+
+        ex:RecNot a sh:NodeShape ;
+            sh:targetClass ex:Node ;
+            sh:property [ sh:path ex:next ; sh:not ex:RecNot ] .
+
+        ex:HolderShape a sh:NodeShape ;
+            sh:targetClass ex:Holder ;
+            sh:property [
+                sh:path ex:ref ;
+                sh:qualifiedValueShape ex:RecNot ;
+                sh:qualifiedMinCount 1 ;
+                sh:qualifiedMaxCount 1 ;
+            ] .";
+    let shapes = Shapes::parse(shapes_ttl, RdfFormat::Turtle, None).unwrap();
+
+    let mut all_focus = node_iris;
+    all_focus.extend(holder_iris);
+    let opts = ValidateOptions {
+        parallel: false,
+        ..Default::default()
+    };
+    let oracle = per_focus_oracle(&snap, &shapes, &all_focus, &opts);
+    let vec_serial = validate(&snap, &shapes, &opts).unwrap();
+    let vec_par = validate(
+        &snap,
+        &shapes,
+        &ValidateOptions {
+            parallel: true,
+            ..opts
+        },
+    )
+    .unwrap();
+    assert_eq!(normalize(&vec_serial), normalize(&oracle));
+    assert_eq!(normalize(&vec_par), normalize(&oracle));
+}
+
+#[test]
+fn batched_sparql_and_ask_components_match_per_focus_across_constructs() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    let mut focus_iris = Vec::new();
+    for i in 0..320 {
+        focus_iris.push(format!("http://ex.org/x{i}"));
+        writeln!(ttl, "ex:x{i} a ex:Thing ; ex:val {} .", i - 100).unwrap();
+        if i % 2 == 0 {
+            writeln!(ttl, "ex:x{i} ex:opt \"present\" .").unwrap();
+        }
+        if i % 3 == 0 {
+            writeln!(ttl, "ex:x{i} ex:q 1 .").unwrap();
+        }
+        if i % 5 == 0 {
+            writeln!(
+                ttl,
+                "ex:x{i} ex:tag \"ok_{i}\" , \"bad_{i}\" , \"ok2_{i}\" ."
+            )
+            .unwrap();
+        } else if i % 5 != 1 {
+            writeln!(ttl, "ex:x{i} ex:tag \"ok_{i}\" .").unwrap();
+        }
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+
+    let shapes_ttl = "@prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix ex: <http://ex.org/> .
+
+        ex:SelectComp a sh:ConstraintComponent ;
+            sh:parameter [ sh:path ex:maxVal ] ;
+            sh:validator [
+                sh:message \"val {$value} exceeds {$maxVal}\" ;
+                sh:select '''
+                    PREFIX ex: <http://ex.org/>
+                    SELECT $this ?value WHERE {
+                        $this ex:val ?value .
+                        FILTER(?value > $maxVal)
+                    }
+                ''' ;
+            ] .
+
+        ex:AskValOnly a sh:ConstraintComponent ;
+            sh:parameter [ sh:path ex:reqPrefix ] ;
+            sh:validator [
+                sh:message \"{$value} must start with {$reqPrefix}\" ;
+                sh:ask 'ASK { FILTER(STRSTARTS(STR($value), $reqPrefix)) }' ;
+            ] .
+
+        ex:AskWithThis a sh:ConstraintComponent ;
+            sh:parameter [ sh:path ex:floor ] ;
+            sh:validator [
+                sh:ask '''
+                    PREFIX ex: <http://ex.org/>
+                    ASK { $this ex:val ?v . FILTER(?v >= $floor) }
+                ''' ;
+            ] .
+
+        ex:ThingShape a sh:NodeShape ;
+            sh:targetClass ex:Thing ;
+            ex:maxVal 150 ;
+            ex:floor 0 ;
+            sh:sparql [
+                sh:select '''
+                    PREFIX ex: <http://ex.org/>
+                    SELECT $this WHERE {
+                        OPTIONAL { $this ex:opt ?o }
+                        FILTER(!BOUND(?o))
+                    }
+                ''' ;
+            ] ;
+            sh:sparql [
+                sh:select '''
+                    PREFIX ex: <http://ex.org/>
+                    SELECT $this WHERE {
+                        FILTER NOT EXISTS { $this ex:q ?q }
+                    }
+                ''' ;
+            ] ;
+            sh:sparql [
+                sh:select '''
+                    PREFIX ex: <http://ex.org/>
+                    SELECT $this WHERE {
+                        FILTER NOT EXISTS { ?s ex:q ?q . FILTER(?s = $this) }
+                    }
+                ''' ;
+            ] ;
+            sh:sparql [
+                sh:select '''
+                    PREFIX ex: <http://ex.org/>
+                    SELECT $this WHERE {
+                        $this ex:tag ?t
+                    } GROUP BY $this HAVING (COUNT(?t) > 2)
+                ''' ;
+            ] ;
+            sh:sparql [
+                sh:select '''
+                    PREFIX ex: <http://ex.org/>
+                    SELECT (COUNT(?t) AS ?c) WHERE {
+                        $this ex:tag ?t
+                    } HAVING (COUNT(?t) = 0)
+                ''' ;
+            ] ;
+            sh:sparql [
+                sh:select '''
+                    PREFIX ex: <http://ex.org/>
+                    SELECT DISTINCT ?value WHERE {
+                        { $this ex:val ?value . FILTER(?value < -90) }
+                        UNION
+                        { $this ex:val ?value . FILTER(?value > 210) }
+                    }
+                ''' ;
+            ] ;
+            sh:sparql [
+                sh:select '''
+                    PREFIX ex: <http://ex.org/>
+                    SELECT $this ?value WHERE {
+                        $this ex:tag ?value
+                    } ORDER BY ?value LIMIT 1
+                ''' ;
+            ] ;
+            sh:property [
+                sh:path ex:tag ;
+                ex:reqPrefix \"ok\" ;
+            ] .";
+    let shapes = Shapes::parse(shapes_ttl, RdfFormat::Turtle, None).unwrap();
+
+    let opts = ValidateOptions {
+        parallel: false,
+        ..Default::default()
+    };
+    let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &opts);
+    let batched = validate(&snap, &shapes, &opts).unwrap();
+    assert!(!oracle.conforms);
+    assert_eq!(normalize(&batched), normalize(&oracle));
+}
+
+#[test]
+fn vectorized_paths_enforce_max_results_budget_and_deadlines() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..400 {
+        writeln!(ttl, "ex:e{i} a ex:E ; ex:age \"bad\" .").unwrap();
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+
+    let core_shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+         ex:S a sh:NodeShape ; sh:targetClass ex:E ;
+             sh:property [ sh:path ex:age ; sh:datatype xsd:integer ] .",
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    let sparql_shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         ex:S a sh:NodeShape ; sh:targetClass ex:E ;
+             sh:sparql [ sh:select 'PREFIX ex: <http://ex.org/> SELECT $this ?value WHERE { $this ex:age ?value }' ] .",
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    for shapes in [&core_shapes, &sparql_shapes] {
+        // 1. max_results cap
+        let err = validate(
+            &snap,
+            shapes,
+            &ValidateOptions {
+                max_results: Some(5),
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<TooManyResults>().is_some(),
+            "expected TooManyResults, got {err:#}"
+        );
+
+        // 2. Expired deadline
+        let err = validate(
+            &snap,
+            shapes,
+            &ValidateOptions {
+                deadline: Some(Instant::now() - Duration::from_secs(1)),
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::Timeout)
+            ),
+            "expected Timeout, got {err:#}"
+        );
+
+        // 3. Cancellation flag
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err = validate(
+            &snap,
+            shapes,
+            &ValidateOptions {
+                cancel: Some(cancel),
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::Cancelled)
+            ),
+            "expected Cancelled, got {err:#}"
+        );
+
+        // 4. Controlled report-bytes cap
+        let err = validate_controlled(
+            &snap,
+            shapes,
+            &ValidateOptions {
+                parallel: false,
+                ..Default::default()
+            },
+            &QueryOptions::default(),
+            Some(256),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::BudgetExceeded(b))
+                    if b.kind == sparkles_core::BudgetKind::Memory
+            ),
+            "expected BudgetExceeded(Memory), got {err:#}"
+        );
+    }
+}
+
+/// Reproducible micro-benchmark comparing set-oriented vectorized execution against
+/// per-focus (`validate_node`) execution on both:
+/// 1. `sh:sparql` + ASK `sh:ConstraintComponent` (batched query execution), and
+/// 2. Core property sweep + `sh:class` + shared `sh:node` memoization.
+#[test]
+fn reproducible_micro_benchmark_vectorized_vs_per_focus() {
+    let n_sparql = 1_500usize;
+    let n_core = 4_000usize;
+    let n_depts = 40usize;
+
+    let store = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::with_capacity(512 * 1024);
+    ttl.push_str("@prefix ex: <http://ex.org/> .\n");
+    for d in 0..n_depts {
+        writeln!(ttl, "ex:d{d} a ex:Dept ; ex:label \"Dept {d}\" .").unwrap();
+    }
+    for i in 0..n_core {
+        writeln!(
+            ttl,
+            "ex:p{i} a ex:Person ; ex:age {} ; ex:name \"Person {i}\" ; ex:dept ex:d{} ; ex:code \"OK_{i}\" .",
+            20 + (i % 60),
+            i % n_depts
+        )
+        .unwrap();
+        if i < n_sparql {
+            writeln!(ttl, "ex:p{i} a ex:SparqlTarget ; ex:score {} .", i % 100).unwrap();
+        }
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    store.compact().unwrap();
+    let snap = store.snapshot();
+
+    // Workload A: sh:sparql SELECT + ASK ConstraintComponent
+    let sparql_shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         ex:CodePrefix a sh:ConstraintComponent ;
+             sh:parameter [ sh:path ex:prefix ] ;
+             sh:validator [ sh:ask 'ASK { FILTER(STRSTARTS(STR($value), $prefix)) }' ] .
+         ex:S a sh:NodeShape ;
+             sh:targetClass ex:SparqlTarget ;
+             sh:sparql [
+                 sh:select 'PREFIX ex: <http://ex.org/> SELECT $this ?value WHERE { $this ex:score ?value . FILTER(?value < 5) }' ;
+             ] ;
+             sh:property [ sh:path ex:code ; ex:prefix \"OK_\" ] .",
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    // Workload B: Core PSO sweep + sh:class + shared sh:node memoization
+    let core_shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+         ex:DeptShape a sh:NodeShape ;
+             sh:property [ sh:path ex:label ; sh:minCount 1 ; sh:datatype xsd:string ] .
+         ex:PersonShape a sh:NodeShape ;
+             sh:targetClass ex:Person ;
+             sh:property [ sh:path ex:age ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:integer ; sh:minInclusive 0 ; sh:maxInclusive 120 ] ;
+             sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:datatype xsd:string ] ;
+             sh:property [ sh:path ex:dept ; sh:minCount 1 ; sh:class ex:Dept ; sh:node ex:DeptShape ] .",
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    let serial_opts = ValidateOptions {
+        parallel: false,
+        ..Default::default()
+    };
+
+    // Workload A timing
+    let t0 = Instant::now();
+    let r_sparql_batched = validate(&snap, &sparql_shapes, &serial_opts).unwrap();
+    let sparql_batched_dur = t0.elapsed();
+
+    let sparql_iris: Vec<String> = (0..n_sparql)
+        .map(|i| format!("http://ex.org/p{i}"))
+        .collect();
+    let t1 = Instant::now();
+    let r_sparql_per_focus = per_focus_oracle(&snap, &sparql_shapes, &sparql_iris, &serial_opts);
+    let sparql_per_focus_dur = t1.elapsed();
+    assert_eq!(normalize(&r_sparql_batched), normalize(&r_sparql_per_focus));
+
+    // Workload B timing
+    let t2 = Instant::now();
+    let r_core_vec = validate(&snap, &core_shapes, &serial_opts).unwrap();
+    let core_vec_dur = t2.elapsed();
+
+    let core_iris: Vec<String> = (0..n_core).map(|i| format!("http://ex.org/p{i}")).collect();
+    let t3 = Instant::now();
+    let r_core_per_focus = per_focus_oracle(&snap, &core_shapes, &core_iris, &serial_opts);
+    let core_per_focus_dur = t3.elapsed();
+    assert_eq!(normalize(&r_core_vec), normalize(&r_core_per_focus));
+
+    let sparql_speedup =
+        sparql_per_focus_dur.as_secs_f64() / sparql_batched_dur.as_secs_f64().max(1e-9);
+    let core_speedup = core_per_focus_dur.as_secs_f64() / core_vec_dur.as_secs_f64().max(1e-9);
+    eprintln!(
+        "SHACL-SPARQL+ASK ({n_sparql} focus): batched={:?}, per_focus={:?}, speedup={sparql_speedup:.1}x",
+        sparql_batched_dur, sparql_per_focus_dur
+    );
+    eprintln!(
+        "SHACL-Core sweep+class+memo ({n_core} focus): vectorized={:?}, per_focus={:?}, speedup={core_speedup:.1}x",
+        core_vec_dur, core_per_focus_dur
+    );
+    assert!(
+        sparql_speedup > 2.0,
+        "expected batched SHACL-SPARQL speedup > 2x, got {sparql_speedup:.2}x"
+    );
+    assert!(
+        core_speedup > 1.5,
+        "expected vectorized core SHACL speedup > 1.5x, got {core_speedup:.2}x"
+    );
+}
