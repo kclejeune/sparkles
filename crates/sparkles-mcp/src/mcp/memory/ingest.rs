@@ -1416,43 +1416,27 @@ impl Tools<'_> {
                 &dataset_id,
                 &format!("reanchor-activity\0{source}\0{rendition}\0{now}"),
             );
+            let target = ReanchorTarget {
+                text: &text,
+                rendition: &rendition,
+                source: &source,
+                act: &act,
+                at: &at,
+                dataset_id: &dataset_id,
+            };
             if a.reanchor.unwrap_or(false) && previous.is_some() {
                 let olds: BTreeSet<String> =
                     current.iter().map(|n| n.as_str().to_string()).collect();
-                reanchor_pass(
-                    &r,
-                    &graph,
-                    &olds,
-                    &text,
-                    &rendition,
-                    &source,
-                    &act,
-                    &at,
-                    &dataset_id,
-                    &mut anchoring,
-                )
-                .map_err(eng)?;
+                reanchor_pass(&r, &graph, &olds, &target, &mut anchoring).map_err(eng)?;
             }
             if let Some(from) = &a.reanchor_from {
                 let from = iri_arg(from, &prefix_map, "reanchorFrom")?;
                 let writable = |g: &str| view.as_ref().is_none_or(|v| v.writable_iri(g));
-                reanchor_from_pass(
-                    &r,
-                    &writable,
-                    &ds.name,
-                    &from,
-                    &text,
-                    &rendition,
-                    &source,
-                    &act,
-                    &at,
-                    &dataset_id,
-                    &mut anchoring,
-                )
-                .map_err(|e| match e {
-                    Pass::Engine(e) => ctx.engine(e),
-                    Pass::Tool(t) => t,
-                })?;
+                reanchor_from_pass(&r, &writable, &ds.name, &from, &target, &mut anchoring)
+                    .map_err(|e| match e {
+                        Pass::Engine(e) => ctx.engine(e),
+                        Pass::Tool(t) => t,
+                    })?;
             }
             if !anchoring.ins.is_empty() {
                 let _ = writeln!(
@@ -2138,20 +2122,32 @@ impl From<Error> for Pass {
     }
 }
 
+struct ReanchorTarget<'a> {
+    text: &'a str,
+    rendition: &'a NamedNode,
+    source: &'a NamedNode,
+    act: &'a NamedNode,
+    at: &'a str,
+    dataset_id: &'a uuid::Uuid,
+}
+
 /// One new reifier of `t` at `[a, b)` of the new rendition, derived from `old`.
-#[allow(clippy::too_many_arguments)]
 fn anchored_reifier(
     out: &mut String,
-    dataset_id: &uuid::Uuid,
+    target: &ReanchorTarget<'_>,
     t: &oxrdf::Triple,
     old: &NamedNode,
-    rendition: &NamedNode,
-    source: &NamedNode,
     (a, b): (usize, usize),
     quote: &str,
-    act: &NamedNode,
-    at: &str,
 ) {
+    let ReanchorTarget {
+        rendition,
+        source,
+        act,
+        at,
+        dataset_id,
+        ..
+    } = *target;
     let rf = minted(
         dataset_id,
         &format!("reanchor\0{}\0{}", old.as_str(), rendition.as_str()),
@@ -2170,19 +2166,14 @@ fn anchored_reifier(
 /// cites `olds` and none of whose quotes occurs exactly once is retracted, with its
 /// reifiers kept as invalidated, unless the import wrote it, which a sync replaces
 /// exactly.
-#[allow(clippy::too_many_arguments)]
 fn reanchor_pass(
     r: &Reader,
     g: &NamedNode,
     olds: &BTreeSet<String>,
-    text: &str,
-    rendition: &NamedNode,
-    source: &NamedNode,
-    act: &NamedNode,
-    at: &str,
-    dataset_id: &uuid::Uuid,
+    target: &ReanchorTarget<'_>,
     out: &mut Anchoring,
 ) -> Result<(), Error> {
+    let ReanchorTarget { text, act, at, .. } = *target;
     let cites = citing(r, g, olds)?;
     if cites.is_empty() {
         return Ok(());
@@ -2204,18 +2195,7 @@ fn reanchor_pass(
             (t.clone(), other)
         });
         if let (Some(span), Some(q)) = (found, q.as_deref()) {
-            anchored_reifier(
-                &mut out.ins,
-                dataset_id,
-                t,
-                rf,
-                rendition,
-                source,
-                span,
-                q,
-                act,
-                at,
-            );
+            anchored_reifier(&mut out.ins, target, t, rf, span, q);
             out.reanchored += 1;
             e.1 = true;
         }
@@ -2245,20 +2225,15 @@ fn reanchor_pass(
 /// §8.10.6: the facts of the earlier source `from` whose quotes occur in `text` are
 /// copied into `g` with reifiers derived from the old ones. The import's own facts are
 /// not copied, since a sync writes them for the new file itself.
-#[allow(clippy::too_many_arguments)]
 fn reanchor_from_pass(
     r: &Reader,
     writable: &dyn Fn(&str) -> bool,
     dataset: &str,
     from: &NamedNode,
-    text: &str,
-    rendition: &NamedNode,
-    source: &NamedNode,
-    act: &NamedNode,
-    at: &str,
-    dataset_id: &uuid::Uuid,
+    target: &ReanchorTarget<'_>,
     out: &mut Anchoring,
 ) -> Result<(), Pass> {
+    let text = target.text;
     let q = format!(
         "SELECT DISTINCT ?g ?rend WHERE {{ {} }}",
         r.quads(&format!("?src <{SPK}rendition> ?rend"), &[])
@@ -2306,18 +2281,7 @@ fn reanchor_from_pass(
                 continue;
             };
             let _ = writeln!(out.ins, "{} .", triple_text(t));
-            anchored_reifier(
-                &mut out.ins,
-                dataset_id,
-                t,
-                rf,
-                rendition,
-                source,
-                span,
-                q,
-                act,
-                at,
-            );
+            anchored_reifier(&mut out.ins, target, t, rf, span, q);
             out.copied += 1;
         }
     }

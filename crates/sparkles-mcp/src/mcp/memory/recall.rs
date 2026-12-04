@@ -337,6 +337,16 @@ struct Superseded {
     replaced_by: Vec<Term>,
 }
 
+struct SeedSearch<'a> {
+    q: &'a str,
+    types: &'a [NamedNode],
+    graphs: &'a [NamedNode],
+    limit: usize,
+    have_seeds: bool,
+    weigh: Option<(&'a crate::assist::MemorySettings, f64)>,
+    half_life: Option<f64>,
+}
+
 impl Tools<'_> {
     pub fn recall(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
         self.recall_with(args, false)
@@ -472,13 +482,15 @@ impl Tools<'_> {
             for found in self.search_seeds(
                 &ds,
                 &r,
-                q,
-                &types,
-                &graphs,
-                seed_limit,
-                !seeds_given.is_empty(),
-                weigh,
-                half_life,
+                SeedSearch {
+                    q,
+                    types: &types,
+                    graphs: &graphs,
+                    limit: seed_limit,
+                    have_seeds: !seeds_given.is_empty(),
+                    weigh,
+                    half_life,
+                },
                 &ctx,
             )? {
                 if !seeds.iter().any(|(t, _)| *t == found.0) {
@@ -776,20 +788,22 @@ impl Tools<'_> {
     /// the embedding index, fused by reciprocal rank as `spk:hybridSearch` fuses them,
     /// one per subject. A hit on a reifier counts as a hit on its triple's subject, and
     /// brings that fact along.
-    #[allow(clippy::too_many_arguments)]
     fn search_seeds(
         &self,
         ds: &crate::state::Dataset,
         r: &Reader,
-        q: &str,
-        types: &[NamedNode],
-        graphs: &[NamedNode],
-        limit: usize,
-        have_seeds: bool,
-        weigh: Option<(&crate::assist::MemorySettings, f64)>,
-        half_life: Option<f64>,
+        search: SeedSearch<'_>,
         ctx: &ErrorContext,
     ) -> Result<Vec<(Term, Option<Fact>)>, ToolError> {
+        let SeedSearch {
+            q,
+            types,
+            graphs,
+            limit,
+            have_seeds,
+            weigh,
+            half_life,
+        } = search;
         let eng = |e| ctx.engine(e);
         let text = if ds.dataset.indexes().text().enabled() {
             Some(

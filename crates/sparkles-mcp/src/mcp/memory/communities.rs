@@ -221,6 +221,23 @@ pub fn report_json(r: &ReportRef, resolution: Option<(&ResolutionDoc, &[String],
     v
 }
 
+pub(super) struct ReportSelectParams<'a> {
+    pub(super) query: Option<&'a str>,
+    pub(super) level: Option<u32>,
+    pub(super) filter: Filter<'a>,
+    pub(super) limit: usize,
+    pub(super) findings: bool,
+    pub(super) review_policy_name: Option<&'a str>,
+}
+
+struct ReportSearchScope<'a> {
+    q: &'a str,
+    graph: &'a str,
+    level: u32,
+    filter: Filter<'a>,
+    limit: usize,
+}
+
 impl Tools<'_> {
     pub fn community_reports(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
         let a: Args = parse(args)?;
@@ -286,12 +303,14 @@ impl Tools<'_> {
         let sel = self.select_reports(
             &ds,
             &r,
-            query,
-            level,
-            filter,
-            limit,
-            a.findings.unwrap_or(true),
-            review_policy.as_ref().map(|p| p.name.as_str()),
+            ReportSelectParams {
+                query,
+                level,
+                filter,
+                limit,
+                findings: a.findings.unwrap_or(true),
+                review_policy_name: review_policy.as_ref().map(|p| p.name.as_str()),
+            },
             &ctx,
         )?;
         let mut out = match sel {
@@ -395,19 +414,21 @@ impl Tools<'_> {
     /// The usable reports at `level`, or at the level §7.2 chooses, ranked by a search
     /// for `query` when the dataset has a full-text or embedding index and by rating
     /// otherwise.
-    #[allow(clippy::too_many_arguments)]
-    pub fn select_reports(
+    pub(super) fn select_reports(
         &self,
         ds: &crate::state::Dataset,
         r: &Reader,
-        query: Option<&str>,
-        level: Option<u32>,
-        filter: Filter<'_>,
-        limit: usize,
-        findings: bool,
-        review_policy_name: Option<&str>,
+        params: ReportSelectParams<'_>,
         ctx: &ErrorContext,
     ) -> Result<Selection, ToolError> {
+        let ReportSelectParams {
+            query,
+            level,
+            filter,
+            limit,
+            findings,
+            review_policy_name,
+        } = params;
         let eng = |e| ctx.engine(e);
         let settings: crate::graphrag::settings::GraphragSettings =
             crate::settings::effective(&self.server.state, ds, &crate::settings::GRAPHRAG);
@@ -445,7 +466,17 @@ impl Tools<'_> {
         let mut reports = Vec::new();
         if let Some(q) = query {
             let hits = self
-                .report_hits(ds, r, q, &graph, level, filter, limit)
+                .report_hits(
+                    ds,
+                    r,
+                    ReportSearchScope {
+                        q,
+                        graph: &graph,
+                        level,
+                        filter,
+                        limit,
+                    },
+                )
                 .map_err(eng)?;
             if !hits.is_empty() {
                 let names: Vec<String> = hits.iter().map(|(r, _)| r.clone()).collect();
@@ -499,17 +530,19 @@ impl Tools<'_> {
     /// `graph`, best first, with their fused scores. A hit on a finding counts for its
     /// report, and eligibility is applied before the search limit and rank fusion so
     /// excluded hits consume no slots and cannot change eligible ranks or scores.
-    #[allow(clippy::too_many_arguments)]
     fn report_hits(
         &self,
         ds: &crate::state::Dataset,
         r: &Reader,
-        q: &str,
-        graph: &str,
-        level: u32,
-        filter: Filter<'_>,
-        limit: usize,
+        scope: ReportSearchScope<'_>,
     ) -> Result<Vec<(String, f64)>, sparkles::error::Error> {
+        let ReportSearchScope {
+            q,
+            graph,
+            level,
+            filter,
+            limit,
+        } = scope;
         let depth = limit.max(super::link::LIST_DEPTH);
         let policy_clause = filter.policy_clause()?;
         let values = filter.values();
@@ -541,8 +574,17 @@ impl Tools<'_> {
                     .collect())
             };
         let mut lists: Vec<HashMap<String, usize>> = Vec::new();
-        if let Some(hits) = self.eligible_text_hits(ds, r, q, graph, level, filter, depth)?
-            && !hits.is_empty()
+        if let Some(hits) = self.eligible_text_hits(
+            ds,
+            r,
+            ReportSearchScope {
+                q,
+                graph,
+                level,
+                filter,
+                limit: depth,
+            },
+        )? && !hits.is_empty()
         {
             lists.push(rank_terms(hits.into_iter()));
         }
@@ -579,17 +621,19 @@ impl Tools<'_> {
     /// eligibility in bounded batches via grounded per-subject index lookups, and streams
     /// literals in two passes (corpus stats, then per-report best score into a bounded
     /// top-`depth` heap).
-    #[allow(clippy::too_many_arguments)]
     fn eligible_text_hits(
         &self,
         ds: &crate::state::Dataset,
         r: &Reader,
-        q: &str,
-        graph: &str,
-        level: u32,
-        filter: Filter<'_>,
-        depth: usize,
+        scope: ReportSearchScope<'_>,
     ) -> Result<Option<Vec<(NamedNode, f64)>>, sparkles::error::Error> {
+        let ReportSearchScope {
+            q,
+            graph,
+            level,
+            filter,
+            limit: depth,
+        } = scope;
         if !ds.dataset.indexes().text().enabled() {
             return Ok(None);
         }

@@ -75,42 +75,88 @@ pub fn config(st: &AppState, mode: Mode) -> McpConfig {
     cfg
 }
 
+struct RestToolSpec {
+    tool: &'static str,
+    fixed: Option<(&'static str, &'static str)>,
+    mode: Mode,
+}
+
+struct RestRequest {
+    state: Arc<AppState>,
+    ds: String,
+    principal: Principal,
+    headers: HeaderMap,
+    body: AdminBody,
+}
+
 async fn check(
-    st: State<Arc<AppState>>,
-    ds: Path<String>,
-    p: Extension<Principal>,
-    headers: HeaderMap,
-    body: AdminBody,
-) -> ApiResult<Response> {
-    run("check_query", st, ds, p, headers, body, None, Mode::Read).await
-}
-
-async fn facts(
-    st: State<Arc<AppState>>,
-    ds: Path<String>,
-    p: Extension<Principal>,
-    headers: HeaderMap,
-    body: AdminBody,
-) -> ApiResult<Response> {
-    run("assert_facts", st, ds, p, headers, body, None, Mode::Write).await
-}
-
-async fn register(
-    st: State<Arc<AppState>>,
-    ds: Path<String>,
-    p: Extension<Principal>,
+    State(state): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     body: AdminBody,
 ) -> ApiResult<Response> {
     run(
-        "register_source",
-        st,
-        ds,
-        p,
-        headers,
-        body,
-        None,
-        Mode::Write,
+        RestToolSpec {
+            tool: "check_query",
+            fixed: None,
+            mode: Mode::Read,
+        },
+        RestRequest {
+            state,
+            ds,
+            principal,
+            headers,
+            body,
+        },
+    )
+    .await
+}
+
+async fn facts(
+    State(state): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: AdminBody,
+) -> ApiResult<Response> {
+    run(
+        RestToolSpec {
+            tool: "assert_facts",
+            fixed: None,
+            mode: Mode::Write,
+        },
+        RestRequest {
+            state,
+            ds,
+            principal,
+            headers,
+            body,
+        },
+    )
+    .await
+}
+
+async fn register(
+    State(state): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: AdminBody,
+) -> ApiResult<Response> {
+    run(
+        RestToolSpec {
+            tool: "register_source",
+            fixed: None,
+            mode: Mode::Write,
+        },
+        RestRequest {
+            state,
+            ds,
+            principal,
+            headers,
+            body,
+        },
     )
     .await
 }
@@ -118,9 +164,9 @@ async fn register(
 /// `GET /{ds}/sources?graph=…&graphPrefix=…&needsExtraction=true&limit=N`: the query
 /// string as `list_sources`' arguments.
 async fn sources(
-    st: State<Arc<AppState>>,
-    ds: Path<String>,
-    p: Extension<Principal>,
+    State(state): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     RawQuery(q): RawQuery,
 ) -> ApiResult<Response> {
@@ -159,66 +205,92 @@ async fn sources(
     }
     let body = serde_json::to_vec(&Value::Object(args)).unwrap_or_default();
     run(
-        "list_sources",
-        st,
-        ds,
-        p,
-        headers,
-        AdminBody(body.into()),
-        None,
-        Mode::Read,
+        RestToolSpec {
+            tool: "list_sources",
+            fixed: None,
+            mode: Mode::Read,
+        },
+        RestRequest {
+            state,
+            ds,
+            principal,
+            headers,
+            body: AdminBody(body.into()),
+        },
     )
     .await
 }
 
 async fn brief(
-    st: State<Arc<AppState>>,
-    ds: Path<String>,
-    p: Extension<Principal>,
+    State(state): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     body: AdminBody,
 ) -> ApiResult<Response> {
     run(
-        "memory_brief",
-        st,
-        ds,
-        p,
-        headers,
-        body,
-        None,
-        Mode::Internal,
+        RestToolSpec {
+            tool: "memory_brief",
+            fixed: None,
+            mode: Mode::Internal,
+        },
+        RestRequest {
+            state,
+            ds,
+            principal,
+            headers,
+            body,
+        },
     )
     .await
 }
 
 async fn recall(
-    st: State<Arc<AppState>>,
-    ds: Path<String>,
-    p: Extension<Principal>,
+    State(state): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     body: AdminBody,
 ) -> ApiResult<Response> {
     run(
-        "recall",
-        st,
-        ds,
-        p,
-        headers,
-        body,
-        Some(("format", "json")),
-        Mode::Read,
+        RestToolSpec {
+            tool: "recall",
+            fixed: Some(("format", "json")),
+            mode: Mode::Read,
+        },
+        RestRequest {
+            state,
+            ds,
+            principal,
+            headers,
+            body,
+        },
     )
     .await
 }
 
 async fn diagnose(
-    st: State<Arc<AppState>>,
-    ds: Path<String>,
-    p: Extension<Principal>,
+    State(state): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     body: AdminBody,
 ) -> ApiResult<Response> {
-    run("why_empty", st, ds, p, headers, body, None, Mode::Read).await
+    run(
+        RestToolSpec {
+            tool: "why_empty",
+            fixed: None,
+            mode: Mode::Read,
+        },
+        RestRequest {
+            state,
+            ds,
+            principal,
+            headers,
+            body,
+        },
+    )
+    .await
 }
 
 /// The JSON body of a tool error.
@@ -246,17 +318,15 @@ pub fn tool_error(e: &super::errors::ToolError) -> crate::http::ApiError {
 }
 
 /// Run `tool` with the body's arguments and `{ds}`.
-#[allow(clippy::too_many_arguments)]
-async fn run(
-    tool: &str,
-    State(st): State<Arc<AppState>>,
-    Path(ds): Path<String>,
-    Extension(p): Extension<Principal>,
-    headers: HeaderMap,
-    AdminBody(body): AdminBody,
-    fixed: Option<(&str, &str)>,
-    mode: Mode,
-) -> ApiResult<Response> {
+async fn run(spec: RestToolSpec, req: RestRequest) -> ApiResult<Response> {
+    let RestToolSpec { tool, fixed, mode } = spec;
+    let RestRequest {
+        state: st,
+        ds,
+        principal: p,
+        headers,
+        body: AdminBody(body),
+    } = req;
     if let Some(b) = crate::http::branches::current()
         && b != sparkles::branch::MAIN
     {

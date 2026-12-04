@@ -209,6 +209,12 @@ pub fn unavailable(e: &Error) -> bool {
     )
 }
 
+struct LinkOptions {
+    k: usize,
+    evidence: bool,
+    popularity: bool,
+}
+
 impl Tools<'_> {
     pub fn link_entities(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
         let a: LinkArgs = parse(args)?;
@@ -279,9 +285,11 @@ impl Tools<'_> {
                 &r,
                 &setup,
                 m,
-                k,
-                a.evidence == Some(true),
-                a.popularity == Some(true),
+                LinkOptions {
+                    k,
+                    evidence: a.evidence == Some(true),
+                    popularity: a.popularity == Some(true),
+                },
                 &ctx,
             )?;
             text_used |= t;
@@ -475,20 +483,32 @@ impl Tools<'_> {
         k: usize,
         ctx: &ErrorContext,
     ) -> Result<(Linked, bool, bool), ToolError> {
-        self.link_with_evidence(r, setup, m, k, false, false, ctx)
+        self.link_with_evidence(
+            r,
+            setup,
+            m,
+            LinkOptions {
+                k,
+                evidence: false,
+                popularity: false,
+            },
+            ctx,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn link_with_evidence(
         &self,
         r: &Reader,
         setup: &LinkSetup,
         m: &Mention,
-        k: usize,
-        evidence: bool,
-        popularity: bool,
+        opts: LinkOptions,
         ctx: &ErrorContext,
     ) -> Result<(Linked, bool, bool), ToolError> {
+        let LinkOptions {
+            k,
+            evidence,
+            popularity,
+        } = opts;
         let eng = |e| ctx.engine(e);
         let mut pool: BTreeMap<String, Candidate> = BTreeMap::new();
         // 1. exact labels, through the index: the text as a simple literal and with each

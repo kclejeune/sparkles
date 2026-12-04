@@ -760,17 +760,16 @@ impl McpServer {
     /// results at MCP page limits, never calls `rows()`, checks cancellation and deadline on
     /// every decoded chunk, and verifies that the dataset's semantic query configuration
     /// stayed consistent with `config` across option construction and execution (r4 P2.3).
-    #[allow(clippy::too_many_arguments)]
-    fn stored_query_fingerprint_at(
-        &self,
-        ds: &crate::state::Dataset,
-        p: &Principal,
-        tool: &super::stored::StoredTool,
-        commit: u64,
-        config: &QueryConfigSample,
-        deadline: Instant,
-        cancel: &Arc<AtomicBool>,
-    ) -> Option<u64> {
+    fn stored_query_fingerprint_at(&self, query: FingerprintQuery<'_>) -> Option<u64> {
+        let FingerprintQuery {
+            ds,
+            p,
+            tool,
+            commit,
+            config,
+            deadline,
+            cancel,
+        } = query;
         #[cfg(test)]
         if FAIL_NEXT_WATCH_QUERY
             .lock()
@@ -1286,9 +1285,15 @@ impl McpServer {
                         VisibilityDiff::Changed | VisibilityDiff::HistoryUnavailable => {}
                     }
                 }
-                let Some(fp) = self
-                    .stored_query_fingerprint_at(&ds, p, &tool, head, &config, deadline, cancel)
-                else {
+                let Some(fp) = self.stored_query_fingerprint_at(FingerprintQuery {
+                    ds: &ds,
+                    p,
+                    tool: &tool,
+                    commit: head,
+                    config: &config,
+                    deadline,
+                    cancel,
+                }) else {
                     return ResourcePoll::TransientError;
                 };
                 let state = hash(&(instance, ver, fp));
@@ -1412,17 +1417,17 @@ impl Watcher {
             if let Ok((next_tools, next_resources, next_states, found)) =
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    look_blocking(
-                        &server,
-                        &p,
+                    look_blocking(LookBlockingParams {
+                        s: &server,
+                        p: &p,
                         watch_tools,
                         watch_resources,
                         tools,
                         resources,
                         states,
                         deadline,
-                        &cancel,
-                    )
+                        cancel: &cancel,
+                    })
                 })
                 .await
             {
@@ -1442,18 +1447,40 @@ type WatchSnap = (
     Vec<Change>,
 );
 
-#[allow(clippy::too_many_arguments)]
-fn look_blocking(
-    s: &McpServer,
-    p: &Principal,
+struct FingerprintQuery<'a> {
+    ds: &'a crate::state::Dataset,
+    p: &'a Principal,
+    tool: &'a super::stored::StoredTool,
+    commit: u64,
+    config: &'a QueryConfigSample,
+    deadline: Instant,
+    cancel: &'a Arc<AtomicBool>,
+}
+
+struct LookBlockingParams<'a> {
+    s: &'a McpServer,
+    p: &'a Principal,
     watch_tools: bool,
     watch_resources: bool,
-    mut tools: Option<u64>,
-    mut resources: Option<u64>,
-    mut states: Vec<(String, Option<u64>, Option<DataCursor>)>,
+    tools: Option<u64>,
+    resources: Option<u64>,
+    states: Vec<(String, Option<u64>, Option<DataCursor>)>,
     deadline: Instant,
-    cancel: &Arc<AtomicBool>,
-) -> WatchSnap {
+    cancel: &'a Arc<AtomicBool>,
+}
+
+fn look_blocking(params: LookBlockingParams<'_>) -> WatchSnap {
+    let LookBlockingParams {
+        s,
+        p,
+        watch_tools,
+        watch_resources,
+        mut tools,
+        mut resources,
+        mut states,
+        deadline,
+        cancel,
+    } = params;
     let mut found = Vec::new();
     if watch_tools
         && !cancelled_or_expired(deadline, cancel)
