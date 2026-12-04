@@ -4071,6 +4071,82 @@ mod index_tests {
         let _rest = Held::try_new(&small, small.available()).unwrap();
         assert!(index.candidates(&g, 0, &small).is_err());
     }
+
+    #[test]
+    fn extract_same_as_events_charges_edge_buffer_before_growth() {
+        let store = sparkles_core::store::Store::in_memory(Default::default());
+        let snap = store.snapshot();
+        let terms = Terms::new(snap);
+        let same_as = terms
+            .id_for(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                crate::equiv::OWL_SAME_AS,
+            )))
+            .unwrap();
+        let guard = crate::equiv::SameAsSchemaGuard::new(same_as, &terms).unwrap();
+        let plan = crate::equiv::SameAsPlan {
+            same_as,
+            irreflexive: true,
+            replaced: FxHashSet::default(),
+            unary_eq: Vec::new(),
+            plural_sensitive: Vec::new(),
+            dtype_sensitive: Vec::new(),
+            self_mode: vec![crate::equiv::SameAsSelfMode::None],
+            rdf1_triple: None,
+            pinned: FxHashSet::default(),
+            list_ids: None,
+        };
+        let make_edges = || -> Vec<(usize, Vec<Triple>)> {
+            vec![(
+                0,
+                (0..50_000u64)
+                    .map(|i| [10_000 + i, same_as, 100_000 + i])
+                    .collect(),
+            )]
+        };
+
+        // 50,000 extracted `[u64; 2]` edges need at least 800 KiB (>= 1 MiB capacity).
+        // A 256 KiB budget must deterministically refuse inside `extract_same_as_events`.
+        let tight = Budget::new(Some(256 * 1024));
+        let tight_limits = Limits {
+            max_iterations: 1,
+            max_inferred: usize::MAX,
+            cancel: None,
+            deadline: None,
+            progress: None,
+            budget: tight,
+            closures: true,
+            magic: None,
+            sampled_planning: false,
+        };
+        let mut results = make_edges();
+        let err = extract_same_as_events(&mut results, &plan, &guard, &tight_limits)
+            .err()
+            .expect("256 KiB budget must refuse 50,000 extracted equality edges");
+        assert!(
+            BudgetFailure::from_anyhow(&err).is_some(),
+            "expected BudgetFailure, got {err:#}"
+        );
+
+        // Under an ample budget, extraction succeeds, charges >= capacity, and releases on drop.
+        let ample = Budget::new(Some(8 * 1024 * 1024));
+        let ample_limits = Limits {
+            budget: ample.clone(),
+            ..tight_limits
+        };
+        let mut results_ok = make_edges();
+        let (batch, held) =
+            extract_same_as_events(&mut results_ok, &plan, &guard, &ample_limits).unwrap();
+        assert_eq!(batch.edges.len(), 50_000);
+        assert!(results_ok[0].1.is_empty());
+        assert!(
+            held.bytes() >= batch.edges.capacity() * size_of::<[u64; 2]>(),
+            "held={} < edge_cap_bytes={}",
+            held.bytes(),
+            batch.edges.capacity() * size_of::<[u64; 2]>()
+        );
+        drop((batch, held));
+        assert_eq!(ample.used(), 0);
+    }
 }
 
 #[cfg(test)]

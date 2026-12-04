@@ -2487,24 +2487,27 @@ mod tests {
         let base = crate::facts::Base::new(snap, &[sparkles_core::id::Id::DEFAULT_GRAPH]).unwrap();
 
         // Poll 1 = entry check, Poll 2 = between-scan check (subject scan is empty),
-        // Poll 3 = first 1,024 raw rows discarded by graph filtering inside `Osp`.
-        // Refusing on poll 3 proves inner raw-row polling ran and stopped well before
-        // scanning all 4,500 rows (which would trigger 4+ inner polls).
+        // Poll 3 = first 1,024 raw rows discarded by graph filtering inside `Osp`,
+        // Poll 4 = second 1,024 raw rows (2,048 total).
+        // Refusing on poll 4 cannot be satisfied by a final-flush-only scan (at most 3
+        // polls) and stops well before scanning all 4,500 rows (which would trigger 7 polls).
         let polls = AtomicUsize::new(0);
         let err = guard
             .base_has_custom(&base, &mut || {
                 let n = polls.fetch_add(1, Ordering::Relaxed) + 1;
-                if n >= 3 {
+                if n >= 4 {
                     anyhow::bail!("reasoning cancelled at poll {n}");
                 }
                 Ok(())
             })
             .expect_err("base_has_custom must cancel mid-scan across unselected-graph rows");
-        assert!(err.to_string().contains("cancelled at poll 3"), "{err:#}");
-        assert_eq!(polls.load(Ordering::Relaxed), 3);
+        assert!(err.to_string().contains("cancelled at poll 4"), "{err:#}");
+        assert_eq!(polls.load(Ordering::Relaxed), 4);
 
-        // 2. `EquivTable::try_extra_derived_selfs` polls `stopped` mid-walk on a large class
-        //    (entry poll returns false; inner class walk triggers poll 2 at tick 1,024).
+        // 2. `EquivTable::try_extra_derived_selfs` polls `stopped` mid-walk on a 4,001-member
+        //    class: poll 1 = entry check, poll 2 = tick 1,024, poll 3 = tick 2,048.
+        //    Refusing on poll 3 cannot be satisfied by entry + post-walk checks alone (at
+        //    most 2 polls) and proves early exit before finishing all 4,001 members.
         let budget = Budget::unlimited();
         let mut uf = EquivTable::new(1, true, FxHashSet::default(), &budget).unwrap();
         for i in 0..4_000u64 {
@@ -2513,13 +2516,13 @@ mod tests {
         uf.record_derived_self_class(10_000).unwrap();
         let walk_polls = AtomicUsize::new(0);
         let err2 = uf
-            .try_extra_derived_selfs(&budget, &|| walk_polls.fetch_add(1, Ordering::Relaxed) >= 1)
+            .try_extra_derived_selfs(&budget, &|| walk_polls.fetch_add(1, Ordering::Relaxed) >= 2)
             .expect_err("try_extra_derived_selfs must cancel mid-class-walk");
         assert!(err2.to_string().contains("cancelled"), "{err2:#}");
         assert_eq!(
             walk_polls.load(Ordering::Relaxed),
-            2,
-            "entry poll (1) passes; inner class-walk poll (2) stops early"
+            3,
+            "entry poll (1) and first inner poll (2) pass; second inner poll (3) stops early"
         );
     }
 }

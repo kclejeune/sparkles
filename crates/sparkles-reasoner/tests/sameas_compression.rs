@@ -979,36 +979,43 @@ fn tight_memory_budget_charges_overlap_rematerialization_and_equality_batch() {
         "expected write-phase refusal, got: {err:#}"
     );
 
-    // 2. Large dynamically derived equality edge batch (`prp-fp` produces O(m^2) candidate
-    //    merge edges in iteration 1): a cap above setup cost (measured on a single FP value)
-    //    but below the large batch's peak must refuse specifically inside iteration 1.
+    // 2. Large dynamically derived equality edge batch (`prp-fp` on 300 values generates
+    //    300 * 299 = 89,700 candidate edges -> > 2.1 MiB in candidate outputs + > 1.4 MiB
+    //    in extracted edges regardless of Rayon thread count). A fixed cap strictly above
+    //    the single-value baseline and well below the minimum live edge-batch memory refuses
+    //    deterministically across 1..=32+ Rayon threads.
     let small_fp = store("ex:fp a owl:FunctionalProperty . ex:hub ex:fp ex:v0 .");
     let small_closed =
         infer_compressed(small_fp.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
 
     let mut fp_ttl = String::from("ex:fp a owl:FunctionalProperty .\n");
-    for i in 0..250 {
+    for i in 0..300 {
         fp_ttl += &format!("ex:hub ex:fp ex:v{i} .\n");
     }
     let s2 = store(&fp_ttl);
     let full_fp = infer_compressed(s2.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
+    let min_batch_bytes =
+        300 * 299 * (std::mem::size_of::<[u64; 3]>() + std::mem::size_of::<[u64; 2]>());
     assert!(
-        full_fp.peak_bytes() > small_closed.peak_bytes(),
-        "large FP equality batch peak ({}) must exceed small baseline ({})",
+        full_fp.peak_bytes() as usize >= min_batch_bytes,
+        "large FP equality batch peak ({}) must charge at least candidate + extracted edges ({})",
         full_fp.peak_bytes(),
-        small_closed.peak_bytes()
+        min_batch_bytes
     );
-    // Setting the cap just below `full_fp.peak_bytes()` lets `prp-fp` evaluation complete
-    // and exercises the charged edge-extraction buffer in iteration 1.
-    let iter_cap = (full_fp.peak_bytes() as usize).saturating_sub(128 * 1024);
-    assert!(iter_cap > small_closed.peak_bytes() as usize);
+    // Cap at baseline + 1 MiB (or 60% of `min_batch_bytes` if baseline is larger at high
+    // thread counts), staying comfortably above setup and well below the >3.5 MiB edge batch.
+    let iter_cap = (small_closed.peak_bytes() as usize + 512 * 1024).min(min_batch_bytes * 2 / 3);
+    assert!(
+        iter_cap < min_batch_bytes,
+        "iter_cap={iter_cap} must stay below min_batch_bytes={min_batch_bytes}"
+    );
     let bounded = ReasonOptions {
         max_memory: Some(iter_cap),
         ..opts_compressed()
     };
     let err2 = infer_compressed(s2.snapshot(), &Profile::OwlRl, &bounded)
         .err()
-        .expect("cap just below peak must refuse large equality edge batch during iteration");
+        .expect("bounded cap must refuse large equality edge batch during iteration");
     assert!(
         err2.downcast_ref::<MemoryLimitExceeded>().is_some(),
         "expected MemoryLimitExceeded, got {err2:#}"
