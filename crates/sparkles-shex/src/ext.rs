@@ -205,6 +205,7 @@ impl Cx<'_, '_, '_> {
         let error = &self.error;
         let value = |v: Id, tc: TcId| env.value(shape, tc, v, read, error);
         let saved_budget_used = self.budget.used;
+        let cache_gen = env.neigh_cache_reclaim_gen();
         let t = match matcher::matches_budgeted(
             shape,
             &neigh,
@@ -220,7 +221,7 @@ impl Cx<'_, '_, '_> {
                     err.downcast_ref::<sparkles_core::Error>(),
                     Some(sparkles_core::Error::BudgetExceeded(b))
                         if b.kind == sparkles_core::BudgetKind::Memory
-                ) && env.clear_neigh_cache() =>
+                ) && env.reclaim_neigh_cache_since(cache_gen) =>
             {
                 self.budget.used = saved_budget_used;
                 matcher::matches_budgeted(

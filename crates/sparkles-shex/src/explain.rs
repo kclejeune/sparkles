@@ -195,6 +195,7 @@ impl Explainer<'_, '_, '_> {
             let value = |v: Id, tc| env.value(shape, tc, v, self.read, &RefCell::new(None));
             let mut budget = Budget::new(env.max_partitions);
             w.cx.failure = None;
+            let cache_gen = env.neigh_cache_reclaim_gen();
             let r = match matcher::matches_budgeted(
                 shape,
                 &neigh,
@@ -210,7 +211,7 @@ impl Explainer<'_, '_, '_> {
                         err.downcast_ref::<sparkles_core::Error>(),
                         Some(sparkles_core::Error::BudgetExceeded(b))
                             if b.kind == sparkles_core::BudgetKind::Memory
-                    ) && env.clear_neigh_cache() =>
+                    ) && env.reclaim_neigh_cache_since(cache_gen) =>
                 {
                     let mut budget = Budget::new(env.max_partitions);
                     w.cx.failure = None;

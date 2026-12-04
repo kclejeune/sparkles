@@ -234,7 +234,10 @@ impl CompiledSchema {
 
     /// A compiled schema from its compiled form (the compiler; hand-built tests).
     #[doc(hidden)]
-    pub fn from_ir(ir: ir::Ir, prefixes: PrefixMap, base: Option<String>) -> CompiledSchema {
+    pub fn from_ir(mut ir: ir::Ir, prefixes: PrefixMap, base: Option<String>) -> CompiledSchema {
+        for shape in &mut ir.shapes {
+            shape.flat_each_of = ir::is_flat_each_of_te(&shape.te, shape.root, shape.tcs.len());
+        }
         CompiledSchema { ir, prefixes, base }
     }
 }

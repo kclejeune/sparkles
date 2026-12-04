@@ -150,8 +150,9 @@ pub struct ShapeIr {
     pub class: ShapeClass,
     /// `true` when `root` consists solely of independently bounded triple constraints
     /// (a single `Te::Tc` or a `{1,1}` `Te::EachOf` tree covering every `TcId` once),
-    /// eligible for the exact lower-bound flow feasibility check.
-    pub flat_each_of: bool,
+    /// eligible for the exact lower-bound flow feasibility check. Recomputed at
+    /// [`crate::CompiledSchema::from_ir`] so callers cannot pass a stale value.
+    pub(crate) flat_each_of: bool,
     pub sem_acts: Vec<SemAct>,
     /// the shapes this one extends, `None` for a shape that extends nothing
     pub ext: Option<ExtPlan>,
@@ -165,17 +166,23 @@ pub(crate) fn is_flat_each_of_te(te: &[Te], root: Option<TeId>, ntc: usize) -> b
     let Some(root) = root else {
         return false;
     };
-    let mut seen = vec![false; ntc];
+    let mut seen_tc = vec![false; ntc];
+    let mut seen_te = vec![false; te.len()];
     let mut visited = 0usize;
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
-        match &te[id.index()] {
+        let tid = id.index();
+        if tid >= te.len() || seen_te[tid] {
+            return false;
+        }
+        seen_te[tid] = true;
+        match &te[tid] {
             Te::Tc(tc) => {
                 let idx = tc.index();
-                if idx >= ntc || seen[idx] {
+                if idx >= ntc || seen_tc[idx] {
                     return false;
                 }
-                seen[idx] = true;
+                seen_tc[idx] = true;
                 visited += 1;
             }
             Te::EachOf {

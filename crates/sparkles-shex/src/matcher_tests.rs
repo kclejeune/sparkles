@@ -1117,7 +1117,7 @@ fn mid_flow_cancellation_and_deadline_propagate_promptly() {
     for ci in 0..k {
         n_fwd += k - ci;
     }
-    let mut net = FlowNet::new(n_nodes, n_fwd * 2, None).unwrap();
+    let mut net = FlowNet::new(n_nodes, n_fwd * 2, None, &mut || Ok(())).unwrap();
     let class_base = 3u32;
     let tc_base = 3u32 + k as u32;
     for ci in 0..k {

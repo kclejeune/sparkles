@@ -668,12 +668,13 @@ fn general<A: Acts>(
     } else {
         Vec::new()
     };
-    let max_pred_tcs = shape
-        .preds
-        .iter()
-        .map(|(_, _, tcs)| tcs.len() + 1)
-        .max()
-        .unwrap_or(0);
+    let mut work = 0usize;
+    let mut check = || match_opts.check();
+    let mut max_pred_tcs = 0usize;
+    for (_, _, tcs) in &shape.preds {
+        poll_controls(&mut work, &mut check)?;
+        max_pred_tcs = max_pred_tcs.max(tcs.len() + 1);
+    }
     let mut class_store = ClassStore::new(max_pred_tcs, match_opts.memory)?;
     let mut opts: SmallVec<[u32; 4]> = if max_pred_tcs > 4 {
         SmallVec::with_capacity(max_pred_tcs)
@@ -681,11 +682,11 @@ fn general<A: Acts>(
         SmallVec::new()
     };
     let mut unknown = false;
-    let mut work = 0usize;
-    let mut check = || match_opts.check();
     for (e, (pred, _, tcs)) in shape.preds.iter().enumerate() {
+        poll_controls(&mut work, &mut check)?;
         let extra = shape.extra.iter().any(|x| x == pred);
         for &v in neigh.values.get(e).map_or(&[][..], |v| v) {
+            poll_controls(&mut work, &mut check)?;
             opts.clear();
             let mut sure = false;
             for &tc in tcs {
@@ -724,19 +725,12 @@ fn general<A: Acts>(
         // no expression: no `preds`, so no arcs
         return Ok(if unknown { Tri::Unknown } else { Tri::True });
     };
-    // caps (the drop choice is unbounded) and the minimum counts every match needs
-    let mut cap: Vec<u64> = shape.max_occ.iter().map(|m| m.unwrap_or(INF)).collect();
-    cap.resize(ntc, INF);
-    cap.push(INF);
-    let mut need = vec![0u64; ntc];
-    min_need(shape, root, 1, &mut need);
-    if (0..ntc).any(|t| fixed[t] > cap[t]) {
-        return Ok(Tri::False);
-    }
     // Exact lower-bound flow feasibility for independently bounded flat `EachOf` shapes.
     // Nested/repeating `OneOf` and repeating/optional `EachOf` remain on `Search` below.
-    // When semantic actions must still enumerate assignments (`advisory == true`), flow
-    // only prunes infeasible shapes and does not charge an extra partition.
+    // Run before backtracking-only setup (`cap`, `need`, `min_need`, `avail`) so
+    // non-advisory flow avoids unused allocations and scans. When semantic actions must
+    // still enumerate assignments (`advisory == true`), flow only prunes infeasible
+    // shapes and does not charge an extra partition.
     if match_opts.use_flow && is_flat_each_of(shape) {
         let advisory = arc_acts && !unknown;
         let feasible = flat_each_of_feasible(shape, &fixed, classes, budget, match_opts, advisory)?;
@@ -750,19 +744,49 @@ fn general<A: Acts>(
             return Ok(if unknown { Tri::Unknown } else { Tri::True });
         }
     }
+    // caps (the drop choice is unbounded) and the minimum counts every match needs
+    let mut cap = Vec::with_capacity(ntc + 1);
+    for m in &shape.max_occ {
+        poll_controls(&mut work, &mut check)?;
+        cap.push(m.unwrap_or(INF));
+    }
+    while cap.len() < ntc {
+        poll_controls(&mut work, &mut check)?;
+        cap.push(INF);
+    }
+    cap.push(INF);
+    let mut need = vec![0u64; ntc];
+    min_need(shape, root, 1, &mut need, &mut work, &mut check)?;
+    for t in 0..ntc {
+        poll_controls(&mut work, &mut check)?;
+        if fixed[t] > cap[t] {
+            return Ok(Tri::False);
+        }
+    }
     // avail[ci * ntc + t]: the arcs of classes ci.. that may go to t
     let mut avail = vec![0u64; (classes.len() + 1) * ntc];
     for ci in (0..classes.len()).rev() {
+        poll_controls(&mut work, &mut check)?;
         let (head, tail) = avail.split_at_mut((ci + 1) * ntc);
-        head[ci * ntc..].copy_from_slice(&tail[..ntc]);
+        for (dst, src) in head[ci * ntc..]
+            .chunks_mut(CONTROL_CHECK_EVERY)
+            .zip(tail[..ntc].chunks(CONTROL_CHECK_EVERY))
+        {
+            check()?;
+            dst.copy_from_slice(src);
+        }
         for &o in &classes[ci].opts {
+            poll_controls(&mut work, &mut check)?;
             if o != drop {
                 head[ci * ntc + o as usize] += classes[ci].arcs.len() as u64;
             }
         }
     }
-    if (0..ntc).any(|t| fixed[t] + avail[t] < need[t]) {
-        return Ok(Tri::False);
+    for t in 0..ntc {
+        poll_controls(&mut work, &mut check)?;
+        if fixed[t] + avail[t] < need[t] {
+            return Ok(Tri::False);
+        }
     }
     let mut counts = fixed.clone();
     counts.push(0);
@@ -828,7 +852,12 @@ fn flow_network_bytes(n_nodes: usize, n_edges: usize) -> Option<u64> {
 }
 
 impl FlowNet {
-    fn new(n_nodes: usize, n_edges: usize, memory: Option<&OutputBudget>) -> anyhow::Result<Self> {
+    fn new(
+        n_nodes: usize,
+        n_edges: usize,
+        memory: Option<&OutputBudget>,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
         let bytes = flow_network_bytes(n_nodes, n_edges)
             .filter(|_| n_nodes < FLOW_NONE as usize && n_edges < FLOW_NONE as usize)
             .ok_or_else(mem_overflow)?;
@@ -836,11 +865,21 @@ impl FlowNet {
             Some(mem) => Some(mem.reserve(bytes)?),
             None => None,
         };
+        let mut head = Vec::with_capacity(n_nodes);
+        let mut level = Vec::with_capacity(n_nodes);
+        let mut cur = Vec::with_capacity(n_nodes);
+        while head.len() < n_nodes {
+            check()?;
+            let next = (head.len() + CONTROL_CHECK_EVERY).min(n_nodes);
+            head.resize(next, FLOW_NONE);
+            level.resize(next, FLOW_NONE);
+            cur.resize(next, FLOW_NONE);
+        }
         Ok(Self {
-            head: vec![FLOW_NONE; n_nodes],
+            head,
             edges: Vec::with_capacity(n_edges),
-            level: vec![FLOW_NONE; n_nodes],
-            cur: vec![FLOW_NONE; n_nodes],
+            level,
+            cur,
             queue: Vec::with_capacity(n_nodes),
             dfs_node: Vec::with_capacity(n_nodes),
             dfs_edge: Vec::with_capacity(n_nodes),
@@ -871,8 +910,10 @@ impl FlowNet {
         work: &mut usize,
         check: &mut dyn FnMut() -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
-        check()?;
-        self.level.fill(FLOW_NONE);
+        for chunk in self.level.chunks_mut(CONTROL_CHECK_EVERY) {
+            check()?;
+            chunk.fill(FLOW_NONE);
+        }
         self.level[FLOW_SRC as usize] = 0;
         self.queue.clear();
         self.queue.push(FLOW_SRC);
@@ -903,7 +944,14 @@ impl FlowNet {
         let mut total = 0u64;
         let mut work = 0usize;
         while self.bfs(&mut work, check)? {
-            self.cur.copy_from_slice(&self.head);
+            for (dst, src) in self
+                .cur
+                .chunks_mut(CONTROL_CHECK_EVERY)
+                .zip(self.head.chunks(CONTROL_CHECK_EVERY))
+            {
+                check()?;
+                dst.copy_from_slice(src);
+            }
             self.dfs_node.clear();
             self.dfs_edge.clear();
             self.dfs_node.push(FLOW_SRC);
@@ -1075,7 +1123,7 @@ fn flat_each_of_feasible(
         .and_then(|n| n.checked_add(ntc))
         .ok_or_else(mem_overflow)?;
     let n_edges = n_fwd.checked_mul(2).ok_or_else(mem_overflow)?;
-    let mut net = FlowNet::new(n_nodes, n_edges, match_opts.memory)?;
+    let mut net = FlowNet::new(n_nodes, n_edges, match_opts.memory, &mut check)?;
     // Charge the partition only after FlowNet memory admission succeeds so a memory
     // refusal (e.g. before a cache-eviction retry) never consumes partition budget.
     if !advisory {
@@ -1127,14 +1175,23 @@ fn flat_each_of_feasible(
 /// The least number of arcs of each constraint in any match: the product of the
 /// minimum cardinalities from the constraint up to the root, 0 below a OneOf with
 /// several branches.
-fn min_need(shape: &ShapeIr, te: TeId, factor: u64, need: &mut [u64]) {
+fn min_need(
+    shape: &ShapeIr,
+    te: TeId,
+    factor: u64,
+    need: &mut [u64],
+    work: &mut usize,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    poll_controls(work, check)?;
     match &shape.te[te.index()] {
         Te::Tc(tc) => {
-            need[tc.index()] = factor.saturating_mul(u64::from(shape.tcs[tc.index()].min))
+            need[tc.index()] = factor.saturating_mul(u64::from(shape.tcs[tc.index()].min));
         }
         Te::EachOf { kids, min, .. } => {
+            let f = factor.saturating_mul(u64::from(*min));
             for &k in kids {
-                min_need(shape, k, factor.saturating_mul(u64::from(*min)), need);
+                min_need(shape, k, f, need, work, check)?;
             }
         }
         Te::OneOf { kids, min, .. } => {
@@ -1144,10 +1201,11 @@ fn min_need(shape: &ShapeIr, te: TeId, factor: u64, need: &mut [u64]) {
                 0
             };
             for &k in kids {
-                min_need(shape, k, f, need);
+                min_need(shape, k, f, need, work, check)?;
             }
         }
     }
+    Ok(())
 }
 
 /// Does the count vector match the expression once?
