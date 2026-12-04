@@ -41,6 +41,7 @@ use crate::semact::ActCtx;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use sparkles_core::id::Id;
+use sparkles_core::sparql::output::{OutputBudget, OutputReservation};
 use sparkles_core::{Budget as Exceeded, BudgetKind};
 
 /// The partitions one match may still try ([`crate::ValidateOptions::max_partitions`]).
@@ -84,7 +85,29 @@ pub fn matches(
     budget: &mut Budget,
     acts: &mut ActCtx<'_>,
 ) -> anyhow::Result<Tri> {
-    matches_with(shape, neigh, read, budget, acts)
+    matches_inner(shape, neigh, read, budget, acts, MatchOpts::default())
+}
+
+/// [`matches`], charging temporary flow-network buffers to `memory` before allocation.
+pub(crate) fn matches_budgeted(
+    shape: &ShapeIr,
+    neigh: &Neigh,
+    read: &dyn Fn(Id, TcId) -> Tri,
+    budget: &mut Budget,
+    acts: &mut ActCtx<'_>,
+    memory: &OutputBudget,
+) -> anyhow::Result<Tri> {
+    matches_inner(
+        shape,
+        neigh,
+        read,
+        budget,
+        acts,
+        MatchOpts {
+            memory: Some(memory),
+            use_flow: true,
+        },
+    )
 }
 
 /// What matching needs of semantic actions: the registry through an [`ActCtx`], or a
@@ -147,12 +170,83 @@ struct Class {
     arcs: Vec<ArcAt>,
 }
 
+/// Execution controls for matching.
+#[derive(Clone, Copy)]
+struct MatchOpts<'a> {
+    memory: Option<&'a OutputBudget>,
+    use_flow: bool,
+}
+
+impl Default for MatchOpts<'_> {
+    fn default() -> Self {
+        Self {
+            memory: None,
+            use_flow: true,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn matches_with<A: Acts>(
     shape: &ShapeIr,
     neigh: &Neigh,
     read: &dyn Fn(Id, TcId) -> Tri,
     budget: &mut Budget,
     acts: &mut A,
+) -> anyhow::Result<Tri> {
+    matches_inner(shape, neigh, read, budget, acts, MatchOpts::default())
+}
+
+#[cfg(test)]
+pub(crate) fn matches_with_memory<A: Acts>(
+    shape: &ShapeIr,
+    neigh: &Neigh,
+    read: &dyn Fn(Id, TcId) -> Tri,
+    budget: &mut Budget,
+    acts: &mut A,
+    memory: &OutputBudget,
+) -> anyhow::Result<Tri> {
+    matches_inner(
+        shape,
+        neigh,
+        read,
+        budget,
+        acts,
+        MatchOpts {
+            memory: Some(memory),
+            use_flow: true,
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn matches_backtrack<A: Acts>(
+    shape: &ShapeIr,
+    neigh: &Neigh,
+    read: &dyn Fn(Id, TcId) -> Tri,
+    budget: &mut Budget,
+    acts: &mut A,
+) -> anyhow::Result<Tri> {
+    matches_inner(
+        shape,
+        neigh,
+        read,
+        budget,
+        acts,
+        MatchOpts {
+            memory: None,
+            use_flow: false,
+        },
+    )
+}
+
+fn matches_inner<A: Acts>(
+    shape: &ShapeIr,
+    neigh: &Neigh,
+    read: &dyn Fn(Id, TcId) -> Tri,
+    budget: &mut Budget,
+    acts: &mut A,
+    opts: MatchOpts<'_>,
 ) -> anyhow::Result<Tri> {
     if neigh.closed_violation.is_some() {
         return Ok(Tri::False);
@@ -165,7 +259,7 @@ pub(crate) fn matches_with<A: Acts>(
     let verdict = if shape.class == ShapeClass::Flat && !arc_acts && is_flat(shape) {
         flat(shape, neigh, read)
     } else {
-        general(shape, neigh, read, budget, acts, arc_acts)?
+        general(shape, neigh, read, budget, acts, arc_acts, opts)?
     };
     if verdict == Tri::True
         && !shape.sem_acts.is_empty()
@@ -197,6 +291,38 @@ fn is_flat(shape: &ShapeIr) -> bool {
         },
     };
     root_ok && shape.preds.iter().all(|(_, _, tcs)| tcs.len() == 1)
+}
+
+/// Does `root` consist solely of independently bounded triple constraints: a single
+/// triple constraint, or a `{1,1}` `EachOf` tree whose leaves cover every constraint in
+/// `shape.tcs` once? Nested or repeating `OneOf` and repeating/optional `EachOf` are
+/// excluded so they remain on the exact backtracking path.
+fn is_flat_each_of(shape: &ShapeIr, root: TeId) -> bool {
+    let ntc = shape.tcs.len();
+    let mut seen = SmallVec::<[bool; 32]>::from_elem(false, ntc);
+    let mut visited = 0usize;
+    let mut stack = SmallVec::<[TeId; 16]>::new();
+    stack.push(root);
+    while let Some(te) = stack.pop() {
+        match &shape.te[te.index()] {
+            Te::Tc(tc) => {
+                let idx = tc.index();
+                if idx >= ntc || seen[idx] {
+                    return false;
+                }
+                seen[idx] = true;
+                visited += 1;
+            }
+            Te::EachOf {
+                kids,
+                min: 1,
+                max: Some(1),
+                ..
+            } => stack.extend_from_slice(kids),
+            _ => return false,
+        }
+    }
+    visited == ntc
 }
 
 /// The value of an arc for a constraint: `True` without a value expression.
@@ -250,6 +376,7 @@ fn general<A: Acts>(
     budget: &mut Budget,
     acts: &mut A,
     arc_acts: bool,
+    match_opts: MatchOpts<'_>,
 ) -> anyhow::Result<Tri> {
     let ntc = shape.tcs.len();
     let drop = ntc as u32;
@@ -261,6 +388,7 @@ fn general<A: Acts>(
         Vec::new()
     };
     let mut classes: Vec<Class> = Vec::new();
+    let mut class_index: Option<FxHashMap<SmallVec<[u32; 4]>, usize>> = None;
     let mut unknown = false;
     for (e, (pred, _, tcs)) in shape.preds.iter().enumerate() {
         let extra = shape.extra.iter().any(|x| x == pred);
@@ -290,12 +418,30 @@ fn general<A: Acts>(
                     fixed_arcs[tc as usize].push((e as u32, v));
                 }
             } else {
-                match classes.iter_mut().find(|c| c.opts == opts) {
-                    Some(c) => c.arcs.push((e as u32, v)),
-                    None => classes.push(Class {
-                        opts,
-                        arcs: vec![(e as u32, v)],
-                    }),
+                let existing = match &class_index {
+                    Some(map) => map.get(&opts).copied(),
+                    None => classes.iter().position(|c| c.opts == opts),
+                };
+                match existing {
+                    Some(ci) => classes[ci].arcs.push((e as u32, v)),
+                    None => {
+                        let ci = classes.len();
+                        if let Some(map) = &mut class_index {
+                            map.insert(opts.clone(), ci);
+                        } else if ci == 16 {
+                            let mut map = FxHashMap::default();
+                            map.reserve(32);
+                            for (i, c) in classes.iter().enumerate() {
+                                map.insert(c.opts.clone(), i);
+                            }
+                            map.insert(opts.clone(), ci);
+                            class_index = Some(map);
+                        }
+                        classes.push(Class {
+                            opts,
+                            arcs: vec![(e as u32, v)],
+                        });
+                    }
                 }
             }
         }
@@ -312,6 +458,20 @@ fn general<A: Acts>(
     min_need(shape, root, 1, &mut need);
     if (0..ntc).any(|t| fixed[t] > cap[t]) {
         return Ok(Tri::False);
+    }
+    // Exact lower-bound flow feasibility for independently bounded flat `EachOf` shapes.
+    // Nested/repeating `OneOf` and repeating/optional `EachOf` remain on `Search` below.
+    if match_opts.use_flow && is_flat_each_of(shape, root) {
+        let feasible = flat_each_of_feasible(shape, &fixed, &classes, budget, match_opts.memory)?;
+        if !feasible {
+            return Ok(Tri::False);
+        }
+        if !arc_acts || unknown {
+            if classes.is_empty() {
+                budget.charge(1)?;
+            }
+            return Ok(if unknown { Tri::Unknown } else { Tri::True });
+        }
     }
     // avail[ci * ntc + t]: the arcs of classes ci.. that may go to t
     let mut avail = vec![0u64; (classes.len() + 1) * ntc];
@@ -352,6 +512,327 @@ fn general<A: Acts>(
         (true, true) => Tri::Unknown,
         (true, false) => Tri::True,
     })
+}
+
+const FLOW_NONE: u32 = u32::MAX;
+const FLOW_SRC: u32 = 0;
+const FLOW_SNK: u32 = 1;
+const FLOW_OVERFLOW: u32 = 2;
+
+#[derive(Clone, Copy)]
+struct FlowEdge {
+    to: u32,
+    next: u32,
+    cap: u64,
+}
+
+/// Iterative Dinic max-flow network with pre-admitted buffer memory.
+struct FlowNet {
+    head: Vec<u32>,
+    edges: Vec<FlowEdge>,
+    level: Vec<u32>,
+    cur: Vec<u32>,
+    queue: Vec<u32>,
+    dfs_node: Vec<u32>,
+    dfs_edge: Vec<u32>,
+    // Keep the reservation last so all buffers are freed before credit is released.
+    _reservation: Option<OutputReservation>,
+}
+
+fn flow_network_bytes(n_nodes: usize, n_edges: usize) -> Option<u64> {
+    let per_node = 6u64.checked_mul(std::mem::size_of::<u32>() as u64)?;
+    let node_bytes = u64::try_from(n_nodes).ok()?.checked_mul(per_node)?;
+    let edge_bytes = u64::try_from(n_edges)
+        .ok()?
+        .checked_mul(std::mem::size_of::<FlowEdge>() as u64)?;
+    node_bytes
+        .checked_add(edge_bytes)?
+        .checked_add(std::mem::size_of::<FlowNet>() as u64)
+}
+
+impl FlowNet {
+    fn new(n_nodes: usize, n_edges: usize, memory: Option<&OutputBudget>) -> anyhow::Result<Self> {
+        let bytes = flow_network_bytes(n_nodes, n_edges)
+            .filter(|_| n_nodes < FLOW_NONE as usize && n_edges < FLOW_NONE as usize)
+            .ok_or_else(|| {
+                sparkles_core::Error::BudgetExceeded(Exceeded {
+                    kind: BudgetKind::Memory,
+                    limit: 0,
+                    requested: u64::MAX,
+                })
+            })?;
+        let reservation = match memory {
+            Some(mem) => Some(mem.reserve(bytes)?),
+            None => None,
+        };
+        Ok(Self {
+            head: vec![FLOW_NONE; n_nodes],
+            edges: Vec::with_capacity(n_edges),
+            level: vec![FLOW_NONE; n_nodes],
+            cur: vec![FLOW_NONE; n_nodes],
+            queue: Vec::with_capacity(n_nodes),
+            dfs_node: Vec::with_capacity(n_nodes),
+            dfs_edge: Vec::with_capacity(n_nodes),
+            _reservation: reservation,
+        })
+    }
+
+    #[inline]
+    fn add_edge(&mut self, u: u32, v: u32, cap: u64) {
+        let fwd = self.edges.len() as u32;
+        self.edges.push(FlowEdge {
+            to: v,
+            next: self.head[u as usize],
+            cap,
+        });
+        self.head[u as usize] = fwd;
+        let rev = self.edges.len() as u32;
+        self.edges.push(FlowEdge {
+            to: u,
+            next: self.head[v as usize],
+            cap: 0,
+        });
+        self.head[v as usize] = rev;
+    }
+
+    fn bfs(&mut self) -> bool {
+        self.level.fill(FLOW_NONE);
+        self.level[FLOW_SRC as usize] = 0;
+        self.queue.clear();
+        self.queue.push(FLOW_SRC);
+        let mut head = 0usize;
+        while head < self.queue.len() {
+            let u = self.queue[head];
+            head += 1;
+            let snk_level = self.level[FLOW_SNK as usize];
+            if snk_level != FLOW_NONE && self.level[u as usize] >= snk_level {
+                break;
+            }
+            let next_level = self.level[u as usize] + 1;
+            let mut e = self.head[u as usize];
+            while e != FLOW_NONE {
+                let edge = self.edges[e as usize];
+                if edge.cap > 0 && self.level[edge.to as usize] == FLOW_NONE {
+                    self.level[edge.to as usize] = next_level;
+                    self.queue.push(edge.to);
+                }
+                e = edge.next;
+            }
+        }
+        self.level[FLOW_SNK as usize] != FLOW_NONE
+    }
+
+    fn max_flow(&mut self) -> u64 {
+        let mut total = 0u64;
+        while self.bfs() {
+            self.cur.copy_from_slice(&self.head);
+            self.dfs_node.clear();
+            self.dfs_edge.clear();
+            self.dfs_node.push(FLOW_SRC);
+            while let Some(&u) = self.dfs_node.last() {
+                if u == FLOW_SNK {
+                    let mut pushed = u64::MAX;
+                    for &e in &self.dfs_edge {
+                        pushed = pushed.min(self.edges[e as usize].cap);
+                    }
+                    let mut first_sat = usize::MAX;
+                    for (i, &e) in self.dfs_edge.iter().enumerate() {
+                        self.edges[e as usize].cap -= pushed;
+                        self.edges[(e ^ 1) as usize].cap += pushed;
+                        if self.edges[e as usize].cap == 0 && first_sat == usize::MAX {
+                            first_sat = i;
+                        }
+                    }
+                    total += pushed;
+                    debug_assert!(first_sat < self.dfs_edge.len());
+                    let sat_node = self.dfs_node[first_sat] as usize;
+                    let sat_edge = self.dfs_edge[first_sat];
+                    if self.cur[sat_node] == sat_edge {
+                        self.cur[sat_node] = self.edges[sat_edge as usize].next;
+                    }
+                    self.dfs_node.truncate(first_sat + 1);
+                    self.dfs_edge.truncate(first_sat);
+                    continue;
+                }
+                let want_level = self.level[u as usize] + 1;
+                let mut advanced = false;
+                while self.cur[u as usize] != FLOW_NONE {
+                    let e = self.cur[u as usize];
+                    let edge = self.edges[e as usize];
+                    if edge.cap > 0 && self.level[edge.to as usize] == want_level {
+                        self.dfs_edge.push(e);
+                        self.dfs_node.push(edge.to);
+                        advanced = true;
+                        break;
+                    }
+                    self.cur[u as usize] = edge.next;
+                }
+                if !advanced {
+                    self.level[u as usize] = FLOW_NONE;
+                    self.dfs_node.pop();
+                    if let Some(prev_e) = self.dfs_edge.pop() {
+                        let parent = *self.dfs_node.last().unwrap() as usize;
+                        if self.cur[parent] == prev_e {
+                            self.cur[parent] = self.edges[prev_e as usize].next;
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+}
+
+/// Exact lower-bound circulation / max-flow feasibility for one flat `EachOf` shape.
+///
+/// Every class `ci` must route all `classes[ci].arcs.len()` arcs to its allowed choices
+/// (`opts`, including the `drop` choice for legal `EXTRA` arcs), while every triple
+/// constraint `t` receives between `rem_lo[t]` and `rem_hi[t]` arcs beyond `fixed[t]`.
+///
+/// Reducing the lower-bound circulation to a single standard `SRC -> SNK` max-flow:
+/// * `SRC -> C_ci` has capacity `count_ci` (sum = `total_arcs`);
+/// * `C_ci -> U_t` (for `t < ntc`) has capacity `count_ci`;
+/// * `C_ci -> OVERFLOW` (for `drop`) has capacity `count_ci`;
+/// * `U_t -> SNK` has capacity `rem_lo[t]` (demands the lower bound);
+/// * `U_t -> OVERFLOW` has capacity `rem_hi[t] - rem_lo[t]` (slack up to upper bound);
+/// * `OVERFLOW -> SNK` has capacity `total_arcs - sum(rem_lo)`.
+///
+/// A valid integer assignment exists iff the maximum `SRC -> SNK` flow equals `total_arcs`.
+fn flat_each_of_feasible(
+    shape: &ShapeIr,
+    fixed: &[u64],
+    classes: &[Class],
+    budget: &mut Budget,
+    memory: Option<&OutputBudget>,
+) -> anyhow::Result<bool> {
+    let ntc = shape.tcs.len();
+    let drop = ntc as u32;
+    let mut total_arcs = 0u64;
+    for c in classes {
+        total_arcs = total_arcs.saturating_add(c.arcs.len() as u64);
+    }
+    if classes.is_empty() {
+        for (t, tc) in shape.tcs.iter().enumerate() {
+            let lo = u64::from(tc.min);
+            let hi = tc.max.map_or(INF, u64::from);
+            if fixed[t] < lo || fixed[t] > hi {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+
+    let has_drop = classes.iter().any(|c| c.opts.last() == Some(&drop));
+    let mut total_rem_lo = 0u64;
+    let mut total_rem_hi = 0u64;
+    let mut n_fwd = classes.len();
+    for (t, tc) in shape.tcs.iter().enumerate() {
+        let lo = u64::from(tc.min);
+        let hi = tc.max.map_or(INF, u64::from);
+        if lo > hi || fixed[t] > hi {
+            return Ok(false);
+        }
+        let rlo = lo.saturating_sub(fixed[t]);
+        let rhi = hi.saturating_sub(fixed[t]).min(total_arcs);
+        if rlo > rhi {
+            return Ok(false);
+        }
+        total_rem_lo = match total_rem_lo.checked_add(rlo) {
+            Some(sum) if sum <= total_arcs => sum,
+            _ => return Ok(false),
+        };
+        total_rem_hi = total_rem_hi.saturating_add(rhi);
+        if rlo > 0 {
+            n_fwd += 1;
+        }
+        if rhi > rlo {
+            n_fwd += 1;
+        }
+    }
+    if !has_drop && total_rem_hi < total_arcs {
+        return Ok(false);
+    }
+
+    let slack = total_arcs - total_rem_lo;
+    if slack > 0 {
+        n_fwd += 1;
+    }
+    let tc_rhi = |t: usize| -> u64 {
+        shape.tcs[t]
+            .max
+            .map_or(INF, u64::from)
+            .saturating_sub(fixed[t])
+            .min(total_arcs)
+    };
+    for c in classes {
+        for &o in &c.opts {
+            if o == drop {
+                if slack > 0 {
+                    n_fwd += 1;
+                }
+            } else if tc_rhi(o as usize) > 0 {
+                n_fwd += 1;
+            }
+        }
+    }
+
+    budget.charge(1)?;
+    let n_nodes = 3usize
+        .checked_add(classes.len())
+        .and_then(|n| n.checked_add(ntc))
+        .ok_or_else(|| {
+            sparkles_core::Error::BudgetExceeded(Exceeded {
+                kind: BudgetKind::Memory,
+                limit: 0,
+                requested: u64::MAX,
+            })
+        })?;
+    let n_edges = n_fwd.checked_mul(2).ok_or_else(|| {
+        sparkles_core::Error::BudgetExceeded(Exceeded {
+            kind: BudgetKind::Memory,
+            limit: 0,
+            requested: u64::MAX,
+        })
+    })?;
+    let mut net = FlowNet::new(n_nodes, n_edges, memory)?;
+    let class_base = 3u32;
+    let tc_base = 3u32 + classes.len() as u32;
+
+    for (ci, c) in classes.iter().enumerate() {
+        let count = c.arcs.len() as u64;
+        let cn = class_base + ci as u32;
+        net.add_edge(FLOW_SRC, cn, count);
+        for &o in &c.opts {
+            if o == drop {
+                if slack > 0 {
+                    net.add_edge(cn, FLOW_OVERFLOW, count);
+                }
+            } else {
+                let rhi = tc_rhi(o as usize);
+                if rhi > 0 {
+                    net.add_edge(cn, tc_base + o, count.min(rhi));
+                }
+            }
+        }
+    }
+    for (t, tc) in shape.tcs.iter().enumerate() {
+        let lo = u64::from(tc.min);
+        let rlo = lo.saturating_sub(fixed[t]);
+        let rhi = tc_rhi(t);
+        let un = tc_base + t as u32;
+        if rlo > 0 {
+            net.add_edge(un, FLOW_SNK, rlo);
+        }
+        if rhi > rlo {
+            net.add_edge(un, FLOW_OVERFLOW, rhi - rlo);
+        }
+    }
+    if slack > 0 {
+        net.add_edge(FLOW_OVERFLOW, FLOW_SNK, slack);
+    }
+    debug_assert_eq!(net.edges.len(), n_edges);
+
+    Ok(net.max_flow() == total_arcs)
 }
 
 /// The least number of arcs of each constraint in any match: the product of the
