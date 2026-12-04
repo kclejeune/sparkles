@@ -472,6 +472,9 @@ fn record_growth(
 pub(crate) struct Stage(Option<u64>);
 
 fn used_at(counter: usize) -> u64 {
+    // SAFETY: `counter` is the address of `Preparation::test_used_counter()` stored
+    // in the thread-local `Observation` by `record_unadmitted_events`; `Reset::drop`
+    // clears `OBSERVATION` before `preparation`'s borrow ends on this thread.
     unsafe { &*(counter as *const std::sync::atomic::AtomicU64) }.load(Ordering::Relaxed)
 }
 
@@ -731,6 +734,9 @@ fn admitted(bytes: usize) {
     let _ = ADMITTED.try_with(|cell| {
         let (size, counter, count, low, high) = cell.get();
         if size != 0 && size == bytes {
+            // SAFETY: when `size != 0`, `counter` is the address of `Preparation::test_used_counter()`
+            // installed by `record_admitted_allocations`, and its `Reset::drop` clears
+            // `ADMITTED` before `preparation`'s borrow ends on this thread.
             let used = unsafe { &*(counter as *const std::sync::atomic::AtomicU64) }
                 .load(Ordering::Relaxed);
             cell.set((size, counter, count + 1, low.min(used), high.max(used)));
@@ -739,10 +745,6 @@ fn admitted(bytes: usize) {
 }
 
 struct AllocationObserver;
-// SAFETY: System receives exactly the original layouts, and the hooks only read the
-// returned pointers. A selected test-thread watch retains its actual Preparation until
-// cleared. The hooks read atomics and update Copy TLS and the observation, which lives
-// in System memory: no allocation, callback, borrow, panic or reentry.
 fn observe_largest(size: usize) {
     let _ = LARGEST.try_with(|cell| {
         let (on, largest) = cell.get();
@@ -752,6 +754,10 @@ fn observe_largest(size: usize) {
     });
 }
 
+// SAFETY: System receives exactly the original layouts, and the hooks only read the
+// returned pointers. A selected test-thread watch retains its actual Preparation until
+// cleared. The hooks read atomics and update Copy TLS and the observation, which lives
+// in System memory: no allocation, callback, borrow, panic or reentry.
 unsafe impl std::alloc::GlobalAlloc for AllocationObserver {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         observe_largest(layout.size());
@@ -781,6 +787,7 @@ unsafe impl std::alloc::GlobalAlloc for AllocationObserver {
             }
         });
         admitted(layout.size());
+        // SAFETY: `GlobalAlloc::alloc` caller guarantees `layout` has non-zero size.
         let pointer = unsafe { std::alloc::System.alloc(layout) };
         allocated(pointer, layout.size());
         pointer
@@ -801,12 +808,16 @@ unsafe impl std::alloc::GlobalAlloc for AllocationObserver {
         let _ = DEALLOCATION.try_with(|watch| {
             let (watched, counter, _, count) = watch.get();
             if watched != 0 && watched == pointer as usize {
+                // SAFETY: `Watch` owns a cloned `Preparation` keeping `counter` live and
+                // clears `DEALLOCATION` in `Watch::drop` before dropping `Preparation`.
                 let used = unsafe { &*(counter as *const std::sync::atomic::AtomicU64) }
                     .load(Ordering::Relaxed);
                 watch.set((0, counter, used, count + 1));
             }
         });
         freed(pointer);
+        // SAFETY: `GlobalAlloc::dealloc` caller guarantees `pointer` was allocated via
+        // `System` with `layout`.
         unsafe { std::alloc::System.dealloc(pointer, layout) };
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
@@ -845,6 +856,8 @@ unsafe impl std::alloc::GlobalAlloc for AllocationObserver {
         // reallocation to the selected size acquires storage of that size.
         observe_largest(size);
         admitted(size);
+        // SAFETY: `GlobalAlloc::realloc` caller guarantees `pointer` was allocated via
+        // `System` with `layout` and `size` satisfies `GlobalAlloc::realloc` preconditions.
         let new = unsafe { std::alloc::System.realloc(pointer, layout, size) };
         reallocated(pointer, new, size);
         new

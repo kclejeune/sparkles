@@ -86,12 +86,12 @@ mod worker_tests {
     fn process_preparation_preserves_per_mapping_platform_core_policy() {
         fn limits() -> libc::rlimit {
             let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+            // SAFETY: getrlimit initializes the structure on success.
             assert_eq!(
-                // SAFETY: `limits.as_mut_ptr()` points to valid writable storage for `libc::rlimit`.
                 unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) },
                 0
             );
-            // SAFETY: the preceding `assert_eq!` verified `getrlimit` returned 0 and initialized `limits`.
+            // SAFETY: `getrlimit` returned 0 above, initializing `limits`.
             unsafe { limits.assume_init() }
         }
         let before = limits();

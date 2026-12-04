@@ -84,22 +84,26 @@ impl ToNapiValue for Words {
     ) -> napi::Result<napi::sys::napi_value> {
         let len = val.0.len();
         if len == 0 || len > COPY_WORDS {
-            // SAFETY: as napi-rs's own conversion of a `Uint32Array`
+            // SAFETY: caller upholds `ToNapiValue` preconditions (`env` is a valid N-API env).
             return unsafe { Uint32Array::to_napi_value(env, Uint32Array::new(val.0)) };
         }
         let bytes = len * size_of::<u32>();
         let mut buffer = std::ptr::null_mut();
         let mut data = std::ptr::null_mut();
-        // SAFETY: V8 allocates `bytes` bytes at `data`, which the copy fills
+        // SAFETY: `env` is a valid N-API env and `data`/`buffer` are valid writable out-pointers;
+        // on success V8 allocates a `bytes`-byte ArrayBuffer backing store at `data`.
         let status =
             unsafe { napi::sys::napi_create_arraybuffer(env, bytes, &mut data, &mut buffer) };
         napi::check_status!(status, "failed to create a result buffer")?;
-        // SAFETY: `data` holds `bytes` bytes, and the vector as many
+        // SAFETY: `napi_create_arraybuffer` succeeded with `bytes = len * size_of::<u32>() > 0`,
+        // so `data` points to a distinct, writable `bytes`-byte buffer and `val.0` holds `bytes`
+        // readable bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(val.0.as_ptr().cast::<u8>(), data.cast::<u8>(), bytes)
         };
         let mut out = std::ptr::null_mut();
-        // SAFETY: the array views the whole buffer just made
+        // SAFETY: `env` is valid, `buffer` is the `ArrayBuffer` of `len * size_of::<u32>()` bytes
+        // created above, offset 0 fits `len` `u32` elements, and `&mut out` is a valid out-pointer.
         let status = unsafe {
             napi::sys::napi_create_typedarray(
                 env,
@@ -120,7 +124,7 @@ impl napi::bindgen_prelude::FromNapiValue for Words {
         env: napi::sys::napi_env,
         value: napi::sys::napi_value,
     ) -> napi::Result<Self> {
-        // SAFETY: as napi-rs's own conversion of a `Uint32Array`
+        // SAFETY: caller upholds `FromNapiValue` preconditions (`env` and `value` are valid N-API handles).
         let array = unsafe { Uint32Array::from_napi_value(env, value)? };
         Ok(Words(array.to_vec()))
     }
@@ -151,11 +155,12 @@ impl ToNapiValue for Text {
         val: Self,
     ) -> napi::Result<napi::sys::napi_value> {
         if !val.ascii {
-            // SAFETY: as napi-rs's own conversion of a `String`
+            // SAFETY: caller upholds `ToNapiValue` preconditions (`env` is a valid N-API env).
             return unsafe { String::to_napi_value(env, val.text) };
         }
         let mut out = std::ptr::null_mut();
-        // SAFETY: the bytes are valid for the call, and ASCII is valid Latin-1
+        // SAFETY: `env` is a valid N-API env, `val.text` is valid ASCII (hence valid Latin-1)
+        // live for the call's duration, and `&mut out` is a valid out-pointer.
         let status = unsafe {
             napi::sys::napi_create_string_latin1(
                 env,
@@ -174,7 +179,7 @@ impl napi::bindgen_prelude::FromNapiValue for Text {
         env: napi::sys::napi_env,
         value: napi::sys::napi_value,
     ) -> napi::Result<Self> {
-        // SAFETY: as napi-rs's own conversion of a `String`
+        // SAFETY: caller upholds `FromNapiValue` preconditions (`env` and `value` are valid N-API handles).
         let text = unsafe { String::from_napi_value(env, value)? };
         Ok(Text {
             ascii: text.is_ascii(),

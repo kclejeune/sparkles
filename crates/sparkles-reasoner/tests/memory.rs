@@ -22,8 +22,11 @@ struct Counting;
 static NOW: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: delegates every operation to `System` with the caller's exact layout and pointer,
+// updating only atomic counters without re-entering the allocator.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
         let p = unsafe { System.alloc(l) };
         if !p.is_null() {
             let n = NOW.fetch_add(l.size(), Ordering::Relaxed) + l.size();
@@ -33,11 +36,13 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`p` from `System` with `l`).
         unsafe { System.dealloc(p, l) };
         NOW.fetch_sub(l.size(), Ordering::Relaxed);
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`p` from `System` with `l`).
         let q = unsafe { System.realloc(p, l, size) };
         if !q.is_null() {
             if size > l.size() {

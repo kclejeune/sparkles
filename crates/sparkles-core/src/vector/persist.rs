@@ -50,21 +50,36 @@ const ALIGN: usize = 64;
 /// Files are read in place only on little-endian targets.
 pub(crate) const SUPPORTED: bool = cfg!(target_endian = "little");
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+    impl Sealed for f32 {}
+    impl Sealed for [u64; 3] {}
+}
+
 /// Plain values a section can hold.
-pub trait Pod: Copy + Send + Sync + 'static {}
+pub trait Pod: sealed::Sealed + Copy + Send + Sync + 'static {}
 impl Pod for u32 {}
 impl Pod for u64 {}
 impl Pod for f32 {}
 impl Pod for [u64; 3] {}
 
+/// A validated, aligned subslice of a mapped vector index file.
+///
+/// Fields are private so values can only be constructed by [`Mapped::slice`], preserving
+/// the bounds, alignment, and endianness invariants relied on by [`Slice`]'s `Deref`.
+pub struct MappedSlice<T: Pod> {
+    map: Arc<memmap2::Mmap>,
+    off: usize,
+    len: usize,
+    _marker: std::marker::PhantomData<fn() -> T>,
+}
+
 /// A slice of values in memory or in a mapped file.
 pub enum Slice<T: Pod> {
     Owned(Vec<T>),
-    Mapped {
-        map: Arc<memmap2::Mmap>,
-        off: usize,
-        len: usize,
-    },
+    Mapped(MappedSlice<T>),
 }
 
 impl<T: Pod> Default for Slice<T> {
@@ -78,11 +93,19 @@ impl<T: Pod> std::ops::Deref for Slice<T> {
     fn deref(&self) -> &[T] {
         match self {
             Slice::Owned(v) => v,
-            // SAFETY: `Mapped` slices are made only by `Mapped::slice`, which checks the
-            // bounds and the alignment; the mapping lives as long as `map` and its file
-            // is never changed in place.
-            Slice::Mapped { map, off, len } => unsafe {
-                std::slice::from_raw_parts(map.as_ptr().add(*off).cast::<T>(), *len)
+            // SAFETY: `MappedSlice<T>` has private fields and is constructed only by
+            // `Mapped::slice::<T>`: `Mapped::open` validated section byte bounds within the
+            // non-empty mapping and little-endian support (`SUPPORTED`), and `Mapped::slice`
+            // validated `T` alignment and byte-length divisibility by `size_of::<T>()`.
+            // `T: Pod` is sealed to plain numeric types/arrays with no invalid bit patterns,
+            // and the mapping lives as long as `mapped.map`; relies on the standard `memmap2`
+            // assumption that neither external writers nor other writers in this process
+            // modify or truncate the backing file while the mapping is live.
+            Slice::Mapped(mapped) => unsafe {
+                std::slice::from_raw_parts(
+                    mapped.map.as_ptr().add(mapped.off).cast::<T>(),
+                    mapped.len,
+                )
             },
         }
     }
@@ -90,20 +113,21 @@ impl<T: Pod> std::ops::Deref for Slice<T> {
 
 impl<T: Pod> Slice<T> {
     pub fn is_mapped(&self) -> bool {
-        matches!(self, Slice::Mapped { .. })
+        matches!(self, Slice::Mapped(_))
     }
 
     /// Bytes held in memory (0 when mapped).
     pub fn heap_bytes(&self) -> u64 {
         match self {
             Slice::Owned(v) => std::mem::size_of_val(v.as_slice()) as u64,
-            Slice::Mapped { .. } => 0,
+            Slice::Mapped(_) => 0,
         }
     }
 }
 
 fn bytes_of<T: Pod>(v: &[T]) -> &[u8] {
-    // SAFETY: `Pod` types are plain numbers (or arrays of them) without padding.
+    // SAFETY: `Pod` is sealed to `u32`, `u64`, `f32`, and `[u64; 3]`, which have no
+    // uninitialized padding bytes; `v` is a live slice of `size_of_val(v)` bytes.
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
 }
 
@@ -277,8 +301,11 @@ impl Mapped {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Problem::Missing),
             Err(e) => return Err(Problem::Unusable(format!("cannot be read: {e}"))),
         };
-        // SAFETY: files are written once (to a temporary name, then renamed) and never
-        // changed in place.
+        // SAFETY: read-only mapping relying on the standard `memmap2` assumption that
+        // neither external writers nor other writers in this process modify or truncate
+        // the backing file while the mapping is live (`Mapped::open` does not prevent
+        // concurrent modification; Sparkles-managed vector files satisfy its side by
+        // staging to a temporary path and renaming once without in-place mutation).
         let map = unsafe { memmap2::Mmap::map(&f) }
             .map_err(|e| Problem::Unusable(format!("cannot be mapped: {e}")))?;
         let n = map.len();
@@ -368,11 +395,12 @@ impl Mapped {
         {
             return None;
         }
-        Some(Slice::Mapped {
+        Some(Slice::Mapped(MappedSlice {
             map: self.map.clone(),
             off,
             len: len / size,
-        })
+            _marker: std::marker::PhantomData,
+        }))
     }
 }
 

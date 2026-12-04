@@ -640,7 +640,7 @@ pub unsafe fn confine_candle_threads() {
     if std::env::var_os("CANDLE_CPU_MASK").is_none()
         && let Some(mask) = allowed_cpus()
     {
-        // SAFETY: as above
+        // SAFETY: caller guarantees no other thread reads or writes the environment concurrently.
         unsafe { std::env::set_var("CANDLE_CPU_MASK", mask) };
     }
 }

@@ -71,18 +71,18 @@ impl Loaded {
             .map_err(|e| Error::Snapshot(format!("tokenizer.json: {e}")))?;
         tokenizer.with_padding(None);
 
-        // SAFETY: the files are memory-mapped while the tensors are copied out of them.
-        // Managed store snapshots are written to a staging directory and never rewritten
-        // once completed; unmanaged local path snapshots (`ModelSpec::new` / `Source::Path`)
-        // rely on the caller-upheld invariant that backing files remain unmodified for the
-        // mapping's lifetime.
+        // SAFETY: read-only mapping of safetensors weight files; assumes the backing files
+        // remain unchanged and untruncated while mapped (including for caller-supplied
+        // `ModelSpec::dir` paths and any writer in this process or externally). Sparkles-managed
+        // snapshots satisfy its side by staging files in a temporary directory and publishing
+        // them once without in-place mutation.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&cfg.weights, dtype, &device) }
             .map_err(cerr)?;
         let weight_bytes = {
-            // SAFETY: managed store snapshots are staged before publication and never
-            // rewritten; unmanaged local path snapshots (`ModelSpec::new` / `Source::Path`)
-            // rely on the caller-upheld invariant that backing weight files remain
-            // unmodified while mapped to read tensor metadata.
+            // SAFETY: read-only mapping of safetensors weight files; assumes the backing files
+            // remain unchanged and untruncated while mapped (including for caller-supplied
+            // `ModelSpec::dir` paths and any writer in this process or externally). Sparkles-managed
+            // snapshots satisfy its side by staging files once without in-place mutation.
             let st = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&cfg.weights) }
                 .map_err(cerr)?;
             st.tensors()

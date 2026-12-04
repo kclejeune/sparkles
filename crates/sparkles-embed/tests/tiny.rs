@@ -84,8 +84,8 @@ fn bert_mean_pooling_matches_a_direct_forward() {
     // the same as Candle's BERT followed by a mean and a normalization by hand
     let cfg: candle_transformers::models::bert::Config =
         serde_json::from_value(bert_config()).unwrap();
-    // SAFETY: `model.safetensors` was written by `tiny_bert` in this test's temporary
-    // directory and is not modified while memory-mapped.
+    // SAFETY: test-private safetensors file written completely before mapping and not
+    // modified by this process while mapped (assuming no external modification).
     let vb = unsafe {
         VarBuilder::from_mmaped_safetensors(
             &[tmp.path().join("model.safetensors")],
@@ -127,8 +127,8 @@ fn qwen3_last_token_matches_candle_and_ignores_padding() {
     // Candle's causal Qwen3 on the unpadded ids with the end-of-text token appended
     let cfg: candle_transformers::models::qwen3::Config =
         serde_json::from_value(qwen3_config()).unwrap();
-    // SAFETY: `model.safetensors` was written by `tiny_qwen3` in this test's temporary
-    // directory and is not modified while memory-mapped.
+    // SAFETY: test-private safetensors file written completely before mapping and not
+    // modified by this process while mapped (assuming no external modification).
     let vb = unsafe {
         VarBuilder::from_mmaped_safetensors(
             &[tmp.path().join("model.safetensors")],

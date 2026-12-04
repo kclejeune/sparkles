@@ -54,18 +54,22 @@ fn count(n: isize) {
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         count(l.size() as isize);
+        // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
         unsafe { sparkles_alloc::Mimalloc.alloc(l) }
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         count(l.size() as isize);
+        // SAFETY: caller upholds `GlobalAlloc::alloc_zeroed` layout preconditions.
         unsafe { sparkles_alloc::Mimalloc.alloc_zeroed(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         count(-(l.size() as isize));
+        // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`p` from `Mimalloc` with `l`).
         unsafe { sparkles_alloc::Mimalloc.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
         count(size as isize - l.size() as isize);
+        // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`p` from `Mimalloc` with `l`).
         unsafe { sparkles_alloc::Mimalloc.realloc(p, l, size) }
     }
 }

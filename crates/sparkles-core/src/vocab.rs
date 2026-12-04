@@ -340,8 +340,9 @@ impl Bytes {
         if random {
             return Ok(Bytes::Map(crate::index::map_random(&f)?));
         }
-        // SAFETY: index files are immutable once written; generations are never
-        // modified in place.
+        // SAFETY: Sparkles publishes index and vocabulary generation files once and never
+        // modifies them in place; this read-only mapping assumes no external process
+        // modifies or truncates the file while mapped.
         Ok(Bytes::Map(unsafe { Mmap::map(&f)? }))
     }
 

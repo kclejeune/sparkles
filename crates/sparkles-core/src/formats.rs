@@ -1557,6 +1557,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("git-sync.json");
         let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a live NUL-terminated path and `0o600` is a valid FIFO mode.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let d = dir.path().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();

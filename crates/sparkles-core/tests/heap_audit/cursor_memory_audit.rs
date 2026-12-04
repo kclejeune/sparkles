@@ -725,6 +725,8 @@ fn the_meter_counts_the_window_of_the_counted_thread_alone() {
     // counts one that stays at its larger size.
     let exact = exact_realloc();
     for (from, to) in [(MIB, MIB), (64, 2 * MIB)] {
+        // SAFETY: `from` and `to` are non-zero with valid 8-byte alignment; `p` and `q`
+        // are checked non-null before `realloc`/`dealloc` with matching layouts.
         let (moved, peak) = heap::peak(|| unsafe {
             let layout = Layout::from_size_align(from, 8).unwrap();
             let p = std::alloc::alloc(layout);
@@ -950,6 +952,8 @@ fn meter_race(site: usize) -> bool {
         std::hint::spin_loop();
     }
     heap::stop_here(true);
+    // SAFETY: each branch allocates a valid non-zero 8-byte-aligned layout, asserts the
+    // returned pointer is non-null, and reallocates/deallocates with the matching layout.
     let moved = unsafe {
         match site {
             1 => {

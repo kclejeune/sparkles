@@ -305,8 +305,9 @@ impl Mapped {
         if len < (HEADER_BYTES + FOOTER_BYTES) as u64 {
             return Err(bad(format!("truncated ({len} bytes)")));
         }
-        // SAFETY: the files are written once (to a temporary name, then renamed) and never
-        // changed in place, so the mapped bytes do not change under the mapping.
+        // SAFETY: Sparkles writes geometry files to a temporary path, renames them into
+        // place, and never mutates them in place afterward; this read-only mapping assumes
+        // no external process modifies or truncates the file while mapped.
         let map =
             unsafe { memmap2::Mmap::map(&f) }.map_err(|e| bad(format!("cannot be mapped: {e}")))?;
         let header = Header::decode(&map).ok_or_else(|| bad("damaged header".into()))?;
