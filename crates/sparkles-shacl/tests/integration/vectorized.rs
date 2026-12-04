@@ -1637,3 +1637,125 @@ fn scalar_memory_retries_release_batch_parent_reservations_for_ask_and_later_sel
         assert_eq!(normalize(&actual), normalize(&oracle));
     }
 }
+
+#[test]
+fn complex_property_paths_sweep_and_cache_match_per_focus_oracle() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> .\n\
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         ex:LeafA rdfs:subClassOf ex:MidA .\n\
+         ex:LeafB rdfs:subClassOf ex:MidA .\n\
+         ex:LeafC rdfs:subClassOf ex:MidB .\n\
+         ex:MidA rdfs:subClassOf ex:Root .\n\
+         ex:MidB rdfs:subClassOf ex:Root .\n\
+         ex:Cyc1 ex:next ex:Cyc2 .\n\
+         ex:Cyc2 ex:next ex:Cyc1 .\n\
+         ex:SelfLoop ex:next ex:SelfLoop .\n\
+         ex:Chain0 ex:next ex:Chain1 .\n\
+         ex:Chain1 ex:next ex:Chain2 .\n",
+    );
+    let mut focus_iris = Vec::new();
+    for i in 0..320 {
+        let iri = format!("http://ex.org/item{i}");
+        focus_iris.push(iri);
+        let cls = match i % 4 {
+            0 => "LeafA",
+            1 => "LeafB",
+            2 => "LeafC",
+            _ => "Unrooted",
+        };
+        writeln!(ttl, "ex:item{i} a ex:Target , ex:{cls} .").unwrap();
+        // Inverse sequence target: ex:parent <- ex:sub <- ex:item{i}
+        let parent_id = i % 12;
+        let mid_id = i % 24;
+        writeln!(ttl, "ex:par{parent_id} ex:sub ex:mid{mid_id} .").unwrap();
+        writeln!(ttl, "ex:mid{mid_id} ex:child ex:item{i} .").unwrap();
+        if parent_id % 3 == 0 {
+            writeln!(ttl, "ex:par{parent_id} a ex:ValidParent .").unwrap();
+        }
+        // Cycles vs acyclic chains vs isolated nodes for OneOrMore/ZeroOrMore.
+        match i % 5 {
+            0 => writeln!(ttl, "ex:item{i} ex:next ex:Cyc1 .").unwrap(),
+            1 => writeln!(ttl, "ex:item{i} ex:next ex:SelfLoop .").unwrap(),
+            2 => writeln!(ttl, "ex:item{i} ex:next ex:Chain0 .").unwrap(),
+            3 => writeln!(ttl, "ex:item{i} ex:next ex:item{i} .").unwrap(),
+            _ => {}
+        }
+        // Alternative path values
+        if i % 2 == 0 {
+            writeln!(ttl, "ex:item{i} ex:altA \"ok_{i}\" .").unwrap();
+        } else {
+            writeln!(ttl, "ex:item{i} ex:altB \"bad_{i}\" .").unwrap();
+        }
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+
+    let shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix ex: <http://ex.org/> .
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         ex:PrefixComp a sh:ConstraintComponent ;
+             sh:parameter [ sh:path ex:prefix ] ;
+             sh:validator [
+                 sh:ask 'ASK { FILTER(STRSTARTS(STR($value), $prefix)) }' ;
+             ] .
+         ex:ComplexShape a sh:NodeShape ;
+             sh:targetClass ex:Target ;
+             sh:property [
+                 sh:path ( rdf:type [ sh:zeroOrMorePath rdfs:subClassOf ] ) ;
+                 sh:hasValue ex:Root ;
+                 sh:minCount 2 ;
+             ] ;
+             sh:property [
+                 sh:path [ sh:inversePath ( ex:sub ex:child ) ] ;
+                 sh:class ex:ValidParent ;
+                 sh:minCount 1 ;
+             ] ;
+             sh:property [
+                 sh:path [ sh:oneOrMorePath ex:next ] ;
+                 sh:minCount 1 ;
+                 sh:maxCount 2 ;
+             ] ;
+             sh:property [
+                 sh:path [ sh:alternativePath ( ex:altA ex:altB ) ] ;
+                 ex:prefix \"ok_\" ;
+             ] .",
+        RdfFormat::Turtle,
+        None,
+    )
+    .unwrap();
+
+    let base_opts = ValidateOptions {
+        parallel: false,
+        ..Default::default()
+    };
+    let par_opts = ValidateOptions {
+        parallel: true,
+        ..Default::default()
+    };
+    let tight_opts = ValidateOptions {
+        parallel: false,
+        query_memory: Some(64 * 1024),
+        ..Default::default()
+    };
+
+    let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &base_opts);
+    let serial = validate(&snap, &shapes, &base_opts).unwrap();
+    let par = validate(&snap, &shapes, &par_opts).unwrap();
+    let tight = validate(&snap, &shapes, &tight_opts).unwrap();
+
+    assert!(!oracle.conforms);
+    assert_eq!(normalize(&serial), normalize(&oracle));
+    assert_eq!(normalize(&par), normalize(&oracle));
+    assert_eq!(normalize(&tight), normalize(&oracle));
+}

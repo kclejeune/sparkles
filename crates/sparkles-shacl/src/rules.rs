@@ -311,57 +311,79 @@ impl RuleData {
             .term(id)
             .ok_or_else(|| anyhow!("cannot decode id {id:?}"))
     }
+}
 
-    /// Evaluate `rule` over the data graph and pass each triple it infers to `emit`. A
-    /// triple rule passes each triple once per focus node, a SPARQL rule once per solution
-    /// and template triple, and the caller removes the duplicates, within its budget.
-    pub fn run(
+/// A reusable rule evaluation session over a [`RuleData`] snapshot, sharing compiled
+/// paths, path suffix caches, and condition conformance memoization across all rules
+/// evaluated in one round.
+pub struct RuleSession<'a> {
+    data: &'a RuleData,
+    engine: Engine<'a>,
+}
+
+impl RuleSession<'_> {
+    /// Evaluate `rule` over the session's data graph and pass each triple it infers to
+    /// `emit`. Focus-separable SPARQL rules execute in bounded `$this` batches; all other
+    /// rules fall back cleanly to per-focus execution.
+    pub fn run(&self, rule: &Rule, emit: &mut dyn FnMut([Node; 3]) -> Result<()>) -> Result<()> {
+        self.run_inner(rule, true, emit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_per_focus(
         &self,
-        shapes: &Shapes,
         rule: &Rule,
         emit: &mut dyn FnMut([Node; 3]) -> Result<()>,
     ) -> Result<()> {
-        let engine = Engine::new(shapes, &self.data, self.ids.clone(), &self.opts)?;
+        self.run_inner(rule, false, emit)
+    }
+
+    fn run_inner(
+        &self,
+        rule: &Rule,
+        allow_batch: bool,
+        emit: &mut dyn FnMut([Node; 3]) -> Result<()>,
+    ) -> Result<()> {
         let mut cx = Cx::default();
-        let focus = engine.focus_nodes(rule.shape)?;
-        'focus: for (i, f) in focus.into_iter().enumerate() {
-            if i % 64 == 0 {
-                engine.check_limits()?;
-            }
-            for &c in &rule.conditions {
-                if !engine.conforms(c, f, &mut cx)? {
-                    continue 'focus;
-                }
-            }
-            match &rule.kind {
-                RuleKind::Triple {
-                    subject,
-                    predicate,
-                    object,
-                } => {
+        let focus = self.engine.focus_nodes(rule.shape)?;
+        match &rule.kind {
+            RuleKind::Triple {
+                subject,
+                predicate,
+                object,
+            } => {
+                'focus: for (i, f) in focus.into_iter().enumerate() {
+                    if i % 64 == 0 {
+                        self.engine.check_limits()?;
+                    }
+                    for &c in &rule.conditions {
+                        if !self.engine.conforms(c, f, &mut cx)? {
+                            continue 'focus;
+                        }
+                    }
                     let scope = Scope::default();
-                    let os = engine.eval(*object, f, &scope, &mut cx)?;
+                    let os = self.engine.eval(*object, f, &scope, &mut cx)?;
                     if os.is_empty() {
                         continue;
                     }
                     // the subjects that are not literals and the predicates that are
                     // IRIs, each once, so that every combination is a new triple
-                    let mut ss = engine.eval(*subject, f, &scope, &mut cx)?;
+                    let mut ss = self.engine.eval(*subject, f, &scope, &mut cx)?;
                     ss.sort_unstable();
                     ss.dedup();
                     let mut keep = Vec::with_capacity(ss.len());
                     for s in ss {
-                        if !matches!(self.term_of(s)?, Term::Literal(_)) {
+                        if !matches!(self.data.term_of(s)?, Term::Literal(_)) {
                             keep.push(s);
                         }
                     }
                     let ss = keep;
-                    let mut ps = engine.eval(*predicate, f, &scope, &mut cx)?;
+                    let mut ps = self.engine.eval(*predicate, f, &scope, &mut cx)?;
                     ps.sort_unstable();
                     ps.dedup();
                     let mut keep = Vec::with_capacity(ps.len());
                     for p in ps {
-                        if matches!(self.term_of(p)?, Term::NamedNode(_)) {
+                        if matches!(self.data.term_of(p)?, Term::NamedNode(_)) {
                             keep.push(p);
                         }
                     }
@@ -375,16 +397,197 @@ impl RuleData {
                             for o in &os {
                                 n = n.wrapping_add(1);
                                 if n.is_multiple_of(4096) {
-                                    engine.check_limits()?;
+                                    self.engine.check_limits()?;
                                 }
-                                emit([self.node(*s)?, self.node(*p)?, self.node(*o)?])?;
+                                emit([
+                                    self.data.node(*s)?,
+                                    self.data.node(*p)?,
+                                    self.data.node(*o)?,
+                                ])?;
                             }
                         }
                     }
                 }
-                RuleKind::Sparql { query, .. } => {
-                    self.construct(&engine, query, f, emit)?;
+            }
+            RuleKind::Sparql { query, .. } => {
+                // Evaluate per-focus `sh:condition` filters before any batched execution.
+                let mut eligible = Vec::new();
+                'focus: for (i, f) in focus.into_iter().enumerate() {
+                    if i % 64 == 0 {
+                        self.engine.check_limits()?;
+                    }
+                    for &c in &rule.conditions {
+                        if !self.engine.conforms(c, f, &mut cx)? {
+                            continue 'focus;
+                        }
+                    }
+                    eligible.push(f);
                 }
+                if eligible.is_empty() {
+                    return Ok(());
+                }
+                if allow_batch
+                    && eligible.len() >= 2
+                    && crate::sparql::prepare_batched_construct(query).is_some()
+                    && self.engine.sparql_batch_chunk().is_some()
+                {
+                    eligible.sort_unstable();
+                    eligible.dedup();
+                    self.data
+                        .construct_batch(&self.engine, query, &eligible, emit)?;
+                } else {
+                    for (i, f) in eligible.into_iter().enumerate() {
+                        if i % 64 == 0 {
+                            self.engine.check_limits()?;
+                        }
+                        self.data.construct(&self.engine, query, f, emit)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RuleData {
+    /// Start a reusable evaluation session over this snapshot for `shapes`.
+    pub fn session<'a>(&'a self, shapes: &'a Shapes) -> Result<RuleSession<'a>> {
+        let engine = Engine::new(shapes, &self.data, self.ids.clone(), &self.opts)?;
+        Ok(RuleSession { data: self, engine })
+    }
+
+    /// Evaluate `rule` over the data graph and pass each triple it infers to `emit`. A
+    /// triple rule passes each triple once per focus node, a SPARQL rule once per solution
+    /// and template triple, and the caller removes the duplicates, within its budget.
+    pub fn run(
+        &self,
+        shapes: &Shapes,
+        rule: &Rule,
+        emit: &mut dyn FnMut([Node; 3]) -> Result<()>,
+    ) -> Result<()> {
+        self.session(shapes)?.run(rule, emit)
+    }
+
+    /// Evaluate a focus-separable CONSTRUCT rule in bounded sorted-`Id` chunks, falling
+    /// back to per-focus [`Self::construct`] from any chunk that hits a recoverable query
+    /// budget.
+    fn construct_batch(
+        &self,
+        engine: &Engine<'_>,
+        query: &Query,
+        sorted_focus: &[Id],
+        emit: &mut dyn FnMut([Node; 3]) -> Result<()>,
+    ) -> Result<()> {
+        let Query::Construct { template, .. } = query else {
+            bail!("not a CONSTRUCT query");
+        };
+        let outcome =
+            engine.run_construct_batch(query, sorted_focus, |table, ctx, local_map| {
+                self.emit_construct_table_batch(engine, template, table, ctx, local_map, emit)
+            })?;
+        if let crate::sparql::ConstructBatchOutcome::FallbackFrom(start) = outcome {
+            for (i, &f) in sorted_focus[start..].iter().enumerate() {
+                if i % 64 == 0 {
+                    engine.check_limits()?;
+                }
+                self.construct(engine, query, f, emit)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_construct_table_batch(
+        &self,
+        engine: &Engine<'_>,
+        template: &[spargebra::term::TriplePattern],
+        table: &sparkles_core::sparql::table::Table,
+        ctx: &sparkles_core::sparql::Ctx,
+        local_map: Option<&rustc_hash::FxHashMap<Id, Id>>,
+        emit: &mut dyn FnMut([Node; 3]) -> Result<()>,
+    ) -> Result<()> {
+        if table.is_empty() {
+            return Ok(());
+        }
+        let c_this = table
+            .col_of(ctx.var("this"))
+            .ok_or_else(|| anyhow!("batched SHACL-AF rule result missing $this column"))?;
+        let exec = self
+            .executions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Every named variable other than `$this`, sorted by name, matching per-focus
+        // `table_vars` where `$this` is substituted out and prepended at `solution[0]`.
+        let other_vars: Vec<(String, usize)> = table_vars(table, ctx)
+            .into_iter()
+            .filter(|(n, _)| n != "this")
+            .collect();
+        for row in 0..table.len() {
+            if row % 4096 == 4095 {
+                engine.check_limits()?;
+            }
+            let raw_this = table.get(row, c_this);
+            if raw_this.is_undef() {
+                bail!("batched SHACL-AF rule result had unbound $this");
+            }
+            let focus = local_map
+                .and_then(|m| m.get(&raw_this).copied())
+                .unwrap_or(raw_this);
+            let focus_node = self.node(focus)?;
+            let tag = format!("e{exec}f{}", focus.0);
+            let value = |name: &str| -> Result<Option<Node>> {
+                if name == "this" {
+                    return Ok(Some(focus_node.clone()));
+                }
+                let Some(&(_, col)) = other_vars.iter().find(|(n, _)| n == name) else {
+                    return Ok(None);
+                };
+                match Engine::fresh_result_term(ctx, table.get(row, col), &tag)? {
+                    Some(t) => Ok(Some(self.node(self.data.resolve_shared(&t, true))?)),
+                    None => Ok(None),
+                }
+            };
+            let mut solution: Option<Vec<Option<Node>>> = None;
+            let mut node = |tp: &TermPattern| -> Result<Option<Node>> {
+                Ok(match tp {
+                    TermPattern::Variable(v) => value(v.as_str())?,
+                    TermPattern::NamedNode(n) => Some(
+                        self.node(self.data.resolve_shared(&Term::NamedNode(n.clone()), true))?,
+                    ),
+                    TermPattern::Literal(l) => {
+                        Some(self.node(self.data.resolve_shared(&Term::Literal(l.clone()), true))?)
+                    }
+                    TermPattern::BlankNode(b) => {
+                        if solution.is_none() {
+                            let mut s = Vec::with_capacity(1 + other_vars.len());
+                            s.push(Some(focus_node.clone()));
+                            for (n, _) in &other_vars {
+                                s.push(value(n)?);
+                            }
+                            solution = Some(s);
+                        }
+                        Some(Node::Blank {
+                            label: b.as_str().to_string(),
+                            solution: solution.clone().unwrap_or_default(),
+                        })
+                    }
+                    TermPattern::Triple(_) => bail!("triple terms in a rule's template"),
+                })
+            };
+            for t in template {
+                let Some(s) = node(&t.subject)? else { continue };
+                let p = match &t.predicate {
+                    spargebra::term::NamedNodePattern::NamedNode(n) => {
+                        node(&TermPattern::NamedNode(n.clone()))?
+                    }
+                    spargebra::term::NamedNodePattern::Variable(v) => {
+                        node(&TermPattern::Variable(v.clone()))?
+                    }
+                };
+                let Some(p) = p else { continue };
+                let Some(o) = node(&t.object)? else { continue };
+                if !self.valid_subject(&s)? || !self.valid_predicate(&p)? {
+                    continue;
+                }
+                emit([s, p, o])?;
             }
         }
         Ok(())
@@ -409,16 +612,21 @@ impl RuleData {
         // a blank node the query made is new in each execution: its label is kept apart
         // from those of the other executions of the rule
         let tag = format!("e{exec}");
-        // a blank node is named by every variable of the solution, so that solutions
-        // that differ only in a variable the template does not use still differ
-        let all: Vec<(String, usize)> = table_vars(&table, &ctx);
+        // a blank node is named by every variable of the solution (with `$this` always
+        // placed first at `solution[0]`), so that solutions differing only in a variable
+        // the template does not use still differ and batched/per-focus keys match exactly
+        let all: Vec<(String, usize)> = table_vars(&table, &ctx)
+            .into_iter()
+            .filter(|(n, _)| n != "this")
+            .collect();
+        let focus_node = self.node(focus)?;
         for row in 0..table.len() {
             if row % 4096 == 4095 {
                 engine.check_limits()?;
             }
             let value = |name: &str| -> Result<Option<Node>> {
                 if name == "this" {
-                    return Ok(Some(Node::Id(focus)));
+                    return Ok(Some(focus_node.clone()));
                 }
                 let Some(&(_, col)) = all.iter().find(|(n, _)| n == name) else {
                     return Ok(None);
@@ -440,7 +648,7 @@ impl RuleData {
                     }
                     TermPattern::BlankNode(b) => {
                         if solution.is_none() {
-                            let mut s = vec![Some(Node::Id(focus))];
+                            let mut s = vec![Some(focus_node.clone())];
                             for (n, _) in &all {
                                 s.push(value(n)?);
                             }
@@ -504,4 +712,359 @@ fn table_vars(
         .collect();
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::vocab::SH_NS;
+    use rustc_hash::FxHashSet;
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+    use std::fmt::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn load_ttl(ttl: &str) -> Store {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                ttl.as_bytes().to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        store
+    }
+
+    fn collect_rule(
+        session: &RuleSession<'_>,
+        rule: &Rule,
+        per_focus: bool,
+    ) -> FxHashSet<[Node; 3]> {
+        let mut out = FxHashSet::default();
+        let mut emit = |triple: [Node; 3]| {
+            out.insert(triple);
+            Ok(())
+        };
+        if per_focus {
+            session.run_per_focus(rule, &mut emit).unwrap();
+        } else {
+            session.run(rule, &mut emit).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn focus_separable_sparql_rule_batches_with_conditions_and_fresh_blanks_per_focus() {
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..80 {
+            writeln!(ttl, "ex:p{i} a ex:Person ; ex:city \"Paris\" .").unwrap();
+            if i % 2 == 0 {
+                writeln!(ttl, "ex:p{i} ex:active true .").unwrap();
+            }
+            if i % 4 == 0 {
+                writeln!(ttl, "ex:p{i} ex:nick \"nick_{i}\" .").unwrap();
+            }
+            if i % 8 == 0 {
+                writeln!(ttl, "ex:p{i} ex:city \"Lyon\" .").unwrap();
+            }
+        }
+        let store = load_ttl(&ttl);
+        let snap = store.snapshot();
+
+        let shapes = Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> .
+                 @prefix ex: <http://ex.org/> .
+                 ex:ActiveCond a sh:NodeShape ;
+                     sh:property [ sh:path ex:active ; sh:hasValue true ] .
+                 ex:PersonShape a sh:NodeShape ;
+                     sh:targetClass ex:Person ;
+                     sh:rule [
+                         a sh:SPARQLRule ;
+                         sh:condition ex:ActiveCond ;
+                         sh:construct '''
+                             PREFIX ex: <http://ex.org/>
+                             CONSTRUCT {{
+                                 $this ex:address _:addr .
+                                 _:addr ex:city ?c .
+                                 _:addr ex:label ?lbl .
+                             }}
+                             WHERE {{
+                                 $this ex:city ?c .
+                                 OPTIONAL {{ $this ex:nick ?n }}
+                                 BIND(COALESCE(?n, ?c) AS ?lbl)
+                                 FILTER NOT EXISTS {{ $this ex:blocked true }}
+                             }}
+                         ''' ;
+                     ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let [rule] = shapes.rules().unwrap() else {
+            panic!("expected one rule");
+        };
+        let rd = RuleData::new(snap, &shapes, None, &[], &ValidateOptions::default()).unwrap();
+        let session = rd.session(&shapes).unwrap();
+
+        crate::sparql::take_embedded_plans();
+        let batched = collect_rule(&session, rule, false);
+        let batched_plans = crate::sparql::take_embedded_plans();
+        assert_eq!(
+            batched_plans, 1,
+            "focus-separable SPARQL rule should compile once across all 40 eligible focuses"
+        );
+
+        crate::sparql::take_embedded_plans();
+        let scalar = collect_rule(&session, rule, true);
+        let scalar_plans = crate::sparql::take_embedded_plans();
+        assert_eq!(scalar_plans, 40, "40 of 80 persons pass sh:condition");
+
+        assert_eq!(batched, scalar);
+
+        // Verify distinct focus nodes sharing identical ?c ("Paris") and ?lbl ("Paris")
+        // receive DISTINCT Node::Blank identities (never merged across focuses).
+        let addr_pred = Node::Term(Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+            "http://ex.org/address",
+        )));
+        let addr_blanks: FxHashSet<&Node> = batched
+            .iter()
+            .filter(|t| t[1] == addr_pred)
+            .map(|t| &t[2])
+            .collect();
+        // 40 active focuses * 1 "Paris" + 10 focuses (i % 8 == 0) * 1 "Lyon" = 50 distinct blanks.
+        assert_eq!(addr_blanks.len(), 50);
+    }
+
+    #[test]
+    fn non_separable_sparql_rules_fall_back_to_per_focus_execution() {
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..20 {
+            writeln!(ttl, "ex:n{i} a ex:Item ; ex:score {} , {} .", i, i + 100).unwrap();
+        }
+        let store = load_ttl(&ttl);
+        let snap = store.snapshot();
+
+        let queries = [
+            // ORDER BY + LIMIT
+            "PREFIX ex: <http://ex.org/> CONSTRUCT { $this ex:top ?s } WHERE { $this ex:score ?s } ORDER BY DESC(?s) LIMIT 1",
+            // GROUP BY / aggregate
+            "PREFIX ex: <http://ex.org/> CONSTRUCT { $this ex:cnt ?c } WHERE { SELECT $this (COUNT(?s) AS ?c) WHERE { $this ex:score ?s } GROUP BY $this }",
+            // Subquery
+            "PREFIX ex: <http://ex.org/> CONSTRUCT { $this ex:sub ?s } WHERE { { SELECT $this ?s WHERE { $this ex:score ?s } } }",
+            // Volatile function BNODE()
+            "PREFIX ex: <http://ex.org/> CONSTRUCT { $this ex:gen ?b } WHERE { $this ex:score ?s . BIND(BNODE() AS ?b) }",
+            // Volatile function RAND()
+            "PREFIX ex: <http://ex.org/> CONSTRUCT { $this ex:r ?r } WHERE { $this ex:score ?s . BIND(RAND() AS ?r) FILTER(?r >= 0) }",
+        ];
+
+        for (qi, q_text) in queries.iter().enumerate() {
+            let shapes = Shapes::parse(
+                &format!(
+                    "@prefix sh: <{SH_NS}> .
+                     @prefix ex: <http://ex.org/> .
+                     ex:S a sh:NodeShape ;
+                         sh:targetClass ex:Item ;
+                         sh:rule [ a sh:SPARQLRule ; sh:construct '''{q_text}''' ] ."
+                ),
+                RdfFormat::Turtle,
+                None,
+            )
+            .unwrap();
+            let [rule] = shapes.rules().unwrap() else {
+                panic!("expected one rule");
+            };
+            let RuleKind::Sparql { query, .. } = &rule.kind else {
+                panic!("expected SPARQL rule");
+            };
+            assert!(
+                crate::sparql::prepare_batched_construct(query).is_none(),
+                "query #{qi} must not be classified as focus-separable: {q_text}"
+            );
+
+            let rd = RuleData::new(
+                snap.clone(),
+                &shapes,
+                None,
+                &[],
+                &ValidateOptions::default(),
+            )
+            .unwrap();
+            let session = rd.session(&shapes).unwrap();
+            crate::sparql::take_embedded_plans();
+            let actual = collect_rule(&session, rule, false);
+            let plans = crate::sparql::take_embedded_plans();
+            assert_eq!(plans, 20, "query #{qi} must run per-focus (20 plans)");
+            // Deterministic non-separable queries (0, 1, 2) must match run_per_focus exactly.
+            if qi <= 2 {
+                let expected = collect_rule(&session, rule, true);
+                assert_eq!(actual, expected, "query #{qi} output mismatch");
+            } else {
+                assert!(!actual.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn local_focus_zero_length_path_and_empty_where_batch_match_per_focus() {
+        let store = load_ttl(
+            "@prefix ex: <http://ex.org/> .
+             ex:stored1 ex:p ex:mid .
+             ex:mid ex:p ex:end .
+             ex:stored2 a ex:Thing .",
+        );
+        let snap = store.snapshot();
+
+        // Includes ex:ghost1 and ex:ghost2 which are NOT in the store (Tag::Local).
+        let shapes = Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> .
+                 @prefix ex: <http://ex.org/> .
+                 ex:S a sh:NodeShape ;
+                     sh:targetNode ex:stored1 , ex:stored2 , ex:ghost1 , ex:ghost2 ;
+                     sh:rule [
+                         a sh:SPARQLRule ;
+                         sh:order 1 ;
+                         sh:construct '''
+                             PREFIX ex: <http://ex.org/>
+                             CONSTRUCT {{ $this ex:marked \"yes\" }}
+                             WHERE {{ }}
+                         ''' ;
+                     ] ;
+                     sh:rule [
+                         a sh:SPARQLRule ;
+                         sh:order 2 ;
+                         sh:construct '''
+                             PREFIX ex: <http://ex.org/>
+                             CONSTRUCT {{ $this ex:stepReach ?x }}
+                             WHERE {{ $this ex:p/ex:p* ?x }}
+                         ''' ;
+                     ] ;
+                     sh:rule [
+                         a sh:SPARQLRule ;
+                         sh:order 3 ;
+                         sh:construct '''
+                             PREFIX ex: <http://ex.org/>
+                             CONSTRUCT {{ $this ex:reach ?x . $this ex:tag _:t . _:t ex:of ?x }}
+                             WHERE {{ $this ex:p* ?x }}
+                         ''' ;
+                     ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let rules = shapes.rules().unwrap();
+        assert_eq!(rules.len(), 3);
+
+        let rd = RuleData::new(snap, &shapes, None, &[], &ValidateOptions::default()).unwrap();
+        let session = rd.session(&shapes).unwrap();
+        let expected_plans = [1usize, 1usize, 4usize];
+        for (idx, (rule, want_plans)) in rules.iter().zip(expected_plans).enumerate() {
+            crate::sparql::take_embedded_plans();
+            let batched = collect_rule(&session, rule, false);
+            assert_eq!(
+                crate::sparql::take_embedded_plans(),
+                want_plans,
+                "rule #{idx} unexpected plan count"
+            );
+            let scalar = collect_rule(&session, rule, true);
+            assert_eq!(
+                batched, scalar,
+                "rule #{idx} mismatch on local/path/empty focus"
+            );
+        }
+    }
+
+    #[test]
+    fn construct_batch_falls_back_cleanly_on_tight_parent_memory_without_leaking() {
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..80 {
+            writeln!(ttl, "ex:n{i} a ex:Item ; ex:v \"val_{i}\" .").unwrap();
+        }
+        let store = load_ttl(&ttl);
+        let snap = store.snapshot();
+
+        let shapes = Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> .
+                 @prefix ex: <http://ex.org/> .
+                 ex:S a sh:NodeShape ;
+                     sh:targetClass ex:Item ;
+                     sh:rule [
+                         a sh:SPARQLRule ;
+                         sh:construct '''
+                             PREFIX ex: <http://ex.org/>
+                             CONSTRUCT {{ $this ex:copy ?v }}
+                             WHERE {{ $this ex:v ?v }}
+                         ''' ;
+                     ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let [rule] = shapes.rules().unwrap() else {
+            panic!("expected one rule");
+        };
+
+        let live = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(AtomicU64::new(0));
+        let live_r = Arc::clone(&live);
+        let refusals_r = Arc::clone(&refusals);
+        let live_f = Arc::clone(&live);
+        let limit = 256 * 1024u64;
+        let domain = sparkles_budget::MemoryDomain::new();
+        let parent = domain.parent(
+            move |bytes| {
+                let mut cur = live_r.load(Ordering::Relaxed);
+                loop {
+                    let next = cur
+                        .checked_add(bytes)
+                        .ok_or(sparkles_budget::ParentRefused::Overflow)?;
+                    if next > limit {
+                        refusals_r.fetch_add(1, Ordering::Relaxed);
+                        return Err(sparkles_budget::ParentRefused::Limit {
+                            limit,
+                            requested: bytes,
+                            scope: sparkles_budget::Scope::Work,
+                        });
+                    }
+                    match live_r.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(actual) => cur = actual,
+                    }
+                }
+            },
+            move |bytes| {
+                live_f.fetch_sub(bytes, Ordering::Relaxed);
+            },
+        );
+
+        let opts = ValidateOptions {
+            query_memory: Some(128 * 1024),
+            query_memory_parent: Some(parent),
+            ..Default::default()
+        };
+        let rd = RuleData::new(snap.clone(), &shapes, None, &[], &opts).unwrap();
+        let session = rd.session(&shapes).unwrap();
+        let got = collect_rule(&session, rule, false);
+        let expected = collect_rule(&session, rule, true);
+        drop(session);
+        drop(rd);
+        assert_eq!(got, expected);
+        assert_eq!(got.len(), 80);
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            0,
+            "all parent memory reservations must be released"
+        );
+    }
 }

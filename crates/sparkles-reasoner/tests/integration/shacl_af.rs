@@ -1364,3 +1364,299 @@ fn the_shapes_graphs_are_watched_with_the_inputs() {
             .contains(&GraphRef::Named("urn:x:shapes".into()))
     );
 }
+
+fn canonical_graph(mut g: Graph) -> Graph {
+    use oxrdf::dataset::{CanonicalizationAlgorithm, CanonicalizationHashAlgorithm};
+    g.canonicalize(CanonicalizationAlgorithm::Rdfc10 {
+        hash_algorithm: CanonicalizationHashAlgorithm::Sha256,
+    });
+    g
+}
+
+fn inferred_graph(s: &Store) -> Graph {
+    let snap = s.snapshot();
+    let mut out = Graph::new();
+    let Some(g) = snap.lookup_iri(INFERRED_GRAPH) else {
+        return out;
+    };
+    snap.for_each_quad(|q| {
+        if q[3] == g {
+            let t = snap.quad_to_terms(q).unwrap();
+            out.insert(&Triple::new(t.subject, t.predicate, t.object));
+        }
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+/// Pure per-focus reference execution of `shacl-af` (query_memory below batch threshold
+/// disables rule batching) used as a differential oracle modulo blank-node isomorphism.
+fn run_per_focus_reference(ttl: &str, cfg: ShaclAf) -> Graph {
+    let s = store_of(ttl);
+    // Setting max_memory = 48 KiB isn't needed on the reasoner's overlay; instead run
+    // `sparkles_shacl::rules::RuleData` directly with `query_memory: Some(32 * 1024)`
+    // (which disables SPARQL rule batching) in the exact SHACL-AF order-group loop.
+    let snap = {
+        let mut s_snap = (*s.snapshot()).clone();
+        s_snap.dvocab_len = u64::MAX;
+        std::sync::Arc::new(s_snap)
+    };
+    let mut txn = s.write();
+    let default_iri = sparkles_core::sparql::ctx::DEFAULT_GRAPH_IRI.to_string();
+    let shapes =
+        sparkles_shacl::Shapes::for_rules(&snap, std::slice::from_ref(&default_iri), &[]).unwrap();
+    let rules = shapes.rules().unwrap();
+    let vopts = sparkles_shacl::ValidateOptions {
+        parallel: false,
+        query_memory: Some(32 * 1024),
+        ..Default::default()
+    };
+    let mut blanks: rustc_hash::FxHashMap<
+        (usize, String, Vec<Option<u64>>),
+        sparkles_core::id::Id,
+    > = Default::default();
+    let mut labels: rustc_hash::FxHashMap<(usize, usize, String), sparkles_core::id::Id> =
+        Default::default();
+    let mut all_derived: rustc_hash::FxHashSet<[u64; 3]> = Default::default();
+    let mut overlay = snap.clone();
+    let mut rounds = 0usize;
+    let mut at = 0usize;
+    while at < rules.len() {
+        let key = rules[at].key();
+        let end = at + rules[at..].iter().take_while(|r| r.key() == key).count();
+        let group = at..end;
+        at = end;
+        loop {
+            let rd = sparkles_shacl::rules::RuleData::new(
+                overlay.clone(),
+                &shapes,
+                Some(&default_iri),
+                &[],
+                &vopts,
+            )
+            .unwrap();
+            let mut found: Vec<[u64; 3]> = Vec::new();
+            let mut found_set: rustc_hash::FxHashSet<[u64; 3]> = Default::default();
+            for ri in group.clone() {
+                let rule = &rules[ri];
+                rd.run(&shapes, rule, &mut |[sn, pn, on]| {
+                    fn intern(
+                        txn: &mut sparkles_core::store::WriteTxn<'_>,
+                        blanks: &mut rustc_hash::FxHashMap<
+                            (usize, String, Vec<Option<u64>>),
+                            sparkles_core::id::Id,
+                        >,
+                        labels: &mut rustc_hash::FxHashMap<
+                            (usize, usize, String),
+                            sparkles_core::id::Id,
+                        >,
+                        round: usize,
+                        rule: usize,
+                        n: &sparkles_shacl::rules::Node,
+                    ) -> anyhow::Result<u64> {
+                        use sparkles_shacl::rules::Node;
+                        Ok(match n {
+                            Node::Id(id) => id.0,
+                            Node::Term(Term::BlankNode(b)) => {
+                                match sparkles_core::store::parse_bnode_label(b.as_str()) {
+                                    Some(id) => id.0,
+                                    None => {
+                                        let k = (round, rule, b.as_str().to_string());
+                                        labels.entry(k).or_insert_with(|| txn.new_bnode()).0
+                                    }
+                                }
+                            }
+                            Node::Term(t) => txn.intern(t)?.0,
+                            Node::Blank { label, solution } => {
+                                let mut key = Vec::with_capacity(solution.len());
+                                for item in solution {
+                                    key.push(match item {
+                                        Some(v) => {
+                                            Some(intern(txn, blanks, labels, round, rule, v)?)
+                                        }
+                                        None => None,
+                                    });
+                                }
+                                let k = (rule, label.clone(), key);
+                                blanks.entry(k).or_insert_with(|| txn.new_bnode()).0
+                            }
+                        })
+                    }
+                    let t = [
+                        intern(&mut txn, &mut blanks, &mut labels, rounds, ri, &sn)?,
+                        intern(&mut txn, &mut blanks, &mut labels, rounds, ri, &pn)?,
+                        intern(&mut txn, &mut blanks, &mut labels, rounds, ri, &on)?,
+                    ];
+                    if !all_derived.contains(&t) && found_set.insert(t) {
+                        found.push(t);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            drop(rd);
+            rounds += 1;
+            if !found.is_empty() {
+                found.sort_unstable();
+                let quads: Vec<[sparkles_core::id::Id; 4]> = found
+                    .iter()
+                    .map(|t| {
+                        all_derived.insert(*t);
+                        [
+                            sparkles_core::id::Id(t[0]),
+                            sparkles_core::id::Id(t[1]),
+                            sparkles_core::id::Id(t[2]),
+                            sparkles_core::id::Id::DEFAULT_GRAPH,
+                        ]
+                    })
+                    .collect();
+                overlay = std::sync::Arc::new(overlay.with_overlay(&quads, false).unwrap());
+            }
+            if found.is_empty() || cfg.one_pass {
+                break;
+            }
+        }
+    }
+    let mut out = Graph::new();
+    for t in all_derived {
+        let q = overlay
+            .quad_to_terms(&[
+                sparkles_core::id::Id(t[0]),
+                sparkles_core::id::Id(t[1]),
+                sparkles_core::id::Id(t[2]),
+                sparkles_core::id::Id::DEFAULT_GRAPH,
+            ])
+            .unwrap();
+        out.insert(&Triple::new(q.subject, q.predicate, q.object));
+    }
+    out
+}
+
+#[test]
+fn batched_shacl_af_sparql_rules_are_isomorphic_to_per_focus_across_modes_orders_and_blanks() {
+    use std::fmt::Write;
+    let mut data = String::from(
+        r#"
+        ex:HasCity a sh:NodeShape ;
+            sh:property [ sh:path ex:city ; sh:minCount 1 ] .
+        ex:HasStage1 a sh:NodeShape ;
+            sh:property [ sh:path ex:stage1 ; sh:minCount 1 ] .
+
+        ex:PersonShape a sh:NodeShape ;
+            sh:targetClass ex:Person ;
+            # Order 1, Rule A: focus-separable with fresh blank node per focus + sh:condition
+            sh:rule [
+                a sh:SPARQLRule ;
+                sh:order 1 ;
+                sh:condition ex:HasCity ;
+                sh:construct """
+                    PREFIX ex: <http://example.org/>
+                    CONSTRUCT {
+                        $this ex:stage1 true .
+                        $this ex:card _:card .
+                        _:card ex:inCity ?c .
+                        _:card ex:tag ?tag .
+                    }
+                    WHERE {
+                        $this ex:city ?c .
+                        OPTIONAL { $this ex:tier ?t }
+                        BIND(COALESCE(?t, "standard") AS ?tag)
+                    }
+                """ ;
+            ] ;
+            # Order 1, Rule B: tests simultaneous visibility within sh:order 1
+            # (does NOT fire in one-pass; DOES fire in round 2 of fixpoint).
+            sh:rule [
+                a sh:SPARQLRule ;
+                sh:order 1 ;
+                sh:condition ex:HasStage1 ;
+                sh:construct """
+                    PREFIX ex: <http://example.org/>
+                    CONSTRUCT { $this ex:sameOrderRound2 ?card }
+                    WHERE { $this ex:card ?card }
+                """ ;
+            ] ;
+            # Order 2, Rule C: reads order-1 blank nodes across both modes
+            sh:rule [
+                a sh:SPARQLRule ;
+                sh:order 2 ;
+                sh:construct """
+                    PREFIX ex: <http://example.org/>
+                    CONSTRUCT {
+                        ?card ex:verified true .
+                        $this ex:summary _:sum .
+                        _:sum ex:about ?card .
+                    }
+                    WHERE { $this ex:card ?card }
+                """ ;
+            ] ;
+            # Order 2, Rule D: non-separable fallback (ORDER BY + LIMIT 1) in same graph
+            sh:rule [
+                a sh:SPARQLRule ;
+                sh:order 2 ;
+                sh:construct """
+                    PREFIX ex: <http://example.org/>
+                    CONSTRUCT { $this ex:bestScore ?sc }
+                    WHERE { $this ex:score ?sc }
+                    ORDER BY DESC(?sc)
+                    LIMIT 1
+                """ ;
+            ] .
+        "#,
+    );
+    for i in 0..36 {
+        writeln!(data, "ex:p{i} a ex:Person ; ex:score {} , {} .", i, i + 50).unwrap();
+        if i % 3 != 0 {
+            // Multiple distinct focus nodes share identical "Paris" city and no tier!
+            writeln!(data, "ex:p{i} ex:city \"Paris\" .").unwrap();
+        }
+        if i % 6 == 0 {
+            writeln!(data, "ex:p{i} ex:tier \"vip\" .").unwrap();
+        }
+    }
+
+    for one_pass in [false, true] {
+        let cfg = ShaclAf {
+            one_pass,
+            ..Default::default()
+        };
+        let store = store_of(&data);
+        run(&store, cfg.clone()).unwrap();
+        let batched = inferred_graph(&store);
+        let reference = run_per_focus_reference(&data, cfg);
+
+        assert_eq!(
+            canonical_graph(batched.clone()),
+            canonical_graph(reference),
+            "batched shacl-af graph must be isomorphic to per-focus reference (one_pass={one_pass})"
+        );
+
+        // Verify simultaneous visibility within order 1:
+        let round2_pred = NamedNode::new_unchecked("http://example.org/sameOrderRound2");
+        let round2_count = batched.triples_for_predicate(round2_pred.as_ref()).count();
+        if one_pass {
+            assert_eq!(
+                round2_count, 0,
+                "rules in the same sh:order group must not see each other's facts in one-pass mode"
+            );
+        } else {
+            assert_eq!(
+                round2_count, 24,
+                "all 24 conditioned focuses must fire rule B in round 2 of fixpoint mode"
+            );
+        }
+
+        // Verify fresh blank nodes did NOT merge across focus nodes sharing city "Paris":
+        let card_pred = NamedNode::new_unchecked("http://example.org/card");
+        let card_nodes: std::collections::HashSet<Term> = batched
+            .triples_for_predicate(card_pred.as_ref())
+            .map(|t| t.object.into_owned())
+            .collect();
+        assert_eq!(
+            card_nodes.len(),
+            24,
+            "each of the 24 eligible focuses must get its own distinct _:card blank node"
+        );
+    }
+}

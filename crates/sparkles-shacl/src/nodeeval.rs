@@ -208,10 +208,7 @@ impl Engine<'_> {
                         }
                     }
                 };
-                match &self.expr_paths[e] {
-                    Some(path) => self.eval_path(path, node),
-                    None => Ok(Vec::new()),
-                }
+                self.eval_expr_path(e, node)
             }
             Expr::Exists(x) => {
                 let n = self.eval(*x, focus, scope, cx)?;

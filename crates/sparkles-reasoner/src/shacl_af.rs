@@ -251,6 +251,7 @@ pub(crate) fn derive(
     let rules = shapes.rules().context("reading the SHACL rules")?;
     let vopts = ValidateOptions {
         cancel: opts.cancel.clone(),
+        query_memory: opts.max_memory.map(|m| m as u64),
         query_memory_parent: (opts.max_memory.is_some() || opts.memory_parent.is_some())
             .then(|| budget.query_parent()),
         ..Default::default()
@@ -313,33 +314,36 @@ pub(crate) fn derive(
                 ),
             );
             let data = RuleData::new(overlay.clone(), &shapes, Some(&iris[0]), &iris[1..], &vopts)?;
+            let session = data.session(&shapes)?;
             let mut found: rustc_hash::FxHashSet<[u64; 3]> = Default::default();
             let mut found_held = Held::new(&budget);
             let derived = g.derived_len();
             for ri in group.clone() {
                 let rule = &rules[ri];
-                data.run(&shapes, rule, &mut |[s, p, o]| {
-                    let t = [
-                        interner.id(rounds, ri, &s)?,
-                        interner.id(rounds, ri, &p)?,
-                        interner.id(rounds, ri, &o)?,
-                    ];
-                    if !found.contains(&t) && !g.contains(&t) {
-                        if derived + found.len() >= opts.max_inferred {
-                            return Err(InferredLimitExceeded {
-                                limit: opts.max_inferred,
-                                context: format!(" (SHACL rules of order {order})"),
+                session
+                    .run(rule, &mut |[s, p, o]| {
+                        let t = [
+                            interner.id(rounds, ri, &s)?,
+                            interner.id(rounds, ri, &p)?,
+                            interner.id(rounds, ri, &o)?,
+                        ];
+                        if !found.contains(&t) && !g.contains(&t) {
+                            if derived + found.len() >= opts.max_inferred {
+                                return Err(InferredLimitExceeded {
+                                    limit: opts.max_inferred,
+                                    context: format!(" (SHACL rules of order {order})"),
+                                }
+                                .into());
                             }
-                            .into());
+                            // the entry and its share of the table's slack
+                            found_held.try_grow(2 * size_of::<[u64; 3]>())?;
+                            found.insert(t);
                         }
-                        // the entry and its share of the table's slack
-                        found_held.try_grow(2 * size_of::<[u64; 3]>())?;
-                        found.insert(t);
-                    }
-                    Ok(())
-                })
-                .with_context(|| format!("the SHACL rule {}", rule.node))?;
+                        Ok(())
+                    })
+                    .with_context(|| format!("the SHACL rule {}", rule.node))?;
             }
+            drop(session);
             drop(data);
             let mut found: Vec<[u64; 3]> = found.into_iter().collect();
             found.sort_unstable();

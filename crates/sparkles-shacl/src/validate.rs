@@ -3,7 +3,9 @@
 use crate::data::DataGraph;
 use crate::memo::{CachedConform, ConformsMemo, ShapeStratification};
 use crate::nodeeval::Scope;
-use crate::path::{CPath, PropertyPath};
+use crate::path::{
+    CPath, PathArena, PathCache, PathValues, PropertyPath, SubPathId, eval_subpath_checked,
+};
 use crate::report::{ValidationReport, ValidationResult};
 use crate::shapes::{Candidates, Constraint, Qualified, ShapeId, Shapes, Target};
 use anyhow::{Result, bail};
@@ -184,6 +186,7 @@ fn validate_impl(
     engine.query_limits = query.cloned();
     if let Some(q) = query {
         engine.conforms_memo.tighten_budget(q.max_memory_bytes);
+        engine.path_cache.tighten_budget(q.max_memory_bytes);
     }
     engine.report_bytes = max_report_bytes.map(sparkles_core::validation::ReportBytes::new);
     engine.check_limits()?;
@@ -447,6 +450,14 @@ pub(crate) struct Engine<'a> {
     pub(crate) paths: Vec<Option<CPath>>,
     /// the compiled path of each `shnex:pathValues` expression
     pub expr_paths: Vec<Option<CPath>>,
+    /// Canonical inverse-pushed sub-path arena for complex property paths.
+    path_arena: PathArena,
+    /// Lowered sub-path id for each complex shape path (`None` for node or simple predicate shapes).
+    shape_subpaths: Vec<Option<SubPathId>>,
+    /// Lowered sub-path id for each complex `shnex:pathValues` expression path.
+    expr_subpaths: Vec<Option<SubPathId>>,
+    /// Query-scoped bounded suffix & closure cache for complex property paths.
+    pub(crate) path_cache: PathCache,
     strat: ShapeStratification,
     conforms_memo: ConformsMemo,
     pub(crate) parallel: bool,
@@ -540,8 +551,43 @@ impl<'a> Engine<'a> {
                 s.path.as_ref().map(&mut compile).transpose()
             })
             .collect::<sparkles_core::Result<Vec<_>>>()?;
+        let mut path_arena = PathArena::default();
+        let mut has_complex_path = false;
+        let mut shape_subpaths = Vec::with_capacity(paths.len());
+        for (i, path) in paths.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                check()?;
+            }
+            let sub = match path {
+                Some(p) if crate::sweep::simple_pred(p).is_none() => {
+                    has_complex_path = true;
+                    Some(path_arena.lower_checked(p, &check)?)
+                }
+                _ => None,
+            };
+            shape_subpaths.push(sub);
+        }
+        let mut expr_subpaths = Vec::with_capacity(expr_paths.len());
+        for (i, path) in expr_paths.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                check()?;
+            }
+            let sub = match path {
+                Some(p) if crate::sweep::simple_pred(p).is_none() => {
+                    has_complex_path = true;
+                    Some(path_arena.lower_checked(p, &check)?)
+                }
+                _ => None,
+            };
+            expr_subpaths.push(sub);
+        }
         let strat = ShapeStratification::build(shapes, &check)?;
         let conforms_memo = ConformsMemo::new(opts.query_memory);
+        let path_cache = PathCache::new(
+            opts.query_memory,
+            opts.query_memory_parent.clone(),
+            has_complex_path,
+        );
         check()?;
         Ok(Engine {
             shapes,
@@ -549,6 +595,10 @@ impl<'a> Engine<'a> {
             ids,
             paths,
             expr_paths,
+            path_arena,
+            shape_subpaths,
+            expr_subpaths,
+            path_cache,
             strat,
             conforms_memo,
             parallel: opts.parallel,
@@ -615,6 +665,16 @@ impl<'a> Engine<'a> {
     #[cfg(test)]
     pub(crate) fn memo_hits(&self) -> usize {
         self.conforms_memo.hits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_cache_hits(&self) -> usize {
+        self.path_cache.hits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_cache_bytes(&self) -> usize {
+        self.path_cache.allocated_bytes_upper_bound()
     }
 
     fn run(&self, only: Option<Id>) -> Result<ValidationReport> {
@@ -746,12 +806,22 @@ impl<'a> Engine<'a> {
         if self.deactivated_at(si, focus, cx)? {
             return Ok(());
         }
-        let mut values = self.value_nodes(si, focus)?;
-        if shape.path.is_some() && (shape.values.is_some() || shape.default_value.is_some()) {
-            values = self.extend_values(si, focus, values, cx)?;
-        }
+        let values =
+            if shape.path.is_some() && (shape.values.is_some() || shape.default_value.is_some()) {
+                let base = self.value_nodes(si, focus)?;
+                PathValues::Owned(self.extend_values(si, focus, base, cx)?)
+            } else {
+                self.value_nodes_cached(si, focus)?
+            };
         for &idx in indices {
-            self.check(si, &shape.constraints[idx], focus, &values, out, cx)?;
+            self.check(
+                si,
+                &shape.constraints[idx],
+                focus,
+                values.as_slice(),
+                out,
+                cx,
+            )?;
             if out.stop() {
                 break;
             }
@@ -884,7 +954,8 @@ impl<'a> Engine<'a> {
                                 if i.is_multiple_of(256) {
                                     self.check_limits()?;
                                 }
-                                for v in self.value_nodes(si, f)? {
+                                let values = self.value_nodes_cached(si, f)?;
+                                for &v in values.as_slice() {
                                     buf.push((f, v));
                                     if buf.len() >= session.chunk_size {
                                         session.run_chunk(self, &buf, &mut out)?;
@@ -951,12 +1022,14 @@ impl<'a> Engine<'a> {
                         results,
                     )?;
                 } else {
-                    results.extend(self.run_focus_slice(
+                    let prepared = self.prepare_constraints(si, &remaining, sorted_focus.len())?;
+                    self.sweep_complex_property(
                         si,
                         sorted_focus,
-                        Some(&remaining),
+                        &prepared,
                         stack_frames,
-                    )?);
+                        results,
+                    )?;
                 }
             } else {
                 results.extend(self.run_focus_slice(
@@ -1084,10 +1157,56 @@ impl<'a> Engine<'a> {
 
     /// Value nodes of a shape for a focus node.
     pub fn value_nodes(&self, si: ShapeId, focus: Id) -> Result<Vec<Id>> {
-        match &self.paths[si] {
-            Some(path) => self.eval_path(path, focus),
-            None => Ok(vec![focus]),
+        Ok(self.value_nodes_cached(si, focus)?.into_vec())
+    }
+
+    /// Value nodes of a shape for a focus node, reusing bounded suffix/closure cache
+    /// slices without copying on cache hits.
+    pub(crate) fn value_nodes_cached(&self, si: ShapeId, focus: Id) -> Result<PathValues> {
+        if let Some(sub) = self.shape_subpaths[si]
+            && !self.has_result_cap()
+            && self.path_cache.is_enabled()
+        {
+            return self.eval_subpath(sub, focus);
         }
+        match &self.paths[si] {
+            Some(path) => Ok(PathValues::Owned(self.eval_path(path, focus)?)),
+            None => Ok(PathValues::Owned(vec![focus])),
+        }
+    }
+
+    pub(crate) fn eval_expr_path(&self, expr_idx: usize, node: Id) -> Result<Vec<Id>> {
+        if let Some(sub) = self.expr_subpaths[expr_idx]
+            && !self.has_result_cap()
+            && self.path_cache.is_enabled()
+        {
+            return Ok(self.eval_subpath(sub, node)?.into_vec());
+        }
+        match &self.expr_paths[expr_idx] {
+            Some(path) => self.eval_path(path, node),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn eval_subpath(&self, sub: SubPathId, node: Id) -> Result<PathValues> {
+        if !self.controls.active() {
+            return eval_subpath_checked(
+                &self.path_arena,
+                &self.path_cache,
+                sub,
+                self.data,
+                node,
+                &|| Ok(()),
+            );
+        }
+        eval_subpath_checked(
+            &self.path_arena,
+            &self.path_cache,
+            sub,
+            self.data,
+            node,
+            &|| self.check_data_scan(),
+        )
     }
 
     pub(crate) fn eval_path(&self, path: &CPath, node: Id) -> Result<Vec<Id>> {
@@ -1108,12 +1227,15 @@ impl<'a> Engine<'a> {
         if self.deactivated_at(si, focus, cx)? {
             return Ok(());
         }
-        let mut values = self.value_nodes(si, focus)?;
-        if shape.path.is_some() && (shape.values.is_some() || shape.default_value.is_some()) {
-            values = self.extend_values(si, focus, values, cx)?;
-        }
+        let values =
+            if shape.path.is_some() && (shape.values.is_some() || shape.default_value.is_some()) {
+                let base = self.value_nodes(si, focus)?;
+                PathValues::Owned(self.extend_values(si, focus, base, cx)?)
+            } else {
+                self.value_nodes_cached(si, focus)?
+            };
         for c in &shape.constraints {
-            self.check(si, c, focus, &values, out, cx)?;
+            self.check(si, c, focus, values.as_slice(), out, cx)?;
             if out.stop() {
                 break;
             }
