@@ -23,6 +23,7 @@
     items,
     pins,
     prefixes = {},
+    explainSupported = false,
     href,
     onopen,
   }: {
@@ -37,6 +38,8 @@
     pins?: InferredPins;
     /** The page's prefixes. Without them names fall back to labels and complete IRIs. */
     prefixes?: PrefixMap;
+    /** Whether the server's explain route returns a verifiable materialization `sourceId`. */
+    explainSupported?: boolean;
     href?: (iri: string) => string | null;
     onopen?: (iri: string) => void;
   } = $props();
@@ -71,7 +74,7 @@
   });
   $effect(() => () => model.drop());
   $effect(() => {
-    if (hideAsserted && explaining?.alsoAsserted) {
+    if ((!explainSupported && explaining) || (hideAsserted && explaining?.alsoAsserted)) {
       const focusInside =
         typeof document !== 'undefined' && !!drawerEl?.contains(document.activeElement);
       untrack(() => closeExplain(focusInside));
@@ -209,7 +212,7 @@
               >{#if row.alsoAsserted}<span
                   class="badge asserted"
                   title="Also stated in the asserted frame">Asserted</span
-                >{/if}{#if row.whyTriple}<button
+                >{/if}{#if explainSupported && row.whyTriple}<button
                   type="button"
                   class="explain-btn"
                   aria-expanded={explaining?.key === rowKey}
@@ -233,7 +236,7 @@
               >{#if row.alsoAsserted}<span
                   class="badge asserted"
                   title="Also stated in the asserted frame">Asserted</span
-                >{/if}{#if row.whyTriple}<button
+                >{/if}{#if explainSupported && row.whyTriple}<button
                   type="button"
                   class="explain-btn"
                   aria-expanded={explaining?.key === rowKey}
@@ -246,7 +249,7 @@
         </ul>
       </div>
     {/if}
-    {#if explaining}
+    {#if explainSupported && explaining}
       <div
         class="explain-drawer"
         role="region"

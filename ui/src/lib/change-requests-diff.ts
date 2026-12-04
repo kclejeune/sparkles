@@ -129,9 +129,10 @@ export function filterDiffQuads(
       if (rowGraph !== targetGraph) return false;
     }
     if (q) {
-      const graphHay = row.graph ? `${row.graph} ${rowGraph ?? ''}` : 'default';
-      const hay = `${row.subject} ${row.predicate} ${row.object} ${graphHay}`.toLowerCase();
-      if (!hay.includes(q)) return false;
+      const base = `${row.subject} ${row.predicate} ${row.object}`;
+      const normHay = `${base} ${rowGraph ?? 'default'}`.toLowerCase();
+      const rawHay = row.graph ? `${base} ${row.graph}`.toLowerCase() : normHay;
+      if (!normHay.includes(q) && !rawHay.includes(q)) return false;
     }
     return true;
   });

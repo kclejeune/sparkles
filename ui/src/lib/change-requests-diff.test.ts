@@ -206,6 +206,8 @@ describe('change-requests-diff helpers', () => {
     expect(filterDiffQuads(quads, { query: 'BETA' })).toEqual([quads[1]]);
     expect(filterDiffQuads(quads, { query: '<urn:vocabulary>' })).toEqual([quads[1]]);
     expect(filterDiffQuads(quads, { query: 'urn:vocabulary' })).toEqual([quads[1]]);
+    expect(filterDiffQuads(quads, { query: '"beta" urn:vocabulary' })).toEqual([quads[1]]);
+    expect(filterDiffQuads(quads, { query: '"beta" <urn:vocabulary>' })).toEqual([quads[1]]);
   });
 });
 

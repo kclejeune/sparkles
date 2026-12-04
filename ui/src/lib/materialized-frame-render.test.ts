@@ -50,7 +50,7 @@ beforeEach(() => {
 });
 
 describe('MaterializedFrame rendering', () => {
-  it('renders asserted vs inferred badges, summary counts, filter toggle and explain buttons', () => {
+  it('renders asserted vs inferred badges, summary counts and filter toggle while suppressing Explain by default', () => {
     fixture.page = {
       iri: 'urn:ada',
       commit: 7,
@@ -117,11 +117,11 @@ describe('MaterializedFrame rendering', () => {
     expect(body).toContain('Hide also asserted');
     expect(body).toContain('>Inferred<');
     expect(body).toContain('>Asserted<');
-    expect(body).toContain('Explain derivation for ClassAssertion(&lt;urn:Artist> &lt;urn:ada>)');
+    expect(body).not.toContain('Explain derivation for');
     expect(body).toContain('One trivial entailment');
   });
 
-  it('omits explain button for complex property chain axioms while keeping it for ground property axioms', () => {
+  it('renders Explain for ground axioms and omits it for complex property chains when explainSupported is enabled', () => {
     fixture.page = {
       iri: 'urn:ancestorOf',
       commit: 7,
@@ -164,6 +164,7 @@ describe('MaterializedFrame rendering', () => {
         kind: 'ObjectProperty',
         iri: 'urn:ancestorOf',
         commit: 7,
+        explainSupported: true,
         items: [],
       },
     }).body;
