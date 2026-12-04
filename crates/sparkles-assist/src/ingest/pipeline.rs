@@ -345,10 +345,7 @@ pub fn run(ctx: &Ctx, req: &Request) -> (Result<Value, Value>, Value) {
 }
 
 /// The policy for one ingestion, shared by its text and retained metadata.
-pub struct Redaction {
-    mode: crate::assist::ServerIngestRedaction,
-    policy: sparkles_memory_import::redact::Policy,
-}
+pub struct Redaction(crate::mcp::memory::ingest::LocatorRedaction);
 
 impl Redaction {
     pub fn new(r: &Run, ds: &crate::state::Dataset) -> Self {
@@ -360,26 +357,16 @@ impl Redaction {
         ds: &crate::state::Dataset,
         principal: &Principal,
     ) -> Self {
-        let memory = crate::assist::memory_settings(st, ds);
-        let mode = memory.server_ingest_redaction();
-        let known = if mode != crate::assist::ServerIngestRedaction::Off
-            && memory.redaction_known_values()
-        {
-            crate::settings::secrets::known_values(st, principal)
-        } else {
-            Vec::new()
-        };
-        Self {
-            mode,
-            policy: memory.redaction_policy(known, "server-secret"),
-        }
+        Self(crate::mcp::memory::ingest::LocatorRedaction::for_dataset(
+            st, ds, principal,
+        ))
     }
 
     fn first_match(&self, r: &Run, text: &str) -> Result<Option<(String, usize)>, Failed> {
-        if self.mode == crate::assist::ServerIngestRedaction::Off {
+        if self.0.mode() == crate::assist::ServerIngestRedaction::Off {
             return Ok(None);
         }
-        self.policy.first_match_checked(text, || r.check())
+        self.0.policy().first_match_checked(text, || r.check())
     }
 
     fn refusal(text: &str, name: &str, at: usize) -> Failed {
@@ -399,7 +386,7 @@ impl Redaction {
     /// Keep the stored rendition and extraction coordinates identical.
     pub fn check_existing(&self, r: &Run, text: &str) -> Result<(), Failed> {
         if let Some((name, at)) = self.first_match(r, text)? {
-            if self.mode == crate::assist::ServerIngestRedaction::Refuse {
+            if self.0.mode() == crate::assist::ServerIngestRedaction::Refuse {
                 return Err(Self::refusal(text, &name, at));
             }
             return Err(Refusal::new(
@@ -424,8 +411,8 @@ impl Redaction {
         Failed,
     > {
         use crate::assist::ServerIngestRedaction::{Redact, Refuse};
-        if self.mode == Redact {
-            return self.policy.redact_bounded(text, convert::MAX_TEXT_BYTES, || r.check(), || {
+        if self.0.mode() == Redact {
+            return self.0.policy().redact_bounded(text, convert::MAX_TEXT_BYTES, || r.check(), || {
                 Refusal::new(
                     "too-large",
                     413,
@@ -433,7 +420,7 @@ impl Redaction {
                 ).into()
             });
         }
-        if self.mode == Refuse
+        if self.0.mode() == Refuse
             && let Some((name, at)) = self.first_match(r, text)?
         {
             return Err(Self::refusal(text, &name, at));
@@ -487,20 +474,9 @@ impl Redaction {
     pub fn matches_locator_checked<E>(
         &self,
         value: &str,
-        mut check: impl FnMut() -> Result<(), E>,
+        check: impl FnMut() -> Result<(), E>,
     ) -> Result<bool, E> {
-        if self.mode == crate::assist::ServerIngestRedaction::Off {
-            return Ok(false);
-        }
-        if self
-            .policy
-            .first_match_checked(value, &mut check)?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        let decoded = percent_encoding::percent_decode_str(value).decode_utf8_lossy();
-        Ok(decoded != value && self.policy.first_match_checked(&decoded, check)?.is_some())
+        self.0.matches_locator_checked(value, check)
     }
 
     /// Fetch URLs with userinfo or query strings may identify private resources.

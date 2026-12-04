@@ -76,10 +76,12 @@ pub fn hooks() -> McpHooks {
     }
 }
 
-/// Install the `sparkles-mcp` hooks on a specific [`AppState`] instance. Prefer injecting
-/// hooks at construction time via [`sparkles_runtime::state::AppStateBuilder::with_mcp_hooks`].
+/// Populate any unset `sparkles-mcp` hook slots on a specific [`AppState`] instance without
+/// overwriting handlers already installed (such as combined `sparkles-assist` renderers).
+/// Prefer injecting hooks at construction time via
+/// [`sparkles_runtime::state::AppStateBuilder::with_mcp_hooks`].
 pub fn install_hooks(state: &AppState) {
-    state.install_mcp_hooks(hooks());
+    state.install_mcp_hooks_if_missing(hooks());
 }
 
 /// Build the core runtime router with all `sparkles-mcp` routes (and any extra routes

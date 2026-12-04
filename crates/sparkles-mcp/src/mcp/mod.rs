@@ -500,6 +500,7 @@ impl McpServer {
     ) -> McpServer {
         crate::install_hooks(&state);
         let read_only = state.read_only;
+        let assist = crate::assist_hooks(&state);
         let tools = schemas::tools(&cfg)
             .into_iter()
             .filter(|t| !cfg.disabled.contains(t.name))
@@ -509,6 +510,9 @@ impl McpServer {
             .filter(|t| !(read_only && branches::WRITE_TOOLS.contains(&t.name)))
             // links need the address of the UI
             .filter(|t| t.name != "share_query" || cfg.http || cfg.ui_url.is_some())
+            // assistant tools are offered only when their hook handlers are installed
+            .filter(|t| t.name != "ask" || assist.ask.is_some())
+            .filter(|t| t.name != "community_reports" || assist.community_reports.is_some())
             .collect();
         McpServer {
             state,
@@ -608,6 +612,7 @@ impl McpServer {
             #[cfg(feature = "graphql")]
             "graphql_query" => self.graphql_available(p),
             "ask" => self.ask_available(p),
+            "community_reports" => crate::assist_hooks(&self.state).community_reports.is_some(),
             _ => true,
         }
     }

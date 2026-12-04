@@ -49,7 +49,8 @@ pub fn marker_page(s: &str) -> Option<u32> {
     rest[..end].parse().ok()
 }
 
-/// Redaction policy checker for source/graph locators on converted document registration.
+/// Redaction policy for server-side ingestion: shared by `register_source` locator
+/// checks in `sparkles-mcp` and document text/title/locator redaction in `sparkles-assist`.
 pub struct LocatorRedaction {
     mode: crate::assist::ServerIngestRedaction,
     policy: sparkles_memory_import::redact::Policy,
@@ -74,6 +75,14 @@ impl LocatorRedaction {
             mode,
             policy: memory.redaction_policy(known, "server-secret"),
         }
+    }
+
+    pub fn mode(&self) -> crate::assist::ServerIngestRedaction {
+        self.mode
+    }
+
+    pub fn policy(&self) -> &sparkles_memory_import::redact::Policy {
+        &self.policy
     }
 
     pub fn matches_locator_checked<E>(

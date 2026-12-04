@@ -734,6 +734,56 @@ impl McpHooks {
         }
         self
     }
+
+    /// Populate any `None` slots of `self` from `defaults` without overwriting slots that
+    /// are already set.
+    pub fn fill_missing(mut self, defaults: McpHooks) -> McpHooks {
+        if self.render_metrics.is_none() {
+            self.render_metrics = defaults.render_metrics;
+        }
+        if self.memory_review_json.is_none() {
+            self.memory_review_json = defaults.memory_review_json;
+        }
+        if self.on_branch_change.is_none() {
+            self.on_branch_change = defaults.on_branch_change;
+        }
+        if self.scratch_expiring.is_none() {
+            self.scratch_expiring = defaults.scratch_expiring;
+        }
+        if self.graphrag_inbox_member.is_none() {
+            self.graphrag_inbox_member = defaults.graphrag_inbox_member;
+        }
+        if self.on_dataset_delete.is_none() {
+            self.on_dataset_delete = defaults.on_dataset_delete;
+        }
+        if self.on_dataset_rename.is_none() {
+            self.on_dataset_rename = defaults.on_dataset_rename;
+        }
+        if self.on_reserve_restore.is_none() {
+            self.on_reserve_restore = defaults.on_reserve_restore;
+        }
+        if self.on_restore_cancel.is_none() {
+            self.on_restore_cancel = defaults.on_restore_cancel;
+        }
+        if self.on_restore_detach.is_none() {
+            self.on_restore_detach = defaults.on_restore_detach;
+        }
+        self
+    }
+
+    /// Whether `defaults` would populate at least one currently-`None` slot in `self`.
+    pub fn has_missing_from(&self, defaults: &McpHooks) -> bool {
+        (self.render_metrics.is_none() && defaults.render_metrics.is_some())
+            || (self.memory_review_json.is_none() && defaults.memory_review_json.is_some())
+            || (self.on_branch_change.is_none() && defaults.on_branch_change.is_some())
+            || (self.scratch_expiring.is_none() && defaults.scratch_expiring.is_some())
+            || (self.graphrag_inbox_member.is_none() && defaults.graphrag_inbox_member.is_some())
+            || (self.on_dataset_delete.is_none() && defaults.on_dataset_delete.is_some())
+            || (self.on_dataset_rename.is_none() && defaults.on_dataset_rename.is_some())
+            || (self.on_reserve_restore.is_none() && defaults.on_reserve_restore.is_some())
+            || (self.on_restore_cancel.is_none() && defaults.on_restore_cancel.is_some())
+            || (self.on_restore_detach.is_none() && defaults.on_restore_detach.is_some())
+    }
 }
 
 /// Explicit builder for [`AppState`] with dependency-injected [`McpHooks`] and
@@ -791,6 +841,21 @@ impl AppStateBuilder {
     pub fn with_mcp_hooks(mut self, hooks: McpHooks) -> Self {
         self.mcp_hooks = self.mcp_hooks.merge(hooks);
         self
+    }
+
+    /// Transform the staged [`McpHooks`] table on this builder before [`AppState`] is built.
+    pub fn map_mcp_hooks(mut self, f: impl FnOnce(McpHooks) -> McpHooks) -> Self {
+        self.mcp_hooks = f(self.mcp_hooks);
+        self
+    }
+
+    /// Inspect a per-instance typed extension previously staged on this builder.
+    #[cfg(feature = "mcp")]
+    pub fn get_extension<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.extensions
+            .get(&std::any::TypeId::of::<T>())
+            .cloned()
+            .and_then(|v| v.downcast::<T>().ok())
     }
 
     /// Attach a per-instance typed extension (e.g. `AssistHooks`, `ingest::Runtime`) to the
@@ -882,6 +947,30 @@ impl AppState {
     pub fn install_mcp_hooks(&self, hooks: McpHooks) {
         let mut slot = self.mcp_hooks.write();
         *slot = slot.merge(hooks);
+    }
+
+    /// Populate any unset (`None`) slots of this [`AppState`]'s [`McpHooks`] from
+    /// `defaults` without overwriting handlers that are already configured. Fast-paths
+    /// under a shared read lock when every slot supplied by `defaults` is already set.
+    pub fn install_mcp_hooks_if_missing(&self, defaults: McpHooks) {
+        if !self.mcp_hooks.read().has_missing_from(&defaults) {
+            return;
+        }
+        let mut slot = self.mcp_hooks.write();
+        *slot = slot.fill_missing(defaults);
+    }
+
+    /// Atomically inspect and conditionally update this [`AppState`]'s [`McpHooks`].
+    /// `update` returns `None` when no change is needed so already-configured instances
+    /// avoid taking a write lock.
+    pub fn update_mcp_hooks(&self, update: impl Fn(McpHooks) -> Option<McpHooks>) {
+        if update(*self.mcp_hooks.read()).is_none() {
+            return;
+        }
+        let mut slot = self.mcp_hooks.write();
+        if let Some(next) = update(*slot) {
+            *slot = next;
+        }
     }
 
     /// Active [`McpHooks`] installed on this [`AppState`] instance.

@@ -113,6 +113,18 @@ impl Tools<'_> {
         let use_model = a.use_server_model.unwrap_or(false);
         let notes = a.notes.unwrap_or(false) || use_model;
         // refused before anything runs, so the caller never pays for a refused call
+        let notes_handler = if notes {
+            let Some(handler) = crate::assist_hooks(&self.server.state).explain_notes else {
+                return Err(ToolError::new(
+                    "no-assistant",
+                    404,
+                    "assistant explain hooks are not installed on this server instance",
+                ));
+            };
+            Some(handler)
+        } else {
+            None
+        };
         if use_model {
             let ds = self.dataset(a.dataset.as_deref())?;
             if !self.call.principal.server_models(&ds.name) {
@@ -121,7 +133,7 @@ impl Tools<'_> {
         }
         let started = Instant::now();
         let core = self.explain_core(&a, None, notes)?;
-        if !notes {
+        let Some(handler) = notes_handler else {
             return sparkles::sparql::depth::with_stack(core.depth, move || {
                 let mut out = core.out;
                 let plan = core.plan.as_ref().expect("the engine's plan");
@@ -133,13 +145,6 @@ impl Tools<'_> {
                 }
                 Ok(Outcome::Structured(out))
             });
-        }
-        let Some(handler) = crate::assist_hooks(&self.server.state).explain_notes else {
-            return Err(ToolError::new(
-                "no-assistant",
-                404,
-                "assistant explain hooks are not installed on this server instance",
-            ));
         };
         handler(self.server, self.call, &a, core, started)
     }

@@ -509,15 +509,14 @@ pub struct Runtime {
     tasks: Mutex<BTreeMap<String, Arc<Task>>>,
 }
 
-/// Access the [`Runtime`] stored on `st`, lazily initializing a default one.
+/// Access the [`Runtime`] stored on `st`, lazily initializing a default one without
+/// mutating the hook table during requests.
 pub fn runtime(st: &crate::state::AppState) -> Arc<Runtime> {
-    crate::install_hooks(st);
     st.get_or_init_extension(|| Arc::new(Runtime::default()))
 }
 
 /// Install a configured [`Runtime`] on `st` during server or CLI startup.
 pub fn set_runtime(st: &mut crate::state::AppState, rt: Runtime) {
-    crate::install_hooks(st);
     st.set_extension_mut(Arc::new(rt));
 }
 

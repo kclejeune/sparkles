@@ -235,6 +235,27 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     ));
     assert_eq!(own.len(), 1);
 
+    // Regression (P2 #1): invoking a non-assist MCP REST tool constructs an `McpServer`;
+    // it must NOT overwrite the combined MCP+GraphRAG metrics callback before the scrape
+    // (tested here WITHOUT calling `/$/memory/org/inbox` in between).
+    let (s, checked) = call(
+        &f.app,
+        "POST",
+        "/org/check",
+        Some(json!({ "query": "SELECT * WHERE { ?s ?p ?o } LIMIT 1" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{checked}");
+    let m_after_check = crate::obs::render_prometheus(&f.st);
+    assert!(
+        m_after_check.contains("sparkles_graphrag_reports{dataset=\"org\",status=\"reviewed\"} 1"),
+        "GraphRAG metrics disappeared after POST /org/check:\n{m_after_check}"
+    );
+    assert!(
+        m_after_check.contains("sparkles_graphrag_tokens_total{dataset=\"org\",phase=\"build\"}"),
+        "GraphRAG token metrics disappeared after POST /org/check:\n{m_after_check}"
+    );
+
     // the inbox lists the report that waits, and the metrics count the statuses
     let (s, inbox) = call(&f.app, "GET", "/$/memory/org/inbox", None).await;
     assert_eq!(s, StatusCode::OK, "{inbox}");

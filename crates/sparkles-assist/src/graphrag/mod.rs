@@ -26,8 +26,7 @@ pub mod store;
 use std::sync::Arc;
 
 /// Access the per-[`crate::state::AppState`] GraphRAG [`runtime::Runtime`] extension,
-/// lazily initializing a default one and ensuring hooks are installed on `st`.
+/// lazily initializing a default one without mutating the hook table during requests.
 pub fn runtime(st: &crate::state::AppState) -> Arc<runtime::Runtime> {
-    crate::install_hooks(st);
     st.get_or_init_extension(|| Arc::new(runtime::Runtime::default()))
 }

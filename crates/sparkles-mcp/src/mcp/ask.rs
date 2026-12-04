@@ -21,17 +21,18 @@ use serde_json::{Map, Value};
 /// Maximum number of earlier conversation turns accepted by `ask`.
 pub const MAX_CONTEXT: usize = 5;
 
-/// Whether `p` may ask questions on `ds`: `p` can query `ds` and the dataset has an
-/// enabled assistant with a draft model pair.
+/// Whether `p` may ask questions on `ds`: the `ask` assistant handler is installed, `p`
+/// can query `ds`, and the dataset has an enabled assistant with a draft model pair.
 pub(super) fn ask_on(st: &AppState, p: &Principal, ds: &Dataset) -> bool {
-    p.can_at(&ds.name, Endpoint::Query, Level::Read)
+    crate::assist_hooks(st).ask.is_some()
+        && p.can_at(&ds.name, Endpoint::Query, Level::Read)
         && assistant::ask_status(st, &assistant::settings(st, ds)).is_ok()
 }
 
 impl McpServer {
     /// Whether `p` may call `ask` on some dataset it sees on any branch.
     pub fn ask_available(&self, p: &Principal) -> bool {
-        if self.state.models().is_none() {
+        if crate::assist_hooks(&self.state).ask.is_none() || self.state.models().is_none() {
             return false;
         }
         let unbranched = p.clone().on_branch(None);
