@@ -2427,6 +2427,12 @@ impl ChangeLog {
         Ok(())
     }
 
+    /// Unused preallocated tail bytes currently held in the open change-log segment.
+    pub(crate) fn preallocated(&self) -> u64 {
+        let inner = self.inner.lock();
+        inner.alloc.saturating_sub(inner.written_end)
+    }
+
     fn withdraw_padding(&self) {
         if let Some(quota) = &self.quota {
             quota.account_changes(self.dataset_id(), 0, None);

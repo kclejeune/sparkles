@@ -345,7 +345,10 @@ pub async fn pause(
     };
     fh.wake.notify_one();
     // Wait for any in-flight blocking apply to finish so pause is immediately quiescent.
+    // Re-check sticky divergence after draining `work_lock` in case an already-admitted
+    // apply returned `Diverged` before releasing its permit.
     let _work = fh.work_lock.lock().await;
+    let state = if fh.is_diverged() { "diverged" } else { state };
     Ok((
         StatusCode::OK,
         Json(json!({ "dataset": ds, "state": state })),

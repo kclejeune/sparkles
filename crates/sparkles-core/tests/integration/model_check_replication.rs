@@ -8,8 +8,9 @@ use sparkles_core::error::Error;
 use sparkles_core::guard::WriteOptions;
 use sparkles_core::history::At;
 use sparkles_core::replication::{
-    LineageEntry, PrimaryRef, ReplicatedCommit, ReplicationEnvelope, Role, hex_encode,
-    read_replication_file, write_replication_file,
+    LineageEntry, PrimaryRef, REPLICATION_FILE, REPLICATION_FORMAT,
+    REPLICATION_FORMAT_MIXED_INTENT, ReplicatedCommit, ReplicationEnvelope, Role, hex_encode,
+    parse_replication_file, read_replication_file, write_replication_file,
 };
 use sparkles_core::store::{DiffOptions, Store, StoreOptions};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -136,6 +137,9 @@ struct RecoveryModelState {
     poisoned: bool,
     ack_head: u8,
     ack_stream_pos: u8,
+    /// Exact upper bound on `applied_stream_pos` justified by durable state (forbids
+    /// premature recovery of trailing unacknowledged `SettingsUpdate` entries).
+    max_durable_stream_pos: u8,
     /// Next stream index the upstream sender will deliver (may rewind on retry).
     delivered_until: u8,
     in_flight: InFlight,
@@ -148,6 +152,9 @@ struct RecoveryModelConfig {
     /// Whether settings-only batches stage a candidate clone before rename (true = fixed,
     /// false = Additional Finding #2 bug).
     stage_settings_before_rename: bool,
+    /// Negative-control mutation (P2-3): if true, recover trailing `required_seq == None`
+    /// settings entries whenever all pending data commits survived WAL replay.
+    recover_trailing_settings_prematurely: bool,
 }
 
 fn build_canonical_stream(pattern: &[StreamItemKind]) -> Vec<CanonicalItem> {
@@ -335,16 +342,26 @@ fn model_reopen(
     ack_stream_pos: u8,
     cfg: RecoveryModelConfig,
 ) -> RecoveryModelState {
+    // Independent exact upper bound on recovered cursor: before Step 6 clears `pending_batch`,
+    // only positions up to the highest durable `DataCommit` in `pending_batch` (or the
+    // previously durable `disk_rep.applied_stream_pos`) may be recovered.
+    let mut expected_max_pos = disk_rep.applied_stream_pos;
     if let Some(pb) = disk_rep.pending_batch.take() {
         let mut recovered: Vec<(u8, u16)> = Vec::new();
+        let all_data_durable = pb.data.iter().all(|d| d.seq <= wal_head);
         for d in pb.data {
             if d.seq <= wal_head {
+                expected_max_pos = expected_max_pos.max(d.stream_pos);
                 recovered.push((d.stream_pos, d.hash));
             }
         }
         if cfg.persist_settings_in_pending_batch {
             for s in pb.settings {
-                if s.required_seq.is_some_and(|req| req <= wal_head) {
+                let recover_it = s.required_seq.is_some_and(|req| req <= wal_head)
+                    || (cfg.recover_trailing_settings_prematurely
+                        && s.required_seq.is_none()
+                        && all_data_durable);
+                if recover_it {
                     recovered.push((s.stream_pos, s.hash));
                 }
             }
@@ -363,6 +380,7 @@ fn model_reopen(
         poisoned: false,
         ack_head,
         ack_stream_pos,
+        max_durable_stream_pos: expected_max_pos,
         delivered_until,
         in_flight: InFlight::Idle,
     }
@@ -387,6 +405,28 @@ fn check_recovery_invariants(
             return Err(format!(
                 "{context}: acknowledged stream_pos {} lost on disk (disk_pos={})",
                 state.ack_stream_pos, state.disk_rep.applied_stream_pos
+            ));
+        }
+        // 1b. Recovered cursor and retained hash set must NEVER exceed the durable bound
+        //     (forbids premature recovery of trailing unacknowledged `SettingsUpdate`s).
+        if state.mem_rep.applied_stream_pos > state.max_durable_stream_pos
+            || state.disk_rep.applied_stream_pos > state.max_durable_stream_pos
+        {
+            return Err(format!(
+                "{context}: cursor prematurely recovered past durable bound {} \
+                 (mem_pos={}, disk_pos={})",
+                state.max_durable_stream_pos,
+                state.mem_rep.applied_stream_pos,
+                state.disk_rep.applied_stream_pos
+            ));
+        }
+        if let Some(&(max_pos, _)) = state.mem_rep.record_hashes.last()
+            && max_pos > state.max_durable_stream_pos
+        {
+            return Err(format!(
+                "{context}: retained record_hashes contains premature trailing pos {max_pos} \
+                 above durable bound {}",
+                state.max_durable_stream_pos
             ));
         }
     }
@@ -464,6 +504,7 @@ fn explore_recovery_stream(
         poisoned: false,
         ack_head: 0,
         ack_stream_pos: 0,
+        max_durable_stream_pos: 0,
         delivered_until: 0,
         in_flight: InFlight::Idle,
     };
@@ -641,6 +682,9 @@ fn explore_recovery_stream(
                     ok.mem_rep.note(pos, hash);
                 }
                 ok.ack_stream_pos = ok.ack_stream_pos.max(ok.mem_rep.applied_stream_pos);
+                ok.max_durable_stream_pos = ok
+                    .max_durable_stream_pos
+                    .max(ok.disk_rep.applied_stream_pos);
                 ok.delivered_until = ok.delivered_until.max(*batch_end_idx);
                 ok.in_flight = InFlight::Idle;
                 push(ok, "settings_ack".into());
@@ -713,6 +757,9 @@ fn explore_recovery_stream(
                 done.mem_head = done.wal_head;
                 done.ack_head = done.ack_head.max(done.wal_head);
                 done.ack_stream_pos = done.ack_stream_pos.max(done.disk_rep.applied_stream_pos);
+                done.max_durable_stream_pos = done
+                    .max_durable_stream_pos
+                    .max(done.disk_rep.applied_stream_pos);
                 done.delivered_until = done.delivered_until.max(*batch_end_idx);
                 done.in_flight = InFlight::Idle;
                 push(done, "batch_ack".into());
@@ -731,6 +778,7 @@ fn model_check_replication_mixed_settings_data_recovery_exhaustive_bfs() {
     let fixed_cfg = RecoveryModelConfig {
         persist_settings_in_pending_batch: true,
         stage_settings_before_rename: true,
+        recover_trailing_settings_prematurely: false,
     };
 
     let mut total_states = 0usize;
@@ -771,6 +819,7 @@ fn model_check_replication_mixed_settings_data_recovery_exhaustive_bfs() {
     let buggy_a6a = RecoveryModelConfig {
         persist_settings_in_pending_batch: false,
         stage_settings_before_rename: true,
+        recover_trailing_settings_prematurely: false,
     };
     let err_a6a =
         explore_recovery_stream(&[StreamItemKind::Settings, StreamItemKind::Data], buggy_a6a)
@@ -786,12 +835,31 @@ fn model_check_replication_mixed_settings_data_recovery_exhaustive_bfs() {
     let buggy_settings_persist = RecoveryModelConfig {
         persist_settings_in_pending_batch: true,
         stage_settings_before_rename: false,
+        recover_trailing_settings_prematurely: false,
     };
     let err_persist = explore_recovery_stream(&[StreamItemKind::Settings], buggy_settings_persist)
         .expect_err("buggy settings-persist model must discover durability loss counterexample");
     assert!(
-        err_persist.contains("acknowledged stream_pos") && err_persist.contains("lost"),
+        (err_persist.contains("acknowledged stream_pos") && err_persist.contains("lost"))
+            || err_persist.contains("past durable bound"),
         "unexpected settings-persist counterexample: {err_persist}"
+    );
+
+    // Negative control 3 (P2-3): prematurely recovering trailing `required_seq == None` settings
+    // on `[Data@1, Settings@2]` MUST be caught by the exact pre-redelivery bound invariant!
+    let buggy_trailing = RecoveryModelConfig {
+        persist_settings_in_pending_batch: true,
+        stage_settings_before_rename: true,
+        recover_trailing_settings_prematurely: true,
+    };
+    let err_trailing = explore_recovery_stream(
+        &[StreamItemKind::Data, StreamItemKind::Settings],
+        buggy_trailing,
+    )
+    .expect_err("premature trailing-settings recovery must be caught on [Data, Settings]");
+    assert!(
+        err_trailing.contains("prematurely recovered past durable bound"),
+        "unexpected trailing-settings counterexample: {err_trailing}"
     );
 }
 
@@ -1110,16 +1178,45 @@ enum ModelFollowerState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ApplyPhase {
+    /// No blocking apply holds `work_lock`.
+    Idle,
+    /// Blocking `apply-batch` admitted before pause/stop, holding `work_lock`.
+    Admitted,
+    /// Buggy negative control only: blocking apply returned `Diverged` and released
+    /// `work_lock`, but the async task has not yet polled and latched `Diverged`!
+    DivergedAfterPermitDrop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum PausePhase {
+    None,
+    /// `admin::pause` set `paused = true` under `stopped` and is awaiting `work_lock`.
+    DrainingWorkLock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ReseedPhase {
     None,
     /// Downloading capture while old handle is still registered and active.
     Downloading,
-    /// Drained old handle under `stopped = true`, sampled `(was_paused, prev_state, prev_diverged)`.
+    /// `stop_follower_and_drain` removed handle and set `stopped = true`; awaiting `work_lock`.
+    StoppedDraining,
+    /// Drained old handle, sampled `(was_paused, prev_state, prev_diverged)`, swapping dataset.
     Swapping {
         was_paused: bool,
         prev_state: ModelFollowerState,
         prev_diverged: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AdminModelConfig {
+    sticky_divergence: bool,
+    /// True = production fix (`latch_if_diverged` runs inside `spawn_blocking` BEFORE
+    /// `work_lock` drops); false = negative control where `Diverged` is latched only after
+    /// `work_lock` releases, allowing `pause` + immediate `resume` to miss divergence.
+    latch_divergence_under_work_lock: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1130,21 +1227,33 @@ struct AdminLifecycleState {
     paused: bool,
     /// Sticky divergence latch independent of `paused`.
     diverged: bool,
+    apply: ApplyPhase,
+    pause_op: PausePhase,
     reseed: ReseedPhase,
     /// Tracks whether the last acknowledged pause/resume was `Some(true)` (paused) or
     /// `Some(false)` (resumed), cleared only when another admin op acknowledges.
     last_ack_pause: Option<bool>,
-    /// True once divergence occurred and no successful reseed has cleared it yet.
+    /// True once divergence occurred in an apply/loop and no successful reseed has cleared it.
     must_stay_diverged: bool,
 }
 
-fn explore_admin_lifecycle(sticky_divergence: bool) -> Result<BfsStats, String> {
+#[derive(Debug)]
+struct AdminBfsStats {
+    states: usize,
+    transitions: usize,
+    diverged_during_pause_drain: usize,
+    diverged_during_reseed_drain: usize,
+}
+
+fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, String> {
     let init = AdminLifecycleState {
         registered: true,
         stopped: false,
         state: ModelFollowerState::Following,
         paused: false,
         diverged: false,
+        apply: ApplyPhase::Idle,
+        pause_op: PausePhase::None,
         reseed: ReseedPhase::None,
         last_ack_pause: None,
         must_stay_diverged: false,
@@ -1156,10 +1265,13 @@ fn explore_admin_lifecycle(sticky_divergence: bool) -> Result<BfsStats, String> 
     queue.push_back((init, Vec::new()));
 
     let mut transitions = 0usize;
+    let mut diverged_during_pause_drain = 0usize;
+    let mut diverged_during_reseed_drain = 0usize;
 
     while let Some((st, trace)) = queue.pop_front() {
-        // Invariant 1: Sticky divergence can NEVER be cleared without a successful reseed.
-        if st.must_stay_diverged && st.registered {
+        // Invariant 1: Sticky divergence can NEVER be cleared without a successful reseed,
+        // and once quiesced (`apply != Admitted`) the handle must reflect divergence.
+        if st.must_stay_diverged && st.registered && st.apply == ApplyPhase::Idle {
             let effectively_diverged = st.diverged || st.state == ModelFollowerState::Diverged;
             if !effectively_diverged {
                 return Err(format!(
@@ -1169,21 +1281,25 @@ fn explore_admin_lifecycle(sticky_divergence: bool) -> Result<BfsStats, String> 
                     st.paused
                 ));
             }
-            if matches!(
+        }
+        if st.must_stay_diverged
+            && st.registered
+            && matches!(
                 st.state,
                 ModelFollowerState::CatchingUp | ModelFollowerState::Following
-            ) {
-                return Err(format!(
-                    "{}: diverged follower entered active state {:?} without reseed",
-                    trace.join(" -> "),
-                    st.state
-                ));
-            }
+            )
+            && st.apply != ApplyPhase::DivergedAfterPermitDrop
+        {
+            return Err(format!(
+                "{}: diverged follower entered active state {:?} without reseed",
+                trace.join(" -> "),
+                st.state
+            ));
         }
 
-        // Invariant 2: When reseed is idle, a follower is always registered and reflects the
-        // last acknowledged pause/resume intent.
-        if st.reseed == ReseedPhase::None {
+        // Invariant 2: When reseed and pause are settled, a follower is always registered and
+        // reflects the last acknowledged pause/resume intent.
+        if st.reseed == ReseedPhase::None && st.pause_op == PausePhase::None {
             if !st.registered {
                 return Err(format!(
                     "{}: follower unregistered after reseed settled",
@@ -1217,20 +1333,65 @@ fn explore_admin_lifecycle(sticky_divergence: bool) -> Result<BfsStats, String> 
             }
         };
 
-        // Action 1: Background follower detects divergence while active (not stopped/paused).
-        if st.registered && !st.stopped && !st.paused && !st.diverged {
+        // Action 1a: Follower admits a blocking `apply-batch` (acquires `work_lock`) when
+        // running, unpaused, non-diverged, and idle.
+        if st.registered
+            && !st.stopped
+            && !st.paused
+            && !st.diverged
+            && st.state != ModelFollowerState::Diverged
+            && st.apply == ApplyPhase::Idle
+        {
             let mut next = st.clone();
-            next.state = ModelFollowerState::Diverged;
-            next.diverged = sticky_divergence;
-            next.must_stay_diverged = true;
-            push(next, "detect_divergence");
+            next.apply = ApplyPhase::Admitted;
+            push(next, "apply_admit");
         }
 
-        // Action 2: Background follower loop tick while running (not stopped).
-        if st.registered && !st.stopped {
+        // Action 1b: An ALREADY-ADMITTED `apply-batch` completes even if `admin_pause` set
+        // `paused = true` OR `reseed` entered `StoppedDraining` in the meantime!
+        if st.apply == ApplyPhase::Admitted {
+            // Outcome A: apply succeeds.
+            let mut ok = st.clone();
+            ok.apply = ApplyPhase::Idle;
+            push(ok, "apply_complete_ok");
+
+            // Outcome B: apply discovers divergence!
+            if st.pause_op == PausePhase::DrainingWorkLock {
+                diverged_during_pause_drain += 1;
+            }
+            if st.reseed == ReseedPhase::StoppedDraining {
+                diverged_during_reseed_drain += 1;
+            }
+            if cfg.latch_divergence_under_work_lock {
+                let mut div = st.clone();
+                div.apply = ApplyPhase::Idle;
+                div.state = ModelFollowerState::Diverged;
+                div.diverged = cfg.sticky_divergence;
+                div.must_stay_diverged = true;
+                push(div, "apply_complete_diverged");
+            } else {
+                // Buggy negative control: work_lock drops before async task latches Diverged.
+                let mut div = st.clone();
+                div.apply = ApplyPhase::DivergedAfterPermitDrop;
+                div.must_stay_diverged = true;
+                push(div, "apply_diverged_permit_dropped_unlatched");
+            }
+        }
+
+        // Action 1c (negative-control only): async follower eventually polls unlatched Diverged
+        // if not already aborted by reseed.
+        if st.apply == ApplyPhase::DivergedAfterPermitDrop && !st.stopped {
+            let mut next = st.clone();
+            next.apply = ApplyPhase::Idle;
+            next.state = ModelFollowerState::Diverged;
+            next.diverged = cfg.sticky_divergence;
+            push(next, "async_latch_diverged");
+        }
+
+        // Action 2: Background follower loop tick while running (not stopped, no in-flight apply).
+        if st.registered && !st.stopped && st.apply == ApplyPhase::Idle {
             let mut next = st.clone();
             if next.diverged || next.state == ModelFollowerState::Diverged {
-                // Stays diverged.
                 next.state = ModelFollowerState::Diverged;
             } else if next.paused {
                 next.state = ModelFollowerState::Paused;
@@ -1240,52 +1401,83 @@ fn explore_admin_lifecycle(sticky_divergence: bool) -> Result<BfsStats, String> 
             push(next, "follower_tick");
         }
 
-        // Action 3: Operator calls `POST /pause` (linearizes under `fh.stopped`).
-        if st.registered && !st.stopped {
+        // Action 3a: Operator initiates `POST /pause` under `fh.stopped`, then waits on `work_lock`.
+        // Once `paused = true` is stored under `stopped == false`, this pause is linearized and
+        // will return 200 OK after `work_lock` drains (even if reseed stops the old handle next).
+        if st.registered && !st.stopped && st.pause_op == PausePhase::None {
             let mut next = st.clone();
             next.paused = true;
-            if sticky_divergence && (next.diverged || next.state == ModelFollowerState::Diverged) {
+            if cfg.sticky_divergence
+                && (next.diverged || next.state == ModelFollowerState::Diverged)
+            {
                 next.state = ModelFollowerState::Diverged;
             } else {
                 next.state = ModelFollowerState::Paused;
             }
             next.last_ack_pause = Some(true);
-            push(next, "admin_pause");
+            next.pause_op = PausePhase::DrainingWorkLock;
+            push(next, "admin_pause_enter");
         }
 
-        // Action 4: Operator calls `POST /resume` (linearizes under `fh.stopped`).
-        if st.registered && !st.stopped {
+        // Action 3b: `POST /pause` acquires `work_lock` once `apply != Admitted` and acknowledges.
+        if st.pause_op == PausePhase::DrainingWorkLock && st.apply != ApplyPhase::Admitted {
+            let mut next = st.clone();
+            next.pause_op = PausePhase::None;
+            if cfg.sticky_divergence && next.diverged {
+                next.state = ModelFollowerState::Diverged;
+            }
+            push(next, "admin_pause_ack");
+        }
+
+        // Action 4: Operator calls `POST /resume` (linearizes under `fh.stopped`; only allowed
+        // once any prior pause call is not mid-drain, modeling external resume after pause ack).
+        if st.registered && !st.stopped && st.pause_op == PausePhase::None {
             let is_div =
-                (sticky_divergence && st.diverged) || st.state == ModelFollowerState::Diverged;
+                (cfg.sticky_divergence && st.diverged) || st.state == ModelFollowerState::Diverged;
             if !is_div {
                 let mut next = st.clone();
                 next.paused = false;
                 next.state = ModelFollowerState::CatchingUp;
                 next.last_ack_pause = Some(false);
+                if next.must_stay_diverged {
+                    // External resume succeeded despite divergence having already occurred!
+                    return Err(format!(
+                        "{} -> admin_resume: external resume succeeded after divergence was detected!",
+                        trace.join(" -> ")
+                    ));
+                }
                 push(next, "admin_resume");
             }
         }
 
-        // Action 5: Reseed state machine.
+        // Action 5: Split reseed state machine (`Downloading -> StoppedDraining -> Swapping`).
         match st.reseed {
             ReseedPhase::None if st.registered => {
-                // Start download while old follower stays live (pause/resume may race here!).
                 let mut next = st.clone();
                 next.reseed = ReseedPhase::Downloading;
                 push(next, "reseed_start_download");
             }
             ReseedPhase::Downloading => {
-                // Stop & drain old handle, sampling `(was_paused, prev_state, prev_diverged)`
-                // atomically under `stopped = true`.
+                // Step 1 of `stop_follower_and_drain`: remove handle & set `stopped = true`,
+                // while an in-flight `apply-batch` may still be running and holding `work_lock`!
                 let mut next = st.clone();
                 next.registered = false;
                 next.stopped = true;
+                next.reseed = ReseedPhase::StoppedDraining;
+                push(next, "reseed_stop");
+            }
+            ReseedPhase::StoppedDraining if st.apply != ApplyPhase::Admitted => {
+                // Step 2 of `stop_follower_and_drain`: `work_lock` drained! Sample final
+                // `(was_paused, prev_state, prev_diverged)` under `stopped = true`.
+                let mut next = st.clone();
+                // Aborting the async task drops any unlatched post-permit-drop result!
+                next.apply = ApplyPhase::Idle;
                 next.reseed = ReseedPhase::Swapping {
                     was_paused: st.paused,
                     prev_state: st.state,
                     prev_diverged: st.diverged || st.state == ModelFollowerState::Diverged,
                 };
-                push(next, "reseed_stop_and_sample");
+                push(next, "reseed_drain_and_sample");
             }
             ReseedPhase::Swapping {
                 was_paused,
@@ -1299,6 +1491,7 @@ fn explore_admin_lifecycle(sticky_divergence: bool) -> Result<BfsStats, String> 
                 ok.paused = was_paused;
                 ok.diverged = false;
                 ok.must_stay_diverged = false;
+                ok.pause_op = PausePhase::None;
                 ok.state = if was_paused {
                     ModelFollowerState::Paused
                 } else {
@@ -1313,8 +1506,9 @@ fn explore_admin_lifecycle(sticky_divergence: bool) -> Result<BfsStats, String> 
                 fail.registered = true;
                 fail.stopped = false;
                 fail.paused = was_paused;
-                fail.diverged = sticky_divergence && prev_diverged;
-                fail.state = if sticky_divergence && prev_diverged {
+                fail.pause_op = PausePhase::None;
+                fail.diverged = cfg.sticky_divergence && prev_diverged;
+                fail.state = if cfg.sticky_divergence && prev_diverged {
                     ModelFollowerState::Diverged
                 } else if was_paused {
                     ModelFollowerState::Paused
@@ -1326,34 +1520,70 @@ fn explore_admin_lifecycle(sticky_divergence: bool) -> Result<BfsStats, String> 
                 fail.reseed = ReseedPhase::None;
                 push(fail, "reseed_swap_fail");
             }
-            ReseedPhase::None => {}
+            ReseedPhase::None | ReseedPhase::StoppedDraining => {}
         }
     }
 
-    Ok(BfsStats {
+    Ok(AdminBfsStats {
         states: visited.len(),
         transitions,
+        diverged_during_pause_drain,
+        diverged_during_reseed_drain,
     })
 }
 
 #[test]
 fn model_check_follower_pause_resume_reseed_and_sticky_divergence_bfs() {
-    let stats = explore_admin_lifecycle(true)
-        .expect("fixed sticky-divergence admin model must satisfy all invariants");
-    assert!(stats.states > 20);
+    let fixed_cfg = AdminModelConfig {
+        sticky_divergence: true,
+        latch_divergence_under_work_lock: true,
+    };
+    let stats = explore_admin_lifecycle(fixed_cfg).expect(
+        "fixed sticky-divergence + work-lock-latched admin model must satisfy all invariants",
+    );
+    assert!(
+        stats.states >= 40,
+        "expected expanded split-phase state space, got {}",
+        stats.states
+    );
+    assert!(
+        stats.diverged_during_pause_drain > 0 && stats.diverged_during_reseed_drain > 0,
+        "BFS must explore divergence arriving during both pause drain and reseed drain: {stats:?}"
+    );
     eprintln!(
-        "[model_check_replication] admin pause/resume/reseed/divergence BFS: \
-         {} states, {} transitions verified",
-        stats.states, stats.transitions
+        "[model_check_replication] admin pause/resume/reseed/divergence BFS (split apply+drain): \
+         {} states, {} transitions, {} pause-drain divergences, {} reseed-drain divergences verified",
+        stats.states,
+        stats.transitions,
+        stats.diverged_during_pause_drain,
+        stats.diverged_during_reseed_drain
     );
 
-    // Negative control (Additional Finding #1): without sticky divergence, `detect_divergence ->
-    // admin_pause -> admin_resume` erases divergence and enters CatchingUp!
-    let err = explore_admin_lifecycle(false)
-        .expect_err("non-sticky divergence model must catch pause+resume divergence erasure");
+    // Negative control 1 (Additional Finding #1): without sticky divergence,
+    // `apply_admit -> apply_complete_diverged -> admin_pause -> admin_resume` erases divergence!
+    let err_non_sticky = explore_admin_lifecycle(AdminModelConfig {
+        sticky_divergence: false,
+        latch_divergence_under_work_lock: true,
+    })
+    .expect_err("non-sticky divergence model must catch pause+resume divergence erasure");
     assert!(
-        err.contains("divergence latch was lost") || err.contains("entered active state"),
-        "unexpected non-sticky counterexample: {err}"
+        err_non_sticky.contains("divergence latch was lost")
+            || err_non_sticky.contains("external resume succeeded"),
+        "unexpected non-sticky counterexample: {err_non_sticky}"
+    );
+
+    // Negative control 2 (P2-5): latching divergence AFTER releasing `work_lock` allows
+    // `apply_admit -> admin_pause_enter -> apply_diverged_permit_dropped_unlatched ->
+    //  admin_pause_ack -> admin_resume` (or aborted reseed drain) to lose divergence!
+    let err_post_permit = explore_admin_lifecycle(AdminModelConfig {
+        sticky_divergence: true,
+        latch_divergence_under_work_lock: false,
+    })
+    .expect_err("post-work-lock latching must catch pause+resume/reseed divergence race");
+    assert!(
+        err_post_permit.contains("external resume succeeded")
+            || err_post_permit.contains("divergence latch was lost"),
+        "unexpected post-permit counterexample: {err_post_permit}"
     );
 }
 
@@ -1687,11 +1917,83 @@ fn real_store_exhaustive_mixed_settings_data_crash_recovery() {
         let live_quads = dump_quads(&replica);
         drop(replica);
 
-        // Verify crash recovery on BOTH captured crash images.
-        for (stage_name, crash_dir, expect_wal_head) in [
-            ("after-pending-batch", &snap_after_pending, 0u64),
-            ("after-wal-sync", &snap_after_wal, expected_data_seq),
+        // Verify crash recovery on BOTH captured crash images — checking on-disk format
+        // versioning (P2-2) and exact recovered cursor + hash set BEFORE redelivery (P2-3).
+        let has_settings = pattern.contains(&StreamItemKind::Settings);
+        let last_data_stream_pos = pattern
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, &k)| (k == StreamItemKind::Data).then_some((idx + 1) as u64))
+            .expect("data-bearing pattern has at least one Data item");
+        let expected_pre_retry_hashes_after_wal: BTreeMap<u64, String> = envelopes
+            .iter()
+            .filter(|e| e.stream_pos <= last_data_stream_pos)
+            .map(|e| (e.stream_pos, hex_encode(&e.record_hash)))
+            .collect();
+
+        for (stage_name, crash_dir, expect_wal_head, expect_pre_pos, expect_pre_hashes) in [
+            (
+                "after-pending-batch",
+                &snap_after_pending,
+                0u64,
+                0u64,
+                BTreeMap::new(),
+            ),
+            (
+                "after-wal-sync",
+                &snap_after_wal,
+                expected_data_seq,
+                last_data_stream_pos,
+                expected_pre_retry_hashes_after_wal,
+            ),
         ] {
+            // P2-2: Verify on-disk format version of the in-flight `pendingBatch` intent:
+            // settings-bearing intents MUST advertise format 2 so older format-1-only binaries
+            // cleanly refuse them without silently dropping `settingsEntries`.
+            let raw_bytes = std::fs::read(crash_dir.join(REPLICATION_FILE)).unwrap();
+            let raw_json: serde_json::Value = serde_json::from_slice(&raw_bytes).unwrap();
+            let disk_format = raw_json["format"].as_u64().unwrap() as u32;
+            let expected_intent_format = if has_settings {
+                REPLICATION_FORMAT_MIXED_INTENT
+            } else {
+                REPLICATION_FORMAT
+            };
+            assert_eq!(
+                disk_format, expected_intent_format,
+                "pattern {pattern:?} stage {stage_name}: unexpected on-disk pendingBatch format"
+            );
+            if has_settings {
+                // Simulate an older format-1-only binary checking `format != 1`: it refuses
+                // without opening or clearing `pendingBatch`.
+                assert_ne!(
+                    disk_format, REPLICATION_FORMAT,
+                    "settings-bearing intent must not advertise format 1"
+                );
+                // Current reader must also refuse a forged format-1 file with `settingsEntries`.
+                let mut downgraded = raw_json.clone();
+                downgraded["format"] = serde_json::json!(REPLICATION_FORMAT);
+                let downgraded_bytes = serde_json::to_vec(&downgraded).unwrap();
+                assert!(
+                    matches!(
+                        parse_replication_file(&downgraded_bytes),
+                        Err(Error::Corrupt(_))
+                    ),
+                    "format 1 carrying settingsEntries must be refused as Corrupt"
+                );
+                // And refuse any unknown future format (> 2) as Unsupported.
+                let mut future = raw_json.clone();
+                future["format"] = serde_json::json!(REPLICATION_FORMAT_MIXED_INTENT + 1);
+                let future_bytes = serde_json::to_vec(&future).unwrap();
+                assert!(
+                    matches!(
+                        parse_replication_file(&future_bytes),
+                        Err(Error::Unsupported(_))
+                    ),
+                    "format > 2 must be refused as Unsupported"
+                );
+            }
+
             let recovered = Store::open(
                 crash_dir,
                 StoreOptions {
@@ -1700,11 +2002,29 @@ fn real_store_exhaustive_mixed_settings_data_crash_recovery() {
                 },
             )
             .unwrap();
+            // P2-3: Assert exact recovered head, cursor, format, and retained hash set BEFORE
+            // redelivery! For example, `[Data@1, Settings@2]` must recover cursor 1 with `{1}`
+            // and MUST NOT prematurely contain position 2 until redelivery.
             assert_eq!(
                 recovered.head_commit().seq,
                 expect_wal_head,
                 "pattern {pattern:?} stage {stage_name}: unexpected recovered head"
             );
+            let pre_rep = recovered.replication_file();
+            assert_eq!(
+                pre_rep.applied_stream_pos, expect_pre_pos,
+                "pattern {pattern:?} stage {stage_name}: pre-redelivery cursor mismatch"
+            );
+            assert_eq!(
+                pre_rep.record_hashes, expect_pre_hashes,
+                "pattern {pattern:?} stage {stage_name}: pre-redelivery record_hashes mismatch"
+            );
+            assert!(pre_rep.pending_batch.is_none());
+            assert_eq!(
+                pre_rep.format, REPLICATION_FORMAT,
+                "cleared pendingBatch must return replication.json to format 1"
+            );
+
             // Redeliver the exact same mixed batch after reopen: must NEVER fail!
             let seq_after_retry = recovered
                 .apply_replicated_envelopes(&envelopes)
@@ -1719,17 +2039,263 @@ fn real_store_exhaustive_mixed_settings_data_crash_recovery() {
             assert_eq!(rep.applied_stream_pos, expected_stream_pos);
             assert_eq!(rep.record_hashes, expected_hashes);
             assert!(rep.pending_batch.is_none());
+            assert_eq!(rep.format, REPLICATION_FORMAT);
             crash_scenarios_verified += 1;
         }
     }
 
-    assert!(crash_scenarios_verified >= 28);
+    // P2-3: Intermediate WAL prefix crash recovery — truncate `wal.log` after commit 1 (both
+    // at exact commit-1 boundary and mid-record into commit 2's torn tail) for mixed batches
+    // with two data commits separated by settings records.
+    let wal_len_after_c1 = {
+        let probe_dir = dir.path().join("wal-len-c1-probe");
+        copy_dir_recursive(&seed_dir, &probe_dir);
+        let probe = Store::open(
+            &probe_dir,
+            StoreOptions {
+                commit_digests: true,
+                ..StoreOptions::default()
+            },
+        )
+        .unwrap();
+        probe
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        let (c1_env, _) = build_mixed_envelopes(&primary, &[StreamItemKind::Data]);
+        probe.apply_replicated_envelopes(&c1_env).unwrap();
+        drop(probe);
+        let current = std::fs::read_to_string(probe_dir.join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::metadata(probe_dir.join(current).join("wal.log"))
+            .unwrap()
+            .len()
+    };
+
+    for (name, pattern, expect_c1_pos) in [
+        (
+            "data-settings-data-settings",
+            vec![
+                StreamItemKind::Data,
+                StreamItemKind::Settings,
+                StreamItemKind::Data,
+                StreamItemKind::Settings,
+            ],
+            1u64,
+        ),
+        (
+            "settings-data-settings-data",
+            vec![
+                StreamItemKind::Settings,
+                StreamItemKind::Data,
+                StreamItemKind::Settings,
+                StreamItemKind::Data,
+            ],
+            2u64,
+        ),
+    ] {
+        let (envs, expected_data_seq) = build_mixed_envelopes(&primary, &pattern);
+        let live_dir = dir.path().join(format!("partial-live-{name}"));
+        let wal_snap = dir.path().join(format!("partial-wal-{name}"));
+        copy_dir_recursive(&seed_dir, &live_dir);
+        let replica = Store::open(
+            &live_dir,
+            StoreOptions {
+                commit_digests: true,
+                ..StoreOptions::default()
+            },
+        )
+        .unwrap();
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        let owner = std::thread::current().id();
+        let live_c = live_dir.clone();
+        let wal_c = wal_snap.clone();
+        struct PartialHookReset;
+        impl Drop for PartialHookReset {
+            fn drop(&mut self) {
+                sparkles_core::store::set_replication_apply_hook(None);
+            }
+        }
+        sparkles_core::store::set_replication_apply_hook(Some(Arc::new(move |stage, _, _| {
+            if std::thread::current().id() == owner && stage == "after-wal-sync" {
+                copy_dir_recursive(&live_c, &wal_c);
+            }
+        })));
+        let _reset = PartialHookReset;
+        replica.apply_replicated_envelopes(&envs).unwrap();
+        drop(_reset);
+        let expected_quads = dump_quads(&replica);
+        drop(replica);
+
+        // Test both exact commit-1 boundary and mid-record torn tail (+16 bytes into commit 2).
+        for extra_bytes in [0u64, 16u64] {
+            let cut_dir = dir
+                .path()
+                .join(format!("partial-cut-{name}-plus-{extra_bytes}"));
+            copy_dir_recursive(&wal_snap, &cut_dir);
+            let current = std::fs::read_to_string(cut_dir.join("CURRENT"))
+                .unwrap()
+                .trim()
+                .to_string();
+            let wal_path = cut_dir.join(current).join("wal.log");
+            let full_len = std::fs::metadata(&wal_path).unwrap().len();
+            assert!(
+                wal_len_after_c1 + extra_bytes < full_len,
+                "expected 2-commit WAL ({full_len}) to exceed truncated length"
+            );
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&wal_path)
+                .unwrap();
+            f.set_len(wal_len_after_c1 + extra_bytes).unwrap();
+            f.sync_all().unwrap();
+
+            let recovered = Store::open(
+                &cut_dir,
+                StoreOptions {
+                    commit_digests: true,
+                    ..StoreOptions::default()
+                },
+            )
+            .unwrap();
+            // Assert exact intermediate prefix BEFORE redelivery!
+            assert_eq!(recovered.head_commit().seq, 1);
+            let pre_rep = recovered.replication_file();
+            let expect_hashes: BTreeMap<u64, String> = envs
+                .iter()
+                .filter(|e| e.stream_pos <= expect_c1_pos)
+                .map(|e| (e.stream_pos, hex_encode(&e.record_hash)))
+                .collect();
+            assert_eq!(
+                pre_rep.applied_stream_pos, expect_c1_pos,
+                "{name} (+{extra_bytes}B): intermediate cursor mismatch before redelivery"
+            );
+            assert_eq!(
+                pre_rep.record_hashes, expect_hashes,
+                "{name} (+{extra_bytes}B): intermediate hashes mismatch before redelivery"
+            );
+            assert_eq!(pre_rep.format, REPLICATION_FORMAT);
+
+            // Redeliver full 4-envelope batch cleanly to completion.
+            assert_eq!(
+                recovered.apply_replicated_envelopes(&envs).unwrap(),
+                expected_data_seq
+            );
+            assert_eq!(dump_quads(&recovered), expected_quads);
+            assert_eq!(
+                recovered.replication_file().applied_stream_pos,
+                envs.len() as u64
+            );
+            crash_scenarios_verified += 1;
+        }
+    }
+
+    assert!(crash_scenarios_verified >= 32);
     eprintln!(
-        "[model_check_replication] real-Store exhaustive mixed recovery: {} patterns, \
-         {} crash-restart scenarios verified",
+        "[model_check_replication] real-Store exhaustive mixed recovery: {} patterns + \
+         4 intermediate WAL prefix cuts, {} crash-restart scenarios verified",
         patterns.len(),
         crash_scenarios_verified
     );
+}
+
+/// P2-1 regression: `promote()` and `adopt_lineage()` reopen `annotations.bin` and the
+/// change log (which truncate unused preallocated tails) and must refresh those tail credits
+/// in `Quota::rekey_store` while preserving valid WAL/vocab padding and the new UUID key.
+#[test]
+fn real_store_identity_transitions_refresh_truncated_quota_credits() {
+    for change_log in [false, true] {
+        for transition in ["promote", "adopt_lineage"] {
+            let dir = TempDir::new().unwrap();
+            let opts = StoreOptions {
+                wal_prealloc_bytes: 128 << 10,
+                commit_digests: true,
+                change_log,
+                ..StoreOptions::default()
+            };
+            let store = Store::open(dir.path(), opts).unwrap();
+            // Anchor regular file (1 MiB) so `disk_usage()` stays strictly above zero floor.
+            std::fs::write(dir.path().join("anchor.bin"), vec![0xABu8; 1 << 20]).unwrap();
+            insert_quad(&store, &quad("q1", "p", "v1"), Some("prealloc-check"));
+            store.flush_change_log().unwrap();
+            store
+                .set_role(Role::Replica {
+                    primary: test_primary_ref(),
+                })
+                .unwrap();
+
+            let ann_before = std::fs::metadata(dir.path().join("annotations.bin"))
+                .unwrap()
+                .len();
+            store.invalidate_quota();
+            let credit_before = store.disk_bytes().saturating_sub(store.disk_usage());
+            assert!(
+                ann_before > 4096,
+                "expected preallocated annotations.bin tail, got {ann_before} bytes"
+            );
+
+            let old_id = store.dataset_id();
+            let head = store.head_commit().seq;
+            if transition == "promote" {
+                store.promote().unwrap();
+            } else {
+                let new_id = uuid::Uuid::new_v4();
+                let lineage = vec![LineageEntry {
+                    id: old_id,
+                    end: head,
+                    promoted_ms: 1,
+                }];
+                store.adopt_lineage(new_id, &lineage).unwrap();
+            }
+
+            let ann_after = std::fs::metadata(dir.path().join("annotations.bin"))
+                .unwrap()
+                .len();
+            assert!(
+                ann_after < ann_before,
+                "reopen_after_reidentify must truncate unused annotations.bin tail \
+                 ({ann_before} -> {ann_after})"
+            );
+            let truncated_ann = ann_before - ann_after;
+
+            store.invalidate_quota();
+            let credit_after = store.disk_bytes().saturating_sub(store.disk_usage());
+            assert!(
+                credit_after <= credit_before.saturating_sub(truncated_ann),
+                "change_log={change_log} {transition}: stale quota credit carried over \
+                 (before={credit_before}, after={credit_after}, truncated_ann={truncated_ann})"
+            );
+            // WAL/vocab padding from the active generation must still be credited under the
+            // new UUID (not zeroed out!).
+            assert!(
+                credit_after > 0,
+                "change_log={change_log} {transition}: valid WAL/vocab padding credit was lost"
+            );
+
+            // Re-verify after a fresh reopen (which clears all preallocated tails): `disk_bytes`
+            // minus `disk_usage` drops to 0 cleanly with no negative/stale mismatch.
+            drop(store);
+            let reopened = Store::open(
+                dir.path(),
+                StoreOptions {
+                    wal_prealloc_bytes: 128 << 10,
+                    commit_digests: true,
+                    change_log,
+                    ..StoreOptions::default()
+                },
+            )
+            .unwrap();
+            reopened.invalidate_quota();
+            assert_eq!(reopened.disk_bytes(), reopened.disk_usage());
+        }
+    }
 }
 
 #[test]

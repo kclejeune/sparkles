@@ -16,7 +16,7 @@ use crate::replication::{
     PendingGenerationAdoption, PendingLineageAdoption, PendingPromotion, PendingSettingsEntry,
     PrimaryRef, REPLICATION_RECORD_FORMAT, ReplicatedCommit, ReplicationEnvelope, ReplicationFile,
     Role, SEED_DIR_PREFIX, check_lineage, hex_decode_32, hex_encode, read_replication_file,
-    replace_replication_file, write_replication_file,
+    replace_replication_file, required_replication_format, write_replication_file,
 };
 use crate::sparql::cdt;
 use oxrdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term};
@@ -465,6 +465,7 @@ pub(super) fn reconcile_open_replication(
     }
 
     if dirty {
+        rep.format = required_replication_format(rep);
         write_replication_file(root, rep)?;
         sync_dir(root)?;
     }
@@ -1870,6 +1871,7 @@ impl Store {
                     entries: pending_entries,
                     settings_entries: pending_settings,
                 });
+                candidate.format = required_replication_format(&candidate);
                 write_replication_file(root, &candidate)?;
                 sync_dir(root)?;
                 rep.file = candidate;
@@ -1966,6 +1968,7 @@ impl Store {
             {
                 let mut rep = self.replication.lock();
                 rep.file.pending_batch = None;
+                rep.file.format = required_replication_format(&rep.file);
                 let write_res =
                     write_replication_file(root, &rep.file).and_then(|()| sync_dir(root));
                 if let Err(e) = write_res {
@@ -2855,11 +2858,14 @@ impl Store {
         }
 
         // 6. All fallible disk writes succeeded; expose new identity, lineage, snapshot
-        //    identity, quota registration, and Primary role.
+        //    identity, quota registration (refreshing truncated annotation/change-log
+        //    tail credits), and Primary role.
         self.dataset_id.store(Arc::new(new_id));
         self.lineage.write().push(entry);
         self.republish_reidentified_snapshot();
-        self.quota.rekey_store(old_id, new_id);
+        let ann_pad = self.annotations.lock().preallocated();
+        let cl_pad = self.changelog.as_ref().map_or(0, |l| l.preallocated());
+        self.quota.rekey_store(old_id, new_id, ann_pad, cl_pad);
         *self.role.write() = Role::Primary;
 
         Ok((new_id, entry))
@@ -2992,7 +2998,9 @@ impl Store {
             let mut rep = self.replication.lock();
             rep.history_epoch = rep.history_epoch.wrapping_add(1);
         }
-        self.quota.rekey_store(old_id, new_id);
+        let ann_pad = self.annotations.lock().preallocated();
+        let cl_pad = self.changelog.as_ref().map_or(0, |l| l.preallocated());
+        self.quota.rekey_store(old_id, new_id, ann_pad, cl_pad);
         Ok(())
     }
 

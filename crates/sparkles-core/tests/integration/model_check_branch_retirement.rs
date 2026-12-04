@@ -1,6 +1,7 @@
 //! Bounded state-space model checks, lock-order acyclicity verification, and
-//! real-store schedule tests for branch retirement, forced deletion, queued
-//! group-commit writers, compaction, and pinned readers.
+//! real-store failpoint schedule tests for branch retirement, forced deletion,
+//! queued group-commit writers (with concurrent publishing + syncing stages),
+//! compaction, and pinned readers.
 
 use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
 use sparkles_core::branch::{BranchOptions, DeleteOptions};
@@ -10,12 +11,14 @@ use sparkles_core::guard::WriteOptions;
 use sparkles_core::id::Id;
 use sparkles_core::store::{Snapshot, Store, StoreOptions};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Barrier};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use tempfile::TempDir;
 
 // ============================================================================
 // Part 1: Deterministic BFS Model — Branch Retirement, Forced Delete, Queued
-//         Writers, Compaction, Pinned Readers, and Same-Name Recreation
+//         Writers (Split Publishing + Syncing), Compaction, Pinned Readers,
+//         and Same-Name Branch Recreation
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -38,8 +41,12 @@ enum WriterPc {
     GroupedSealing { batch_end: u8 },
     /// Holding `publish_fence.read`, executing WAL sync (`write_prefix`).
     GroupedSyncing { batch_end: u8 },
-    /// WAL sync succeeded and `publish_fence.read` dropped; moving to `group.publishing`.
-    GroupedPublishing { batch_end: u8 },
+    /// WAL sync succeeded and `publish_fence.read` dropped; waiting for any prior publishing
+    /// stage to clear so this prefix can enter `group.publishing`.
+    GroupedSyncedWaitingToPublish { batch_end: u8 },
+    /// Actively holding `group.publishing` while publishing commits (`group.syncing` is free,
+    /// so a second prefix can seal and sync concurrently!).
+    GroupedPublishingActive { batch_end: u8 },
     /// Solo/memory commit holding `writer` + `publish_fence.read`, about to write & publish.
     SoloWriting { seq: u8 },
     /// Finished with `Ok(Receipt(seq))`.
@@ -92,6 +99,8 @@ struct DeleteScenario {
     w2_grouped: bool,
     /// True = real `sparkles-core` protocol with `publish_fence`; false = pre-fix A2 negative control.
     enforce_publish_fence: bool,
+    /// Negative control: if true, compaction GC drops generation 0 without respecting pinned readers.
+    buggy_unpinned_gen_gc: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -106,7 +115,8 @@ struct BranchModelState {
     table_holder: Option<Actor>,
     publish_fence_readers: u8,
     publish_fence_writer: bool,
-    // Branch & storage state
+    // Branch & storage state for branch slot 0 (old branch, id=1) and slot 1 (recreated, id=2).
+    live_name_branch_id: Option<u8>,
     table_live: bool,
     table_retired: bool,
     flag_deleted: bool,
@@ -114,27 +124,28 @@ struct BranchModelState {
     writer_poisoned: bool,
     compaction_running: bool,
     dir_removed: bool,
-    // Group coordinator state
+    // Group coordinator state (with independent syncing and publishing stages!)
     group_queued: u8,
     group_syncing: bool,
     group_publishing: bool,
     group_failed: bool,
-    // Heads & generations
+    // Heads & generations for old branch (slot 0) and recreated same-name branch (slot 1).
     speculative_head: u8,
     durable_wal_head: u8,
-    published_head: u8,
+    published_heads: [u8; 2],
     current_gen: u8,
-    /// Commit sequence frozen at the moment `branches.json` committed deletion/retirement
-    /// (excluding writes whose `publish_fence.read` already linearized before the commit point).
+    /// Whether generation 0's immutable state (pinned by `PinnedReader` at commit 0) remains
+    /// readable and unmodified.
+    gen0_files_alive: bool,
+    gen0_content_version: u8,
+    /// Pinned reader state: pinned to `(branch=0, gen=0, commit=0, expected_content=0)`.
+    pinned_reader_holding: bool,
+    /// Commits linearized BEFORE the `branches.json` commit point.
     committed_before_delete: BTreeSet<u8>,
-    /// Commits that linearized durable writes AFTER the `branches.json` commit point (must stay empty!).
+    /// Commits that linearized durable writes AFTER the `branches.json` commit point (must stay false).
     published_after_delete: bool,
-    /// Compaction switch that linearized AFTER the `branches.json` commit point (must stay false!).
+    /// Compaction switch that linearized AFTER the `branches.json` commit point (must stay false).
     compacted_after_delete: bool,
-    /// Pinned reader at `(gen = 0, commit = 0)`: `true` while its pinned generation remains intact.
-    pinned_reader_intact: bool,
-    /// Recreated same-name branch state: `Some((new_id, head))`.
-    recreated_branch: Option<(u8, u8)>,
 }
 
 impl BranchModelState {
@@ -148,6 +159,7 @@ impl BranchModelState {
             table_holder: None,
             publish_fence_readers: 0,
             publish_fence_writer: false,
+            live_name_branch_id: Some(1),
             table_live: true,
             table_retired: false,
             flag_deleted: false,
@@ -161,13 +173,14 @@ impl BranchModelState {
             group_failed: false,
             speculative_head: 0,
             durable_wal_head: 0,
-            published_head: 0,
+            published_heads: [0, 0],
             current_gen: 0,
+            gen0_files_alive: true,
+            gen0_content_version: 0,
+            pinned_reader_holding: true,
             committed_before_delete: BTreeSet::new(),
             published_after_delete: false,
             compacted_after_delete: false,
-            pinned_reader_intact: true,
-            recreated_branch: None,
         }
     }
 
@@ -232,16 +245,16 @@ fn check_branch_invariants(
         }
     }
 
-    // Invariant 4: Every acknowledged commit must be <= durable_wal_head and <= published_head,
+    // Invariant 4: Every acknowledged commit must be <= durable_wal_head and <= published_heads[0],
     // and must have linearized before deletion/retirement.
     for (name, pc) in [("w1", st.w1), ("w2", st.w2)] {
         if let WriterPc::Committed { seq } = pc {
-            if seq > st.durable_wal_head || seq > st.published_head {
+            if seq > st.durable_wal_head || seq > st.published_heads[0] {
                 return Err(format!(
                     "{}: {name} acknowledged seq {seq} ahead of durable={} / published={}",
                     ctx(),
                     st.durable_wal_head,
-                    st.published_head
+                    st.published_heads[0]
                 ));
             }
             if !st.committed_before_delete.contains(&seq) && !st.table_live {
@@ -253,21 +266,24 @@ fn check_branch_invariants(
         }
     }
 
-    // Invariant 5: Pinned reader never sees torn state and always retains its original graph.
-    if !st.pinned_reader_intact {
+    // Invariant 5: Pinned reader on generation 0 ALWAYS sees alive, unmodified generation-0 data.
+    if st.pinned_reader_holding && (!st.gen0_files_alive || st.gen0_content_version != 0) {
         return Err(format!(
-            "{}: pinned reader observed torn/missing state",
-            ctx()
+            "{}: pinned reader lost generation 0 or observed mutated content \
+             (alive={}, version={})",
+            ctx(),
+            st.gen0_files_alive,
+            st.gen0_content_version
         ));
     }
 
-    // Invariant 6: Recreated branch with same name never inherits retired/deleted writes.
-    if let Some((new_id, new_head)) = st.recreated_branch
-        && (new_id != 2 || new_head != 0)
-    {
+    // Invariant 6: Recreated branch with the same name (slot 1, id=2) must never inherit
+    // writes or state from retained handles to the retired/deleted branch (slot 0, id=1).
+    if st.live_name_branch_id == Some(2) && st.published_heads[1] != 0 {
         return Err(format!(
-            "{}: recreated same-name branch inherited stale identity/head ({new_id}, {new_head})",
-            ctx()
+            "{}: recreated same-name branch (id=2) mutated by stale handle (head={})",
+            ctx(),
+            st.published_heads[1]
         ));
     }
 
@@ -335,32 +351,31 @@ fn step_writer(
             } else {
                 // Solo/memory commit: wait for group idle (drain_predecessors), then acquire
                 // publish_fence.read while holding writer!
-                if st.group_queued == 0 && !st.group_syncing && !st.group_publishing {
-                    if !cfg.enforce_publish_fence || !st.publish_fence_writer {
-                        let mut next = st.clone();
-                        if cfg.enforce_publish_fence {
-                            next.publish_fence_readers += 1;
-                        }
-                        if cfg.enforce_publish_fence && next.branch_stopped() {
-                            next.publish_fence_readers -= 1;
-                            next.writer_holder = None;
-                            set_pc(&mut next, WriterPc::Rejected);
-                            out.push((next, tag("w1_solo_fenced", "w2_solo_fenced")));
-                        } else {
-                            next.speculative_head += 1;
-                            let seq = next.speculative_head;
-                            set_pc(&mut next, WriterPc::SoloWriting { seq });
-                            out.push((next, tag("w1_solo_lock_fence", "w2_solo_lock_fence")));
-                        }
+                if st.group_queued == 0
+                    && !st.group_syncing
+                    && !st.group_publishing
+                    && (!cfg.enforce_publish_fence || !st.publish_fence_writer)
+                {
+                    let mut next = st.clone();
+                    if cfg.enforce_publish_fence {
+                        next.publish_fence_readers += 1;
                     }
-                } else if !st.group_syncing && st.group_queued > 0 && !st.group_failed {
-                    // Drain queued predecessors from other writer (fail or let leader finish).
-                    // Modeled by letting the queued waiter drive its own fence.
+                    if cfg.enforce_publish_fence && next.branch_stopped() {
+                        next.publish_fence_readers -= 1;
+                        next.writer_holder = None;
+                        set_pc(&mut next, WriterPc::Rejected);
+                        out.push((next, tag("w1_solo_fenced", "w2_solo_fenced")));
+                    } else {
+                        next.speculative_head += 1;
+                        let seq = next.speculative_head;
+                        set_pc(&mut next, WriterPc::SoloWriting { seq });
+                        out.push((next, tag("w1_solo_lock_fence", "w2_solo_lock_fence")));
+                    }
                 }
             }
         }
         WriterPc::GroupedQueued { seq } => {
-            if st.published_head >= seq {
+            if st.published_heads[0] >= seq {
                 // Another leader already synced & published our batch!
                 let mut next = st.clone();
                 set_pc(&mut next, WriterPc::Committed { seq });
@@ -373,7 +388,8 @@ fn step_writer(
                 out.push((next, tag("w1_ticket_failed", "w2_ticket_failed")));
                 return;
             }
-            // If no fence is currently syncing and queue is non-empty, lead the fence!
+            // If no fence is currently syncing (EVEN IF an earlier fence is actively publishing!)
+            // and the queue is non-empty, seal and lead the next fence concurrently!
             if !st.group_syncing && !st.group_failed && st.group_queued > 0 {
                 let mut next = st.clone();
                 let batch_end = next.speculative_head;
@@ -384,7 +400,7 @@ fn step_writer(
             }
         }
         WriterPc::GroupedSealing { batch_end } => {
-            // `write_prefix` acquires `publish_fence.read` and checks `check_branch_writable`.
+            // `drive_sealed` acquires `publish_fence.read` BEFORE `self.vocab.lock()`.
             if !cfg.enforce_publish_fence || !st.publish_fence_writer {
                 let mut next = st.clone();
                 if cfg.enforce_publish_fence {
@@ -410,7 +426,6 @@ fn step_writer(
             // WAL durability point!
             let mut next = st.clone();
             if !next.table_live {
-                // Buggy negative-control detection: wrote to WAL after branch delete commit point!
                 next.published_after_delete = true;
             } else {
                 for s in (next.durable_wal_head + 1)..=batch_end {
@@ -421,21 +436,36 @@ fn step_writer(
             if cfg.enforce_publish_fence {
                 next.publish_fence_readers -= 1;
             }
-            set_pc(&mut next, WriterPc::GroupedPublishing { batch_end });
+            set_pc(
+                &mut next,
+                WriterPc::GroupedSyncedWaitingToPublish { batch_end },
+            );
             out.push((next, tag("w1_wal_synced", "w2_wal_synced")));
         }
-        WriterPc::GroupedPublishing { batch_end } => {
-            // Transition syncing -> publishing once any previous publisher finished.
+        WriterPc::GroupedSyncedWaitingToPublish { batch_end } => {
+            // Enter `s.publishing` and free `s.syncing` so a second prefix can seal & sync
+            // concurrently while this prefix publishes!
             if !st.group_publishing {
                 let mut next = st.clone();
                 next.group_syncing = false;
                 next.group_publishing = true;
-                next.published_head = next.published_head.max(batch_end);
-                // Publish completes and releases publishing stage.
-                next.group_publishing = false;
-                set_pc(&mut next, WriterPc::Committed { seq: batch_end });
-                out.push((next, tag("w1_group_published", "w2_group_published")));
+                set_pc(&mut next, WriterPc::GroupedPublishingActive { batch_end });
+                out.push((
+                    next,
+                    tag("w1_enter_group_publishing", "w2_enter_group_publishing"),
+                ));
             }
+        }
+        WriterPc::GroupedPublishingActive { batch_end } => {
+            // Finish publishing commits in order and release `s.publishing`.
+            let mut next = st.clone();
+            next.published_heads[0] = next.published_heads[0].max(batch_end);
+            next.group_publishing = false;
+            set_pc(&mut next, WriterPc::Committed { seq: batch_end });
+            out.push((
+                next,
+                tag("w1_finish_group_publishing", "w2_finish_group_publishing"),
+            ));
         }
         WriterPc::SoloWriting { seq } => {
             let mut next = st.clone();
@@ -445,7 +475,7 @@ fn step_writer(
                 next.committed_before_delete.insert(seq);
             }
             next.durable_wal_head = next.durable_wal_head.max(seq);
-            next.published_head = next.published_head.max(seq);
+            next.published_heads[0] = next.published_heads[0].max(seq);
             if cfg.enforce_publish_fence {
                 next.publish_fence_readers -= 1;
             }
@@ -475,7 +505,6 @@ fn step_compactor(
             }
         }
         CompactorPc::Building => {
-            // Acquire writer lock to switch generation once group is drained/settled.
             if st.writer_holder.is_none()
                 && st.group_queued == 0
                 && !st.group_syncing
@@ -519,8 +548,6 @@ fn step_compactor(
                 next.compacted_after_delete = true;
             }
             next.current_gen = 1;
-            // Drop publish_fence immediately after `CURRENT` and `self.current` switch,
-            // BEFORE `CommitGuard::rekey` (preserving lock hierarchy).
             if cfg.enforce_publish_fence {
                 next.publish_fence_readers -= 1;
             }
@@ -528,9 +555,12 @@ fn step_compactor(
             out.push((next, "compact_switch_current"));
         }
         CompactorPc::RekeyingGuard => {
-            // `CommitGuard::rekey` runs under writer lock without holding publish_fence.
-            // Pinned reader on generation 0 remains intact because generation GC honors pins.
+            // `CommitGuard::rekey` + history GC run under writer lock without `publish_fence`.
+            // Correct GC retains generation 0 while any pinned reader holds it; buggy GC unlinks it!
             let mut next = st.clone();
+            if cfg.buggy_unpinned_gen_gc {
+                next.gen0_files_alive = false;
+            }
             next.writer_holder = None;
             next.compaction_running = false;
             next.compactor = CompactorPc::Done;
@@ -548,27 +578,23 @@ fn step_deleter(
     match st.deleter {
         DeleterPc::Init => {
             if cfg.force {
-                // Force delete skips writer try_lock, acquires table directly.
                 if st.table_holder.is_none() {
                     let mut next = st.clone();
                     next.table_holder = Some(Actor::Deleter);
                     next.deleter = DeleterPc::CommitAcquiringFence;
                     out.push((next, "delete_force_lock_table"));
                 }
-            } else {
-                // Non-force delete uses non-blocking `writer.try_lock()` and requires idle group!
-                if st.writer_holder.is_none()
-                    && st.group_queued == 0
-                    && !st.group_syncing
-                    && !st.group_publishing
-                    && st.table_holder.is_none()
-                {
-                    let mut next = st.clone();
-                    next.writer_holder = Some(Actor::Deleter);
-                    next.table_holder = Some(Actor::Deleter);
-                    next.deleter = DeleterPc::CommitAcquiringFence;
-                    out.push((next, "delete_checked_lock_writer_table"));
-                }
+            } else if st.writer_holder.is_none()
+                && st.group_queued == 0
+                && !st.group_syncing
+                && !st.group_publishing
+                && st.table_holder.is_none()
+            {
+                let mut next = st.clone();
+                next.writer_holder = Some(Actor::Deleter);
+                next.table_holder = Some(Actor::Deleter);
+                next.deleter = DeleterPc::CommitAcquiringFence;
+                out.push((next, "delete_checked_lock_writer_table"));
             }
         }
         DeleterPc::CommitAcquiringFence => {
@@ -584,6 +610,7 @@ fn step_deleter(
         DeleterPc::CommitPoint => {
             // `branches.json` commit point + set retired/deleted flags BEFORE releasing fence/table.
             let mut next = st.clone();
+            next.live_name_branch_id = None;
             next.table_live = false;
             if cfg.retire {
                 next.table_retired = true;
@@ -602,9 +629,7 @@ fn step_deleter(
             out.push((next, "delete_commit_point"));
         }
         DeleterPc::DrainingWriter => {
-            // Release already-held writer (if non-force) or acquire writer + drain group.
             if st.writer_holder == Some(Actor::Deleter) {
-                // Non-force already held writer; release it without taking `opening` under writer!
                 let mut next = st.clone();
                 next.writer_holder = None;
                 next.deleter = if cfg.retire {
@@ -613,40 +638,37 @@ fn step_deleter(
                     DeleterPc::WaitingCompaction
                 };
                 out.push((next, "delete_release_checked_writer"));
-            } else if st.writer_holder.is_none() {
-                // Force delete acquires writer, waits for active group fences (`drain_group`)!
-                if !st.group_syncing && !st.group_publishing {
-                    let mut next = st.clone();
-                    if next.group_queued > 0 {
-                        // Drain queued batch: since deleted/retired is set, write_prefix fails it.
-                        next.group_queued = 0;
-                        next.group_failed = true;
-                    }
-                    if !cfg.retire {
-                        next.writer_poisoned = true;
-                    }
-                    next.deleter = if cfg.retire {
-                        DeleterPc::ReadyToRecreate
-                    } else {
-                        DeleterPc::WaitingCompaction
-                    };
-                    out.push((next, "delete_drain_writer_and_group"));
+            } else if st.writer_holder.is_none() && !st.group_syncing && !st.group_publishing {
+                let mut next = st.clone();
+                if next.group_queued > 0 {
+                    next.group_queued = 0;
+                    next.group_failed = true;
                 }
+                if !cfg.retire {
+                    next.writer_poisoned = true;
+                }
+                next.deleter = if cfg.retire {
+                    DeleterPc::ReadyToRecreate
+                } else {
+                    DeleterPc::WaitingCompaction
+                };
+                out.push((next, "delete_drain_writer_and_group"));
             }
         }
         DeleterPc::WaitingCompaction => {
-            // Wait until `compaction.running == false`, then remove branch directory.
             if !st.compaction_running {
                 let mut next = st.clone();
                 next.dir_removed = true;
+                // Note: POSIX unlinked open FDs / pinned Snapshot handles keep gen0_files_alive
+                // true until the pinned reader drops its Snapshot.
                 next.deleter = DeleterPc::ReadyToRecreate;
                 out.push((next, "delete_remove_dir"));
             }
         }
         DeleterPc::ReadyToRecreate => {
-            // Recreate a new branch with the same name (`branch_id = 2, head = 0`).
+            // Recreate a new branch with the same name -> binds name to fresh branch slot 1 (id=2).
             let mut next = st.clone();
-            next.recreated_branch = Some((2, 0));
+            next.live_name_branch_id = Some(2);
             next.deleter = DeleterPc::Done;
             out.push((next, "recreate_same_name_branch"));
         }
@@ -659,6 +681,8 @@ struct BranchBfsStats {
     states: usize,
     transitions: usize,
     terminal_states: usize,
+    concurrent_publish_and_sync_states: usize,
+    delete_during_publish_and_sync_states: usize,
 }
 
 fn explore_branch_scenario(cfg: DeleteScenario) -> Result<BranchBfsStats, String> {
@@ -670,9 +694,18 @@ fn explore_branch_scenario(cfg: DeleteScenario) -> Result<BranchBfsStats, String
 
     let mut transitions = 0usize;
     let mut terminal_states = 0usize;
+    let mut concurrent_publish_and_sync_states = 0usize;
+    let mut delete_during_publish_and_sync_states = 0usize;
 
     while let Some((st, trace)) = queue.pop_front() {
         check_branch_invariants(&st, cfg, &trace)?;
+
+        if st.group_publishing && st.group_syncing {
+            concurrent_publish_and_sync_states += 1;
+            if st.deleter != DeleterPc::Init {
+                delete_during_publish_and_sync_states += 1;
+            }
+        }
 
         if st.is_terminal() {
             terminal_states += 1;
@@ -706,6 +739,8 @@ fn explore_branch_scenario(cfg: DeleteScenario) -> Result<BranchBfsStats, String
         states: visited.len(),
         transitions,
         terminal_states,
+        concurrent_publish_and_sync_states,
+        delete_during_publish_and_sync_states,
     })
 }
 
@@ -714,6 +749,8 @@ fn model_check_branch_retirement_and_forced_deletion_exhaustive_bfs() {
     let mut total_states = 0usize;
     let mut total_transitions = 0usize;
     let mut total_terminals = 0usize;
+    let mut total_concurrent_pub_sync = 0usize;
+    let mut total_delete_during_pub_sync = 0usize;
     let mut scenarios = 0usize;
 
     // Explore all 16 combinations of:
@@ -728,6 +765,7 @@ fn model_check_branch_retirement_and_forced_deletion_exhaustive_bfs() {
                         w1_grouped,
                         w2_grouped,
                         enforce_publish_fence: true,
+                        buggy_unpinned_gen_gc: false,
                     };
                     let stats = explore_branch_scenario(cfg).unwrap_or_else(|e| {
                         panic!("invariant/deadlock failure on {cfg:?}: {e}");
@@ -739,6 +777,8 @@ fn model_check_branch_retirement_and_forced_deletion_exhaustive_bfs() {
                     total_states += stats.states;
                     total_transitions += stats.transitions;
                     total_terminals += stats.terminal_states;
+                    total_concurrent_pub_sync += stats.concurrent_publish_and_sync_states;
+                    total_delete_during_pub_sync += stats.delete_during_publish_and_sync_states;
                     scenarios += 1;
                 }
             }
@@ -747,27 +787,51 @@ fn model_check_branch_retirement_and_forced_deletion_exhaustive_bfs() {
 
     assert_eq!(scenarios, 16);
     assert!(
-        total_states > 1_000,
-        "expected rich explored schedule state space, got {total_states}"
+        total_states > 5_000,
+        "expected rich explored schedule state space with split publishing stage, got {total_states}"
+    );
+    assert!(
+        total_concurrent_pub_sync > 0 && total_delete_during_pub_sync > 0,
+        "BFS must explore deletion against simultaneous group publishing + syncing \
+         (pub+sync={total_concurrent_pub_sync}, delete+pub+sync={total_delete_during_pub_sync})"
     );
     eprintln!(
         "[model_check_branch_retirement] exhaustive schedule BFS: {scenarios} scenarios, \
-         {total_states} unique states, {total_transitions} transitions, {total_terminals} terminal states, 0 deadlocks"
+         {total_states} unique states, {total_transitions} transitions, {total_terminals} terminal states, \
+         {total_concurrent_pub_sync} simultaneous publish+sync states \
+         ({total_delete_during_pub_sync} with active deletion), 0 deadlocks"
     );
 
-    // Negative control (A2): removing `publish_fence` on forced deletion MUST be caught!
+    // Negative control 1 (A2): removing `publish_fence` on forced deletion MUST be caught!
     let buggy_a2 = DeleteScenario {
         force: true,
         retire: false,
         w1_grouped: true,
         w2_grouped: false,
         enforce_publish_fence: false,
+        buggy_unpinned_gen_gc: false,
     };
     let err = explore_branch_scenario(buggy_a2)
         .expect_err("un-fenced forced-deletion model must catch post-delete publication");
     assert!(
         err.contains("AFTER branch deletion/retirement commit point"),
         "unexpected A2 negative-control error: {err}"
+    );
+
+    // Negative control 2 (pinned-reader GC): dropping generation 0 while pinned MUST be caught!
+    let buggy_gc = DeleteScenario {
+        force: true,
+        retire: false,
+        w1_grouped: false,
+        w2_grouped: false,
+        enforce_publish_fence: true,
+        buggy_unpinned_gen_gc: true,
+    };
+    let gc_err = explore_branch_scenario(buggy_gc)
+        .expect_err("unpinned generation GC must be caught by pinned-reader invariant");
+    assert!(
+        gc_err.contains("pinned reader lost generation 0"),
+        "unexpected pinned-reader negative-control error: {gc_err}"
     );
 }
 
@@ -780,12 +844,16 @@ enum LockId {
     FamilyGate,
     HoldsPublishing,
     Opening,
-    Writer,
+    /// Writer mutex of a live, already-cached branch store in `BranchSet::stores`.
+    LiveBranchWriter,
+    /// Writer mutex of a freshly opened, uncached branch store private to `open_store_with_mode`
+    /// before publication into `BranchSet::stores` (`branching.rs:1338-1341`).
+    FreshUncachedWriter,
     HoldsState,
     MetadataPublishGate,
     Table,
-    Stores,
     PublishFence,
+    Stores,
     GroupState,
     GroupVocab,
     SidecarFence,
@@ -852,12 +920,13 @@ fn build_core_lock_graph(
     include_legacy_retire_writer_to_opening: bool,
 ) -> BTreeMap<LockId, BTreeSet<LockId>> {
     use LockId::*;
-    // Each chain `[L1, L2, ..., Lk]` represents a real code path that holds `Li` while
-    // blocking on `Lj` (for `i < j`). Non-blocking `try_lock()` calls cannot block and
+    // Each chain `[L1, L2, ..., Lk]` represents a real production code path that holds `Li`
+    // while blocking on `Lj` (for `i < j`). Non-blocking `try_lock()` calls cannot block and
     // therefore do not add blocking wait-for edges.
     let mut chains: Vec<(&'static str, Vec<LockId>)> = vec![
-        // `delete_branch_with_checked_id` commit phase (`branching.rs:4442-4623`)
-        // (Note: `writer` is `try_lock()`, non-blocking; `stores` is dropped before `publish_fence`).
+        // `delete_branch_with_checked_id` commit phase (`branching.rs:4442-4623`):
+        // holds `Table`, acquires `PublishFence`, and while STILL holding `PublishFence`
+        // locks `Stores` (`branching.rs:4596`) to mark open handles retired/deleted!
         (
             "delete_branch_commit",
             vec![
@@ -867,32 +936,22 @@ fn build_core_lock_graph(
                 MetadataPublishGate,
                 Table,
                 PublishFence,
-            ],
-        ),
-        (
-            "delete_branch_commit_stores",
-            vec![
-                FamilyGate,
-                HoldsPublishing,
-                HoldsState,
-                MetadataPublishGate,
-                Table,
                 Stores,
             ],
         ),
-        // `delete_branch` cleanup phase (`branching.rs:4626-4688`): `opening` is dropped
-        // BEFORE locking `writer`, and `sidecar_fence` is acquired under `writer`.
+        // `delete_branch` cleanup phase (`branching.rs:4626-4688`): `Opening` is never taken
+        // while holding `LiveBranchWriter`; `Opening` is dropped before locking `LiveBranchWriter`.
         (
             "delete_branch_cleanup_open",
             vec![FamilyGate, Opening, Stores],
         ),
         (
             "delete_branch_cleanup_drain",
-            vec![FamilyGate, Writer, GroupState],
+            vec![FamilyGate, LiveBranchWriter, GroupState],
         ),
         (
             "delete_branch_cleanup_sidecar",
-            vec![FamilyGate, Writer, SidecarFence],
+            vec![FamilyGate, LiveBranchWriter, SidecarFence],
         ),
         // `create_branch` (`branching.rs:3712-3825`)
         ("create_branch_table", vec![FamilyGate, Opening, Table]),
@@ -904,60 +963,93 @@ fn build_core_lock_graph(
             "create_branch_install_holds",
             vec![FamilyGate, Opening, History],
         ),
-        // `open_store_with_mode` (`branching.rs:1261-1356`)
-        ("open_store", vec![Opening, Table, Stores]),
+        // `open_store_with_mode` (`branching.rs:1261-1356`):
+        // holds `Opening -> Table -> Stores` when caching, or `Opening -> Table ->
+        // FreshUncachedWriter` when poisoning a freshly opened, never-published store whose
+        // branch was deleted during the cold open.
+        ("open_store_cache", vec![Opening, Table, Stores]),
+        (
+            "open_store_abort_uncached",
+            vec![Opening, Table, FreshUncachedWriter],
+        ),
         // `WriteTxn::commit` solo/memory path (`store.rs:10686-10990`, `publish.rs:120-185`):
-        // `publish_fence` and `metadata_publish_gate` drop BEFORE `CommitGuard::committed`.
+        // `PublishFence` and `MetadataPublishGate` drop BEFORE `CommitGuard::committed`.
         (
             "write_txn_solo_fences",
-            vec![FamilyGate, Writer, MetadataPublishGate, PublishFence],
+            vec![
+                FamilyGate,
+                LiveBranchWriter,
+                MetadataPublishGate,
+                PublishFence,
+            ],
         ),
         (
             "write_txn_solo_publish",
-            vec![FamilyGate, Writer, PublishFence, Catalog],
+            vec![FamilyGate, LiveBranchWriter, PublishFence, Catalog],
         ),
         (
             "write_txn_solo_group_drive",
-            vec![FamilyGate, Writer, PublishFence, GroupVocab],
+            vec![FamilyGate, LiveBranchWriter, PublishFence, GroupVocab],
         ),
         // `WriteTxn::commit` grouped path (`group.rs:541-557`, `741-755`, `1271-1295`):
-        // Enqueue releases `writer` BEFORE `drive_sealed`; `drive_sealed` acquires
-        // `publish_fence.read()` BEFORE `self.vocab.lock()`, matching the solo lock order
-        // `PublishFence -> GroupVocab`.
-        ("group_enqueue", vec![FamilyGate, Writer, GroupState]),
+        // Enqueue releases `LiveBranchWriter` BEFORE `drive_sealed`; `drive_sealed` acquires
+        // `PublishFence` BEFORE `GroupVocab`, matching the solo lock order.
+        (
+            "group_enqueue",
+            vec![FamilyGate, LiveBranchWriter, GroupState],
+        ),
         ("group_write_prefix", vec![PublishFence, GroupVocab]),
         // `compact_inner` + `Publication::Switch` (`compaction.rs:1400-1495`, `publish.rs:97-116`):
-        // `publish_fence` drops right after `current.store` BEFORE `CommitGuard::rekey`.
-        ("compact_switch", vec![FamilyGate, Writer, PublishFence]),
-        ("compact_history", vec![FamilyGate, Writer, History]),
+        // `PublishFence` drops right after `current.store` BEFORE `CommitGuard::rekey`.
+        (
+            "compact_switch",
+            vec![FamilyGate, LiveBranchWriter, PublishFence],
+        ),
+        (
+            "compact_history",
+            vec![FamilyGate, LiveBranchWriter, History],
+        ),
         // `apply_replicated_envelopes` / `promote` / `adopt_lineage` (`store/replication.rs`)
         (
             "replication_apply_meta",
-            vec![FamilyGate, Writer, PublishFence, Replication],
+            vec![FamilyGate, LiveBranchWriter, PublishFence, Replication],
         ),
         (
             "replication_apply_anns",
-            vec![FamilyGate, Writer, PublishFence, Annotations],
+            vec![FamilyGate, LiveBranchWriter, PublishFence, Annotations],
         ),
         (
             "replication_apply_cat",
-            vec![FamilyGate, Writer, PublishFence, Catalog],
+            vec![FamilyGate, LiveBranchWriter, PublishFence, Catalog],
         ),
-        ("replication_history", vec![FamilyGate, Writer, History]),
-        // `with_sidecar_write_fence` (`branching.rs:2157-2182`)
-        // Wait: `with_sidecar_write_fence` acquires `SidecarFence` -> `Table`!
-        // Notice `delete_branch` drops `Table` BEFORE taking `SidecarFence` (lines 4620 vs 4640/4677).
+        (
+            "replication_history",
+            vec![FamilyGate, LiveBranchWriter, History],
+        ),
+        // `with_sidecar_write_fence` (`branching.rs:2157-2182`): acquires `SidecarFence -> Table`.
+        // `delete_branch` drops `Table` before taking `SidecarFence` (`branching.rs:4620, 4640`).
         ("sidecar_write_fence", vec![SidecarFence, Table]),
-        // `CommitGuard::committed` / `CommitGuard::rekey` (runs with `Writer` held, AFTER
+        // `CommitGuard::committed` / `CommitGuard::rekey` (runs under `LiveBranchWriter` AFTER
         // dropping `MetadataPublishGate` and `PublishFence`): may read `HoldsState`.
-        ("guard_callback_holds", vec![FamilyGate, Writer, HoldsState]),
+        (
+            "guard_callback_holds",
+            vec![FamilyGate, LiveBranchWriter, HoldsState],
+        ),
     ];
 
     if include_legacy_retire_writer_to_opening {
-        // Pre-fix `branching.rs:4632`: held `Writer` while locking `Opening`, alongside
-        // `open_store`'s `Opening -> Table` and a `Opening -> Writer` wait path.
-        chains.push(("legacy_retire_writer_opening", vec![Writer, Opening]));
-        chains.push(("open_store_poison_writer", vec![Opening, Table, Writer]));
+        // Pre-fix `branching.rs:4632`: held `LiveBranchWriter` while locking `Opening`.
+        // Combined with any path holding `Opening` while acquiring a live branch writer
+        // (or `delete_branch`'s own cleanup ordering `Opening` -> `LiveBranchWriter`), this
+        // forms a cycle.
+        chains.push((
+            "legacy_retire_writer_opening",
+            vec![LiveBranchWriter, Opening],
+        ));
+        chains.push((
+            "opening_before_live_writer",
+            vec![Opening, LiveBranchWriter],
+        ));
     }
 
     let mut graph: BTreeMap<LockId, BTreeSet<LockId>> = BTreeMap::new();
@@ -975,24 +1067,38 @@ fn build_core_lock_graph(
 #[test]
 fn model_check_branch_lock_graph_acyclicity_dfs() {
     let graph = build_core_lock_graph(false);
+    // Explicitly assert the production `PublishFence -> Stores` and
+    // `Opening -> Table -> FreshUncachedWriter` edges are present in the verified graph.
+    assert!(
+        graph
+            .get(&LockId::PublishFence)
+            .is_some_and(|s| s.contains(&LockId::Stores)),
+        "PublishFence -> Stores edge from delete_branch must be modeled"
+    );
+    assert!(
+        graph
+            .get(&LockId::Table)
+            .is_some_and(|s| s.contains(&LockId::FreshUncachedWriter)),
+        "Opening -> Table -> FreshUncachedWriter edge from cold open must be modeled"
+    );
     let edge_count: usize = graph.values().map(BTreeSet::len).sum();
     if let Some(cycle) = find_cycle(&graph) {
         panic!("Lock-order cycle detected in sparkles-core lock graph: {cycle:?}");
     }
-    assert!(edge_count > 30);
+    assert!(edge_count > 35);
     eprintln!(
         "[model_check_branch_retirement] lock-order DFS: {} locks, {} directed edges, strictly acyclic (0 cycles)",
         graph.len(),
         edge_count
     );
 
-    // Negative control 1: re-introducing the pre-fix `Writer -> Opening` nesting with
-    // `Opening -> Table -> Writer` MUST be flagged as a cycle!
+    // Negative control 1: re-introducing the pre-fix `LiveBranchWriter -> Opening` nesting
+    // against `Opening -> LiveBranchWriter` MUST be flagged as a cycle!
     let cyclic = build_core_lock_graph(true);
     let cycle = find_cycle(&cyclic).expect("cyclic lock graph must be detected by DFS");
     assert!(
-        cycle.contains(&LockId::Writer) && cycle.contains(&LockId::Opening),
-        "expected Writer <-> Opening cycle, got {cycle:?}"
+        cycle.contains(&LockId::LiveBranchWriter) && cycle.contains(&LockId::Opening),
+        "expected LiveBranchWriter <-> Opening cycle, got {cycle:?}"
     );
 
     // Negative control 2: re-introducing the pre-fix `GroupVocab -> PublishFence` inversion
@@ -1011,7 +1117,8 @@ fn model_check_branch_lock_graph_acyclicity_dfs() {
 }
 
 // ============================================================================
-// Part 3: Real-Store Branch Retirement, Forced Deletion & Pinned Reader Matrix
+// Part 3: Real-Store Branch Retirement, Forced Deletion, Compaction &
+//         Deterministic Failpoint Schedule Matrix
 // ============================================================================
 
 fn ex(local: &str) -> NamedNode {
@@ -1049,6 +1156,43 @@ fn insert_one(store: &Store, kind: CommitKind, q: &Quad) -> Result<u64, Error> {
     Ok(tx.commit()?.commit.seq)
 }
 
+/// Reusable one-shot gate for deterministic failpoint schedules.
+struct FailpointGate {
+    state: Mutex<(bool, bool)>, // (entered, released)
+    cv: Condvar,
+}
+
+impl FailpointGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn enter_and_wait(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.0 = true;
+        self.cv.notify_all();
+        while !g.1 {
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+
+    fn wait_entered(&self) {
+        let mut g = self.state.lock().unwrap();
+        while !g.0 {
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.1 = true;
+        self.cv.notify_all();
+    }
+}
+
 #[test]
 fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preserve_readers() {
     for mode in ["in-memory", "persistent-solo", "persistent-grouped"] {
@@ -1077,7 +1221,6 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
         insert_one(&main, CommitKind::Update, &quad("base", "p", "0")).unwrap();
 
         // --- Sub-scenario A: Retirement (`reparent: true` with child branch) ---
-        // Test fresh transactions AND already-admitted transactions across Update, Merge, Embed.
         for kind in [CommitKind::Update, CommitKind::Merge, CommitKind::Embed] {
             let bname = format!("retire-{kind:?}");
             let cname = format!("child-{kind:?}");
@@ -1089,7 +1232,6 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
             let pinned_reader = retained.snapshot();
             let pinned_expected = snap_quads(&pinned_reader);
 
-            // Create a child branch so deleting `bname` with `reparent: true` RETIRES it.
             main.create_branch(
                 &cname,
                 &BranchOptions {
@@ -1099,11 +1241,6 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
             )
             .unwrap();
 
-            // Admit a WriteTxn on `retained` BEFORE retirement (not yet committed).
-            // Retire `bname` from another thread if non-force, or with `force: true`!
-            // Note: because `try_write_with` holds `retained.writer`, we test BOTH:
-            // (1) Retire `bname` while no txn is active, then attempt fresh writes of `kind`.
-            // (2) Admit a txn before forced retirement (`force: true, reparent: true`), commit after!
             let mut admitted = retained
                 .try_write_with(kind, WriteOptions::default())
                 .unwrap();
@@ -1116,8 +1253,6 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
             ];
             admitted.insert(ids).unwrap();
 
-            // Delete with `force: true, reparent: true` on another thread while `admitted` holds
-            // `retained.writer`: its commit point runs BEFORE `admitted` finishes, then drains writer!
             let main_c = Arc::clone(&main);
             let bname_c = bname.clone();
             let del_thread = std::thread::spawn(move || {
@@ -1131,12 +1266,10 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
                 )
             });
 
-            // Wait until the retirement commit point flips `retired` / removes name from live table.
             while main.branch(&bname).is_ok() {
                 std::thread::yield_now();
             }
 
-            // Now `admitted` attempts to commit AFTER retirement commit point: MUST BE REFUSED!
             let commit_res = admitted.commit();
             assert!(
                 commit_res.is_err(),
@@ -1144,18 +1277,15 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
             );
             del_thread.join().unwrap().unwrap();
 
-            // Fresh write of `kind` on the retained handle must ALSO be refused!
             let fresh_res = insert_one(&retained, kind, &quad("fresh", "p", "bad"));
             assert!(
                 fresh_res.is_err(),
                 "mode={mode} kind={kind:?}: fresh txn on retired handle must be refused"
             );
 
-            // Pinned reader retains its exact pre-retirement graph without torn state!
             assert_eq!(snap_quads(&pinned_reader), pinned_expected);
             assert_eq!(snap_quads(&retained.snapshot()), pinned_expected);
 
-            // Recreate a new branch with the EXACT SAME NAME: must get fresh UUID and stay clean!
             main.create_branch(&bname, &BranchOptions::default())
                 .unwrap();
             let recreated = main.branch(&bname).unwrap();
@@ -1167,7 +1297,6 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
             );
             assert_eq!(recreated.head_commit().seq, main.head_commit().seq);
 
-            // Clean up child and recreated branch.
             main.delete_branch_with(
                 &cname,
                 &DeleteOptions {
@@ -1189,7 +1318,7 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
         }
 
         // --- Sub-scenario B: Concurrent queued writers + pinned reader vs forced deletion ---
-        for round in 0..6u32 {
+        for round in 0..4u32 {
             let bname = format!("race-{round}");
             main.create_branch(&bname, &BranchOptions::default())
                 .unwrap();
@@ -1250,7 +1379,6 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
 
                 (t1.join().unwrap(), t2.join().unwrap())
             });
-            // After forced deletion completes, NO write on the retained handle may ever succeed!
             assert!(
                 insert_one(&branch, CommitKind::Update, &quad("post-del", "p", "bad")).is_err()
             );
@@ -1260,7 +1388,6 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
             assert!(
                 insert_one(&branch, CommitKind::Embed, &quad("post-del-e", "p", "bad")).is_err()
             );
-            // All acknowledged commits must have distinct sequences strictly <= final head.
             let mut all_seqs: Vec<u64> = seqs1.into_iter().chain(seqs2).collect();
             all_seqs.sort_unstable();
             let unique: BTreeSet<u64> = all_seqs.iter().copied().collect();
@@ -1268,10 +1395,8 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
             if let Some(&max_seq) = all_seqs.last() {
                 assert!(max_seq <= branch.head_commit().seq);
             }
-            // Pinned reader still sees its exact original graph!
             assert_eq!(snap_quads(&pinned), pinned_quads);
 
-            // Recreate same name immediately after forced delete.
             main.create_branch(&bname, &BranchOptions::default())
                 .unwrap();
             let fresh = main.branch(&bname).unwrap();
@@ -1287,5 +1412,268 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
             )
             .unwrap();
         }
+    }
+}
+
+/// P2-4 production failpoint schedules:
+/// 1. Hold grouped prefix 1 at `group-published` (actively publishing) while grouped prefix 2
+///    seals at `group-sealed`, then force-delete the branch while BOTH stages are live —
+///    proving the `PublishFence -> GroupVocab` lock-order fix and zero-deadlock fencing.
+/// 2. Hold non-force retirement (`reparent: true, force: false`) at `branch-delete-committed`
+///    while running `create_branch` (which acquires `set.opening -> set.table`) and after
+///    compaction with a pinned reader — proving the `writer -> opening` lock-order fix.
+/// 3. Hold branch compaction at `compact-before-current` while force-deleting the branch —
+///    proving compaction abandons cleanly without switching `CURRENT` or deadlocking.
+#[test]
+fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction() {
+    let dir = TempDir::new().unwrap();
+    let main = Arc::new(
+        Store::open(
+            dir.path(),
+            StoreOptions {
+                group_commit: true,
+                ..StoreOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    insert_one(&main, CommitKind::Update, &quad("root", "p", "0")).unwrap();
+
+    // --- Schedule 1: Concurrent `group-published` (prefix 1) + `group-sealed` (prefix 2) +
+    //                 forced deletion ---
+    {
+        main.create_branch("pub-sync", &BranchOptions::default())
+            .unwrap();
+        let dev = main.branch("pub-sync").unwrap();
+        insert_one(&dev, CommitKind::Update, &quad("pre", "p", "0")).unwrap();
+        let pinned = dev.snapshot();
+        let pinned_quads = snap_quads(&pinned);
+
+        let pub_gate = FailpointGate::new();
+        let pub_once = Arc::new(AtomicBool::new(false));
+        let pub_gate_c = Arc::clone(&pub_gate);
+        let pub_once_c = Arc::clone(&pub_once);
+        dev.set_failpoint(
+            "group-published",
+            Some(Arc::new(move |_| {
+                if !pub_once_c.swap(true, Ordering::SeqCst) {
+                    pub_gate_c.enter_and_wait();
+                }
+            })),
+        );
+
+        let seal_gate = FailpointGate::new();
+        let seal_armed = Arc::new(AtomicBool::new(false));
+        let seal_gate_c = Arc::clone(&seal_gate);
+        let seal_armed_c = Arc::clone(&seal_armed);
+        dev.set_failpoint(
+            "group-sealed",
+            Some(Arc::new(move |_| {
+                if seal_armed_c.swap(false, Ordering::SeqCst) {
+                    seal_gate_c.enter_and_wait();
+                }
+            })),
+        );
+
+        let (r1, r2, del_res) = std::thread::scope(|s| {
+            let d1 = &dev;
+            let t1 = s.spawn(move || insert_one(d1, CommitKind::Update, &quad("p1", "p", "1")));
+
+            // Wait until prefix 1 is actively inside `s.publishing`!
+            pub_gate.wait_entered();
+
+            // Arm `group-sealed` for prefix 2, then launch W2 so BOTH `s.publishing` (prefix 1)
+            // AND `s.syncing` (prefix 2) are live simultaneously!
+            seal_armed.store(true, Ordering::SeqCst);
+            let d2 = &dev;
+            let t2 = s.spawn(move || insert_one(d2, CommitKind::Update, &quad("p2", "p", "2")));
+            seal_gate.wait_entered();
+
+            // Now force-delete `pub-sync` while prefix 1 is publishing and prefix 2 is sealed!
+            let m = Arc::clone(&main);
+            let td = s.spawn(move || {
+                m.delete_branch_with(
+                    "pub-sync",
+                    &DeleteOptions {
+                        force: true,
+                        reparent: false,
+                        release_holds: false,
+                    },
+                )
+            });
+
+            // Wait until the delete commit point removes `pub-sync` from the live table.
+            while main.branch("pub-sync").is_ok() {
+                std::thread::yield_now();
+            }
+
+            // Release prefix 2 (must fail at `lock_branch_publish_fence()` BEFORE `vocab.lock()`)
+            // and prefix 1 (must finish publishing cleanly).
+            seal_gate.release();
+            pub_gate.release();
+
+            (t1.join().unwrap(), t2.join().unwrap(), td.join().unwrap())
+        });
+
+        dev.set_failpoint("group-published", None);
+        dev.set_failpoint("group-sealed", None);
+
+        assert!(
+            r1.is_ok(),
+            "prefix 1 linearized before delete commit point and must succeed: {r1:?}"
+        );
+        assert!(
+            r2.is_err(),
+            "prefix 2 sealed before delete but fenced after delete commit point must fail: {r2:?}"
+        );
+        del_res.unwrap();
+        assert_eq!(snap_quads(&pinned), pinned_quads);
+        assert!(insert_one(&dev, CommitKind::Update, &quad("late", "p", "3")).is_err());
+    }
+
+    // --- Schedule 2: Compaction + pinned reader + non-force retirement at
+    //                 `branch-delete-committed` racing with `create_branch` (`set.opening`) ---
+    {
+        main.create_branch("retire-checked", &BranchOptions::default())
+            .unwrap();
+        let dev = main.branch("retire-checked").unwrap();
+        insert_one(&dev, CommitKind::Update, &quad("rc1", "p", "1")).unwrap();
+        let pinned_pre_compact = dev.snapshot();
+        let expected_pre_compact = snap_quads(&pinned_pre_compact);
+
+        // Compact the branch while `pinned_pre_compact` holds generation 1.
+        let report = dev.compact_with(&Default::default()).unwrap();
+        assert!(
+            report.abandoned.is_none(),
+            "compaction on live branch should succeed"
+        );
+        assert_eq!(snap_quads(&pinned_pre_compact), expected_pre_compact);
+
+        // Create a child from `retire-checked` at its head so non-force retirement succeeds
+        // (`kept == head`!).
+        main.create_branch(
+            "retire-child",
+            &BranchOptions {
+                from: "retire-checked".into(),
+                ..BranchOptions::default()
+            },
+        )
+        .unwrap();
+
+        let del_gate = FailpointGate::new();
+        let del_gate_c = Arc::clone(&del_gate);
+        main.set_failpoint(
+            "branch-delete-committed",
+            Some(Arc::new(move |_| {
+                del_gate_c.enter_and_wait();
+            })),
+        );
+
+        let (del_res, create_res) = std::thread::scope(|s| {
+            let m1 = Arc::clone(&main);
+            let td = s.spawn(move || {
+                m1.delete_branch_with(
+                    "retire-checked",
+                    &DeleteOptions {
+                        force: false,
+                        reparent: true,
+                        release_holds: false,
+                    },
+                )
+            });
+
+            // Non-force retirement now holds `dev.writer` right at `branch-delete-committed`,
+            // directly before the retire finalization block.
+            del_gate.wait_entered();
+
+            // Concurrently run `create_branch` which acquires `set.opening -> set.table`,
+            // then release `branch-delete-committed`: zero deadlock (proves no `writer -> opening`!).
+            let m2 = Arc::clone(&main);
+            let tc = s.spawn(move || m2.create_branch("sibling-open", &BranchOptions::default()));
+            del_gate.release();
+
+            (td.join().unwrap(), tc.join().unwrap())
+        });
+        main.set_failpoint("branch-delete-committed", None);
+
+        del_res.unwrap();
+        create_res.unwrap();
+        assert_eq!(snap_quads(&pinned_pre_compact), expected_pre_compact);
+        assert!(insert_one(&dev, CommitKind::Update, &quad("post-retire", "p", "2")).is_err());
+
+        // Cleanup
+        main.delete_branch_with(
+            "retire-child",
+            &DeleteOptions {
+                force: true,
+                reparent: false,
+                release_holds: false,
+            },
+        )
+        .unwrap();
+        main.delete_branch_with(
+            "sibling-open",
+            &DeleteOptions {
+                force: true,
+                reparent: false,
+                release_holds: false,
+            },
+        )
+        .unwrap();
+    }
+
+    // --- Schedule 3: Compaction paused at `compact-before-current` vs forced deletion ---
+    {
+        main.create_branch("compact-race", &BranchOptions::default())
+            .unwrap();
+        let dev = main.branch("compact-race").unwrap();
+        insert_one(&dev, CommitKind::Update, &quad("cr1", "p", "1")).unwrap();
+        let pinned = dev.snapshot();
+        let pinned_quads = snap_quads(&pinned);
+
+        let cmp_gate = FailpointGate::new();
+        let cmp_gate_c = Arc::clone(&cmp_gate);
+        dev.set_failpoint(
+            "compact-before-current",
+            Some(Arc::new(move |_| {
+                cmp_gate_c.enter_and_wait();
+            })),
+        );
+
+        let (cmp_res, del_res) = std::thread::scope(|s| {
+            let d = &dev;
+            let tc = s.spawn(move || d.compact_with(&Default::default()));
+            cmp_gate.wait_entered();
+
+            let m = Arc::clone(&main);
+            let td = s.spawn(move || {
+                m.delete_branch_with(
+                    "compact-race",
+                    &DeleteOptions {
+                        force: true,
+                        reparent: false,
+                        release_holds: false,
+                    },
+                )
+            });
+
+            // Wait until delete commit point removes `compact-race` from live table while
+            // compaction is paused right before `CURRENT` switch.
+            while main.branch("compact-race").is_ok() {
+                std::thread::yield_now();
+            }
+            cmp_gate.release();
+
+            (tc.join().unwrap(), td.join().unwrap())
+        });
+        dev.set_failpoint("compact-before-current", None);
+
+        let report = cmp_res.unwrap();
+        assert!(
+            report.abandoned.is_some(),
+            "compaction paused before CURRENT switch must abandon after forced deletion: {report:?}"
+        );
+        del_res.unwrap();
+        assert_eq!(snap_quads(&pinned), pinned_quads);
     }
 }

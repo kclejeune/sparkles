@@ -9298,3 +9298,249 @@ async fn paused_diverged_follower_preserves_sticky_divergence_across_resume_and_
     assert!(*after_ok.paused.lock());
     assert_eq!(*after_ok.state.read(), FollowerState::Paused);
 }
+
+/// P2-5 regression: an already-admitted `apply-batch` that fails with `Diverged` AFTER
+/// `admin::pause` has set `paused = true` and while `pause` is draining `work_lock` must
+/// latch sticky divergence BEFORE releasing `work_lock`, so `pause` sees `"diverged"` and
+/// an immediate external `POST /resume` is refused with `409 Conflict ("diverged")`.
+#[tokio::test]
+async fn in_flight_apply_divergence_during_pause_drain_latches_and_blocks_resume() {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::Method;
+    use axum::response::Response;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/p25/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    let primary_ds_id = match primary.st.lookup("ds") {
+        crate::state::Lookup::Open(d) => d.store.dataset_id(),
+        _ => panic!("expected open primary dataset"),
+    };
+
+    // Start a forwarding proxy that re-signs commit-2's envelope with a mismatched
+    // `parent_record_hash` (while keeping a valid self `record_hash`) so wire decoding passes
+    // and `apply_replicated_envelopes` returns `Error::Diverged` inside `apply-batch`.
+    let tamper_armed = Arc::new(AtomicBool::new(false));
+    let tamper_armed_c = Arc::clone(&tamper_armed);
+    let upstream_url = primary.url.clone();
+    let forward_client = http_client();
+    let proxy_app = Router::new().fallback(move |req: Request| {
+        let upstream = upstream_url.clone();
+        let fwd = forward_client.clone();
+        let armed = Arc::clone(&tamper_armed_c);
+        async move {
+            let method = req.method().clone();
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            let headers = req.headers().clone();
+            let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let mut rb = fwd.request(method.clone(), format!("{upstream}{path_and_query}"));
+            for (k, v) in &headers {
+                if k != axum::http::header::HOST && k != axum::http::header::CONTENT_LENGTH {
+                    rb = rb.header(k, v);
+                }
+            }
+            if !body_bytes.is_empty() {
+                rb = rb.body(body_bytes);
+            }
+            let resp = rb.send().await.expect("proxy upstream request failed");
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+            let mut resp_bytes = resp.bytes().await.expect("proxy upstream body failed");
+
+            if method == Method::GET
+                && path_and_query.starts_with("/$/replication/ds/commits")
+                && status.is_success()
+                && !resp_bytes.is_empty()
+                && armed.load(Ordering::SeqCst)
+            {
+                let is_binary = resp_headers
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("binary"));
+                let envs = sparkles::replication::read_envelopes(
+                    &resp_bytes[..],
+                    is_binary,
+                    primary_ds_id,
+                )
+                .expect("upstream commit stream should decode cleanly");
+                if !envs.is_empty() {
+                    let mut out = Vec::new();
+                    for env in envs {
+                        let rewritten = match env.variant {
+                            sparkles::replication::EnvelopeVariant::DataCommit(rc) => {
+                                sparkles::replication::ReplicationEnvelope::data_commit(
+                                    env.dataset_id,
+                                    env.stream_pos,
+                                    [0xAA; 32],
+                                    rc,
+                                )
+                            }
+                            _ => env,
+                        };
+                        let mut pw = sparkles::patch::PatchWriter::new(&mut out, is_binary);
+                        sparkles::replication::write_envelope(&mut pw, &rewritten).unwrap();
+                    }
+                    resp_bytes = out.into();
+                }
+            }
+
+            let mut builder = Response::builder().status(status);
+            for (k, v) in &resp_headers {
+                if k != axum::http::header::TRANSFER_ENCODING
+                    && k != axum::http::header::CONTENT_LENGTH
+                {
+                    builder = builder.header(k, v);
+                }
+            }
+            builder.body(Body::from(resp_bytes)).unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+    let proxy_jh = tokio::spawn(async move {
+        let _ = axum::serve(listener, proxy_app).await;
+    });
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &proxy_url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // Park the follower inside `spawn_blocking` at `apply-batch` (holding `work_lock`),
+    // and arm the proxy so commit 2 arrives with a broken `parent_record_hash`.
+    let fh = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower active");
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(parking_lot::Mutex::new(Some(entered_tx)));
+    let release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    {
+        let entered_tx = Arc::clone(&entered_tx);
+        let release = Arc::clone(&release);
+        *fh.blocking_hook.lock() = Some(Arc::new(move |phase| {
+            if phase == "apply-batch" {
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cvar) = &*release;
+                let mut go = lock.lock();
+                while !*go {
+                    cvar.wait(&mut go);
+                }
+            }
+        }));
+    }
+    tamper_armed.store(true, Ordering::SeqCst);
+
+    // Commit 2 on primary: follower decodes the parent-hash-broken envelope and parks in
+    // `apply-batch` BEFORE calling `apply_replicated_envelopes`.
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/p25/c2> <http://example.org/p> \"2\" }",
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("follower did not reach apply-batch")
+        .unwrap();
+
+    // Initiate `POST /pause`: it sets `paused = true` and `state = Paused` immediately,
+    // then blocks on `fh.work_lock.lock().await` waiting for the parked apply!
+    let pause_client = client.clone();
+    let pause_url = format!("{}/$/replication/ds/pause", replica.url);
+    let pause_task = tokio::spawn(async move { pause_client.post(pause_url).send().await });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !*fh.paused.lock() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pause did not set paused=true while apply-batch was parked"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !pause_task.is_finished(),
+        "pause must wait for in-flight apply-batch work_lock before returning"
+    );
+
+    // Release the diverging apply-batch! It must latch `Diverged` BEFORE releasing `work_lock`.
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock() = true;
+        cvar.notify_all();
+    }
+
+    let pause_resp = tokio::time::timeout(Duration::from_secs(10), pause_task)
+        .await
+        .expect("pause task timed out")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pause_resp.status(), 200);
+    let pause_body: serde_json::Value =
+        serde_json::from_slice(&pause_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        pause_body["state"], "diverged",
+        "pause completing after in-flight divergence must report diverged: {pause_body}"
+    );
+    assert!(*fh.paused.lock());
+    assert!(fh.is_diverged());
+
+    // Immediate external `POST /resume` MUST be refused with 409 Conflict ("diverged")!
+    let resume_resp = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), 409);
+    let resume_body: serde_json::Value =
+        serde_json::from_slice(&resume_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(resume_body["code"], "diverged");
+
+    // Status endpoint also reports diverged (never masked as paused or catching-up).
+    let status_resp = client
+        .get(format!("{}/$/replication/ds", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), 200);
+    let status_body: serde_json::Value =
+        serde_json::from_slice(&status_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(status_body["state"], "diverged");
+
+    proxy_jh.abort();
+}

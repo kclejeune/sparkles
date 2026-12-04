@@ -896,10 +896,11 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("jobs.json", crate::jobs::FORMAT),
     // durable source holds (see `crate::holds`): format 2 adds cross-dataset `forDatasetId`
     ds(crate::holds::FILE, crate::holds::FORMAT),
-    // replication role, followers, holds and crash-safe promotion marker (spec F10)
+    // replication role, followers, holds and crash-safe promotion marker (spec F10):
+    // format 2 adds settings-bearing `pendingBatch.settingsEntries`
     ds(
         crate::replication::REPLICATION_FILE,
-        crate::replication::REPLICATION_FORMAT,
+        crate::replication::REPLICATION_FORMAT_MIXED_INTENT,
     ),
     // a view's definition, `views/NAME/view.json`: format 2 is a paused one
     ds("view.json", 2),

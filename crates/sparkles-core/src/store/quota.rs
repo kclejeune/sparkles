@@ -329,15 +329,25 @@ impl Quota {
     }
 
     /// Migrate a registered store's padding and building-exclusion tracking to a new
-    /// dataset UUID during replication promotion or lineage adoption, preserving the
-    /// aggregate padding total.
-    pub(super) fn rekey_store(&self, old: Uuid, new: Uuid) {
+    /// dataset UUID during replication promotion or lineage adoption, refreshing the
+    /// annotation and change-log tail credits from their reopened writers while preserving
+    /// valid WAL/vocabulary padding and any active compaction exclusion.
+    pub(super) fn rekey_store(
+        &self,
+        old: Uuid,
+        new: Uuid,
+        annotations_padding: u64,
+        changes_padding: u64,
+    ) {
         let mut measured = self.measured.lock();
-        if old != new
-            && let Some(usage) = measured.stores.remove(&old)
-            && let Some(prev) = measured.stores.insert(new, usage)
-        {
-            measured.padding -= prev.total();
+        if let Some(mut usage) = measured.stores.remove(&old) {
+            measured.padding -= usage.total();
+            usage.annotations = annotations_padding;
+            usage.changes = changes_padding;
+            measured.padding += usage.total();
+            if let Some(prev) = measured.stores.insert(new, usage) {
+                measured.padding -= prev.total();
+            }
         }
         measured.at = None;
     }

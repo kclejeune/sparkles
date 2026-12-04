@@ -1277,6 +1277,20 @@ async fn sleep_or_wake(wake: &Notify, dur: Duration) {
     }
 }
 
+/// Latch sticky divergence on `fh` immediately inside a `spawn_blocking` task before its
+/// `work_lock` permit drops, so a concurrent `pause` or `reseed` drain cannot observe a
+/// quiesced handle before divergence is recorded.
+fn latch_if_diverged<T>(
+    fh: &FollowerHandle,
+    res: std::result::Result<T, CoreError>,
+) -> std::result::Result<T, CoreError> {
+    if let Err(CoreError::Diverged(ref msg)) = res {
+        *fh.last_error.lock() = Some(msg.clone());
+        fh.set_state(FollowerState::Diverged(msg.clone()));
+    }
+    res
+}
+
 /// Main follower loop for one dataset.
 async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
     let mut backoff = Duration::from_secs(1);
@@ -1648,7 +1662,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         #[cfg(test)]
                         fh_b.run_blocking_hook("adopt-lineage");
                         let prev_id = ds_c.store.dataset_id();
-                        ds_c.store.adopt_lineage(nid, &lineage)?;
+                        latch_if_diverged(&fh_b, ds_c.store.adopt_lineage(nid, &lineage))?;
                         let changed = ds_c.store.dataset_id() != prev_id;
                         #[cfg(test)]
                         fh_b.run_blocking_hook("after-adopt-lineage");
@@ -1988,7 +2002,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             }
                             #[cfg(test)]
                             fh_b.run_blocking_hook("apply-batch");
-                            ds_c.store.apply_replicated_envelopes(&chunk)
+                            latch_if_diverged(&fh_b, ds_c.store.apply_replicated_envelopes(&chunk))
                         })
                         .await;
                         match res {
@@ -2049,7 +2063,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             }
                             #[cfg(test)]
                             fh_b.run_blocking_hook("apply-batch");
-                            ds_c.store.apply_replicated_envelopes(&chunk)
+                            latch_if_diverged(&fh_b, ds_c.store.apply_replicated_envelopes(&chunk))
                         })
                         .await;
                         match res {
@@ -2105,7 +2119,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         if *fh_b.stopped.lock() {
                             return Ok(());
                         }
-                        ds_c.store.validate_bulk_copy_envelope(&bulk_env)
+                        latch_if_diverged(&fh_b, ds_c.store.validate_bulk_copy_envelope(&bulk_env))
                     })
                     .await;
                     match val_res {
@@ -2156,7 +2170,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         }
                         #[cfg(test)]
                         fh_b.run_blocking_hook("apply-batch");
-                        ds_c.store.apply_replicated_envelopes(&chunk)
+                        latch_if_diverged(&fh_b, ds_c.store.apply_replicated_envelopes(&chunk))
                     })
                     .await;
                     match res {
@@ -2212,7 +2226,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                 }
                 #[cfg(test)]
                 fh_b.run_blocking_hook("apply-batch");
-                ds_c.store.apply_replicated_envelopes(&data_batch)
+                latch_if_diverged(&fh_b, ds_c.store.apply_replicated_envelopes(&data_batch))
             })
             .await;
             match res {
