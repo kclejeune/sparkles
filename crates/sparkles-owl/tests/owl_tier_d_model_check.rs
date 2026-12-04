@@ -411,6 +411,35 @@ fn expr_prop_deps(expr: &CExpr) -> u32 {
     }
 }
 
+fn is_pointwise_boolean_expr(expr: &CExpr) -> bool {
+    match expr {
+        CExpr::Top | CExpr::Bottom | CExpr::Named(_) => true,
+        CExpr::And(cs) | CExpr::Or(cs) => cs.iter().all(is_pointwise_boolean_expr),
+        CExpr::Not(e) => is_pointwise_boolean_expr(e),
+        CExpr::OneOf(_)
+        | CExpr::Some(..)
+        | CExpr::All(..)
+        | CExpr::HasValue(..)
+        | CExpr::HasSelf(_)
+        | CExpr::MinCard(..)
+        | CExpr::MaxCard(..)
+        | CExpr::ExactCard(..) => false,
+    }
+}
+
+fn is_pointwise_boolean_axiom(kind: &CAxiomKind) -> bool {
+    match kind {
+        CAxiomKind::SubClassOf(a, b) => {
+            is_pointwise_boolean_expr(a) && is_pointwise_boolean_expr(b)
+        }
+        CAxiomKind::EquivalentClasses(cs) | CAxiomKind::DisjointClasses(cs) => {
+            cs.iter().all(is_pointwise_boolean_expr)
+        }
+        CAxiomKind::DisjointUnion(_, ds) => ds.iter().all(is_pointwise_boolean_expr),
+        _ => false,
+    }
+}
+
 fn filler_uses_only_earlier_props(filler: &CExpr, prop_id: usize) -> bool {
     let earlier_mask = (1u32 << prop_id) - 1;
     (expr_prop_deps(filler) & !earlier_mask) == 0
@@ -1579,7 +1608,9 @@ impl<'a> Solver<'a> {
         }
     }
 
-    /// Returns `false` if purely boolean (zero-role, zero-individual) class axioms already
+    /// Returns `false` if structurally pointwise Boolean class axioms (containing only named
+    /// classes, `owl:Thing`, `owl:Nothing`, intersection, union, and complement — no property,
+    /// cardinality, or nominal restrictions of any kind, including built-in properties) already
     /// refute the `bit 0` witness constraint, which rules out models of EVERY domain size `n`.
     fn bit0_pure_boolean_satisfiable(&self) -> bool {
         if matches!(self.goal, Goal::AnyModel) {
@@ -1590,7 +1621,7 @@ impl<'a> Solver<'a> {
             .axioms
             .iter()
             .enumerate()
-            .filter(|(_, a)| a.deps.props == 0 && a.deps.inds == 0)
+            .filter(|(_, a)| is_pointwise_boolean_axiom(&a.kind))
             .map(|(i, _)| i)
             .collect();
         if pure_bool_axioms.is_empty() {
@@ -4473,33 +4504,46 @@ fn oracle_self_check() {
         other => panic!("expected 5-element witness model, got {other:?}"),
     }
 
-    // Pinned 5-element witness #2 (P1 regression): only 4 named individuals + an anonymous
-    // 5th element outside `{i0, i1, i2, i3}` reached via `owl:topObjectProperty`.
-    let four_inds_plus_outside = vec![
-        ax(AxiomKind::DifferentIndividuals(Multiset::from(vec![
-            ind("i0"),
-            ind("i1"),
-            ind("i2"),
-            ind("i3"),
-        ]))),
-        ax(AxiomKind::ClassAssertion(
-            ClassExpression::some(
-                ObjectProperty::top(),
-                ClassExpression::not(ClassExpression::ObjectOneOf(
-                    [ind("i0"), ind("i1"), ind("i2"), ind("i3")]
-                        .into_iter()
-                        .collect(),
-                )),
-            ),
-            ind("i0"),
-        )),
-    ];
+    // Pinned 5-element witness #2 (P1/P2 regression): 4 named individuals separated by 6 pairwise
+    // binary `DifferentIndividuals` axioms + an anonymous 5th element outside `{i0, i1, i2, i3}`
+    // reached via `owl:topObjectProperty`.
+    let four_names = [ind("i0"), ind("i1"), ind("i2"), ind("i3")];
+    let mut four_inds_plus_outside = Vec::new();
+    for i in 0..four_names.len() {
+        for j in (i + 1)..four_names.len() {
+            four_inds_plus_outside.push(ax(AxiomKind::DifferentIndividuals(Multiset::from(vec![
+                four_names[i].clone(),
+                four_names[j].clone(),
+            ]))));
+        }
+    }
+    four_inds_plus_outside.push(ax(AxiomKind::ClassAssertion(
+        ClassExpression::some(
+            ObjectProperty::top(),
+            ClassExpression::not(ClassExpression::ObjectOneOf(
+                four_names.iter().cloned().collect(),
+            )),
+        ),
+        ind("i0"),
+    )));
     let mut o5_anon = Oracle::new(&four_inds_plus_outside);
     match o5_anon.find_any_model() {
         SearchOutcome::Found(m) => assert_eq!(m.n, 5),
         other => {
             panic!("expected 5-element witness model (4 inds + outside nominal), got {other:?}")
         }
+    }
+
+    // P1 regression (r3): `A ⊑ ∃ owl:topObjectProperty.¬A` has zero named-property deps, so the
+    // pointwise singleton precheck must NOT admit it; `{0, 1}` with `A = {0}` is a valid size-2 model.
+    let top_prop_not_a = vec![Axiom::sub_class_of(
+        cls("A"),
+        ClassExpression::some(ObjectProperty::top(), ClassExpression::not(ce("A"))),
+    )];
+    let mut o_top_not_a = Oracle::new(&top_prop_not_a);
+    match o_top_not_a.find_model_with_class(&cls("A")) {
+        SearchOutcome::Found(m) => assert_eq!(m.n, 2),
+        other => panic!("expected size-2 witness for A ⊑ ∃top.¬A, got {other:?}"),
     }
 
     // Pinned 4-element witness (`A ⊑ >=3 r.B`, `Irreflexive(r)` forces at least 4 elements when A non-empty).
@@ -4509,8 +4553,15 @@ fn oracle_self_check() {
         other => panic!("expected 4-element witness model, got {other:?}"),
     }
 
-    // 8. P1.1 differential check: pruned `Solver` vs unpruned brute-force enumeration on n = 2.
+    // 8. P1.1 / r3 P1 differential check: pruned `Solver` vs unpruned brute-force enumeration on n = 2.
     let bf_cases: Vec<(&str, Vec<Axiom>)> = vec![
+        (
+            "bf_top_prop_not_self",
+            vec![Axiom::sub_class_of(
+                cls("A"),
+                ClassExpression::some(ObjectProperty::top(), ClassExpression::not(ce("A"))),
+            )],
+        ),
         (
             "bf_self_domain",
             vec![
