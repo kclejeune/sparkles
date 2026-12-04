@@ -30,6 +30,7 @@ pub mod handles;
 pub mod jobs;
 mod lookup;
 pub mod overview;
+pub mod prepared;
 pub mod querybuilder;
 pub mod reasoning;
 pub mod request;

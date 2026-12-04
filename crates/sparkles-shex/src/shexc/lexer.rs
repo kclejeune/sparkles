@@ -10,6 +10,11 @@
 //! it decodes the token. Keywords are plain [`TokenKind::Word`]s, matched by the parser
 //! without regard to case.
 
+pub use sparkles_shaclc::w3c_lex::{is_pn_chars, is_pn_chars_base, is_pn_chars_u};
+pub(crate) use sparkles_shaclc::w3c_lex::{
+    is_pn_local_esc_byte as is_local_escape, scan_uchar as uchar,
+};
+use sparkles_shaclc::w3c_lex::{scan_blank_node_label, scan_iriref, scan_pn_local, scan_pn_prefix};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -184,7 +189,7 @@ fn next(rest: &str) -> (TokenKind, usize) {
         },
         b'/' if starts("//") => (SlashSlash, 2),
         b'/' => regexp(rest).map_or((Unknown, 1), |n| (Regexp, n)),
-        b'<' => iriref(rest).map_or((Unknown, 1), |n| (IriRef, n)),
+        b'<' => scan_iriref(rest).map_or((Unknown, 1), |n| (IriRef, n)),
         b'{' => repeat_range(b).map_or((LBrace, 1), |n| (RepeatRange, n)),
         b'}' => (RBrace, 1),
         b'(' => (LParen, 1),
@@ -212,7 +217,7 @@ fn next(rest: &str) -> (TokenKind, usize) {
         },
         b'@' => at(rest),
         b'"' | b'\'' => string(rest).unwrap_or((Unknown, 1)),
-        b'_' if b.get(1) == Some(&b':') => match blank_node_label(&rest[2..]) {
+        b'_' if b.get(1) == Some(&b':') => match scan_blank_node_label(&rest[2..]) {
             0 => (Unknown, 1),
             n => (BlankNodeLabel, n + 2),
         },
@@ -222,7 +227,7 @@ fn next(rest: &str) -> (TokenKind, usize) {
             if !is_pn_chars_base(c) {
                 return (Unknown, c.len_utf8());
             }
-            let prefix = pn_prefix(rest);
+            let prefix = scan_pn_prefix(rest);
             if rest[prefix..].starts_with(':') {
                 return pname(rest, prefix);
             }
@@ -234,32 +239,6 @@ fn next(rest: &str) -> (TokenKind, usize) {
             (Word, n)
         }
     }
-}
-
-/// `<` … `>` as the grammar defines `IRIREF` (no `<>"{}|^`\` and nothing up to U+0020),
-/// with `\u`/`\U` escapes.
-fn iriref(rest: &str) -> Option<usize> {
-    let b = rest.as_bytes();
-    let mut i = 1;
-    loop {
-        match *b.get(i)? {
-            b'>' => return Some(i + 1),
-            b'<' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`' | 0..=0x20 => return None,
-            b'\\' => i += uchar(&b[i..])?,
-            _ => i += 1,
-        }
-    }
-}
-
-/// `\uXXXX` or `\UXXXXXXXX` at the start of `b`: its length.
-pub(crate) fn uchar(b: &[u8]) -> Option<usize> {
-    let n = match b.get(1)? {
-        b'u' => 4,
-        b'U' => 8,
-        _ => return None,
-    };
-    let hex = b.get(2..2 + n)?;
-    hex.iter().all(u8::is_ascii_hexdigit).then_some(n + 2)
 }
 
 /// `REGEXP`: `/` (`[^/\\\n\r]` | `\` one of `nrt\|.?*+(){}$-[]^/` | `UCHAR`)+ `/`
@@ -394,7 +373,7 @@ fn at(rest: &str) -> (TokenKind, usize) {
     let pname_len = match after.chars().next() {
         Some(':') => Some(pname(after, 0)),
         Some(c) if is_pn_chars_base(c) => {
-            let prefix = pn_prefix(after);
+            let prefix = scan_pn_prefix(after);
             after[prefix..]
                 .starts_with(':')
                 .then(|| pname(after, prefix))
@@ -467,115 +446,15 @@ fn string(rest: &str) -> Option<(TokenKind, usize)> {
     None
 }
 
-/// After `_:`: `(PN_CHARS_U | [0-9]) ((PN_CHARS | '.')* PN_CHARS)?`.
-fn blank_node_label(rest: &str) -> usize {
-    match rest.chars().next() {
-        Some(c) if is_pn_chars_u(c) || c.is_ascii_digit() => {}
-        _ => return 0,
-    }
-    dotted(rest, |c| is_pn_chars(c) || c == '.')
-}
-
-/// The longest prefix of `rest` whose characters satisfy `ok`, not ending in `.`.
-fn dotted(rest: &str, ok: impl Fn(char) -> bool) -> usize {
-    let mut end = 0;
-    for (i, c) in rest.char_indices() {
-        if i > 0 && !ok(c) {
-            break;
-        }
-        if c != '.' {
-            end = i + c.len_utf8();
-        }
-    }
-    end
-}
-
-/// `PN_PREFIX` at the start of `rest` (which starts with a `PN_CHARS_BASE`): its length.
-fn pn_prefix(rest: &str) -> usize {
-    dotted(rest, |c| is_pn_chars(c) || c == '.')
-}
-
 /// A prefixed name whose `:` is at byte `colon`: `PNAME_NS`, or `PNAME_LN` when a
 /// `PN_LOCAL` follows.
 fn pname(rest: &str, colon: usize) -> (TokenKind, usize) {
-    let local = pn_local(&rest[colon + 1..]);
+    let local = scan_pn_local(&rest[colon + 1..]);
     if local == 0 {
         (TokenKind::PnameNs, colon + 1)
     } else {
         (TokenKind::PnameLn, colon + 1 + local)
     }
-}
-
-/// `PN_LOCAL`: `(PN_CHARS_U | ':' | [0-9] | PLX) ((PN_CHARS | '.' | ':' | PLX)* (PN_CHARS
-/// | ':' | PLX))?`, where `PLX` is `%HH` or a `\` escape.
-fn pn_local(rest: &str) -> usize {
-    let b = rest.as_bytes();
-    let plx = |i: usize| -> usize {
-        match b.get(i) {
-            Some(b'%')
-                if b.get(i + 1..i + 3)
-                    .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) =>
-            {
-                3
-            }
-            Some(b'\\') if b.get(i + 1).is_some_and(|c| is_local_escape(*c)) => 2,
-            _ => 0,
-        }
-    };
-    let mut i = 0;
-    let mut end = 0;
-    while i < rest.len() {
-        let n = plx(i);
-        if n > 0 {
-            i += n;
-            end = i;
-            continue;
-        }
-        let c = rest[i..].chars().next().expect("on a char boundary");
-        let ok = if i == 0 {
-            is_pn_chars_u(c) || c == ':' || c.is_ascii_digit()
-        } else {
-            is_pn_chars(c) || c == ':' || c == '.'
-        };
-        if !ok {
-            break;
-        }
-        i += c.len_utf8();
-        if c != '.' {
-            end = i;
-        }
-    }
-    end
-}
-
-/// The characters `PN_LOCAL_ESC` may escape.
-pub(crate) fn is_local_escape(c: u8) -> bool {
-    b"_~.-!$&'()*+,;=/?#@%".contains(&c)
-}
-
-/// `PN_CHARS_BASE`
-pub fn is_pn_chars_base(c: char) -> bool {
-    matches!(c,
-        'A'..='Z' | 'a'..='z'
-        | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}'
-        | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
-        | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
-        | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
-}
-
-/// `PN_CHARS_U`: `PN_CHARS_BASE` or `_`
-pub fn is_pn_chars_u(c: char) -> bool {
-    c == '_' || is_pn_chars_base(c)
-}
-
-/// `PN_CHARS`
-pub fn is_pn_chars(c: char) -> bool {
-    is_pn_chars_u(c)
-        || c == '-'
-        || c.is_ascii_digit()
-        || c == '\u{B7}'
-        || ('\u{300}'..='\u{36F}').contains(&c)
-        || ('\u{203F}'..='\u{2040}').contains(&c)
 }
 
 #[cfg(test)]

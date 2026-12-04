@@ -3407,6 +3407,7 @@ dependencies = [
  "spargebra",
  "sparkles-core",
  "sparkles-schema",
+ "sparkles-shaclc",
  "thiserror 2.0.21",
  "tracing",
 ]

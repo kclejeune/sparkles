@@ -26,6 +26,7 @@
 pub mod lex;
 mod read;
 mod vocab;
+pub mod w3c_lex;
 mod write;
 
 use oxrdf::{Graph, Triple};
