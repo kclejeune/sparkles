@@ -132,35 +132,15 @@ pub(crate) fn parse_directive(raw: &str) -> Result<(DirectiveKind, Option<String
         None => (body, ""),
     };
 
+    let tmpl = || if arg.is_empty() { "%" } else { arg }.to_string();
     match head.to_ascii_uppercase().as_str() {
-        "SC" => {
-            let tmpl = if arg.is_empty() { "%" } else { arg };
-            Ok((DirectiveKind::SubClassOf(tmpl.to_string()), split))
-        }
-        "EC" => {
-            let tmpl = if arg.is_empty() { "%" } else { arg };
-            Ok((DirectiveKind::EquivalentClasses(tmpl.to_string()), split))
-        }
-        "DC" => {
-            let tmpl = if arg.is_empty() { "%" } else { arg };
-            Ok((DirectiveKind::DisjointClasses(tmpl.to_string()), split))
-        }
-        "SP" => {
-            let tmpl = if arg.is_empty() { "%" } else { arg };
-            Ok((DirectiveKind::SubPropertyOf(tmpl.to_string()), split))
-        }
-        "C" => {
-            let tmpl = if arg.is_empty() { "%" } else { arg };
-            Ok((DirectiveKind::ClassTemplate(tmpl.to_string()), split))
-        }
-        "I" => {
-            let tmpl = if arg.is_empty() { "%" } else { arg };
-            Ok((DirectiveKind::Individual(tmpl.to_string()), split))
-        }
-        "TI" => {
-            let tmpl = if arg.is_empty() { "%" } else { arg };
-            Ok((DirectiveKind::IndividualType(tmpl.to_string()), split))
-        }
+        "SC" => Ok((DirectiveKind::SubClassOf(tmpl()), split)),
+        "EC" => Ok((DirectiveKind::EquivalentClasses(tmpl()), split)),
+        "DC" => Ok((DirectiveKind::DisjointClasses(tmpl()), split)),
+        "SP" => Ok((DirectiveKind::SubPropertyOf(tmpl()), split)),
+        "C" => Ok((DirectiveKind::ClassTemplate(tmpl()), split)),
+        "I" => Ok((DirectiveKind::Individual(tmpl()), split)),
+        "TI" => Ok((DirectiveKind::IndividualType(tmpl()), split)),
         "A" | "AL" | "AT" | "AI" => {
             let (prop, fmt) = parse_annotation_directive(body)?;
             Ok((
@@ -261,6 +241,55 @@ enum LastColTarget {
     EquivalentClasses,
 }
 
+struct HeaderIndex<'a> {
+    counts: FxHashMap<&'a str, usize>,
+    first_idx: FxHashMap<&'a str, usize>,
+}
+
+impl<'a> HeaderIndex<'a> {
+    fn build(headers: &'a [String]) -> Self {
+        let mut counts: FxHashMap<&'a str, usize> = FxHashMap::default();
+        let mut first_idx: FxHashMap<&'a str, usize> = FxHashMap::default();
+        for (i, h) in headers.iter().enumerate() {
+            *counts.entry(h.as_str()).or_insert(0) += 1;
+            first_idx.entry(h.as_str()).or_insert(i);
+        }
+        Self { counts, first_idx }
+    }
+
+    fn resolve_explicit(
+        &self,
+        column: &str,
+        structural_diags: &mut StructuralDiags,
+    ) -> Option<usize> {
+        match self.counts.get(column).copied().unwrap_or(0) {
+            0 => {
+                let col_snip = bounded_col(column);
+                structural_diags.push(1, Some(&col_snip), "unknown-column", || {
+                    format!("template column '{col_snip}' does not match any header in the table")
+                });
+                None
+            }
+            1 => Some(self.first_idx[column]),
+            _ => {
+                let col_snip = bounded_col(column);
+                structural_diags.push(1, Some(&col_snip), "ambiguous-column", || {
+                    format!("template column '{col_snip}' matches multiple duplicate headers")
+                });
+                None
+            }
+        }
+    }
+}
+
+/// Outcome of resolving one cell value: distinguishes request-wide budget termination
+/// from per-cell validation errors (already diagnosed and reflected in `row_has_error`).
+enum CellStep<T> {
+    Ok(T),
+    Invalid,
+    Budget,
+}
+
 /// Resolve the parsed column directives and data rows for ROBOT mode.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_robot(
@@ -275,13 +304,7 @@ pub(crate) fn evaluate_robot(
     emitter: &mut Emitter,
     check_cancel: &mut dyn FnMut() -> Result<(), CancelReason>,
 ) -> Result<(), EvalError> {
-    let mut header_counts: FxHashMap<&str, usize> = FxHashMap::default();
-    let mut first_header_idx: FxHashMap<&str, usize> = FxHashMap::default();
-    for (i, h) in table.headers.iter().enumerate() {
-        *header_counts.entry(h.as_str()).or_insert(0) += 1;
-        first_header_idx.entry(h.as_str()).or_insert(i);
-    }
-
+    let headers = HeaderIndex::build(&table.headers);
     let mut structural_diags = StructuralDiags::new(limits);
     let (template_cells, data_rows): (Vec<TemplateCell>, &[TableRow]) = if header_template_row {
         let Some((first, rest)) = table.rows.split_first() else {
@@ -303,52 +326,18 @@ pub(crate) fn evaluate_robot(
             .collect();
         // Merge explicit overrides/supplements in spreadsheet column order.
         for cd in explicit_columns {
-            match header_counts.get(cd.column.as_str()).copied().unwrap_or(0) {
-                0 => {
-                    let col_snip = bounded_col(&cd.column);
-                    structural_diags.push(1, Some(&col_snip), "unknown-column", || {
-                        format!(
-                            "template column '{col_snip}' does not match any header in the table"
-                        )
-                    });
-                }
-                1 => {
-                    let idx = first_header_idx[cd.column.as_str()];
-                    if let Some(slot) = cols.get_mut(idx) {
-                        *slot = (idx, cd.directive.clone(), cd.split.clone(), 1);
-                    }
-                }
-                _ => {
-                    let col_snip = bounded_col(&cd.column);
-                    structural_diags.push(1, Some(&col_snip), "ambiguous-column", || {
-                        format!("template column '{col_snip}' matches multiple duplicate headers")
-                    });
-                }
+            if let Some(idx) = headers.resolve_explicit(&cd.column, &mut structural_diags)
+                && let Some(slot) = cols.get_mut(idx)
+            {
+                *slot = (idx, cd.directive.clone(), cd.split.clone(), 1);
             }
         }
         (cols, rest)
     } else if !explicit_columns.is_empty() {
         let mut cols = Vec::with_capacity(explicit_columns.len());
         for cd in explicit_columns {
-            match header_counts.get(cd.column.as_str()).copied().unwrap_or(0) {
-                0 => {
-                    let col_snip = bounded_col(&cd.column);
-                    structural_diags.push(1, Some(&col_snip), "unknown-column", || {
-                        format!(
-                            "template column '{col_snip}' does not match any header in the table"
-                        )
-                    });
-                }
-                1 => {
-                    let idx = first_header_idx[cd.column.as_str()];
-                    cols.push((idx, cd.directive.clone(), cd.split.clone(), 1));
-                }
-                _ => {
-                    let col_snip = bounded_col(&cd.column);
-                    structural_diags.push(1, Some(&col_snip), "ambiguous-column", || {
-                        format!("template column '{col_snip}' matches multiple duplicate headers")
-                    });
-                }
+            if let Some(idx) = headers.resolve_explicit(&cd.column, &mut structural_diags) {
+                cols.push((idx, cd.directive.clone(), cd.split.clone(), 1));
             }
         }
         (cols, &table.rows[..])
@@ -490,55 +479,51 @@ pub(crate) fn evaluate_robot(
 
             let mut label_vals: Vec<&str> = Vec::new();
             for (l_idx, split) in &label_cols {
-                let raw_label = row.cells.get(*l_idx).map(|s| s.trim()).unwrap_or("");
-                if raw_label.is_empty() {
-                    continue;
-                }
-                let (vals, truncated) = split_cell_bounded(
-                    raw_label,
+                match split_row_cell(
+                    row,
+                    *l_idx,
                     split.as_deref(),
                     limits.max_split_values_per_cell,
-                );
-                if truncated {
-                    row_pass1_ok[row_i] = false;
-                } else {
-                    label_vals.extend(vals);
+                ) {
+                    None => {}
+                    Some((_, true)) => row_pass1_ok[row_i] = false,
+                    Some((vals, false)) => label_vals.extend(vals),
                 }
             }
 
-            let mut type_tokens: Vec<&str> = Vec::new();
+            // Non-builtin TYPE class registration is deferred to Pass 1b after all labels are in.
             for (t_idx, split) in &type_cols {
-                let cell = row.cells.get(*t_idx).map(|s| s.trim()).unwrap_or("");
-                if cell.is_empty() {
-                    continue;
-                }
-                let (vals, truncated) =
-                    split_cell_bounded(cell, split.as_deref(), limits.max_split_values_per_cell);
-                if truncated {
-                    row_pass1_ok[row_i] = false;
-                    continue;
-                }
-                for tok in vals {
-                    if let Some(k) = parse_builtin_entity_kind(tok, &ctx) {
-                        record_kind(k);
-                    } else {
-                        record_kind(EntityKind::NamedIndividual);
-                        type_tokens.push(tok);
+                match split_row_cell(
+                    row,
+                    *t_idx,
+                    split.as_deref(),
+                    limits.max_split_values_per_cell,
+                ) {
+                    None => {}
+                    Some((_, true)) => row_pass1_ok[row_i] = false,
+                    Some((vals, false)) => {
+                        for tok in vals {
+                            let k = parse_builtin_entity_kind(tok, &ctx)
+                                .unwrap_or(EntityKind::NamedIndividual);
+                            record_kind(k);
+                        }
                     }
                 }
             }
 
             for (ti_idx, split) in &ti_cols {
-                let cell = row.cells.get(*ti_idx).map(|s| s.trim()).unwrap_or("");
-                if cell.is_empty() {
-                    continue;
-                }
-                let (vals, truncated) =
-                    split_cell_bounded(cell, split.as_deref(), limits.max_split_values_per_cell);
-                if truncated {
-                    row_pass1_ok[row_i] = false;
-                } else if !vals.is_empty() {
-                    record_kind(EntityKind::NamedIndividual);
+                match split_row_cell(
+                    row,
+                    *ti_idx,
+                    split.as_deref(),
+                    limits.max_split_values_per_cell,
+                ) {
+                    None => {}
+                    Some((_, true)) => row_pass1_ok[row_i] = false,
+                    Some((vals, false)) if !vals.is_empty() => {
+                        record_kind(EntityKind::NamedIndividual);
+                    }
+                    Some((_, false)) => {}
                 }
             }
 
@@ -576,8 +561,6 @@ pub(crate) fn evaluate_robot(
                 kind,
                 kind_conflict,
             }));
-            // Defer non-builtin TYPE class registration to Pass 1b after all labels are in.
-            let _ = type_tokens;
         }
 
         // Pass 1b: register simple class IRIs referenced by TYPE columns of eligible rows.
@@ -589,15 +572,14 @@ pub(crate) fn evaluate_robot(
                 continue;
             }
             for (t_idx, split) in &type_cols {
-                let cell = row.cells.get(*t_idx).map(|s| s.trim()).unwrap_or("");
-                if cell.is_empty() {
+                let Some((vals, false)) = split_row_cell(
+                    row,
+                    *t_idx,
+                    split.as_deref(),
+                    limits.max_split_values_per_cell,
+                ) else {
                     continue;
-                }
-                let (vals, truncated) =
-                    split_cell_bounded(cell, split.as_deref(), limits.max_split_values_per_cell);
-                if truncated {
-                    continue;
-                }
+                };
                 for tok in vals {
                     if parse_builtin_entity_kind(tok, &ctx).is_none()
                         && !tok.contains(char::is_whitespace)
@@ -708,31 +690,29 @@ pub(crate) fn evaluate_robot(
                     continue;
                 }
                 let col_str = col.col_name.as_str();
-                let raw_cell = row.cells.get(col.col_index).map(|s| s.trim()).unwrap_or("");
-                if raw_cell.is_empty() {
+                let Some((values, split_truncated)) = split_row_cell(
+                    row,
+                    col.col_index,
+                    col.split.as_deref(),
+                    limits.max_split_values_per_cell,
+                ) else {
                     if !matches!(col.kind, DirectiveKind::AxiomAnnotation { .. }) {
                         last_col_target = LastColTarget::None;
                     }
                     continue;
-                }
-
-                let (values, split_truncated) = split_cell_bounded(
-                    raw_cell,
-                    col.split.as_deref(),
-                    limits.max_split_values_per_cell,
-                );
+                };
                 if split_truncated {
-                    row_has_error = true;
-                    emitter.diag(RowDiagnostic {
-                        row: row.line,
-                        column: Some(col.col_name.clone()),
-                        severity: Severity::Error,
-                        code: "expansion-limit".to_string(),
-                        message: format!(
+                    record_row_error(
+                        emitter,
+                        row.line,
+                        col_str,
+                        "expansion-limit",
+                        format!(
                             "cell split in column '{col_str}' exceeds the limit of {} values",
                             limits.max_split_values_per_cell
                         ),
-                    });
+                        &mut row_has_error,
+                    );
                     if !matches!(col.kind, DirectiveKind::AxiomAnnotation { .. }) {
                         last_col_target = LastColTarget::None;
                     }
@@ -763,23 +743,18 @@ pub(crate) fn evaluate_robot(
                         return Ok(());
                     }
 
-                    let prop_iri =
-                        match resolve_iri_charged(property, &ctx, emitter, row.line, Some(col_str))
-                        {
-                            Ok(p) => p,
-                            Err(ResolveError::Budget) => return Ok(()),
-                            Err(ResolveError::Invalid(msg)) => {
-                                row_has_error = true;
-                                emitter.diag(RowDiagnostic {
-                                    row: row.line,
-                                    column: Some(col.col_name.clone()),
-                                    severity: Severity::Error,
-                                    code: "invalid-iri".to_string(),
-                                    message: msg,
-                                });
-                                continue;
-                            }
-                        };
+                    let prop_iri = match resolve_iri_cell(
+                        property,
+                        &ctx,
+                        emitter,
+                        row.line,
+                        col_str,
+                        &mut row_has_error,
+                    ) {
+                        CellStep::Ok(p) => p,
+                        CellStep::Budget => return Ok(()),
+                        CellStep::Invalid => continue,
+                    };
 
                     // Charge the per-value property IRI clones BEFORE building `built_anns`.
                     let prop_clone_bytes = prop_iri.as_str().len().saturating_mul(values.len());
@@ -789,27 +764,24 @@ pub(crate) fn evaluate_robot(
 
                     let mut built_anns: Vec<Annotation> = Vec::with_capacity(values.len());
                     for val in values {
-                        match build_annotation_value_charged(
-                            val, format, &ctx, emitter, row.line, col_str,
+                        match build_annotation_value_cell(
+                            val,
+                            format,
+                            &ctx,
+                            emitter,
+                            row.line,
+                            col_str,
+                            &mut row_has_error,
                         ) {
-                            Ok(ann_val) => {
+                            CellStep::Ok(ann_val) => {
                                 built_anns.push(Annotation {
                                     property: AnnotationProperty(prop_iri.clone()),
                                     value: ann_val,
                                     annotations: Default::default(),
                                 });
                             }
-                            Err(ResolveError::Budget) => return Ok(()),
-                            Err(ResolveError::Invalid(msg)) => {
-                                row_has_error = true;
-                                emitter.diag(RowDiagnostic {
-                                    row: row.line,
-                                    column: Some(col.col_name.clone()),
-                                    severity: Severity::Error,
-                                    code: "invalid-annotation-value".to_string(),
-                                    message: msg,
-                                });
-                            }
+                            CellStep::Budget => return Ok(()),
+                            CellStep::Invalid => {}
                         }
                     }
 
@@ -823,48 +795,34 @@ pub(crate) fn evaluate_robot(
                         return Ok(());
                     }
 
-                    match &last_col_target {
-                        LastColTarget::None => {}
-                        LastColTarget::EquivalentClasses => {
-                            if ec_annotations.len().saturating_add(built_anns.len())
-                                > limits.max_annotations_per_axiom
-                            {
-                                row_has_error = true;
-                                emitter.diag(RowDiagnostic {
-                                    row: row.line,
-                                    column: Some(col.col_name.clone()),
-                                    severity: Severity::Error,
-                                    code: "annotation-limit".to_string(),
-                                    message: format!(
-                                        "axiom annotations on this row exceed the limit of {} per axiom",
-                                        limits.max_annotations_per_axiom
-                                    ),
-                                });
-                            } else {
-                                ec_annotations.extend(built_anns);
-                            }
-                        }
-                        LastColTarget::Axioms(range) => {
-                            let max_existing = row_axioms[range.clone()]
-                                .iter()
-                                .map(|(ax, _)| ax.annotations.len())
-                                .max()
-                                .unwrap_or(0);
-                            if max_existing.saturating_add(built_anns.len())
-                                > limits.max_annotations_per_axiom
-                            {
-                                row_has_error = true;
-                                emitter.diag(RowDiagnostic {
-                                    row: row.line,
-                                    column: Some(col.col_name.clone()),
-                                    severity: Severity::Error,
-                                    code: "annotation-limit".to_string(),
-                                    message: format!(
-                                        "axiom annotations on this row exceed the limit of {} per axiom",
-                                        limits.max_annotations_per_axiom
-                                    ),
-                                });
-                            } else {
+                    let existing_max = match &last_col_target {
+                        LastColTarget::None => 0,
+                        LastColTarget::EquivalentClasses => ec_annotations.len(),
+                        LastColTarget::Axioms(range) => row_axioms[range.clone()]
+                            .iter()
+                            .map(|(ax, _)| ax.annotations.len())
+                            .max()
+                            .unwrap_or(0),
+                    };
+                    if existing_max.saturating_add(built_anns.len())
+                        > limits.max_annotations_per_axiom
+                    {
+                        record_row_error(
+                            emitter,
+                            row.line,
+                            col_str,
+                            "annotation-limit",
+                            format!(
+                                "axiom annotations on this row exceed the limit of {} per axiom",
+                                limits.max_annotations_per_axiom
+                            ),
+                            &mut row_has_error,
+                        );
+                    } else {
+                        match &last_col_target {
+                            LastColTarget::None => {}
+                            LastColTarget::EquivalentClasses => ec_annotations.extend(built_anns),
+                            LastColTarget::Axioms(range) => {
                                 for (ax, _) in &mut row_axioms[range.clone()] {
                                     for ann in &built_anns {
                                         ax.annotations.insert(ann.clone());
@@ -876,10 +834,7 @@ pub(crate) fn evaluate_robot(
                     continue;
                 }
 
-                if matches!(col.kind, DirectiveKind::EquivalentClasses(_)) {
-                    let DirectiveKind::EquivalentClasses(tmpl) = &col.kind else {
-                        unreachable!()
-                    };
+                if let DirectiveKind::EquivalentClasses(tmpl) = &col.kind {
                     let before_ec = ec_exprs.len();
                     for (val_i, val) in values.into_iter().enumerate() {
                         if val_i.is_multiple_of(64) {
@@ -888,44 +843,24 @@ pub(crate) fn evaluate_robot(
                         if !emitter.charge_attempt(1, row.line, Some(col_str)) {
                             return Ok(());
                         }
-                        let Some(expanded) = expand_percent_bounded(
+                        match expand_class_expr_cell(
                             tmpl,
                             val,
                             limits.max_expanded_bytes_per_template,
+                            &ctx,
                             emitter,
                             row.line,
                             col_str,
                             &mut row_has_error,
-                        ) else {
-                            if emitter.budget_exceeded {
-                                return Ok(());
-                            }
-                            continue;
-                        };
-                        match parse_class_expr_fallback_charged(
-                            &expanded,
-                            &ctx,
-                            emitter,
-                            row.line,
-                            Some(col_str),
                         ) {
-                            Ok(other) => {
+                            CellStep::Ok(other) => {
                                 ec_exprs.push(other);
                                 if ec_col_name.is_none() {
                                     ec_col_name = Some(col_str);
                                 }
                             }
-                            Err(ResolveError::Budget) => return Ok(()),
-                            Err(ResolveError::Invalid(msg)) => {
-                                row_has_error = true;
-                                emitter.diag(RowDiagnostic {
-                                    row: row.line,
-                                    column: Some(col.col_name.clone()),
-                                    severity: Severity::Error,
-                                    code: "invalid-expression".to_string(),
-                                    message: msg,
-                                });
-                            }
+                            CellStep::Budget => return Ok(()),
+                            CellStep::Invalid => {}
                         }
                     }
                     last_col_target = if ec_exprs.len() > before_ec {
@@ -972,14 +907,14 @@ pub(crate) fn evaluate_robot(
                                 Some(l) => match Literal::lang(val, l) {
                                     Ok(lit) => lit,
                                     Err(e) => {
-                                        row_has_error = true;
-                                        emitter.diag(RowDiagnostic {
-                                            row: row.line,
-                                            column: Some(col.col_name.clone()),
-                                            severity: Severity::Error,
-                                            code: "invalid-language-tag".to_string(),
-                                            message: e.0,
-                                        });
+                                        record_row_error(
+                                            emitter,
+                                            row.line,
+                                            col_str,
+                                            "invalid-language-tag",
+                                            e.0,
+                                            &mut row_has_error,
+                                        );
                                         continue;
                                     }
                                 },
@@ -995,149 +930,85 @@ pub(crate) fn evaluate_robot(
                             ));
                         }
                         DirectiveKind::Type => {
-                            if parse_builtin_entity_kind(val, &ctx).is_some() {
-                                // Already handled in declaration.
-                            } else {
-                                match parse_class_expr_fallback_charged(
+                            if parse_builtin_entity_kind(val, &ctx).is_none() {
+                                match parse_class_expr_cell(
                                     val,
                                     &ctx,
                                     emitter,
                                     row.line,
-                                    Some(col_str),
+                                    col_str,
+                                    "invalid-type",
+                                    &mut row_has_error,
                                 ) {
-                                    Ok(ce) => {
-                                        if !emitter.charge_expanded_bytes(
+                                    CellStep::Ok(ce) => {
+                                        let ax = named_class_assertion(ce, &subject_iri);
+                                        if !push_subject_axiom(
+                                            &mut row_axioms,
                                             subj_len,
+                                            emitter,
                                             row.line,
-                                            Some(col_str),
+                                            col_str,
+                                            ax,
                                         ) {
                                             return Ok(());
                                         }
-                                        row_axioms.push((
-                                            Axiom::class_assertion(
-                                                ce,
-                                                Individual::Named(NamedIndividual(
-                                                    subject_iri.clone(),
-                                                )),
-                                            ),
-                                            Some(col_str),
-                                        ));
                                     }
-                                    Err(ResolveError::Budget) => return Ok(()),
-                                    Err(ResolveError::Invalid(msg)) => {
-                                        row_has_error = true;
-                                        emitter.diag(RowDiagnostic {
-                                            row: row.line,
-                                            column: Some(col.col_name.clone()),
-                                            severity: Severity::Error,
-                                            code: "invalid-type".to_string(),
-                                            message: msg,
-                                        });
-                                    }
+                                    CellStep::Budget => return Ok(()),
+                                    CellStep::Invalid => {}
                                 }
                             }
                         }
-                        DirectiveKind::SubClassOf(tmpl) => {
-                            let Some(expanded) = expand_percent_bounded(
+                        DirectiveKind::SubClassOf(tmpl)
+                        | DirectiveKind::DisjointClasses(tmpl)
+                        | DirectiveKind::ClassTemplate(tmpl)
+                        | DirectiveKind::IndividualType(tmpl) => {
+                            let ce = match expand_class_expr_cell(
                                 tmpl,
                                 val,
                                 limits.max_expanded_bytes_per_template,
+                                &ctx,
                                 emitter,
                                 row.line,
                                 col_str,
                                 &mut row_has_error,
-                            ) else {
-                                if emitter.budget_exceeded {
-                                    return Ok(());
-                                }
-                                continue;
-                            };
-                            match parse_class_expr_fallback_charged(
-                                &expanded,
-                                &ctx,
-                                emitter,
-                                row.line,
-                                Some(col_str),
                             ) {
-                                Ok(sup) => {
-                                    if !emitter.charge_expanded_bytes(
-                                        subj_len,
-                                        row.line,
-                                        Some(col_str),
-                                    ) {
-                                        return Ok(());
+                                CellStep::Ok(ce) => ce,
+                                CellStep::Budget => return Ok(()),
+                                CellStep::Invalid => continue,
+                            };
+                            let ax = match &col.kind {
+                                DirectiveKind::SubClassOf(_) => {
+                                    Axiom::sub_class_of(Class(subject_iri.clone()), ce)
+                                }
+                                DirectiveKind::DisjointClasses(_) => Axiom::disjoint_classes([
+                                    ClassExpression::Class(Class(subject_iri.clone())),
+                                    ce,
+                                ]),
+                                DirectiveKind::ClassTemplate(_) => {
+                                    if entity_kind == EntityKind::NamedIndividual {
+                                        named_class_assertion(ce, &subject_iri)
+                                    } else {
+                                        Axiom::sub_class_of(Class(subject_iri.clone()), ce)
                                     }
-                                    row_axioms.push((
-                                        Axiom::sub_class_of(Class(subject_iri.clone()), sup),
-                                        Some(col_str),
-                                    ));
                                 }
-                                Err(ResolveError::Budget) => return Ok(()),
-                                Err(ResolveError::Invalid(msg)) => {
-                                    row_has_error = true;
-                                    emitter.diag(RowDiagnostic {
-                                        row: row.line,
-                                        column: Some(col.col_name.clone()),
-                                        severity: Severity::Error,
-                                        code: "invalid-expression".to_string(),
-                                        message: msg,
-                                    });
+                                DirectiveKind::IndividualType(_) => {
+                                    named_class_assertion(ce, &subject_iri)
                                 }
-                            }
-                        }
-                        DirectiveKind::DisjointClasses(tmpl) => {
-                            let Some(expanded) = expand_percent_bounded(
-                                tmpl,
-                                val,
-                                limits.max_expanded_bytes_per_template,
+                                _ => unreachable!(),
+                            };
+                            if !push_subject_axiom(
+                                &mut row_axioms,
+                                subj_len,
                                 emitter,
                                 row.line,
                                 col_str,
-                                &mut row_has_error,
-                            ) else {
-                                if emitter.budget_exceeded {
-                                    return Ok(());
-                                }
-                                continue;
-                            };
-                            match parse_class_expr_fallback_charged(
-                                &expanded,
-                                &ctx,
-                                emitter,
-                                row.line,
-                                Some(col_str),
+                                ax,
                             ) {
-                                Ok(other) => {
-                                    if !emitter.charge_expanded_bytes(
-                                        subj_len,
-                                        row.line,
-                                        Some(col_str),
-                                    ) {
-                                        return Ok(());
-                                    }
-                                    row_axioms.push((
-                                        Axiom::disjoint_classes([
-                                            ClassExpression::Class(Class(subject_iri.clone())),
-                                            other,
-                                        ]),
-                                        Some(col_str),
-                                    ));
-                                }
-                                Err(ResolveError::Budget) => return Ok(()),
-                                Err(ResolveError::Invalid(msg)) => {
-                                    row_has_error = true;
-                                    emitter.diag(RowDiagnostic {
-                                        row: row.line,
-                                        column: Some(col.col_name.clone()),
-                                        severity: Severity::Error,
-                                        code: "invalid-expression".to_string(),
-                                        message: msg,
-                                    });
-                                }
+                                return Ok(());
                             }
                         }
                         DirectiveKind::SubPropertyOf(tmpl) => {
-                            let Some(expanded) = expand_percent_bounded(
+                            let expanded = match expand_percent_bounded(
                                 tmpl,
                                 val,
                                 limits.max_expanded_bytes_per_template,
@@ -1145,399 +1016,208 @@ pub(crate) fn evaluate_robot(
                                 row.line,
                                 col_str,
                                 &mut row_has_error,
-                            ) else {
-                                if emitter.budget_exceeded {
-                                    return Ok(());
-                                }
-                                continue;
+                            ) {
+                                CellStep::Ok(s) => s,
+                                CellStep::Budget => return Ok(()),
+                                CellStep::Invalid => continue,
                             };
-                            match resolve_iri_charged(
+                            let sup_iri = match resolve_iri_cell(
                                 &expanded,
                                 &ctx,
-                                emitter,
-                                row.line,
-                                Some(col_str),
-                            ) {
-                                Ok(sup_iri) => {
-                                    if !emitter.charge_expanded_bytes(
-                                        subj_len,
-                                        row.line,
-                                        Some(col_str),
-                                    ) {
-                                        return Ok(());
-                                    }
-                                    let ax = match entity_kind {
-                                        EntityKind::DataProperty => {
-                                            Axiom::new(AxiomKind::SubDataPropertyOf(
-                                                DataProperty(subject_iri.clone()),
-                                                DataProperty(sup_iri),
-                                            ))
-                                        }
-                                        EntityKind::AnnotationProperty => {
-                                            Axiom::new(AxiomKind::SubAnnotationPropertyOf(
-                                                AnnotationProperty(subject_iri.clone()),
-                                                AnnotationProperty(sup_iri),
-                                            ))
-                                        }
-                                        _ => Axiom::new(AxiomKind::SubObjectPropertyOf(
-                                            SubObjectPropertyExpression::Expression(
-                                                ObjectPropertyExpression::Property(ObjectProperty(
-                                                    subject_iri.clone(),
-                                                )),
-                                            ),
-                                            ObjectPropertyExpression::Property(ObjectProperty(
-                                                sup_iri,
-                                            )),
-                                        )),
-                                    };
-                                    row_axioms.push((ax, Some(col_str)));
-                                }
-                                Err(ResolveError::Budget) => return Ok(()),
-                                Err(ResolveError::Invalid(msg)) => {
-                                    row_has_error = true;
-                                    emitter.diag(RowDiagnostic {
-                                        row: row.line,
-                                        column: Some(col.col_name.clone()),
-                                        severity: Severity::Error,
-                                        code: "invalid-iri".to_string(),
-                                        message: msg,
-                                    });
-                                }
-                            }
-                        }
-                        DirectiveKind::ClassTemplate(tmpl) => {
-                            let Some(expanded) = expand_percent_bounded(
-                                tmpl,
-                                val,
-                                limits.max_expanded_bytes_per_template,
                                 emitter,
                                 row.line,
                                 col_str,
                                 &mut row_has_error,
-                            ) else {
-                                if emitter.budget_exceeded {
-                                    return Ok(());
-                                }
-                                continue;
-                            };
-                            match parse_class_expr_fallback_charged(
-                                &expanded,
-                                &ctx,
-                                emitter,
-                                row.line,
-                                Some(col_str),
                             ) {
-                                Ok(ce) => {
-                                    if !emitter.charge_expanded_bytes(
-                                        subj_len,
-                                        row.line,
-                                        Some(col_str),
-                                    ) {
-                                        return Ok(());
-                                    }
-                                    if entity_kind == EntityKind::NamedIndividual {
-                                        row_axioms.push((
-                                            Axiom::class_assertion(
-                                                ce,
-                                                Individual::Named(NamedIndividual(
-                                                    subject_iri.clone(),
-                                                )),
-                                            ),
-                                            Some(col_str),
-                                        ));
-                                    } else {
-                                        row_axioms.push((
-                                            Axiom::sub_class_of(Class(subject_iri.clone()), ce),
-                                            Some(col_str),
-                                        ));
-                                    }
-                                }
-                                Err(ResolveError::Budget) => return Ok(()),
-                                Err(ResolveError::Invalid(msg)) => {
-                                    row_has_error = true;
-                                    emitter.diag(RowDiagnostic {
-                                        row: row.line,
-                                        column: Some(col.col_name.clone()),
-                                        severity: Severity::Error,
-                                        code: "invalid-expression".to_string(),
-                                        message: msg,
-                                    });
-                                }
-                            }
-                        }
-                        DirectiveKind::IndividualType(tmpl) => {
-                            let Some(expanded) = expand_percent_bounded(
-                                tmpl,
-                                val,
-                                limits.max_expanded_bytes_per_template,
+                                CellStep::Ok(iri) => iri,
+                                CellStep::Budget => return Ok(()),
+                                CellStep::Invalid => continue,
+                            };
+                            let ax = sub_property_axiom(entity_kind, &subject_iri, sup_iri);
+                            if !push_subject_axiom(
+                                &mut row_axioms,
+                                subj_len,
                                 emitter,
                                 row.line,
                                 col_str,
-                                &mut row_has_error,
-                            ) else {
-                                if emitter.budget_exceeded {
-                                    return Ok(());
-                                }
-                                continue;
-                            };
-                            match parse_class_expr_fallback_charged(
-                                &expanded,
-                                &ctx,
-                                emitter,
-                                row.line,
-                                Some(col_str),
+                                ax,
                             ) {
-                                Ok(ce) => {
-                                    if !emitter.charge_expanded_bytes(
-                                        subj_len,
-                                        row.line,
-                                        Some(col_str),
-                                    ) {
-                                        return Ok(());
-                                    }
-                                    row_axioms.push((
-                                        Axiom::class_assertion(
-                                            ce,
-                                            Individual::Named(NamedIndividual(subject_iri.clone())),
-                                        ),
-                                        Some(col_str),
-                                    ));
-                                }
-                                Err(ResolveError::Budget) => return Ok(()),
-                                Err(ResolveError::Invalid(msg)) => {
-                                    row_has_error = true;
-                                    emitter.diag(RowDiagnostic {
-                                        row: row.line,
-                                        column: Some(col.col_name.clone()),
-                                        severity: Severity::Error,
-                                        code: "invalid-expression".to_string(),
-                                        message: msg,
-                                    });
-                                }
+                                return Ok(());
                             }
                         }
                         DirectiveKind::Individual(tmpl) => {
                             if tmpl == "%" {
                                 // `I %`: cell names an individual of the row's class.
-                                match resolve_iri_charged(
+                                let ind_iri = match resolve_iri_cell(
                                     val,
                                     &ctx,
                                     emitter,
                                     row.line,
+                                    col_str,
+                                    &mut row_has_error,
+                                ) {
+                                    CellStep::Ok(iri) => iri,
+                                    CellStep::Budget => return Ok(()),
+                                    CellStep::Invalid => continue,
+                                };
+                                let clone_bytes =
+                                    ind_iri.as_str().len().saturating_mul(2).saturating_add(
+                                        if entity_kind == EntityKind::Class {
+                                            subj_len
+                                        } else {
+                                            0
+                                        },
+                                    );
+                                if !emitter.charge_expanded_bytes(
+                                    clone_bytes,
+                                    row.line,
                                     Some(col_str),
                                 ) {
-                                    Ok(ind_iri) => {
-                                        let clone_bytes = ind_iri
-                                            .as_str()
-                                            .len()
-                                            .saturating_mul(2)
-                                            .saturating_add(if entity_kind == EntityKind::Class {
-                                                subj_len
-                                            } else {
-                                                0
-                                            });
-                                        if !emitter.charge_expanded_bytes(
-                                            clone_bytes,
-                                            row.line,
-                                            Some(col_str),
-                                        ) {
-                                            return Ok(());
-                                        }
-                                        let ind = NamedIndividual(ind_iri);
-                                        row_declarations.push(Entity::NamedIndividual(ind.clone()));
-                                        row_axioms.push((
-                                            Axiom::declaration(Entity::NamedIndividual(
-                                                ind.clone(),
-                                            )),
-                                            Some(col_str),
-                                        ));
-                                        if entity_kind == EntityKind::Class {
-                                            row_axioms.push((
-                                                Axiom::class_assertion(
-                                                    Class(subject_iri.clone()),
-                                                    Individual::Named(ind),
-                                                ),
-                                                Some(col_str),
-                                            ));
-                                        }
-                                    }
-                                    Err(ResolveError::Budget) => return Ok(()),
-                                    Err(ResolveError::Invalid(msg)) => {
-                                        row_has_error = true;
-                                        emitter.diag(RowDiagnostic {
-                                            row: row.line,
-                                            column: Some(col.col_name.clone()),
-                                            severity: Severity::Error,
-                                            code: "invalid-iri".to_string(),
-                                            message: msg,
-                                        });
-                                    }
+                                    return Ok(());
+                                }
+                                let ind = NamedIndividual(ind_iri);
+                                row_declarations.push(Entity::NamedIndividual(ind.clone()));
+                                row_axioms.push((
+                                    Axiom::declaration(Entity::NamedIndividual(ind.clone())),
+                                    Some(col_str),
+                                ));
+                                if entity_kind == EntityKind::Class {
+                                    row_axioms.push((
+                                        Axiom::class_assertion(
+                                            Class(subject_iri.clone()),
+                                            Individual::Named(ind),
+                                        ),
+                                        Some(col_str),
+                                    ));
                                 }
                             } else {
                                 // `I <prop>`: property assertion on the row's individual.
-                                match resolve_iri_charged(
+                                let prop_iri = match resolve_iri_cell(
                                     tmpl,
                                     &ctx,
                                     emitter,
                                     row.line,
-                                    Some(col_str),
+                                    col_str,
+                                    &mut row_has_error,
                                 ) {
-                                    Ok(prop_iri) => {
-                                        let is_data_prop = ctx
-                                            .vocab
-                                            .kinds(prop_iri.as_str())
-                                            .contains(&EntityKind::DataProperty);
-                                        if is_data_prop {
-                                            if !emitter.charge_expanded_bytes(
-                                                val.len().saturating_add(subj_len),
-                                                row.line,
-                                                Some(col_str),
-                                            ) {
-                                                return Ok(());
-                                            }
-                                            let lit = match parse_cell_literal_charged(
-                                                val,
-                                                &ctx,
-                                                emitter,
-                                                row.line,
-                                                Some(col_str),
-                                            ) {
-                                                Ok(l) => l,
-                                                Err(ResolveError::Budget) => return Ok(()),
-                                                Err(ResolveError::Invalid(msg)) => {
-                                                    row_has_error = true;
-                                                    emitter.diag(RowDiagnostic {
-                                                        row: row.line,
-                                                        column: Some(col.col_name.clone()),
-                                                        severity: Severity::Error,
-                                                        code: "expansion-bytes-limit".to_string(),
-                                                        message: msg,
-                                                    });
-                                                    continue;
-                                                }
-                                            };
-                                            row_axioms.push((
-                                                Axiom::new(AxiomKind::DataPropertyAssertion(
-                                                    DataProperty(prop_iri),
-                                                    Individual::Named(NamedIndividual(
-                                                        subject_iri.clone(),
-                                                    )),
-                                                    lit,
-                                                )),
-                                                Some(col_str),
-                                            ));
-                                        } else {
-                                            match resolve_iri_charged(
-                                                val,
-                                                &ctx,
-                                                emitter,
-                                                row.line,
-                                                Some(col_str),
-                                            ) {
-                                                Ok(obj_iri) => {
-                                                    if !emitter.charge_expanded_bytes(
-                                                        subj_len,
-                                                        row.line,
-                                                        Some(col_str),
-                                                    ) {
-                                                        return Ok(());
-                                                    }
-                                                    row_axioms.push((
-                                                        Axiom::new(
-                                                            AxiomKind::ObjectPropertyAssertion(
-                                                                ObjectPropertyExpression::Property(
-                                                                    ObjectProperty(prop_iri),
-                                                                ),
-                                                                Individual::Named(NamedIndividual(
-                                                                    subject_iri.clone(),
-                                                                )),
-                                                                Individual::Named(NamedIndividual(
-                                                                    obj_iri,
-                                                                )),
-                                                            ),
-                                                        ),
-                                                        Some(col_str),
-                                                    ));
-                                                }
-                                                Err(ResolveError::Budget) => return Ok(()),
-                                                Err(ResolveError::Invalid(msg)) => {
-                                                    row_has_error = true;
-                                                    emitter.diag(RowDiagnostic {
-                                                        row: row.line,
-                                                        column: Some(col.col_name.clone()),
-                                                        severity: Severity::Error,
-                                                        code: "invalid-iri".to_string(),
-                                                        message: msg,
-                                                    });
-                                                }
-                                            }
-                                        }
+                                    CellStep::Ok(iri) => iri,
+                                    CellStep::Budget => return Ok(()),
+                                    CellStep::Invalid => continue,
+                                };
+                                let is_data_prop = ctx
+                                    .vocab
+                                    .kinds(prop_iri.as_str())
+                                    .contains(&EntityKind::DataProperty);
+                                if is_data_prop {
+                                    if !emitter.charge_expanded_bytes(
+                                        val.len().saturating_add(subj_len),
+                                        row.line,
+                                        Some(col_str),
+                                    ) {
+                                        return Ok(());
                                     }
-                                    Err(ResolveError::Budget) => return Ok(()),
-                                    Err(ResolveError::Invalid(msg)) => {
-                                        row_has_error = true;
-                                        emitter.diag(RowDiagnostic {
-                                            row: row.line,
-                                            column: Some(col.col_name.clone()),
-                                            severity: Severity::Error,
-                                            code: "invalid-iri".to_string(),
-                                            message: msg,
-                                        });
+                                    let lit = match parse_cell_literal_charged(
+                                        val,
+                                        &ctx,
+                                        emitter,
+                                        row.line,
+                                        Some(col_str),
+                                    ) {
+                                        Ok(l) => l,
+                                        Err(ResolveError::Budget) => return Ok(()),
+                                        Err(ResolveError::Invalid(msg)) => {
+                                            record_row_error(
+                                                emitter,
+                                                row.line,
+                                                col_str,
+                                                "expansion-bytes-limit",
+                                                msg,
+                                                &mut row_has_error,
+                                            );
+                                            continue;
+                                        }
+                                    };
+                                    row_axioms.push((
+                                        Axiom::new(AxiomKind::DataPropertyAssertion(
+                                            DataProperty(prop_iri),
+                                            Individual::Named(NamedIndividual(subject_iri.clone())),
+                                            lit,
+                                        )),
+                                        Some(col_str),
+                                    ));
+                                } else {
+                                    let obj_iri = match resolve_iri_cell(
+                                        val,
+                                        &ctx,
+                                        emitter,
+                                        row.line,
+                                        col_str,
+                                        &mut row_has_error,
+                                    ) {
+                                        CellStep::Ok(iri) => iri,
+                                        CellStep::Budget => return Ok(()),
+                                        CellStep::Invalid => continue,
+                                    };
+                                    let ax = Axiom::new(AxiomKind::ObjectPropertyAssertion(
+                                        ObjectPropertyExpression::Property(ObjectProperty(
+                                            prop_iri,
+                                        )),
+                                        Individual::Named(NamedIndividual(subject_iri.clone())),
+                                        Individual::Named(NamedIndividual(obj_iri)),
+                                    ));
+                                    if !push_subject_axiom(
+                                        &mut row_axioms,
+                                        subj_len,
+                                        emitter,
+                                        row.line,
+                                        col_str,
+                                        ax,
+                                    ) {
+                                        return Ok(());
                                     }
                                 }
                             }
                         }
                         DirectiveKind::Annotation { property, format } => {
-                            match resolve_iri_charged(
+                            let prop_iri = match resolve_iri_cell(
                                 property,
                                 &ctx,
                                 emitter,
                                 row.line,
-                                Some(col_str),
+                                col_str,
+                                &mut row_has_error,
                             ) {
-                                Ok(prop_iri) => match build_annotation_value_charged(
-                                    val, format, &ctx, emitter, row.line, col_str,
-                                ) {
-                                    Ok(ann_val) => {
-                                        if !emitter.charge_expanded_bytes(
-                                            subj_len,
-                                            row.line,
-                                            Some(col_str),
-                                        ) {
-                                            return Ok(());
-                                        }
-                                        row_axioms.push((
-                                            Axiom::new(AxiomKind::AnnotationAssertion(
-                                                AnnotationProperty(prop_iri),
-                                                AnnotationSubject::Iri(subject_iri.clone()),
-                                                ann_val,
-                                            )),
-                                            Some(col_str),
-                                        ));
-                                    }
-                                    Err(ResolveError::Budget) => return Ok(()),
-                                    Err(ResolveError::Invalid(msg)) => {
-                                        row_has_error = true;
-                                        emitter.diag(RowDiagnostic {
-                                            row: row.line,
-                                            column: Some(col.col_name.clone()),
-                                            severity: Severity::Error,
-                                            code: "invalid-annotation-value".to_string(),
-                                            message: msg,
-                                        });
-                                    }
-                                },
-                                Err(ResolveError::Budget) => return Ok(()),
-                                Err(ResolveError::Invalid(msg)) => {
-                                    row_has_error = true;
-                                    emitter.diag(RowDiagnostic {
-                                        row: row.line,
-                                        column: Some(col.col_name.clone()),
-                                        severity: Severity::Error,
-                                        code: "invalid-iri".to_string(),
-                                        message: msg,
-                                    });
-                                }
+                                CellStep::Ok(iri) => iri,
+                                CellStep::Budget => return Ok(()),
+                                CellStep::Invalid => continue,
+                            };
+                            let ann_val = match build_annotation_value_cell(
+                                val,
+                                format,
+                                &ctx,
+                                emitter,
+                                row.line,
+                                col_str,
+                                &mut row_has_error,
+                            ) {
+                                CellStep::Ok(v) => v,
+                                CellStep::Budget => return Ok(()),
+                                CellStep::Invalid => continue,
+                            };
+                            let ax = Axiom::new(AxiomKind::AnnotationAssertion(
+                                AnnotationProperty(prop_iri),
+                                AnnotationSubject::Iri(subject_iri.clone()),
+                                ann_val,
+                            ));
+                            if !push_subject_axiom(
+                                &mut row_axioms,
+                                subj_len,
+                                emitter,
+                                row.line,
+                                col_str,
+                                ax,
+                            ) {
+                                return Ok(());
                             }
                         }
                         DirectiveKind::Ignore
@@ -1606,6 +1286,160 @@ pub(crate) fn evaluate_robot(
     Ok(())
 }
 
+fn record_row_error(
+    emitter: &mut Emitter,
+    row: usize,
+    col_name: &str,
+    code: &str,
+    message: String,
+    row_has_error: &mut bool,
+) {
+    *row_has_error = true;
+    emitter.diag(RowDiagnostic {
+        row,
+        column: Some(bounded_col(col_name)),
+        severity: Severity::Error,
+        code: code.to_string(),
+        message,
+    });
+}
+
+fn resolve_iri_cell(
+    raw: &str,
+    ctx: &Context,
+    emitter: &mut Emitter,
+    row: usize,
+    col_name: &str,
+    row_has_error: &mut bool,
+) -> CellStep<Iri> {
+    match resolve_iri_charged(raw, ctx, emitter, row, Some(col_name)) {
+        Ok(iri) => CellStep::Ok(iri),
+        Err(ResolveError::Budget) => CellStep::Budget,
+        Err(ResolveError::Invalid(msg)) => {
+            record_row_error(emitter, row, col_name, "invalid-iri", msg, row_has_error);
+            CellStep::Invalid
+        }
+    }
+}
+
+fn parse_class_expr_cell(
+    expr: &str,
+    ctx: &Context,
+    emitter: &mut Emitter,
+    row: usize,
+    col_name: &str,
+    invalid_code: &str,
+    row_has_error: &mut bool,
+) -> CellStep<ClassExpression> {
+    match parse_class_expr_fallback_charged(expr, ctx, emitter, row, Some(col_name)) {
+        Ok(ce) => CellStep::Ok(ce),
+        Err(ResolveError::Budget) => CellStep::Budget,
+        Err(ResolveError::Invalid(msg)) => {
+            record_row_error(emitter, row, col_name, invalid_code, msg, row_has_error);
+            CellStep::Invalid
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_class_expr_cell(
+    tmpl: &str,
+    val: &str,
+    max_per_template: usize,
+    ctx: &Context,
+    emitter: &mut Emitter,
+    row: usize,
+    col_name: &str,
+    row_has_error: &mut bool,
+) -> CellStep<ClassExpression> {
+    let expanded = match expand_percent_bounded(
+        tmpl,
+        val,
+        max_per_template,
+        emitter,
+        row,
+        col_name,
+        row_has_error,
+    ) {
+        CellStep::Ok(s) => s,
+        CellStep::Invalid => return CellStep::Invalid,
+        CellStep::Budget => return CellStep::Budget,
+    };
+    parse_class_expr_cell(
+        &expanded,
+        ctx,
+        emitter,
+        row,
+        col_name,
+        "invalid-expression",
+        row_has_error,
+    )
+}
+
+fn build_annotation_value_cell(
+    val: &str,
+    format: &AnnotationFormat,
+    ctx: &Context,
+    emitter: &mut Emitter,
+    row: usize,
+    col_name: &str,
+    row_has_error: &mut bool,
+) -> CellStep<AnnotationValue> {
+    match build_annotation_value_charged(val, format, ctx, emitter, row, col_name) {
+        Ok(v) => CellStep::Ok(v),
+        Err(ResolveError::Budget) => CellStep::Budget,
+        Err(ResolveError::Invalid(msg)) => {
+            record_row_error(
+                emitter,
+                row,
+                col_name,
+                "invalid-annotation-value",
+                msg,
+                row_has_error,
+            );
+            CellStep::Invalid
+        }
+    }
+}
+
+fn named_class_assertion(ce: ClassExpression, subject_iri: &Iri) -> Axiom {
+    Axiom::class_assertion(ce, Individual::Named(NamedIndividual(subject_iri.clone())))
+}
+
+fn sub_property_axiom(entity_kind: EntityKind, subject_iri: &Iri, sup_iri: Iri) -> Axiom {
+    match entity_kind {
+        EntityKind::DataProperty => Axiom::new(AxiomKind::SubDataPropertyOf(
+            DataProperty(subject_iri.clone()),
+            DataProperty(sup_iri),
+        )),
+        EntityKind::AnnotationProperty => Axiom::new(AxiomKind::SubAnnotationPropertyOf(
+            AnnotationProperty(subject_iri.clone()),
+            AnnotationProperty(sup_iri),
+        )),
+        _ => Axiom::new(AxiomKind::SubObjectPropertyOf(
+            SubObjectPropertyExpression::Expression(ObjectPropertyExpression::Property(
+                ObjectProperty(subject_iri.clone()),
+            )),
+            ObjectPropertyExpression::Property(ObjectProperty(sup_iri)),
+        )),
+    }
+}
+
+fn push_subject_axiom<'a>(
+    row_axioms: &mut Vec<(Axiom, Option<&'a str>)>,
+    subj_len: usize,
+    emitter: &mut Emitter,
+    row: usize,
+    col_str: &'a str,
+    axiom: Axiom,
+) -> bool {
+    if !emitter.charge_expanded_bytes(subj_len, row, Some(col_str)) {
+        return false;
+    }
+    row_axioms.push((axiom, Some(col_str)));
+    true
+}
+
 /// Expand `%` placeholders in `template` with `value`, checking per-template and
 /// request-wide expanded byte budgets BEFORE allocating the expanded string.
 fn expand_percent_bounded(
@@ -1616,7 +1450,7 @@ fn expand_percent_bounded(
     row: usize,
     col_name: &str,
     row_has_error: &mut bool,
-) -> Option<String> {
+) -> CellStep<String> {
     let pct_count = template.bytes().filter(|&b| b == b'%').count();
     let expected_len = if pct_count > 0 {
         template
@@ -1627,26 +1461,41 @@ fn expand_percent_bounded(
         template.len().saturating_add(1).saturating_add(value.len())
     };
     if expected_len > max_per_template {
-        *row_has_error = true;
-        emitter.diag(RowDiagnostic {
+        record_row_error(
+            emitter,
             row,
-            column: Some(bounded_col(col_name)),
-            severity: Severity::Error,
-            code: "expansion-bytes-limit".to_string(),
-            message: format!(
+            col_name,
+            "expansion-bytes-limit",
+            format!(
                 "expanded directive text ({expected_len} bytes) exceeds the {max_per_template} byte limit"
             ),
-        });
-        return None;
+            row_has_error,
+        );
+        return CellStep::Invalid;
     }
     if !emitter.charge_expanded_bytes(expected_len, row, Some(col_name)) {
-        return None;
+        return CellStep::Budget;
     }
     if pct_count > 0 {
-        Some(template.replace('%', value))
+        CellStep::Ok(template.replace('%', value))
     } else {
-        Some(format!("{template} {value}"))
+        CellStep::Ok(format!("{template} {value}"))
     }
+}
+
+/// Fetch, trim, and lazily split a cell from `row` at `col_index`, returning `None`
+/// when the trimmed cell is empty.
+fn split_row_cell<'a>(
+    row: &'a TableRow,
+    col_index: usize,
+    sep: Option<&str>,
+    max_values: usize,
+) -> Option<(Vec<&'a str>, bool)> {
+    let cell = row.cells.get(col_index).map(|s| s.trim()).unwrap_or("");
+    if cell.is_empty() {
+        return None;
+    }
+    Some(split_cell_bounded(cell, sep, max_values))
 }
 
 /// Lazily split `cell` by `sep`, capping at `max_values` and reporting truncation.
@@ -1741,6 +1590,19 @@ fn make_entity(iri: Iri, kind: EntityKind) -> Entity {
     }
 }
 
+fn charge_bytes_or_budget(
+    emitter: &mut Emitter,
+    bytes: usize,
+    row: usize,
+    col_name: &str,
+) -> Result<(), ResolveError> {
+    if emitter.charge_expanded_bytes(bytes, row, Some(col_name)) {
+        Ok(())
+    } else {
+        Err(ResolveError::Budget)
+    }
+}
+
 fn build_annotation_value_charged(
     val: &str,
     format: &AnnotationFormat,
@@ -1752,39 +1614,28 @@ fn build_annotation_value_charged(
     match format {
         AnnotationFormat::Auto => {
             if val.starts_with('<') && val.ends_with('>') && val.len() > 2 {
-                let iri = resolve_iri_charged(val, ctx, emitter, row, Some(col_name))?;
-                Ok(AnnotationValue::Iri(iri))
+                resolve_iri_charged(val, ctx, emitter, row, Some(col_name))
+                    .map(AnnotationValue::Iri)
             } else {
-                if !emitter.charge_expanded_bytes(val.len(), row, Some(col_name)) {
-                    return Err(ResolveError::Budget);
-                }
+                charge_bytes_or_budget(emitter, val.len(), row, col_name)?;
                 Ok(AnnotationValue::Literal(Literal::simple(val)))
             }
         }
         AnnotationFormat::Lang(lang) => {
-            if !emitter.charge_expanded_bytes(
-                val.len().saturating_add(lang.len()),
-                row,
-                Some(col_name),
-            ) {
-                return Err(ResolveError::Budget);
-            }
+            charge_bytes_or_budget(emitter, val.len().saturating_add(lang.len()), row, col_name)?;
             let lit = Literal::lang(val, lang).map_err(|e| ResolveError::Invalid(e.0))?;
             Ok(AnnotationValue::Literal(lit))
         }
         AnnotationFormat::Typed(dt) => {
             let dt_iri = resolve_iri_charged(dt, ctx, emitter, row, Some(col_name))?;
-            if !emitter.charge_expanded_bytes(val.len(), row, Some(col_name)) {
-                return Err(ResolveError::Budget);
-            }
+            charge_bytes_or_budget(emitter, val.len(), row, col_name)?;
             Ok(AnnotationValue::Literal(Literal::typed(
                 val,
                 dt_iri.as_str(),
             )))
         }
         AnnotationFormat::Iri => {
-            let iri = resolve_iri_charged(val, ctx, emitter, row, Some(col_name))?;
-            Ok(AnnotationValue::Iri(iri))
+            resolve_iri_charged(val, ctx, emitter, row, Some(col_name)).map(AnnotationValue::Iri)
         }
     }
 }

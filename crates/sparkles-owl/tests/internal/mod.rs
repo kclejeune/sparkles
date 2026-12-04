@@ -2,6 +2,7 @@ mod anonymous_individuals;
 mod coverage;
 mod disjoint_duplicates;
 mod dl_automata;
+mod dl_contain_harness;
 mod dl_fixtures;
 mod dl_ground_body_cut_contain;
 mod dl_horn_share;

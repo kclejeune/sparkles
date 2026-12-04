@@ -2578,6 +2578,144 @@ fn parse_synonym_annotations(
     Some((xrefs, syn_type))
 }
 
+struct CommonStanzaMeta<'a> {
+    id: &'a str,
+    name: &'a mut Option<String>,
+    namespace: &'a mut Option<String>,
+    comment: &'a mut Option<String>,
+    xrefs: &'a mut Vec<String>,
+    is_obsolete: &'a mut bool,
+    property_values: &'a mut Vec<PropertyValue>,
+}
+
+struct ExtendedStanzaMeta<'a> {
+    alt_ids: &'a mut Vec<String>,
+    def: &'a mut Option<DefEntry>,
+    subsets: &'a mut Vec<String>,
+    synonyms: &'a mut Vec<SynonymEntry>,
+    replaced_by: &'a mut Vec<String>,
+    consider: &'a mut Vec<String>,
+    created_by: &'a mut Option<String>,
+    creation_date: &'a mut Option<String>,
+}
+
+fn set_unquoted_once(slot: &mut Option<String>, v: &AnnotationValue) -> bool {
+    if slot.is_none()
+        && let Some(s) = plain_string(v)
+        && is_obo_unquoted_safe(s)
+    {
+        *slot = Some(s.to_string());
+        true
+    } else {
+        false
+    }
+}
+
+fn push_unquoted(list: &mut Vec<String>, v: &AnnotationValue) -> bool {
+    if let Some(s) = plain_string(v)
+        && is_obo_unquoted_safe(s)
+    {
+        list.push(s.to_string());
+        true
+    } else {
+        false
+    }
+}
+
+fn push_checked_iri(
+    list: &mut Vec<String>,
+    v: &AnnotationValue,
+    idspaces: &[(String, String)],
+    idspace_map: &FxHashMap<String, String>,
+) -> bool {
+    if let AnnotationValue::Iri(i) = v
+        && let Some(id) = checked_obo_id(i.as_str(), idspaces, idspace_map)
+    {
+        list.push(id);
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_stanza_annotation(
+    common: CommonStanzaMeta<'_>,
+    ext: Option<ExtendedStanzaMeta<'_>>,
+    p: &AnnotationProperty,
+    v: &AnnotationValue,
+    anns: &BTreeSet<Annotation>,
+    idspaces: &[(String, String)],
+    idspace_map: &FxHashMap<String, String>,
+) -> bool {
+    if p.as_str() == OIO_ID && anns.is_empty() && plain_string(v) == Some(common.id) {
+        return true;
+    }
+    if let Some(ext) = ext {
+        if let Some(scope) = synonym_scope(p.as_str())
+            && let Some(text) = plain_string(v)
+            && is_obo_representable_str(text)
+            && let Some((xrefs, syn_type)) = parse_synonym_annotations(anns, idspaces, idspace_map)
+        {
+            ext.synonyms.push(SynonymEntry {
+                text: text.to_string(),
+                scope,
+                synonym_type: syn_type,
+                xrefs,
+            });
+            return true;
+        }
+        if p.as_str() == IAO_DEFINITION
+            && ext.def.is_none()
+            && let Some(text) = plain_string(v)
+            && is_obo_representable_str(text)
+            && let Some(xrefs) = extract_xrefs(anns)
+        {
+            *ext.def = Some(DefEntry {
+                text: text.to_string(),
+                xrefs,
+            });
+            return true;
+        }
+        if anns.is_empty() {
+            let handled = match p.as_str() {
+                OIO_HAS_ALT_ID => push_unquoted(ext.alt_ids, v),
+                OIO_IN_SUBSET => push_checked_iri(ext.subsets, v, idspaces, idspace_map),
+                IAO_REPLACED_BY => push_checked_iri(ext.replaced_by, v, idspaces, idspace_map),
+                OIO_CONSIDER => push_checked_iri(ext.consider, v, idspaces, idspace_map),
+                OIO_CREATED_BY => set_unquoted_once(ext.created_by, v),
+                OIO_CREATION_DATE => set_unquoted_once(ext.creation_date, v),
+                _ => false,
+            };
+            if handled {
+                return true;
+            }
+        }
+    }
+    if anns.is_empty() {
+        let handled = match (p.as_str(), v) {
+            (vocab::RDFS_LABEL, _) => set_unquoted_once(common.name, v),
+            (OIO_HAS_OBO_NAMESPACE, _) => set_unquoted_once(common.namespace, v),
+            (vocab::RDFS_COMMENT, _) => set_unquoted_once(common.comment, v),
+            (OIO_HAS_DBXREF, _) => push_unquoted(common.xrefs, v),
+            (vocab::OWL_DEPRECATED, AnnotationValue::Literal(l))
+                if l.datatype() == vocab::XSD_BOOLEAN && l.value() == "true" =>
+            {
+                *common.is_obsolete = true;
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            return true;
+        }
+    }
+    if let Some(pv) = annotation_to_pv(p, v, anns, idspaces, idspace_map) {
+        common.property_values.push(pv);
+        return true;
+    }
+    false
+}
+
 fn apply_term_annotation(
     t: &mut TermStanza,
     p: &AnnotationProperty,
@@ -2586,107 +2724,32 @@ fn apply_term_annotation(
     idspaces: &[(String, String)],
     idspace_map: &FxHashMap<String, String>,
 ) -> bool {
-    if p.as_str() == OIO_ID && anns.is_empty() && plain_string(v) == Some(t.id.as_str()) {
-        return true;
-    }
-    if let Some(scope) = synonym_scope(p.as_str())
-        && let Some(text) = plain_string(v)
-        && is_obo_representable_str(text)
-        && let Some((xrefs, syn_type)) = parse_synonym_annotations(anns, idspaces, idspace_map)
-    {
-        t.synonyms.push(SynonymEntry {
-            text: text.to_string(),
-            scope,
-            synonym_type: syn_type,
-            xrefs,
-        });
-        return true;
-    }
-    if p.as_str() == IAO_DEFINITION
-        && t.def.is_none()
-        && let Some(text) = plain_string(v)
-        && is_obo_representable_str(text)
-        && let Some(xrefs) = extract_xrefs(anns)
-    {
-        t.def = Some(DefEntry {
-            text: text.to_string(),
-            xrefs,
-        });
-        return true;
-    }
-    if anns.is_empty() {
-        match (p.as_str(), v) {
-            (vocab::RDFS_LABEL, _)
-                if t.name.is_none() && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                t.name = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (OIO_HAS_OBO_NAMESPACE, _)
-                if t.namespace.is_none() && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                t.namespace = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (OIO_HAS_ALT_ID, _) if plain_string(v).is_some_and(is_obo_unquoted_safe) => {
-                t.alt_ids.push(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (vocab::RDFS_COMMENT, _)
-                if t.comment.is_none() && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                t.comment = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (OIO_IN_SUBSET, AnnotationValue::Iri(i)) => {
-                if let Some(id) = checked_obo_id(i.as_str(), idspaces, idspace_map) {
-                    t.subsets.push(id);
-                    return true;
-                }
-            }
-            (OIO_HAS_DBXREF, _) if plain_string(v).is_some_and(is_obo_unquoted_safe) => {
-                t.xrefs.push(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (vocab::OWL_DEPRECATED, AnnotationValue::Literal(l))
-                if l.datatype() == vocab::XSD_BOOLEAN && l.value() == "true" =>
-            {
-                t.is_obsolete = true;
-                return true;
-            }
-            (IAO_REPLACED_BY, AnnotationValue::Iri(i)) => {
-                if let Some(id) = checked_obo_id(i.as_str(), idspaces, idspace_map) {
-                    t.replaced_by.push(id);
-                    return true;
-                }
-            }
-            (OIO_CONSIDER, AnnotationValue::Iri(i)) => {
-                if let Some(id) = checked_obo_id(i.as_str(), idspaces, idspace_map) {
-                    t.consider.push(id);
-                    return true;
-                }
-            }
-            (OIO_CREATED_BY, _)
-                if t.created_by.is_none() && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                t.created_by = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (OIO_CREATION_DATE, _)
-                if t.creation_date.is_none()
-                    && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                t.creation_date = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            _ => {}
-        }
-    }
-    if let Some(pv) = annotation_to_pv(p, v, anns, idspaces, idspace_map) {
-        t.property_values.push(pv);
-        return true;
-    }
-    false
+    apply_stanza_annotation(
+        CommonStanzaMeta {
+            id: &t.id,
+            name: &mut t.name,
+            namespace: &mut t.namespace,
+            comment: &mut t.comment,
+            xrefs: &mut t.xrefs,
+            is_obsolete: &mut t.is_obsolete,
+            property_values: &mut t.property_values,
+        },
+        Some(ExtendedStanzaMeta {
+            alt_ids: &mut t.alt_ids,
+            def: &mut t.def,
+            subsets: &mut t.subsets,
+            synonyms: &mut t.synonyms,
+            replaced_by: &mut t.replaced_by,
+            consider: &mut t.consider,
+            created_by: &mut t.created_by,
+            creation_date: &mut t.creation_date,
+        }),
+        p,
+        v,
+        anns,
+        idspaces,
+        idspace_map,
+    )
 }
 
 fn apply_typedef_annotation(
@@ -2697,107 +2760,32 @@ fn apply_typedef_annotation(
     idspaces: &[(String, String)],
     idspace_map: &FxHashMap<String, String>,
 ) -> bool {
-    if p.as_str() == OIO_ID && anns.is_empty() && plain_string(v) == Some(td.id.as_str()) {
-        return true;
-    }
-    if let Some(scope) = synonym_scope(p.as_str())
-        && let Some(text) = plain_string(v)
-        && is_obo_representable_str(text)
-        && let Some((xrefs, syn_type)) = parse_synonym_annotations(anns, idspaces, idspace_map)
-    {
-        td.synonyms.push(SynonymEntry {
-            text: text.to_string(),
-            scope,
-            synonym_type: syn_type,
-            xrefs,
-        });
-        return true;
-    }
-    if p.as_str() == IAO_DEFINITION
-        && td.def.is_none()
-        && let Some(text) = plain_string(v)
-        && is_obo_representable_str(text)
-        && let Some(xrefs) = extract_xrefs(anns)
-    {
-        td.def = Some(DefEntry {
-            text: text.to_string(),
-            xrefs,
-        });
-        return true;
-    }
-    if anns.is_empty() {
-        match (p.as_str(), v) {
-            (vocab::RDFS_LABEL, _)
-                if td.name.is_none() && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                td.name = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (OIO_HAS_OBO_NAMESPACE, _)
-                if td.namespace.is_none() && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                td.namespace = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (OIO_HAS_ALT_ID, _) if plain_string(v).is_some_and(is_obo_unquoted_safe) => {
-                td.alt_ids.push(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (vocab::RDFS_COMMENT, _)
-                if td.comment.is_none() && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                td.comment = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (OIO_IN_SUBSET, AnnotationValue::Iri(i)) => {
-                if let Some(id) = checked_obo_id(i.as_str(), idspaces, idspace_map) {
-                    td.subsets.push(id);
-                    return true;
-                }
-            }
-            (OIO_HAS_DBXREF, _) if plain_string(v).is_some_and(is_obo_unquoted_safe) => {
-                td.xrefs.push(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (vocab::OWL_DEPRECATED, AnnotationValue::Literal(l))
-                if l.datatype() == vocab::XSD_BOOLEAN && l.value() == "true" =>
-            {
-                td.is_obsolete = true;
-                return true;
-            }
-            (IAO_REPLACED_BY, AnnotationValue::Iri(i)) => {
-                if let Some(id) = checked_obo_id(i.as_str(), idspaces, idspace_map) {
-                    td.replaced_by.push(id);
-                    return true;
-                }
-            }
-            (OIO_CONSIDER, AnnotationValue::Iri(i)) => {
-                if let Some(id) = checked_obo_id(i.as_str(), idspaces, idspace_map) {
-                    td.consider.push(id);
-                    return true;
-                }
-            }
-            (OIO_CREATED_BY, _)
-                if td.created_by.is_none() && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                td.created_by = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (OIO_CREATION_DATE, _)
-                if td.creation_date.is_none()
-                    && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                td.creation_date = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            _ => {}
-        }
-    }
-    if let Some(pv) = annotation_to_pv(p, v, anns, idspaces, idspace_map) {
-        td.property_values.push(pv);
-        return true;
-    }
-    false
+    apply_stanza_annotation(
+        CommonStanzaMeta {
+            id: &td.id,
+            name: &mut td.name,
+            namespace: &mut td.namespace,
+            comment: &mut td.comment,
+            xrefs: &mut td.xrefs,
+            is_obsolete: &mut td.is_obsolete,
+            property_values: &mut td.property_values,
+        },
+        Some(ExtendedStanzaMeta {
+            alt_ids: &mut td.alt_ids,
+            def: &mut td.def,
+            subsets: &mut td.subsets,
+            synonyms: &mut td.synonyms,
+            replaced_by: &mut td.replaced_by,
+            consider: &mut td.consider,
+            created_by: &mut td.created_by,
+            creation_date: &mut td.creation_date,
+        }),
+        p,
+        v,
+        anns,
+        idspaces,
+        idspace_map,
+    )
 }
 
 fn apply_instance_annotation(
@@ -2808,48 +2796,23 @@ fn apply_instance_annotation(
     idspaces: &[(String, String)],
     idspace_map: &FxHashMap<String, String>,
 ) -> bool {
-    if p.as_str() == OIO_ID && anns.is_empty() && plain_string(v) == Some(inst.id.as_str()) {
-        return true;
-    }
-    if anns.is_empty() {
-        match (p.as_str(), v) {
-            (vocab::RDFS_LABEL, _)
-                if inst.name.is_none() && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                inst.name = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (OIO_HAS_OBO_NAMESPACE, _)
-                if inst.namespace.is_none()
-                    && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                inst.namespace = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (vocab::RDFS_COMMENT, _)
-                if inst.comment.is_none() && plain_string(v).is_some_and(is_obo_unquoted_safe) =>
-            {
-                inst.comment = Some(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (OIO_HAS_DBXREF, _) if plain_string(v).is_some_and(is_obo_unquoted_safe) => {
-                inst.xrefs.push(plain_string(v).unwrap().to_string());
-                return true;
-            }
-            (vocab::OWL_DEPRECATED, AnnotationValue::Literal(l))
-                if l.datatype() == vocab::XSD_BOOLEAN && l.value() == "true" =>
-            {
-                inst.is_obsolete = true;
-                return true;
-            }
-            _ => {}
-        }
-    }
-    if let Some(pv) = annotation_to_pv(p, v, anns, idspaces, idspace_map) {
-        inst.property_values.push(pv);
-        return true;
-    }
-    false
+    apply_stanza_annotation(
+        CommonStanzaMeta {
+            id: &inst.id,
+            name: &mut inst.name,
+            namespace: &mut inst.namespace,
+            comment: &mut inst.comment,
+            xrefs: &mut inst.xrefs,
+            is_obsolete: &mut inst.is_obsolete,
+            property_values: &mut inst.property_values,
+        },
+        None,
+        p,
+        v,
+        anns,
+        idspaces,
+        idspace_map,
+    )
 }
 
 // ------------------------------------------------------------------ reading ------
@@ -2989,98 +2952,20 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
                 for (lno, tag, val) in tags {
                     let (body, quals) = split_qualifiers(&val).map_err(|e| perr(lno, e))?;
                     let anns = parse_qualifiers(&quals, &idspaces).map_err(|e| perr(lno, e))?;
+                    if let Some(ax) = parse_stanza_annotation_tag(
+                        tag.as_str(),
+                        &body,
+                        &val,
+                        lno,
+                        &iri,
+                        &idspaces,
+                        true,
+                    )? {
+                        axioms.push(ax);
+                        continue;
+                    }
                     match tag.as_str() {
                         "id" => {}
-                        "name" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(vocab::RDFS_LABEL),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "namespace" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_HAS_OBO_NAMESPACE),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "alt_id" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_HAS_ALT_ID),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "comment" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(vocab::RDFS_COMMENT),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "subset" => {
-                            let sub_iri = obo_id_to_iri(&unescape_obo(body.trim()), &idspaces)
-                                .map_err(|e| perr(lno, e))?;
-                            axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                                AnnotationProperty::new(OIO_IN_SUBSET),
-                                AnnotationSubject::Iri(iri.clone()),
-                                AnnotationValue::Iri(sub_iri),
-                            )));
-                        }
-                        "xref" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_HAS_DBXREF),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "def" => {
-                            let (txt, xrefs) =
-                                parse_quoted_and_xrefs(&body).map_err(|e| perr(lno, e))?;
-                            let mut a = BTreeSet::new();
-                            for x in xrefs {
-                                a.insert(Annotation::new(
-                                    AnnotationProperty::new(OIO_HAS_DBXREF),
-                                    AnnotationValue::Literal(Literal::simple(x)),
-                                ));
-                            }
-                            axioms.push(Axiom {
-                                kind: AxiomKind::AnnotationAssertion(
-                                    AnnotationProperty::new(IAO_DEFINITION),
-                                    AnnotationSubject::Iri(iri.clone()),
-                                    AnnotationValue::Literal(Literal::simple(txt)),
-                                ),
-                                annotations: a,
-                            });
-                        }
-                        "synonym" => {
-                            let (txt, scope, syn_ty, xrefs) =
-                                parse_synonym(&body, &idspaces).map_err(|e| perr(lno, e))?;
-                            let prop = match scope.as_str() {
-                                "EXACT" => OIO_HAS_EXACT_SYNONYM,
-                                "BROAD" => OIO_HAS_BROAD_SYNONYM,
-                                "NARROW" => OIO_HAS_NARROW_SYNONYM,
-                                "RELATED" => OIO_HAS_RELATED_SYNONYM,
-                                other => {
-                                    return Err(perr(
-                                        lno,
-                                        format!("unknown synonym scope '{other}'"),
-                                    ));
-                                }
-                            };
-                            let mut a = BTreeSet::new();
-                            for x in xrefs {
-                                a.insert(Annotation::new(
-                                    AnnotationProperty::new(OIO_HAS_DBXREF),
-                                    AnnotationValue::Literal(Literal::simple(x)),
-                                ));
-                            }
-                            if let Some(ty) = syn_ty {
-                                a.insert(Annotation::new(
-                                    AnnotationProperty::new(OIO_HAS_SYNONYM_TYPE),
-                                    AnnotationValue::Iri(ty),
-                                ));
-                            }
-                            axioms.push(Axiom {
-                                kind: AxiomKind::AnnotationAssertion(
-                                    AnnotationProperty::new(prop),
-                                    AnnotationSubject::Iri(iri.clone()),
-                                    AnnotationValue::Literal(Literal::simple(txt)),
-                                ),
-                                annotations: a,
-                            });
-                        }
                         "is_a" => {
                             let sup = obo_id_to_iri(&unescape_obo(body.trim()), &idspaces)
                                 .map_err(|e| perr(lno, e))?;
@@ -3163,56 +3048,6 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
                                 annotations: anns,
                             });
                         }
-                        "is_obsolete" if body.trim() == "true" => {
-                            axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                                AnnotationProperty::new(vocab::OWL_DEPRECATED),
-                                AnnotationSubject::Iri(iri.clone()),
-                                AnnotationValue::Literal(Literal::typed(
-                                    "true",
-                                    vocab::XSD_BOOLEAN,
-                                )),
-                            )));
-                        }
-                        "replaced_by" => {
-                            let ti = obo_id_to_iri(&unescape_obo(body.trim()), &idspaces)
-                                .map_err(|e| perr(lno, e))?;
-                            axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                                AnnotationProperty::new(IAO_REPLACED_BY),
-                                AnnotationSubject::Iri(iri.clone()),
-                                AnnotationValue::Iri(ti),
-                            )));
-                        }
-                        "consider" => {
-                            let ti = obo_id_to_iri(&unescape_obo(body.trim()), &idspaces)
-                                .map_err(|e| perr(lno, e))?;
-                            axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                                AnnotationProperty::new(OIO_CONSIDER),
-                                AnnotationSubject::Iri(iri.clone()),
-                                AnnotationValue::Iri(ti),
-                            )));
-                        }
-                        "created_by" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_CREATED_BY),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "creation_date" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_CREATION_DATE),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "property_value" => {
-                            let (prop, aval, pv_anns) =
-                                parse_property_value(&val, &idspaces).map_err(|e| perr(lno, e))?;
-                            axioms.push(Axiom {
-                                kind: AxiomKind::AnnotationAssertion(
-                                    prop,
-                                    AnnotationSubject::Iri(iri.clone()),
-                                    aval,
-                                ),
-                                annotations: pv_anns,
-                            });
-                        }
                         _ => {}
                     }
                 }
@@ -3245,98 +3080,20 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
                 for (lno, tag, val) in tags {
                     let (body, quals) = split_qualifiers(&val).map_err(|e| perr(lno, e))?;
                     let anns = parse_qualifiers(&quals, &idspaces).map_err(|e| perr(lno, e))?;
+                    if let Some(ax) = parse_stanza_annotation_tag(
+                        tag.as_str(),
+                        &body,
+                        &val,
+                        lno,
+                        &iri,
+                        &idspaces,
+                        true,
+                    )? {
+                        axioms.push(ax);
+                        continue;
+                    }
                     match tag.as_str() {
                         "id" | "is_metadata_tag" => {}
-                        "name" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(vocab::RDFS_LABEL),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "namespace" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_HAS_OBO_NAMESPACE),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "alt_id" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_HAS_ALT_ID),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "comment" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(vocab::RDFS_COMMENT),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "subset" => {
-                            let sub_iri = obo_id_to_iri(&unescape_obo(body.trim()), &idspaces)
-                                .map_err(|e| perr(lno, e))?;
-                            axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                                AnnotationProperty::new(OIO_IN_SUBSET),
-                                AnnotationSubject::Iri(iri.clone()),
-                                AnnotationValue::Iri(sub_iri),
-                            )));
-                        }
-                        "def" => {
-                            let (txt, xrefs) =
-                                parse_quoted_and_xrefs(&body).map_err(|e| perr(lno, e))?;
-                            let mut a = BTreeSet::new();
-                            for x in xrefs {
-                                a.insert(Annotation::new(
-                                    AnnotationProperty::new(OIO_HAS_DBXREF),
-                                    AnnotationValue::Literal(Literal::simple(x)),
-                                ));
-                            }
-                            axioms.push(Axiom {
-                                kind: AxiomKind::AnnotationAssertion(
-                                    AnnotationProperty::new(IAO_DEFINITION),
-                                    AnnotationSubject::Iri(iri.clone()),
-                                    AnnotationValue::Literal(Literal::simple(txt)),
-                                ),
-                                annotations: a,
-                            });
-                        }
-                        "synonym" => {
-                            let (txt, scope, syn_ty, xrefs) =
-                                parse_synonym(&body, &idspaces).map_err(|e| perr(lno, e))?;
-                            let prop = match scope.as_str() {
-                                "EXACT" => OIO_HAS_EXACT_SYNONYM,
-                                "BROAD" => OIO_HAS_BROAD_SYNONYM,
-                                "NARROW" => OIO_HAS_NARROW_SYNONYM,
-                                "RELATED" => OIO_HAS_RELATED_SYNONYM,
-                                other => {
-                                    return Err(perr(
-                                        lno,
-                                        format!("unknown synonym scope '{other}'"),
-                                    ));
-                                }
-                            };
-                            let mut a = BTreeSet::new();
-                            for x in xrefs {
-                                a.insert(Annotation::new(
-                                    AnnotationProperty::new(OIO_HAS_DBXREF),
-                                    AnnotationValue::Literal(Literal::simple(x)),
-                                ));
-                            }
-                            if let Some(ty) = syn_ty {
-                                a.insert(Annotation::new(
-                                    AnnotationProperty::new(OIO_HAS_SYNONYM_TYPE),
-                                    AnnotationValue::Iri(ty),
-                                ));
-                            }
-                            axioms.push(Axiom {
-                                kind: AxiomKind::AnnotationAssertion(
-                                    AnnotationProperty::new(prop),
-                                    AnnotationSubject::Iri(iri.clone()),
-                                    AnnotationValue::Literal(Literal::simple(txt)),
-                                ),
-                                annotations: a,
-                            });
-                        }
-                        "xref" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_HAS_DBXREF),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
                         "domain" => {
                             let d = obo_id_to_iri(&unescape_obo(body.trim()), &idspaces)
                                 .map_err(|e| perr(lno, e))?;
@@ -3491,56 +3248,6 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
                                 annotations: anns,
                             });
                         }
-                        "is_obsolete" if body.trim() == "true" => {
-                            axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                                AnnotationProperty::new(vocab::OWL_DEPRECATED),
-                                AnnotationSubject::Iri(iri.clone()),
-                                AnnotationValue::Literal(Literal::typed(
-                                    "true",
-                                    vocab::XSD_BOOLEAN,
-                                )),
-                            )));
-                        }
-                        "replaced_by" => {
-                            let ti = obo_id_to_iri(&unescape_obo(body.trim()), &idspaces)
-                                .map_err(|e| perr(lno, e))?;
-                            axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                                AnnotationProperty::new(IAO_REPLACED_BY),
-                                AnnotationSubject::Iri(iri.clone()),
-                                AnnotationValue::Iri(ti),
-                            )));
-                        }
-                        "consider" => {
-                            let ti = obo_id_to_iri(&unescape_obo(body.trim()), &idspaces)
-                                .map_err(|e| perr(lno, e))?;
-                            axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                                AnnotationProperty::new(OIO_CONSIDER),
-                                AnnotationSubject::Iri(iri.clone()),
-                                AnnotationValue::Iri(ti),
-                            )));
-                        }
-                        "created_by" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_CREATED_BY),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "creation_date" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_CREATION_DATE),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "property_value" => {
-                            let (prop, aval, pv_anns) =
-                                parse_property_value(&val, &idspaces).map_err(|e| perr(lno, e))?;
-                            axioms.push(Axiom {
-                                kind: AxiomKind::AnnotationAssertion(
-                                    prop,
-                                    AnnotationSubject::Iri(iri.clone()),
-                                    aval,
-                                ),
-                                annotations: pv_anns,
-                            });
-                        }
                         _ => {}
                     }
                 }
@@ -3551,28 +3258,20 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
                 for (lno, tag, val) in tags {
                     let (body, quals) = split_qualifiers(&val).map_err(|e| perr(lno, e))?;
                     let anns = parse_qualifiers(&quals, &idspaces).map_err(|e| perr(lno, e))?;
+                    if let Some(ax) = parse_stanza_annotation_tag(
+                        tag.as_str(),
+                        &body,
+                        &val,
+                        lno,
+                        &iri,
+                        &idspaces,
+                        false,
+                    )? {
+                        axioms.push(ax);
+                        continue;
+                    }
                     match tag.as_str() {
                         "id" => {}
-                        "name" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(vocab::RDFS_LABEL),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "namespace" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_HAS_OBO_NAMESPACE),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "comment" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(vocab::RDFS_COMMENT),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
-                        "xref" => axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                            AnnotationProperty::new(OIO_HAS_DBXREF),
-                            AnnotationSubject::Iri(iri.clone()),
-                            AnnotationValue::Literal(Literal::simple(unescape_obo(&body))),
-                        ))),
                         "instance_of" => {
                             let ci = obo_id_to_iri(&unescape_obo(body.trim()), &idspaces)
                                 .map_err(|e| perr(lno, e))?;
@@ -3600,28 +3299,6 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
                                 annotations: anns,
                             });
                         }
-                        "is_obsolete" if body.trim() == "true" => {
-                            axioms.push(Axiom::new(AxiomKind::AnnotationAssertion(
-                                AnnotationProperty::new(vocab::OWL_DEPRECATED),
-                                AnnotationSubject::Iri(iri.clone()),
-                                AnnotationValue::Literal(Literal::typed(
-                                    "true",
-                                    vocab::XSD_BOOLEAN,
-                                )),
-                            )));
-                        }
-                        "property_value" => {
-                            let (prop, aval, pv_anns) =
-                                parse_property_value(&val, &idspaces).map_err(|e| perr(lno, e))?;
-                            axioms.push(Axiom {
-                                kind: AxiomKind::AnnotationAssertion(
-                                    prop,
-                                    AnnotationSubject::Iri(iri.clone()),
-                                    aval,
-                                ),
-                                annotations: pv_anns,
-                            });
-                        }
                         _ => {}
                     }
                 }
@@ -3640,6 +3317,129 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
         axioms,
         rules: 0,
     })
+}
+
+fn parse_stanza_annotation_tag(
+    tag: &str,
+    body: &str,
+    val: &str,
+    lno: usize,
+    iri: &Iri,
+    idspaces: &FxHashMap<String, String>,
+    extended: bool,
+) -> Result<Option<Axiom>, ParseError> {
+    let simple_prop = match tag {
+        "name" => Some(vocab::RDFS_LABEL),
+        "namespace" => Some(OIO_HAS_OBO_NAMESPACE),
+        "comment" => Some(vocab::RDFS_COMMENT),
+        "xref" => Some(OIO_HAS_DBXREF),
+        "alt_id" if extended => Some(OIO_HAS_ALT_ID),
+        "created_by" if extended => Some(OIO_CREATED_BY),
+        "creation_date" if extended => Some(OIO_CREATION_DATE),
+        _ => None,
+    };
+    if let Some(prop) = simple_prop {
+        return Ok(Some(Axiom::new(AxiomKind::AnnotationAssertion(
+            AnnotationProperty::new(prop),
+            AnnotationSubject::Iri(iri.clone()),
+            AnnotationValue::Literal(Literal::simple(unescape_obo(body))),
+        ))));
+    }
+
+    let iri_prop = if extended {
+        match tag {
+            "subset" => Some(OIO_IN_SUBSET),
+            "replaced_by" => Some(IAO_REPLACED_BY),
+            "consider" => Some(OIO_CONSIDER),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(prop) = iri_prop {
+        let target =
+            obo_id_to_iri(&unescape_obo(body.trim()), idspaces).map_err(|e| perr(lno, e))?;
+        return Ok(Some(Axiom::new(AxiomKind::AnnotationAssertion(
+            AnnotationProperty::new(prop),
+            AnnotationSubject::Iri(iri.clone()),
+            AnnotationValue::Iri(target),
+        ))));
+    }
+
+    match tag {
+        "def" if extended => {
+            let (txt, xrefs) = parse_quoted_and_xrefs(body).map_err(|e| perr(lno, e))?;
+            let mut a = BTreeSet::new();
+            for x in xrefs {
+                a.insert(Annotation::new(
+                    AnnotationProperty::new(OIO_HAS_DBXREF),
+                    AnnotationValue::Literal(Literal::simple(x)),
+                ));
+            }
+            Ok(Some(Axiom {
+                kind: AxiomKind::AnnotationAssertion(
+                    AnnotationProperty::new(IAO_DEFINITION),
+                    AnnotationSubject::Iri(iri.clone()),
+                    AnnotationValue::Literal(Literal::simple(txt)),
+                ),
+                annotations: a,
+            }))
+        }
+        "synonym" if extended => {
+            let (txt, scope, syn_ty, xrefs) =
+                parse_synonym(body, idspaces).map_err(|e| perr(lno, e))?;
+            let prop = match scope.as_str() {
+                "EXACT" => OIO_HAS_EXACT_SYNONYM,
+                "BROAD" => OIO_HAS_BROAD_SYNONYM,
+                "NARROW" => OIO_HAS_NARROW_SYNONYM,
+                "RELATED" => OIO_HAS_RELATED_SYNONYM,
+                other => {
+                    return Err(perr(lno, format!("unknown synonym scope '{other}'")));
+                }
+            };
+            let mut a = BTreeSet::new();
+            for x in xrefs {
+                a.insert(Annotation::new(
+                    AnnotationProperty::new(OIO_HAS_DBXREF),
+                    AnnotationValue::Literal(Literal::simple(x)),
+                ));
+            }
+            if let Some(ty) = syn_ty {
+                a.insert(Annotation::new(
+                    AnnotationProperty::new(OIO_HAS_SYNONYM_TYPE),
+                    AnnotationValue::Iri(ty),
+                ));
+            }
+            Ok(Some(Axiom {
+                kind: AxiomKind::AnnotationAssertion(
+                    AnnotationProperty::new(prop),
+                    AnnotationSubject::Iri(iri.clone()),
+                    AnnotationValue::Literal(Literal::simple(txt)),
+                ),
+                annotations: a,
+            }))
+        }
+        "is_obsolete" if body.trim() == "true" => {
+            Ok(Some(Axiom::new(AxiomKind::AnnotationAssertion(
+                AnnotationProperty::new(vocab::OWL_DEPRECATED),
+                AnnotationSubject::Iri(iri.clone()),
+                AnnotationValue::Literal(Literal::typed("true", vocab::XSD_BOOLEAN)),
+            ))))
+        }
+        "property_value" => {
+            let (prop, aval, pv_anns) =
+                parse_property_value(val, idspaces).map_err(|e| perr(lno, e))?;
+            Ok(Some(Axiom {
+                kind: AxiomKind::AnnotationAssertion(
+                    prop,
+                    AnnotationSubject::Iri(iri.clone()),
+                    aval,
+                ),
+                annotations: pv_anns,
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn perr(line: usize, message: impl Into<String>) -> ParseError {

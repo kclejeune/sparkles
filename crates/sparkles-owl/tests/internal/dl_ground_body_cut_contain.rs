@@ -2,36 +2,12 @@
 //! cut and filtered marker return keep each fixture within the default rooted bound
 //! and give HermiT's taxonomy across thread counts and expansion strategies.
 
-use sparkles_owl::classify::{Classifier, Consistency, Expansion, Limits, Tier, marker_test_mode};
-use sparkles_owl::model::{Axiom, AxiomKind, Class, Entity};
+use super::dl_contain_harness::{
+    ContainFixture, ContainRun, FIXTURE_R1_H41F, FIXTURE_R1_MEET, FIXTURE_S5B_S5E, FIXTURE_Z1N,
+    assert_contain_run, declared_classes, oracle_pairs,
+};
+use sparkles_owl::classify::Expansion;
 use sparkles_owl::ofn_read;
-use std::collections::BTreeSet;
-
-/// Minimal 7-axiom reproduction (`z1n.ofn`) that expands 255x without Layer 1 under
-/// `SELECT_GROUND=0`. HermiT 1.4.5 oracle: consistent, no non-trivial named subsumptions.
-const Z1N: &str = "Prefix(:=<http://example.org/pf3#>)
-Ontology(<http://example.org/pf3>
-Declaration(Class(:K))
-Declaration(Class(:B))
-Declaration(Class(:D))
-Declaration(Class(:Ans))
-Declaration(Class(:G))
-Declaration(ObjectProperty(:p))
-Declaration(ObjectProperty(:r))
-Declaration(NamedIndividual(:a))
-Declaration(NamedIndividual(:b))
-Declaration(NamedIndividual(:c))
-Declaration(Class(:Z))
-Declaration(Class(:H))
-Declaration(ObjectProperty(:s))
-SubClassOf(:K ObjectUnionOf(ObjectOneOf(:b) ObjectHasValue(:p :a)))
-SubClassOf(:K ObjectAllValuesFrom(:p :B))
-SubClassOf(:B ObjectSomeValuesFrom(:r :D))
-SubClassOf(:D ObjectOneOf(:b))
-SubClassOf(:Z ObjectSomeValuesFrom(:s :K))
-SubClassOf(ObjectSomeValuesFrom(:p ObjectSomeValuesFrom(:r ObjectOneOf(:c))) :H)
-SubClassOf(:Z ObjectAllValuesFrom(:s ObjectOneOf(:c)))
-)";
 
 /// Minimal 7-axiom sibling (`v5_7_9.ofn`) that passes `ROOTED_WORK_BOUND` (676k work)
 /// without Layer 1 under `SELECT_GROUND=0`. HermiT 1.4.5 oracle: consistent, no
@@ -240,119 +216,6 @@ SubClassOf(ObjectSomeValuesFrom(:r1 ObjectIntersectionOf(:C4_1 :C1)) ObjectSomeV
 ClassAssertion(ObjectUnionOf(:C0 :C4_1) :a0)
 )";
 
-/// Genuine two-selected-premise R1 fixture (`MEET`, item 1220): at K's successor D, both
-/// premises `B(v) -> F(x)` and `B2(w) -> F2(x)` carry ground bodies (`gbody=true, sel=false`)
-/// and must meet in Hyper over `x` (`partners_x`) to derive `K ⊑ Ans`. HermiT 1.4.5 oracle:
-/// consistent, `K ⊑ Ans`.
-const R1_MEET: &str = "Prefix(:=<http://example.org/r1m#>)
-Ontology(<http://example.org/r1m>
-Declaration(Class(:K))
-Declaration(Class(:D))
-Declaration(Class(:B))
-Declaration(Class(:B2))
-Declaration(Class(:F))
-Declaration(Class(:F2))
-Declaration(Class(:G))
-Declaration(Class(:Ans))
-Declaration(Class(:Q))
-Declaration(Class(:Q1))
-Declaration(Class(:Q2))
-Declaration(ObjectProperty(:r))
-Declaration(ObjectProperty(:s))
-Declaration(ObjectProperty(:s2))
-Declaration(ObjectProperty(:t))
-Declaration(NamedIndividual(:v))
-Declaration(NamedIndividual(:w))
-SubClassOf(:Q ObjectUnionOf(:Q1 :Q2))
-SubClassOf(:K ObjectSomeValuesFrom(:r :D))
-SubClassOf(ObjectSomeValuesFrom(:s :B) :F)
-SubClassOf(ObjectSomeValuesFrom(:s2 :B2) :F2)
-SubClassOf(ObjectSomeValuesFrom(:r :G) :Ans)
-SubClassOf(:K ObjectSomeValuesFrom(:t ObjectIntersectionOf(ObjectOneOf(:v) :B)))
-SubClassOf(:K ObjectSomeValuesFrom(:t ObjectIntersectionOf(ObjectOneOf(:w) :B2)))
-SubClassOf(:D ObjectHasValue(:s :v))
-SubClassOf(:D ObjectHasValue(:s2 :w))
-SubClassOf(ObjectIntersectionOf(:F :F2) :G)
-)";
-
-/// Genuine two-selected-premise Fc-Pred R1 fixture (`h41f`, item 1220): two ground-bodied
-/// (`gbody=true, sel=false`) universals over `f_e(v)` must meet in `root_pred`
-/// (`pred_partners`) to derive `K ⊑ Ans`. HermiT 1.4.5 oracle: consistent, `K ⊑ Ans`,
-/// `Z ⊑ W`.
-const R1_H41F: &str = "Prefix(:=<http://example.org/r1f#>)
-Ontology(<http://example.org/r1f>
-Declaration(Class(:K))
-Declaration(Class(:D))
-Declaration(Class(:B))
-Declaration(Class(:B2))
-Declaration(Class(:F))
-Declaration(Class(:F2))
-Declaration(Class(:W))
-Declaration(Class(:Ans))
-Declaration(Class(:Q))
-Declaration(Class(:Q1))
-Declaration(Class(:Q2))
-Declaration(Class(:E))
-Declaration(Class(:A))
-Declaration(Class(:A2))
-Declaration(Class(:G))
-Declaration(Class(:Z))
-Declaration(ObjectProperty(:t))
-Declaration(ObjectProperty(:r))
-Declaration(ObjectProperty(:s))
-Declaration(ObjectProperty(:e))
-Declaration(NamedIndividual(:v))
-SubClassOf(:K ObjectSomeValuesFrom(:t ObjectIntersectionOf(ObjectOneOf(:v) :B :B2)))
-SubClassOf(:K ObjectSomeValuesFrom(:r :D))
-SubClassOf(:D ObjectHasValue(:s :v))
-SubClassOf(ObjectSomeValuesFrom(:s :B) :F)
-SubClassOf(ObjectSomeValuesFrom(:s :B2) :F2)
-SubClassOf(ObjectSomeValuesFrom(:r :W) :Ans)
-SubClassOf(:Q ObjectUnionOf(:Q1 :Q2))
-ClassAssertion(ObjectSomeValuesFrom(:e :E) :v)
-SubClassOf(:F ObjectUnionOf(:Z ObjectAllValuesFrom(:s ObjectAllValuesFrom(:e :A))))
-SubClassOf(:F2 ObjectUnionOf(:Z ObjectAllValuesFrom(:s ObjectAllValuesFrom(:e :A2))))
-SubClassOf(ObjectSomeValuesFrom(:e ObjectIntersectionOf(:A :A2)) :G)
-SubClassOf(ObjectSomeValuesFrom(:s :G) :W)
-SubClassOf(:Z :W)
-)";
-
-/// Query-form `x ≈ u` Eq/Factor fixture (`s5e`, item 1220 `s5b`): under `SELECT_GROUND=0`,
-/// `Stored::gbody` must NOT block mixed non-local `x ≈ u` Eq/Factor (`Stored::sel` stays
-/// false). HermiT 1.4.5 oracle: consistent, `K ⊑ Ans`, `Z ⊑ Cq`.
-const S5B_S5E: &str = "Prefix(:=<http://example.org/s5e#>)
-Ontology(<http://example.org/s5e>
-Declaration(Class(:K))
-Declaration(Class(:S))
-Declaration(Class(:M))
-Declaration(Class(:N))
-Declaration(Class(:Z))
-Declaration(Class(:W))
-Declaration(Class(:B))
-Declaration(Class(:D))
-Declaration(Class(:Cq))
-Declaration(Class(:Ans))
-Declaration(ObjectProperty(:r))
-Declaration(ObjectProperty(:s))
-Declaration(ObjectProperty(:p))
-Declaration(ObjectProperty(:t))
-Declaration(NamedIndividual(:u))
-Declaration(NamedIndividual(:v))
-SubClassOf(:K ObjectSomeValuesFrom(:r :S))
-SubClassOf(:S ObjectSomeValuesFrom(ObjectInverseOf(:s) ObjectOneOf(:u)))
-SubClassOf(:M ObjectAllValuesFrom(:s :Z))
-SubClassOf(:Z ObjectOneOf(:u :v))
-SubClassOf(:W ObjectAllValuesFrom(:p :B))
-ClassAssertion(ObjectSomeValuesFrom(:p :D) :u)
-DisjointClasses(:B :D)
-ClassAssertion(:Cq :u)
-ClassAssertion(:Cq :v)
-SubClassOf(ObjectSomeValuesFrom(:r :Cq) :Ans)
-SubClassOf(:K ObjectSomeValuesFrom(:t ObjectIntersectionOf(ObjectOneOf(:u) ObjectUnionOf(:M :N))))
-SubClassOf(:N ObjectAllValuesFrom(ObjectInverseOf(:t) :Ans))
-SameIndividual(:u :v)
-)";
-
 /// Query-form `x ≈ u` Eq/Factor fixture (`s5g`, item 1220 `s5b`). HermiT 1.4.5 oracle:
 /// consistent, `K ⊑ Ans`, `S ⊑ Y`, `Z ⊑ Cq`.
 const S5B_S5G: &str = "Prefix(:=<http://example.org/s5g#>)
@@ -390,68 +253,6 @@ SubClassOf(:Y ObjectAllValuesFrom(ObjectInverseOf(:t) :Ans))
 SubClassOf(:K ObjectSomeValuesFrom(:t ObjectOneOf(:v)))
 )";
 
-struct Fixture {
-    name: &'static str,
-    prefix: &'static str,
-    src: &'static str,
-    unsat: &'static [&'static str],
-    top: &'static [&'static str],
-    subs: &'static [(&'static str, &'static str)],
-}
-
-fn declared_classes(ax: &[Axiom]) -> Vec<Class> {
-    let mut out: BTreeSet<Class> = BTreeSet::new();
-    for a in ax {
-        if let AxiomKind::Declaration(Entity::Class(c)) = &a.kind {
-            out.insert(c.clone());
-        }
-    }
-    let mut classes: Vec<Class> = out.into_iter().collect();
-    classes.push(Class::thing());
-    classes.push(Class::nothing());
-    classes
-}
-
-fn pairs(tax: &sparkles_owl::classify::Taxonomy, classes: &[Class]) -> BTreeSet<(Class, Class)> {
-    let mut out = BTreeSet::new();
-    for a in classes {
-        for b in classes {
-            if tax.is_subclass(a, b) {
-                out.insert((a.clone(), b.clone()));
-            }
-        }
-    }
-    out
-}
-
-/// Builds the exact expected `(Class, Class)` subsumption matrix from a HermiT oracle
-/// specification (`unsat`, `top`, and explicit named `subs`).
-fn oracle_pairs(f: &Fixture, classes: &[Class]) -> BTreeSet<(Class, Class)> {
-    let cls = |s: &str| Class::new(format!("{}{s}", f.prefix));
-    let unsat: BTreeSet<Class> = f.unsat.iter().map(|s| cls(s)).collect();
-    let top: BTreeSet<Class> = f.top.iter().map(|s| cls(s)).collect();
-    let mut out = BTreeSet::new();
-    for a in classes {
-        out.insert((a.clone(), a.clone()));
-        out.insert((a.clone(), Class::thing()));
-        out.insert((Class::nothing(), a.clone()));
-        if unsat.contains(a) {
-            for b in classes {
-                out.insert((a.clone(), b.clone()));
-            }
-        }
-        if top.contains(a) {
-            for b in classes {
-                out.insert((b.clone(), a.clone()));
-            }
-        }
-    }
-    for &(a, b) in f.subs {
-        out.insert((cls(a), cls(b)));
-    }
-    out
-}
-
 #[test]
 fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
     use crate::classify::dl_rules::{TestArm, set_test_arm};
@@ -463,15 +264,8 @@ fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
     }));
 
     let fixtures = [
-        Fixture {
-            name: "z1n",
-            prefix: "http://example.org/pf3#",
-            src: Z1N,
-            unsat: &[],
-            top: &[],
-            subs: &[],
-        },
-        Fixture {
+        FIXTURE_Z1N,
+        ContainFixture {
             name: "v5_7_9",
             prefix: "http://example.org/pf3#",
             src: V5_7_9,
@@ -479,7 +273,7 @@ fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
             top: &[],
             subs: &[],
         },
-        Fixture {
+        ContainFixture {
             name: "min_p0012",
             prefix: "http://example.org/d#",
             src: MIN_P0012,
@@ -487,7 +281,7 @@ fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
             top: &["C0"],
             subs: &[("C2", "C0"), ("C3", "C0"), ("C4", "C0")],
         },
-        Fixture {
+        ContainFixture {
             name: "g1_051_p0012",
             prefix: "http://example.org/d#",
             src: G1_051_P0012,
@@ -495,7 +289,7 @@ fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
             top: &["C0"],
             subs: &[("C2", "C0"), ("C3", "C0"), ("C4", "C0")],
         },
-        Fixture {
+        ContainFixture {
             name: "d00",
             prefix: "http://example.org/d#",
             src: D00,
@@ -503,7 +297,7 @@ fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
             top: &["C0"],
             subs: &[("C2", "C0"), ("C3", "C0"), ("C4", "C0")],
         },
-        Fixture {
+        ContainFixture {
             name: "h1",
             prefix: "http://example.org/d#",
             src: H1,
@@ -511,7 +305,7 @@ fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
             top: &["C0"],
             subs: &[("C2", "C0"), ("C3", "C0"), ("C4", "C0")],
         },
-        Fixture {
+        ContainFixture {
             name: "u2",
             prefix: "http://example.org/d#",
             src: U2,
@@ -519,31 +313,10 @@ fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
             top: &["C0"],
             subs: &[("C2", "C0"), ("C3", "C0"), ("C4", "C0"), ("C4_1", "C0")],
         },
-        Fixture {
-            name: "r1_meet",
-            prefix: "http://example.org/r1m#",
-            src: R1_MEET,
-            unsat: &[],
-            top: &[],
-            subs: &[("K", "Ans")],
-        },
-        Fixture {
-            name: "r1_h41f",
-            prefix: "http://example.org/r1f#",
-            src: R1_H41F,
-            unsat: &[],
-            top: &[],
-            subs: &[("K", "Ans"), ("Z", "W")],
-        },
-        Fixture {
-            name: "s5b_s5e",
-            prefix: "http://example.org/s5e#",
-            src: S5B_S5E,
-            unsat: &[],
-            top: &[],
-            subs: &[("K", "Ans"), ("Z", "Cq")],
-        },
-        Fixture {
+        FIXTURE_R1_MEET,
+        FIXTURE_R1_H41F,
+        FIXTURE_S5B_S5E,
+        ContainFixture {
             name: "s5b_s5g",
             prefix: "http://example.org/s5g#",
             src: S5B_S5G,
@@ -564,7 +337,7 @@ fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
         let want = oracle_pairs(f, &classes);
 
         // Compare: (repair_off, default_cf_129, unfiltered_1) against the HermiT oracle.
-        for (label, test_mode, repair) in [
+        for (label, marker_mode, repair) in [
             ("repair_off", 0u8, false),
             ("repair_default_cf", 0u8, true),
             ("repair_unfiltered_1", 1u8, true),
@@ -574,47 +347,22 @@ fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
                     "{} [{label}, t={threads}, {expansion:?}, steps={dl_steps}]",
                     f.name
                 );
-                marker_test_mode(test_mode, true);
-                let mut k = Classifier::of(&ax);
-                let out = k
-                    .classify(&Limits {
+                assert_contain_run(
+                    &at,
+                    &ax,
+                    &classes,
+                    &want,
+                    ContainRun {
                         threads,
                         expansion,
-                        rooted: true,
-                        rooted_decline: false,
-                        rooted_marker_repair: repair,
                         dl_steps,
-                        ..Limits::default()
-                    })
-                    .unwrap();
-                marker_test_mode(0, false);
-
-                assert_eq!(out.stats.tier, Tier::Disjunctive, "{at}");
-                assert_eq!(
-                    out.consistency,
-                    Consistency::Consistent,
-                    "{at}: expected consistent"
+                        marker_mode,
+                        repair,
+                        check_rooted_over: true,
+                        always_check_deficits: false,
+                    },
+                    "taxonomy mismatch vs HermiT oracle",
                 );
-                assert!(
-                    out.complete && !out.stats.dl_over_budget && !out.stats.dl_rooted_over,
-                    "{at}: incomplete or over budget (complete={}, over={}, rooted_over={}, work={}, stored={}, peak_memory={})",
-                    out.complete,
-                    out.stats.dl_over_budget,
-                    out.stats.dl_rooted_over,
-                    out.stats.dl_work,
-                    out.stats.dl_stored,
-                    out.stats.peak_memory
-                );
-                if repair {
-                    assert_eq!(
-                        out.stats.dl_marker_deficits,
-                        [0, 0, 0],
-                        "{at}: non-zero marker deficits"
-                    );
-                }
-
-                let got = pairs(&out.taxonomy, &classes);
-                assert_eq!(got, want, "{at}: taxonomy mismatch vs HermiT oracle");
             }
         }
     }
