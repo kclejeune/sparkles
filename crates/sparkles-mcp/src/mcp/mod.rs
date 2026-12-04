@@ -74,6 +74,8 @@ mod credit_tests;
 #[cfg(test)]
 mod expiry_tests;
 #[cfg(test)]
+mod schemas_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::auth::{Level, Principal};
