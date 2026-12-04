@@ -18852,11 +18852,12 @@ fn parallel_full_sort_hands_off_wide_string_keys() {
             Expr::Lit(Id::UNDEF, Value::Str("#".repeat(4096).into())),
         ],
     );
-    // The final column fits with room for the old piece metadata, but a
-    // worker that runs out of room cannot stash its string in the transient.
+    // The final column fits with room for the old piece metadata and one last
+    // `CONCAT` buffer-to-`Arc<str>` conversion (~4 KiB), while remaining well
+    // below 4 workers' transient scratch so parallel workers still hand off.
     let mut expected: Vec<_> = (1..=table.len() as i64).collect();
     expected.sort_by_cached_key(i64::to_string);
-    assert_parallel_full_sort_at_budget(ctx, table, expr, 4 * 128, expected);
+    assert_parallel_full_sort_at_budget(ctx, table, expr, 4 * 128 + 4096, expected);
 }
 
 #[cfg(test)]

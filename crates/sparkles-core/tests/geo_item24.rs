@@ -7,6 +7,9 @@
 //!   and `400` errors on unknown options.
 #![cfg(feature = "geo")]
 
+mod common;
+
+use common::heap;
 use oxrdf::Term;
 use sparkles_core::geo::GeoConfig;
 use sparkles_core::io::{RdfFormat, Source};
@@ -16,6 +19,9 @@ use sparkles_core::sparql::{
 use sparkles_core::store::{Snapshot, Store, StoreOptions};
 use std::sync::Arc;
 use std::time::Instant;
+
+#[global_allocator]
+static A: heap::Counting = heap::Counting;
 
 const P: &str = "PREFIX ex: <http://example.org/> \
     PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
@@ -1229,6 +1235,15 @@ fn per_row_knn_admits_single_and_accumulated_secondary_sort_keys() {
          <http://example.org/rhuge> <http://example.org/huge> \"{huge_600k}\" .\n\
          <http://example.org/rhuge> <http://www.opengis.net/ont/geosparql#asWKT> \"POINT(0 0)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
     ));
+    // Two right-side rows at identical primary distance (0 m) to force secondary-key
+    // evaluation on tied primary keys in generic sorting.
+    for t in 0..2usize {
+        nt.push_str(&format!(
+            "<http://example.org/rtie{t}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/RTie> .\n\
+             <http://example.org/rtie{t}> <http://example.org/pad> \"{spaces_4k}\" .\n\
+             <http://example.org/rtie{t}> <http://www.opengis.net/ont/geosparql#asWKT> \"POINT(0 0)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"
+        ));
+    }
     for j in 0..80usize {
         nt.push_str(&format!(
             "<http://example.org/r{j}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/R> .\n\
@@ -1259,9 +1274,45 @@ fn per_row_knn_admits_single_and_accumulated_secondary_sort_keys() {
     assert!(find_op(ok.plan(), "SpatialKnn").is_some());
     assert_eq!(ok.rows().unwrap().len(), 80);
 
-    // Part A: oversized intermediate (CONCAT 32×4KiB = 128KiB -> ENCODE_FOR_URI 384KiB ->
-    // ENCODE_FOR_URI 640KiB) wrapped in STRLEN (0-heap integer final key) must be refused
-    // before allocating the oversized intermediate.
+    // Part A: nested string-amplifying secondary sort keys wrapped in STRLEN (0-heap
+    // integer final key) must admit simultaneous live input + buffer + Arc<str> allocations
+    // before allocating. With 16×4 KiB spaces on tied primary keys (`ex:RTie`), intermediate
+    // lengths are 64, 192, and 320 KiB: each single buffer is below the 512 KiB budget, while
+    // simultaneously live input (192 KiB) + buffer (320 KiB) + Arc copy (320 KiB) would total
+    // 832 KiB. Verify both the memory refusal and that actual counted heap peak stays below
+    // the 512 KiB budget.
+    let repeat_16 = (0..16).map(|_| "?p").collect::<Vec<_>>().join(", ");
+    let q_nested_16 = format!(
+        "{P}SELECT ?l ?r ?d {{ \
+           ?l a ex:L ; geo:asWKT ?wl . \
+           LATERAL {{ \
+             SELECT ?wl ?r ?d {{ \
+               ?r a ex:RTie ; ex:pad ?p ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+               FILTER(BOUND(?d)) \
+             }} ORDER BY ?d STRLEN(ENCODE_FOR_URI(ENCODE_FOR_URI(CONCAT({repeat_16})))) LIMIT 1 \
+           }} \
+         }}"
+    );
+    let _serial = heap::serial();
+    let (res_16, peak_16) = heap::peak(|| query(snap.clone(), &q_nested_16, &budgeted));
+    let err_16 = res_16
+        .err()
+        .expect("expected 16×4 KiB nested ENCODE_FOR_URI under STRLEN to exceed 512 KiB budget");
+    assert!(
+        matches!(
+            err_16,
+            sparkles_core::Error::BudgetExceeded(ref b)
+                if b.kind == sparkles_core::BudgetKind::Memory
+        ),
+        "expected BudgetExceeded(Memory) for 16×4 KiB nested intermediate, got {err_16:?}"
+    );
+    assert!(
+        peak_16 < budget as usize,
+        "16×4 KiB nested secondary key allocated {peak_16} bytes (budget {budget}), \
+         expected refusal before allocating the 320 KiB buffer"
+    );
+
     let repeat_32 = (0..32).map(|_| "?p").collect::<Vec<_>>().join(", ");
     let q_oversized_intermediate = format!(
         "SELECT ?l ?r ?d {{ \
@@ -1399,10 +1450,17 @@ ex:b a ex:B ; geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(1001
       }";
     let fast_bound = run(&snap, q_bound, &opts(true));
     let slow_bound = run(&snap, q_bound, &opts(false));
+    let bound_op = find_op(fast_bound.plan(), "SpatialKnn").unwrap_or_else(|| {
+        panic!(
+            "expected SpatialKnn for bound km filter: {:#?}",
+            fast_bound.plan()
+        )
+    });
     assert!(
-        find_op(fast_bound.plan(), "SpatialKnn").is_some(),
-        "expected SpatialKnn for bound kilometre filter: {:#?}",
-        fast_bound.plan()
+        bound_op.description.contains("<= 1.001 unit[1000m]")
+            && bound_op.description.contains("prune <= 1001m"),
+        "expected inclusive unit bound and prune envelope in plan description, got: {}",
+        bound_op.description
     );
     assert_eq!(sorted_rows(&fast_bound), sorted_rows(&slow_bound));
     assert_eq!(sorted_rows(&fast_bound), vec!["a b 1.001000"]);
@@ -1423,7 +1481,8 @@ ex:b a ex:B ; geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(1001
     assert_eq!(sorted_rows(&fast_rep), sorted_rows(&slow_rep));
     assert_eq!(sorted_rows(&fast_rep), vec!["a b"]);
 
-    // (d) Strict `< 1.001e0` excludes the exact boundary match in SpatialKnn
+    // (d) Strict `< 1.001e0` excludes the exact boundary match in SpatialKnn and labels
+    // the plan description accurately as strict `< 1.001` (not `(<= 1001m)`).
     let q_strict = "SELECT ?a ?b ?d { \
         ?a a ex:A ; geo:asWKT ?wl . \
         LATERAL { \
@@ -1436,7 +1495,14 @@ ex:b a ex:B ; geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(1001
       }";
     let fast_strict = run(&snap, q_strict, &opts(true));
     let slow_strict = run(&snap, q_strict, &opts(false));
-    assert!(find_op(fast_strict.plan(), "SpatialKnn").is_some());
+    let strict_op = find_op(fast_strict.plan(), "SpatialKnn").expect("expected SpatialKnn");
+    assert!(
+        strict_op.description.contains("< 1.001 unit[1000m]")
+            && strict_op.description.contains("prune <= 1001m")
+            && !strict_op.description.contains("(<= 1001m)"),
+        "expected strict unit bound and labelled prune envelope in plan description, got: {}",
+        strict_op.description
+    );
     assert_eq!(sorted_rows(&fast_strict), sorted_rows(&slow_strict));
     assert!(sorted_rows(&fast_strict).is_empty());
 }

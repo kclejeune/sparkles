@@ -1288,10 +1288,51 @@ fn b(v: bool) -> Val {
     Val::Id(Id::from_bool(v))
 }
 
+/// A computed expression result together with the live memory charge covering its
+/// allocated payload while consumers still hold it.
+struct ChargedVal<'c> {
+    val: Val,
+    charge: Option<super::ctx::Charge<'c>>,
+}
+
+impl<'c> ChargedVal<'c> {
+    #[inline]
+    fn uncharged(val: Val) -> Self {
+        Self { val, charge: None }
+    }
+}
+
+/// A function argument value together with the live memory charge of any freshly
+/// evaluated or decoded payload, released when the consumer drops the argument.
+struct ChargedArg<'r, 'c> {
+    val: Cow<'r, Value>,
+    _charge: Option<super::ctx::Charge<'c>>,
+}
+
+impl<'r> ChargedArg<'r, '_> {
+    #[inline]
+    fn into_owned(self) -> Value {
+        self.val.into_owned()
+    }
+}
+
+impl std::ops::Deref for ChargedArg<'_, '_> {
+    type Target = Value;
+
+    #[inline]
+    fn deref(&self) -> &Value {
+        &self.val
+    }
+}
+
 pub fn eval(e: &Expr, row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
+    eval_charged(e, row, ctx).map(|c| c.val)
+}
+
+fn eval_charged<'c>(e: &Expr, row: &Row<'_>, ctx: &'c Ctx) -> EvalResult<ChargedVal<'c>> {
     match e {
-        Expr::Const(id) => Ok(Val::Id(*id)),
-        Expr::Lit(id, v) => Ok(Val::Dec(*id, v.clone())),
+        Expr::Const(id) => Ok(ChargedVal::uncharged(Val::Id(*id))),
+        Expr::Lit(id, v) => Ok(ChargedVal::uncharged(Val::Dec(*id, v.clone()))),
         Expr::Var(v) => {
             let id = row.get(*v);
             if id.is_undef() {
@@ -1301,47 +1342,47 @@ pub fn eval(e: &Expr, row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
                 && let Some(Some(col)) = dec.get(c)
                 && let Some(val) = &col[row.i]
             {
-                Ok(Val::Dec(id, val.clone()))
+                Ok(ChargedVal::uncharged(Val::Dec(id, val.clone())))
             } else {
-                Ok(Val::Id(id))
+                Ok(ChargedVal::uncharged(Val::Id(id)))
             }
         }
-        Expr::Bound(v) => Ok(b(!row.get(*v).is_undef())),
+        Expr::Bound(v) => Ok(ChargedVal::uncharged(b(!row.get(*v).is_undef()))),
         Expr::Or(a, c) => {
             let x = ebv(a, row, ctx);
             if x == Ok(true) {
-                return Ok(b(true));
+                return Ok(ChargedVal::uncharged(b(true)));
             }
             if x.is_err() && ctx.has_memory_failure() {
                 return Err(TypeError);
             }
             let y = ebv(c, row, ctx);
             match (x, y) {
-                (_, Ok(true)) => Ok(b(true)),
-                (Ok(false), Ok(false)) => Ok(b(false)),
+                (_, Ok(true)) => Ok(ChargedVal::uncharged(b(true))),
+                (Ok(false), Ok(false)) => Ok(ChargedVal::uncharged(b(false))),
                 _ => Err(TypeError),
             }
         }
         Expr::And(a, c) => {
             let x = ebv(a, row, ctx);
             if x == Ok(false) {
-                return Ok(b(false));
+                return Ok(ChargedVal::uncharged(b(false)));
             }
             if x.is_err() && ctx.has_memory_failure() {
                 return Err(TypeError);
             }
             let y = ebv(c, row, ctx);
             match (x, y) {
-                (_, Ok(false)) => Ok(b(false)),
-                (Ok(true), Ok(true)) => Ok(b(true)),
+                (_, Ok(false)) => Ok(ChargedVal::uncharged(b(false))),
+                (Ok(true), Ok(true)) => Ok(ChargedVal::uncharged(b(true))),
                 _ => Err(TypeError),
             }
         }
-        Expr::Not(a) => Ok(b(!ebv(a, row, ctx)?)),
+        Expr::Not(a) => Ok(ChargedVal::uncharged(b(!ebv(a, row, ctx)?))),
         Expr::Eq(a, c) => {
-            let x = eval(a, row, ctx)?;
-            let y = eval(c, row, ctx)?;
-            Ok(b(val_eq(x, y, ctx)?))
+            let x = eval_charged(a, row, ctx)?;
+            let y = eval_charged(c, row, ctx)?;
+            Ok(ChargedVal::uncharged(b(val_eq(x.val, y.val, ctx)?)))
         }
         Expr::SameTerm(a, c) => {
             let x = eval(a, row, ctx)?.into_id(ctx);
@@ -1352,13 +1393,13 @@ pub fn eval(e: &Expr, row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
             if ctx.has_memory_failure() {
                 return Err(TypeError);
             }
-            Ok(b(x == y))
+            Ok(ChargedVal::uncharged(b(x == y)))
         }
         Expr::Cmp(a, c, op) => {
-            let x = eval(a, row, ctx)?;
-            let y = eval(c, row, ctx)?;
-            let o = val_cmp(x, y, ctx)?;
-            Ok(b(match o {
+            let x = eval_charged(a, row, ctx)?;
+            let y = eval_charged(c, row, ctx)?;
+            let o = val_cmp(x.val, y.val, ctx)?;
+            Ok(ChargedVal::uncharged(b(match o {
                 None => false,
                 Some(o) => match op {
                     CmpOp::Lt => o == Ordering::Less,
@@ -1366,14 +1407,14 @@ pub fn eval(e: &Expr, row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
                     CmpOp::Gt => o == Ordering::Greater,
                     CmpOp::Ge => o != Ordering::Less,
                 },
-            }))
+            })))
         }
         Expr::In(a, list) => {
-            let x = eval(a, row, ctx)?;
+            let x = eval_charged(a, row, ctx)?;
             let mut err = false;
             for e in list {
-                match eval(e, row, ctx).and_then(|y| val_eq(x.clone(), y, ctx)) {
-                    Ok(true) => return Ok(b(true)),
+                match eval_charged(e, row, ctx).and_then(|y| val_eq(x.val.clone(), y.val, ctx)) {
+                    Ok(true) => return Ok(ChargedVal::uncharged(b(true))),
                     Ok(false) => {}
                     Err(_) => {
                         if ctx.has_memory_failure() {
@@ -1383,7 +1424,11 @@ pub fn eval(e: &Expr, row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
                     }
                 }
             }
-            if err { Err(TypeError) } else { Ok(b(false)) }
+            if err {
+                Err(TypeError)
+            } else {
+                Ok(ChargedVal::uncharged(b(false)))
+            }
         }
         Expr::Arith(a, c, op) => {
             let x = eval(a, row, ctx)?.value(ctx)?;
@@ -1399,81 +1444,81 @@ pub fn eval(e: &Expr, row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
                 (Value::DateTime(d), Value::DateTime(e), NumOp::Sub) => {
                     return d
                         .checked_sub(*e)
-                        .map(|r| Val::V(Value::DayTime(r)))
+                        .map(|r| ChargedVal::uncharged(Val::V(Value::DayTime(r))))
                         .ok_or(TypeError);
                 }
                 (Value::DateTime(d), Value::DayTime(e), NumOp::Add) => {
                     return d
                         .checked_add_day_time_duration(*e)
-                        .map(|r| Val::V(Value::DateTime(r)))
+                        .map(|r| ChargedVal::uncharged(Val::V(Value::DateTime(r))))
                         .ok_or(TypeError);
                 }
                 (Value::DateTime(d), Value::DayTime(e), NumOp::Sub) => {
                     return d
                         .checked_sub_day_time_duration(*e)
-                        .map(|r| Val::V(Value::DateTime(r)))
+                        .map(|r| ChargedVal::uncharged(Val::V(Value::DateTime(r))))
                         .ok_or(TypeError);
                 }
                 (Value::DateTime(d), Value::YearMonth(e), NumOp::Add) => {
                     return d
                         .checked_add_year_month_duration(*e)
-                        .map(|r| Val::V(Value::DateTime(r)))
+                        .map(|r| ChargedVal::uncharged(Val::V(Value::DateTime(r))))
                         .ok_or(TypeError);
                 }
                 (Value::DateTime(d), Value::Duration(e), NumOp::Add) => {
                     return d
                         .checked_add_duration(*e)
-                        .map(|r| Val::V(Value::DateTime(r)))
+                        .map(|r| ChargedVal::uncharged(Val::V(Value::DateTime(r))))
                         .ok_or(TypeError);
                 }
                 (Value::DateTime(d), Value::Duration(e), NumOp::Sub) => {
                     return d
                         .checked_sub_duration(*e)
-                        .map(|r| Val::V(Value::DateTime(r)))
+                        .map(|r| ChargedVal::uncharged(Val::V(Value::DateTime(r))))
                         .ok_or(TypeError);
                 }
                 (Value::Date(d), Value::Date(e), NumOp::Sub) => {
                     return d
                         .checked_sub(*e)
-                        .map(|r| Val::V(Value::DayTime(r)))
+                        .map(|r| ChargedVal::uncharged(Val::V(Value::DayTime(r))))
                         .ok_or(TypeError);
                 }
                 (Value::DayTime(d), Value::DayTime(e), NumOp::Add) => {
                     return d
                         .checked_add(*e)
-                        .map(|r| Val::V(Value::DayTime(r)))
+                        .map(|r| ChargedVal::uncharged(Val::V(Value::DayTime(r))))
                         .ok_or(TypeError);
                 }
                 (Value::DayTime(d), Value::DayTime(e), NumOp::Sub) => {
                     return d
                         .checked_sub(*e)
-                        .map(|r| Val::V(Value::DayTime(r)))
+                        .map(|r| ChargedVal::uncharged(Val::V(Value::DayTime(r))))
                         .ok_or(TypeError);
                 }
                 (Value::YearMonth(d), Value::YearMonth(e), NumOp::Add) => {
                     return d
                         .checked_add(*e)
-                        .map(|r| Val::V(Value::YearMonth(r)))
+                        .map(|r| ChargedVal::uncharged(Val::V(Value::YearMonth(r))))
                         .ok_or(TypeError);
                 }
                 (Value::YearMonth(d), Value::YearMonth(e), NumOp::Sub) => {
                     return d
                         .checked_sub(*e)
-                        .map(|r| Val::V(Value::YearMonth(r)))
+                        .map(|r| ChargedVal::uncharged(Val::V(Value::YearMonth(r))))
                         .ok_or(TypeError);
                 }
                 // ARQ's and F&O's other operators on dates, times and durations
                 _ => {
                     if let Some(r) = fnlib::temporal(&x, &y, &op) {
-                        return r.map(Val::V);
+                        return r.map(|v| ChargedVal::uncharged(Val::V(v)));
                     }
                 }
             }
-            arith(op, &x, &y).map(Val::V)
+            arith(op, &x, &y).map(|v| ChargedVal::uncharged(Val::V(v)))
         }
         Expr::Neg(a) => {
             let x = eval(a, row, ctx)?.value(ctx)?;
-            Ok(Val::V(match Num::of(&x)? {
+            Ok(ChargedVal::uncharged(Val::V(match Num::of(&x)? {
                 Num::Integer(i) => i.checked_neg().map(Value::Integer).unwrap_or_else(|| {
                     Value::from_bigint(super::bignum::BigInt::from_i64(i64::from(i)).negated())
                 }),
@@ -1484,23 +1529,23 @@ pub fn eval(e: &Expr, row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
                 Num::BigDecimal(d) => Value::from_bigdec(d.negated()),
                 Num::Float(f) => Value::Float(-f),
                 Num::Double(d) => Value::Double(-d),
-            }))
+            })))
         }
         Expr::Pos(a) => {
             let x = eval(a, row, ctx)?.value(ctx)?;
             Num::of(&x)?;
-            Ok(Val::V(x))
+            Ok(ChargedVal::uncharged(Val::V(x)))
         }
         Expr::If(c, t, f) => {
             if ebv(c, row, ctx)? {
-                eval(t, row, ctx)
+                eval_charged(t, row, ctx)
             } else {
-                eval(f, row, ctx)
+                eval_charged(f, row, ctx)
             }
         }
         Expr::Coalesce(l) => {
             for e in l {
-                match eval(e, row, ctx) {
+                match eval_charged(e, row, ctx) {
                     Ok(v) => return Ok(v),
                     Err(_) if ctx.has_memory_failure() => return Err(TypeError),
                     Err(_) => {}
@@ -1510,18 +1555,18 @@ pub fn eval(e: &Expr, row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
         }
         Expr::Exists(spec) => {
             if let Some(found) = row.exists.and_then(|a| a.get(spec, row.table, row.i)) {
-                return Ok(b(found));
+                return Ok(ChargedVal::uncharged(b(found)));
             }
             let key: Vec<Id> = spec.vars.iter().map(|&v| spec.value(row, v)).collect();
             // nothing to substitute: one answer for every such row
             let unbound = !ctx.calls_extensions && key.iter().all(|id| id.is_undef());
             if unbound && let Some(&r) = spec.unbound.get() {
-                return Ok(b(r));
+                return Ok(ChargedVal::uncharged(b(r)));
             }
             if !ctx.calls_extensions
                 && let Some(&r) = spec.memo.lock().get(&key)
             {
-                return Ok(b(r));
+                return Ok(ChargedVal::uncharged(b(r)));
             }
             let r = super::exists::per_row(|| {
                 super::plan::eval_exists(ctx, spec, &key, &row.table.vars)
@@ -1539,9 +1584,9 @@ pub fn eval(e: &Expr, row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
             } else if !ctx.calls_extensions {
                 spec.remember(ctx, key, r);
             }
-            Ok(b(r))
+            Ok(ChargedVal::uncharged(b(r)))
         }
-        Expr::Call(f, args) => call(f, args, row, ctx),
+        Expr::Call(f, args) => call_charged(f, args, row, ctx),
     }
 }
 
@@ -1667,21 +1712,70 @@ pub(crate) fn arg<'r>(
     row: &'r Row<'_>,
     ctx: &Ctx,
 ) -> EvalResult<Cow<'r, Value>> {
+    arg_charged(args, i, row, ctx).map(|a| a.val)
+}
+
+/// Evaluate a function argument while keeping any freshly computed or decoded payload
+/// charged against `ctx` until the caller drops the returned guard.
+fn arg_charged<'r, 'c>(
+    args: &'r [Expr],
+    i: usize,
+    row: &'r Row<'_>,
+    ctx: &'c Ctx,
+) -> EvalResult<ChargedArg<'r, 'c>> {
     let e = args.get(i).ok_or(TypeError)?;
     match e {
-        Expr::Lit(_, v) => Ok(Cow::Borrowed(v)),
+        Expr::Lit(_, v) => Ok(ChargedArg {
+            val: Cow::Borrowed(v),
+            _charge: None,
+        }),
         Expr::Var(var) => {
             if let Some(dec) = row.dec
                 && let Some(c) = row.map.get(*var as usize).copied().flatten()
                 && let Some(Some(col)) = dec.get(c)
                 && let Some(val) = &col[row.i]
             {
-                return Ok(Cow::Borrowed(val));
+                return Ok(ChargedArg {
+                    val: Cow::Borrowed(val),
+                    _charge: None,
+                });
             }
-            Ok(Cow::Owned(eval(e, row, ctx)?.value(ctx)?))
+            let id = row.get(*var);
+            if id.is_undef() {
+                return Err(TypeError);
+            }
+            decode_charged_id(ctx, id)
         }
-        _ => Ok(Cow::Owned(eval(e, row, ctx)?.value(ctx)?)),
+        _ => {
+            let ChargedVal { val, charge } = eval_charged(e, row, ctx)?;
+            match val {
+                Val::V(v) | Val::Dec(_, v) => Ok(ChargedArg {
+                    val: Cow::Owned(v),
+                    _charge: charge,
+                }),
+                Val::Id(id) => decode_charged_id(ctx, id),
+            }
+        }
     }
+}
+
+fn decode_charged_id<'r, 'c>(ctx: &'c Ctx, id: Id) -> EvalResult<ChargedArg<'r, 'c>> {
+    let charge = ctx.charge(0).map_err(|error| {
+        ctx.fail_memory(&error);
+        TypeError
+    })?;
+    let val = ctx
+        .value_checked_into(id, &charge)
+        .map_err(|error| {
+            ctx.fail_memory(&error);
+            TypeError
+        })?
+        .ok_or(TypeError)?;
+    let _charge = (charge.bytes() > 0).then_some(charge);
+    Ok(ChargedArg {
+        val: Cow::Owned(val),
+        _charge,
+    })
 }
 
 /// SPARQL 17.4.3.1.2 argument compatibility, including RDF 1.2 base direction.
@@ -1765,13 +1859,53 @@ fn round_half_up_double(d: f64) -> f64 {
     (d + 0.5).floor()
 }
 
-fn call(f: &Func, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
+fn call_charged<'c>(
+    f: &Func,
+    args: &[Expr],
+    row: &Row<'_>,
+    ctx: &'c Ctx,
+) -> EvalResult<ChargedVal<'c>> {
     match f {
-        Func::Builtin(f) => builtin(f, args, row, ctx),
-        Func::Cast(dt) => cast(dt, arg(args, 0, row, ctx)?.into_owned(), ctx),
-        Func::Ext(iri) => extension(iri, args, row, ctx),
-        Func::Registered(descriptor) => registered(descriptor, args, row, ctx),
+        Func::Builtin(f) => builtin_charged(f, args, row, ctx),
+        Func::Cast(dt) => {
+            let v = arg_charged(args, 0, row, ctx)?;
+            cast(dt, v.into_owned(), ctx).map(ChargedVal::uncharged)
+        }
+        Func::Ext(iri) => extension_charged(iri, args, row, ctx),
+        Func::Registered(descriptor) => {
+            registered(descriptor, args, row, ctx).map(ChargedVal::uncharged)
+        }
     }
+}
+
+fn extension_charged<'c>(
+    iri: &str,
+    args: &[Expr],
+    row: &Row<'_>,
+    ctx: &'c Ctx,
+) -> EvalResult<ChargedVal<'c>> {
+    if let Some(l) = iri.strip_prefix(FN) {
+        let alias = match l {
+            "string-length" => Some(Function::StrLen),
+            "substring" => Some(Function::SubStr),
+            "upper-case" => Some(Function::UCase),
+            "lower-case" => Some(Function::LCase),
+            "contains" => Some(Function::Contains),
+            "starts-with" => Some(Function::StrStarts),
+            "ends-with" => Some(Function::StrEnds),
+            "substring-before" => Some(Function::StrBefore),
+            "substring-after" => Some(Function::StrAfter),
+            "concat" => Some(Function::Concat),
+            "matches" => Some(Function::Regex),
+            "replace" => Some(Function::Replace),
+            "encode-for-uri" => Some(Function::EncodeForUri),
+            _ => None,
+        };
+        if let Some(f) = alias {
+            return builtin_charged(&f, args, row, ctx);
+        }
+    }
+    extension(iri, args, row, ctx).map(ChargedVal::uncharged)
 }
 
 fn registered(
@@ -1854,11 +1988,16 @@ fn registered(
     Ok(Val::Id(id))
 }
 
-fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<Val> {
+fn builtin_charged<'c>(
+    f: &Function,
+    args: &[Expr],
+    row: &Row<'_>,
+    ctx: &'c Ctx,
+) -> EvalResult<ChargedVal<'c>> {
     use Function as F;
-    let a0 = || arg(args, 0, row, ctx);
-    let a1 = || arg(args, 1, row, ctx);
-    let a2 = || arg(args, 2, row, ctx);
+    let a0 = || arg_charged(args, 0, row, ctx);
+    let a1 = || arg_charged(args, 1, row, ctx);
+    let a2 = || arg_charged(args, 2, row, ctx);
     let id0 = || -> EvalResult<Id> {
         let id = eval(args.first().ok_or(TypeError)?, row, ctx)?.into_id(ctx);
         if ctx.has_memory_failure() {
@@ -1866,17 +2005,49 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
         }
         Ok(id)
     };
-    Ok(match f {
+    Ok(ChargedVal::uncharged(match f {
         F::Str => {
-            let v = eval(&args[0], row, ctx)?;
-            if let Some(id) = v.id() {
-                match ctx.term(id) {
-                    Some(Term::Literal(l)) => return Ok(s(l.value())),
-                    None if ctx.has_memory_failure() => return Err(TypeError),
-                    _ => {}
+            let v = eval_charged(args.first().ok_or(TypeError)?, row, ctx)?;
+            if let Some(id) = v.val.id() {
+                let charge = ctx.charge(0).map_err(|error| {
+                    ctx.fail_memory(&error);
+                    TypeError
+                })?;
+                if let Some(Term::Literal(l)) =
+                    ctx.term_checked_into(id, &charge).map_err(|error| {
+                        ctx.fail_memory(&error);
+                        TypeError
+                    })?
+                {
+                    let lex = l.value();
+                    let arc_bytes = if lex.is_empty() {
+                        0
+                    } else {
+                        (lex.len() as u64).saturating_add(16)
+                    };
+                    if arc_bytes > 0 {
+                        charge
+                            .cover((lex.len() as u64).saturating_add(arc_bytes), 0)
+                            .map_err(|error| {
+                                ctx.fail_memory(&error);
+                                TypeError
+                            })?;
+                    }
+                    let val = s(lex);
+                    drop(l);
+                    let _ = charge.resize(arc_bytes);
+                    return Ok(ChargedVal {
+                        val,
+                        charge: (arc_bytes > 0).then_some(charge),
+                    });
                 }
             }
-            s(v.value(ctx)?.lexical()?)
+            let ChargedVal { val, charge } = v;
+            let lex = val.value(ctx)?.lexical()?;
+            return Ok(ChargedVal {
+                val: s(lex),
+                charge,
+            });
         }
         F::Lang => match a0()?.into_owned() {
             Value::Lang(_, l) | Value::LangDir(_, l, _) => s(l),
@@ -1999,42 +2170,67 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
             Num::Double(d) => Value::Double(round_half_up_double(d.into()).into()),
         }),
         F::Concat => {
-            // the result keeps a language tag (and base direction) only if every
-            // argument has the same one
+            // Stream arguments one at a time so evaluated inputs are never buffered in
+            // parallel, admit every growth reallocation and the `String` + `Arc<str>`
+            // conversion overlap up front, and keep the retained `Arc<str>` charged
+            // through its consumers.
             type Tag = Option<(Arc<str>, Option<oxrdf::BaseDirection>)>;
-            let mut vals = Vec::with_capacity(args.len());
-            let mut total = 0usize;
+            let mut out = String::new();
+            let scratch = ctx.charge(0).map_err(|error| {
+                ctx.fail_memory(&error);
+                TypeError
+            })?;
             let mut tag: Option<Tag> = None;
             for i in 0..args.len() {
-                let v = arg(args, i, row, ctx)?;
+                let v = arg_charged(args, i, row, ctx)?;
                 let (st, ld) = v.string_arg_dir()?;
-                total = total.saturating_add(st.len());
+                let next_len = out.len().saturating_add(st.len());
+                if next_len > out.capacity() {
+                    let next_cap = next_len.max(out.capacity().saturating_mul(2));
+                    let realloc_peak = if out.capacity() > 0 {
+                        (out.capacity() as u64).saturating_add(next_cap as u64)
+                    } else {
+                        next_cap as u64
+                    };
+                    scratch.cover(realloc_peak, 0).map_err(|error| {
+                        ctx.fail_memory(&error);
+                        TypeError
+                    })?;
+                    out.reserve_exact(next_cap - out.len());
+                    let _ = scratch.resize(out.capacity() as u64);
+                }
+                out.push_str(st);
                 let t: Tag = ld.map(|(l, d)| (l.into(), d));
                 tag = match tag {
                     None => Some(t),
                     Some(prev) if prev == t => Some(prev),
                     Some(_) => Some(None),
                 };
-                vals.push(v);
             }
-            let _scratch = if total > 0 {
-                Some(ctx.charge(total as u64).map_err(|error| {
-                    ctx.fail_memory(&error);
-                    TypeError
-                })?)
+            let arc_bytes = if out.is_empty() {
+                0
             } else {
-                None
+                (out.len() as u64).saturating_add(16)
             };
-            let mut out = String::with_capacity(total);
-            for v in &vals {
-                let (st, _) = v.string_arg_dir()?;
-                out.push_str(st);
+            if arc_bytes > 0 {
+                scratch
+                    .cover((out.capacity() as u64).saturating_add(arc_bytes), 0)
+                    .map_err(|error| {
+                        ctx.fail_memory(&error);
+                        TypeError
+                    })?;
             }
-            match tag {
-                Some(Some((l, Some(d)))) => Val::V(Value::LangDir(out.into(), l, d)),
-                Some(Some((l, None))) => Val::V(Value::Lang(out.into(), l)),
-                _ => s(out),
-            }
+            let arc: Arc<str> = out.into();
+            let _ = scratch.resize(arc_bytes);
+            let val = match tag {
+                Some(Some((l, Some(d)))) => Val::V(Value::LangDir(arc, l, d)),
+                Some(Some((l, None))) => Val::V(Value::Lang(arc, l)),
+                _ => Val::V(Value::Str(arc)),
+            };
+            return Ok(ChargedVal {
+                val,
+                charge: (arc_bytes > 0).then_some(scratch),
+            });
         }
         F::SubStr => {
             let v = a0()?;
@@ -2064,15 +2260,22 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
                 Some((s, e)) => &st[s..e],
                 None => "",
             };
-            let _scratch = if !slice.is_empty() {
-                Some(ctx.charge(slice.len() as u64).map_err(|error| {
+            let arc_bytes = if slice.is_empty() {
+                0
+            } else {
+                (slice.len() as u64).saturating_add(16)
+            };
+            let charge = if arc_bytes > 0 {
+                Some(ctx.charge(arc_bytes).map_err(|error| {
                     ctx.fail_memory(&error);
                     TypeError
                 })?)
             } else {
                 None
             };
-            same_kind(l, slice)
+            let val = same_kind(l, slice);
+            drop(v);
+            return Ok(ChargedVal { val, charge });
         }
         F::StrLen => {
             let v = a0()?;
@@ -2086,7 +2289,7 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
             let p = a1()?;
             let r = a2()?;
             let f = if args.len() > 3 {
-                Some(arg(args, 3, row, ctx)?)
+                Some(arg_charged(args, 3, row, ctx)?)
             } else {
                 None
             };
@@ -2119,7 +2322,29 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
                 })?
                 .flatten()
                 .ok_or(TypeError)?;
-            same_kind(l, output)
+            let arc_bytes = if output.is_empty() {
+                0
+            } else {
+                (output.len() as u64).saturating_add(16)
+            };
+            let peak = (output.capacity() as u64).saturating_add(arc_bytes);
+            let charge = if peak > 0 {
+                Some(ctx.charge(peak).map_err(|error| {
+                    ctx.fail_memory(&error);
+                    TypeError
+                })?)
+            } else {
+                None
+            };
+            let val = same_kind(l, output);
+            drop(v);
+            if let Some(c) = &charge {
+                let _ = c.resize(arc_bytes);
+            }
+            return Ok(ChargedVal {
+                val,
+                charge: charge.filter(|_| arc_bytes > 0),
+            });
         }
         F::UCase => {
             let v = a0()?;
@@ -2128,15 +2353,26 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
                 .chars()
                 .map(|c| c.to_uppercase().map(char::len_utf8).sum::<usize>())
                 .sum();
-            let _scratch = if out_len > 0 {
-                Some(ctx.charge(out_len as u64).map_err(|error| {
+            let arc_bytes = if out_len > 0 {
+                (out_len as u64).saturating_add(16)
+            } else {
+                0
+            };
+            let peak = (out_len as u64).saturating_add(arc_bytes);
+            let charge = if peak > 0 {
+                Some(ctx.charge(peak).map_err(|error| {
                     ctx.fail_memory(&error);
                     TypeError
                 })?)
             } else {
                 None
             };
-            same_kind(l, st.to_uppercase())
+            let val = same_kind(l, st.to_uppercase());
+            drop(v);
+            if let Some(c) = &charge {
+                let _ = c.resize(arc_bytes);
+            }
+            return Ok(ChargedVal { val, charge });
         }
         F::LCase => {
             let v = a0()?;
@@ -2145,15 +2381,26 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
                 .chars()
                 .map(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>())
                 .sum();
-            let _scratch = if out_len > 0 {
-                Some(ctx.charge(out_len as u64).map_err(|error| {
+            let arc_bytes = if out_len > 0 {
+                (out_len as u64).saturating_add(16)
+            } else {
+                0
+            };
+            let peak = (out_len as u64).saturating_add(arc_bytes);
+            let charge = if peak > 0 {
+                Some(ctx.charge(peak).map_err(|error| {
                     ctx.fail_memory(&error);
                     TypeError
                 })?)
             } else {
                 None
             };
-            same_kind(l, st.to_lowercase())
+            let val = same_kind(l, st.to_lowercase());
+            drop(v);
+            if let Some(c) = &charge {
+                let _ = c.resize(arc_bytes);
+            }
+            return Ok(ChargedVal { val, charge });
         }
         F::EncodeForUri => {
             let v = a0()?;
@@ -2174,8 +2421,16 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
                     }
                 })
                 .sum();
-            let _scratch = if encoded_len > 0 {
-                Some(ctx.charge(encoded_len as u64).map_err(|error| {
+            let arc_bytes = if encoded_len > 0 {
+                (encoded_len as u64).saturating_add(16)
+            } else {
+                0
+            };
+            // Cover both the temporary `String` buffer and its `Arc<str>` copy while
+            // the input argument's own charge remains live.
+            let peak = (encoded_len as u64).saturating_add(arc_bytes);
+            let charge = if peak > 0 {
+                Some(ctx.charge(peak).map_err(|error| {
                     ctx.fail_memory(&error);
                     TypeError
                 })?)
@@ -2186,7 +2441,12 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
             for chunk in percent_encoding::utf8_percent_encode(st, SET) {
                 out.push_str(chunk);
             }
-            s(out)
+            let val = s(out);
+            drop(v);
+            if let Some(c) = &charge {
+                let _ = c.resize(arc_bytes);
+            }
+            return Ok(ChargedVal { val, charge });
         }
         F::Contains | F::StrStarts | F::StrEnds | F::StrBefore | F::StrAfter => {
             let x = a0()?;
@@ -2203,30 +2463,46 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
                 F::StrBefore => match xs.find(ys) {
                     Some(i) => {
                         let slice = &xs[..i];
-                        let _scratch = if !slice.is_empty() {
-                            Some(ctx.charge(slice.len() as u64).map_err(|error| {
+                        let arc_bytes = if slice.is_empty() {
+                            0
+                        } else {
+                            (slice.len() as u64).saturating_add(16)
+                        };
+                        let charge = if arc_bytes > 0 {
+                            Some(ctx.charge(arc_bytes).map_err(|error| {
                                 ctx.fail_memory(&error);
                                 TypeError
                             })?)
                         } else {
                             None
                         };
-                        same_kind(xl, slice)
+                        let val = same_kind(xl, slice);
+                        drop(x);
+                        drop(y);
+                        return Ok(ChargedVal { val, charge });
                     }
                     None => s(""),
                 },
                 _ => match xs.find(ys) {
                     Some(i) => {
                         let rest = &xs[i + ys.len()..];
-                        let _scratch = if !rest.is_empty() {
-                            Some(ctx.charge(rest.len() as u64).map_err(|error| {
+                        let arc_bytes = if rest.is_empty() {
+                            0
+                        } else {
+                            (rest.len() as u64).saturating_add(16)
+                        };
+                        let charge = if arc_bytes > 0 {
+                            Some(ctx.charge(arc_bytes).map_err(|error| {
                                 ctx.fail_memory(&error);
                                 TypeError
                             })?)
                         } else {
                             None
                         };
-                        same_kind(xl, rest)
+                        let val = same_kind(xl, rest);
+                        drop(x);
+                        drop(y);
+                        return Ok(ChargedVal { val, charge });
                     }
                     None => s(""),
                 },
@@ -2250,7 +2526,7 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
                     F::Minutes => int(if time { mi.into() } else { 0 }),
                     _ => None,
                 } {
-                    return Ok(v);
+                    return Ok(ChargedVal::uncharged(v));
                 }
             }
             let v = a0()?;
@@ -2323,11 +2599,24 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
             let v = a0()?;
             let l = a1()?;
             let st = v.as_str().ok_or(TypeError)?;
-            let l = l.as_str().ok_or(TypeError)?;
-            if l.is_empty() {
+            let l_str = l.as_str().ok_or(TypeError)?;
+            if l_str.is_empty() {
                 return Err(TypeError);
             }
-            Val::V(Value::Lang(st.into(), l.to_ascii_lowercase().into()))
+            let arc_bytes = (st.len() as u64)
+                .saturating_add(l_str.len() as u64)
+                .saturating_add(32);
+            let charge = ctx.charge(arc_bytes).map_err(|error| {
+                ctx.fail_memory(&error);
+                TypeError
+            })?;
+            let val = Val::V(Value::Lang(st.into(), l_str.to_ascii_lowercase().into()));
+            drop(v);
+            drop(l);
+            return Ok(ChargedVal {
+                val,
+                charge: Some(charge),
+            });
         }
         F::StrDt => {
             let v = a0()?;
@@ -2336,10 +2625,22 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
             let Value::Iri(dt) = dt.into_owned() else {
                 return Err(TypeError);
             };
-            Val::V(Value::from_literal(&Literal::new_typed_literal(
+            let arc_bytes = (st.len() as u64)
+                .saturating_add(dt.len() as u64)
+                .saturating_add(32);
+            let charge = ctx.charge(arc_bytes).map_err(|error| {
+                ctx.fail_memory(&error);
+                TypeError
+            })?;
+            let val = Val::V(Value::from_literal(&Literal::new_typed_literal(
                 st,
                 NamedNode::new_unchecked(&*dt),
-            )))
+            )));
+            drop(v);
+            return Ok(ChargedVal {
+                val,
+                charge: Some(charge),
+            });
         }
         F::IsIri => b(ctx.kind(id0()?) == TermKind::Iri),
         F::IsBlank => b(ctx.kind(id0()?) == TermKind::BNode),
@@ -2365,7 +2666,7 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
                 })?
                 .ok_or(TypeError)?)
         }
-        F::Custom(iri) => return extension(iri.as_str(), args, row, ctx),
+        F::Custom(iri) => return extension_charged(iri.as_str(), args, row, ctx),
         // ---- SPARQL 1.2 -------------------------------------------------------------
         F::Triple => {
             let decode = ctx.charge(0).map_err(|e| {
@@ -2465,24 +2766,38 @@ fn builtin(f: &Function, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<
         F::StrLangDir => {
             let (v, l, d) = (a0()?, a1()?, a2()?);
             let st = v.as_str().ok_or(TypeError)?;
-            let l = l.as_str().ok_or(TypeError)?;
+            let l_str = l.as_str().ok_or(TypeError)?;
             let dir = match d.as_str().ok_or(TypeError)? {
                 "ltr" => oxrdf::BaseDirection::Ltr,
                 "rtl" => oxrdf::BaseDirection::Rtl,
                 _ => return Err(TypeError),
             };
-            if l.is_empty() {
+            if l_str.is_empty() {
                 return Err(TypeError);
             }
-            Val::V(Value::LangDir(
+            let arc_bytes = (st.len() as u64)
+                .saturating_add(l_str.len() as u64)
+                .saturating_add(32);
+            let charge = ctx.charge(arc_bytes).map_err(|error| {
+                ctx.fail_memory(&error);
+                TypeError
+            })?;
+            let val = Val::V(Value::LangDir(
                 st.into(),
-                l.to_ascii_lowercase().into(),
+                l_str.to_ascii_lowercase().into(),
                 dir,
-            ))
+            ));
+            drop(v);
+            drop(l);
+            drop(d);
+            return Ok(ChargedVal {
+                val,
+                charge: Some(charge),
+            });
         }
         #[allow(unreachable_patterns)]
         _ => return Err(TypeError),
-    })
+    }))
 }
 
 pub const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -2834,7 +3149,7 @@ fn extension(iri: &str, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> EvalResult<V
             _ => Err(TypeError),
         };
     }
-    let fb = |f: Function| builtin(&f, args, row, ctx);
+    let fb = |f: Function| builtin_charged(&f, args, row, ctx).map(|c| c.val);
     // an xsd:integer argument (a precision, an index)
     let int = |i: usize| -> EvalResult<i64> {
         match Num::of(&*a(i)?)? {

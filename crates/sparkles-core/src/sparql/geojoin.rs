@@ -1578,14 +1578,25 @@ mod on {
             h.field(&[u8::from(*asc)]);
             h.field(e.cache_key(ctx).as_bytes());
         }
+        let bound_desc = match (max_units, max_metres) {
+            (Some((u, inc_u)), Some((m, inc_m))) => format!(
+                " ({} {u} unit[{metres_per_unit}m], prune {} {m:.0}m)",
+                if inc_u { "<=" } else { "<" },
+                if inc_m { "<=" } else { "<" }
+            ),
+            (Some((u, inc_u)), None) => format!(
+                " ({} {u} unit[{metres_per_unit}m])",
+                if inc_u { "<=" } else { "<" }
+            ),
+            (None, Some((m, inc))) => format!(" ({} {m:.0}m)", if inc { "<=" } else { "<" }),
+            (None, None) => String::new(),
+        };
         let mut desc = format!(
             "per-row {} nearest {} to {}{}",
             limit,
             name(ctx, right_geom_var),
             name(ctx, left_geom_var),
-            max_metres.map_or_else(String::new, |(m, inc)| {
-                format!(" ({} {m:.0}m)", if inc { "<=" } else { "<" })
-            })
+            bound_desc
         );
         if !post_filters.is_empty() {
             let fs: Vec<_> = post_filters.iter().map(|f| f.display(ctx)).collect();
