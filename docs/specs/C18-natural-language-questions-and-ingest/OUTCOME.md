@@ -689,7 +689,7 @@ own small benchmark and mock models, because a real run needs the operator's key
 - `sparkles serve` panicked in debug builds when two flattened argument structs shared
   the name `ServeArgs`. The ingestion flags are now `IngestServeArgs`.
 
-**Tests.** `crates/sparkles-mcp/src/ingest/tests.rs` runs the routes against mock
+**Tests.** `crates/sparkles-assist/src/ingest/tests.rs` runs the routes against mock
 providers. `a54_pdf_pages_and_spans`, `a55_needs_ocr` and
 `a56_conversion_is_deterministic` cover A54 to A56 with PDFs written by
 `ingest/fixtures.rs`, and `a56_without_pdf_feature` the refusal without `pdf`.
@@ -810,9 +810,9 @@ a model. Every test runs against mock providers.
 
 **Tests.** `crates/sparkles-core/src/sparql/plan_fidelity_tests.rs` covers ids, skipped
 nodes, reruns, cache hits, the shapes of each query form, pushed filters, failed
-queries and streamed plans. `crates/sparkles-mcp/src/explain/tests.rs` covers the
+queries and streamed plans. `crates/sparkles-assist/src/explain/tests.rs` covers the
 notes, the template, partial counts, hidden estimates, streamed plans and the model
-checks. `crates/sparkles-mcp/src/explain/http_tests.rs` covers A44 in
+checks. `crates/sparkles-assist/src/explain/http_tests.rs` covers A44 in
 `a44_a_run_is_explained_without_a_model`, A45 in
 `a45_model_text_is_checked_against_the_plan`, A46 in
 `a46_a_timeout_is_explained_from_its_partial_plan`, A47 in
@@ -907,7 +907,7 @@ none.
   scheduled run, and offers Run now to dataset admins, with a dry run and a confirmation
   before retention deletes anything.
 
-**Tests.** `crates/sparkles-mcp/src/ingest/tests.rs` covers A78 in
+**Tests.** `crates/sparkles-assist/src/ingest/tests.rs` covers A78 in
 `consolidation_task`, with the dry run, the branch and its inbox kind, a scheduled pass
 that waits, `auto`, an empty next pass and bad settings, A80 in `retention_task`, with
 a missing setting, the kept and deleted graphs, a dry run, a scheduled pass and a bad
@@ -1547,7 +1547,7 @@ in `recall` and the brief.
   prose, a token of a service the list does not know, or personal data, passes. The
   server's own check, `secret_check` in `crates/sparkles-mcp/src/mcp/memory/ingest.rs`,
   runs only in `register_source` and only for graphs under `imports.base`. Server-side
-  document ingestion (`crates/sparkles-mcp/src/ingest/`) converts an uploaded document
+  document ingestion (`crates/sparkles-assist/src/ingest/`) converts an uploaded document
   and sends its text to the `extract` role's providers with no redaction and no check at
   all; `send: "documents"` is the only control.
 - **One redaction policy.** `imports.secretPatterns` generalizes to a `redaction` object
@@ -2233,7 +2233,7 @@ pipeline through the `ask` tool in `crates/sparkles-mcp/src/mcp/ask.rs`.
   before calling a model, records Query and grounding (Info) access footprints for
   history visibility, and keeps usage and retry state in memory without writing
   `asks.json` in read-only mode.
-- **Tests.** Offline tests in `crates/sparkles-mcp/src/mcp/ask_tests.rs` and
+- **Tests.** Offline tests in `crates/sparkles-assist/src/ask/mcp_tests.rs` and
   `crates/sparkles-server/tests/integration/mcp_stdio.rs` drive mock providers to verify dynamic
   discovery, JSON schemas, `list_datasets` flags, profile and `--tools ask` gating,
   persisted allowlist enforcement, self-repair, citation filtering, local and global

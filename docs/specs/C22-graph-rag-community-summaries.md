@@ -651,7 +651,7 @@ effect decides whether this stays on by default (§9).
   (triples and statuses), `refresh.rs`, and `global.rs` (map and reduce for Ask).
 - `crates/sparkles-runtime/src/models/config.rs`: the `Role` enum gains `Community`, with
   its fallback to `Summarize`, and the settings and UI role lists gain it.
-- `crates/sparkles-mcp/src/ask/`: the `scope` field, the global path beside the SPARQL
+- `crates/sparkles-assist/src/ask/`: the `scope` field, the global path beside the SPARQL
   path, and the `reports` member of the response.
 - `crates/sparkles-mcp/src/mcp/`: `community_reports`, and `communities` on `recall`.
 - Build and refresh run as tasks in the registry that `ingest::Runtime` keeps for

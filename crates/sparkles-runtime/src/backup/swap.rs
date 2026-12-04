@@ -44,8 +44,9 @@ pub fn replace_in_place(
     st.lifecycle_hooks
         .run(crate::state::tests::HookPoint::SwapReserved, name);
     crate::compaction::cancel(st, name);
-    #[cfg(feature = "mcp")]
-    st.graphrag.cancel_auto_refresh(st, name);
+    if let Some(f) = st.mcp_hooks().on_restore_cancel {
+        f(st, name);
+    }
     let start = Instant::now();
     loop {
         let busy = st.get(name).is_some_and(|ds| Arc::strong_count(&ds) > 2);
@@ -88,8 +89,9 @@ pub fn replace_in_place(
     // Keep the predecessor's `$other` counters pending until the catalog closes the
     // opening or the swap refuses it.
     let mut swapping = st.begin_swap(name);
-    #[cfg(feature = "mcp")]
-    st.graphrag.detach_circuit(name);
+    if let Some(f) = st.mcp_hooks().on_restore_detach {
+        f(st, name);
+    }
     #[cfg(all(test, feature = "otel"))]
     st.lifecycle_hooks
         .run(crate::state::tests::HookPoint::SwapPending, name);

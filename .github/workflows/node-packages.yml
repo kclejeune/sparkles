@@ -33,6 +33,7 @@ on:
       - 'crates/sparkles-incremental/**'
       - 'crates/sparkles-lsp/**'
       - 'crates/sparkles-mapping/**'
+      - 'crates/sparkles-assist/**'
       - 'crates/sparkles-mcp/**'
       - 'crates/sparkles-memory-import/**'
       - 'crates/sparkles-modelstore/**'

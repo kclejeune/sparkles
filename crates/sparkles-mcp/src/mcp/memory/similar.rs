@@ -127,15 +127,15 @@ impl Tools<'_> {
         {
             let deadline = self.deadline(timeout);
             let snap = self.snapshot(&ds, None, None, deadline)?;
-            let question = crate::ask::profile::nested(
-                crate::ask::profile::Stage::ExampleQueryEmbedding,
+            let question = crate::mcp::profile::nested(
+                crate::mcp::profile::Stage::ExampleQueryEmbedding,
                 snap.commit,
                 1,
                 || sparkles::store::embed_texts(&snap, predicate, &[&a.question], true),
             );
             let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
-            let stored = crate::ask::profile::nested(
-                crate::ask::profile::Stage::ExampleDocumentEmbedding,
+            let stored = crate::mcp::profile::nested(
+                crate::mcp::profile::Stage::ExampleDocumentEmbedding,
                 snap.commit,
                 doc_refs.len(),
                 || sparkles::store::embed_texts(&snap, predicate, &doc_refs, false),

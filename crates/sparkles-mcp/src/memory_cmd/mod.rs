@@ -458,9 +458,20 @@ pub fn print_json(v: &Value) {
 
 /// `sparkles memory`: run, print, and exit with the status of §10.1.
 pub fn run(args: MemoryArgs, opts: StoreOptions) -> Result<()> {
+    run_with_hooks(args, opts, crate::hooks(), crate::AssistHooks::default())
+}
+
+/// `sparkles memory` with explicitly injected runtime [`crate::state::McpHooks`] and
+/// [`crate::AssistHooks`] so `--loc` serves the full MCP + Assist router.
+pub fn run_with_hooks(
+    args: MemoryArgs,
+    opts: StoreOptions,
+    mcp_hooks: crate::state::McpHooks,
+    assist_hooks: crate::AssistHooks,
+) -> Result<()> {
     let json_mode = args.common.json;
     let if_reachable = args.common.if_reachable;
-    match ops::dispatch(args, opts) {
+    match ops::dispatch(args, opts, mcp_hooks, assist_hooks) {
         Ok(code) => {
             if code != 0 {
                 std::process::exit(code);

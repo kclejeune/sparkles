@@ -1037,8 +1037,11 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         pool_bytes.map_or("off".to_string(), |b| format!("{} MiB", b >> 20)),
     );
     // the registered persistent datasets open after the listener is bound
-    let (mut st, pending) =
-        state::AppState::deferred(&data, opts, Duration::from_secs_f64(timeout), pool_bytes)?;
+    let builder = state::AppStateBuilder::new(&data, opts, Duration::from_secs_f64(timeout))
+        .with_memory(pool_bytes);
+    #[cfg(feature = "mcp")]
+    let builder = sparkles_assist::configure_builder(builder);
+    let (mut st, pending) = builder.build_deferred()?;
     st.ready_ignore_failed = ready_ignore_failed;
     st.license_policy = license_policy;
     st.admission.profile = cli_memory_profile;

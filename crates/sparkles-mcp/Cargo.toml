@@ -1,6 +1,6 @@
 [package]
 name = "sparkles-mcp"
-description = "MCP server, document ingestion, GraphRAG, natural-language Ask, Explain, and memory import CLI for Sparkles"
+description = "MCP server, tool adapters, wire schemas, and memory import CLI for Sparkles"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,8 +21,6 @@ sparkles-shacl = { workspace = true, optional = true }
 sparkles-shex = { workspace = true, optional = true }
 sparkles-graphql = { workspace = true, optional = true }
 sparkles-fmt = { workspace = true, optional = true }
-sparkles-office = { workspace = true, optional = true }
-pdf-inspector = { version = "=1.25.2", default-features = false, optional = true }
 rmcp = { version = "~3.5", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 tokio-util.workspace = true
 tower = { workspace = true, optional = true }
@@ -30,8 +28,6 @@ reqwest = { workspace = true, optional = true }
 oxrdf.workspace = true
 oxrdfio.workspace = true
 spargebra.workspace = true
-sparesults.workspace = true
-oxiri.workspace = true
 oxilangtag.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -41,25 +37,18 @@ clap = { workspace = true, features = ["env"] }
 anyhow.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
-tempfile.workspace = true
 percent-encoding.workspace = true
-url.workspace = true
 regex.workspace = true
 aho-corasick.workspace = true
-mime_guess.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
 base64.workspace = true
-rayon.workspace = true
-arc-swap.workspace = true
 chrono.workspace = true
 http-body.workspace = true
-http-body-util.workspace = true
 toml = { workspace = true, optional = true }
 sha1.workspace = true
 sha2.workspace = true
 uuid.workspace = true
-quick-xml.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -71,11 +60,13 @@ sparkles-runtime = { workspace = true, features = ["failpoints"] }
 argon2 = "0.6"
 tower.workspace = true
 reqwest = { workspace = true, features = ["http2"] }
-sparkles-office = { workspace = true, features = ["fixtures"] }
-tracing-subscriber.workspace = true
+tempfile.workspace = true
+http-body-util.workspace = true
 
 [features]
-default = ["reasoning", "ontology", "shacl", "shex", "text", "geo", "otel", "auth", "backup", "fmt", "graphql", "memory", "pdf", "pdf-ocr", "office"]
+default = ["reasoning", "ontology", "shacl", "shex", "text", "geo", "otel", "auth", "backup", "fmt", "graphql", "memory"]
+# Non-auth test helpers and concurrency failpoints used by downstream crate dev-dependencies.
+failpoints = []
 reasoning = ["dep:sparkles-reasoner", "sparkles-runtime/reasoning", "sparkles/reasoning"]
 ontology = ["reasoning", "sparkles-runtime/ontology", "sparkles/ontology"]
 shacl = ["dep:sparkles-shacl", "sparkles-runtime/shacl", "sparkles/shacl"]
@@ -88,6 +79,3 @@ otel = ["sparkles-runtime/otel"]
 fmt = ["dep:sparkles-fmt", "dep:sparkles-lsp", "sparkles-runtime/fmt", "sparkles/fmt"]
 graphql = ["dep:sparkles-graphql", "sparkles-runtime/graphql"]
 memory = ["auth", "dep:tower", "dep:toml"]
-pdf = ["dep:pdf-inspector"]
-pdf-ocr = ["pdf", "pdf-inspector/ocr"]
-office = ["dep:sparkles-office"]

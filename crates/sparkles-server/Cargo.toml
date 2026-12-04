@@ -21,6 +21,7 @@ sparkles-runtime.workspace = true
 sparkles-openapi.workspace = true
 sparkles-lsp = { workspace = true, optional = true }
 sparkles-mcp = { workspace = true, optional = true }
+sparkles-assist = { workspace = true, optional = true }
 sparkles-reasoner = { workspace = true, optional = true }
 sparkles-shacl = { workspace = true, optional = true }
 sparkles-shex = { workspace = true, optional = true }
@@ -112,21 +113,21 @@ mapping-sqlite = ["sparkles/mapping-sqlite", "sparkles-runtime/mapping-sqlite"]
 # Parquet files as sources of RML and YARRRML mappings
 mapping-parquet = ["sparkles/mapping-parquet", "sparkles-runtime/mapping-parquet"]
 # RDFS / OWL RL / Jena-rules materialization (`/$/reason`, `sparkles infer`)
-reasoning = ["dep:sparkles-reasoner", "sparkles/reasoning", "sparkles-runtime/reasoning", "sparkles-mcp?/reasoning"]
+reasoning = ["dep:sparkles-reasoner", "sparkles/reasoning", "sparkles-runtime/reasoning", "sparkles-mcp?/reasoning", "sparkles-assist?/reasoning"]
 # the OWL 2 ontology of a dataset (`/$/ontology`, `sparkles ontology`, spec F21)
-ontology = ["reasoning", "sparkles/ontology", "sparkles-runtime/ontology", "sparkles-mcp?/ontology"]
+ontology = ["reasoning", "sparkles/ontology", "sparkles-runtime/ontology", "sparkles-mcp?/ontology", "sparkles-assist?/ontology"]
 # SHACL validation (`/{ds}/shacl`, `sparkles shacl`)
-shacl = ["dep:sparkles-shacl", "sparkles/shacl", "sparkles-runtime/shacl", "sparkles-mcp?/shacl"]
+shacl = ["dep:sparkles-shacl", "sparkles/shacl", "sparkles-runtime/shacl", "sparkles-mcp?/shacl", "sparkles-assist?/shacl"]
 # ShEx validation (`/{ds}/shex`, `sparkles shex`)
-shex = ["dep:sparkles-shex", "sparkles/shex", "sparkles-runtime/shex", "sparkles-mcp?/shex"]
+shex = ["dep:sparkles-shex", "sparkles/shex", "sparkles-runtime/shex", "sparkles-mcp?/shex", "sparkles-assist?/shex"]
 # full-text search (`text:query`, `/$/text`, `sparkles text-index`)
-text = ["sparkles/text", "sparkles-runtime/text", "sparkles-mcp?/text"]
+text = ["sparkles/text", "sparkles-runtime/text", "sparkles-mcp?/text", "sparkles-assist?/text"]
 # the ja-dict, zh-dict and ko-dict analyzers and `sparkles text-dict`, which installs their
 # dictionaries; the binary carries no dictionary
 text-cjk-dict = ["text", "sparkles/text-cjk-dict", "sparkles-runtime/text-cjk-dict"]
 # GeoSPARQL (`geof:` functions, `spatial:` property functions, `/$/geo`, `sparkles geo-index`),
 # with projected CRSs an operator defines by proj4 strings (`--geo-crs`)
-geo = ["sparkles/geo", "sparkles/geo-proj4", "sparkles-runtime/geo", "sparkles-mcp?/geo"]
+geo = ["sparkles/geo", "sparkles/geo-proj4", "sparkles-runtime/geo", "sparkles-mcp?/geo", "sparkles-assist?/geo"]
 # GeoSPARQL: resolve EPSG codes through the EPSG-derived proj4 table of crs-definitions.
 # On by default; the binary then carries EPSG-derived data under the EPSG terms of use
 # (see THIRD_PARTY_LICENSES.md)
@@ -136,6 +137,7 @@ auth = [
     "sparkles-runtime/auth",
     "sparkles-lsp?/auth",
     "sparkles-mcp?/auth",
+    "sparkles-assist?/auth",
     "dep:toml",
     "dep:zeroize",
     "dep:rpassword",
@@ -145,28 +147,28 @@ auth = [
 # native TLS: `serve --tls-cert FILE --tls-key FILE`
 tls = ["dep:tokio-rustls", "sparkles-runtime/tls"]
 # Model Context Protocol server for LLM agents (`sparkles mcp` on stdio, `serve --mcp`)
-mcp = ["dep:sparkles-mcp", "sparkles-runtime/mcp"]
+mcp = ["dep:sparkles-mcp", "dep:sparkles-assist", "sparkles-runtime/mcp"]
 # `sparkles memory`: import coding agents' memory and instruction files, sync them, and
 # print the brief (C18 §10.1); `--loc` serves the database in the process
-memory = ["mcp", "auth", "sparkles-mcp/memory", "dep:tower"]
+memory = ["mcp", "auth", "sparkles-mcp/memory", "sparkles-assist/memory", "dep:tower"]
 # PDF conversion in ingestion (`POST /$/ingest/{ds}`, `sparkles ingest`) with pdf-inspector;
 # without it a PDF is refused with `unsupported-format` (spec C18 §7.1.1)
-pdf = ["mcp", "sparkles-mcp/pdf"]
+pdf = ["mcp", "sparkles-assist/pdf"]
 # Office documents in ingestion (DOCX, PPTX, XLSX, ODT, ODP, ODS): the converter of
 # sparkles-office; without it these formats are refused with `unsupported-format`
-office = ["mcp", "sparkles-mcp/office"]
+office = ["mcp", "sparkles-assist/office"]
 # OCR of scanned PDF pages: PDFium and ONNX Runtime loaded at run time from paths the
 # operator gives, with the PP-OCR models from a directory (`serve --pdf-ocr-models`); never
 # downloads a model. Included by default; runtime libraries and models are supplied
 # separately by the operator.
-pdf-ocr = ["pdf", "sparkles-mcp/pdf-ocr"]
+pdf-ocr = ["pdf", "sparkles-assist/pdf-ocr"]
 # local embedding models run in the process with Candle (spec F12): the `local` provider
 # kind of the model configuration. Included by default; no model is loaded without
 # a configured local provider. Custom builds can omit the runtime.
 embed-local = ["dep:sparkles-embed", "sparkles-runtime/embed-local"]
 # backup repositories on a filesystem or S3: `/$/repositories`, `/$/backups/{ds}`,
 # `/$/backup-policies`, `sparkles repo …`, `sparkles backup create|list|restore|…`
-backup = ["dep:sparkles-backup", "dep:toml", "dep:zeroize", "sparkles/backup", "sparkles-runtime/backup", "sparkles-mcp?/backup"]
+backup = ["dep:sparkles-backup", "dep:toml", "dep:zeroize", "sparkles/backup", "sparkles-runtime/backup", "sparkles-mcp?/backup", "sparkles-assist?/backup"]
 backup-encryption = ["backup", "sparkles/backup-encryption", "sparkles-backup/encryption", "sparkles-runtime/backup-encryption"]
 # the formatter: `sparkles fmt`, `sparkles lsp` and `POST /$/format`
 fmt = [
@@ -175,9 +177,10 @@ fmt = [
     "dep:sparkles-lsp",
     "sparkles-runtime/fmt",
     "sparkles-mcp?/fmt",
+    "sparkles-assist?/fmt",
 ]
 # the read-only GraphQL adapter: `/{ds}/graphql`, `/$/graphql/{ds}`, `sparkles graphql`
-graphql = ["dep:sparkles-graphql", "sparkles/graphql", "sparkles-runtime/graphql", "sparkles-mcp?/graphql"]
+graphql = ["dep:sparkles-graphql", "sparkles/graphql", "sparkles-runtime/graphql", "sparkles-mcp?/graphql", "sparkles-assist?/graphql"]
 # mimalloc as the global allocator (faster joins than glibc malloc under concurrency);
 # without it, glibc's malloc_trim releases idle heap memory instead
 mimalloc = ["dep:sparkles-alloc", "sparkles-runtime/mimalloc"]
@@ -186,6 +189,7 @@ mimalloc = ["dep:sparkles-alloc", "sparkles-runtime/mimalloc"]
 otel = [
     "sparkles-runtime/otel",
     "sparkles-mcp?/otel",
+    "sparkles-assist?/otel",
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
     "dep:opentelemetry-otlp",

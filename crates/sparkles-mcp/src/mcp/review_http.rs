@@ -170,8 +170,13 @@ async fn inbox(
     let Ok(d) = crate::http::dataset(&st2, &name) else {
         return Ok(res);
     };
-    let Some(extra) =
-        blocking(move || Ok(crate::graphrag::http::inbox_member(&st2, &d, &p2))).await?
+    let Some(extra) = blocking(move || {
+        Ok(st2
+            .mcp_hooks()
+            .graphrag_inbox_member
+            .and_then(|f| f(&st2, &d, &p2)))
+    })
+    .await?
     else {
         return Ok(res);
     };

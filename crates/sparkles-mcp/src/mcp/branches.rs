@@ -249,7 +249,7 @@ impl McpServer {
 
     /// The dataset object (its `main`) a branch tool names: one `p` may read on some
     /// branch.
-    pub(super) fn main_dataset(
+    pub fn main_dataset(
         &self,
         p: &Principal,
         name: Option<&str>,

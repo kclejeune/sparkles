@@ -117,15 +117,7 @@ struct RecallArgs {
 }
 
 /// The community reports a recall adds after its facts (C22 §2.5).
-#[derive(Default)]
-struct Communities {
-    /// the level asked for, or `None` for each seed's finest community
-    level: Option<u32>,
-    /// each report with the seed numbers its community holds
-    reports: Vec<(crate::graphrag::read::ReportRef, Vec<usize>)>,
-    /// why no report is shown, when none can be
-    unavailable: Option<&'static str>,
-}
+type Communities = crate::SeedCommunities;
 
 /// Only the metadata needed to distinguish documents, passages and derivation
 /// reifiers in the caller's actual snapshot. Counts are bounded independently of
@@ -695,11 +687,8 @@ impl Tools<'_> {
                     ));
                 }
             };
-            let community_filter = crate::graphrag::read::Filter {
-                reviewed_only: false,
-                review_policy_iri: claims.as_ref().map(|c| c.policy.iri.as_str()),
-            };
-            self.seed_communities(&ds, &r, &entities, level, community_filter)
+            let review_policy_iri = claims.as_ref().map(|c| c.policy.iri.as_str());
+            self.seed_communities(&ds, &r, &entities, level, review_policy_iri)
                 .map_err(eng)?
         } else {
             Communities::default()
@@ -970,25 +959,14 @@ impl Tools<'_> {
         r: &Reader,
         entities: &[Entity],
         level: Option<u32>,
-        filter: crate::graphrag::read::Filter<'_>,
+        review_policy_iri: Option<&str>,
     ) -> Result<Communities, Error> {
-        use crate::graphrag::read;
-        let settings: crate::graphrag::settings::GraphragSettings =
-            crate::settings::effective(&self.server.state, ds, &crate::settings::GRAPHRAG);
-        if !settings.enabled {
+        let Some(hook) = crate::assist_hooks(&self.server.state).seed_communities else {
             return Ok(Communities {
                 unavailable: Some("off"),
                 ..Default::default()
             });
-        }
-        let graph = settings.reports_graph;
-        let opts = r.timed()?;
-        if !r.readable_graph(&opts, &graph)? {
-            return Ok(Communities {
-                unavailable: Some("access"),
-                ..Default::default()
-            });
-        }
+        };
         let mut seeds: Vec<(usize, String)> = entities
             .iter()
             .filter_map(|e| match (&e.term, e.seed) {
@@ -997,21 +975,7 @@ impl Tools<'_> {
             })
             .collect();
         seeds.sort();
-        let members: Vec<String> = seeds.iter().map(|(_, s)| s.clone()).collect();
-        let found = r.reports_of_members(&opts, &graph, &members, level, filter)?;
-        let mut reports: Vec<(read::ReportRef, Vec<usize>)> = Vec::new();
-        for (m, rep) in found {
-            let n = seeds.iter().find(|(_, s)| *s == m).map_or(0, |(n, _)| *n);
-            match reports.iter_mut().find(|(r, _)| r.iri == rep.iri) {
-                Some((_, l)) => l.push(n),
-                None => reports.push((rep, vec![n])),
-            }
-        }
-        Ok(Communities {
-            level,
-            reports,
-            unavailable: None,
-        })
+        hook(self.server, ds, r, &seeds, level, review_policy_iri)
     }
 
     /// The predicate of the first vector index, by name, whose provider embeds query
@@ -1464,7 +1428,7 @@ impl Tools<'_> {
     }
 }
 
-pub(super) fn rank_terms(hits: impl Iterator<Item = (NamedNode, f64)>) -> HashMap<String, usize> {
+pub fn rank_terms(hits: impl Iterator<Item = (NamedNode, f64)>) -> HashMap<String, usize> {
     let mut best: HashMap<String, f64> = HashMap::new();
     for (s, score) in hits {
         let e = best.entry(s.as_str().to_string()).or_insert(score);
@@ -1985,7 +1949,7 @@ impl Doc<'_> {
                             terms.iri(&r.community),
                             r.level,
                             r.member_count,
-                            r.status.as_str(),
+                            r.status,
                             seeds.join(",")
                         ));
                         body.push_str(&format!("summary {}\n", terms.term(&lit(&r.summary))));
@@ -2226,7 +2190,7 @@ impl Doc<'_> {
                         "level": r.level,
                         "title": r.title,
                         "summary": r.summary,
-                        "status": r.status.as_str(),
+                        "status": r.status,
                         "memberCount": r.member_count,
                         "seeds": seeds,
                     })).collect::<Vec<_>>(),
@@ -2244,7 +2208,7 @@ const VIEW_BYTES: u64 = 64 << 20;
 impl Tools<'_> {
     /// The evidence view a call that names a policy reads, selected from its own
     /// selector: Head, `atCommit` or `at`, including a named snapshot.
-    pub(super) fn evidence_view(
+    pub fn evidence_view(
         &self,
         ds: &std::sync::Arc<crate::state::Dataset>,
         at_commit: Option<u64>,
@@ -2299,7 +2263,7 @@ impl Tools<'_> {
 
 /// A refusal of a policy argument: a policy the caller cannot use is a bad argument
 /// that names the argument and not the policy's graphs. Other errors keep their codes.
-pub(super) fn policy_error(argument: &str, e: Error, ctx: &ErrorContext) -> ToolError {
+pub fn policy_error(argument: &str, e: Error, ctx: &ErrorContext) -> ToolError {
     match e {
         Error::Invalid(m) => ToolError::bad_argument(match m.strip_prefix("policy: ") {
             Some(rest) => format!("{argument}: {rest}"),
@@ -2480,21 +2444,21 @@ impl ClaimsDoc {
 const MAX_RESOLUTION_BYTES: usize = 16 << 20;
 
 /// One entity of the resolution map.
-pub(super) struct ResolvedDoc {
-    pub(super) representative: NamedNode,
-    pub(super) members: std::sync::Arc<[NamedNode]>,
-    pub(super) complete: bool,
+pub struct ResolvedDoc {
+    pub representative: NamedNode,
+    pub members: std::sync::Arc<[NamedNode]>,
+    pub complete: bool,
     /// whether the map names the entity, rather than resolving it to itself
-    pub(super) named: bool,
+    pub named: bool,
 }
 
 /// The resolution map of a call that names a matching policy.
-pub(super) struct ResolutionDoc {
-    pub(super) name: String,
-    pub(super) version: u32,
-    pub(super) revision: Option<NamedNode>,
-    pub(super) number: u64,
-    pub(super) entities: HashMap<String, ResolvedDoc>,
+pub struct ResolutionDoc {
+    pub name: String,
+    pub version: u32,
+    pub revision: Option<NamedNode>,
+    pub number: u64,
+    pub entities: HashMap<String, ResolvedDoc>,
     /// Deduplicated cluster member slices keyed by representative IRI so many entities
     /// in one large cluster share one allocation.
     clusters: HashMap<String, std::sync::Arc<[NamedNode]>>,
@@ -2506,7 +2470,7 @@ pub(super) struct ResolutionDoc {
 }
 
 impl ResolutionDoc {
-    pub(super) fn new(name: &str, version: u32) -> Self {
+    pub fn new(name: &str, version: u32) -> Self {
         ResolutionDoc {
             name: name.to_string(),
             version,
@@ -2534,7 +2498,7 @@ impl ResolutionDoc {
     }
 
     /// Resolve the entities of `named` not resolved yet, at `view`.
-    pub(super) fn read(
+    pub fn read(
         &mut self,
         view: &sparkles::store::BoundEvidenceView,
         named: &[NamedNode],

@@ -137,7 +137,7 @@ impl Pins {
     }
 
     /// Whether commit `c` of `ds` is held (for tests).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn holds(&self, ds: &Arc<Dataset>, c: u64) -> bool {
         self.inner.lock().get(&ds.key()).is_some_and(|pins| {
             pins.iter()

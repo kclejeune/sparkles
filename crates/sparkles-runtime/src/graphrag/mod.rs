@@ -1,11 +1,6 @@
-//! Core GraphRAG state, guard, settings, identity, budget, and ledger primitives hosted on
-//! [`crate::state::AppState`]. The heavy build, refresh, read, store, HTTP, and CLI modules
-//! live in `sparkles-mcp`.
+//! Core GraphRAG disclosure guard and settings primitives hosted on
+//! [`crate::state::AppState`]. The unified GraphRAG engine (build, refresh, read, store,
+//! state, budget, ledger, identity, runtime, HTTP, and CLI) lives in `sparkles-assist`.
 
-pub mod budget;
 pub mod guard;
-pub mod identity;
-pub mod ledger;
-pub mod runtime;
 pub mod settings;
-pub mod state;

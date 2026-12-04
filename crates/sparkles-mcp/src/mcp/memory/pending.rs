@@ -108,23 +108,23 @@ impl Counts {
     }
 }
 
-/// The counts of a server's datasets (`ingest::Runtime::review`).
+/// The counts of a server's datasets (stored as an [`AppState`] extension).
 #[derive(Default)]
 pub struct Registry {
     counts: Mutex<HashMap<String, Arc<Counts>>>,
     /// datasets a refresh thread works on, and whether another refresh was asked for
     busy: Mutex<HashMap<String, bool>>,
     gates: Mutex<HashMap<String, Weak<Mutex<()>>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     fail_count: AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     hook: Mutex<Option<Arc<tests::Hook>>>,
 }
 
-#[cfg(test)]
-pub(crate) mod tests;
+#[cfg(any(test, feature = "failpoints"))]
+pub mod tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 impl Registry {
     fn event(&self, point: tests::Point, name: &str) {
         let hook = self.hook.lock().clone();
@@ -239,10 +239,9 @@ pub fn refresh(
     ds: &Arc<Dataset>,
     grant: Option<Arc<sparkles::sparql::pool::PoolGrant>>,
 ) -> Option<Arc<Counts>> {
-    let rt = crate::ingest::runtime(st);
-    let reg = &rt.review;
+    let reg = registry(st);
     let gate = reg.gate(&ds.name);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     let _held = match gate.try_lock() {
         Some(held) => held,
         None => {
@@ -250,7 +249,7 @@ pub fn refresh(
             gate.lock()
         }
     };
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "failpoints")))]
     let _held = gate.lock();
     if !live(st, ds) {
         return None;
@@ -277,7 +276,7 @@ pub fn refresh(
     }
     match count(st, ds, &memory, fp, grant) {
         Ok(c) => {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             reg.event(tests::Point::Counted, &ds.name);
             if !live(st, ds) {
                 return None;
@@ -307,17 +306,21 @@ pub fn current(
     refresh(st, ds, grant)
 }
 
+/// Access the per-[`AppState`] review-inbox [`Registry`], lazily initializing it.
+pub fn registry(st: &AppState) -> Arc<Registry> {
+    st.get_or_init_extension(|| Arc::new(Registry::default()))
+}
+
 /// Refresh every dataset, and forget the datasets that are gone (the maintenance tick).
 pub fn refresh_all(st: &Arc<AppState>) {
-    let rt = crate::ingest::runtime(st);
-    let reg = &rt.review;
+    let reg = registry(st);
     let datasets = st.datasets();
     let obsolete: Vec<_> = reg
         .all()
         .into_keys()
         .filter(|name| !datasets.contains_key(name))
         .collect();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     reg.event(tests::Point::PruneCandidates, "");
     for name in obsolete {
         forget_absent(st, &name);
@@ -329,8 +332,7 @@ pub fn refresh_all(st: &Arc<AppState>) {
 }
 
 fn forget_absent(st: &Arc<AppState>, name: &str) {
-    let rt = crate::ingest::runtime(st);
-    let reg = &rt.review;
+    let reg = registry(st);
     let gate = reg.gate(name);
     let _held = gate.lock();
     if st.get(name).is_none() {
@@ -343,8 +345,8 @@ fn forget_absent(st: &Arc<AppState>, name: &str) {
 pub fn touch(st: &Arc<AppState>, name: &str) {
     let name = crate::auth::split_branch(name).0.to_string();
     {
-        let rt = crate::ingest::runtime(st);
-        let mut busy = rt.review.busy.lock();
+        let reg = registry(st);
+        let mut busy = reg.busy.lock();
         if let Some(again) = busy.get_mut(&name) {
             *again = true;
             return;
@@ -362,8 +364,8 @@ pub fn touch(st: &Arc<AppState>, name: &str) {
                 } else {
                     forget_absent(&st2, &worker_name);
                 }
-                let rt = crate::ingest::runtime(&st2);
-                let mut busy = rt.review.busy.lock();
+                let reg = registry(&st2);
+                let mut busy = reg.busy.lock();
                 match busy.get_mut(&worker_name) {
                     Some(again) if *again => *again = false,
                     _ => {
@@ -374,7 +376,7 @@ pub fn touch(st: &Arc<AppState>, name: &str) {
             }
         });
     if spawned.is_err() {
-        crate::ingest::runtime(st).review.busy.lock().remove(&name);
+        registry(st).busy.lock().remove(&name);
     }
 }
 
@@ -386,9 +388,8 @@ fn count(
     fingerprint: u64,
     grant: Option<Arc<sparkles::sparql::pool::PoolGrant>>,
 ) -> Result<Counts, ToolError> {
-    #[cfg(test)]
-    if crate::ingest::runtime(st)
-        .review
+    #[cfg(any(test, feature = "failpoints"))]
+    if registry(st)
         .fail_count
         .load(std::sync::atomic::Ordering::Relaxed)
     {
@@ -549,7 +550,7 @@ pub fn state(st: &AppState, ds: &Dataset, p: &Principal) -> Option<u64> {
     if !may_review(p, &ds.name) {
         return None;
     }
-    let c = crate::ingest::runtime(st).review.get(&ds.name)?;
+    let c = registry(st).get(&ds.name)?;
     let pb = p.clone().on_branch(None);
     let kinds: Vec<(&str, u64, Option<i64>)> = c
         .kinds(|b| pb.level(&on_branch(&ds.name, b)).is_some())
@@ -673,7 +674,7 @@ pub type Series = (String, &'static str, u64, f64);
 pub fn series(st: &AppState) -> Vec<Series> {
     let now = now_ms();
     let mut agg: BTreeMap<(String, &'static str), KindCount> = BTreeMap::new();
-    for (name, c) in crate::ingest::runtime(st).review.all() {
+    for (name, c) in registry(st).all() {
         let label = st.metrics.existing_dataset_label(&name);
         let kinds = c.kinds(|_| true);
         for kind in KINDS {

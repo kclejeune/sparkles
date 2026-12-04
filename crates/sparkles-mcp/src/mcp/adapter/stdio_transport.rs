@@ -1,7 +1,7 @@
 //! Newline-delimited JSON-RPC stdio transport and server entry points.
 
 use super::Adapter;
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, feature = "failpoints", not(unix)))]
 use super::stdio_commit::GenericAsyncWrite;
 use super::stdio_commit::{
     EnqueueRaw, InFlightCheck, ObservedCommitAttempt, STDIO_EOF_DRAIN_TIMEOUT, StdioWrite,
@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, feature = "failpoints", not(unix)))]
 use tokio::io::AsyncWrite;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
@@ -448,7 +448,7 @@ where
 /// after answering it where there is something to answer. The session is then started
 /// again on the same streams, so one bad message never ends the process and no later
 /// message is lost.
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, feature = "failpoints", not(unix)))]
 pub async fn serve<R, W>(adapter: Adapter, input: R, output: W) -> anyhow::Result<()>
 where
     R: AsyncRead + Send + Unpin + 'static,

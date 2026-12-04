@@ -9,9 +9,9 @@
 //! and names the commit it read so later calls can pin it with `atCommit`. SERVICE is
 //! off unless allowed, and the default tool set cannot write.
 
-mod adapter;
+pub mod adapter;
 mod algo;
-mod ask;
+pub mod ask;
 pub mod branches;
 #[cfg(feature = "auth")]
 mod bridge;
@@ -47,6 +47,7 @@ pub mod notify;
 mod ontology;
 mod paths;
 pub mod pins;
+pub mod profile;
 pub mod profiles;
 pub mod relevance;
 pub mod render;
@@ -67,8 +68,6 @@ mod update;
 #[cfg(any(feature = "shacl", feature = "shex"))]
 mod validate;
 
-#[cfg(test)]
-mod ask_tests;
 #[cfg(test)]
 mod credit_tests;
 #[cfg(test)]
@@ -527,7 +526,7 @@ impl McpServer {
 
     /// Build a derived MCP server with `cfg` that shares this server's snapshot pin table
     /// and preserves any existing absolute deadline cap.
-    pub(super) fn with_config_shared_pins(&self, cfg: McpConfig) -> McpServer {
+    pub fn with_config_shared_pins(&self, cfg: McpConfig) -> McpServer {
         Self::new_with_parts(
             self.state.clone(),
             cfg,
@@ -753,6 +752,23 @@ impl McpServer {
 
 /// `sparkles mcp`: serve the datasets over stdio until stdin closes.
 pub fn run(args: McpArgs, store_opts: StoreOptions) -> Result<()> {
+    run_with_hooks(
+        args,
+        store_opts,
+        crate::hooks(),
+        crate::AssistHooks::default(),
+    )
+}
+
+/// `sparkles mcp` with explicitly injected runtime [`crate::state::McpHooks`] and
+/// [`crate::AssistHooks`] (used by `sparkles-server` so stdio MCP serves Ask, Explain,
+/// and GraphRAG tools with the same hooks as HTTP).
+pub fn run_with_hooks(
+    args: McpArgs,
+    store_opts: StoreOptions,
+    mcp_hooks: crate::state::McpHooks,
+    assist_hooks: crate::AssistHooks,
+) -> Result<()> {
     #[cfg(feature = "auth")]
     if let Some(url) = &args.url {
         if args.models.model_config.is_some() || !args.models.model_secret.is_empty() {
@@ -784,7 +800,10 @@ pub fn run(args: McpArgs, store_opts: StoreOptions) -> Result<()> {
     }
     let only = profiles::select(&args.profile, &args.tools, ("--profile", "--tools"))?;
     let timeout = Duration::from_secs_f64(args.timeout);
-    let mut st = AppState::standalone(store_opts, timeout);
+    let mut st = crate::state::AppStateBuilder::standalone(store_opts, timeout)
+        .with_mcp_hooks(mcp_hooks)
+        .with_extension(Arc::new(assist_hooks))
+        .build_standalone();
     // without --allow-update the process never writes: no write tool is offered
     st.read_only = !args.allow_update;
     st.allow_service = args.allow_service;

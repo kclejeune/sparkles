@@ -12,12 +12,14 @@ mod ui;
 
 pub(crate) use cli::{Cli, Cmd};
 
+#[cfg(feature = "mcp")]
+use sparkles_assist::{ask, graphrag, ingest};
 #[cfg(feature = "fmt")]
 use sparkles_lsp::{fmt, lsp};
+#[cfg(feature = "mcp")]
+use sparkles_mcp::mcp;
 #[cfg(feature = "memory")]
 use sparkles_mcp::memory_cmd;
-#[cfg(feature = "mcp")]
-use sparkles_mcp::{ask, graphrag, ingest, mcp};
 #[cfg(feature = "backup")]
 use sparkles_runtime::backup;
 #[cfg(feature = "graphql")]
@@ -48,10 +50,12 @@ mod http {
     /// Full HTTP router with web UI and (when enabled) MCP/Ask/Explain/Ingest/GraphRAG routes.
     pub fn router(state: std::sync::Arc<crate::state::AppState>) -> axum::Router {
         #[cfg(feature = "mcp")]
-        sparkles_mcp::install_hooks(&state);
+        sparkles_assist::install_hooks(&state);
         let extra = sparkles_runtime::http::ExtraRoutes::new(crate::ui::routes());
         #[cfg(feature = "mcp")]
-        let extra = extra.merge(sparkles_mcp::routes(&state));
+        let extra = extra
+            .merge(sparkles_mcp::routes(&state))
+            .merge(sparkles_assist::routes(&state));
         sparkles_runtime::http::router_with_extra(state, extra)
     }
 
@@ -240,13 +244,23 @@ fn run_command(
             },
         ),
         #[cfg(feature = "mcp")]
-        Cmd::Mcp(args) => mcp::run(args, opts),
+        Cmd::Mcp(args) => mcp::run_with_hooks(
+            args,
+            opts,
+            sparkles_assist::mcp_hooks(),
+            sparkles_assist::assist_hooks(),
+        ),
         #[cfg(feature = "mcp")]
         Cmd::Ask(args) => ask::run_cli(args, opts),
         #[cfg(feature = "mcp")]
         Cmd::Ingest(args) => ingest::cli::run_cli(args, opts),
         #[cfg(feature = "memory")]
-        Cmd::Memory(args) => memory_cmd::run(args, opts),
+        Cmd::Memory(args) => memory_cmd::run_with_hooks(
+            args,
+            opts,
+            sparkles_assist::mcp_hooks(),
+            sparkles_assist::assist_hooks(),
+        ),
         #[cfg(feature = "memory")]
         Cmd::Graphrag(args) => graphrag::cli::run(args, opts),
         #[cfg(feature = "fmt")]

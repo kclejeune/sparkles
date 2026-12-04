@@ -1377,7 +1377,7 @@ async fn circuit_refresh_detaches_on_principal_revocation_and_protection_reload(
     })
     .await
     .unwrap();
-    assert!(s.state.graphrag.has_refresh_circuit("rag", &ds));
+    assert!(crate::graphrag::runtime(&s.state).has_refresh_circuit("rag", &ds));
 
     // 1. Reload auth policy removing `tua` completely (idle dataset, no new commits).
     s.write_config(&Fixture::default());
@@ -1396,7 +1396,7 @@ async fn circuit_refresh_detaches_on_principal_revocation_and_protection_reload(
     .await
     .unwrap();
     assert!(
-        !s.state.graphrag.has_refresh_circuit("rag", &ds),
+        !crate::graphrag::runtime(&s.state).has_refresh_circuit("rag", &ds),
         "revoking principal must detach its refresh circuit"
     );
     assert_eq!(
@@ -1419,7 +1419,7 @@ async fn circuit_refresh_detaches_on_principal_revocation_and_protection_reload(
     })
     .await
     .unwrap();
-    assert!(s.state.graphrag.has_refresh_circuit("rag", &ds));
+    assert!(crate::graphrag::runtime(&s.state).has_refresh_circuit("rag", &ds));
     assert_eq!(ds.dataset.inner_state().views.internal_count(), 1);
 
     // 3. Reload auth policy adding a data-dependent `own` protection: must detach.
@@ -1442,7 +1442,7 @@ async fn circuit_refresh_detaches_on_principal_revocation_and_protection_reload(
     .await
     .unwrap();
     drop(watches);
-    assert!(!s.state.graphrag.has_refresh_circuit("rag", &ds));
+    assert!(!crate::graphrag::runtime(&s.state).has_refresh_circuit("rag", &ds));
     assert_eq!(
         ds.dataset.inner_state().views.internal_count(),
         0,

@@ -1,29 +1,28 @@
-//! MCP server (`/$/mcp`, `sparkles mcp`), document ingestion (`/$/ingest`), GraphRAG
-//! community summarization (`/$/graphrag`), natural-language Ask (`/{ds}/ask`),
-//! query explanations (`/{ds}/sparql/explain`), and agent memory import (`sparkles memory`).
+//! MCP server (`/$/mcp`, `sparkles mcp`), MCP REST/review routes, tool adapters and wire
+//! schemas, and agent memory import CLI (`sparkles memory`).
 
-pub mod ask;
-pub mod explain;
-pub mod graphrag;
-pub mod ingest;
+pub mod assist_hooks;
 pub mod mcp;
 #[cfg(feature = "memory")]
 pub mod memory_cmd;
 
+pub use assist_hooks::{
+    AssistHooks, CommunityReportSummary, SeedCommunities, assist_hooks, install_assist_hooks,
+};
 #[cfg(feature = "fmt")]
 pub use sparkles_lsp::fmt;
 pub use sparkles_openapi as openapi;
 #[cfg(feature = "auth")]
 pub use sparkles_runtime::remote;
 pub use sparkles_runtime::{
-    THREAD_STACK, assist, assistant, audit, auth, evidence, models, obs, outbound,
+    THREAD_STACK, assist, assistant, audit, auth, evidence, graphrag, models, obs, outbound,
     parse_duration_ms, ratelimit, rdfs, reasoning, resources, server_memory, settings, state,
     validation_common,
 };
 
 /// Re-exports `sparkles_runtime::http` while overriding `router` so intra-crate tests and
-/// `memory_cmd --loc` get the core server router with all MCP/Ask/Explain/Ingest/GraphRAG
-/// routes merged and hooks registered.
+/// `memory_cmd --loc` get the core server router with all MCP routes (and any injected
+/// `sparkles-assist` extra routes) merged and hooks registered.
 #[cfg(test)]
 pub(crate) mod router_tests;
 
@@ -42,18 +41,13 @@ use axum::Router;
 use sparkles_runtime::state::{AppState, McpHooks};
 use std::sync::Arc;
 
-/// All HTTP routes provided by `sparkles-mcp` (Ask, Explain, MCP REST/review/streamable-HTTP,
-/// Ingest, Memory maintenance, and GraphRAG), together with whether `/$/mcp` was mounted.
+/// All HTTP routes provided by `sparkles-mcp` (MCP REST/review/streamable-HTTP), together
+/// with whether `/$/mcp` was mounted.
 pub fn routes(state: &Arc<AppState>) -> sparkles_runtime::http::ExtraRoutes {
     install_hooks(state);
     let app = Router::new()
-        .merge(ask::http::routes())
-        .merge(explain::http::routes())
         .merge(mcp::rest::routes())
-        .merge(mcp::review_http::routes())
-        .merge(ingest::http::routes())
-        .merge(ingest::maintain::routes())
-        .merge(graphrag::http::routes());
+        .merge(mcp::review_http::routes());
     match mcp::http::route(state) {
         Some(r) => sparkles_runtime::http::ExtraRoutes {
             router: app.route("/$/mcp", r),
@@ -63,12 +57,11 @@ pub fn routes(state: &Arc<AppState>) -> sparkles_runtime::http::ExtraRoutes {
     }
 }
 
-/// Prometheus metrics contributed by `sparkles-mcp` (scratch-branch expiry, memory review
-/// inbox, and GraphRAG).
-fn render_metrics(st: &AppState, out: &mut String) {
+/// Prometheus metrics contributed by `sparkles-mcp` (scratch-branch expiry and memory
+/// review inbox).
+pub fn render_metrics(st: &AppState, out: &mut String) {
     mcp::branches::metrics(out);
     mcp::memory::pending::metrics(st, out);
-    graphrag::http::metrics(st, out);
 }
 
 /// Function-pointer hooks connecting `sparkles-runtime` observability, branch handlers,
@@ -79,129 +72,37 @@ pub fn hooks() -> McpHooks {
         memory_review_json: Some(mcp::memory::pending::series_json),
         on_branch_change: Some(mcp::memory::pending::touch),
         scratch_expiring: Some(mcp::branches::scratch_expiring_event),
+        ..Default::default()
     }
 }
 
-/// Install the `sparkles-mcp` hooks on a specific [`AppState`] instance.
+/// Install the `sparkles-mcp` hooks on a specific [`AppState`] instance. Prefer injecting
+/// hooks at construction time via [`sparkles_runtime::state::AppStateBuilder::with_mcp_hooks`].
 pub fn install_hooks(state: &AppState) {
     state.install_mcp_hooks(hooks());
 }
 
-/// Build the core runtime router with all `sparkles-mcp` routes merged (and hooks installed
-/// on `state`).
+/// Build the core runtime router with all `sparkles-mcp` routes (and any extra routes
+/// supplied via [`AssistHooks::extra_routes`]) merged.
 pub fn router(state: Arc<AppState>) -> Router {
     install_hooks(&state);
-    let extra = routes(&state);
+    let mut extra = routes(&state);
+    if let Some(assist_routes) = assist_hooks(&state).extra_routes {
+        extra = extra.merge(assist_routes(&state));
+    }
     sparkles_runtime::http::router_with_extra(state, extra)
 }
 
 #[cfg(test)]
 mod integration_hook_tests {
-    use crate::state::{AppState, DbType};
+    use crate::state::{AppState, AppStateBuilder, DbType};
     use axum::body::Body;
     use axum::extract::Request;
     use axum::http::StatusCode;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::sync::Arc;
     use std::time::Duration;
     use tower::ServiceExt;
-
-    /// The `ingest` kind holds the settings members of `ingest.json`, and the profiles in
-    /// the same file stay as they are.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ingest_settings_share_their_file_with_profiles() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("settings.json");
-        std::fs::write(
-            &f,
-            json!({"defaults": {"ingest": {"confirmTokens": 1000}}}).to_string(),
-        )
-        .unwrap();
-        let mut st = AppState::new(
-            &dir.path().join("data"),
-            sparkles::store::StoreOptions::default(),
-            Duration::from_secs(30),
-        )
-        .unwrap();
-        crate::settings::server::start(&mut st, Some(&f), &Default::default()).unwrap();
-        let st = Arc::new(st);
-        st.create("slurp", DbType::Persistent).unwrap();
-        let app = crate::router(st.clone());
-        let send = |method: &str, uri: &str, body: Option<Value>| {
-            let app = app.clone();
-            let mut b = Request::builder().method(method).uri(uri);
-            let req = match body {
-                Some(v) => {
-                    b = b.header("content-type", "application/json");
-                    b.body(Body::from(v.to_string())).unwrap()
-                }
-                None => b.body(Body::empty()).unwrap(),
-            };
-            async move {
-                let resp = app.oneshot(req).await.unwrap();
-                let status = resp.status();
-                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-                    .await
-                    .unwrap();
-                let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                (status, v)
-            }
-        };
-        let (s, _) = send(
-            "PUT",
-            "/$/ingest/slurp/profiles/notes",
-            Some(json!({"language": "en"})),
-        )
-        .await;
-        assert_eq!(s, StatusCode::OK);
-        let (s, v) = send(
-            "PUT",
-            "/$/ingest/slurp/settings",
-            Some(json!({"keepText": false})),
-        )
-        .await;
-        assert_eq!(s, StatusCode::OK, "{v}");
-        assert_eq!(
-            v,
-            json!({"dataset": "slurp", "keepText": false, "confirmTokens": 1000})
-        );
-        let ds = st.get("slurp").unwrap();
-        let file: Value = serde_json::from_slice(
-            &std::fs::read(ds.store.root().unwrap().join("ingest.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            file,
-            json!({"format": 1, "keepText": false, "profiles": {"notes": {"language": "en"}}})
-        );
-        let (_, v) = send("GET", "/$/settings/slurp/ingest", None).await;
-        assert_eq!(v["runtime"], json!({"keepText": false}));
-        assert_eq!(v["sources"]["confirmTokens"], "declared");
-        let s = crate::mcp::memory::ingest::ingest_settings(&st, &ds);
-        assert!(!s.keep_text);
-        assert_eq!(s.confirm_tokens, Some(1000));
-        assert!(s.profiles.contains_key("notes"));
-        let (_, v) = send(
-            "PUT",
-            "/$/ingest/slurp/settings",
-            Some(json!({"confirmTokens": 5, "keepText": null})),
-        )
-        .await;
-        assert_eq!(
-            v,
-            json!({"dataset": "slurp", "keepText": true, "confirmTokens": 5})
-        );
-        let (s, _) = send("DELETE", "/$/settings/slurp/ingest", None).await;
-        assert_eq!(s, StatusCode::OK);
-        let file: Value = serde_json::from_slice(
-            &std::fs::read(ds.store.root().unwrap().join("ingest.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            file,
-            json!({"format": 1, "profiles": {"notes": {"language": "en"}}})
-        );
-    }
 
     /// Item 435: `memory.review.pending` names the scratch branches that expire within the
     /// dataset's `notifyBefore` and hold commits of their own, as a condition apart from the
@@ -218,11 +119,13 @@ mod integration_hook_tests {
             mcp: crate::mcp::http::ServeArgs,
         }
         let dir = tempfile::tempdir().unwrap();
-        let mut st = AppState::new(
+        let mut st = AppStateBuilder::new(
             &dir.path().join("data"),
             sparkles::store::StoreOptions::default(),
             Duration::from_secs(30),
         )
+        .with_mcp_hooks(crate::hooks())
+        .build()
         .unwrap();
         st.outbound.allow_private = true;
         crate::settings::server::start(&mut st, None, &Default::default()).unwrap();
@@ -299,48 +202,22 @@ mod integration_hook_tests {
     }
 
     #[tokio::test]
-    async fn read_only_server_refuses_ingest_settings_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut st = AppState::new(
-            &dir.path().join("data"),
-            sparkles::store::StoreOptions::default(),
-            Duration::from_secs(30),
-        )
-        .unwrap();
-        st.read_only = true;
-        crate::settings::server::start(&mut st, None, &Default::default()).unwrap();
-        let st = Arc::new(st);
-        st.create("org", DbType::Persistent).unwrap();
-        let app = crate::router(st);
-        let req = Request::builder()
-            .method("PUT")
-            .uri("/$/ingest/org/settings")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({"keepText": false}).to_string()))
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["error"], "server is read-only", "{v}");
-    }
-
-    #[tokio::test]
     async fn mcp_hooks_and_slots_are_instance_bound_typed_and_immutable_after_bind() {
         let core_only = Arc::new(AppState::standalone(
             sparkles::store::StoreOptions::default(),
             Duration::from_secs(30),
         ));
-        let mcp_state = Arc::new(AppState::standalone(
-            sparkles::store::StoreOptions::default(),
-            Duration::from_secs(30),
-        ));
+        let mcp_state = Arc::new(
+            AppStateBuilder::standalone(
+                sparkles::store::StoreOptions::default(),
+                Duration::from_secs(30),
+            )
+            .with_mcp_hooks(crate::state::McpHooks::default())
+            .build_standalone(),
+        );
 
-        // Partial/empty hook install on mcp_state must not prevent full installation later,
+        // Empty hook injection on mcp_state must not prevent full installation later,
         // and installing hooks on mcp_state must not bleed into core_only.
-        mcp_state.install_mcp_hooks(crate::state::McpHooks::default());
         assert!(mcp_state.mcp_hooks().render_metrics.is_none());
         let _app = crate::router(mcp_state.clone());
         assert!(mcp_state.mcp_hooks().render_metrics.is_some());
@@ -372,12 +249,12 @@ mod integration_hook_tests {
         assert!(crate::routes(&bound_state).mcp_mounted);
         assert!(!sparkles_runtime::http::ExtraRoutes::default().mcp_mounted);
 
-        // An unrelated extension type stored on AppState cannot collide with or panic ingest::runtime.
+        // An unrelated extension type stored on AppState cannot collide with pending::registry.
         core_only
             .set_extension_once(Arc::new(42u32))
             .expect("first u32 extension installs");
-        let rt = crate::ingest::runtime(&core_only);
-        assert!(rt.list("ds").is_empty());
+        let reg = crate::mcp::memory::pending::registry(&core_only);
+        assert!(reg.all().is_empty());
 
         // Binding an unrelated concrete type into mcp_slot is never treated as a mounted
         // HttpConf by mcp::http::conf or by crate::routes.

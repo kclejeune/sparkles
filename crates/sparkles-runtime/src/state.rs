@@ -496,9 +496,6 @@ pub struct AppState {
     pub graphrag_guard: Arc<crate::graphrag::guard::Guard>,
     /// the vector index projections the server keeps (spec U11 §3.3)
     pub projections: crate::projection::Projections,
-    /// GraphRAG builds waiting for confirmation, and the figures of the metrics
-    #[cfg(feature = "mcp")]
-    pub graphrag: Arc<crate::graphrag::runtime::Runtime>,
     /// HTTP routing state and observers, keyed by dataset name. Only map lookups and
     /// changes happen under this lock, never catalog work or file system work.
     routing: Mutex<BTreeMap<String, Arc<Dataset>>>,
@@ -627,7 +624,8 @@ pub struct AppState {
     /// the MCP endpoint `/$/mcp` (`serve --mcp`); private type-checked slot bound once per instance
     #[cfg(feature = "mcp")]
     mcp_slot: parking_lot::RwLock<McpSlot>,
-    /// instance-owned function-pointer hooks installed by `sparkles-mcp` on this [`AppState`]
+    /// instance-owned function-pointer hooks injected by `sparkles-mcp` and `sparkles-assist`
+    /// on this [`AppState`] (via [`AppStateBuilder::with_mcp_hooks`])
     mcp_hooks: parking_lot::RwLock<McpHooks>,
     /// the C18 files of in-memory datasets (`assist`)
     pub volatile: crate::assist::Volatile,
@@ -653,7 +651,8 @@ pub struct AppState {
     /// active Ontology Workbench co-editing presence rooms and live SSE streams (spec U12, item 629)
     #[cfg(feature = "ontology")]
     pub coedit: Arc<crate::http::ontology::coedit::CoeditHub>,
-    /// private type-safe per-`TypeId` extension map (e.g. `sparkles_mcp::ingest::Runtime`)
+    /// private type-safe per-`TypeId` extension map (e.g. `sparkles_assist::ingest::Runtime`,
+    /// `sparkles_assist::graphrag::runtime::Runtime`, `sparkles_mcp::AssistHooks`)
     #[cfg(feature = "mcp")]
     extensions: parking_lot::RwLock<
         std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
@@ -677,36 +676,212 @@ struct McpSlot {
 pub type ScratchExpiringHook =
     fn(&Arc<AppState>, &str, chrono::DateTime<chrono::Utc>) -> Option<crate::notify::Raised>;
 
-/// Plain function-pointer hooks installed per [`AppState`] instance by `sparkles-mcp` so
-/// core runtime observability, branch handlers, and notifications can invoke
-/// MCP/GraphRAG/Ingest callbacks without creating a cyclic dependency or global state.
+/// Callback type for GraphRAG review-inbox entries attached to `GET /$/memory/{ds}/inbox`.
+pub type GraphragInboxHook =
+    fn(&AppState, &Dataset, &crate::auth::Principal) -> Option<serde_json::Value>;
+
+/// Plain function-pointer hooks injected per [`AppState`] instance (via
+/// [`AppStateBuilder::with_mcp_hooks`]) by `sparkles-mcp` and `sparkles-assist` so
+/// core runtime observability, branch handlers, dataset lifecycle, and notifications can
+/// invoke MCP/GraphRAG/Ingest callbacks without creating a cyclic dependency or global state.
 #[derive(Clone, Copy, Default)]
 pub struct McpHooks {
     pub render_metrics: Option<fn(&AppState, &mut String)>,
     pub memory_review_json: Option<fn(&AppState) -> serde_json::Value>,
     pub on_branch_change: Option<fn(&Arc<AppState>, &str)>,
     pub scratch_expiring: Option<ScratchExpiringHook>,
+    pub graphrag_inbox_member: Option<GraphragInboxHook>,
+    pub on_dataset_delete: Option<fn(&AppState, &str, Option<uuid::Uuid>)>,
+    pub on_dataset_rename: Option<fn(&AppState, &str, uuid::Uuid)>,
+    pub on_reserve_restore: Option<fn(&AppState, &str)>,
+    pub on_restore_cancel: Option<fn(&AppState, &str)>,
+    pub on_restore_detach: Option<fn(&AppState, &str)>,
+}
+
+impl McpHooks {
+    /// Merge `other` into `self`: any non-`None` handler in `other` overrides the
+    /// corresponding slot in `self`.
+    pub fn merge(mut self, other: McpHooks) -> McpHooks {
+        if other.render_metrics.is_some() {
+            self.render_metrics = other.render_metrics;
+        }
+        if other.memory_review_json.is_some() {
+            self.memory_review_json = other.memory_review_json;
+        }
+        if other.on_branch_change.is_some() {
+            self.on_branch_change = other.on_branch_change;
+        }
+        if other.scratch_expiring.is_some() {
+            self.scratch_expiring = other.scratch_expiring;
+        }
+        if other.graphrag_inbox_member.is_some() {
+            self.graphrag_inbox_member = other.graphrag_inbox_member;
+        }
+        if other.on_dataset_delete.is_some() {
+            self.on_dataset_delete = other.on_dataset_delete;
+        }
+        if other.on_dataset_rename.is_some() {
+            self.on_dataset_rename = other.on_dataset_rename;
+        }
+        if other.on_reserve_restore.is_some() {
+            self.on_reserve_restore = other.on_reserve_restore;
+        }
+        if other.on_restore_cancel.is_some() {
+            self.on_restore_cancel = other.on_restore_cancel;
+        }
+        if other.on_restore_detach.is_some() {
+            self.on_restore_detach = other.on_restore_detach;
+        }
+        self
+    }
+}
+
+/// Explicit builder for [`AppState`] with dependency-injected [`McpHooks`] and
+/// per-instance typed extensions (A9: no process-global `OnceLock` hook state).
+pub struct AppStateBuilder {
+    data_dir: Option<PathBuf>,
+    store_opts: StoreOptions,
+    default_timeout: std::time::Duration,
+    pool_bytes: Option<u64>,
+    mcp_hooks: McpHooks,
+    #[cfg(feature = "mcp")]
+    extensions: std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl AppStateBuilder {
+    /// Start building a catalog-backed [`AppState`] rooted at `data_dir`.
+    pub fn new(
+        data_dir: &Path,
+        store_opts: StoreOptions,
+        default_timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            data_dir: Some(data_dir.to_path_buf()),
+            store_opts,
+            default_timeout,
+            pool_bytes: None,
+            mcp_hooks: McpHooks::default(),
+            #[cfg(feature = "mcp")]
+            extensions: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Start building a standalone [`AppState`] without a data directory or persisted
+    /// registry (for embedded use such as `sparkles mcp`).
+    pub fn standalone(store_opts: StoreOptions, default_timeout: std::time::Duration) -> Self {
+        Self {
+            data_dir: None,
+            store_opts,
+            default_timeout,
+            pool_bytes: None,
+            mcp_hooks: McpHooks::default(),
+            #[cfg(feature = "mcp")]
+            extensions: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Configure the query memory pool size in bytes (`None`: no pool).
+    pub fn with_memory(mut self, pool_bytes: Option<u64>) -> Self {
+        self.pool_bytes = pool_bytes;
+        self
+    }
+
+    /// Inject [`McpHooks`] into this [`AppState`] instance, merging any non-`None` handlers
+    /// onto previously configured hooks on this builder.
+    pub fn with_mcp_hooks(mut self, hooks: McpHooks) -> Self {
+        self.mcp_hooks = self.mcp_hooks.merge(hooks);
+        self
+    }
+
+    /// Attach a per-instance typed extension (e.g. `AssistHooks`, `ingest::Runtime`) to the
+    /// constructed [`AppState`].
+    #[cfg(feature = "mcp")]
+    pub fn with_extension<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
+        self.extensions.insert(
+            std::any::TypeId::of::<T>(),
+            value as Arc<dyn std::any::Any + Send + Sync>,
+        );
+        self
+    }
+
+    /// Build a catalog-backed [`AppState`] with all registered persistent datasets opened.
+    pub fn build(self) -> Result<AppState> {
+        let data_dir = self
+            .data_dir
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("AppStateBuilder::build requires a data directory"))?;
+        std::fs::create_dir_all(data_dir.join("databases"))?;
+        let mut options: sparkles::CatalogOptions = self.store_opts.clone().into();
+        options.memory.pool_bytes = self.pool_bytes;
+        let catalog = sparkles::Catalog::open(data_dir, options)?;
+        let mut st =
+            AppState::with_catalog(data_dir, catalog, self.store_opts, self.default_timeout);
+        *st.mcp_hooks.get_mut() = self.mcp_hooks;
+        #[cfg(feature = "mcp")]
+        {
+            *st.extensions.get_mut() = self.extensions;
+        }
+        Ok(st)
+    }
+
+    /// Build a catalog-backed [`AppState`] without opening registered persistent datasets,
+    /// returning their names in registry order (deferred startup, spec C01 §4.1 Phase 2).
+    pub fn build_deferred(self) -> Result<(AppState, Vec<String>)> {
+        let data_dir = self.data_dir.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("AppStateBuilder::build_deferred requires a data directory")
+        })?;
+        let mut options: sparkles::CatalogOptions = self.store_opts.clone().into();
+        options.memory.pool_bytes = self.pool_bytes;
+        let (catalog, pending) = sparkles::Catalog::open_deferred(data_dir, options)?;
+        let mut st =
+            AppState::with_catalog(data_dir, catalog, self.store_opts, self.default_timeout);
+        *st.mcp_hooks.get_mut() = self.mcp_hooks;
+        #[cfg(feature = "mcp")]
+        {
+            *st.extensions.get_mut() = self.extensions;
+        }
+        Ok((st, pending))
+    }
+
+    /// Build a standalone [`AppState`] without a data directory or persisted registry.
+    pub fn build_standalone(self) -> AppState {
+        let mut st = AppState::standalone(self.store_opts, self.default_timeout);
+        *st.mcp_hooks.get_mut() = self.mcp_hooks;
+        #[cfg(feature = "mcp")]
+        {
+            *st.extensions.get_mut() = self.extensions;
+        }
+        st
+    }
 }
 
 impl AppState {
+    /// Start building a catalog-backed [`AppState`] rooted at `data_dir`.
+    pub fn builder(
+        data_dir: &Path,
+        store_opts: StoreOptions,
+        default_timeout: std::time::Duration,
+    ) -> AppStateBuilder {
+        AppStateBuilder::new(data_dir, store_opts, default_timeout)
+    }
+
+    /// Start building a standalone [`AppState`] without a data directory.
+    pub fn standalone_builder(
+        store_opts: StoreOptions,
+        default_timeout: std::time::Duration,
+    ) -> AppStateBuilder {
+        AppStateBuilder::standalone(store_opts, default_timeout)
+    }
+
     /// Install [`McpHooks`] on this [`AppState`] instance only. Non-`None` handlers in
     /// `hooks` populate or update this instance's hook table without affecting any other
     /// [`AppState`] in the process, and an earlier partial or empty installation never
     /// prevents a later call from supplying the remaining handlers.
+    ///
+    /// Prefer injecting hooks at construction time via [`AppStateBuilder::with_mcp_hooks`].
     pub fn install_mcp_hooks(&self, hooks: McpHooks) {
         let mut slot = self.mcp_hooks.write();
-        if hooks.render_metrics.is_some() {
-            slot.render_metrics = hooks.render_metrics;
-        }
-        if hooks.memory_review_json.is_some() {
-            slot.memory_review_json = hooks.memory_review_json;
-        }
-        if hooks.on_branch_change.is_some() {
-            slot.on_branch_change = hooks.on_branch_change;
-        }
-        if hooks.scratch_expiring.is_some() {
-            slot.scratch_expiring = hooks.scratch_expiring;
-        }
+        *slot = slot.merge(hooks);
     }
 
     /// Active [`McpHooks`] installed on this [`AppState`] instance.
@@ -752,6 +927,17 @@ impl AppState {
             .as_ref()
             .filter(|(tid, _)| *tid == std::any::TypeId::of::<T>())
             .and_then(|(_, v)| v.clone().downcast::<T>().ok())
+    }
+
+    /// Read the per-instance extension of concrete type `T`, if present.
+    #[cfg(feature = "mcp")]
+    pub fn get_extension<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let tid = std::any::TypeId::of::<T>();
+        self.extensions
+            .read()
+            .get(&tid)
+            .cloned()
+            .and_then(|existing| existing.downcast::<T>().ok())
     }
 
     /// Return the per-instance extension of concrete type `T`, lazily initializing it
@@ -1057,8 +1243,6 @@ impl AppState {
             graphrag_guard: Arc::new(crate::graphrag::guard::Guard::new()),
             builtin_stops: Default::default(),
             projections: Default::default(),
-            #[cfg(feature = "mcp")]
-            graphrag: Default::default(),
             catalog,
             admission: Default::default(),
             routing: Mutex::new(BTreeMap::new()),
@@ -1151,8 +1335,6 @@ impl AppState {
             graphrag_guard: Arc::new(crate::graphrag::guard::Guard::new()),
             builtin_stops: Default::default(),
             projections: Default::default(),
-            #[cfg(feature = "mcp")]
-            graphrag: Default::default(),
             catalog,
             admission: Default::default(),
             routing: Mutex::new(BTreeMap::new()),
@@ -1908,8 +2090,9 @@ impl AppState {
                     #[cfg(all(any(test, feature = "failpoints"), feature = "mcp"))]
                     test_hooks::fire_delete_after_leave_hook(name);
                     self.volatile.forget(identity);
-                    #[cfg(feature = "mcp")]
-                    self.graphrag.forget(name, identity);
+                    if let Some(f) = self.mcp_hooks().on_dataset_delete {
+                        f(self, name, identity);
+                    }
                     if let Some(id) = identity
                         && let Err(e) = self.governance.forget(id)
                     {
@@ -2054,7 +2237,6 @@ impl AppState {
         #[cfg(test)]
         self.lifecycle_hooks
             .run(tests::HookPoint::RenameCleanup, from);
-        #[cfg(feature = "mcp")]
         let dataset_id = result.as_ref().ok().map(sparkles::Dataset::dataset_id);
         let result = result.map(drop);
         // Volatile files are keyed by dataset UUID, which the catalog preserves.
@@ -2072,11 +2254,12 @@ impl AppState {
             ds.offline.store(offline, Ordering::Relaxed);
         }
         drop(leaving);
-        #[cfg(feature = "mcp")]
         if let Some(dataset_id) = dataset_id {
-            #[cfg(any(test, feature = "failpoints"))]
+            #[cfg(all(any(test, feature = "failpoints"), feature = "mcp"))]
             test_hooks::fire_rename_after_catalog_hook(from, to);
-            self.graphrag.rename(from, dataset_id);
+            if let Some(f) = self.mcp_hooks().on_dataset_rename {
+                f(self, from, dataset_id);
+            }
         }
         result.map_err(Into::into)
     }
@@ -2103,8 +2286,9 @@ impl AppState {
         let r = self
             .catalog
             .reserve(name, sparkles::catalog::ReservationKind::Restore, task)?;
-        #[cfg(feature = "mcp")]
-        self.graphrag.cancel_private_checks(name);
+        if let Some(f) = self.mcp_hooks().on_reserve_restore {
+            f(self, name);
+        }
         Ok(r)
     }
     // ----------------------------------------------------------------- tasks ------

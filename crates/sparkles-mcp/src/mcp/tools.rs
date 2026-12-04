@@ -194,7 +194,14 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
         "link_entities" => t.link_entities(args),
         "recall" => t.recall(args),
         RECALL_PREFLIGHT => t.recall_preflight(args),
-        "community_reports" => t.community_reports(args),
+        "community_reports" => match crate::assist_hooks(&t.server.state).community_reports {
+            Some(handler) => handler(t.server, t.call, args),
+            None => Err(ToolError::new(
+                "no-assistant",
+                404,
+                "GraphRAG hooks are not installed on this server instance",
+            )),
+        },
         "why_empty" => t.why_empty(args),
         "ask" => t.ask(args),
         #[cfg(feature = "reasoning")]
@@ -244,9 +251,9 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
     }
 }
 
-pub(super) struct Tools<'a> {
-    pub(super) server: &'a McpServer,
-    pub(super) call: &'a Call,
+pub struct Tools<'a> {
+    pub server: &'a McpServer,
+    pub call: &'a Call,
 }
 
 pub(super) struct SchemaReportRequest<'a> {
@@ -258,13 +265,13 @@ pub(super) struct SchemaReportRequest<'a> {
 }
 
 /// Arguments as a typed struct; schema violations are `bad-argument`.
-pub(super) fn parse<T: DeserializeOwned>(args: Map<String, Value>) -> Result<T, ToolError> {
+pub fn parse<T: DeserializeOwned>(args: Map<String, Value>) -> Result<T, ToolError> {
     serde_json::from_value(Value::Object(args))
         .map_err(|e| ToolError::bad_argument(format!("invalid arguments: {e}")))
 }
 
 /// `name` within `min..=max` (default `default`).
-pub(super) fn bounded(
+pub fn bounded(
     name: &str,
     v: Option<u64>,
     default: u64,
@@ -299,10 +306,7 @@ const MAX_SNAPSHOTS_LISTED: usize = 20;
 /// The state a call selects: `atCommit` (a commit), or `at` (a commit as a number or as
 /// `commit:N`, `time:<RFC 3339>`, `snapshot:<name>` or `head`), but not both. `None`
 /// reads the head.
-pub(super) fn selector(
-    at_commit: Option<u64>,
-    at: Option<&Value>,
-) -> Result<Option<At>, ToolError> {
+pub fn selector(at_commit: Option<u64>, at: Option<&Value>) -> Result<Option<At>, ToolError> {
     const FORMS: &str =
         "at is a commit number, or a string: commit:N, time:<RFC 3339>, snapshot:<name> or head";
     match (at_commit, at) {
@@ -323,7 +327,7 @@ pub(super) fn selector(
 }
 
 /// The remaining time until `deadline` (`Error::Timeout` once it has passed).
-pub(super) fn remaining(deadline: Instant) -> Result<Duration, Error> {
+pub fn remaining(deadline: Instant) -> Result<Duration, Error> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
@@ -547,7 +551,7 @@ pub struct ResourceRenderOpts {
 /// (spec F17 §2.1).
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(untagged)]
-pub(super) enum ReasoningArg {
+pub enum ReasoningArg {
     Flag(bool),
     Mode(String),
 }
@@ -574,40 +578,40 @@ pub(super) struct SparqlQueryArgs {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct ExplainArgs {
-    pub(super) dataset: Option<String>,
-    pub(super) query: String,
-    pub(super) include_algebra: Option<bool>,
-    pub(super) reasoning: Option<ReasoningArg>,
-    pub(super) reasoning_profile: Option<String>,
-    pub(super) max_derived: Option<u64>,
-    pub(super) at_commit: Option<u64>,
-    pub(super) at: Option<Value>,
+pub struct ExplainArgs {
+    pub dataset: Option<String>,
+    pub query: String,
+    pub include_algebra: Option<bool>,
+    pub reasoning: Option<ReasoningArg>,
+    pub reasoning_profile: Option<String>,
+    pub max_derived: Option<u64>,
+    pub at_commit: Option<u64>,
+    pub at: Option<Value>,
     /// `estimate` or `run` (C18 §9.6)
-    pub(super) profile: Option<String>,
-    pub(super) notes: Option<bool>,
-    pub(super) timeout_seconds: Option<f64>,
-    pub(super) use_server_model: Option<bool>,
+    pub profile: Option<String>,
+    pub notes: Option<bool>,
+    pub timeout_seconds: Option<f64>,
+    pub use_server_model: Option<bool>,
 }
 
 /// What [`Tools::explain_core`] found: the members every explanation shares and the
 /// plan it explains.
-pub(super) struct ExplainCore {
+pub struct ExplainCore {
     /// `dataset`, `commit`, `queryType`, `estimatedRows`, `warnings`, and after a run
     /// `rows`, `elapsedMs` and the `error` of a run that a budget stopped
-    pub(super) out: Value,
+    pub out: Value,
     /// the engine's plan, which a given plan does not have
-    pub(super) plan: Option<PlanInfo>,
+    pub plan: Option<PlanInfo>,
     /// the plan as `PlanNode` (or a given `CursorPlan`) JSON, with node ids
-    pub(super) plan_json: Value,
+    pub plan_json: Value,
     /// the budget that stopped a run
-    pub(super) stop: Option<crate::explain::Stop>,
+    pub stop: Option<super::explain::Stop>,
     /// the error body of a run that a budget stopped
-    pub(super) error: Option<Value>,
-    pub(super) prefixes: Vec<(String, String)>,
+    pub error: Option<Value>,
+    pub prefixes: Vec<(String, String)>,
     /// How deeply `plan` nests: code that reads the JSON form recursively runs on
     /// `with_stack` of this depth
-    pub(super) depth: usize,
+    pub depth: usize,
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -641,7 +645,7 @@ struct ListCommitsArgs {
 }
 
 impl Tools<'_> {
-    pub(super) fn cfg(&self) -> &super::McpConfig {
+    pub fn cfg(&self) -> &super::McpConfig {
         self.server.cfg()
     }
 
@@ -663,14 +667,14 @@ impl Tools<'_> {
     }
 
     /// The dataset the call names, among those its principal may read.
-    pub(super) fn dataset(&self, name: Option<&str>) -> Result<Arc<Dataset>, ToolError> {
+    pub fn dataset(&self, name: Option<&str>) -> Result<Arc<Dataset>, ToolError> {
         self.server.dataset_on_branch(&self.call.principal, name)
     }
 
     /// The snapshot a call reads: the state `atCommit` or `at` selects (see
     /// [`selector`]), else the head. A past state that the pin table does not hold is
     /// read from the dataset's retained history, within `deadline`.
-    pub(super) fn snapshot(
+    pub fn snapshot(
         &self,
         ds: &Arc<Dataset>,
         at_commit: Option<u64>,
@@ -692,11 +696,7 @@ impl Tools<'_> {
             .resolve(ds, sel.as_ref(), &ho, &|e| ctx.engine(e))
     }
 
-    pub(super) fn ctx<'n>(
-        &'n self,
-        prefix_names: &'n [&'n str],
-        timeout_secs: f64,
-    ) -> ErrorContext<'n> {
+    pub fn ctx<'n>(&'n self, prefix_names: &'n [&'n str], timeout_secs: f64) -> ErrorContext<'n> {
         ErrorContext {
             timeout_secs,
             max_timeout_secs: self.cfg().max_timeout.as_secs_f64(),
@@ -705,7 +705,7 @@ impl Tools<'_> {
         }
     }
 
-    pub(super) fn timeout(&self, secs: Option<f64>) -> Result<Duration, ToolError> {
+    pub fn timeout(&self, secs: Option<f64>) -> Result<Duration, ToolError> {
         let max = self.cfg().max_timeout;
         match secs {
             None => Ok(self.cfg().default_timeout()),
@@ -722,7 +722,7 @@ impl Tools<'_> {
     /// Effective absolute deadline for a tool call with `timeout`, clamped by any
     /// absolute deadline cap on the enclosing [`McpServer`] so derived child calls never
     /// widen their parent's deadline.
-    pub(super) fn deadline(&self, timeout: Duration) -> Instant {
+    pub fn deadline(&self, timeout: Duration) -> Instant {
         let d = self.call.arrived + timeout;
         match self.server.deadline() {
             Some(cap) => d.min(cap),
@@ -789,7 +789,7 @@ impl Tools<'_> {
         Ok(())
     }
 
-    pub(super) fn query_options(
+    pub fn query_options(
         &self,
         ds: &str,
         endpoint: crate::auth::Endpoint,
@@ -1568,7 +1568,7 @@ impl Tools<'_> {
     /// With `explained`, the caller reads the plan by the limits of the explanation, and a
     /// plan over them is refused before a run starts. Without it, the plan's JSON form is
     /// not built, since nothing reads it.
-    pub(super) fn explain_core(
+    pub fn explain_core(
         &self,
         a: &ExplainArgs,
         given: Option<Value>,
@@ -1586,7 +1586,7 @@ impl Tools<'_> {
             let max = self.cfg().max_timeout;
             match a.timeout_seconds {
                 Some(s) => self.timeout(Some(s))?,
-                None => Duration::from_secs(super::super::explain::RUN_TIMEOUT_SECS).min(max),
+                None => Duration::from_secs(super::explain::RUN_TIMEOUT_SECS).min(max),
             }
         } else {
             self.cfg().default_timeout()
@@ -1636,7 +1636,7 @@ impl Tools<'_> {
             sparql::explain(snap.clone(), &a.query, &opts).map_err(|e| ctx.engine(e))?;
         // refused before the run, which a deeper plan than the notes read would waste
         if explained {
-            crate::explain::fits(&plan).map_err(ToolError::bad_argument)?;
+            super::explain::fits(&plan).map_err(ToolError::bad_argument)?;
         }
         // A caller whose grants or protections hide some data must not learn from the
         // dictionary that a term occurs there, so its terms are looked up in its view.
@@ -1738,7 +1738,7 @@ impl Tools<'_> {
                 (r.plan().clone(), None, None)
             }
             Err(f) => {
-                let stop = crate::explain::Stop::of_error(&f.error, Some(timeout.as_secs_f64()))
+                let stop = super::explain::Stop::of_error(&f.error, Some(timeout.as_secs_f64()))
                     .map(|mut s| {
                         s.elapsed_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
                         s

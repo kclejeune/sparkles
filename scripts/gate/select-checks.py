@@ -223,7 +223,7 @@ WORKFLOWS = [
         "crates/sparkles-backup/**", "crates/sparkles-client/**", "crates/sparkles-core/**",
         "crates/sparkles-fmt/**", "crates/sparkles-geometry/**", "crates/sparkles-graphql/**",
         "crates/sparkles-incremental/**", "crates/sparkles-lsp/**", "crates/sparkles-mapping/**",
-        "crates/sparkles-mcp/**", "crates/sparkles-memory-import/**",
+        "crates/sparkles-assist/**", "crates/sparkles-mcp/**", "crates/sparkles-memory-import/**",
         "crates/sparkles-modelstore/**", "crates/sparkles-node/**", "crates/sparkles-office/**",
         "crates/sparkles-ontology/**", "crates/sparkles-openapi/**", "crates/sparkles-reasoner/**",
         "crates/sparkles-runtime/**", "crates/sparkles-schema/**",
