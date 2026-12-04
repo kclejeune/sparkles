@@ -500,10 +500,11 @@ fn a_final_wal_transaction_whose_terms_were_lost_is_a_warning() {
     let (_d, root) = fresh();
     let vocab = gen_dir(&root).join("delta.vocab");
     // a chunk with ex:later and its label (commit 5), then one with the two labels of
-    // commit 7, which loses its end
+    // commit 7, which loses its end before commit 7 was published to commits.bin
     let ends = chunk_ends(&vocab);
     assert_eq!(ends.len(), 2);
     cut(&vocab, ends[1] as u64 - 5);
+    cut(&root.join("commits.bin"), (6 + 2) * 64);
     let r = run(&root, false);
     assert_eq!(status(&r, "wal"), Status::Warning, "{}", r.to_text());
     assert!(

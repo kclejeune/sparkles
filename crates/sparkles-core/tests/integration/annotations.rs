@@ -170,6 +170,13 @@ fn annotations_of_commits_that_did_not_survive_are_dropped() {
         .unwrap()
         .set_len(len - 1)
         .unwrap();
+    // Rewind commits.bin to commit 2 so commit 3 represents an unacknowledged crash-torn tail.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("commits.bin"))
+        .unwrap()
+        .set_len((2 + 2) * 64)
+        .unwrap();
     let s = Store::open(&root, StoreOptions::default()).unwrap();
     assert_eq!(s.head_commit().seq, 2);
     assert_eq!(message(&s, 1).as_deref(), Some("one"));

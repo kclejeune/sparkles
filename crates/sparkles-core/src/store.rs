@@ -3931,6 +3931,22 @@ impl Store {
         } else {
             None
         };
+        // Before repairing or truncating any damaged WAL tail, check whether the durable
+        // commit catalog (`commits.bin`) for this dataset and generation already proves
+        // `head_seq + 1` was published. Refusing here prevents silent truncation of a
+        // corrupted final acknowledged commit without mutating `wal.log` or `commits.bin`.
+        if wal_repair.is_some()
+            && let Some(published) =
+                catalog_published_beyond_wal(&catalog_path, dataset_id, base, gen_no, head_seq)?
+        {
+            return Err(Error::Corrupt(format!(
+                "{}: WAL ended at commit {head_seq} with a damaged tail, but commits.bin \
+                 already published commit {} (generation {})",
+                wal_path.display(),
+                published.seq,
+                published.generation,
+            )));
+        }
         match wal_repair {
             // No complete header record, so no committed record either: an empty file,
             // or the header record a crash tore at the log's creation, whether it left
@@ -12279,6 +12295,57 @@ pub(crate) struct Replay {
     pub index: wal::WalIndex,
     /// the control frames of the replayed commits, in log order (spec C26 §7.2)
     pub control: Vec<crate::control::WalFrame>,
+}
+
+/// Whether an intact `commits.bin` for `dataset_id` and the current generation (`gen_no`,
+/// `base`) already recorded a durable published commit at `head_seq + 1`.
+///
+/// Trust rules:
+/// - Reject symlinks and verify `commits.bin` belongs to `dataset_id` (same dataset/lineage
+///   identity as `dataset.json` and `gen-NNNN/commit.json`).
+/// - Require catalog continuity through `base.seq` (if history before `base.seq` is missing,
+///   `Catalog::open` sets the file aside rather than trusting its records).
+/// - Trust only a non-bulk commit record for `seq == head_seq + 1` (`seq > base.seq`) whose
+///   generation lies in `base.generation..=gen_no` (written in `gen_no` or carried over into
+///   `gen_no`'s catch-up WAL during compaction, never from a future generation).
+fn catalog_published_beyond_wal(
+    catalog_path: &Path,
+    dataset_id: uuid::Uuid,
+    base: CommitInfo,
+    gen_no: u32,
+    head_seq: u64,
+) -> Result<Option<CommitInfo>> {
+    reject_symlink_if_exists(catalog_path, "commits.bin")?;
+    let Some((cat_id, recs)) = commit::read_catalog(catalog_path)? else {
+        return Ok(None);
+    };
+    if cat_id != dataset_id {
+        return Err(Error::Corrupt(format!(
+            "{}: belongs to dataset {cat_id}, not {dataset_id}",
+            catalog_path.display()
+        )));
+    }
+    let (Some(first), Some(last)) = (recs.first(), recs.last()) else {
+        return Ok(None);
+    };
+    if first.seq > base.seq || last.seq < base.seq {
+        return Ok(None);
+    }
+    let Some(next_seq) = head_seq.checked_add(1) else {
+        return Ok(None);
+    };
+    if next_seq <= base.seq {
+        return Ok(None);
+    }
+    Ok(recs
+        .iter()
+        .find(|c| {
+            c.seq == next_seq
+                && !c.bulk
+                && c.generation >= base.generation
+                && c.generation <= gen_no
+        })
+        .copied())
 }
 
 /// Whether damage found at record `at` of a WAL, in the transaction that would be commit
