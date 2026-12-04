@@ -1189,10 +1189,19 @@ enum ApplyPhase {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum PauseResp {
+    Paused,
+    Diverged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum PausePhase {
     None,
-    /// `admin::pause` set `paused = true` under `stopped` and is awaiting `work_lock`.
-    DrainingWorkLock,
+    /// `admin::pause` set `paused = true` under `stopped`, captured `pre_drain_resp`,
+    /// and is awaiting `work_lock`.
+    DrainingWorkLock {
+        pre_drain_resp: PauseResp,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1217,6 +1226,13 @@ struct AdminModelConfig {
     /// `work_lock` drops); false = negative control where `Diverged` is latched only after
     /// `work_lock` releases, allowing `pause` + immediate `resume` to miss divergence.
     latch_divergence_under_work_lock: bool,
+    /// True = `admin::pause` re-checks `fh.is_diverged()` after draining `work_lock` before
+    /// computing its HTTP response; false = negative control returning stale `pre_drain_resp`.
+    recheck_diverged_after_pause_drain: bool,
+    /// True = `run_follower` re-checks `fh.paused` under each chunk's `work_lock` permit
+    /// before admitting chunk 2 of a 2-envelope `apply_batch = 1` response; false = negative
+    /// control checking `paused` only before decoding the HTTP response.
+    recheck_paused_under_work_lock: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1227,8 +1243,16 @@ struct AdminLifecycleState {
     paused: bool,
     /// Sticky divergence latch independent of `paused`.
     diverged: bool,
+    /// Remaining envelopes decoded from one `apply_batch = 1` response (0, 1, or 2).
+    decoded_remaining: u8,
     apply: ApplyPhase,
     pause_op: PausePhase,
+    /// HTTP response returned by the most recent acknowledged `POST /pause`, tracked
+    /// separately from `state` so missing post-drain rechecks are caught even when `state`
+    /// already flipped to `Diverged`.
+    last_pause_resp: Option<PauseResp>,
+    /// True if a chunk was admitted while `paused && pause_op == None` (after pause ack).
+    mutated_after_pause_ack: bool,
     reseed: ReseedPhase,
     /// Tracks whether the last acknowledged pause/resume was `Some(true)` (paused) or
     /// `Some(false)` (resumed), cleared only when another admin op acknowledges.
@@ -1243,6 +1267,7 @@ struct AdminBfsStats {
     transitions: usize,
     diverged_during_pause_drain: usize,
     diverged_during_reseed_drain: usize,
+    mid_batch_pause_skips: usize,
 }
 
 fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, String> {
@@ -1252,8 +1277,11 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
         state: ModelFollowerState::Following,
         paused: false,
         diverged: false,
+        decoded_remaining: 0,
         apply: ApplyPhase::Idle,
         pause_op: PausePhase::None,
+        last_pause_resp: None,
+        mutated_after_pause_ack: false,
         reseed: ReseedPhase::None,
         last_ack_pause: None,
         must_stay_diverged: false,
@@ -1267,10 +1295,11 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
     let mut transitions = 0usize;
     let mut diverged_during_pause_drain = 0usize;
     let mut diverged_during_reseed_drain = 0usize;
+    let mut mid_batch_pause_skips = 0usize;
 
     while let Some((st, trace)) = queue.pop_front() {
         // Invariant 1: Sticky divergence can NEVER be cleared without a successful reseed,
-        // and once quiesced (`apply != Admitted`) the handle must reflect divergence.
+        // and once quiesced (`apply == Idle`) the handle must reflect divergence.
         if st.must_stay_diverged && st.registered && st.apply == ApplyPhase::Idle {
             let effectively_diverged = st.diverged || st.state == ModelFollowerState::Diverged;
             if !effectively_diverged {
@@ -1324,6 +1353,29 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
             }
         }
 
+        // Invariant 3: An acknowledged `POST /pause` returning `"paused"` must NEVER coexist
+        // with an active divergence (either discovered during drain or arriving afterward).
+        if st.pause_op == PausePhase::None
+            && st.last_pause_resp == Some(PauseResp::Paused)
+            && st.must_stay_diverged
+        {
+            return Err(format!(
+                "{}: pause acknowledged Paused despite divergence (state={:?}, diverged={})",
+                trace.join(" -> "),
+                st.state,
+                st.diverged
+            ));
+        }
+
+        // Invariant 4: No later chunk from an already-decoded multi-envelope response may be
+        // admitted/applied after `POST /pause` has acknowledged.
+        if st.mutated_after_pause_ack {
+            return Err(format!(
+                "{}: later chunk from decoded response admitted after pause acknowledged",
+                trace.join(" -> ")
+            ));
+        }
+
         let mut push = |next: AdminLifecycleState, step: &'static str| {
             transitions += 1;
             if visited.insert(next.clone()) {
@@ -1333,30 +1385,57 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
             }
         };
 
-        // Action 1a: Follower admits a blocking `apply-batch` (acquires `work_lock`) when
-        // running, unpaused, non-diverged, and idle.
+        // Action 1a: Follower passes pre-decode `if stopped || paused` check and decodes a
+        // 2-envelope `apply_batch = 1` response (`decoded_remaining = 2`).
         if st.registered
             && !st.stopped
             && !st.paused
             && !st.diverged
             && st.state != ModelFollowerState::Diverged
             && st.apply == ApplyPhase::Idle
+            && st.decoded_remaining == 0
         {
             let mut next = st.clone();
-            next.apply = ApplyPhase::Admitted;
-            push(next, "apply_admit");
+            next.decoded_remaining = 2;
+            push(next, "fetch_2chunk_response");
         }
 
-        // Action 1b: An ALREADY-ADMITTED `apply-batch` completes even if `admin_pause` set
+        // Action 1b: Follower acquires `work_lock` for the next decoded chunk (`apply_batch = 1`).
+        // With `recheck_paused_under_work_lock`, seeing `paused == true` under the permit drops
+        // remaining unapplied envelopes for the next poll after resume without mutating.
+        if st.registered
+            && !st.stopped
+            && !st.diverged
+            && st.state != ModelFollowerState::Diverged
+            && st.apply == ApplyPhase::Idle
+            && st.decoded_remaining > 0
+        {
+            if cfg.recheck_paused_under_work_lock && st.paused {
+                mid_batch_pause_skips += 1;
+                let mut next = st.clone();
+                next.decoded_remaining = 0;
+                push(next, "apply_skip_paused");
+            } else {
+                let mut next = st.clone();
+                next.decoded_remaining -= 1;
+                next.apply = ApplyPhase::Admitted;
+                if st.paused && st.pause_op == PausePhase::None {
+                    next.mutated_after_pause_ack = true;
+                }
+                push(next, "apply_admit");
+            }
+        }
+
+        // Action 1c: An ALREADY-ADMITTED `apply-batch` completes even if `admin_pause` set
         // `paused = true` OR `reseed` entered `StoppedDraining` in the meantime!
         if st.apply == ApplyPhase::Admitted {
-            // Outcome A: apply succeeds.
+            // Outcome A: apply succeeds (remaining decoded chunk stays pending if any).
             let mut ok = st.clone();
             ok.apply = ApplyPhase::Idle;
             push(ok, "apply_complete_ok");
 
-            // Outcome B: apply discovers divergence!
-            if st.pause_op == PausePhase::DrainingWorkLock {
+            // Outcome B: apply discovers divergence (breaks out of envelope loop).
+            if matches!(st.pause_op, PausePhase::DrainingWorkLock { .. }) {
                 diverged_during_pause_drain += 1;
             }
             if st.reseed == ReseedPhase::StoppedDraining {
@@ -1365,6 +1444,7 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
             if cfg.latch_divergence_under_work_lock {
                 let mut div = st.clone();
                 div.apply = ApplyPhase::Idle;
+                div.decoded_remaining = 0;
                 div.state = ModelFollowerState::Diverged;
                 div.diverged = cfg.sticky_divergence;
                 div.must_stay_diverged = true;
@@ -1373,12 +1453,13 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
                 // Buggy negative control: work_lock drops before async task latches Diverged.
                 let mut div = st.clone();
                 div.apply = ApplyPhase::DivergedAfterPermitDrop;
+                div.decoded_remaining = 0;
                 div.must_stay_diverged = true;
                 push(div, "apply_diverged_permit_dropped_unlatched");
             }
         }
 
-        // Action 1c (negative-control only): async follower eventually polls unlatched Diverged
+        // Action 1d (negative-control only): async follower eventually polls unlatched Diverged
         // if not already aborted by reseed.
         if st.apply == ApplyPhase::DivergedAfterPermitDrop && !st.stopped {
             let mut next = st.clone();
@@ -1388,8 +1469,10 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
             push(next, "async_latch_diverged");
         }
 
-        // Action 2: Background follower loop tick while running (not stopped, no in-flight apply).
-        if st.registered && !st.stopped && st.apply == ApplyPhase::Idle {
+        // Action 2: Background follower loop tick while running (not stopped, no in-flight apply,
+        // no pending mid-batch chunk).
+        if st.registered && !st.stopped && st.apply == ApplyPhase::Idle && st.decoded_remaining == 0
+        {
             let mut next = st.clone();
             if next.diverged || next.state == ModelFollowerState::Diverged {
                 next.state = ModelFollowerState::Diverged;
@@ -1401,31 +1484,38 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
             push(next, "follower_tick");
         }
 
-        // Action 3a: Operator initiates `POST /pause` under `fh.stopped`, then waits on `work_lock`.
-        // Once `paused = true` is stored under `stopped == false`, this pause is linearized and
-        // will return 200 OK after `work_lock` drains (even if reseed stops the old handle next).
+        // Action 3a: Operator initiates `POST /pause` under `fh.stopped`, captures pre-drain
+        // response, then waits on `work_lock`.
         if st.registered && !st.stopped && st.pause_op == PausePhase::None {
             let mut next = st.clone();
             next.paused = true;
-            if cfg.sticky_divergence
+            let pre_drain_resp = if cfg.sticky_divergence
                 && (next.diverged || next.state == ModelFollowerState::Diverged)
             {
                 next.state = ModelFollowerState::Diverged;
+                PauseResp::Diverged
             } else {
                 next.state = ModelFollowerState::Paused;
-            }
+                PauseResp::Paused
+            };
             next.last_ack_pause = Some(true);
-            next.pause_op = PausePhase::DrainingWorkLock;
+            next.pause_op = PausePhase::DrainingWorkLock { pre_drain_resp };
             push(next, "admin_pause_enter");
         }
 
-        // Action 3b: `POST /pause` acquires `work_lock` once `apply != Admitted` and acknowledges.
-        if st.pause_op == PausePhase::DrainingWorkLock && st.apply != ApplyPhase::Admitted {
+        // Action 3b: `POST /pause` acquires `work_lock` once `apply != Admitted` and returns its
+        // HTTP response (`state` rechecked against `fh.is_diverged()` after draining).
+        if let PausePhase::DrainingWorkLock { pre_drain_resp } = st.pause_op
+            && st.apply != ApplyPhase::Admitted
+        {
             let mut next = st.clone();
             next.pause_op = PausePhase::None;
-            if cfg.sticky_divergence && next.diverged {
-                next.state = ModelFollowerState::Diverged;
-            }
+            let resp = if cfg.recheck_diverged_after_pause_drain && next.diverged {
+                PauseResp::Diverged
+            } else {
+                pre_drain_resp
+            };
+            next.last_pause_resp = Some(resp);
             push(next, "admin_pause_ack");
         }
 
@@ -1439,8 +1529,8 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
                 next.paused = false;
                 next.state = ModelFollowerState::CatchingUp;
                 next.last_ack_pause = Some(false);
+                next.last_pause_resp = None;
                 if next.must_stay_diverged {
-                    // External resume succeeded despite divergence having already occurred!
                     return Err(format!(
                         "{} -> admin_resume: external resume succeeded after divergence was detected!",
                         trace.join(" -> ")
@@ -1458,11 +1548,12 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
                 push(next, "reseed_start_download");
             }
             ReseedPhase::Downloading => {
-                // Step 1 of `stop_follower_and_drain`: remove handle & set `stopped = true`,
-                // while an in-flight `apply-batch` may still be running and holding `work_lock`!
+                // Step 1 of `stop_follower_and_drain`: remove handle, abort async loop
+                // (dropping any unapplied decoded chunks), set `stopped = true`, await `work_lock`.
                 let mut next = st.clone();
                 next.registered = false;
                 next.stopped = true;
+                next.decoded_remaining = 0;
                 next.reseed = ReseedPhase::StoppedDraining;
                 push(next, "reseed_stop");
             }
@@ -1491,7 +1582,9 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
                 ok.paused = was_paused;
                 ok.diverged = false;
                 ok.must_stay_diverged = false;
+                ok.decoded_remaining = 0;
                 ok.pause_op = PausePhase::None;
+                ok.last_pause_resp = None;
                 ok.state = if was_paused {
                     ModelFollowerState::Paused
                 } else {
@@ -1506,6 +1599,7 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
                 fail.registered = true;
                 fail.stopped = false;
                 fail.paused = was_paused;
+                fail.decoded_remaining = 0;
                 fail.pause_op = PausePhase::None;
                 fail.diverged = cfg.sticky_divergence && prev_diverged;
                 fail.state = if cfg.sticky_divergence && prev_diverged {
@@ -1529,6 +1623,7 @@ fn explore_admin_lifecycle(cfg: AdminModelConfig) -> Result<AdminBfsStats, Strin
         transitions,
         diverged_during_pause_drain,
         diverged_during_reseed_drain,
+        mid_batch_pause_skips,
     })
 }
 
@@ -1537,53 +1632,85 @@ fn model_check_follower_pause_resume_reseed_and_sticky_divergence_bfs() {
     let fixed_cfg = AdminModelConfig {
         sticky_divergence: true,
         latch_divergence_under_work_lock: true,
+        recheck_diverged_after_pause_drain: true,
+        recheck_paused_under_work_lock: true,
     };
     let stats = explore_admin_lifecycle(fixed_cfg).expect(
-        "fixed sticky-divergence + work-lock-latched admin model must satisfy all invariants",
+        "fixed sticky-divergence + work-lock-latched + per-chunk-paused admin model must satisfy all invariants",
     );
     assert!(
-        stats.states >= 40,
-        "expected expanded split-phase state space, got {}",
+        stats.states >= 80,
+        "expected expanded 2-chunk + split-drain state space, got {}",
         stats.states
     );
     assert!(
-        stats.diverged_during_pause_drain > 0 && stats.diverged_during_reseed_drain > 0,
-        "BFS must explore divergence arriving during both pause drain and reseed drain: {stats:?}"
+        stats.diverged_during_pause_drain > 0
+            && stats.diverged_during_reseed_drain > 0
+            && stats.mid_batch_pause_skips > 0,
+        "BFS must explore pause-drain divergence, reseed-drain divergence, and mid-batch pause skips: {stats:?}"
     );
     eprintln!(
-        "[model_check_replication] admin pause/resume/reseed/divergence BFS (split apply+drain): \
-         {} states, {} transitions, {} pause-drain divergences, {} reseed-drain divergences verified",
+        "[model_check_replication] admin pause/resume/reseed/divergence BFS (2-chunk + split drain): \
+         {} states, {} transitions, {} pause-drain divergences, {} reseed-drain divergences, \
+         {} mid-batch pause skips verified",
         stats.states,
         stats.transitions,
         stats.diverged_during_pause_drain,
-        stats.diverged_during_reseed_drain
+        stats.diverged_during_reseed_drain,
+        stats.mid_batch_pause_skips
     );
 
     // Negative control 1 (Additional Finding #1): without sticky divergence,
-    // `apply_admit -> apply_complete_diverged -> admin_pause -> admin_resume` erases divergence!
+    // `apply_complete_diverged -> admin_pause -> admin_resume` erases divergence!
     let err_non_sticky = explore_admin_lifecycle(AdminModelConfig {
         sticky_divergence: false,
-        latch_divergence_under_work_lock: true,
+        ..fixed_cfg
     })
     .expect_err("non-sticky divergence model must catch pause+resume divergence erasure");
     assert!(
         err_non_sticky.contains("divergence latch was lost")
-            || err_non_sticky.contains("external resume succeeded"),
+            || err_non_sticky.contains("external resume succeeded")
+            || err_non_sticky.contains("pause acknowledged Paused despite divergence"),
         "unexpected non-sticky counterexample: {err_non_sticky}"
     );
 
     // Negative control 2 (P2-5): latching divergence AFTER releasing `work_lock` allows
-    // `apply_admit -> admin_pause_enter -> apply_diverged_permit_dropped_unlatched ->
-    //  admin_pause_ack -> admin_resume` (or aborted reseed drain) to lose divergence!
+    // `admin_pause_ack` or aborted reseed drain to miss divergence!
     let err_post_permit = explore_admin_lifecycle(AdminModelConfig {
-        sticky_divergence: true,
         latch_divergence_under_work_lock: false,
+        ..fixed_cfg
     })
     .expect_err("post-work-lock latching must catch pause+resume/reseed divergence race");
     assert!(
         err_post_permit.contains("external resume succeeded")
-            || err_post_permit.contains("divergence latch was lost"),
+            || err_post_permit.contains("divergence latch was lost")
+            || err_post_permit.contains("pause acknowledged Paused despite divergence"),
         "unexpected post-permit counterexample: {err_post_permit}"
+    );
+
+    // Negative control 3 (Sol r2 P2): omitting the post-drain `fh.is_diverged()` recheck in
+    // `admin::pause` lets `POST /pause` return `"paused"` even after in-flight apply diverged!
+    let err_no_post_drain_recheck = explore_admin_lifecycle(AdminModelConfig {
+        recheck_diverged_after_pause_drain: false,
+        ..fixed_cfg
+    })
+    .expect_err("missing post-drain divergence recheck in admin::pause must be caught");
+    assert!(
+        err_no_post_drain_recheck.contains("pause acknowledged Paused despite divergence"),
+        "unexpected post-drain recheck counterexample: {err_no_post_drain_recheck}"
+    );
+
+    // Negative control 4 (Sol r2 P2): checking `paused` only before decoding (not under each
+    // chunk's `work_lock` permit) lets chunk 2 from a 2-envelope `apply_batch = 1` response
+    // mutate or diverge AFTER `POST /pause` acknowledged `"paused"`!
+    let err_no_per_chunk_pause = explore_admin_lifecycle(AdminModelConfig {
+        recheck_paused_under_work_lock: false,
+        ..fixed_cfg
+    })
+    .expect_err("missing per-chunk pause recheck under work_lock must be caught");
+    assert!(
+        err_no_per_chunk_pause.contains("later chunk from decoded response admitted after pause"),
+        "unexpected per-chunk pause counterexample: {err_no_per_chunk_pause}"
     );
 }
 
@@ -2234,6 +2361,19 @@ fn real_store_identity_transitions_refresh_truncated_quota_credits() {
             let ann_before = std::fs::metadata(dir.path().join("annotations.bin"))
                 .unwrap()
                 .len();
+            let cl_seg = dir.path().join("changes").join("00000000000000000001.log");
+            let cl_before = if change_log {
+                let len = std::fs::metadata(&cl_seg)
+                    .expect("change_log=true fixture must create open change-log segment")
+                    .len();
+                assert!(
+                    len > 4096,
+                    "expected preallocated change-log segment tail, got {len} bytes"
+                );
+                len
+            } else {
+                0
+            };
             store.invalidate_quota();
             let credit_before = store.disk_bytes().saturating_sub(store.disk_usage());
             assert!(
@@ -2265,12 +2405,31 @@ fn real_store_identity_transitions_refresh_truncated_quota_credits() {
             );
             let truncated_ann = ann_before - ann_after;
 
+            let truncated_cl = if change_log {
+                let cl_after = std::fs::metadata(&cl_seg).unwrap().len();
+                assert!(
+                    cl_after < cl_before,
+                    "reopen_after_reidentify must truncate unused change-log tail \
+                     ({cl_before} -> {cl_after})"
+                );
+                let delta = cl_before - cl_after;
+                assert!(
+                    delta > 4096,
+                    "expected substantial truncated change-log padding, got {delta} bytes"
+                );
+                delta
+            } else {
+                0
+            };
+
             store.invalidate_quota();
             let credit_after = store.disk_bytes().saturating_sub(store.disk_usage());
-            assert!(
-                credit_after <= credit_before.saturating_sub(truncated_ann),
-                "change_log={change_log} {transition}: stale quota credit carried over \
-                 (before={credit_before}, after={credit_after}, truncated_ann={truncated_ann})"
+            assert_eq!(
+                credit_after,
+                credit_before - truncated_ann - truncated_cl,
+                "change_log={change_log} {transition}: quota credit must drop by exact truncated \
+                 annotations ({truncated_ann}) + change-log ({truncated_cl}) tails \
+                 (before={credit_before}, after={credit_after})"
             );
             // WAL/vocab padding from the active generation must still be credited under the
             // new UUID (not zeroed out!).

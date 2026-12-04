@@ -989,6 +989,9 @@ async fn sync_settings_if_changed(
         if *fh_b.stopped.lock() {
             bail!("follower stopped before applying followed settings");
         }
+        if *fh_b.paused.lock() {
+            return Ok(());
+        }
         #[cfg(test)]
         fh_b.run_blocking_hook("apply-settings");
         apply_followed_settings(&ds_clone, &payload, Some(&expected))
@@ -1064,8 +1067,8 @@ async fn catch_up_via_capture(
     let ds_handle = Arc::clone(dataset);
     let head = tokio::task::spawn_blocking(move || -> Result<sparkles::commit::CommitInfo> {
         let _permit = work_permit;
-        if *fh_b.stopped.lock() {
-            bail!("follower stopped before generation adoption");
+        if *fh_b.stopped.lock() || *fh_b.paused.lock() {
+            bail!("follower stopped or paused before generation adoption");
         }
         #[cfg(test)]
         fh_b.run_blocking_hook("adopt-generation");
@@ -1650,6 +1653,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     .unwrap_or_default();
                 if let Some(nid) = new_id {
                     let work_permit = fh.work_lock.clone().lock_owned().await;
+                    if *fh.stopped.lock() || *fh.paused.lock() {
+                        drop(work_permit);
+                        continue;
+                    }
                     let fh_b = Arc::clone(&fh);
                     let ds_c = Arc::clone(&dataset);
                     let st_save = Arc::clone(&st);
@@ -1913,6 +1920,9 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                 backoff = (backoff * 2).min(Duration::from_secs(30));
                 continue;
             }
+            if *fh.stopped.lock() || *fh.paused.lock() {
+                continue;
+            }
             if let Some(tag) = &remote_settings_tag
                 && let Err(e) =
                     sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh).await
@@ -1923,6 +1933,9 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     error = %e,
                     "failed to sync followed settings from primary"
                 );
+            }
+            if *fh.stopped.lock() || *fh.paused.lock() {
+                continue;
             }
             backoff = Duration::from_secs(1);
             *fh.last_error.lock() = None;
@@ -1983,6 +1996,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         let mut diverged = false;
         let mut stalled = false;
         let mut apply_failed = false;
+        let mut paused_or_stopped = false;
 
         let apply_batch_cap = spec.apply_batch.max(1);
         for env in envelopes {
@@ -1993,6 +2007,11 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         let chunk = std::mem::take(&mut data_batch);
                         let count = chunk.len() as u64;
                         let work_permit = fh.work_lock.clone().lock_owned().await;
+                        if *fh.stopped.lock() || *fh.paused.lock() {
+                            drop(work_permit);
+                            paused_or_stopped = true;
+                            break;
+                        }
                         let fh_b = Arc::clone(&fh);
                         let ds_c = Arc::clone(&dataset);
                         let res = tokio::task::spawn_blocking(move || {
@@ -2054,6 +2073,11 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         let chunk = std::mem::take(&mut data_batch);
                         let count = chunk.len() as u64;
                         let work_permit = fh.work_lock.clone().lock_owned().await;
+                        if *fh.stopped.lock() || *fh.paused.lock() {
+                            drop(work_permit);
+                            paused_or_stopped = true;
+                            break;
+                        }
                         let fh_b = Arc::clone(&fh);
                         let ds_c = Arc::clone(&dataset);
                         let res = tokio::task::spawn_blocking(move || {
@@ -2111,6 +2135,11 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
 
                     // Validate BulkCopy envelope against live engine state BEFORE capture (P1-7).
                     let work_permit = fh.work_lock.clone().lock_owned().await;
+                    if *fh.stopped.lock() || *fh.paused.lock() {
+                        drop(work_permit);
+                        paused_or_stopped = true;
+                        break;
+                    }
                     let fh_b = Arc::clone(&fh);
                     let ds_c = Arc::clone(&dataset);
                     let bulk_env = env;
@@ -2161,6 +2190,11 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     data_batch.push(env);
                     let chunk = std::mem::take(&mut data_batch);
                     let work_permit = fh.work_lock.clone().lock_owned().await;
+                    if *fh.stopped.lock() || *fh.paused.lock() {
+                        drop(work_permit);
+                        paused_or_stopped = true;
+                        break;
+                    }
                     let fh_b = Arc::clone(&fh);
                     let ds_c = Arc::clone(&dataset);
                     let res = tokio::task::spawn_blocking(move || {
@@ -2175,6 +2209,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     .await;
                     match res {
                         Ok(Ok(_)) => {
+                            if *fh.stopped.lock() || *fh.paused.lock() {
+                                paused_or_stopped = true;
+                                break;
+                            }
                             if let Err(e) =
                                 sync_settings_if_changed(&client, &spec, &ds, &dataset, &tag, &fh)
                                     .await
@@ -2214,61 +2252,66 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             }
         }
 
-        if !diverged && !stalled && !apply_failed && !data_batch.is_empty() {
+        if !diverged && !stalled && !apply_failed && !paused_or_stopped && !data_batch.is_empty() {
             let count = data_batch.len() as u64;
             let work_permit = fh.work_lock.clone().lock_owned().await;
-            let fh_b = Arc::clone(&fh);
-            let ds_c = Arc::clone(&dataset);
-            let res = tokio::task::spawn_blocking(move || {
-                let _permit = work_permit;
-                if *fh_b.stopped.lock() {
-                    return Ok(ds_c.store.head_commit().seq);
-                }
-                #[cfg(test)]
-                fh_b.run_blocking_hook("apply-batch");
-                latch_if_diverged(&fh_b, ds_c.store.apply_replicated_envelopes(&data_batch))
-            })
-            .await;
-            match res {
-                Ok(Ok(_)) => {
-                    st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
-                        m.commits_applied.fetch_add(count, Ordering::Relaxed);
-                    });
-                }
-                Ok(Err(CoreError::Diverged(msg))) => {
-                    *fh.last_error.lock() = Some(msg.clone());
-                    fh.set_state(FollowerState::Diverged(msg));
-                    st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
-                        m.errors_diverged.fetch_add(1, Ordering::Relaxed);
-                    });
-                    diverged = true;
-                }
-                Ok(Err(CoreError::StorageFull(msg))) => {
-                    *fh.last_error.lock() = Some(msg.clone());
-                    fh.set_state(FollowerState::Stalled(msg));
-                    st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
-                        m.errors_storage.fetch_add(1, Ordering::Relaxed);
-                    });
-                    stalled = true;
-                }
-                Ok(Err(e)) => {
-                    *fh.last_error.lock() = Some(format!("apply failed: {e}"));
-                    st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
-                        m.errors_other.fetch_add(1, Ordering::Relaxed);
-                    });
-                    apply_failed = true;
-                }
-                Err(e) => {
-                    *fh.last_error.lock() = Some(format!("apply task failed: {e}"));
-                    st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
-                        m.errors_other.fetch_add(1, Ordering::Relaxed);
-                    });
-                    apply_failed = true;
+            if *fh.stopped.lock() || *fh.paused.lock() {
+                drop(work_permit);
+                paused_or_stopped = true;
+            } else {
+                let fh_b = Arc::clone(&fh);
+                let ds_c = Arc::clone(&dataset);
+                let res = tokio::task::spawn_blocking(move || {
+                    let _permit = work_permit;
+                    if *fh_b.stopped.lock() {
+                        return Ok(ds_c.store.head_commit().seq);
+                    }
+                    #[cfg(test)]
+                    fh_b.run_blocking_hook("apply-batch");
+                    latch_if_diverged(&fh_b, ds_c.store.apply_replicated_envelopes(&data_batch))
+                })
+                .await;
+                match res {
+                    Ok(Ok(_)) => {
+                        st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
+                            m.commits_applied.fetch_add(count, Ordering::Relaxed);
+                        });
+                    }
+                    Ok(Err(CoreError::Diverged(msg))) => {
+                        *fh.last_error.lock() = Some(msg.clone());
+                        fh.set_state(FollowerState::Diverged(msg));
+                        st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
+                            m.errors_diverged.fetch_add(1, Ordering::Relaxed);
+                        });
+                        diverged = true;
+                    }
+                    Ok(Err(CoreError::StorageFull(msg))) => {
+                        *fh.last_error.lock() = Some(msg.clone());
+                        fh.set_state(FollowerState::Stalled(msg));
+                        st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
+                            m.errors_storage.fetch_add(1, Ordering::Relaxed);
+                        });
+                        stalled = true;
+                    }
+                    Ok(Err(e)) => {
+                        *fh.last_error.lock() = Some(format!("apply failed: {e}"));
+                        st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
+                            m.errors_other.fetch_add(1, Ordering::Relaxed);
+                        });
+                        apply_failed = true;
+                    }
+                    Err(e) => {
+                        *fh.last_error.lock() = Some(format!("apply task failed: {e}"));
+                        st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
+                            m.errors_other.fetch_add(1, Ordering::Relaxed);
+                        });
+                        apply_failed = true;
+                    }
                 }
             }
         }
 
-        if diverged {
+        if diverged || paused_or_stopped || *fh.stopped.lock() || *fh.paused.lock() {
             continue;
         }
         if stalled {
@@ -2294,11 +2337,17 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             fh.set_state(FollowerState::CatchingUp);
             match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                 Ok(new_seq) => {
+                    if *fh.stopped.lock() || *fh.paused.lock() {
+                        continue;
+                    }
                     backoff = Duration::from_secs(1);
                     *fh.last_error.lock() = None;
                     if let Some(tag) = &remote_settings_tag {
                         let _ =
                             sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh).await;
+                    }
+                    if *fh.stopped.lock() || *fh.paused.lock() {
+                        continue;
                     }
                     let observed_head = fh.note_contact(
                         dataset.store.dataset_id(),
@@ -2312,6 +2361,9 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     }
                 }
                 Err(e) => {
+                    if *fh.stopped.lock() || *fh.paused.lock() {
+                        continue;
+                    }
                     *fh.last_error.lock() = Some(format!("bulk copy catch-up failed: {e:#}"));
                     sleep_or_wake(&fh.wake, backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -2332,6 +2384,9 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             );
         }
 
+        if *fh.stopped.lock() || *fh.paused.lock() {
+            continue;
+        }
         backoff = Duration::from_secs(1);
         *fh.last_error.lock() = None;
         let now_head = dataset.store.head_commit().seq;

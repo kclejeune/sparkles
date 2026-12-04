@@ -13,6 +13,7 @@ use sparkles_core::store::{Snapshot, Store, StoreOptions};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 // ============================================================================
@@ -914,16 +915,40 @@ fn find_cycle(edges: &BTreeMap<LockId, BTreeSet<LockId>>) -> Option<Vec<LockId>>
     None
 }
 
+/// Check whether `target` is reachable from `start` via one or more directed edges in `edges`.
+fn is_reachable(edges: &BTreeMap<LockId, BTreeSet<LockId>>, start: LockId, target: LockId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    if let Some(nbrs) = edges.get(&start) {
+        for &n in nbrs {
+            if visited.insert(n) {
+                queue.push_back(n);
+            }
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        if u == target {
+            return true;
+        }
+        if let Some(nbrs) = edges.get(&u) {
+            for &n in nbrs {
+                if visited.insert(n) {
+                    queue.push_back(n);
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Build the directed blocking lock-acquisition graph matching `sparkles-core`'s actual
 /// branch, group-commit, compaction, sidecar, and replication paths.
-fn build_core_lock_graph(
-    include_legacy_retire_writer_to_opening: bool,
-) -> BTreeMap<LockId, BTreeSet<LockId>> {
+fn build_core_lock_graph() -> BTreeMap<LockId, BTreeSet<LockId>> {
     use LockId::*;
     // Each chain `[L1, L2, ..., Lk]` represents a real production code path that holds `Li`
     // while blocking on `Lj` (for `i < j`). Non-blocking `try_lock()` calls cannot block and
     // therefore do not add blocking wait-for edges.
-    let mut chains: Vec<(&'static str, Vec<LockId>)> = vec![
+    let chains: Vec<(&'static str, Vec<LockId>)> = vec![
         // `delete_branch_with_checked_id` commit phase (`branching.rs:4442-4623`):
         // holds `Table`, acquires `PublishFence`, and while STILL holding `PublishFence`
         // locks `Stores` (`branching.rs:4596`) to mark open handles retired/deleted!
@@ -1037,21 +1062,6 @@ fn build_core_lock_graph(
         ),
     ];
 
-    if include_legacy_retire_writer_to_opening {
-        // Pre-fix `branching.rs:4632`: held `LiveBranchWriter` while locking `Opening`.
-        // Combined with any path holding `Opening` while acquiring a live branch writer
-        // (or `delete_branch`'s own cleanup ordering `Opening` -> `LiveBranchWriter`), this
-        // forms a cycle.
-        chains.push((
-            "legacy_retire_writer_opening",
-            vec![LiveBranchWriter, Opening],
-        ));
-        chains.push((
-            "opening_before_live_writer",
-            vec![Opening, LiveBranchWriter],
-        ));
-    }
-
     let mut graph: BTreeMap<LockId, BTreeSet<LockId>> = BTreeMap::new();
     for (_, chain) in chains {
         for i in 0..chain.len() {
@@ -1066,9 +1076,9 @@ fn build_core_lock_graph(
 
 #[test]
 fn model_check_branch_lock_graph_acyclicity_dfs() {
-    let graph = build_core_lock_graph(false);
-    // Explicitly assert the production `PublishFence -> Stores` and
-    // `Opening -> Table -> FreshUncachedWriter` edges are present in the verified graph.
+    let graph = build_core_lock_graph();
+    // Explicitly assert the production `PublishFence -> Stores`, `PublishFence -> GroupVocab`,
+    // and `Opening -> Table -> FreshUncachedWriter` edges are present in the verified graph.
     assert!(
         graph
             .get(&LockId::PublishFence)
@@ -1077,9 +1087,22 @@ fn model_check_branch_lock_graph_acyclicity_dfs() {
     );
     assert!(
         graph
+            .get(&LockId::PublishFence)
+            .is_some_and(|s| s.contains(&LockId::GroupVocab)),
+        "PublishFence -> GroupVocab edge from drive_sealed must be modeled"
+    );
+    assert!(
+        graph
             .get(&LockId::Table)
             .is_some_and(|s| s.contains(&LockId::FreshUncachedWriter)),
         "Opening -> Table -> FreshUncachedWriter edge from cold open must be modeled"
+    );
+    // Directly assert the lock-hierarchy invariant that no production path nests `Opening`
+    // inside `LiveBranchWriter` (verified directly on real stores in
+    // `store::branching::tests::checked_and_forced_branch_retirement_do_not_acquire_opening_under_writer`).
+    assert!(
+        !is_reachable(&graph, LockId::LiveBranchWriter, LockId::Opening),
+        "LiveBranchWriter must never reach Opening in the production lock graph"
     );
     let edge_count: usize = graph.values().map(BTreeSet::len).sum();
     if let Some(cycle) = find_cycle(&graph) {
@@ -1092,18 +1115,10 @@ fn model_check_branch_lock_graph_acyclicity_dfs() {
         edge_count
     );
 
-    // Negative control 1: re-introducing the pre-fix `LiveBranchWriter -> Opening` nesting
-    // against `Opening -> LiveBranchWriter` MUST be flagged as a cycle!
-    let cyclic = build_core_lock_graph(true);
-    let cycle = find_cycle(&cyclic).expect("cyclic lock graph must be detected by DFS");
-    assert!(
-        cycle.contains(&LockId::LiveBranchWriter) && cycle.contains(&LockId::Opening),
-        "expected LiveBranchWriter <-> Opening cycle, got {cycle:?}"
-    );
-
-    // Negative control 2: re-introducing the pre-fix `GroupVocab -> PublishFence` inversion
-    // discovered by this model checker in `group.rs::write_prefix` MUST be flagged as a cycle!
-    let mut vocab_inverted = build_core_lock_graph(false);
+    // Negative control 1 (zero fabricated edges): re-introducing the pre-fix
+    // `GroupVocab -> PublishFence` inversion from `group.rs::drive_sealed` forms a cycle
+    // directly against the production `write_txn_solo_group_drive` path (`PublishFence -> GroupVocab`).
+    let mut vocab_inverted = build_core_lock_graph();
     vocab_inverted
         .entry(LockId::GroupVocab)
         .or_default()
@@ -1113,6 +1128,21 @@ fn model_check_branch_lock_graph_acyclicity_dfs() {
     assert!(
         vocab_cycle.contains(&LockId::PublishFence) && vocab_cycle.contains(&LockId::GroupVocab),
         "expected PublishFence <-> GroupVocab cycle, got {vocab_cycle:?}"
+    );
+
+    // Negative control 2 (zero fabricated edges): re-introducing a `CommitGuard` callback
+    // reading `HoldsState` while `PublishFence` is still held forms a cycle directly against
+    // the production `delete_branch_commit` path (`HoldsState -> MetadataPublishGate -> Table -> PublishFence`).
+    let mut guard_inverted = build_core_lock_graph();
+    guard_inverted
+        .entry(LockId::PublishFence)
+        .or_default()
+        .insert(LockId::HoldsState);
+    let guard_cycle =
+        find_cycle(&guard_inverted).expect("PublishFence <-> HoldsState inversion must be caught");
+    assert!(
+        guard_cycle.contains(&LockId::PublishFence) && guard_cycle.contains(&LockId::HoldsState),
+        "expected PublishFence <-> HoldsState cycle, got {guard_cycle:?}"
     );
 }
 
@@ -1156,7 +1186,7 @@ fn insert_one(store: &Store, kind: CommitKind, q: &Quad) -> Result<u64, Error> {
     Ok(tx.commit()?.commit.seq)
 }
 
-/// Reusable one-shot gate for deterministic failpoint schedules.
+/// Reusable panic-safe, bounded one-shot gate for deterministic failpoint schedules.
 struct FailpointGate {
     state: Mutex<(bool, bool)>, // (entered, released)
     cv: Condvar,
@@ -1170,26 +1200,94 @@ impl FailpointGate {
         })
     }
 
-    fn enter_and_wait(&self) {
-        let mut g = self.state.lock().unwrap();
+    fn enter_and_wait(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.0 = true;
         self.cv.notify_all();
         while !g.1 {
-            g = self.cv.wait(g).unwrap();
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, res) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if res.timed_out() {
+                break;
+            }
         }
     }
 
-    fn wait_entered(&self) {
-        let mut g = self.state.lock().unwrap();
+    fn wait_entered(&self, label: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while !g.0 {
-            g = self.cv.wait(g).unwrap();
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("timed out after {timeout:?} waiting for failpoint gate: {label}");
+            };
+            let (next, res) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if res.timed_out() && !g.0 {
+                panic!("timed out after {timeout:?} waiting for failpoint gate: {label}");
+            }
         }
     }
 
     fn release(&self) {
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.1 = true;
         self.cv.notify_all();
+    }
+}
+
+/// Releases all registered failpoint gates on drop (including unwind), placed INSIDE
+/// `std::thread::scope` closures so parked worker threads are unblocked BEFORE the scope joins.
+struct ReleaseGatesOnDrop(Vec<Arc<FailpointGate>>);
+
+impl Drop for ReleaseGatesOnDrop {
+    fn drop(&mut self) {
+        for g in &self.0 {
+            g.release();
+        }
+    }
+}
+
+/// Clears failpoints on drop (including unwind).
+struct ClearFailpointsOnDrop<'a> {
+    entries: Vec<(&'a Store, &'static str)>,
+}
+
+impl Drop for ClearFailpointsOnDrop<'_> {
+    fn drop(&mut self) {
+        for (store, name) in &self.entries {
+            store.set_failpoint(name, None);
+        }
+    }
+}
+
+/// Poll until `name` is removed from `main`'s live branch table, failing fast if the deleter
+/// thread exits early without removing it or if `timeout` elapses.
+fn wait_until_branch_removed(
+    main: &Store,
+    name: &str,
+    deleter_finished: impl Fn() -> bool,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    while main.branch(name).is_ok() {
+        if deleter_finished() && main.branch(name).is_ok() {
+            panic!("deleter finished before removing live branch {name:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {timeout:?} waiting for branch {name:?} to be removed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1266,9 +1364,12 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
                 )
             });
 
-            while main.branch(&bname).is_ok() {
-                std::thread::yield_now();
-            }
+            wait_until_branch_removed(
+                &main,
+                &bname,
+                || del_thread.is_finished(),
+                Duration::from_secs(10),
+            );
 
             let commit_res = admitted.commit();
             assert!(
@@ -1415,13 +1516,16 @@ fn real_store_branch_retirement_and_forced_deletion_fence_all_writers_and_preser
     }
 }
 
-/// P2-4 production failpoint schedules:
+/// Production failpoint schedules covering concurrent group stages, retirement, and compaction:
 /// 1. Hold grouped prefix 1 at `group-published` (actively publishing) while grouped prefix 2
 ///    seals at `group-sealed`, then force-delete the branch while BOTH stages are live —
-///    proving the `PublishFence -> GroupVocab` lock-order fix and zero-deadlock fencing.
-/// 2. Hold non-force retirement (`reparent: true, force: false`) at `branch-delete-committed`
-///    while running `create_branch` (which acquires `set.opening -> set.table`) and after
-///    compaction with a pinned reader — proving the `writer -> opening` lock-order fix.
+///    proving simultaneous publish+sync fencing without deadlock (the `PublishFence -> GroupVocab`
+///    lock acquisition order itself is directly observed in
+///    `store::group::tests::grouped_drive_sealed_acquires_publish_fence_before_group_vocab`).
+/// 2. Compact with a pinned reader, then synchronize checked non-force retirement at
+///    `branch-delete-committed` against `create_branch` at `branch-create-before-table-insert`
+///    (the no-`writer -> opening` ordering itself is directly observed in
+///    `store::branching::tests::checked_and_forced_branch_retirement_do_not_acquire_opening_under_writer`).
 /// 3. Hold branch compaction at `compact-before-current` while force-deleting the branch —
 ///    proving compaction abandons cleanly without switching `CURRENT` or deadlocking.
 #[test]
@@ -1457,7 +1561,7 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
             "group-published",
             Some(Arc::new(move |_| {
                 if !pub_once_c.swap(true, Ordering::SeqCst) {
-                    pub_gate_c.enter_and_wait();
+                    pub_gate_c.enter_and_wait(Duration::from_secs(15));
                 }
             })),
         );
@@ -1470,24 +1574,29 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
             "group-sealed",
             Some(Arc::new(move |_| {
                 if seal_armed_c.swap(false, Ordering::SeqCst) {
-                    seal_gate_c.enter_and_wait();
+                    seal_gate_c.enter_and_wait(Duration::from_secs(15));
                 }
             })),
         );
+        let _clear_fps = ClearFailpointsOnDrop {
+            entries: vec![(&*dev, "group-published"), (&*dev, "group-sealed")],
+        };
 
         let (r1, r2, del_res) = std::thread::scope(|s| {
+            let _release_gates =
+                ReleaseGatesOnDrop(vec![Arc::clone(&pub_gate), Arc::clone(&seal_gate)]);
             let d1 = &dev;
             let t1 = s.spawn(move || insert_one(d1, CommitKind::Update, &quad("p1", "p", "1")));
 
             // Wait until prefix 1 is actively inside `s.publishing`!
-            pub_gate.wait_entered();
+            pub_gate.wait_entered("group-published (prefix 1)", Duration::from_secs(10));
 
             // Arm `group-sealed` for prefix 2, then launch W2 so BOTH `s.publishing` (prefix 1)
             // AND `s.syncing` (prefix 2) are live simultaneously!
             seal_armed.store(true, Ordering::SeqCst);
             let d2 = &dev;
             let t2 = s.spawn(move || insert_one(d2, CommitKind::Update, &quad("p2", "p", "2")));
-            seal_gate.wait_entered();
+            seal_gate.wait_entered("group-sealed (prefix 2)", Duration::from_secs(10));
 
             // Now force-delete `pub-sync` while prefix 1 is publishing and prefix 2 is sealed!
             let m = Arc::clone(&main);
@@ -1503,20 +1612,21 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
             });
 
             // Wait until the delete commit point removes `pub-sync` from the live table.
-            while main.branch("pub-sync").is_ok() {
-                std::thread::yield_now();
-            }
+            wait_until_branch_removed(
+                &main,
+                "pub-sync",
+                || td.is_finished(),
+                Duration::from_secs(10),
+            );
 
-            // Release prefix 2 (must fail at `lock_branch_publish_fence()` BEFORE `vocab.lock()`)
-            // and prefix 1 (must finish publishing cleanly).
+            // Release prefix 2 (must fail at `lock_branch_publish_fence()`) and prefix 1
+            // (must finish publishing cleanly).
             seal_gate.release();
             pub_gate.release();
 
             (t1.join().unwrap(), t2.join().unwrap(), td.join().unwrap())
         });
-
-        dev.set_failpoint("group-published", None);
-        dev.set_failpoint("group-sealed", None);
+        drop(_clear_fps);
 
         assert!(
             r1.is_ok(),
@@ -1532,7 +1642,7 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
     }
 
     // --- Schedule 2: Compaction + pinned reader + non-force retirement at
-    //                 `branch-delete-committed` racing with `create_branch` (`set.opening`) ---
+    //                 `branch-delete-committed` synchronized with `create_branch` ---
     {
         main.create_branch("retire-checked", &BranchOptions::default())
             .unwrap();
@@ -1565,11 +1675,27 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
         main.set_failpoint(
             "branch-delete-committed",
             Some(Arc::new(move |_| {
-                del_gate_c.enter_and_wait();
+                del_gate_c.enter_and_wait(Duration::from_secs(15));
             })),
         );
+        let create_gate = FailpointGate::new();
+        let create_gate_c = Arc::clone(&create_gate);
+        main.set_failpoint(
+            "branch-create-before-table-insert",
+            Some(Arc::new(move |_| {
+                create_gate_c.enter_and_wait(Duration::from_secs(15));
+            })),
+        );
+        let _clear_fps = ClearFailpointsOnDrop {
+            entries: vec![
+                (&*main, "branch-delete-committed"),
+                (&*main, "branch-create-before-table-insert"),
+            ],
+        };
 
         let (del_res, create_res) = std::thread::scope(|s| {
+            let _release_gates =
+                ReleaseGatesOnDrop(vec![Arc::clone(&del_gate), Arc::clone(&create_gate)]);
             let m1 = Arc::clone(&main);
             let td = s.spawn(move || {
                 m1.delete_branch_with(
@@ -1584,17 +1710,18 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
 
             // Non-force retirement now holds `dev.writer` right at `branch-delete-committed`,
             // directly before the retire finalization block.
-            del_gate.wait_entered();
+            del_gate.wait_entered("branch-delete-committed", Duration::from_secs(10));
 
-            // Concurrently run `create_branch` which acquires `set.opening -> set.table`,
-            // then release `branch-delete-committed`: zero deadlock (proves no `writer -> opening`!).
+            // Synchronize `create_branch` right before `set.opening.lock()` and release both.
             let m2 = Arc::clone(&main);
             let tc = s.spawn(move || m2.create_branch("sibling-open", &BranchOptions::default()));
+            create_gate.wait_entered("branch-create-before-table-insert", Duration::from_secs(10));
+            create_gate.release();
             del_gate.release();
 
             (td.join().unwrap(), tc.join().unwrap())
         });
-        main.set_failpoint("branch-delete-committed", None);
+        drop(_clear_fps);
 
         del_res.unwrap();
         create_res.unwrap();
@@ -1636,14 +1763,18 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
         dev.set_failpoint(
             "compact-before-current",
             Some(Arc::new(move |_| {
-                cmp_gate_c.enter_and_wait();
+                cmp_gate_c.enter_and_wait(Duration::from_secs(15));
             })),
         );
+        let _clear_fps = ClearFailpointsOnDrop {
+            entries: vec![(&*dev, "compact-before-current")],
+        };
 
         let (cmp_res, del_res) = std::thread::scope(|s| {
+            let _release_gates = ReleaseGatesOnDrop(vec![Arc::clone(&cmp_gate)]);
             let d = &dev;
             let tc = s.spawn(move || d.compact_with(&Default::default()));
-            cmp_gate.wait_entered();
+            cmp_gate.wait_entered("compact-before-current", Duration::from_secs(10));
 
             let m = Arc::clone(&main);
             let td = s.spawn(move || {
@@ -1659,14 +1790,17 @@ fn real_store_production_failpoint_schedules_publish_sync_retire_and_compaction(
 
             // Wait until delete commit point removes `compact-race` from live table while
             // compaction is paused right before `CURRENT` switch.
-            while main.branch("compact-race").is_ok() {
-                std::thread::yield_now();
-            }
+            wait_until_branch_removed(
+                &main,
+                "compact-race",
+                || td.is_finished(),
+                Duration::from_secs(10),
+            );
             cmp_gate.release();
 
             (tc.join().unwrap(), td.join().unwrap())
         });
-        dev.set_failpoint("compact-before-current", None);
+        drop(_clear_fps);
 
         let report = cmp_res.unwrap();
         assert!(

@@ -5738,4 +5738,135 @@ mod tests {
         commit::reidentify(&root, uuid::Uuid::new_v4(), fork_of(&root)).unwrap();
         assert_eq!(member(&path), kept);
     }
+
+    /// Direct white-box lock-ordering regression for `PublishFence -> GroupVocab` (`group.rs:549-555`).
+    ///
+    /// Parks a grouped branch leader at `group-sealed`, holds `group.vocab` on the test thread,
+    /// releases `group-sealed`, and directly observes `branching.publish_fence.try_write().is_none()`
+    /// while `group.vocab` is still held. Reverting `drive_sealed` to lock `self.vocab` before
+    /// `lock_branch_publish_fence()` blocks the leader on `vocab` before it acquires
+    /// `publish_fence`, so `try_write()` stays `Some` and this test fails deterministically.
+    #[test]
+    fn grouped_drive_sealed_acquires_publish_fence_before_group_vocab() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct BoundedGate {
+            state: Mutex<(bool, bool)>,
+            cv: Condvar,
+        }
+        impl BoundedGate {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    state: Mutex::new((false, false)),
+                    cv: Condvar::new(),
+                })
+            }
+            fn enter_and_wait(&self, timeout: Duration) {
+                let deadline = Instant::now() + timeout;
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.0 = true;
+                self.cv.notify_all();
+                while !g.1 {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (next, res) = self
+                        .cv
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+            fn wait_entered(&self, timeout: Duration) -> bool {
+                let deadline = Instant::now() + timeout;
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while !g.0 {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return false;
+                    };
+                    let (next, res) = self
+                        .cv
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = next;
+                    if res.timed_out() && !g.0 {
+                        return false;
+                    }
+                }
+                true
+            }
+            fn release(&self) {
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.1 = true;
+                self.cv.notify_all();
+            }
+        }
+        struct ReleaseOnDrop(Arc<BoundedGate>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = Store::open(
+            dir.path(),
+            StoreOptions {
+                group_commit: true,
+                ..StoreOptions::default()
+            },
+        )
+        .unwrap();
+        insert(&main, "root").unwrap();
+        main.create_branch("pf-vocab", &crate::branch::BranchOptions::default())
+            .unwrap();
+        let dev = main.branch("pf-vocab").unwrap();
+
+        let gate = BoundedGate::new();
+        let gate_fp = Arc::clone(&gate);
+        dev.set_failpoint(
+            "group-sealed",
+            Some(Arc::new(move |_| {
+                gate_fp.enter_and_wait(Duration::from_secs(10));
+            })),
+        );
+
+        let res = std::thread::scope(|s| {
+            let _release_gate = ReleaseOnDrop(Arc::clone(&gate));
+            let d = &dev;
+            let t = s.spawn(move || insert(d, "grouped-pf-before-vocab"));
+            assert!(
+                gate.wait_entered(Duration::from_secs(5)),
+                "grouped leader did not reach group-sealed"
+            );
+
+            // Hold `group.vocab` BEFORE releasing `group-sealed`.
+            let vocab_guard = dev.group.as_ref().expect("persistent group").vocab.lock();
+            gate.release();
+
+            // Under `PublishFence -> GroupVocab`, the leader acquires `publish_fence.read_arc()`
+            // BEFORE blocking on `vocab_guard`, making `publish_fence.try_write()` return `None`.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut observed_publish_fence_held = false;
+            while Instant::now() < deadline {
+                if dev.branching.publish_fence.try_write().is_none() {
+                    observed_publish_fence_held = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(vocab_guard);
+            assert!(
+                observed_publish_fence_held,
+                "grouped drive_sealed did not acquire publish_fence before blocking on group.vocab"
+            );
+            t.join().unwrap()
+        });
+        dev.set_failpoint("group-sealed", None);
+        res.unwrap();
+    }
 }
