@@ -7,6 +7,7 @@ pub mod algosvc;
 pub mod arqpf;
 pub mod bignum;
 pub mod cache;
+mod case_ignorable;
 pub mod catalog;
 pub mod cdt;
 mod charged;

@@ -1698,11 +1698,59 @@ fn s(v: impl Into<Arc<str>>) -> Val {
     Val::V(Value::Str(v.into()))
 }
 
-/// Result string with the same "string-ness" (language tag and base direction) as the argument.
-fn same_kind(lang: super::value::StringLang<'_>, v: impl Into<Arc<str>>) -> Val {
+type OwnedStringLang = Option<(Arc<str>, Option<oxrdf::BaseDirection>)>;
+
+/// Extract string lexical text together with a zero-allocation `Arc<str>` clone of any
+/// language tag (and RDF 1.2 base direction).
+fn string_lang_arc(v: &Value) -> EvalResult<(&str, OwnedStringLang)> {
+    match v {
+        Value::Str(s) => Ok((s.as_ref(), None)),
+        Value::Lang(s, l) => Ok((s.as_ref(), Some((l.clone(), None)))),
+        Value::LangDir(s, l, d) => Ok((s.as_ref(), Some((l.clone(), Some(*d))))),
+        _ => Err(TypeError),
+    }
+}
+
+fn lang_tag_bytes(lang: &OwnedStringLang) -> u64 {
     match lang {
-        Some((l, Some(d))) => Val::V(Value::LangDir(v.into(), l.into(), d)),
-        Some((l, None)) => Val::V(Value::Lang(v.into(), l.into())),
+        Some((l, _)) if !l.is_empty() => (l.len() as u64).saturating_add(16),
+        _ => 0,
+    }
+}
+
+/// Reconcile `scratch` to retain `lex_arc_bytes + tag_bytes` after converting the lexical
+/// output into an `Arc<str>`, transferring already-admitted credit from `in_charge`
+/// before the input drops so reused language tags are neither uncovered nor double-charged.
+fn retain_string_charge<'c>(
+    ctx: &'c Ctx,
+    scratch: Option<super::ctx::Charge<'c>>,
+    lex_arc_bytes: u64,
+    tag_bytes: u64,
+    in_charge: &mut Option<super::ctx::Charge<'c>>,
+) -> EvalResult<Option<super::ctx::Charge<'c>>> {
+    let retained = lex_arc_bytes.saturating_add(tag_bytes);
+    if retained == 0 {
+        return Ok(None);
+    }
+    let charge = match scratch {
+        Some(c) => c,
+        None => ctx.charge(0).map_err(|error| {
+            ctx.fail_memory(&error);
+            TypeError
+        })?,
+    };
+    charge.resize_with(retained, in_charge).map_err(|error| {
+        ctx.fail_memory(&error);
+        TypeError
+    })?;
+    Ok(Some(charge))
+}
+
+/// Result string reusing an owned language tag `Arc<str>` without re-allocating the tag.
+fn same_kind_arc(lang: OwnedStringLang, v: impl Into<Arc<str>>) -> Val {
+    match lang {
+        Some((l, Some(d))) => Val::V(Value::LangDir(v.into(), l, d)),
+        Some((l, None)) => Val::V(Value::Lang(v.into(), l)),
         None => s(v),
     }
 }
@@ -2030,13 +2078,22 @@ fn builtin_charged<'c>(
                     } else {
                         (l.len() as u64).saturating_add(16)
                     };
-                    if let Some(c) = &charge {
-                        let _ = c.resize(arc_bytes);
-                    }
-                    return Ok(ChargedVal {
-                        val: s(l),
-                        charge: charge.filter(|_| arc_bytes > 0),
-                    });
+                    let charge = if arc_bytes > 0 {
+                        match charge {
+                            Some(c) => {
+                                c.resize(arc_bytes).map_err(|error| {
+                                    ctx.fail_memory(&error);
+                                    TypeError
+                                })?;
+                                Some(c)
+                            }
+                            None => None,
+                        }
+                    } else {
+                        drop(charge);
+                        None
+                    };
+                    return Ok(ChargedVal { val: s(l), charge });
                 }
                 v if v.is_literal() => s(""),
                 _ => return Err(TypeError),
@@ -2196,18 +2253,18 @@ fn builtin_charged<'c>(
         F::Concat => {
             // Stream arguments one at a time so evaluated inputs are never buffered in
             // parallel, admit every growth reallocation and the `String` + `Arc<str>`
-            // conversion overlap up front, and keep the retained `Arc<str>` charged
-            // through its consumers.
-            type Tag = Option<(Arc<str>, Option<oxrdf::BaseDirection>)>;
+            // conversion overlap up front, reuse any common language tag `Arc<str>`
+            // without copying it, and keep both lexical and tag bytes charged.
             let mut out = String::new();
             let scratch = ctx.charge(0).map_err(|error| {
                 ctx.fail_memory(&error);
                 TypeError
             })?;
-            let mut tag: Option<Tag> = None;
+            let mut tag: Option<OwnedStringLang> = None;
+            let mut tag_charge: Option<super::ctx::Charge<'c>> = None;
             for i in 0..args.len() {
-                let v = arg_charged(args, i, row, ctx)?;
-                let (st, ld) = v.string_arg_dir()?;
+                let mut v = arg_charged(args, i, row, ctx)?;
+                let (st, ld) = string_lang_arc(&v)?;
                 let next_len = out.len().saturating_add(st.len());
                 if next_len > out.capacity() {
                     let next_cap = next_len.max(out.capacity().saturating_mul(2));
@@ -2224,13 +2281,31 @@ fn builtin_charged<'c>(
                     let _ = scratch.resize(out.capacity() as u64);
                 }
                 out.push_str(st);
-                let t: Tag = ld.map(|(l, d)| (l.into(), d));
                 tag = match tag {
-                    None => Some(t),
-                    Some(prev) if prev == t => Some(prev),
-                    Some(_) => Some(None),
+                    None => {
+                        let tb = lang_tag_bytes(&ld);
+                        if tb > 0 {
+                            let tc = ctx.charge(0).map_err(|error| {
+                                ctx.fail_memory(&error);
+                                TypeError
+                            })?;
+                            tc.resize_with(tb, &mut v._charge).map_err(|error| {
+                                ctx.fail_memory(&error);
+                                TypeError
+                            })?;
+                            tag_charge = Some(tc);
+                        }
+                        Some(ld)
+                    }
+                    Some(prev) if prev == ld => Some(prev),
+                    Some(_) => {
+                        tag_charge = None;
+                        Some(None)
+                    }
                 };
             }
+            let final_tag = tag.flatten();
+            let tag_bytes = lang_tag_bytes(&final_tag);
             let arc_bytes = if out.is_empty() {
                 0
             } else {
@@ -2244,21 +2319,16 @@ fn builtin_charged<'c>(
                         TypeError
                     })?;
             }
-            let arc: Arc<str> = out.into();
-            let _ = scratch.resize(arc_bytes);
-            let val = match tag {
-                Some(Some((l, Some(d)))) => Val::V(Value::LangDir(arc, l, d)),
-                Some(Some((l, None))) => Val::V(Value::Lang(arc, l)),
-                _ => Val::V(Value::Str(arc)),
-            };
-            return Ok(ChargedVal {
-                val,
-                charge: (arc_bytes > 0).then_some(scratch),
-            });
+            let val = same_kind_arc(final_tag, out);
+            let charge =
+                retain_string_charge(ctx, Some(scratch), arc_bytes, tag_bytes, &mut tag_charge)?;
+            drop(tag_charge);
+            return Ok(ChargedVal { val, charge });
         }
         F::SubStr => {
-            let v = a0()?;
-            let (st, l) = v.string_arg_dir()?;
+            let mut v = a0()?;
+            let (st, l) = string_lang_arc(&v)?;
+            let tag_bytes = lang_tag_bytes(&l);
             let start = Num::of(&*a1()?)?.to_double();
             let len = if args.len() > 2 {
                 Some(f64::from(Num::of(&*a2()?)?.to_double()))
@@ -2289,7 +2359,7 @@ fn builtin_charged<'c>(
             } else {
                 (slice.len() as u64).saturating_add(16)
             };
-            let charge = if arc_bytes > 0 {
+            let scratch = if arc_bytes > 0 {
                 Some(ctx.charge(arc_bytes).map_err(|error| {
                     ctx.fail_memory(&error);
                     TypeError
@@ -2297,7 +2367,8 @@ fn builtin_charged<'c>(
             } else {
                 None
             };
-            let val = same_kind(l, slice);
+            let val = same_kind_arc(l, slice);
+            let charge = retain_string_charge(ctx, scratch, arc_bytes, tag_bytes, &mut v._charge)?;
             drop(v);
             return Ok(ChargedVal { val, charge });
         }
@@ -2308,8 +2379,9 @@ fn builtin_charged<'c>(
             ))
         }
         F::Replace => {
-            let v = a0()?;
-            let (st, l) = v.string_arg_dir()?;
+            let mut v = a0()?;
+            let (st, l) = string_lang_arc(&v)?;
+            let tag_bytes = lang_tag_bytes(&l);
             let p = a1()?;
             let r = a2()?;
             let f = if args.len() > 3 {
@@ -2352,7 +2424,7 @@ fn builtin_charged<'c>(
                 (output.len() as u64).saturating_add(16)
             };
             let peak = (output.capacity() as u64).saturating_add(arc_bytes);
-            let charge = if peak > 0 {
+            let scratch = if peak > 0 {
                 Some(ctx.charge(peak).map_err(|error| {
                     ctx.fail_memory(&error);
                     TypeError
@@ -2360,19 +2432,15 @@ fn builtin_charged<'c>(
             } else {
                 None
             };
-            let val = same_kind(l, output);
+            let val = same_kind_arc(l, output);
+            let charge = retain_string_charge(ctx, scratch, arc_bytes, tag_bytes, &mut v._charge)?;
             drop(v);
-            if let Some(c) = &charge {
-                let _ = c.resize(arc_bytes);
-            }
-            return Ok(ChargedVal {
-                val,
-                charge: charge.filter(|_| arc_bytes > 0),
-            });
+            return Ok(ChargedVal { val, charge });
         }
         F::UCase => {
-            let v = a0()?;
-            let (st, l) = v.string_arg_dir()?;
+            let mut v = a0()?;
+            let (st, l) = string_lang_arc(&v)?;
+            let tag_bytes = lang_tag_bytes(&l);
             let out_len: usize = st
                 .chars()
                 .map(|c| c.to_uppercase().map(char::len_utf8).sum::<usize>())
@@ -2383,7 +2451,7 @@ fn builtin_charged<'c>(
                 0
             };
             let peak = (out_len as u64).saturating_add(arc_bytes);
-            let charge = if peak > 0 {
+            let scratch = if peak > 0 {
                 Some(ctx.charge(peak).map_err(|error| {
                     ctx.fail_memory(&error);
                     TypeError
@@ -2392,16 +2460,15 @@ fn builtin_charged<'c>(
                 None
             };
             let out = uppercase_exact(st, out_len);
-            let val = same_kind(l, out);
+            let val = same_kind_arc(l, out);
+            let charge = retain_string_charge(ctx, scratch, arc_bytes, tag_bytes, &mut v._charge)?;
             drop(v);
-            if let Some(c) = &charge {
-                let _ = c.resize(arc_bytes);
-            }
             return Ok(ChargedVal { val, charge });
         }
         F::LCase => {
-            let v = a0()?;
-            let (st, l) = v.string_arg_dir()?;
+            let mut v = a0()?;
+            let (st, l) = string_lang_arc(&v)?;
+            let tag_bytes = lang_tag_bytes(&l);
             // Final sigma `ς` (U+03C2) and regular `σ` (U+03C3) are both 2 UTF-8 bytes,
             // so summing `char::to_lowercase` byte lengths gives the exact output size.
             let out_len: usize = st
@@ -2414,7 +2481,7 @@ fn builtin_charged<'c>(
                 0
             };
             let peak = (out_len as u64).saturating_add(arc_bytes);
-            let charge = if peak > 0 {
+            let scratch = if peak > 0 {
                 Some(ctx.charge(peak).map_err(|error| {
                     ctx.fail_memory(&error);
                     TypeError
@@ -2423,11 +2490,9 @@ fn builtin_charged<'c>(
                 None
             };
             let out = lowercase_exact(st, out_len);
-            let val = same_kind(l, out);
+            let val = same_kind_arc(l, out);
+            let charge = retain_string_charge(ctx, scratch, arc_bytes, tag_bytes, &mut v._charge)?;
             drop(v);
-            if let Some(c) = &charge {
-                let _ = c.resize(arc_bytes);
-            }
             return Ok(ChargedVal { val, charge });
         }
         F::EncodeForUri => {
@@ -2477,13 +2542,15 @@ fn builtin_charged<'c>(
             return Ok(ChargedVal { val, charge });
         }
         F::Contains | F::StrStarts | F::StrEnds | F::StrBefore | F::StrAfter => {
-            let x = a0()?;
+            let mut x = a0()?;
             let y = a1()?;
-            let (xs, xl) = x.string_arg_dir()?;
-            let (ys, yl) = y.string_arg_dir()?;
-            if !compatible(xl, yl) {
+            let (xs, xl_ref) = x.string_arg_dir()?;
+            let (ys, yl_ref) = y.string_arg_dir()?;
+            if !compatible(xl_ref, yl_ref) {
                 return Err(TypeError);
             }
+            let (_, xl) = string_lang_arc(&x)?;
+            let tag_bytes = lang_tag_bytes(&xl);
             match f {
                 F::Contains => b(xs.contains(ys)),
                 F::StrStarts => b(xs.starts_with(ys)),
@@ -2496,7 +2563,7 @@ fn builtin_charged<'c>(
                         } else {
                             (slice.len() as u64).saturating_add(16)
                         };
-                        let charge = if arc_bytes > 0 {
+                        let scratch = if arc_bytes > 0 {
                             Some(ctx.charge(arc_bytes).map_err(|error| {
                                 ctx.fail_memory(&error);
                                 TypeError
@@ -2504,7 +2571,14 @@ fn builtin_charged<'c>(
                         } else {
                             None
                         };
-                        let val = same_kind(xl, slice);
+                        let val = same_kind_arc(xl, slice);
+                        let charge = retain_string_charge(
+                            ctx,
+                            scratch,
+                            arc_bytes,
+                            tag_bytes,
+                            &mut x._charge,
+                        )?;
                         drop(x);
                         drop(y);
                         return Ok(ChargedVal { val, charge });
@@ -2519,7 +2593,7 @@ fn builtin_charged<'c>(
                         } else {
                             (rest.len() as u64).saturating_add(16)
                         };
-                        let charge = if arc_bytes > 0 {
+                        let scratch = if arc_bytes > 0 {
                             Some(ctx.charge(arc_bytes).map_err(|error| {
                                 ctx.fail_memory(&error);
                                 TypeError
@@ -2527,7 +2601,14 @@ fn builtin_charged<'c>(
                         } else {
                             None
                         };
-                        let val = same_kind(xl, rest);
+                        let val = same_kind_arc(xl, rest);
+                        let charge = retain_string_charge(
+                            ctx,
+                            scratch,
+                            arc_bytes,
+                            tag_bytes,
+                            &mut x._charge,
+                        )?;
                         drop(x);
                         drop(y);
                         return Ok(ChargedVal { val, charge });
@@ -2950,21 +3031,17 @@ enum SigmaClass {
     Other,
 }
 
-/// Classify `c` for Unicode `Final_Sigma` using Rust's own `str::to_lowercase` tables.
+/// Classify `c` for Unicode `Final_Sigma` without heap allocations, matching Rust's
+/// `str::to_lowercase` (`Case_Ignorable` first, then `Cased`).
 fn sigma_class(c: char) -> SigmaClass {
-    let mut buf = [0u8; 8];
-    let n = c.encode_utf8(&mut buf).len();
-    let sigma = 'Σ'.encode_utf8(&mut buf[n..]).len();
-    let pair = std::str::from_utf8(&buf[..n + sigma]).expect("valid UTF-8");
-    if pair.to_lowercase().ends_with('ς') {
-        return SigmaClass::Cased;
-    }
-    let mut buf2 = [0u8; 9];
-    buf2[0] = b'a';
-    buf2[1..1 + n + sigma].copy_from_slice(&buf[..n + sigma]);
-    let triple = std::str::from_utf8(&buf2[..1 + n + sigma]).expect("valid UTF-8");
-    if triple.to_lowercase().ends_with('ς') {
+    if super::case_ignorable::is_case_ignorable(c) {
         SigmaClass::Ignorable
+    } else if c.is_lowercase()
+        || c.is_uppercase()
+        || c.to_lowercase().ne([c])
+        || c.to_uppercase().ne([c])
+    {
+        SigmaClass::Cased
     } else {
         SigmaClass::Other
     }
@@ -3257,7 +3334,7 @@ pub fn is_extension(iri: &str) -> bool {
 /// while live).
 fn finish_charged_string<'c>(
     ctx: &'c Ctx,
-    l: super::value::StringLang<'_>,
+    l: OwnedStringLang,
     out: String,
     scratch: super::ctx::Charge<'c>,
 ) -> EvalResult<ChargedVal<'c>> {
@@ -3266,6 +3343,8 @@ fn finish_charged_string<'c>(
     } else {
         (out.len() as u64).saturating_add(16)
     };
+    let tag_bytes = lang_tag_bytes(&l);
+    let retained = arc_bytes.saturating_add(tag_bytes);
     if arc_bytes > 0 {
         scratch
             .cover((out.capacity() as u64).saturating_add(arc_bytes), 0)
@@ -3274,11 +3353,14 @@ fn finish_charged_string<'c>(
                 TypeError
             })?;
     }
-    let val = same_kind(l, out);
-    let _ = scratch.resize(arc_bytes);
+    let val = same_kind_arc(l, out);
+    scratch.resize(retained).map_err(|error| {
+        ctx.fail_memory(&error);
+        TypeError
+    })?;
     Ok(ChargedVal {
         val,
-        charge: (arc_bytes > 0).then_some(scratch),
+        charge: (retained > 0).then_some(scratch),
     })
 }
 
@@ -3472,8 +3554,9 @@ fn extension_charged<'c>(
             "seconds-from-dateTime" | "seconds-from-time" => fb(Function::Seconds),
             "timezone-from-dateTime" => fb(Function::Timezone),
             "normalize-space" => {
-                let x = a(0)?;
-                let (st, l) = x.string_arg_dir()?;
+                let mut x = a(0)?;
+                let (st, l) = string_lang_arc(&x)?;
+                let tag_bytes = lang_tag_bytes(&l);
                 let mut out_len = 0usize;
                 for (words, w) in st.split_whitespace().enumerate() {
                     if words > 0 {
@@ -3487,10 +3570,14 @@ fn extension_charged<'c>(
                     0
                 };
                 let peak = (out_len as u64).saturating_add(arc_bytes);
-                let scratch = ctx.charge(peak).map_err(|error| {
-                    ctx.fail_memory(&error);
-                    TypeError
-                })?;
+                let scratch = if peak > 0 {
+                    Some(ctx.charge(peak).map_err(|error| {
+                        ctx.fail_memory(&error);
+                        TypeError
+                    })?)
+                } else {
+                    None
+                };
                 let mut out = String::with_capacity(out_len);
                 for (i, w) in st.split_whitespace().enumerate() {
                     if i > 0 {
@@ -3498,13 +3585,11 @@ fn extension_charged<'c>(
                     }
                     out.push_str(w);
                 }
-                let val = same_kind(l, out);
+                let val = same_kind_arc(l, out);
+                let charge =
+                    retain_string_charge(ctx, scratch, arc_bytes, tag_bytes, &mut x._charge)?;
                 drop(x);
-                let _ = scratch.resize(arc_bytes);
-                Ok(ChargedVal {
-                    val,
-                    charge: (arc_bytes > 0).then_some(scratch),
-                })
+                Ok(ChargedVal { val, charge })
             }
             "string-join" => {
                 let sep_arg = if args.len() > 1 {
@@ -3535,17 +3620,26 @@ fn extension_charged<'c>(
                 };
                 let picture = a(1)?;
                 let picture = picture.as_str().ok_or(TypeError)?;
-                let locale = if args.len() == 3 {
-                    Some(a(2)?.as_str().ok_or(TypeError)?.to_string())
-                } else {
-                    None
+                let locale_arg = if args.len() == 3 { Some(a(2)?) } else { None };
+                let locale = match &locale_arg {
+                    Some(g) => Some(g.as_str().ok_or(TypeError)?),
+                    None => None,
                 };
                 let scratch = ctx.charge(0).map_err(|error| {
                     ctx.fail_memory(&error);
                     TypeError
                 })?;
-                let out = super::fnformat::format_number(value, picture, locale.as_deref())?;
-                finish_charged_string(ctx, None, out, scratch)
+                let mut admit = |bytes: u64| {
+                    scratch.cover(bytes, 0).map_err(|error| {
+                        ctx.fail_memory(&error);
+                        TypeError
+                    })
+                };
+                let out =
+                    super::fnformat::format_number_checked(value, picture, locale, &mut admit)?;
+                let res = finish_charged_string(ctx, None, out, scratch);
+                drop(locale_arg);
+                res
             }
             // ARQ's key: the string and the collation, base64-encoded
             "collation-key" => {
@@ -3557,13 +3651,13 @@ fn extension_charged<'c>(
                     None => Arc::from(""),
                 };
                 let text_len = x_lex.len().saturating_add(1).saturating_add(c_lex.len());
-                let b64_len = text_len.div_ceil(3).saturating_mul(4);
+                let b64_len = fnlib::base64_mime_len(text_len);
                 let dt_str = "http://www.w3.org/2001/XMLSchema#base64Binary";
                 let arc_bytes = (b64_len as u64)
                     .saturating_add(dt_str.len() as u64)
                     .saturating_add(32);
                 let peak = (text_len as u64)
-                    .saturating_add((b64_len as u64).saturating_mul(2))
+                    .saturating_add(b64_len as u64)
                     .saturating_add(arc_bytes);
                 let scratch = ctx.charge(peak).map_err(|error| {
                     ctx.fail_memory(&error);
@@ -3571,6 +3665,7 @@ fn extension_charged<'c>(
                 })?;
                 let text = format!("{x_lex}@{c_lex}");
                 let b64 = fnlib::base64_mime(text.as_bytes());
+                debug_assert_eq!(b64.len(), b64_len);
                 drop(text);
                 let val = Val::V(Value::Other {
                     lex: b64.into(),
@@ -3715,26 +3810,31 @@ fn extension_charged<'c>(
                 let format_arg = a(0)?;
                 let format = format_arg.lexical()?;
                 let mut arg_guards = Vec::with_capacity(args.len() - 1);
-                let mut values = Vec::with_capacity(args.len() - 1);
-                let mut est = format.len() as u64;
                 for i in 1..args.len() {
-                    let g = a(i)?;
-                    let sp = sprintf_arg(&g);
-                    if let super::fnformat::Arg::Str(st) = &sp {
-                        est = est.saturating_add(st.len() as u64);
-                    }
-                    values.push(sp);
-                    arg_guards.push(g);
+                    arg_guards.push(a(i)?);
                 }
-                let scratch = ctx
-                    .charge(est.saturating_mul(2).saturating_add(16))
-                    .map_err(|error| {
+                let arg_scratch = ctx.charge(0).map_err(|error| {
+                    ctx.fail_memory(&error);
+                    TypeError
+                })?;
+                let mut values = Vec::with_capacity(arg_guards.len());
+                for g in &arg_guards {
+                    values.push(sprintf_arg_charged(g, &arg_scratch, ctx)?);
+                }
+                let out_scratch = ctx.charge(0).map_err(|error| {
+                    ctx.fail_memory(&error);
+                    TypeError
+                })?;
+                let mut admit = |bytes: u64| {
+                    out_scratch.cover(bytes, 0).map_err(|error| {
                         ctx.fail_memory(&error);
                         TypeError
-                    })?;
-                let out = super::fnformat::sprintf(&format, &values)?;
-                let res = finish_charged_string(ctx, None, out, scratch);
+                    })
+                };
+                let out = super::fnformat::sprintf_checked(&format, &values, &mut admit)?;
+                let res = finish_charged_string(ctx, None, out, out_scratch);
                 drop(values);
+                drop(arg_scratch);
                 drop(arg_guards);
                 drop(format_arg);
                 res
@@ -3864,10 +3964,15 @@ fn dynamic_call_charged<'c>(
 
 /// An `afn:sprintf` argument as ARQ hands it to Java: numbers, dates and dateTimes,
 /// strings and booleans as themselves, a language-tagged string as its tag, and any
-/// other term as its string in quotes.
-fn sprintf_arg(v: &Value) -> super::fnformat::Arg {
+/// other term as its string in quotes. Borrows strings and tags directly and admits
+/// any owned fallback copy before allocating.
+fn sprintf_arg_charged<'a>(
+    v: &'a Value,
+    arg_scratch: &super::ctx::Charge<'_>,
+    ctx: &Ctx,
+) -> EvalResult<super::fnformat::Arg<'a>> {
     use super::fnformat::Arg;
-    match v {
+    Ok(match v {
         Value::Integer(i) => Arg::Integer(i64::from(*i).into()),
         Value::BigInteger(i) => match i.to_i128() {
             Some(v) => Arg::Integer(v),
@@ -3880,13 +3985,31 @@ fn sprintf_arg(v: &Value) -> super::fnformat::Arg {
         Value::DateTime(d) => Arg::Date(*d),
         Value::Date(d) => match DateTime::try_from(*d) {
             Ok(d) => Arg::Date(d),
-            Err(_) => Arg::Str(d.to_string()),
+            Err(_) => {
+                arg_scratch.add(64).map_err(|error| {
+                    ctx.fail_memory(&error);
+                    TypeError
+                })?;
+                Arg::Str(Cow::Owned(d.to_string()))
+            }
         },
-        Value::Str(x) => Arg::Str(x.to_string()),
+        Value::Str(x) => Arg::Str(Cow::Borrowed(x.as_ref())),
         Value::Bool(x) => Arg::Bool(*x),
-        Value::Lang(_, l) | Value::LangDir(_, l, _) => Arg::Str(l.to_string()),
-        v => Arg::Str(format!("\"{}\"", v.lexical().unwrap_or_default())),
-    }
+        Value::Lang(_, l) | Value::LangDir(_, l, _) => Arg::Str(Cow::Borrowed(l.as_ref())),
+        v => {
+            let lex = v.lexical().unwrap_or_default();
+            let need = (lex.len() as u64).saturating_add(2);
+            arg_scratch.add(need).map_err(|error| {
+                ctx.fail_memory(&error);
+                TypeError
+            })?;
+            let mut quoted = String::with_capacity(lex.len() + 2);
+            quoted.push('"');
+            quoted.push_str(&lex);
+            quoted.push('"');
+            Arg::Str(Cow::Owned(quoted))
+        }
+    })
 }
 
 /// Compile a spargebra expression. `var` maps variable names to ids; `subst` provides
@@ -4079,5 +4202,212 @@ mod exists_admission_tests {
                 s.len()
             );
         }
+        // Exhaustively verify zero-allocation `sigma_class` matches Rust's `str::to_lowercase`
+        // across every Unicode scalar value.
+        for cp in 0u32..=0x10_FFFF {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            let mut buf = [0u8; 8];
+            let n = c.encode_utf8(&mut buf).len();
+            let s_len = 'Σ'.encode_utf8(&mut buf[n..]).len();
+            let pair = std::str::from_utf8(&buf[..n + s_len]).unwrap();
+            let expected = if pair.to_lowercase().ends_with('ς') {
+                SigmaClass::Cased
+            } else {
+                let mut buf2 = [0u8; 9];
+                buf2[0] = b'a';
+                buf2[1..1 + n + s_len].copy_from_slice(&buf[..n + s_len]);
+                let triple = std::str::from_utf8(&buf2[..1 + n + s_len]).unwrap();
+                if triple.to_lowercase().ends_with('ς') {
+                    SigmaClass::Ignorable
+                } else {
+                    SigmaClass::Other
+                }
+            };
+            assert!(
+                sigma_class(c) == expected,
+                "sigma_class mismatch at U+{cp:04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn lang_of_lcase_reuses_tag_arc_and_enforces_budget_near_limit() {
+        use spargebra::algebra::Function;
+
+        let store = crate::store::Store::in_memory(Default::default());
+        let tag: Arc<str> = Arc::from(format!("en-{}", "x".repeat(100 << 10)));
+        let expected_tag_bytes = (tag.len() as u64) + 16;
+        let table = super::super::table::Table::new(Vec::new());
+        let row = Row {
+            map: &[],
+            table: &table,
+            i: 0,
+            dec: None,
+            exists: None,
+        };
+
+        for lex in ["", "ABC"] {
+            let lit = Value::Lang(Arc::from(lex), tag.clone());
+            let expr = Expr::Call(
+                Func::Builtin(Function::Lang),
+                vec![Expr::Call(
+                    Func::Builtin(Function::LCase),
+                    vec![Expr::Lit(Id::UNDEF, lit)],
+                )],
+            );
+
+            // Budget fits one copy of the 100 KiB tag (plus small lexical scratch) but
+            // not a fresh tag copy: must reuse the exact tag Arc and keep it charged.
+            let mut ctx = Ctx::new(store.snapshot());
+            ctx.mem_limit = 128 << 10;
+            let cv = eval_charged(&expr, &row, &ctx).expect("fits 128 KiB when reusing tag Arc");
+            match &cv.val {
+                Val::V(Value::Str(out_tag)) => {
+                    assert!(
+                        Arc::ptr_eq(out_tag, &tag),
+                        "expected LANG(LCASE(?tagged)) to reuse the existing tag Arc"
+                    );
+                }
+                other => panic!("expected Value::Str tag, got {other:?}"),
+            }
+            let held = cv
+                .charge
+                .as_ref()
+                .expect("LANG(LCASE(?tagged)) must retain tag credit")
+                .bytes();
+            assert_eq!(held, expected_tag_bytes);
+            drop(cv);
+            assert_eq!(ctx.live_bytes(), 0);
+
+            // Tight 64 KiB budget cannot hold the 100 KiB tag: must refuse cleanly.
+            let mut tight = Ctx::new(store.snapshot());
+            tight.mem_limit = 64 << 10;
+            let res = eval_charged(&expr, &row, &tight);
+            assert!(res.is_err());
+            assert!(
+                tight.has_memory_failure(),
+                "expected memory refusal for LANG(LCASE({lex:?}@100KiB)) under 64 KiB budget"
+            );
+        }
+    }
+
+    #[test]
+    fn collation_key_and_formatters_admit_actual_output_lengths() {
+        let input = vec![b'a'; 50_001];
+        assert_eq!(fnlib::base64_mime_len(50_001), 68_422);
+        let mime = fnlib::base64_mime(&input);
+        assert_eq!(mime.len(), 68_422);
+        assert_eq!(mime.capacity(), 68_422);
+
+        let store = crate::store::Store::in_memory(Default::default());
+        let table = super::super::table::Table::new(Vec::new());
+        let row = Row {
+            map: &[],
+            table: &table,
+            i: 0,
+            dec: None,
+            exists: None,
+        };
+
+        // fn:collation-key retains the full MIME length including 76-char CRLF breaks.
+        let ctx = Ctx::new(store.snapshot());
+        let ckey_expr = Expr::Call(
+            Func::Ext(format!("{FN}collation-key")),
+            vec![Expr::Lit(Id::UNDEF, Value::Str("a".repeat(50_000).into()))],
+        );
+        let cv = eval_charged(&ckey_expr, &row, &ctx).unwrap();
+        let held = cv.charge.as_ref().expect("collation-key charge").bytes();
+        let expected_min =
+            68_422 + "http://www.w3.org/2001/XMLSchema#base64Binary".len() as u64 + 32;
+        assert!(
+            held >= expected_min,
+            "collation-key retained {held} bytes, expected >= {expected_min}"
+        );
+        drop(cv);
+        assert_eq!(ctx.live_bytes(), 0);
+
+        // afn:sprintf("%600000s", "x") must refuse before allocating the 600 KB buffer.
+        let mut tight = Ctx::new(store.snapshot());
+        tight.mem_limit = 512 << 10;
+        let sp_expr = Expr::Call(
+            Func::Ext(format!("{AFN}sprintf")),
+            vec![
+                Expr::Lit(Id::UNDEF, Value::Str("%600000s".into())),
+                Expr::Lit(Id::UNDEF, Value::Str("x".into())),
+            ],
+        );
+        let largest_sp = crate::test_alloc::record_largest(|| {
+            assert!(eval_charged(&sp_expr, &row, &tight).is_err());
+        });
+        assert!(tight.has_memory_failure());
+        assert!(
+            largest_sp < (64 << 10),
+            "sprintf allocated {largest_sp} bytes before refusing"
+        );
+
+        // fn:format-number with a 600 KiB digit picture or 600 KiB quoted prefix must refuse
+        // before allocating; a huge locale must not allocate either.
+        let mut tight_fn = Ctx::new(store.snapshot());
+        tight_fn.mem_limit = 512 << 10;
+        let fn_expr = Expr::Call(
+            Func::Ext(format!("{FN}format-number")),
+            vec![
+                Expr::Lit(Id::UNDEF, Value::Integer(1.into())),
+                Expr::Lit(Id::UNDEF, Value::Str("0".repeat(600_000).into())),
+            ],
+        );
+        let largest_fn = crate::test_alloc::record_largest(|| {
+            assert!(eval_charged(&fn_expr, &row, &tight_fn).is_err());
+        });
+        assert!(tight_fn.has_memory_failure());
+        assert!(
+            largest_fn < (64 << 10),
+            "format-number digit picture allocated {largest_fn} bytes before refusing"
+        );
+
+        let mut tight_fn_pfx = Ctx::new(store.snapshot());
+        tight_fn_pfx.mem_limit = 512 << 10;
+        let fn_pfx_expr = Expr::Call(
+            Func::Ext(format!("{FN}format-number")),
+            vec![
+                Expr::Lit(Id::UNDEF, Value::Integer(1.into())),
+                Expr::Lit(
+                    Id::UNDEF,
+                    Value::Str(format!("'{}'0", "a".repeat(600_000)).into()),
+                ),
+            ],
+        );
+        let largest_fn_pfx = crate::test_alloc::record_largest(|| {
+            assert!(eval_charged(&fn_pfx_expr, &row, &tight_fn_pfx).is_err());
+        });
+        assert!(tight_fn_pfx.has_memory_failure());
+        assert!(
+            largest_fn_pfx < (64 << 10),
+            "format-number quoted prefix allocated {largest_fn_pfx} bytes before refusing"
+        );
+
+        let mut tight_fn_loc = Ctx::new(store.snapshot());
+        tight_fn_loc.mem_limit = 512 << 10;
+        let fn_loc_expr = Expr::Call(
+            Func::Ext(format!("{FN}format-number")),
+            vec![
+                Expr::Lit(Id::UNDEF, Value::Integer(1.into())),
+                Expr::Lit(Id::UNDEF, Value::Str("0".into())),
+                Expr::Lit(
+                    Id::UNDEF,
+                    Value::Str(format!("en-{}", "x".repeat(600_000)).into()),
+                ),
+            ],
+        );
+        let largest_fn_loc = crate::test_alloc::record_largest(|| {
+            let cv = eval_charged(&fn_loc_expr, &row, &tight_fn_loc).unwrap();
+            assert!(matches!(&cv.val, Val::V(Value::Str(s)) if &**s == "1"));
+        });
+        assert!(
+            largest_fn_loc < (64 << 10),
+            "format-number locale allocated {largest_fn_loc} bytes"
+        );
     }
 }

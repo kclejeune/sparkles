@@ -81,7 +81,12 @@ impl HeapRows<u32> for Offer<'_> {
         Ok(())
     }
 
-    fn keep(&mut self, i: usize, keys: &[SortKey]) -> Result<u32> {
+    fn keep(
+        &mut self,
+        i: usize,
+        keys: &[SortKey],
+        credit: &mut Option<crate::sparql::ctx::Charge<'_>>,
+    ) -> Result<u32> {
         let added = keys.iter().map(SortKey::payload_bytes).sum::<u64>();
         // The single-key path calls keep before allocating its vector. For a
         // multi-key offer, the same reservation already covers the vector.
@@ -94,7 +99,8 @@ impl HeapRows<u32> for Offer<'_> {
             .base_bytes()
             .saturating_add(key_slots)
             .saturating_add(added);
-        self.charge.cover(need, self.step.min(need / 4))?;
+        self.charge
+            .cover_with(need, self.step.min(need / 4), credit)?;
         let w = self.slots.width();
         let slot = match self.slots.free.pop() {
             Some(slot) => slot,

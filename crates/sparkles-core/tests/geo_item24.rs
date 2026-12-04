@@ -1454,6 +1454,39 @@ fn per_row_knn_admits_single_and_accumulated_secondary_sort_keys() {
          expected refusal before allocating the 192 KiB buffer"
     );
 
+    // Part A4 (r7 P1 #2): fallback formatter `afn:sprintf("%600000s", "x")` must admit output
+    // growth before allocating under the 512 KiB budget.
+    let q_sprintf = format!(
+        "{P}PREFIX afn: <http://jena.apache.org/ARQ/function#> \
+         SELECT ?l ?r ?d {{ \
+           ?l a ex:L ; geo:asWKT ?wl . \
+           LATERAL {{ \
+             SELECT ?wl ?r ?d {{ \
+               ?r a ex:RTie ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?wl, ?wr) AS ?d) \
+               FILTER(BOUND(?d)) \
+             }} ORDER BY ?d STRLEN(afn:sprintf(\"%600000s\", \"x\")) LIMIT 1 \
+           }} \
+         }}"
+    );
+    let (res_sprintf, peak_sprintf) = heap::peak(|| query(snap.clone(), &q_sprintf, &budgeted));
+    let err_sprintf = res_sprintf
+        .err()
+        .expect("expected afn:sprintf(\"%600000s\", \"x\") to exceed 512 KiB budget");
+    assert!(
+        matches!(
+            err_sprintf,
+            sparkles_core::Error::BudgetExceeded(ref b)
+                if b.kind == sparkles_core::BudgetKind::Memory
+        ),
+        "expected BudgetExceeded(Memory) for oversized afn:sprintf, got {err_sprintf:?}"
+    );
+    assert!(
+        peak_sprintf < budget as usize,
+        "afn:sprintf(\"%600000s\", \"x\") allocated {peak_sprintf} bytes (budget {budget}), \
+         expected refusal before allocating the 600 KB buffer"
+    );
+
     let repeat_32 = (0..32).map(|_| "?p").collect::<Vec<_>>().join(", ");
     let q_oversized_intermediate = format!(
         "SELECT ?l ?r ?d {{ \

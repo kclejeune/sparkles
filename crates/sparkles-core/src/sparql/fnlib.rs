@@ -358,11 +358,19 @@ pub fn local_offset() -> i64 {
     0
 }
 
+/// Exact byte length of [`base64_mime`] output for `len` input bytes, including the
+/// 2-byte CRLF line breaks inserted after every 76 Base64 characters.
+pub fn base64_mime_len(len: usize) -> usize {
+    let raw = len.div_ceil(3).saturating_mul(4);
+    let breaks = if raw > 76 { (raw - 1) / 76 } else { 0 };
+    raw.saturating_add(breaks.saturating_mul(2))
+}
+
 /// Base64 with MIME line breaks (76 characters a line, CRLF), as Java's
 /// `Base64.getMimeEncoder()` writes it.
 pub fn base64_mime(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
+    let mut out = String::with_capacity(base64_mime_len(bytes.len()));
     let mut line = 0;
     for chunk in bytes.chunks(3) {
         if line == 76 {

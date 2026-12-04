@@ -4,19 +4,20 @@
 
 use super::value::{EvalResult, TypeError};
 use oxsdatatypes::{DateTime, Decimal};
+use std::borrow::Cow;
 
 /// An argument of `afn:sprintf`, as ARQ hands it to `String.format`: numbers as
 /// `BigInteger`, `BigDecimal`, `Double` or `Float`, dates and dateTimes as a
 /// `java.util.Date`, booleans, and strings (every other term as its string).
 #[derive(Clone, Debug)]
-pub enum Arg {
+pub enum Arg<'a> {
     Integer(i128),
     Decimal(Decimal),
     Double(f64),
     Float(f32),
     Date(DateTime),
     Bool(bool),
-    Str(String),
+    Str(Cow<'a, str>),
 }
 
 /// A decimal number as digits and the position of the decimal point: the value is
@@ -176,16 +177,49 @@ struct Flags {
     paren: bool,
 }
 
+/// Reserve room in `out` for `add_bytes` additional UTF-8 bytes after admitting the
+/// reallocation peak plus any `live_temp` scratch bytes already allocated.
+fn reserve_out(
+    out: &mut String,
+    add_bytes: usize,
+    live_temp: u64,
+    admit: &mut impl FnMut(u64) -> EvalResult<()>,
+) -> EvalResult<()> {
+    let next_len = out.len().checked_add(add_bytes).ok_or(TypeError)?;
+    if next_len > out.capacity() {
+        let next_cap = next_len.max(out.capacity().saturating_mul(2));
+        let realloc_peak = if out.capacity() > 0 {
+            (out.capacity() as u64).saturating_add(next_cap as u64)
+        } else {
+            next_cap as u64
+        };
+        admit(realloc_peak.saturating_add(live_temp))?;
+        out.reserve_exact(next_cap - out.len());
+    }
+    Ok(())
+}
+
 /// `afn:sprintf(format, args…)`: Java's `String.format` with ARQ's arguments. A
 /// conversion that does not fit its argument, or a missing argument, is an error.
 /// Dates are formatted in UTC.
-pub fn sprintf(format: &str, args: &[Arg]) -> EvalResult<String> {
+#[cfg(test)]
+pub fn sprintf(format: &str, args: &[Arg<'_>]) -> EvalResult<String> {
+    sprintf_checked(format, args, &mut |_| Ok(()))
+}
+
+/// Like `sprintf`, calling `admit(peak_bytes)` before every buffer allocation or growth.
+pub fn sprintf_checked(
+    format: &str,
+    args: &[Arg<'_>],
+    admit: &mut impl FnMut(u64) -> EvalResult<()>,
+) -> EvalResult<String> {
     let mut out = String::new();
     let mut chars = format.char_indices().peekable();
     let mut next = 0usize;
     let mut last: Option<usize> = None;
     while let Some((_, c)) = chars.next() {
         if c != '%' {
+            reserve_out(&mut out, c.len_utf8(), 0, admit)?;
             out.push(c);
             continue;
         }
@@ -246,10 +280,11 @@ pub fn sprintf(format: &str, args: &[Arg]) -> EvalResult<String> {
             return Err(TypeError);
         }
         if conv == '%' {
-            out.push_str(&pad("%".into(), width, flags.left, ' '));
+            pad_into(&mut out, "%", width, flags.left, ' ', 0, admit)?;
             continue;
         }
         if conv == 'n' {
+            reserve_out(&mut out, 1, 0, admit)?;
             out.push('\n');
             continue;
         }
@@ -262,11 +297,12 @@ pub fn sprintf(format: &str, args: &[Arg]) -> EvalResult<String> {
         };
         last = Some(i);
         let arg = args.get(i).ok_or(TypeError)?;
-        let text = match conv {
+        let text: Cow<'_, str> = match conv {
             'b' | 'B' => {
-                let s = match arg {
-                    Arg::Bool(b) => b.to_string(),
-                    _ => "true".into(),
+                let s: Cow<'_, str> = match arg {
+                    Arg::Bool(true) => Cow::Borrowed("true"),
+                    Arg::Bool(false) => Cow::Borrowed("false"),
+                    _ => Cow::Borrowed("true"),
                 };
                 truncate(s, precision)
             }
@@ -286,7 +322,7 @@ pub fn sprintf(format: &str, args: &[Arg]) -> EvalResult<String> {
                 } else {
                     digits
                 };
-                return_signed(&mut out, digits, *n < 0, flags, width);
+                return_signed_into(&mut out, &digits, *n < 0, flags, width, admit)?;
                 continue;
             }
             'o' | 'x' | 'X' => {
@@ -304,7 +340,7 @@ pub fn sprintf(format: &str, args: &[Arg]) -> EvalResult<String> {
                 if conv == 'X' {
                     digits = digits.to_uppercase();
                 }
-                return_signed(&mut out, digits, *n < 0, flags, width);
+                return_signed_into(&mut out, &digits, *n < 0, flags, width, admit)?;
                 continue;
             }
             'e' | 'E' | 'f' | 'g' | 'G' => {
@@ -316,15 +352,15 @@ pub fn sprintf(format: &str, args: &[Arg]) -> EvalResult<String> {
                             _ => return Err(TypeError),
                         };
                         let s = if x.is_nan() {
-                            "NaN".to_string()
+                            "NaN"
                         } else if x > 0.0 {
-                            if flags.plus { "+Infinity" } else { "Infinity" }.to_string()
+                            if flags.plus { "+Infinity" } else { "Infinity" }
                         } else if flags.paren {
-                            "(Infinity)".to_string()
+                            "(Infinity)"
                         } else {
-                            "-Infinity".to_string()
+                            "-Infinity"
                         };
-                        out.push_str(&pad(s, width, flags.left, ' '));
+                        pad_into(&mut out, s, width, flags.left, ' ', 0, admit)?;
                         continue;
                     }
                     Arg::Double(x) => Digits::of_f64(*x),
@@ -334,6 +370,13 @@ pub fn sprintf(format: &str, args: &[Arg]) -> EvalResult<String> {
                 };
                 let neg = d.neg;
                 let p = precision.unwrap_or(6);
+                // Admit temporary fixed/scientific formatting buffers before allocating.
+                let int_est = d.point.max(1) as u64;
+                let work_est = (out.capacity() as u64)
+                    .saturating_add(int_est.saturating_mul(4))
+                    .saturating_add((p as u64).saturating_mul(4))
+                    .saturating_add(256);
+                admit(work_est)?;
                 let body = match conv {
                     'f' => fixed(&d, p, flags.group),
                     'e' | 'E' => scientific(&d, p, conv == 'E'),
@@ -351,7 +394,7 @@ pub fn sprintf(format: &str, args: &[Arg]) -> EvalResult<String> {
                         if conv == 'G' { s.to_uppercase() } else { s }
                     }
                 };
-                return_signed(&mut out, body, neg, flags, width);
+                return_signed_into(&mut out, &body, neg, flags, width, admit)?;
                 continue;
             }
             't' | 'T' => {
@@ -359,21 +402,44 @@ pub fn sprintf(format: &str, args: &[Arg]) -> EvalResult<String> {
                     return Err(TypeError);
                 };
                 let s = date_conversion(dt, tconv.ok_or(TypeError)?)?;
-                if conv == 'T' { s.to_uppercase() } else { s }
+                Cow::Owned(if conv == 'T' { s.to_uppercase() } else { s })
             }
             _ => return Err(TypeError),
         };
-        let text = if conv.is_ascii_uppercase() && conv != 'T' {
-            text.to_uppercase()
+        let text: Cow<'_, str> = if conv.is_ascii_uppercase() && conv != 'T' {
+            let up_len: usize = text
+                .chars()
+                .map(|ch| ch.to_uppercase().map(char::len_utf8).sum::<usize>())
+                .sum();
+            let temp_in = match &text {
+                Cow::Owned(s) => s.capacity() as u64,
+                Cow::Borrowed(_) => 0,
+            };
+            admit(
+                (out.capacity() as u64)
+                    .saturating_add(temp_in)
+                    .saturating_add(up_len as u64),
+            )?;
+            let mut up = String::with_capacity(up_len);
+            for ch in text.chars() {
+                for uc in ch.to_uppercase() {
+                    up.push(uc);
+                }
+            }
+            Cow::Owned(up)
         } else {
             text
         };
-        out.push_str(&pad(text, width, flags.left, ' '));
+        let temp_bytes = match &text {
+            Cow::Owned(s) => s.capacity() as u64,
+            Cow::Borrowed(_) => 0,
+        };
+        pad_into(&mut out, &text, width, flags.left, ' ', temp_bytes, admit)?;
     }
     Ok(out)
 }
 
-fn finite(a: &Arg) -> bool {
+fn finite(a: &Arg<'_>) -> bool {
     match a {
         Arg::Double(x) => x.is_finite(),
         Arg::Float(x) => x.is_finite(),
@@ -381,26 +447,66 @@ fn finite(a: &Arg) -> bool {
     }
 }
 
-fn truncate(s: String, precision: Option<usize>) -> String {
+fn truncate<'a>(s: Cow<'a, str>, precision: Option<usize>) -> Cow<'a, str> {
     match precision {
-        Some(p) => s.chars().take(p).collect(),
+        Some(p) => {
+            let cut = s
+                .char_indices()
+                .nth(p)
+                .map_or(s.len(), |(byte_idx, _)| byte_idx);
+            if cut == s.len() {
+                s
+            } else {
+                match s {
+                    Cow::Borrowed(st) => Cow::Borrowed(&st[..cut]),
+                    Cow::Owned(mut st) => {
+                        st.truncate(cut);
+                        Cow::Owned(st)
+                    }
+                }
+            }
+        }
         None => s,
     }
 }
 
-fn pad(s: String, width: Option<usize>, left: bool, fill: char) -> String {
+fn pad_into(
+    out: &mut String,
+    s: &str,
+    width: Option<usize>,
+    left: bool,
+    fill: char,
+    live_temp: u64,
+    admit: &mut impl FnMut(u64) -> EvalResult<()>,
+) -> EvalResult<()> {
     let n = s.chars().count();
-    match width {
-        Some(w) if w > n => {
-            let f: String = std::iter::repeat_n(fill, w - n).collect();
-            if left { s + &f } else { f + &s }
+    let pad_chars = width.map_or(0, |w| w.saturating_sub(n));
+    let pad_bytes = pad_chars.checked_mul(fill.len_utf8()).ok_or(TypeError)?;
+    let add_bytes = s.len().checked_add(pad_bytes).ok_or(TypeError)?;
+    reserve_out(out, add_bytes, live_temp, admit)?;
+    if left {
+        out.push_str(s);
+        for _ in 0..pad_chars {
+            out.push(fill);
         }
-        _ => s,
+    } else {
+        for _ in 0..pad_chars {
+            out.push(fill);
+        }
+        out.push_str(s);
     }
+    Ok(())
 }
 
-/// Write a number's `digits` with its sign and the flags' padding.
-fn return_signed(out: &mut String, digits: String, neg: bool, flags: Flags, width: Option<usize>) {
+/// Write a number's `digits` with its sign and the flags' padding directly into `out`.
+fn return_signed_into(
+    out: &mut String,
+    digits: &str,
+    neg: bool,
+    flags: Flags,
+    width: Option<usize>,
+    admit: &mut impl FnMut(u64) -> EvalResult<()>,
+) -> EvalResult<()> {
     let (pre, post) = if neg {
         if flags.paren { ("(", ")") } else { ("-", "") }
     } else if flags.plus {
@@ -410,14 +516,38 @@ fn return_signed(out: &mut String, digits: String, neg: bool, flags: Flags, widt
     } else {
         ("", "")
     };
-    let len = pre.len() + digits.chars().count() + post.len();
-    let s = match width {
-        Some(w) if flags.zero && w > len => {
-            format!("{pre}{}{digits}{post}", "0".repeat(w - len))
+    let chars = pre.len() + digits.chars().count() + post.len();
+    let pad_chars = width.map_or(0, |w| w.saturating_sub(chars));
+    let add_bytes = pre
+        .len()
+        .checked_add(digits.len())
+        .and_then(|n| n.checked_add(post.len()))
+        .and_then(|n| n.checked_add(pad_chars))
+        .ok_or(TypeError)?;
+    reserve_out(out, add_bytes, digits.len() as u64, admit)?;
+    if flags.zero && pad_chars > 0 {
+        out.push_str(pre);
+        for _ in 0..pad_chars {
+            out.push('0');
         }
-        _ => pad(format!("{pre}{digits}{post}"), width, flags.left, ' '),
-    };
-    out.push_str(&s);
+        out.push_str(digits);
+        out.push_str(post);
+    } else if flags.left {
+        out.push_str(pre);
+        out.push_str(digits);
+        out.push_str(post);
+        for _ in 0..pad_chars {
+            out.push(' ');
+        }
+    } else {
+        for _ in 0..pad_chars {
+            out.push(' ');
+        }
+        out.push_str(pre);
+        out.push_str(digits);
+        out.push_str(post);
+    }
+    Ok(())
 }
 
 /// `%f`: `p` digits after the point, rounded half up.
@@ -446,15 +576,16 @@ fn scientific(d: &Digits, p: usize, upper: bool) -> String {
 }
 
 /// Java's `toString` of an argument (`%s`).
-fn to_java_string(a: &Arg) -> String {
+fn to_java_string<'a>(a: &'a Arg<'a>) -> Cow<'a, str> {
     match a {
-        Arg::Integer(n) => n.to_string(),
-        Arg::Decimal(d) => d.to_string(),
-        Arg::Double(x) => java_double(*x, false),
-        Arg::Float(x) => java_double(f64::from(*x), true),
-        Arg::Bool(b) => b.to_string(),
-        Arg::Str(s) => s.clone(),
-        Arg::Date(dt) => date_conversion(dt, 'c').unwrap_or_default(),
+        Arg::Integer(n) => Cow::Owned(n.to_string()),
+        Arg::Decimal(d) => Cow::Owned(d.to_string()),
+        Arg::Double(x) => Cow::Owned(java_double(*x, false)),
+        Arg::Float(x) => Cow::Owned(java_double(f64::from(*x), true)),
+        Arg::Bool(true) => Cow::Borrowed("true"),
+        Arg::Bool(false) => Cow::Borrowed("false"),
+        Arg::Str(s) => Cow::Borrowed(s.as_ref()),
+        Arg::Date(dt) => Cow::Owned(date_conversion(dt, 'c').unwrap_or_default()),
     }
 }
 
@@ -608,73 +739,110 @@ struct Pattern {
     multiplier: i32,
 }
 
-/// The literal text a pattern character starts: a quoted text, `''` for a quote, or the
-/// character itself.
-fn literal_text(c: char, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+/// Append the literal text a pattern character starts: a quoted text, `''` for a quote, or the
+/// character itself, admitting growth before allocating.
+fn push_literal_text(
+    p: &str,
+    c: char,
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    target: &mut String,
+    other_bytes: u64,
+    admit: &mut impl FnMut(u64) -> EvalResult<()>,
+) -> EvalResult<()> {
     if c != '\'' {
-        return c.to_string();
+        reserve_out(target, c.len_utf8(), other_bytes, admit)?;
+        target.push(c);
+        return Ok(());
     }
-    if chars.peek() == Some(&'\'') {
+    if chars.peek().map(|&(_, next)| next) == Some('\'') {
         chars.next();
-        return "'".to_string();
+        reserve_out(target, 1, other_bytes, admit)?;
+        target.push('\'');
+        return Ok(());
     }
-    let mut s = String::new();
-    for q in chars.by_ref() {
+    let start = chars.peek().map(|&(i, _)| i).unwrap_or(p.len());
+    let mut end = start;
+    for (i, q) in chars.by_ref() {
         if q == '\'' {
             break;
         }
-        s.push(q);
+        end = i + q.len_utf8();
     }
-    s
+    let slice = &p[start..end];
+    if !slice.is_empty() {
+        reserve_out(target, slice.len(), other_bytes, admit)?;
+        target.push_str(slice);
+    }
+    Ok(())
 }
 
-/// Split off the prefix, the number part and the suffix of one subpattern.
-fn subpattern(p: &str) -> EvalResult<(String, String, String, i32)> {
+/// Split off the prefix, the number part (borrowed directly from `p`) and the suffix of one
+/// subpattern, admitting affix buffer growth before allocating.
+fn subpattern<'a>(
+    p: &'a str,
+    base_bytes: u64,
+    admit: &mut impl FnMut(u64) -> EvalResult<()>,
+) -> EvalResult<(String, &'a str, String, i32)> {
     let mut prefix = String::new();
-    let mut number = String::new();
     let mut suffix = String::new();
+    let mut num_range: Option<(usize, usize)> = None;
+    let mut seen_e = false;
     let mut multiplier = 1;
     let mut stage = 0;
-    let mut chars = p.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut chars = p.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
         let special = matches!(c, '#' | '0' | ',' | '.' | 'E');
         if stage == 0 && special && c != 'E' {
             stage = 1;
-        } else if stage == 1 && !(special || (number.contains('E') && c.is_ascii_digit())) {
+        } else if stage == 1 && !(special || (seen_e && c.is_ascii_digit())) {
             stage = 2;
         }
         match stage {
-            1 => number.push(c),
+            1 => {
+                if c == 'E' {
+                    seen_e = true;
+                }
+                let end = idx + c.len_utf8();
+                match &mut num_range {
+                    Some((_, e)) => *e = end,
+                    None => num_range = Some((idx, end)),
+                }
+            }
             _ => {
                 if c == '%' {
                     multiplier = 100;
                 } else if c == '\u{2030}' {
                     multiplier = 1000;
                 }
-                let t = literal_text(c, &mut chars);
                 if stage == 0 {
-                    prefix.push_str(&t);
+                    let other = base_bytes.saturating_add(suffix.capacity() as u64);
+                    push_literal_text(p, c, &mut chars, &mut prefix, other, admit)?;
                 } else {
-                    suffix.push_str(&t);
+                    let other = base_bytes.saturating_add(prefix.capacity() as u64);
+                    push_literal_text(p, c, &mut chars, &mut suffix, other, admit)?;
                 }
             }
         }
     }
-    if number.is_empty() {
+    let Some((ns, ne)) = num_range else {
         return Err(TypeError);
-    }
-    Ok((prefix, number, suffix, multiplier))
+    };
+    Ok((prefix, &p[ns..ne], suffix, multiplier))
 }
 
-fn parse_pattern(picture: &str) -> EvalResult<Pattern> {
+fn parse_pattern(
+    picture: &str,
+    admit: &mut impl FnMut(u64) -> EvalResult<()>,
+) -> EvalResult<Pattern> {
     let (pos, neg) = match picture.split_once(';') {
         Some((p, n)) => (p, Some(n)),
         None => (picture, None),
     };
-    let (prefix, number, suffix, multiplier) = subpattern(pos)?;
+    let (prefix, number, suffix, multiplier) = subpattern(pos, 0, admit)?;
+    let pos_cap = (prefix.capacity() as u64).saturating_add(suffix.capacity() as u64);
     let neg = match neg {
         Some(n) => {
-            let (np, _, ns, _) = subpattern(n)?;
+            let (np, _, ns, _) = subpattern(n, pos_cap, admit)?;
             Some((np, ns))
         }
         None => None,
@@ -686,7 +854,7 @@ fn parse_pattern(picture: &str) -> EvalResult<Pattern> {
             }
             (m, Some(e.len()))
         }
-        None => (number.as_str(), None),
+        None => (number, None),
     };
     let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     if frac.contains(',') {
@@ -696,14 +864,13 @@ fn parse_pattern(picture: &str) -> EvalResult<Pattern> {
         Some(p) => int.len() - p - 1,
         None => 0,
     };
-    let int_digits: String = int.chars().filter(|&c| c != ',').collect();
-    let mut min_int = int_digits.chars().filter(|&c| c == '0').count();
+    let max_int = int.bytes().filter(|&b| b != b',').count();
+    let mut min_int = int.bytes().filter(|&b| b == b'0').count();
     // `#.##` is `0.##` (DecimalFormat's applyPattern), and `.##` stays as it is
-    if min_int == 0 && !frac.contains('0') && !int_digits.is_empty() && mantissa.contains('.') {
+    if min_int == 0 && !frac.contains('0') && max_int > 0 && mantissa.contains('.') {
         min_int = 1;
     }
-    let max_int = int_digits.len();
-    let min_frac = frac.chars().take_while(|&c| c == '0').count();
+    let min_frac = frac.bytes().take_while(|&b| b == b'0').count();
     let max_frac = frac.len();
     Ok(Pattern {
         prefix,
@@ -732,11 +899,23 @@ fn symbols(locale: Option<&str>) -> (char, char, char) {
     let Some(tag) = locale else {
         return ('.', ',', '-');
     };
-    let tag = tag.to_ascii_lowercase().replace('_', "-");
-    if tag == "de-ch" || tag == "it-ch" {
+    if tag.len() == 5
+        && matches!(tag.as_bytes()[2], b'-' | b'_')
+        && tag[3..].eq_ignore_ascii_case("ch")
+        && (tag[..2].eq_ignore_ascii_case("de") || tag[..2].eq_ignore_ascii_case("it"))
+    {
         return ('.', '\u{2019}', '-');
     }
-    match tag.split('-').next().unwrap_or("") {
+    let primary = tag.split(['-', '_']).next().unwrap_or("");
+    if primary.len() > 3 || !primary.is_ascii() {
+        return ('.', ',', '-');
+    }
+    let mut buf = [0u8; 3];
+    for (dst, &b) in buf.iter_mut().zip(primary.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let lang = std::str::from_utf8(&buf[..primary.len()]).unwrap_or("");
+    match lang {
         "de" | "es" | "it" | "nl" | "pt" | "id" | "tr" | "da" | "el" | "ro" | "hr" | "sl" => {
             (',', '.', '-')
         }
@@ -750,9 +929,52 @@ fn symbols(locale: Option<&str>) -> (char, char, char) {
 /// `fn:format-number(value, picture[, locale])` as ARQ computes it: Java's
 /// `DecimalFormat` with the picture as its pattern and the symbols of the language tag
 /// (the root locale's without one), rounding half to even.
+#[cfg(test)]
 pub fn format_number(v: FormatValue, picture: &str, locale: Option<&str>) -> EvalResult<String> {
-    let p = parse_pattern(picture)?;
+    format_number_checked(v, picture, locale, &mut |_| Ok(()))
+}
+
+/// Like `format_number`, calling `admit(peak_bytes)` before allocating pattern and
+/// formatting buffers.
+pub fn format_number_checked(
+    v: FormatValue,
+    picture: &str,
+    locale: Option<&str>,
+    admit: &mut impl FnMut(u64) -> EvalResult<()>,
+) -> EvalResult<String> {
+    let p = parse_pattern(picture, admit)?;
     let (dec, sep, minus) = symbols(locale);
+    // Admit working digit, grouping, padding, and output buffers before formatting.
+    let int_est = p.min_int.max(320) as u64;
+    let sep_factor = if p.group > 0 {
+        1 + sep.len_utf8() as u64
+    } else {
+        1
+    };
+    let affixes_cap = (p.prefix.capacity() as u64)
+        .saturating_add(p.suffix.capacity() as u64)
+        .saturating_add(
+            p.neg
+                .as_ref()
+                .map_or(0, |(np, ns)| (np.capacity() + ns.capacity()) as u64),
+        );
+    let affixes = (p.prefix.len() as u64)
+        .saturating_add(p.suffix.len() as u64)
+        .saturating_add(
+            p.neg
+                .as_ref()
+                .map_or(0, |(np, ns)| (np.len() + ns.len()) as u64),
+        );
+    let body_est = int_est
+        .saturating_mul(sep_factor)
+        .saturating_add(p.max_frac as u64)
+        .saturating_add(p.min_frac as u64)
+        .saturating_add(p.exp.unwrap_or(0) as u64);
+    let total_est = affixes_cap
+        .saturating_add(affixes.saturating_mul(2))
+        .saturating_add(body_est.saturating_mul(2))
+        .saturating_add(4096);
+    admit(total_est)?;
     let (neg, digits) = match v {
         FormatValue::Integer(n) => {
             let n = n.checked_mul(i128::from(p.multiplier)).ok_or(TypeError)?;
@@ -781,12 +1003,17 @@ pub fn format_number(v: FormatValue, picture: &str, locale: Option<&str>) -> Eva
             let r = round_half_even(&digits, digits.point + p.max_frac as i64);
             let (int, frac) = r.fixed(p.max_frac);
             let int = int.trim_start_matches('0');
-            let int = format!("{}{int}", "0".repeat(p.min_int.saturating_sub(int.len())));
+            let pad = p.min_int.saturating_sub(int.len());
+            let mut padded = String::with_capacity(pad + int.len());
+            for _ in 0..pad {
+                padded.push('0');
+            }
+            padded.push_str(int);
             let mut frac = frac.trim_end_matches('0').to_string();
             while frac.len() < p.min_frac {
                 frac.push('0');
             }
-            let int = group(&int, sep, p.group);
+            let int = group(&padded, sep, p.group);
             if frac.is_empty() {
                 int
             } else {
@@ -821,12 +1048,18 @@ pub fn format_number(v: FormatValue, picture: &str, locale: Option<&str>) -> Eva
             };
             let int_digits = int_digits.max(1);
             let (int, frac) = shifted.fixed(p.max_frac);
-            let int = format!(
-                "{}{}",
-                "0".repeat(int_digits.saturating_sub(int.len())),
-                int.trim_start_matches('0')
-            );
-            let int = if int.is_empty() { "0".to_string() } else { int };
+            let trimmed = int.trim_start_matches('0');
+            let pad = int_digits.saturating_sub(int.len());
+            let int = if pad == 0 && trimmed.is_empty() {
+                "0".to_string()
+            } else {
+                let mut padded = String::with_capacity(pad + trimmed.len());
+                for _ in 0..pad {
+                    padded.push('0');
+                }
+                padded.push_str(trimmed);
+                padded
+            };
             let mut frac = frac.trim_end_matches('0').to_string();
             while frac.len() < p.min_frac {
                 frac.push('0');

@@ -4144,7 +4144,12 @@ impl HeapRows<u32> for RestOffer<'_> {
         unreachable!("ordered top-k only offers a single key")
     }
 
-    fn keep(&mut self, i: usize, keys: &[SortKey]) -> Result<u32> {
+    fn keep(
+        &mut self,
+        i: usize,
+        keys: &[SortKey],
+        _credit: &mut Option<super::ctx::Charge<'_>>,
+    ) -> Result<u32> {
         let s = &mut *self.slots;
         let slot = match s.free.pop() {
             Some(slot) => slot,
@@ -7784,8 +7789,15 @@ fn id_key(ctx: &Ctx, id: Id) -> Result<SortKey> {
 pub(super) trait HeapRows<P> {
     /// Make room for the candidate's key vector before allocating it.
     fn reserve_key_slots(&mut self, bytes: u64) -> Result<()>;
-    /// Keep row `i` of the input for an entry with these keys.
-    fn keep(&mut self, i: usize, keys: &[SortKey]) -> Result<P>;
+    /// Keep row `i` of the input for an entry with these keys, transferring any
+    /// already-admitted candidate key credit into the heap's reservation before
+    /// dropping scratch.
+    fn keep(
+        &mut self,
+        i: usize,
+        keys: &[SortKey],
+        credit: &mut Option<super::ctx::Charge<'_>>,
+    ) -> Result<P>;
     /// An entry left the heap, or an offered row did not enter.
     fn release(&mut self, entry: Entry<P>) -> Result<()>;
 }
@@ -7827,10 +7839,16 @@ impl HeapRows<usize> for EagerHeapRows<'_> {
         Ok(())
     }
 
-    fn keep(&mut self, i: usize, keys: &[SortKey]) -> Result<usize> {
+    fn keep(
+        &mut self,
+        i: usize,
+        keys: &[SortKey],
+        credit: &mut Option<super::ctx::Charge<'_>>,
+    ) -> Result<usize> {
         let added = Self::entry_bytes(keys);
         let next = self.bytes.saturating_add(added);
-        self.charge.cover(next, self.step.min(next / 4))?;
+        self.charge
+            .cover_with(next, self.step.min(next / 4), credit)?;
         self.bytes = next;
         Ok(i)
     }
@@ -7874,40 +7892,38 @@ pub(super) fn offer_rows<P>(
     let nested = super::exists::nested(ctx, t, &later)?;
     let exists = nested.as_ref().map(|n| &n.answers);
     let map = t.var_map(ctx.nvars());
-    let key_of = |i: usize, k: usize| -> Result<SortKey> {
+    let key_of = |i: usize, k: usize| -> Result<(SortKey, Option<super::ctx::Charge<'_>>)> {
         match &sources[k] {
-            HeapKey::Var(Some(col)) => id_key(ctx, col[i]),
-            HeapKey::Var(None) => Ok(SortKey::NULL),
-            HeapKey::Column(c) => Ok(c.get(i).clone()),
-            HeapKey::Expr(e) => {
-                let val = match eval(
-                    e,
-                    &Row {
-                        table: t,
-                        i,
-                        map: &map,
-                        dec: None,
-                        exists,
-                    },
-                    ctx,
-                ) {
-                    Ok(Val::Id(id)) => {
-                        let v = ctx.value(id);
-                        if v.is_none() && ctx.has_memory_failure() {
-                            ctx.check()?;
-                        }
-                        v
+            HeapKey::Var(Some(col)) => Ok((id_key(ctx, col[i])?, None)),
+            HeapKey::Var(None) => Ok((SortKey::NULL, None)),
+            HeapKey::Column(c) => Ok((c.get(i).clone(), None)),
+            HeapKey::Expr(e) => match super::expr::eval_charged(
+                e,
+                &Row {
+                    table: t,
+                    i,
+                    map: &map,
+                    dec: None,
+                    exists,
+                },
+                ctx,
+            ) {
+                Ok(charged) => match charged.val {
+                    Val::Id(id) => {
+                        let decode = ctx.charge(0)?;
+                        let val = ctx.value_checked_into(id, &decode)?;
+                        let keep = (decode.bytes() > 0).then_some(decode);
+                        Ok((SortKey::new(val), keep))
                     }
-                    Ok(Val::V(v) | Val::Dec(_, v)) => Some(v),
-                    Err(_) => {
-                        if ctx.has_memory_failure() {
-                            ctx.check()?;
-                        }
-                        None
+                    Val::V(v) | Val::Dec(_, v) => Ok((SortKey::new(Some(v)), charged.charge)),
+                },
+                Err(_) => {
+                    if ctx.has_memory_failure() {
+                        ctx.check()?;
                     }
-                };
-                Ok(SortKey::new(val))
-            }
+                    Ok((SortKey::new(None), None))
+                }
+            },
         }
     };
     let mut ranked = 0;
@@ -7961,9 +7977,22 @@ pub(super) fn offer_rows<P>(
                 c.get(i).clone()
             }
             _ => {
-                let first = key_of(i, 0)?;
+                let (first, first_charge) = key_of(i, 0)?;
                 if heap.screen(&first) == Screen::Reject {
+                    drop(first_charge);
                     heap.skip();
+                    continue;
+                }
+                if keys.len() == 1 {
+                    let row = [first];
+                    let mut credit = first_charge;
+                    let payload = rows.keep(i, &row, &mut credit)?;
+                    let evicted = heap.offer(Vec::from(row), payload);
+                    drop(credit);
+                    if let Some(out) = evicted {
+                        rows.release(out)?;
+                    }
+                    ranked += 1;
                     continue;
                 }
                 first
@@ -7973,7 +8002,7 @@ pub(super) fn offer_rows<P>(
             // The heap can admit a single key from the stack before allocating
             // its vector, without a separate scratch reservation for the slot.
             let row = [first];
-            let payload = rows.keep(i, &row)?;
+            let payload = rows.keep(i, &row, &mut None)?;
             if let Some(out) = heap.offer(Vec::from(row), payload) {
                 rows.release(out)?;
             }
@@ -8009,20 +8038,23 @@ pub(super) fn offer_rows<P>(
                     }
                 }
                 _ => {
-                    let sk = key_of(i, k)?;
+                    let (sk, mut expr_charge) = key_of(i, k)?;
                     let p = sk.payload_bytes();
                     if p > 0 {
-                        row_decode.add(p)?;
+                        row_decode
+                            .resize_with(row_decode.bytes().saturating_add(p), &mut expr_charge)?;
                     }
+                    drop(expr_charge);
                     sk
                 }
             };
             row.push(sk);
         }
         ranked += 1;
-        let payload = rows.keep(i, &row)?;
+        let mut credit = Some(row_decode);
+        let payload = rows.keep(i, &row, &mut credit)?;
         let evicted = heap.offer(row, payload);
-        drop(row_decode);
+        drop(credit);
         if let Some(out) = evicted {
             rows.release(out)?;
         }
@@ -8236,8 +8268,13 @@ fn topk_polls_cancellation_before_skipping_a_base_iri_tie() {
             self.inner.reserve_key_slots(bytes)
         }
 
-        fn keep(&mut self, i: usize, keys: &[SortKey]) -> Result<usize> {
-            let kept = self.inner.keep(i, keys)?;
+        fn keep(
+            &mut self,
+            i: usize,
+            keys: &[SortKey],
+            credit: &mut Option<super::ctx::Charge<'_>>,
+        ) -> Result<usize> {
+            let kept = self.inner.keep(i, keys, credit)?;
             self.cancel.store(true, AtomicOrdering::Relaxed);
             Ok(kept)
         }
@@ -8279,6 +8316,64 @@ fn topk_polls_cancellation_before_skipping_a_base_iri_tie() {
     // would already have advanced the sequence past the rejected row.
     assert!(heap.offer(vec![SortKey::NULL; 2], 0).is_some());
     assert_eq!(heap.into_sorted()[0].seq, 1);
+}
+
+#[cfg(test)]
+#[test]
+fn topk_transfers_secondary_expr_credit_without_double_charging() {
+    use super::expr::Func;
+    use spargebra::algebra::Function;
+
+    let store = crate::store::Store::in_memory(Default::default());
+    let mut ctx = Ctx::new(store.snapshot());
+    ctx.mem_limit = 512 << 10;
+    let row_id = ctx.var("id");
+    let big_src = format!("{}|", "a".repeat(300 << 10));
+    let secondary = Expr::If(
+        Box::new(Expr::SameTerm(
+            Box::new(Expr::Var(row_id)),
+            Box::new(Expr::Const(Id::from_i64(2).unwrap())),
+        )),
+        Box::new(Expr::Call(
+            Func::Builtin(Function::StrBefore),
+            vec![
+                Expr::Lit(Id::UNDEF, Value::Str(big_src.into())),
+                Expr::Lit(Id::UNDEF, Value::Str("|".into())),
+            ],
+        )),
+        Box::new(Expr::Lit(Id::UNDEF, Value::Str("z".into()))),
+    );
+    let keys = [
+        (Expr::Const(Id::from_i64(1).unwrap()), true),
+        (secondary, true),
+    ];
+    let mut table = Table::new(vec![row_id]);
+    table.push_row(&[Id::from_i64(1).unwrap()]);
+    table.push_row(&[Id::from_i64(2).unwrap()]);
+
+    let mut rows = EagerHeapRows::new(&ctx).unwrap();
+    let mut heap = TopK::new(1, vec![true, true]);
+    let ranked = offer_rows(
+        &ctx,
+        &mut heap,
+        &table,
+        &keys,
+        &mut ExprReport::default(),
+        &mut rows,
+    )
+    .expect("single 300 KiB secondary STRBEFORE candidate must fit 512 KiB without double-charge");
+    assert_eq!(ranked, 2);
+    let kept = heap.into_sorted();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].payload, 1);
+    assert!(
+        ctx.live_bytes() >= (300 << 10),
+        "kept 300 KiB secondary key must stay charged in EagerHeapRows (live={})",
+        ctx.live_bytes()
+    );
+    drop(kept);
+    drop(rows);
+    assert_eq!(ctx.live_bytes(), 0);
 }
 
 /// Candidates for `ORDER BY k1 k2 … LIMIT k`: a row whose first key is worse than the

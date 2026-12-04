@@ -5899,6 +5899,23 @@ impl Charge<'_> {
         }
         Ok(())
     }
+
+    /// Like [`Charge::cover`], transferring already-admitted credit from `source`
+    /// so the payload stays covered continuously during handoff.
+    pub(super) fn cover_with(
+        &self,
+        bytes: u64,
+        step: u64,
+        source: &mut Option<Charge<'_>>,
+    ) -> Result<()> {
+        if bytes <= self.bytes.get() {
+            return Ok(());
+        }
+        match self.resize_with(bytes.saturating_add(step), source) {
+            Err(Error::BudgetExceeded(_)) if step > 0 => self.resize_with(bytes, source),
+            result => result,
+        }
+    }
     fn disarm(&self) -> Option<u64> {
         self.bytes.set(0);
         self.owner.take()
@@ -6460,6 +6477,24 @@ impl OwnedCharge {
         let target = bytes.max(self.lease.bytes.saturating_add(step));
         if self.resize(target).is_err() {
             self.resize(bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Like [`OwnedCharge::cover`], transferring already-admitted credit from `source`
+    /// so the payload stays covered continuously during handoff.
+    pub(super) fn cover_with(
+        &mut self,
+        bytes: u64,
+        step: u64,
+        source: &mut Option<Charge<'_>>,
+    ) -> Result<()> {
+        if bytes <= self.lease.bytes {
+            return Ok(());
+        }
+        let target = bytes.max(self.lease.bytes.saturating_add(step));
+        if self.resize_with(target, source).is_err() {
+            self.resize_with(bytes, source)?;
         }
         Ok(())
     }
