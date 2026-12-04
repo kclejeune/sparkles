@@ -27,6 +27,7 @@
 //! rebuilt. A second bitmap marks the facts that count as explicit.
 
 pub(crate) mod compact;
+pub(crate) mod join;
 pub(crate) mod order;
 pub(crate) mod run;
 
@@ -599,8 +600,13 @@ impl Tier {
     }
 
     #[inline]
-    fn rel(&self, p: u64) -> Option<&Rel> {
+    pub(crate) fn rel(&self, p: u64) -> Option<&Rel> {
         self.rel_of.get(&p).map(|&i| &self.rels[i as usize])
+    }
+
+    #[inline]
+    pub(crate) fn rows(&self) -> &[Row] {
+        &self.rows
     }
 
     pub fn predicate_count(&self) -> usize {

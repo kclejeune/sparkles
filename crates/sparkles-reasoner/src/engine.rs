@@ -1573,6 +1573,11 @@ impl<'a> Eval<'a> {
         let [CHead::Triple(s, p, o)] = self.rule.head.as_slice() else {
             return None;
         };
+        if let Some(eq) = self.g.equiv()
+            && (*p == Slot::Const(eq.same_as_id()) || matches!(*p, Slot::Var(_)))
+        {
+            return None;
+        }
         let a = &self.rule.atoms[atom];
         let by_atom = |v: usize| [a.s, a.p, a.o].contains(&Slot::Var(v));
         let bound = |x: Slot| !matches!(x, Slot::Var(v) if b[v] == 0 && !by_atom(v));
@@ -1675,7 +1680,7 @@ impl<'a> Eval<'a> {
                 && unify(a.p, t[1], b, &mut newly, &mut n)
                 && unify(a.o, t[2], b, &mut newly, &mut n)
             {
-                heads[i] = [self.val(hs, b), self.val(hp, b), self.val(ho, b)];
+                heads[i] = g.equiv_canonical([self.val(hs, b), self.val(hp, b), self.val(ho, b)]);
                 matched |= 1 << i;
             }
             for &v in &newly[..n] {
@@ -1730,6 +1735,9 @@ impl<'a> Eval<'a> {
             // step
             let mut memo = std::mem::take(&mut self.bmemo);
             let res = base.for_each_with(&mut memo, s, p, o, |t| {
+                if !g.base_triple_visible(&t) {
+                    return true;
+                }
                 if self.aborted() {
                     return false;
                 }
@@ -1773,6 +1781,9 @@ impl<'a> Eval<'a> {
         // remembered)
         let mut many = r.is_some();
         let mut each = |t: Triple| {
+            if !g.base_triple_visible(&t) {
+                return true;
+            }
             if self.aborted() {
                 return false;
             }
@@ -1965,7 +1976,35 @@ impl<'a> Eval<'a> {
         for h in &rule.head {
             match h {
                 CHead::Triple(s, p, o) => {
-                    let t = [self.val(*s, b), self.val(*p, b), self.val(*o, b)];
+                    let mut t = [self.val(*s, b), self.val(*p, b), self.val(*o, b)];
+                    let mut is_same_as_edge = false;
+                    if !existing && let Some(eq) = self.g.equiv() {
+                        if t[1] == eq.same_as_id() {
+                            if eq.same_as(t[0], t[2]) {
+                                let head_has_ne = rule.builtins.iter().any(|bi| {
+                                    bi.kind == BuiltinKind::NotEqual
+                                        && bi.args.len() == 2
+                                        && ((bi.args[0] == *s && bi.args[1] == *o)
+                                            || (bi.args[0] == *o && bi.args[1] == *s))
+                                });
+                                let distinct_consts =
+                                    matches!((*s, *o), (Slot::Const(a), Slot::Const(b)) if a != b);
+                                if head_has_ne || distinct_consts {
+                                    continue;
+                                }
+                                if !matches!((*s, *o), (Slot::Const(_), Slot::Const(_))) {
+                                    let r = eq.rep(t[0]);
+                                    t = [r, t[1], r];
+                                }
+                                is_same_as_edge = true;
+                            } else {
+                                t = [eq.rep(t[0]), t[1], eq.rep(t[2])];
+                                is_same_as_edge = true;
+                            }
+                        } else {
+                            t = eq.canonical(t);
+                        }
+                    }
                     // many instances can have one head, which goes out once
                     let emit = if existing {
                         self.g.contains(&t)
@@ -1973,6 +2012,15 @@ impl<'a> Eval<'a> {
                                 Some(new) => new,
                                 None => return,
                             }
+                    } else if is_same_as_edge {
+                        if to_sink {
+                            true
+                        } else {
+                            match self.see(t) {
+                                Some(new) => new,
+                                None => return,
+                            }
+                        }
                     } else if self.known_head(&t) {
                         false
                     } else if to_sink {
@@ -2084,6 +2132,27 @@ struct Item<'a> {
     k: usize,
     b: Vec<Vec<u64>>,
     first: Option<First<'a>>,
+}
+
+/// One parallel work unit of an iteration: either an ordinary `Eval` item or a slice of
+/// a columnar 2-atom sorted-run join ([`crate::tier::join::BinaryJoinSpec`]).
+enum WorkItem<'a> {
+    Eval(Item<'a>),
+    BinaryJoin {
+        ri: usize,
+        spec: Arc<crate::tier::join::BinaryJoinSpec>,
+        slice: crate::tier::join::JoinSlice,
+    },
+}
+
+impl WorkItem<'_> {
+    #[inline]
+    fn ri(&self) -> usize {
+        match self {
+            WorkItem::Eval(item) => item.ri,
+            WorkItem::BinaryJoin { ri, .. } => *ri,
+        }
+    }
 }
 
 /// The shares of the candidates of plan step `k` (an atom) with the bindings `b`: base
@@ -2618,6 +2687,7 @@ pub(crate) fn run_program(
                     base_len: Some(base_len),
                     iterations,
                     lists,
+                    same_as_compression: None,
                 };
                 iterations = run_from(g, rules, terms, limits, None, None, origin)?.iterations;
             }
@@ -2652,6 +2722,11 @@ pub(crate) struct Origin {
     pub base_len: Option<u32>,
     pub iterations: usize,
     pub lists: Option<(u64, u64)>,
+    /// Whether Union-Find `owl:sameAs` canonical compression is enabled.
+    /// `None` leaves it disabled for direct low-level `engine::run` callers that read
+    /// `Graph` without expanding `EquivTable` or catching `RestartSameAs`; high-level
+    /// entry points (`derive_here`) pass `Some(...)` explicitly.
+    pub same_as_compression: Option<bool>,
 }
 
 /// [`run_observed`] from `origin`.
@@ -2686,6 +2761,9 @@ pub(crate) fn run_from_with_dirty(
     let abort = AtomicBool::new(false);
     // the deadline among them, so an evaluation it stopped never ends an iteration
     let cancelled = || limits.stopped();
+    if cancelled() {
+        return Err(limits.stop_error());
+    }
     let mut iteration = origin.iterations;
     let (mut ds, mut de) = (start.unwrap_or(0).min(here), here);
     // the run's first iteration, which is naive without a start
@@ -2703,6 +2781,21 @@ pub(crate) fn run_from_with_dirty(
     } else {
         None
     };
+    let use_same_as = origin.same_as_compression.unwrap_or(false)
+        && limits.closures
+        && boundary.is_none()
+        && start.is_none();
+    let mut same_as_state = if use_same_as {
+        setup_same_as_compression(g, rules, terms, limits)?
+    } else {
+        None
+    };
+    if let Some((plan, _)) = &same_as_state {
+        if let Some(c) = closures.as_mut() {
+            c.disable_replaced(&plan.replaced);
+        }
+        de = g.len();
+    }
     if let Some((dirty, dirty_held)) = dirty_preds.take() {
         if let Some(c) = closures.as_mut()
             && !dirty.is_empty()
@@ -2754,8 +2847,8 @@ pub(crate) fn run_from_with_dirty(
                 .candidates(g, ds, &limits.budget)
                 .map_err(|e| memory(e, iteration))?
         };
-        let mut tasks = match &closures {
-            None if refresh.is_empty() => plan_iteration_with(
+        let mut tasks = match (&closures, &same_as_state) {
+            (None, None) if refresh.is_empty() => plan_iteration_with(
                 g,
                 rules,
                 naive,
@@ -2767,7 +2860,9 @@ pub(crate) fn run_from_with_dirty(
             ),
             _ => {
                 let keep = |ri: &usize| {
-                    !refresh.contains(ri) && !closures.as_ref().is_some_and(|c| c.replaces(*ri))
+                    !refresh.contains(ri)
+                        && !closures.as_ref().is_some_and(|c| c.replaces(*ri))
+                        && !same_as_state.as_ref().is_some_and(|(p, _)| p.replaces(*ri))
                 };
                 let list: Vec<usize> = match &candidates {
                     Some((c, _)) => c.iter().copied().filter(keep).collect(),
@@ -2830,12 +2925,47 @@ pub(crate) fn run_from_with_dirty(
         }
         // ---- split into parallel work items
         let gr: &Graph = g;
-        let mut work: Vec<Item<'_>> = Vec::new();
+        let mut work: Vec<WorkItem<'_>> = Vec::new();
         // the charge of the split bindings, for the iteration
         let mut split_held = Held::new(&limits.budget);
         let split_min = rayon::current_num_threads().max(1) * 4;
+        let columnar_joins = limits.closures && boundary.is_none();
+        let list_head_skip = Some([terms.rdf_first, terms.rdf_rest]);
         for (ri, p) in &tasks {
             let r = &rules[*ri];
+            if columnar_joins
+                && let Some(spec) =
+                    crate::tier::join::BinaryJoinSpec::detect(gr, r, p, list_head_skip)
+            {
+                let (slices, slices_held) = spec
+                    .slices(gr, &limits.budget, &cancelled)
+                    .map_err(|e| memory(e, iteration))?;
+                if cancelled() {
+                    return Err(limits.stop_error());
+                }
+                if !slices.is_empty() {
+                    let add = slices.len();
+                    if work.len() + add > work.capacity() {
+                        let old = work.capacity();
+                        let next = (old * 2).max(work.len() + add).max(16);
+                        split_held
+                            .try_grow(next * size_of::<WorkItem<'_>>())
+                            .map_err(|e| memory(e, iteration))?;
+                        work.reserve_exact(next - work.len());
+                        split_held.shrink(old * size_of::<WorkItem<'_>>());
+                    }
+                    let spec = Arc::new(spec);
+                    work.extend(slices.into_iter().map(|slice| WorkItem::BinaryJoin {
+                        ri: *ri,
+                        spec: spec.clone(),
+                        slice,
+                    }));
+                }
+                // Release the temporary slice vector's charge as soon as its iterator is
+                // consumed, rather than holding it across subsequent tasks.
+                drop(slices_held);
+                continue;
+            }
             let first = shares(gr, r, p, 0, &vec![0; r.nvars])?;
             // a first step with few candidates followed by a large join runs on one
             // thread: then the bindings up to the next atom are worked out first, and the
@@ -2877,17 +3007,19 @@ pub(crate) fn run_from_with_dirty(
                     }
                 }
                 if let Some((items, held)) = best {
-                    work.extend(items);
+                    work.extend(items.into_iter().map(WorkItem::Eval));
                     split_held.absorb(held);
                     continue;
                 }
             }
-            work.extend(first.into_iter().map(|f| Item {
-                ri: *ri,
-                steps: p.as_slice(),
-                k: 0,
-                b: Vec::new(),
-                first: f,
+            work.extend(first.into_iter().map(|f| {
+                WorkItem::Eval(Item {
+                    ri: *ri,
+                    steps: p.as_slice(),
+                    k: 0,
+                    b: Vec::new(),
+                    first: f,
+                })
             }));
         }
         let produced = AtomicUsize::new(0);
@@ -2918,60 +3050,87 @@ pub(crate) fn run_from_with_dirty(
         let t_eval = std::time::Instant::now();
         let results: Vec<Done> = work
             .par_iter()
-            .map(|item| {
-                let ri = &item.ri;
+            .map(|work_item| {
+                let ri = work_item.ri();
                 // an item that starts after another failed or the run was cancelled
                 // does nothing
                 if abort.load(Ordering::Relaxed) || cancelled() {
-                    return (*ri, Vec::new(), Held::new(&limits.budget), None);
+                    return (ri, Vec::new(), Held::new(&limits.budget), None);
                 }
                 let t_item = timed.then(std::time::Instant::now);
-                let r = &rules[*ri];
-                let mut ev = Eval::new(
-                    gr,
-                    terms,
-                    r,
-                    item.steps,
-                    de,
-                    &abort,
-                    limits.cancel.as_deref(),
-                    max_out,
-                    Mode::New,
-                    &limits.budget,
-                );
-                ev.set_deadline(limits.deadline);
-                // Facts are immutable until the merge, so this is the same
-                // replay classification used for planning and work splitting.
-                // a replay for list cells fires every instance it finds, since a list
-                // cell it reads may be the instance's only new premise and the
-                // consumed-delta filter does not see list cells
-                if !first_naive(iteration)
-                    && implicit_fact_delta(gr, r, ds, de)
-                    && !list_delta(gr, r, ds, de, origin.lists)
-                {
-                    ev.delta_since = Some(ds);
-                }
-                if item.b.is_empty() {
-                    ev.run(item.k, &mut vec![0u64; r.nvars], item.first.clone());
-                }
-                for b in &item.b {
-                    if ev.err.is_some() || abort.load(Ordering::Relaxed) {
-                        break;
+                match work_item {
+                    WorkItem::BinaryJoin { spec, slice, .. } => {
+                        let (out, held, err) = spec.execute_slice(
+                            gr,
+                            terms,
+                            *slice,
+                            &abort,
+                            limits.cancel.as_deref(),
+                            limits.deadline,
+                            max_out,
+                            &limits.budget,
+                        );
+                        let total = produced.fetch_add(out.len(), Ordering::Relaxed) + out.len();
+                        if total > max_out || err.is_some() {
+                            abort.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(t) = t_item {
+                            item_time[ri]
+                                .fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
+                        }
+                        (ri, out, held, err)
                     }
-                    ev.run(item.k, &mut b.clone(), item.first.clone());
-                }
-                let total = produced.fetch_add(ev.out.len(), Ordering::Relaxed) + ev.out.len();
-                if total > max_out || ev.err.is_some() {
-                    abort.store(true, Ordering::Relaxed);
-                }
-                if let Some(t) = t_item {
-                    item_time[*ri].fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
-                    for (s, v) in item_stats[*ri].iter().zip(ev.stats) {
-                        s.fetch_add(v as usize, Ordering::Relaxed);
+                    WorkItem::Eval(item) => {
+                        let r = &rules[ri];
+                        let mut ev = Eval::new(
+                            gr,
+                            terms,
+                            r,
+                            item.steps,
+                            de,
+                            &abort,
+                            limits.cancel.as_deref(),
+                            max_out,
+                            Mode::New,
+                            &limits.budget,
+                        );
+                        ev.set_deadline(limits.deadline);
+                        // Facts are immutable until the merge, so this is the same
+                        // replay classification used for planning and work splitting.
+                        // a replay for list cells fires every instance it finds, since a list
+                        // cell it reads may be the instance's only new premise and the
+                        // consumed-delta filter does not see list cells
+                        if !first_naive(iteration)
+                            && implicit_fact_delta(gr, r, ds, de)
+                            && !list_delta(gr, r, ds, de, origin.lists)
+                        {
+                            ev.delta_since = Some(ds);
+                        }
+                        if item.b.is_empty() {
+                            ev.run(item.k, &mut vec![0u64; r.nvars], item.first.clone());
+                        }
+                        for b in &item.b {
+                            if ev.err.is_some() || abort.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            ev.run(item.k, &mut b.clone(), item.first.clone());
+                        }
+                        let total =
+                            produced.fetch_add(ev.out.len(), Ordering::Relaxed) + ev.out.len();
+                        if total > max_out || ev.err.is_some() {
+                            abort.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(t) = t_item {
+                            item_time[ri]
+                                .fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
+                            for (s, v) in item_stats[ri].iter().zip(ev.stats) {
+                                s.fetch_add(v as usize, Ordering::Relaxed);
+                            }
+                        }
+                        let (out, held) = ev.take_out();
+                        (ri, out, held, ev.err.take())
                     }
                 }
-                let (out, held) = ev.take_out();
-                (*ri, out, held, ev.err.take())
             })
             .collect();
         drop(split_held);
@@ -2995,7 +3154,7 @@ pub(crate) fn run_from_with_dirty(
                 .collect();
             by_rule.sort_unstable_by(|a, b| b.cmp(a));
             for (us, ri) in by_rule.into_iter().take(8) {
-                let items = work.iter().filter(|w| w.ri == ri).count();
+                let items = work.iter().filter(|w| w.ri() == ri).count();
                 let [rows, facts, known, delta] =
                     item_stats[ri].each_ref().map(|a| a.load(Ordering::Relaxed));
                 tracing::trace!(
@@ -3065,12 +3224,41 @@ pub(crate) fn run_from_with_dirty(
         let eval_ms = t_iter.elapsed().as_millis() as u64;
         let t_merge = std::time::Instant::now();
         let before = g.len();
+        let (same_as_batch, same_as_held) = if let Some((plan, guard)) = &same_as_state {
+            extract_same_as_events(&mut results, plan, guard, limits).map_err(|e| {
+                match BudgetFailure::from_anyhow(&e) {
+                    Some(m) => memory(m.with_context(overflow.clone()), iteration),
+                    None => e,
+                }
+            })?
+        } else {
+            (SameAsBatch::default(), Held::new(&limits.budget))
+        };
         let outs: Vec<Vec<Triple>> = results.drain(..).map(|(_, out)| out).collect();
         g.merge(outs, outs_held)
             .map_err(|e| match BudgetFailure::from_anyhow(&e) {
                 Some(m) => memory(m.with_context(overflow.clone()), iteration),
                 None => e,
             })?;
+        let mut same_as_refresh: Vec<usize> = Vec::new();
+        if let Some((plan, _)) = &mut same_as_state {
+            apply_same_as_edges(
+                g,
+                plan,
+                &same_as_batch,
+                terms,
+                limits,
+                iteration,
+                before,
+                &mut same_as_refresh,
+            )
+            .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+                Some(m) => memory(m.with_context(overflow.clone()), iteration),
+                None => e,
+            })?;
+        }
+        drop(same_as_batch);
+        drop(same_as_held);
         if let Some(note) = boundary.as_mut() {
             note(g.len());
         }
@@ -3102,6 +3290,13 @@ pub(crate) fn run_from_with_dirty(
                 tier_bytes = g.heap_bytes(),
                 "closure operators"
             );
+        }
+        if !same_as_refresh.is_empty() {
+            for ri in same_as_refresh {
+                if !refresh.contains(&ri) {
+                    refresh.push(ri);
+                }
+            }
         }
         iteration += 1;
         let (index_cap, index_len, index_cap_max, index_cap_min) = g.index_shape();
@@ -3138,7 +3333,13 @@ pub(crate) fn run_from_with_dirty(
         ds = de;
         de = g.len();
     }
+    if cancelled() {
+        return Err(limits.stop_error());
+    }
     g.set_compaction_floor(u32::MAX);
+    if let Some(eq) = g.equiv_mut() {
+        eq.sort_all_classes();
+    }
     tracing::debug!(
         derived = g.len() - base_len,
         tier_bytes = g.heap_bytes(),
@@ -3150,6 +3351,354 @@ pub(crate) fn run_from_with_dirty(
         iterations: iteration,
         closure: closures.map(|c| c.stats()).unwrap_or_default(),
     })
+}
+
+#[derive(Default)]
+struct SameAsBatch {
+    edges: Vec<[u64; 2]>,
+    exact_selfs: Vec<u64>,
+    class_selfs: Vec<u64>,
+}
+
+fn push_charged<T>(v: &mut Vec<T>, held: &mut Held, val: T) -> Result<(), BudgetFailure> {
+    if v.len() == v.capacity() {
+        let old = v.capacity();
+        let next = (old * 2).max(16);
+        held.try_grow(next * size_of::<T>())?;
+        v.reserve_exact(next - v.len());
+        held.shrink(old * size_of::<T>());
+    }
+    v.push(val);
+    Ok(())
+}
+
+/// Detect and initialize Union-Find `owl:sameAs` canonical compression for a full run.
+/// Returns `Ok(None)` if the rule set or initial data does not admit compression.
+fn setup_same_as_compression(
+    g: &mut Graph,
+    rules: &[CRule],
+    terms: &Terms,
+    limits: &Limits,
+) -> anyhow::Result<Option<(crate::equiv::SameAsPlan, crate::equiv::SameAsSchemaGuard)>> {
+    if limits.stopped() {
+        return Err(limits.stop_error());
+    }
+    let Some((plan, guard)) =
+        crate::equiv::SameAsPlan::detect(rules, terms, limits.magic.as_deref())?
+    else {
+        return Ok(None);
+    };
+    if let Some(base) = g.base() {
+        let custom = guard.base_has_custom(base, &mut || {
+            if limits.stopped() {
+                Err(limits.stop_error())
+            } else {
+                Ok(())
+            }
+        })?;
+        if custom {
+            return Ok(None);
+        }
+    }
+    let mut equiv = crate::equiv::EquivTable::new(
+        plan.same_as,
+        plan.irreflexive,
+        plan.pinned.clone(),
+        &limits.budget,
+    )?;
+    // Absorb initial `owl:sameAs` edges and diagonal self-pairs from the base tier and
+    // any preloaded derived rows.
+    let mut abort_setup = false;
+    let mut saw_any_same_as = false;
+    if let Some(base) = g.base_arc() {
+        let mut err: Option<anyhow::Error> = None;
+        let mut ticks = 0usize;
+        base.for_each(None, Some(plan.same_as), None, |t| {
+            ticks += 1;
+            if ticks & 0x3FF == 0 && limits.stopped() {
+                err = Some(limits.stop_error());
+                return false;
+            }
+            saw_any_same_as = true;
+            if t[0] == t[2] {
+                if let Err(e) = equiv.record_base_self(t[0]) {
+                    err = Some(e.into());
+                    return false;
+                }
+                return true;
+            }
+            if crate::equiv::unsafe_merge_reason(t[0], t[2], plan.same_as, terms, plan.list_ids)
+                .is_some()
+            {
+                abort_setup = true;
+                return false;
+            }
+            match equiv.union(t[0], t[2]) {
+                Ok(crate::equiv::UnionOutcome::PinnedConflict) => {
+                    abort_setup = true;
+                    false
+                }
+                Ok(_) => true,
+                Err(e) => {
+                    err = Some(e.into());
+                    false
+                }
+            }
+        })?;
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+    if limits.stopped() {
+        return Err(limits.stop_error());
+    }
+    if abort_setup {
+        return Ok(None);
+    }
+    if g.live() > 0 {
+        let mut initial_same: Vec<[u64; 2]> = Vec::new();
+        let mut initial_held = Held::new(&limits.budget);
+        let mut ticks = 0usize;
+        for t in g.live_facts() {
+            ticks += 1;
+            if ticks & 0x3FF == 0 && limits.stopped() {
+                return Err(limits.stop_error());
+            }
+            if t[1] == plan.same_as {
+                saw_any_same_as = true;
+                if t[0] == t[2] {
+                    equiv.record_derived_self_exact(t[0])?;
+                } else {
+                    push_charged(&mut initial_same, &mut initial_held, [t[0], t[2]])?;
+                }
+            }
+        }
+        for [x, y] in initial_same {
+            ticks += 1;
+            if ticks & 0x3FF == 0 && limits.stopped() {
+                return Err(limits.stop_error());
+            }
+            if crate::equiv::unsafe_merge_reason(x, y, plan.same_as, terms, plan.list_ids).is_some()
+            {
+                return Ok(None);
+            }
+            if matches!(
+                equiv.union(x, y)?,
+                crate::equiv::UnionOutcome::PinnedConflict
+            ) {
+                return Ok(None);
+            }
+        }
+        drop(initial_held);
+    }
+    let (demoted, demoted_held) = equiv.try_non_rep_members(&limits.budget)?;
+    g.set_equiv(Some(equiv));
+    if !demoted.is_empty() {
+        let (rewritten, held) =
+            g.recanonicalize_demoted(&demoted, plan.list_ids, &|| limits.stopped())?;
+        if !rewritten.is_empty() {
+            g.merge(vec![rewritten], held)?;
+        }
+    }
+    drop(demoted);
+    drop(demoted_held);
+    if saw_any_same_as
+        && let Some(rdf1_t) = plan.rdf1_triple
+        && !g.contains(&rdf1_t)
+    {
+        let h = Held::try_new(&limits.budget, size_of::<Triple>())?;
+        g.merge(vec![vec![rdf1_t]], h)?;
+    }
+    if limits.stopped() {
+        return Err(limits.stop_error());
+    }
+    Ok(Some((plan, guard)))
+}
+
+/// Separate newly derived `owl:sameAs` merge edges and diagonal self-pairs from regular
+/// canonical triples in `results`, charging the extracted buffers to the run budget, and
+/// verify that no derived triple attaches a custom schema axiom to `owl:sameAs`.
+fn extract_same_as_events(
+    results: &mut [(usize, Vec<Triple>)],
+    plan: &crate::equiv::SameAsPlan,
+    guard: &crate::equiv::SameAsSchemaGuard,
+    limits: &Limits,
+) -> anyhow::Result<(SameAsBatch, Held)> {
+    let mut batch = SameAsBatch::default();
+    let mut held = Held::new(&limits.budget);
+    let same_as = plan.same_as;
+    let mut ticks = 0usize;
+    for (ri, out) in results.iter_mut() {
+        let self_mode = plan.self_mode(*ri);
+        let mut write = 0;
+        for read in 0..out.len() {
+            ticks += 1;
+            if ticks & 0x3FF == 0 && limits.stopped() {
+                return Err(limits.stop_error());
+            }
+            let t = out[read];
+            if t[1] == same_as {
+                if t[0] != t[2] {
+                    push_charged(&mut batch.edges, &mut held, [t[0], t[2]])?;
+                } else {
+                    match self_mode {
+                        crate::equiv::SameAsSelfMode::None => {}
+                        crate::equiv::SameAsSelfMode::Exact => {
+                            push_charged(&mut batch.exact_selfs, &mut held, t[0])?;
+                        }
+                        crate::equiv::SameAsSelfMode::Class => {
+                            push_charged(&mut batch.class_selfs, &mut held, t[0])?;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (t[0] == same_as || t[2] == same_as) && guard.is_custom(&t) {
+                return Err(crate::equiv::RestartSameAs::new(
+                    "derived custom schema axiom on owl:sameAs",
+                )
+                .into());
+            }
+            out[write] = t;
+            write += 1;
+        }
+        out.truncate(write);
+    }
+    Ok((batch, held))
+}
+
+/// Absorb `batch` into `g`'s Union-Find table, re-canonicalize any newly demoted
+/// representatives, evaluate intercepted unary equivalence rules (`eq-class`/`eq-prop`),
+/// and queue `plural_sensitive` / `dtype_sensitive` rules for refresh.
+#[allow(clippy::too_many_arguments)]
+fn apply_same_as_edges(
+    g: &mut Graph,
+    plan: &crate::equiv::SameAsPlan,
+    batch: &SameAsBatch,
+    terms: &Terms,
+    limits: &Limits,
+    iteration: usize,
+    before: u32,
+    refresh: &mut Vec<usize>,
+) -> anyhow::Result<()> {
+    if limits.stopped() {
+        return Err(limits.stop_error());
+    }
+    let mut newly_demoted: Vec<u64> = Vec::new();
+    let mut newly_plural: Vec<u64> = Vec::new();
+    let mut scratch_held = Held::new(&limits.budget);
+    let mut ticks = 0usize;
+    let saw_any_same_as =
+        !batch.edges.is_empty() || !batch.exact_selfs.is_empty() || !batch.class_selfs.is_empty();
+    if saw_any_same_as {
+        let eq = g.equiv_mut().expect("same_as compression active");
+        for &[x, y] in &batch.edges {
+            ticks += 1;
+            if ticks & 0x3FF == 0 && limits.stopped() {
+                return Err(limits.stop_error());
+            }
+            if x == y {
+                continue;
+            }
+            if let Some(reason) =
+                crate::equiv::unsafe_merge_reason(x, y, plan.same_as, terms, plan.list_ids)
+            {
+                return Err(crate::equiv::RestartSameAs::new(reason).into());
+            }
+            match eq.union(x, y)? {
+                crate::equiv::UnionOutcome::Unchanged => {}
+                crate::equiv::UnionOutcome::PinnedConflict => {
+                    return Err(crate::equiv::RestartSameAs::new(
+                        "two distinct rule constants merged by owl:sameAs",
+                    )
+                    .into());
+                }
+                crate::equiv::UnionOutcome::Merged {
+                    demoted,
+                    kept,
+                    kept_was_singleton,
+                } => {
+                    push_charged(&mut newly_demoted, &mut scratch_held, demoted)?;
+                    if kept_was_singleton {
+                        push_charged(&mut newly_plural, &mut scratch_held, kept)?;
+                    }
+                }
+            }
+        }
+        for &x in &batch.exact_selfs {
+            ticks += 1;
+            if ticks & 0x3FF == 0 && limits.stopped() {
+                return Err(limits.stop_error());
+            }
+            eq.record_derived_self_exact(x)?;
+        }
+        for &x in &batch.class_selfs {
+            ticks += 1;
+            if ticks & 0x3FF == 0 && limits.stopped() {
+                return Err(limits.stop_error());
+            }
+            eq.record_derived_self_class(x)?;
+        }
+    }
+    if !newly_demoted.is_empty() {
+        let (rewritten, held) =
+            g.recanonicalize_demoted(&newly_demoted, plan.list_ids, &|| limits.stopped())?;
+        if !rewritten.is_empty() {
+            g.merge(vec![rewritten], held)?;
+        }
+    }
+    if saw_any_same_as
+        && let Some(rdf1_t) = plan.rdf1_triple
+        && !g.contains(&rdf1_t)
+    {
+        let h = Held::try_new(&limits.budget, size_of::<Triple>())?;
+        g.merge(vec![vec![rdf1_t]], h)?;
+    }
+    // Evaluate unary equivalence rules (eq-class, eq-prop) directly over plural class roots.
+    if !plan.unary_eq.is_empty() && g.equiv().is_some_and(|e| e.class_count() > 0) {
+        let now = g.len();
+        let mut memo = Memo::default();
+        let mut derived: Vec<Triple> = Vec::new();
+        let mut derived_held = Held::new(&limits.budget);
+        let (roots, _roots_held) = g
+            .equiv()
+            .expect("active")
+            .try_sorted_roots(&limits.budget)?;
+        for u in &plan.unary_eq {
+            let need =
+                iteration == 0 || !newly_plural.is_empty() || g.count_p(u.guard_p, before, now) > 0;
+            if !need {
+                continue;
+            }
+            for &r in &roots {
+                ticks += 1;
+                if ticks & 0x3FF == 0 && limits.stopped() {
+                    return Err(limits.stop_error());
+                }
+                if g.holds_before(&mut memo, &[r, u.guard_p, u.guard_o], now)
+                    && !g.holds_before(&mut memo, &[r, u.head_p, r], now)
+                {
+                    push_charged(&mut derived, &mut derived_held, [r, u.head_p, r])?;
+                }
+            }
+        }
+        if !derived.is_empty() {
+            g.merge(vec![derived], derived_held)?;
+        }
+    }
+    if !newly_plural.is_empty() {
+        refresh.extend(plan.plural_sensitive.iter().copied());
+    }
+    if !newly_demoted.is_empty() && !plan.dtype_sensitive.is_empty() {
+        refresh.extend(plan.dtype_sensitive.iter().copied());
+    }
+    drop(newly_demoted);
+    drop(newly_plural);
+    drop(scratch_held);
+    if limits.stopped() {
+        return Err(limits.stop_error());
+    }
+    Ok(())
 }
 // ============================================================== incremental ====
 
@@ -3521,6 +4070,82 @@ mod index_tests {
         let index = RuleIndex::new_with(&rules, &small, None).unwrap();
         let _rest = Held::try_new(&small, small.available()).unwrap();
         assert!(index.candidates(&g, 0, &small).is_err());
+    }
+
+    #[test]
+    fn extract_same_as_events_charges_edge_buffer_before_growth() {
+        let store = sparkles_core::store::Store::in_memory(Default::default());
+        let snap = store.snapshot();
+        let terms = Terms::new(snap);
+        let same_as = terms
+            .id_for(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                crate::equiv::OWL_SAME_AS,
+            )))
+            .unwrap();
+        let guard = crate::equiv::SameAsSchemaGuard::new(same_as, &terms).unwrap();
+        let plan = crate::equiv::SameAsPlan {
+            same_as,
+            irreflexive: true,
+            replaced: FxHashSet::default(),
+            unary_eq: Vec::new(),
+            plural_sensitive: Vec::new(),
+            dtype_sensitive: Vec::new(),
+            self_mode: vec![crate::equiv::SameAsSelfMode::None],
+            rdf1_triple: None,
+            pinned: FxHashSet::default(),
+            list_ids: None,
+        };
+        let make_edges = || -> Vec<(usize, Vec<Triple>)> {
+            vec![(
+                0,
+                (0..50_000u64)
+                    .map(|i| [10_000 + i, same_as, 100_000 + i])
+                    .collect(),
+            )]
+        };
+
+        // 50,000 extracted `[u64; 2]` edges need at least 800 KiB (>= 1 MiB capacity).
+        // A 256 KiB budget must deterministically refuse inside `extract_same_as_events`.
+        let tight = Budget::new(Some(256 * 1024));
+        let tight_limits = Limits {
+            max_iterations: 1,
+            max_inferred: usize::MAX,
+            cancel: None,
+            deadline: None,
+            progress: None,
+            budget: tight,
+            closures: true,
+            magic: None,
+            sampled_planning: false,
+        };
+        let mut results = make_edges();
+        let err = extract_same_as_events(&mut results, &plan, &guard, &tight_limits)
+            .err()
+            .expect("256 KiB budget must refuse 50,000 extracted equality edges");
+        assert!(
+            BudgetFailure::from_anyhow(&err).is_some(),
+            "expected BudgetFailure, got {err:#}"
+        );
+
+        // Under an ample budget, extraction succeeds, charges >= capacity, and releases on drop.
+        let ample = Budget::new(Some(8 * 1024 * 1024));
+        let ample_limits = Limits {
+            budget: ample.clone(),
+            ..tight_limits
+        };
+        let mut results_ok = make_edges();
+        let (batch, held) =
+            extract_same_as_events(&mut results_ok, &plan, &guard, &ample_limits).unwrap();
+        assert_eq!(batch.edges.len(), 50_000);
+        assert!(results_ok[0].1.is_empty());
+        assert!(
+            held.bytes() >= batch.edges.capacity() * size_of::<[u64; 2]>(),
+            "held={} < edge_cap_bytes={}",
+            held.bytes(),
+            batch.edges.capacity() * size_of::<[u64; 2]>()
+        );
+        drop((batch, held));
+        assert_eq!(ample.used(), 0);
     }
 }
 

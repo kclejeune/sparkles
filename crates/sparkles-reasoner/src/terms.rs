@@ -495,6 +495,28 @@ impl Terms {
 
     /// Id of a term: inline, existing in the store, or a (new) local id, charged to the
     /// budget even past its limit (for the run to find at its next check).
+    /// Look up the existing id of `t` in the snapshot or local table without interning
+    /// a new local term.
+    pub(crate) fn lookup_id(&self, t: &Term) -> Option<u64> {
+        if let Some(id) = id::inline_id(t) {
+            return Some(id.0);
+        }
+        if let Term::BlankNode(b) = t {
+            if let Some(id) = sparkles_core::store::parse_bnode_label(b.as_str()) {
+                return Some(id.0);
+            }
+            let mut key = Vec::with_capacity(3 + b.as_str().len());
+            key.extend_from_slice(b"\0bn");
+            key.extend_from_slice(b.as_str().as_bytes());
+            return self.locals.read().unwrap().map.get(&key).copied();
+        }
+        if let Some(id) = self.snap.lookup_term(t) {
+            return Some(id.0);
+        }
+        let key = sparkles_core::id::term_key(t);
+        self.locals.read().unwrap().map.get(&key).copied()
+    }
+
     pub fn id_for(&self, t: &Term) -> Result<u64, BudgetFailure> {
         self.id_charged(t, false)
     }

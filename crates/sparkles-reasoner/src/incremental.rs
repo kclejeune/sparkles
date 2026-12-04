@@ -1712,6 +1712,7 @@ impl<'a> Program for TierProgram<'a> {
                     base_len: Some(inferred_origin),
                     iterations: 0,
                     lists: None,
+                    same_as_compression: None,
                 },
                 dirty_preds.take(),
             );
@@ -4266,6 +4267,7 @@ fn revive_overdeleted(
                 base_len: Some(inferred_origin),
                 iterations: *iterations,
                 lists: None,
+                same_as_compression: None,
             },
         ) {
             Ok(o) => o,
