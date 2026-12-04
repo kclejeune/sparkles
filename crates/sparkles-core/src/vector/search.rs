@@ -541,26 +541,42 @@ fn search_with_admit_and_budget(
     info.pending = pending;
     if seg.is_none() && pending == 0 && covered == 0 {
         if configured.is_none() && !ins_dims.contains(&dim) {
-            let dims_cap = ins_dims.len().saturating_add(match &base {
-                Base::Implicit(p) => p.by_dim.len(),
-                Base::Index(_) => 0,
-            });
-            admit(
-                del_bytes
-                    .saturating_add(dimension_bytes(&ins_dims))
-                    .saturating_add((dims_cap as u64).saturating_mul(size_of::<usize>() as u64)),
-            )?;
-            let mut dims: Vec<usize> = Vec::with_capacity(dims_cap);
+            let base_bytes = del_bytes.saturating_add(dimension_bytes(&ins_dims));
+            let mut dims: Vec<usize> = Vec::new();
+            let mut push_dim = |dims: &mut Vec<usize>, d: usize| -> Result<()> {
+                if dims.len() == dims.capacity() {
+                    let old = dims.capacity();
+                    let next = vec_grown(old, dims.len(), 1, size_of::<usize>());
+                    let charge = base_bytes.saturating_add(
+                        (old.saturating_add(next) as u64).saturating_mul(size_of::<usize>() as u64),
+                    );
+                    admit(charge)?;
+                    dims.reserve_exact(next - dims.len());
+                }
+                dims.push(d);
+                Ok(())
+            };
             if let Base::Implicit(p) = &base {
                 for (&d, seg_d) in &p.by_dim {
+                    if dim_examined & 4095 == 4095 {
+                        check()?;
+                    }
+                    dim_examined += 1;
                     if d != dim && segment_has_accepted(&ctx, seg_d, &mut dim_examined, check)? {
-                        dims.push(d);
+                        push_dim(&mut dims, d)?;
                     }
                 }
             }
-            dims.extend(ins_dims.iter().copied());
+            for &d in &ins_dims {
+                if dim_examined & 4095 == 4095 {
+                    check()?;
+                }
+                dim_examined += 1;
+                if d != dim && !dims.contains(&d) {
+                    push_dim(&mut dims, d)?;
+                }
+            }
             dims.sort_unstable();
-            dims.dedup();
             if !dims.is_empty() {
                 return Err(Error::invalid(format!(
                     "dimension mismatch: the predicate has vectors of dimension {}; query has {dim}",
@@ -879,8 +895,8 @@ fn dimension_bytes(dims: &FxHashSet<usize>) -> u64 {
 }
 
 /// Whether `seg` has at least one row accepted by `ctx` (in graph scope and not in
-/// `ctx.deleted`), polling `check` periodically so large all-hidden segments stay
-/// cancellable.
+/// `ctx.deleted`), polling `check` periodically across both the graph directory and row
+/// scan so large all-hidden segments stay cancellable.
 fn segment_has_accepted(
     ctx: &Ctx<'_>,
     seg: &Segment,
@@ -890,7 +906,18 @@ fn segment_has_accepted(
     if seg.rows() == 0 {
         return Ok(false);
     }
-    if !seg.graphs.iter().any(|&g| (ctx.q.graph)(g)) {
+    let mut any_graph = false;
+    for &g in &seg.graphs {
+        if *examined & 4095 == 4095 {
+            check()?;
+        }
+        *examined += 1;
+        if (ctx.q.graph)(g) {
+            any_graph = true;
+            break;
+        }
+    }
+    if !any_graph {
         return Ok(false);
     }
     if ctx.deleted.is_empty() {
@@ -5870,6 +5897,195 @@ mod tests {
                 Some(access_for("alice", allow_only))
             ),
             Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn implicit_dimension_mismatch_tight_admission_ignores_hidden_dimensions() {
+        use crate::access::{Caller, GraphAccess, Graphs, Limits, Protection, Rule, TripleRules};
+
+        let hidden_dims = 64usize;
+        let access_for = |user: &str| -> Arc<GraphAccess> {
+            let p = Protection {
+                name: "private-owned".into(),
+                predicates: None,
+                classes: Some(vec!["urn:Private".into()]),
+                subclasses: false,
+                graphs: None,
+                pattern: Some("?s <urn:owner> ?user".into()),
+                prefixes: Default::default(),
+                hide_inferences: false,
+            };
+            let rules = TripleRules {
+                rules: vec![Rule {
+                    protection: Arc::new(p),
+                    read: Graphs::none(),
+                    write: Graphs::none(),
+                }],
+                caller: Caller {
+                    user: Some(user.to_string()),
+                    roles: Vec::new(),
+                    groups: Vec::new(),
+                },
+                limits: Limits::default(),
+            };
+            Arc::new(GraphAccess::with_triples(Graphs::All, Graphs::All, rules))
+        };
+
+        let make_vec_lit = |d: usize| -> String {
+            let mut v = vec![0.0f32; d];
+            v[0] = 1.0;
+            crate::vector::canonical(&v)
+        };
+
+        // 1) Oracle with 1 visible 2D vector and 0 hidden dimensions: measure exact dims
+        //    scratch admission on a 4D query mismatch.
+        let oracle = Store::in_memory(StoreOptions::default());
+        oracle
+            .load(&[Source::from_bytes(
+                b"<urn:s:vis2> <urn:emb> \"[1,0]\"^^<urn:x-sparkles:vector> .\n".to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        oracle.compact().unwrap();
+        let oracle_snap = oracle.snapshot();
+        let oracle_pred = oracle_snap.lookup_iri("urn:emb").unwrap().0;
+        let all_graphs = |_: u64| true;
+        let q4 = [1.0f32, 0.0, 0.0, 0.0];
+        let mut oracle_peak = 0u64;
+        let oracle_err = search_with_admit(
+            &oracle_snap,
+            &Search {
+                pred: oracle_pred,
+                query: &q4,
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+            &mut |b| {
+                oracle_peak = oracle_peak.max(b);
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            oracle_err.contains("dimension 2; query has 4"),
+            "{oracle_err}"
+        );
+        assert!(oracle_peak > 0);
+
+        // 2) Masked store with 64 distinct hidden base dimensions and 0 visible dimensions:
+        //    must reserve 0 extra bytes for `dims` scratch beyond `deleted` and return Ok([]).
+        let hidden_only = Store::in_memory(StoreOptions::default());
+        let mut hidden_nt = String::new();
+        for i in 0..hidden_dims {
+            let d = 5 + i;
+            hidden_nt.push_str(&format!(
+                "<urn:s:hid:{d}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Private> .\n\
+                 <urn:s:hid:{d}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n\
+                 <urn:s:hid:{d}> <urn:owner> \"bob\" .\n",
+                make_vec_lit(d)
+            ));
+        }
+        hidden_only
+            .load(&[Source::from_bytes(
+                hidden_nt.as_bytes().to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        hidden_only.compact().unwrap();
+        let hidden_masked = access_for("alice").masked(&hidden_only.snapshot()).unwrap();
+        let hidden_pred = hidden_masked.lookup_iri("urn:emb").unwrap().0;
+        let mut del_only_peak = 0u64;
+        let (empty_hits, _) = search_with_admit(
+            &hidden_masked,
+            &Search {
+                pred: hidden_pred,
+                query: &q4,
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+            &mut |b| {
+                del_only_peak = del_only_peak.max(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(empty_hits.is_empty());
+
+        // 3) Masked store with 1 visible 2D vector + 64 distinct hidden base dimensions:
+        //    a tight budget equal to `del_only_peak + oracle_peak` (strictly below what
+        //    pre-admitting `p.by_dim.len()` = 65 dimensions would require) must still return
+        //    the exact oracle mismatch error instead of `BudgetExceeded`.
+        let mixed = Store::in_memory(StoreOptions::default());
+        let mut mixed_nt =
+            "<urn:s:vis2> <urn:emb> \"[1,0]\"^^<urn:x-sparkles:vector> .\n".to_string();
+        mixed_nt.push_str(&hidden_nt);
+        mixed
+            .load(&[Source::from_bytes(
+                mixed_nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        mixed.compact().unwrap();
+        let mixed_masked = access_for("alice").masked(&mixed.snapshot()).unwrap();
+        let mixed_pred = mixed_masked.lookup_iri("urn:emb").unwrap().0;
+
+        let tight_limit = del_only_peak.saturating_add(oracle_peak);
+        let raw_by_dim_charge =
+            del_only_peak.saturating_add(((hidden_dims + 1) as u64) * (size_of::<usize>() as u64));
+        assert!(
+            tight_limit < raw_by_dim_charge,
+            "tight_limit ({tight_limit}) must be strictly below unfiltered by_dim charge ({raw_by_dim_charge})"
+        );
+
+        let mut mixed_peak = 0u64;
+        let mixed_err = search_with_admit(
+            &mixed_masked,
+            &Search {
+                pred: mixed_pred,
+                query: &q4,
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+            &mut |b| {
+                mixed_peak = mixed_peak.max(b);
+                if b > tight_limit {
+                    return Err(Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Memory,
+                        limit: tight_limit,
+                        requested: b,
+                    }));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(mixed_err.to_string(), oracle_err);
+        assert_eq!(
+            mixed_peak, tight_limit,
+            "hidden dimensions must not add any bytes to mismatch dimension scratch"
         );
     }
 }
