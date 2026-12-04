@@ -794,10 +794,6 @@ const BOUNDED_REJECTION_TRIALS: usize = 64;
 struct EdgeAlias<'a> {
     prob: Buffer<'a, f64>,
     alias: Buffer<'a, u32>,
-    /// Upper bound on `(row_total / min_pos_w)` across rows with `2 <= deg <= BOUNDED_REJECTION_TRIALS`
-    /// and at least two positive weights, used to detect when edge-weight amplification can lift a
-    /// zero-threshold (`< 2^-64`) bias class to an above-floor (`>= 2^-64`) transition probability.
-    max_small_row_amp: f64,
 }
 
 impl<'a> EdgeAlias<'a> {
@@ -818,7 +814,6 @@ impl<'a> EdgeAlias<'a> {
             Buffer::new("edge-alias-prob", m, ctl)?.filled(0.0f64, work, "edge-alias")?;
         let mut alias = Buffer::new("edge-alias-idx", m, ctl)?.filled(0u32, work, "edge-alias")?;
         let mut worklist = Buffer::new("edge-alias-worklist", max_degree, ctl)?;
-        let mut max_small_row_amp = 0.0f64;
         for u in 0..n as u32 {
             work.tick("edge-alias")?;
             let range = g.out.range(u);
@@ -831,8 +826,6 @@ impl<'a> EdgeAlias<'a> {
             }
             worklist.clear();
             let mut total = 0.0f64;
-            let mut min_pos_w = f64::INFINITY;
-            let mut pos_count = 0usize;
             for (dst, &wi) in prob[range.clone()].iter_mut().zip(&weights[range.clone()]) {
                 work.tick("edge-alias")?;
                 if !wi.is_finite() || wi < 0.0 {
@@ -842,12 +835,6 @@ impl<'a> EdgeAlias<'a> {
                     ));
                 }
                 let w = wi as f64;
-                if w > 0.0 {
-                    if w < min_pos_w {
-                        min_pos_w = w;
-                    }
-                    pos_count += 1;
-                }
                 total += w;
                 *dst = w;
                 worklist.push(0)?;
@@ -856,12 +843,6 @@ impl<'a> EdgeAlias<'a> {
                 prob[range.start] = 0.0;
                 alias[range.start] = u32::MAX;
                 continue;
-            }
-            if k <= BOUNDED_REJECTION_TRIALS && pos_count >= 2 {
-                let amp = total / min_pos_w;
-                if amp > max_small_row_amp {
-                    max_small_row_amp = amp;
-                }
             }
             build_vose_slice(
                 &mut prob[range.clone()],
@@ -873,11 +854,7 @@ impl<'a> EdgeAlias<'a> {
             )?;
         }
         drop(worklist);
-        Ok(Self {
-            prob,
-            alias,
-            max_small_row_amp,
-        })
+        Ok(Self { prob, alias })
     }
 
     #[inline]
@@ -913,9 +890,8 @@ struct Bias {
     thresh_out: u128,
     min_non_return_thresh: u128,
     max_non_return_thresh: u128,
-    /// Largest normalized bias factor whose 64-bit threshold quantized to `0` (`0.0` when
-    /// every class threshold is non-zero).
-    max_zero_thresh_norm: f64,
+    /// True when any bias class normalized below the 64-bit proposal coin floor (`thresh == 0`).
+    has_zero_thresh: bool,
     unbiased: bool,
     q_is_one: bool,
 }
@@ -929,16 +905,7 @@ impl Bias {
         let thresh_return = prob_threshold_u128(norm_return);
         let thresh_common = prob_threshold_u128(norm_common);
         let thresh_out = prob_threshold_u128(norm_out);
-        let mut max_zero_thresh_norm = 0.0f64;
-        for (norm, thresh) in [
-            (norm_return, thresh_return),
-            (norm_common, thresh_common),
-            (norm_out, thresh_out),
-        ] {
-            if thresh == 0 && norm > max_zero_thresh_norm {
-                max_zero_thresh_norm = norm;
-            }
-        }
+        let has_zero_thresh = thresh_return == 0 || thresh_common == 0 || thresh_out == 0;
         Self {
             return_factor: p.return_factor,
             in_out_factor: p.in_out_factor,
@@ -947,7 +914,7 @@ impl Bias {
             thresh_out,
             min_non_return_thresh: thresh_common.min(thresh_out),
             max_non_return_thresh: thresh_common.max(thresh_out),
-            max_zero_thresh_norm,
+            has_zero_thresh,
             unbiased: p.return_factor == 1.0 && p.in_out_factor == 1.0,
             q_is_one: p.in_out_factor == 1.0,
         }
@@ -962,10 +929,11 @@ impl Bias {
 /// threshold `0` (cannot spuriously accept on a zero draw), bounded proposals accept
 /// immediately whenever the dominant class is present, and fall back after `deg(cur).min(64)`
 /// rejections to a single-pass class-stratified reservoir scan normalized strictly over
-/// active classes in log-space. For bounded-degree rows (`deg(cur) <= 64`) where edge weights
-/// or multiplicity can amplify a zero-threshold bias class above `2^-64`, `step` enters the
-/// exact class-stratified scan directly so rejection trials cannot consume the rare fallback
-/// path while large hubs (`deg(cur) > 64`) keep O(1) bounded rejection.
+/// active classes in log-space. For bounded-degree rows (`deg(cur) <= 64`) whenever any
+/// bias class has proposal threshold `0`, `step` enters the exact class-stratified scan
+/// directly so rejection trials cannot consume the rare fallback path even when a globally
+/// dominant class is absent or weights amplify an active class above `2^-64`, while large
+/// hubs (`deg(cur) > 64`) keep O(1) bounded rejection.
 fn step(
     g: super::graph::GraphView<'_>,
     bias: &Bias,
@@ -1015,15 +983,8 @@ fn step(
         };
         return Ok(Some(row[j]));
     }
-    const TWO_POW_NEG_64: f64 = 1.0 / 18_446_744_073_709_551_616.0;
-    if k <= BOUNDED_REJECTION_TRIALS && bias.max_zero_thresh_norm > 0.0 {
-        let amp = match edge_alias {
-            Some(ea) => ea.max_small_row_amp,
-            None => (k - 1) as f64,
-        };
-        if bias.max_zero_thresh_norm * amp >= TWO_POW_NEG_64 {
-            return step_fallback(g, bias, t, cur, row, rng, work);
-        }
+    if k <= BOUNDED_REJECTION_TRIALS && bias.has_zero_thresh {
+        return step_fallback(g, bias, t, cur, row, rng, work);
     }
     let max_trials = k.min(BOUNDED_REJECTION_TRIALS);
     match edge_alias {
@@ -3263,18 +3224,26 @@ mod tests {
         );
 
         // Positive bias factors below the 64-bit proposal coin precision (`< 2^-64`) must
-        // never spuriously accept on a zero-residue draw: force draw #1 to produce residue 0
-        // in both column 0 (`raw = 0`) and column 1 (`raw = 1 << 63`) on
-        // `0 -> 1, 0 -> 2, 1 -> 2, 1 -> 3` with `p = f64::from_bits(1), q = 0.75` (absent
-        // return class), and verify both bounded trials reject and `step()` enters the 2-edge
-        // class-stratified fallback (4 ticks unweighted, 6 ticks weighted including `max_w`).
-        let g_absent_ret = digraph(4, &[(0, 1), (0, 2), (1, 2), (1, 3)]);
-        let g_absent_ret_w = Graph::build(
+        // never spuriously accept on a zero-residue draw during bounded rejection (`k > 64`):
+        // construct a degree-65 absent-return row (`0 -> 1, 0 -> 2` plus `1 -> 2..=66`) with
+        // `p = f64::from_bits(1), q = 0.75`, force draw #1 to have column-aligned residue 0
+        // in both column 0 and column 1, and verify all 64 bounded proposals reject before
+        // entering the 65-edge fallback (129 ticks unweighted, 194 ticks weighted).
+        let k_rej = BOUNDED_REJECTION_TRIALS + 1;
+        let mut rej_src = vec![0u64, 0];
+        let mut rej_dst = vec![1u64, 2];
+        let mut rej_w = vec![1.0f32, 1.0];
+        for v in 2..(2 + k_rej as u64) {
+            rej_src.push(1);
+            rej_dst.push(v);
+            rej_w.push(if v == 2 { 1.0 } else { 2.0 });
+        }
+        let g_absent_ret = Graph::build(
             super::super::RawEdges {
-                nodes: vec![0, 1, 2, 3],
-                src: vec![0, 0, 1, 1],
-                dst: vec![1, 2, 2, 3],
-                w: Some(vec![1.0, 1.0, 1.0, 2.0]),
+                nodes: (0..(2 + k_rej as u64)).collect(),
+                src: rej_src.clone(),
+                dst: rej_dst.clone(),
+                w: None,
                 symmetric: false,
             },
             super::super::Aggregate::None,
@@ -3282,7 +3251,20 @@ mod tests {
             &ctl,
         )
         .unwrap();
-        let ea_absent = EdgeAlias::build(g_absent_ret_w.as_view(), 2, &ctl, &mut work).unwrap();
+        let g_absent_ret_w = Graph::build(
+            super::super::RawEdges {
+                nodes: (0..(2 + k_rej as u64)).collect(),
+                src: rej_src,
+                dst: rej_dst,
+                w: Some(rej_w),
+                symmetric: false,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &ctl,
+        )
+        .unwrap();
+        let ea_absent = EdgeAlias::build(g_absent_ret_w.as_view(), k_rej, &ctl, &mut work).unwrap();
         let bias_sub = Bias::new(&Params {
             return_factor: f64::from_bits(1),
             in_out_factor: 0.75,
@@ -3290,7 +3272,11 @@ mod tests {
         });
         assert_eq!(bias_sub.thresh_common, 0);
         assert_eq!(bias_sub.thresh_out, 0);
-        for raw_zero_res in [0u64, 1u64 << 63] {
+        assert!(!residue_accepts(0, k_rej, 0));
+        assert!(!subinterval_accepts(0, 1u128 << 64, 0));
+
+        let raw_col1_zero_res = ((1u128 << 64).div_ceil(k_rej as u128)) as u64;
+        for raw_zero_res in [0u64, raw_col1_zero_res] {
             let seed_zero_res = invert_splitmix_mixer(raw_zero_res).wrapping_sub(GAMMA) ^ GAMMA;
             let mut check_rng = Rng::new(seed_zero_res);
             assert_eq!(check_rng.next_u64(), raw_zero_res);
@@ -3308,11 +3294,11 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            assert!(picked == 2 || picked == 3);
+            assert!((2..(2 + k_rej as u32)).contains(&picked));
             assert_eq!(
                 ticks.get(),
-                4,
-                "unweighted raw={raw_zero_res:#x}: expected 2 rejected proposals + 2 fallback ticks (got {})",
+                BOUNDED_REJECTION_TRIALS + k_rej,
+                "unweighted raw={raw_zero_res:#x}: expected 64 rejected proposals + 65 fallback ticks (got {})",
                 ticks.get()
             );
 
@@ -3329,11 +3315,11 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            assert!(wpicked == 2 || wpicked == 3);
+            assert!((2..(2 + k_rej as u32)).contains(&wpicked));
             assert_eq!(
                 ticks.get(),
-                6,
-                "weighted raw={raw_zero_res:#x}: expected 2 rejected proposals + 2 max_w + 2 fallback ticks (got {})",
+                BOUNDED_REJECTION_TRIALS + 2 * k_rej,
+                "weighted raw={raw_zero_res:#x}: expected 64 rejected proposals + 65 max_w + 65 fallback ticks (got {})",
                 ticks.get()
             );
         }
@@ -3550,7 +3536,51 @@ mod tests {
             "unweighted multi-edge amplification at q = 3 * 2^-66 failed to reach common class: got {picked_unw}"
         );
 
-        // 7. Large star hub (`k > 64`) with `p = 1, q = 3 * 2^-66` still stays on the O(1)
+        // 7. Exact round-6 reviewer fixture: absent globally dominant return class with
+        //    weighted `0 -> 1 (1), 0 -> 3 (1), 1 -> 2 (1), 1 -> 3 (1.5)`, `q = 3 * 2^-66`,
+        //    `p = 33 * q / 64`. Common node 3 has `thresh_common == 0` under global `p`
+        //    normalization yet exact active probability `1.5q / (1 + 1.5q) > 2^-64`.
+        let p_r6 = (33.0 * q_r5) / 64.0;
+        let bias_r6 = Bias::new(&Params {
+            return_factor: p_r6,
+            in_out_factor: q_r5,
+            ..Params::default()
+        });
+        assert_eq!(bias_r6.thresh_return, 1u128 << 64);
+        assert_eq!(bias_r6.thresh_common, 0);
+        assert!(bias_r6.has_zero_thresh);
+
+        let g_r6 = Graph::build(
+            super::super::RawEdges {
+                nodes: vec![0, 1, 2, 3],
+                src: vec![0, 0, 1, 1],
+                dst: vec![1, 3, 2, 3],
+                w: Some(vec![1.0f32, 1.0, 1.0, 1.5]),
+                symmetric: false,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &ctl,
+        )
+        .unwrap();
+        let ea_r6 = EdgeAlias::build(g_r6.as_view(), 2, &ctl, &mut work).unwrap();
+        let mut r6_rng = Rng::new(seed_for_first_u64(0));
+        assert_eq!(
+            step(
+                g_r6.as_view(),
+                &bias_r6,
+                Some(&ea_r6),
+                Some(0),
+                1,
+                &mut r6_rng,
+                &mut work
+            )
+            .unwrap(),
+            Some(3),
+            "round-6 absent-return weighted fixture failed to reach common node 3 through step()"
+        );
+
+        // 8. Large star hub (`k > 64`) with `p = 1, q = 3 * 2^-66` still stays on the O(1)
         //    bounded rejection path (1 neighbor tick instead of scanning 10,000 leaves).
         let star_leaves = 10_000usize;
         let star_q = Graph::build(
