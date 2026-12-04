@@ -1,5 +1,4 @@
 use super::McpConfig;
-use super::branches::WRITE_TOOLS;
 use super::schemas::{self, ToolDef};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -275,12 +274,30 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Tools whose default read-only definition differs from the read-write/service variant.
-const READ_ONLY_OVERRIDES: &[(&str, &str)] = &[
-    (
-        "sparql_query",
-        "2a8d871f4dec390dc93d9d2ea8fdb3ae76402c60b78e410e2d789141916cdc72",
-    ),
+/// Pinned set of write tools excluded when `allow_update` is false.
+const EXPECTED_WRITE_TOOLS: &[&str] = &[
+    "sparql_update",
+    "propose_claims",
+    "review_claims",
+    "withdraw_claims",
+    "assert_facts",
+    "register_source",
+    "create_branch",
+    "handoff_branch",
+    "merge_branch",
+    "delete_branch",
+    "catalog_load",
+    "catalog_reload",
+    "catalog_install_bundle",
+    "catalog_mint_iri",
+];
+
+/// `sparql_query` canonical digest when `allow_service` is false (`open_world: false`).
+const SPARQL_QUERY_NO_SERVICE_SHA256: &str =
+    "2a8d871f4dec390dc93d9d2ea8fdb3ae76402c60b78e410e2d789141916cdc72";
+
+/// Tools whose schema switches to a read-only variant when `allow_update` is false.
+const NO_UPDATE_OVERRIDES: &[(&str, &str)] = &[
     (
         "ontology_axioms",
         "91035318d4598ff8a314a7be8d5051ca8a640fe3aa054822c985d47147b27e2d",
@@ -314,15 +331,17 @@ fn feature_enabled(name: &str) -> bool {
         .is_none_or(|(_, on)| *on)
 }
 
-fn expected_tools(read_only_cfg: bool) -> Vec<(&'static str, &'static str)> {
+fn expected_tools(allow_update: bool, allow_service: bool) -> Vec<(&'static str, &'static str)> {
     READ_WRITE_TOOL_DIGESTS
         .iter()
         .copied()
         .filter(|(name, _)| feature_enabled(name))
-        .filter(|(name, _)| !read_only_cfg || !WRITE_TOOLS.contains(name))
+        .filter(|(name, _)| allow_update || !EXPECTED_WRITE_TOOLS.contains(name))
         .map(|(name, digest)| {
-            let digest = if read_only_cfg
-                && let Some((_, d)) = READ_ONLY_OVERRIDES.iter().find(|(n, _)| *n == name)
+            let digest = if !allow_service && name == "sparql_query" {
+                SPARQL_QUERY_NO_SERVICE_SHA256
+            } else if !allow_update
+                && let Some((_, d)) = NO_UPDATE_OVERRIDES.iter().find(|(n, _)| *n == name)
             {
                 *d
             } else {
@@ -355,24 +374,23 @@ fn all_tool_schemas_match_canonical_baseline() {
         feature = "ontology"
     ))]
     {
-        assert_eq!(expected_tools(true).len(), 47);
-        assert_eq!(expected_tools(false).len(), 61);
+        assert_eq!(expected_tools(false, false).len(), 47);
+        assert_eq!(expected_tools(false, true).len(), 47);
+        assert_eq!(expected_tools(true, false).len(), 61);
+        assert_eq!(expected_tools(true, true).len(), 61);
     }
 
-    for (label, cfg, read_only_cfg) in [
-        ("default (read-only)", McpConfig::default(), true),
-        (
-            "read-write + service",
-            McpConfig {
-                allow_update: true,
-                allow_service: true,
-                ..McpConfig::default()
-            },
-            false,
-        ),
-    ] {
+    for (allow_update, allow_service) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let label = format!("allow_update={allow_update}, allow_service={allow_service}");
+        let cfg = McpConfig {
+            allow_update,
+            allow_service,
+            ..McpConfig::default()
+        };
         let defs = schemas::tools(&cfg);
-        let expected = expected_tools(read_only_cfg);
+        let expected = expected_tools(allow_update, allow_service);
         let actual_names: Vec<&str> = defs.iter().map(|d| d.name).collect();
         let expected_names: Vec<&str> = expected.iter().map(|(n, _)| *n).collect();
         assert_eq!(
