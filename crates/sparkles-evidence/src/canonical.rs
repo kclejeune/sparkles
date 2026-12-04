@@ -1,9 +1,13 @@
 use super::{RecordKey, RecordKind, Sha256Digest, primitives::validate_iri};
-use crate::{Budget, BudgetKind, Error, Result, task::Control};
+use crate::{Budget, BudgetKind, ControlCheck, Error, Result};
 use oxrdf::{NamedNode, NamedOrBlankNode, Term};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+fn check_triple_term(term: &Term) -> Result<()> {
+    sparkles_io::nesting::check_triple_term(term).map_err(|e| Error::invalid(e.to_string()))
+}
 
 /// Identity inputs supplied by the trusted importer host, not authentication proof.
 #[derive(Clone, Debug)]
@@ -25,18 +29,41 @@ impl IdentityNamespace {
         kind: RecordKind,
         revision_key: &RecordKey,
         occurrence_key: &RecordKey,
-        control: &Control,
+        control: &dyn ControlCheck,
+    ) -> Result<NamedNode> {
+        self.record_id_validated(
+            kind,
+            revision_key.as_str(),
+            occurrence_key.as_str(),
+            control,
+        )
+    }
+
+    pub(crate) fn record_id_str(
+        &self,
+        kind: RecordKind,
+        revision_key: &str,
+        occurrence_key: &str,
+        control: &dyn ControlCheck,
+    ) -> Result<NamedNode> {
+        RecordKey::validate(revision_key)?;
+        RecordKey::validate(occurrence_key)?;
+        self.record_id_validated(kind, revision_key, occurrence_key, control)
+    }
+
+    fn record_id_validated(
+        &self,
+        kind: RecordKind,
+        revision_key: &str,
+        occurrence_key: &str,
+        control: &dyn ControlCheck,
     ) -> Result<NamedNode> {
         control.check()?;
         let mut hash = Sha1::new();
         hash.update(self.dataset.as_bytes());
         hash.update(b"sparkles-evidence-id-v1\0");
         hash.update([kind.tag()]);
-        for field in [
-            self.importer.as_str(),
-            revision_key.as_str(),
-            occurrence_key.as_str(),
-        ] {
+        for field in [self.importer.as_str(), revision_key, occurrence_key] {
             control.check()?;
             hash.update((field.len() as u64).to_be_bytes());
             for chunk in field.as_bytes().chunks(64 * 1024) {
@@ -55,22 +82,23 @@ impl IdentityNamespace {
 
 /// Hash the exact RDF term encoding. This does not resolve or authenticate a fact.
 /// Blank labels are scoped data and are not global entity identities or anchors.
-pub fn canonical_term_digest(term: &Term, control: &Control) -> Result<Sha256Digest> {
-    crate::nesting::check_triple_term(term)?;
+pub fn canonical_term_digest(term: &Term, control: &dyn ControlCheck) -> Result<Sha256Digest> {
+    check_triple_term(term)?;
     let mut frame = FrameHash::new(b"sparkles-evidence-term-v1", control)?;
     frame.term(term)?;
     frame.finish()
 }
 
 /// Streaming, explicitly tagged frames used by the versioned preparation format.
-pub(super) struct FrameHash<'a> {
+#[doc(hidden)]
+pub struct FrameHash<'a> {
     hash: Sha256,
-    control: &'a Control,
+    control: &'a dyn ControlCheck,
     bytes: usize,
 }
 
 impl<'a> FrameHash<'a> {
-    pub(super) fn new(domain: &[u8], control: &'a Control) -> Result<Self> {
+    pub fn new(domain: &[u8], control: &'a dyn ControlCheck) -> Result<Self> {
         let mut frame = Self {
             hash: Sha256::new(),
             control,
@@ -93,17 +121,17 @@ impl<'a> FrameHash<'a> {
         Ok(requested)
     }
 
-    pub(super) fn charge_content(&mut self, len: usize) -> Result<()> {
+    pub fn charge_content(&mut self, len: usize) -> Result<()> {
         self.bytes = self.content_total(len)?;
         Ok(())
     }
 
-    pub(super) fn field(&mut self, tag: u8, value: &[u8]) -> Result<()> {
+    pub fn field(&mut self, tag: u8, value: &[u8]) -> Result<()> {
         self.charge_content(value.len().saturating_add(9))?;
         self.precharged_field(tag, value)
     }
 
-    pub(super) fn precharged_field(&mut self, tag: u8, value: &[u8]) -> Result<()> {
+    pub fn precharged_field(&mut self, tag: u8, value: &[u8]) -> Result<()> {
         self.control.check()?;
         self.hash.update([tag]);
         self.hash.update((value.len() as u64).to_be_bytes());
@@ -114,8 +142,8 @@ impl<'a> FrameHash<'a> {
         Ok(())
     }
 
-    pub(super) fn term(&mut self, term: &Term) -> Result<()> {
-        crate::nesting::check_triple_term(term)?;
+    pub fn term(&mut self, term: &Term) -> Result<()> {
+        check_triple_term(term)?;
         self.term_inner(term)
     }
 
@@ -145,11 +173,11 @@ impl<'a> FrameHash<'a> {
             .saturating_add(4 * 9 + 1)
     }
 
-    pub(super) fn check_literal_capacity(&self, value: &oxrdf::Literal) -> Result<()> {
+    pub fn check_literal_capacity(&self, value: &oxrdf::Literal) -> Result<()> {
         self.content_total(Self::literal_bytes(value)).map(|_| ())
     }
 
-    pub(super) fn literal(&mut self, value: &oxrdf::Literal) -> Result<()> {
+    pub fn literal(&mut self, value: &oxrdf::Literal) -> Result<()> {
         // Check every component before any validation can own a copy. The same
         // arithmetic serves early confidence checks without changing the frame.
         self.charge_content(Self::literal_bytes(value))?;
@@ -172,13 +200,13 @@ impl<'a> FrameHash<'a> {
         )
     }
 
-    pub(super) fn triple(&mut self, triple: &oxrdf::Triple) -> Result<()> {
+    pub fn triple(&mut self, triple: &oxrdf::Triple) -> Result<()> {
         let mut depth = 1;
         let mut object = &triple.object;
         while let Term::Triple(nested) = object {
             self.control.check()?;
             depth += 1;
-            if depth > crate::nesting::MAX_TRIPLE_TERMS {
+            if depth > sparkles_io::nesting::MAX_TRIPLE_TERMS {
                 return Err(Error::invalid(
                     "evidence triple term exceeds the nesting bound",
                 ));
@@ -207,7 +235,7 @@ impl<'a> FrameHash<'a> {
         self.term_inner(&triple.object)
     }
 
-    pub(super) fn finish(self) -> Result<Sha256Digest> {
+    pub fn finish(self) -> Result<Sha256Digest> {
         self.control.check()?;
         Ok(Sha256Digest(self.hash.finalize().into()))
     }
@@ -216,6 +244,7 @@ impl<'a> FrameHash<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_control::Control;
     use oxrdf::{BaseDirection, Literal, Triple, vocab::xsd};
 
     fn namespace() -> IdentityNamespace {

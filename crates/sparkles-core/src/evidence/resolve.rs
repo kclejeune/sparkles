@@ -13,7 +13,6 @@
 //! fact exists. Access is decided by the caller of this module before a read, and an
 //! unreadable graph is refused before its snapshot is prepared.
 
-use super::prepare::{has_blank, locate_boundaries};
 use super::{BlankAnchor, GraphIdentity, RecordKind, Sha256Digest, StoredFactRef};
 use crate::access::{GraphAccess, Preparation, PreparedView, Reservation};
 use crate::history::At;
@@ -25,6 +24,7 @@ use crate::task::Control;
 use crate::{Budget, BudgetKind, Error, Result};
 use base64::Engine as _;
 use oxrdf::{NamedNode, Term, Triple};
+use sparkles_evidence::prepare::{has_blank, locate_boundaries};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -165,46 +165,9 @@ pub struct VerifiedRecord {
     pub span: Option<VerifiedSpan>,
 }
 
+pub(super) use sparkles_evidence::primitives::KINDS;
 /// The stable class IRI of a record kind.
-pub fn kind_iri(kind: RecordKind) -> &'static str {
-    match kind {
-        RecordKind::SourceRevision => "urn:x-sparkles:evidence:SourceRevision",
-        RecordKind::Rendition => "urn:x-sparkles:evidence:Rendition",
-        RecordKind::Passage => "urn:x-sparkles:evidence:Passage",
-        RecordKind::EvidenceRef => "urn:x-sparkles:evidence:EvidenceRef",
-        RecordKind::Claim => "urn:x-sparkles:evidence:Claim",
-        RecordKind::EvidenceLink => "urn:x-sparkles:evidence:EvidenceLink",
-        RecordKind::Assessment => "urn:x-sparkles:evidence:Assessment",
-        RecordKind::Note => "urn:x-sparkles:evidence:Note",
-        RecordKind::Decision => "urn:x-sparkles:evidence:Decision",
-        RecordKind::Task => "urn:x-sparkles:evidence:Task",
-        RecordKind::ReviewDecision => "urn:x-sparkles:evidence:ReviewDecision",
-        RecordKind::IdentityProposal => "urn:x-sparkles:evidence:IdentityProposal",
-        RecordKind::AcceptanceSupport => "urn:x-sparkles:evidence:AcceptanceSupport",
-        RecordKind::Withdrawal => "urn:x-sparkles:evidence:Withdrawal",
-        RecordKind::Projection => "urn:x-sparkles:evidence:Projection",
-        RecordKind::ResolutionMap => "urn:x-sparkles:evidence:ResolutionMap",
-    }
-}
-
-pub(super) const KINDS: [RecordKind; 16] = [
-    RecordKind::SourceRevision,
-    RecordKind::Rendition,
-    RecordKind::Passage,
-    RecordKind::EvidenceRef,
-    RecordKind::Claim,
-    RecordKind::EvidenceLink,
-    RecordKind::Assessment,
-    RecordKind::Note,
-    RecordKind::Decision,
-    RecordKind::Task,
-    RecordKind::ReviewDecision,
-    RecordKind::IdentityProposal,
-    RecordKind::AcceptanceSupport,
-    RecordKind::Withdrawal,
-    RecordKind::Projection,
-    RecordKind::ResolutionMap,
-];
+pub use sparkles_evidence::primitives::kind_iri;
 
 fn error(kind: ManagedErrorKind, message: String) -> Error {
     ManagedError::error(kind, message)
@@ -4457,12 +4420,14 @@ fn verify_passage(
                 };
                 let positions = match locate_boundaries(text, offsets, control) {
                     Ok(positions) => positions,
-                    Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
-                    Err(_) => {
-                        return Ok(Err(
-                            "the passage selector exceeds the rendition's normalized text",
-                        ));
-                    }
+                    Err(e) => match Error::from(e) {
+                        e @ (Error::Cancelled | Error::Timeout) => return Err(e),
+                        _ => {
+                            return Ok(Err(
+                                "the passage selector exceeds the rendition's normalized text",
+                            ));
+                        }
+                    },
                 };
                 let selected = &text[positions[0]..positions[positions.len() - 1]];
                 if Sha256Digest::of_bytes(selected.as_bytes(), control)? != text_digest {

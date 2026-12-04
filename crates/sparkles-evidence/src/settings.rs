@@ -2,8 +2,9 @@
 //! an authoritative configuration revision or grant managed graph ownership.
 
 use super::{ClaimKind, Sha256Digest};
-use crate::{Budget, BudgetKind, Error, Result, nesting, task::Control};
+use crate::{Budget, BudgetKind, ControlCheck, Error, Result};
 use serde::{Deserialize, Deserializer, Serialize, de};
+use sparkles_io::nesting;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -193,10 +194,45 @@ impl CanonicalSettings {
     }
 }
 
+/// Borrowed view of [`Settings`] fields so host crates can validate, canonicalize, and
+/// plan without cloning.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsRef<'a> {
+    pub format: u32,
+    pub profile: u32,
+    pub enabled: bool,
+    pub source_records: &'a [String],
+    pub proposals: &'a [String],
+    pub decisions: &'a [String],
+    pub supports: &'a [String],
+    pub identity: &'a [String],
+    pub projections: &'a [String],
+    pub policies: &'a BTreeMap<String, Policy>,
+    pub matching_policies: &'a BTreeMap<String, MatchingPolicy>,
+}
+
 impl Settings {
+    #[doc(hidden)]
+    pub fn as_ref(&self) -> SettingsRef<'_> {
+        SettingsRef {
+            format: self.format,
+            profile: self.profile,
+            enabled: self.enabled,
+            source_records: &self.source_records,
+            proposals: &self.proposals,
+            decisions: &self.decisions,
+            supports: &self.supports,
+            identity: &self.identity,
+            projections: &self.projections,
+            policies: &self.policies,
+            matching_policies: &self.matching_policies,
+        }
+    }
+
     /// Decode a complete effective object with a version preflight, preserving
     /// duplicate-field refusal rather than first collapsing it into a JSON map.
-    pub fn from_slice(bytes: &[u8], control: &Control) -> Result<Self> {
+    pub fn from_slice(bytes: &[u8], control: &dyn ControlCheck) -> Result<Self> {
         control.check()?;
         input_bound(bytes.len())?;
         let mut scanner = nesting::Scanner::new(nesting::Syntax::Json, nesting::MAX_ELEMENTS);
@@ -226,7 +262,26 @@ impl Settings {
 
     /// Validate syntax, roles and policies. Collision with another owner, branch
     /// origins, caller grants and admission are deliberately not proved here.
-    pub fn validate(&self, control: &Control) -> Result<()> {
+    pub fn validate(&self, control: &dyn ControlCheck) -> Result<()> {
+        self.as_ref().validate(control)
+    }
+
+    /// Every graph of every role, sorted and without duplicates: the graphs the
+    /// profile manages while it is enabled.
+    pub fn managed_graphs(&self) -> Vec<String> {
+        self.as_ref().managed_graphs()
+    }
+
+    /// Version 1 uses sorted graph sets and lexically ordered JSON object keys.
+    /// Every field is explicit, including disabled/empty settings. IRI lexical
+    /// values are preserved; cross-role overlap does not duplicate ownership.
+    pub fn canonical(&self, control: &dyn ControlCheck) -> Result<CanonicalSettings> {
+        self.as_ref().canonical(control)
+    }
+}
+
+impl SettingsRef<'_> {
+    pub fn validate(&self, control: &dyn ControlCheck) -> Result<()> {
         control.check()?;
         versions(self.format, self.profile)?;
         if self.enabled && (self.source_records.is_empty() || self.proposals.is_empty()) {
@@ -275,11 +330,11 @@ impl Settings {
         let boundary: BTreeSet<&str> = self
             .source_records
             .iter()
-            .chain(&self.proposals)
+            .chain(self.proposals)
             .map(String::as_str)
             .collect();
         let mut outputs = BTreeMap::new();
-        for (name, policy) in &self.policies {
+        for (name, policy) in self.policies {
             control.check()?;
             let invalid = |message: String| Error::invalid(format!("policies.{name}: {message}"));
             policy_name(name).map_err(|m| invalid(m.to_string()))?;
@@ -325,9 +380,9 @@ impl Settings {
                 }
             }
             for (field, graph, role) in [
-                ("decisions", &policy.decisions, &self.decisions),
-                ("supports", &policy.supports, &self.supports),
-                ("output", &policy.output, &self.projections),
+                ("decisions", &policy.decisions, self.decisions),
+                ("supports", &policy.supports, self.supports),
+                ("output", &policy.output, self.projections),
             ] {
                 graph_iri(graph).map_err(|m| invalid(format!("{field}: {m}")))?;
                 if !role.contains(graph) {
@@ -358,7 +413,7 @@ impl Settings {
             .copied()
             .chain(self.identity.iter().map(String::as_str))
             .collect();
-        for (name, policy) in &self.matching_policies {
+        for (name, policy) in self.matching_policies {
             control.check()?;
             let invalid =
                 |message: String| Error::invalid(format!("matchingPolicies.{name}: {message}"));
@@ -386,9 +441,9 @@ impl Settings {
                 return Err(invalid("boundary names no identity graph".into()));
             }
             for (field, graph, role, named) in [
-                ("decisions", &policy.decisions, &self.decisions, "decisions"),
-                ("maps", &policy.maps, &self.identity, "identity"),
-                ("output", &policy.output, &self.projections, "projections"),
+                ("decisions", &policy.decisions, self.decisions, "decisions"),
+                ("maps", &policy.maps, self.identity, "identity"),
+                ("output", &policy.output, self.projections, "projections"),
             ] {
                 graph_iri(graph).map_err(|m| invalid(format!("{field}: {m}")))?;
                 if !role.contains(graph) {
@@ -416,19 +471,17 @@ impl Settings {
         control.check()
     }
 
-    fn roles(&self) -> [(&'static str, &Vec<String>); 6] {
+    fn roles(&self) -> [(&'static str, &[String]); 6] {
         [
-            ("sourceRecords", &self.source_records),
-            ("proposals", &self.proposals),
-            ("decisions", &self.decisions),
-            ("supports", &self.supports),
-            ("identity", &self.identity),
-            ("projections", &self.projections),
+            ("sourceRecords", self.source_records),
+            ("proposals", self.proposals),
+            ("decisions", self.decisions),
+            ("supports", self.supports),
+            ("identity", self.identity),
+            ("projections", self.projections),
         ]
     }
 
-    /// Every graph of every role, sorted and without duplicates: the graphs the
-    /// profile manages while it is enabled.
     pub fn managed_graphs(&self) -> Vec<String> {
         let all: BTreeSet<&str> = self
             .roles()
@@ -438,10 +491,7 @@ impl Settings {
         all.into_iter().map(str::to_owned).collect()
     }
 
-    /// Version 1 uses sorted graph sets and lexically ordered JSON object keys.
-    /// Every field is explicit, including disabled/empty settings. IRI lexical
-    /// values are preserved; cross-role overlap does not duplicate ownership.
-    pub fn canonical(&self, control: &Control) -> Result<CanonicalSettings> {
+    pub fn canonical(&self, control: &dyn ControlCheck) -> Result<CanonicalSettings> {
         self.validate(control)?;
         fn sorted(graphs: &[String]) -> Vec<&str> {
             let mut out: Vec<_> = graphs.iter().map(String::as_str).collect();
@@ -509,10 +559,10 @@ impl Settings {
             })
             .collect();
         let bytes = serde_json::to_vec(&Body {
-            decisions: sorted(&self.decisions),
+            decisions: sorted(self.decisions),
             enabled: self.enabled,
             format: self.format,
-            identity: sorted(&self.identity),
+            identity: sorted(self.identity),
             matching_policies: self
                 .matching_policies
                 .iter()
@@ -531,10 +581,10 @@ impl Settings {
                 .collect(),
             policies,
             profile: self.profile,
-            projections: sorted(&self.projections),
-            proposals: sorted(&self.proposals),
-            source_records: sorted(&self.source_records),
-            supports: sorted(&self.supports),
+            projections: sorted(self.projections),
+            proposals: sorted(self.proposals),
+            source_records: sorted(self.source_records),
+            supports: sorted(self.supports),
         })
         .map_err(|error| Error::invalid(format!("cannot encode evidence settings: {error}")))?;
         input_bound(bytes.len())?;
@@ -617,7 +667,8 @@ fn graph_iri(graph: &str) -> std::result::Result<(), &'static str> {
     Ok(())
 }
 
-fn graphs<'de, D: Deserializer<'de>>(
+#[doc(hidden)]
+pub fn graphs<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Vec<String>, D::Error> {
     struct Graph(String);
@@ -672,7 +723,8 @@ fn graphs<'de, D: Deserializer<'de>>(
 
 /// A bounded object of named policies that refuses a name given twice, which a plain
 /// map would silently collapse.
-fn policies<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+#[doc(hidden)]
+pub fn policies<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> std::result::Result<BTreeMap<String, T>, D::Error> {
     struct Policies<T>(std::marker::PhantomData<T>);

@@ -1,4 +1,4 @@
-use crate::{Error, Result, task::Control};
+use crate::{ControlCheck, Error, Result};
 use oxrdf::{Literal, NamedNode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,14 +32,15 @@ impl From<RecordVersion> for u32 {
 /// A full lowercase SHA-256 digest of one explicitly identified byte encoding.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct Sha256Digest(pub(super) [u8; 32]);
+pub struct Sha256Digest(pub(crate) [u8; 32]);
 
 impl Sha256Digest {
-    pub(crate) const fn from_digest_bytes(bytes: [u8; 32]) -> Self {
+    #[doc(hidden)]
+    pub const fn from_digest_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
-    pub fn of_bytes(bytes: &[u8], control: &Control) -> Result<Self> {
+    pub fn of_bytes(bytes: &[u8], control: &dyn ControlCheck) -> Result<Self> {
         control.check()?;
         let mut hash = Sha256::new();
         for chunk in bytes.chunks(64 * 1024) {
@@ -52,6 +53,20 @@ impl Sha256Digest {
 
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+}
+
+impl AsRef<[u8; 32]> for Sha256Digest {
+    #[inline]
+    fn as_ref(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for Sha256Digest {
+    #[inline]
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 }
 
@@ -158,6 +173,13 @@ impl From<RecordKey> for String {
     }
 }
 
+impl AsRef<str> for RecordKey {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RecordKind {
@@ -184,7 +206,7 @@ pub enum RecordKind {
 }
 
 impl RecordKind {
-    pub(super) fn tag(self) -> u8 {
+    pub(crate) fn tag(self) -> u8 {
         match self {
             Self::SourceRevision => 1,
             Self::Rendition => 2,
@@ -205,6 +227,48 @@ impl RecordKind {
         }
     }
 }
+
+/// The profile class IRI of one [`RecordKind`].
+pub fn kind_iri(kind: RecordKind) -> &'static str {
+    match kind {
+        RecordKind::SourceRevision => "urn:x-sparkles:evidence:SourceRevision",
+        RecordKind::Rendition => "urn:x-sparkles:evidence:Rendition",
+        RecordKind::Passage => "urn:x-sparkles:evidence:Passage",
+        RecordKind::EvidenceRef => "urn:x-sparkles:evidence:EvidenceRef",
+        RecordKind::Claim => "urn:x-sparkles:evidence:Claim",
+        RecordKind::EvidenceLink => "urn:x-sparkles:evidence:EvidenceLink",
+        RecordKind::Assessment => "urn:x-sparkles:evidence:Assessment",
+        RecordKind::Note => "urn:x-sparkles:evidence:Note",
+        RecordKind::Decision => "urn:x-sparkles:evidence:Decision",
+        RecordKind::Task => "urn:x-sparkles:evidence:Task",
+        RecordKind::ReviewDecision => "urn:x-sparkles:evidence:ReviewDecision",
+        RecordKind::IdentityProposal => "urn:x-sparkles:evidence:IdentityProposal",
+        RecordKind::AcceptanceSupport => "urn:x-sparkles:evidence:AcceptanceSupport",
+        RecordKind::Withdrawal => "urn:x-sparkles:evidence:Withdrawal",
+        RecordKind::Projection => "urn:x-sparkles:evidence:Projection",
+        RecordKind::ResolutionMap => "urn:x-sparkles:evidence:ResolutionMap",
+    }
+}
+
+/// Every [`RecordKind`] in deterministic tag order.
+pub const KINDS: [RecordKind; 16] = [
+    RecordKind::SourceRevision,
+    RecordKind::Rendition,
+    RecordKind::Passage,
+    RecordKind::EvidenceRef,
+    RecordKind::Claim,
+    RecordKind::EvidenceLink,
+    RecordKind::Assessment,
+    RecordKind::Note,
+    RecordKind::Decision,
+    RecordKind::Task,
+    RecordKind::ReviewDecision,
+    RecordKind::IdentityProposal,
+    RecordKind::AcceptanceSupport,
+    RecordKind::Withdrawal,
+    RecordKind::Projection,
+    RecordKind::ResolutionMap,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -239,22 +303,22 @@ pub enum GraphIdentity {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MethodRef {
+pub struct MethodRef<P: crate::Primitives = crate::DefaultPrimitives> {
     pub method: NamedNode,
-    pub version: RecordKey,
+    pub version: P::Key,
 }
 
 /// Qualified source/evaluation data, not an authenticated creation principal.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Confidence {
+pub struct Confidence<P: crate::Primitives = crate::DefaultPrimitives> {
     pub scale: NamedNode,
     pub value: Literal,
     pub evaluator: NamedNode,
-    pub method: Option<MethodRef>,
+    pub method: Option<MethodRef<P>>,
 }
 
-impl Confidence {
-    pub fn validate(&self, extraction: bool) -> Result<()> {
+impl<P: crate::Primitives> Confidence<P> {
+    pub(crate) fn validate_inner(&self, extraction: bool) -> Result<()> {
         validate_iri(&self.scale)?;
         validate_iri(&self.evaluator)?;
         if let Some(method) = &self.method {
@@ -272,9 +336,13 @@ impl Confidence {
         }
         Ok(())
     }
+
+    pub fn validate(&self, extraction: bool) -> std::result::Result<(), P::Error> {
+        self.validate_inner(extraction).map_err(P::Error::from)
+    }
 }
 
-pub(super) fn validate_iri(value: &NamedNode) -> Result<()> {
+pub(crate) fn validate_iri(value: &NamedNode) -> Result<()> {
     oxiri::Iri::parse(value.as_str()).map_err(|_| Error::invalid("expected an absolute IRI"))?;
     Ok(())
 }
@@ -308,6 +376,7 @@ fn zero_to_one(value: &Literal) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_control::Control;
 
     #[test]
     fn digest_checks_the_named_encoding_and_known_sha256_vector() {
@@ -369,11 +438,11 @@ mod tests {
     #[test]
     fn confidence_matches_the_independent_decimal_oracle_cases() {
         let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../../../testsuite/evidence/v1/confidence-cases.json"
+            "../../../testsuite/evidence/v1/confidence-cases.json"
         ))
         .unwrap();
         for case in cases {
-            let confidence = Confidence {
+            let confidence: Confidence = Confidence {
                 scale: NamedNode::new_unchecked("urn:x-sparkles:evidence:ZeroToOne"),
                 value: Literal::new_typed_literal(
                     case["lexical"].as_str().unwrap(),
@@ -392,7 +461,7 @@ mod tests {
                 "{case}"
             );
         }
-        let other = Confidence {
+        let other: Confidence = Confidence {
             scale: NamedNode::new_unchecked("urn:ordinal"),
             value: Literal::new_simple_literal("high"),
             evaluator: NamedNode::new_unchecked("urn:evaluator"),

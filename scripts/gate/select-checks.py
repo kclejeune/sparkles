@@ -82,11 +82,9 @@ CONFORMANCE_PATHS = [
     "crates/sparkles-core/Cargo.toml",
     "crates/sparkles-core/src/sparql/*",
     "crates/sparkles-core/src/io.rs",
-    "crates/sparkles-core/src/syntaxes.rs",
     "crates/sparkles-core/src/jena_formats.rs",
     "crates/sparkles-core/src/xsd.rs",
-    "crates/sparkles-core/src/trix.rs",
-    "crates/sparkles-core/src/trix/*",
+    "crates/sparkles-io/*",
     "crates/sparkles-core/src/geo/*",
     "crates/sparkles-geometry/*",
     "crates/sparkles-core/tests/w3c.rs",
@@ -195,8 +193,8 @@ RULES = [
 WORKFLOWS = [
     (".github/workflows/python-wheels.yml", "py", [
         "crates/sparkles/**", "crates/sparkles-graph/**", "crates/sparkles-alloc/**", "crates/sparkles-budget/**",
-        "crates/sparkles-backup/**", "crates/sparkles-core/**", "crates/sparkles-geometry/**",
-        "crates/sparkles-graphql/**", "crates/sparkles-incremental/**",
+        "crates/sparkles-backup/**", "crates/sparkles-core/**", "crates/sparkles-evidence/**", "crates/sparkles-geometry/**",
+        "crates/sparkles-graphql/**", "crates/sparkles-incremental/**", "crates/sparkles-io/**",
         "crates/sparkles-mapping/**", "crates/sparkles-ontology/**",
         "crates/sparkles-py/**", "crates/sparkles-reasoner/**", "crates/sparkles-schema/**",
         "crates/sparkles-shacl/**",
@@ -208,9 +206,9 @@ WORKFLOWS = [
     ]),
     (".github/workflows/jvm-bindings.yml", "jvm", [
         "crates/sparkles/**", "crates/sparkles-graph/**", "crates/sparkles-alloc/**", "crates/sparkles-budget/**",
-        "crates/sparkles-backup/**", "crates/sparkles-core/**", "crates/sparkles-ffi/**",
+        "crates/sparkles-backup/**", "crates/sparkles-core/**", "crates/sparkles-evidence/**", "crates/sparkles-ffi/**",
         "crates/sparkles-fmt/**", "crates/sparkles-geometry/**", "crates/sparkles-graphql/**",
-        "crates/sparkles-incremental/**", "crates/sparkles-mapping/**",
+        "crates/sparkles-incremental/**", "crates/sparkles-io/**", "crates/sparkles-mapping/**",
         "crates/sparkles-ontology/**", "crates/sparkles-reasoner/**", "crates/sparkles-schema/**",
         "crates/sparkles-shacl/**", "crates/sparkles-shex/**", "crates/sparkles-text/**",
         "!crates/sparkles*/tests/**",
@@ -221,8 +219,8 @@ WORKFLOWS = [
     (".github/workflows/node-packages.yml", "node", [
         "crates/sparkles/**", "crates/sparkles-graph/**", "crates/sparkles-alloc/**", "crates/sparkles-budget/**",
         "crates/sparkles-backup/**", "crates/sparkles-client/**", "crates/sparkles-core/**",
-        "crates/sparkles-fmt/**", "crates/sparkles-geometry/**", "crates/sparkles-graphql/**",
-        "crates/sparkles-incremental/**", "crates/sparkles-lsp/**", "crates/sparkles-mapping/**",
+        "crates/sparkles-evidence/**", "crates/sparkles-fmt/**", "crates/sparkles-geometry/**", "crates/sparkles-graphql/**",
+        "crates/sparkles-incremental/**", "crates/sparkles-io/**", "crates/sparkles-lsp/**", "crates/sparkles-mapping/**",
         "crates/sparkles-mcp/**", "crates/sparkles-memory-import/**",
         "crates/sparkles-modelstore/**", "crates/sparkles-node/**", "crates/sparkles-office/**",
         "crates/sparkles-ontology/**", "crates/sparkles-openapi/**", "crates/sparkles-reasoner/**",
@@ -292,7 +290,7 @@ PREP_TASKS = {
     "node:client:check": ["node:install"], "node:test": ["node:build"], "jvm:test": ["jvm:native"],
 }
 # The packages whose code the conformance suites check.
-CONFORMANCE_PACKAGES = {"sparkles-core", "sparkles-geometry", "sparkles-shacl", "sparkles-shaclc", "sparkles-shex"}
+CONFORMANCE_PACKAGES = {"sparkles-core", "sparkles-geometry", "sparkles-io", "sparkles-shacl", "sparkles-shaclc", "sparkles-shex"}
 
 # The batch query screen (`bench:remote`, or `bench:nsc` as the fallback) times SPARQL
 # queries against a release build of the server, so it runs for any change that can reach

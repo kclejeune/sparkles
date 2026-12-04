@@ -1,0 +1,1577 @@
+//! The record encoding of the authenticated typed evidence writer (spec C25 §2, §5 and
+//! §7).
+//!
+//! [`plan`] turns a prepared input into profile records with deterministic identities
+//! and their immutable RDF content. [`Plan::quads`] adds the fields only the server
+//! sets: the creation activity, the availability receipt, the first availability of a
+//! source revision, each record's digest and the operation marker. The functions here
+//! hold no lock and authorize nothing. The runtime that publishes a plan obtains the
+//! managed-write capability, checks the caller's grants and preconditions, and makes
+//! the one commit.
+//!
+//! # Identities
+//!
+//! Record IRIs are `urn:uuid:` UUIDs derived from the dataset, the authenticated
+//! principal, a scope key and the record's occurrence key, through
+//! [`IdentityNamespace`]. The scope key of a source revision is its source key, and its
+//! occurrence is its content digest and upstream version, so the same observed revision
+//! has one identity. A rendition is scoped by its revision, a passage by its rendition,
+//! a claim by its revision, an evidence link and an assessment by their target, and an
+//! evidence reference by what it references. The operation IRI is derived from the
+//! dataset, the principal and the idempotency key, or is random without a key.
+//!
+//! # Immutable content and digests
+//!
+//! A record's immutable content is every triple the input determines: its class, its
+//! fields and those of its selector and confidence nodes, which are named
+//! `<record>#selector`, `<record>#sourceConfidence`, `<record>#extractionConfidence` and
+//! `<record>#analystConfidence`. Its `ev:recordDigest` is the SHA-256 digest of the
+//! sorted digests of those triples. The retained bytes and normalized text count only
+//! by their presence, because the record's `ev:contentDigest` already covers them. The
+//! server-owned fields are not part of it, so a record published again by another
+//! operation with equal content has the same digest.
+//!
+//! # The operation marker
+//!
+//! Every graph an operation writes gets the operation's description, whose
+//! `ev:graphProtection` is that graph's current protection nonce. Every record names the operation as its
+//! `ev:availabilityReceipt` and carries the same `ev:graphProtection` itself. A
+//! resolver trusts a record only when both the record and its receipt carry the nonce
+//! of the protection in force, which a write made while the graph was detached cannot
+//! know. The nonce on the record matters because operation IRIs derived from an
+//! idempotency key are predictable, so a planted record could otherwise name an
+//! operation that a later typed write describes with the current nonce.
+
+use super::canonical::FrameHash;
+use super::prepare::PreparedInput;
+use super::settings::SettingsRef;
+use super::{
+    BlankAnchor, ClaimKind, Confidence, EvidenceRelation, GraphIdentity, IdentityNamespace,
+    MethodRef, Polarity, RecordKind, Settings, Sha256Digest,
+    model::{BoundaryInput, ValidityInput},
+};
+use crate::{
+    AsEvidenceRefTarget, AsRecordRef, AsRenditionContent, AsSourceContent, ControlCheck,
+    DefaultPrimitives, Error, EvidenceRefTargetView, Primitives, RecordRefView,
+    RenditionContentView, Result, SourceContentView,
+};
+use base64::Engine as _;
+use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
+use sha1::{Digest as _, Sha1};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+#[doc(hidden)]
+pub const EV: &str = "urn:x-sparkles:evidence:";
+#[doc(hidden)]
+pub const PROV: &str = "http://www.w3.org/ns/prov#";
+const OA: &str = "http://www.w3.org/ns/oa#";
+#[doc(hidden)]
+pub const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+#[doc(hidden)]
+pub const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
+#[doc(hidden)]
+pub const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+/// The predicates whose large values a record's `ev:contentDigest` already covers, and
+/// which its record digest leaves out.
+const LARGE: [&str; 2] = [
+    "urn:x-sparkles:evidence:retainedBytes",
+    "urn:x-sparkles:evidence:normalizedText",
+];
+
+#[doc(hidden)]
+pub fn ev(local: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("{EV}{local}"))
+}
+
+fn vt(local: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("urn:x-sparkles:valid-time:{local}"))
+}
+
+#[doc(hidden)]
+pub fn prov(local: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("{PROV}{local}"))
+}
+
+fn oa(local: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("{OA}{local}"))
+}
+
+#[doc(hidden)]
+pub fn rdf_type() -> NamedNode {
+    NamedNode::new_unchecked(RDF_TYPE)
+}
+
+#[doc(hidden)]
+pub fn string(value: &str) -> Term {
+    Literal::new_simple_literal(value).into()
+}
+
+#[doc(hidden)]
+pub fn integer(value: u64) -> Term {
+    Literal::new_typed_literal(
+        value.to_string(),
+        NamedNode::new_unchecked(format!("{XSD}integer")),
+    )
+    .into()
+}
+
+#[doc(hidden)]
+pub fn rfc3339_ms(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let milli = ms.rem_euclid(1000);
+    // civil-from-days (Howard Hinnant)
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dd = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{dd:02}T{:02}:{:02}:{:02}.{milli:03}Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+/// An `xsd:dateTime` in UTC with millisecond precision.
+pub fn date_time(ms: i64) -> Literal {
+    Literal::new_typed_literal(
+        rfc3339_ms(ms),
+        NamedNode::new_unchecked(format!("{XSD}dateTime")),
+    )
+}
+
+/// The operation identity of an idempotency key: a UUID version 5 over a versioned,
+/// length-framed tuple of the dataset, the authenticated principal and the key.
+pub fn operation_id(dataset: Uuid, principal: &NamedNode, key: &str) -> Uuid {
+    let mut hash = Sha1::new();
+    hash.update(dataset.as_bytes());
+    hash.update(b"sparkles-evidence-operation-v1\0");
+    for field in [principal.as_str(), key] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    let hash = hash.finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    uuid::Builder::from_sha1_bytes(bytes).into_uuid()
+}
+
+/// The IRI of an operation id.
+pub fn operation_iri(id: Uuid) -> NamedNode {
+    NamedNode::new_unchecked(format!("urn:uuid:{id}"))
+}
+
+/// The choices a proposal makes beyond its records.
+#[derive(Clone, Debug)]
+pub struct ProposalOptions<'a> {
+    /// The authenticated principal, the creation activity's agent and the importer
+    /// whose identity scopes the record identities.
+    pub principal: &'a NamedNode,
+    pub idempotency_key: Option<&'a str>,
+    /// The source-record graph, required when the settings name more than one.
+    pub source_graph: Option<&'a NamedNode>,
+    /// The proposal graph, required when the settings name more than one.
+    pub proposal_graph: Option<&'a NamedNode>,
+    /// The identity graph of identity proposals, required when the settings name more
+    /// than one.
+    pub identity_graph: Option<&'a NamedNode>,
+}
+
+/// One record of a plan.
+#[derive(Clone, Debug)]
+pub struct PlannedRecord<P: Primitives = DefaultPrimitives> {
+    /// The batch alias of the record.
+    pub key: String,
+    pub kind: RecordKind,
+    pub iri: NamedNode,
+    pub graph: NamedNode,
+    /// The digest of the record's immutable content.
+    pub digest: P::Digest,
+    /// The immutable content.
+    pub(crate) triples: Vec<Triple>,
+}
+
+impl<P: Primitives> PlannedRecord<P> {
+    /// Read-only view of the record's immutable triples.
+    #[doc(hidden)]
+    pub fn triples(&self) -> &[Triple] {
+        &self.triples
+    }
+
+    /// Whether `recorded` matches this record's digest, including the pre-canonicalization
+    /// legacy digest for stored-fact `EvidenceRef` records whose `ev:expectedTriple`
+    /// carries caller-supplied blank-node labels.
+    pub fn matches_recorded_digest(
+        &self,
+        recorded: P::Digest,
+        control: P::Control<'_>,
+    ) -> std::result::Result<bool, P::Error> {
+        if recorded == self.digest {
+            return Ok(true);
+        }
+        if self.kind != RecordKind::EvidenceRef {
+            return Ok(false);
+        }
+        const EXPECTED_TRIPLE: &str = "urn:x-sparkles:evidence:expectedTriple";
+        let has_blank_expected = self.triples.iter().any(|t| {
+            t.predicate.as_str() == EXPECTED_TRIPLE
+                && matches!(&t.object, Term::Triple(inner) if super::prepare::has_blank(inner))
+        });
+        if !has_blank_expected {
+            return Ok(false);
+        }
+        let legacy = legacy_record_digest(self.kind, &self.triples, &control)?;
+        Ok(legacy.as_bytes() == recorded.as_ref())
+    }
+}
+
+/// A stored fact commit that the operation keeps readable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HeldCommit {
+    pub branch: Uuid,
+    pub commit: u64,
+}
+
+/// A planned source hold commit and the dataset that serves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DatasetHeldCommit {
+    pub dataset: Uuid,
+    pub commit: HeldCommit,
+}
+
+/// A proposal's records with their identities and immutable content.
+#[derive(Clone, Debug)]
+pub struct Plan<P: Primitives = DefaultPrimitives> {
+    pub operation: Uuid,
+    pub operation_iri: NamedNode,
+    /// The digest that identifies the request's payload for idempotency: the prepared
+    /// input's body digest and the chosen graphs.
+    pub payload_digest: P::Digest,
+    pub records: Vec<PlannedRecord<P>>,
+    /// The distinct graphs the operation writes, sorted.
+    pub graphs: Vec<NamedNode>,
+    /// The local stored facts the operation holds, sorted by branch and commit.
+    pub held: Vec<HeldCommit>,
+    held_in: Vec<DatasetHeldCommit>,
+    principal: NamedNode,
+    idempotency_key: Option<String>,
+    /// `<source> a ev:Source` in the source-record graph.
+    sources: Vec<NamedNode>,
+    source_graph: Option<NamedNode>,
+}
+
+/// The fields of one publication that the server fixes under the writer.
+#[derive(Clone, Copy, Debug)]
+pub struct Stamp {
+    pub dataset: Uuid,
+    /// The branch the commit publishes on.
+    pub branch: Uuid,
+    pub commit: u64,
+    pub time_ms: i64,
+}
+
+fn choose(role: &str, configured: &[String], requested: Option<&NamedNode>) -> Result<NamedNode> {
+    match requested {
+        Some(g) if configured.iter().any(|c| c == g.as_str()) => Ok(g.clone()),
+        Some(g) => Err(Error::invalid(format!(
+            "{role}Graph: <{}> is not a {role} graph of the evidence settings",
+            g.as_str()
+        ))),
+        None => match configured {
+            [one] => NamedNode::new(one.as_str())
+                .map_err(|e| Error::invalid(format!("{role} graph: {e}"))),
+            [] => Err(Error::invalid(format!(
+                "the evidence settings name no {role} graph"
+            ))),
+            _ => Err(Error::invalid(format!(
+                "{role}Graph: the evidence settings name more than one {role} graph; name one"
+            ))),
+        },
+    }
+}
+
+#[doc(hidden)]
+pub fn no_blank(field: &str, term: &Term) -> Result<()> {
+    fn blank(term: &Term) -> bool {
+        match term {
+            Term::BlankNode(_) => true,
+            Term::Triple(t) => {
+                matches!(t.subject, NamedOrBlankNode::BlankNode(_)) || blank(&t.object)
+            }
+            _ => false,
+        }
+    }
+    if blank(term) {
+        return Err(Error::invalid(format!(
+            "{field}: a blank node is not durable record content; use an IRI"
+        )));
+    }
+    Ok(())
+}
+
+struct Builder<'i, 'c> {
+    ns: IdentityNamespace,
+    control: &'c dyn ControlCheck,
+    local: BTreeMap<&'i str, NamedNode>,
+}
+
+impl Builder<'_, '_> {
+    fn mint(&self, kind: RecordKind, scope: &str, occurrence: &str) -> Result<NamedNode> {
+        self.ns.record_id_str(kind, scope, occurrence, self.control)
+    }
+
+    fn resolve<R: AsRecordRef>(&self, reference: &R) -> Result<NamedNode> {
+        match reference.view() {
+            RecordRefView::Existing(iri) => Ok(iri.clone()),
+            RecordRefView::Local(k) => self
+                .local
+                .get(k)
+                .cloned()
+                .ok_or_else(|| Error::invalid(format!("unknown batch record {k}"))),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub struct Record {
+    pub subject: NamedNode,
+    pub triples: Vec<Triple>,
+}
+
+impl Record {
+    pub fn new(subject: &NamedNode, kind: RecordKind) -> Record {
+        let mut r = Record {
+            subject: subject.clone(),
+            triples: Vec::new(),
+        };
+        r.add(
+            rdf_type(),
+            NamedNode::new_unchecked(super::primitives::kind_iri(kind)),
+        );
+        r
+    }
+
+    pub fn add(&mut self, p: NamedNode, o: impl Into<Term>) {
+        self.triples
+            .push(Triple::new(self.subject.clone(), p, o.into()));
+    }
+
+    fn on(&mut self, s: &NamedNode, p: NamedNode, o: impl Into<Term>) {
+        self.triples.push(Triple::new(s.clone(), p, o.into()));
+    }
+
+    /// The claim's C27 validity record (spec C27 §4.4): its interval, boundaries and
+    /// normalization as fragment IRIs of the claim, with known instants in UTC.
+    fn validity(&mut self, v: &ValidityInput) -> Result<()> {
+        let at = |fragment: &str| {
+            NamedNode::new_unchecked(format!("{}#{fragment}", self.subject.as_str()))
+        };
+        let (interval, start, end, normalization) = (
+            at("validity"),
+            at("validity-start"),
+            at("validity-end"),
+            at("validity-normalization"),
+        );
+        self.add(vt("validDuring"), interval.clone());
+        self.on(&interval, rdf_type(), vt("Interval"));
+        self.on(&interval, vt("start"), start.clone());
+        self.on(&interval, vt("end"), end.clone());
+        self.on(&interval, vt("normalization"), normalization.clone());
+        self.boundary(&start, &v.start)?;
+        self.boundary(&end, &v.end)?;
+        let n = &v.normalization;
+        self.on(&normalization, rdf_type(), vt("Normalization"));
+        self.on(&normalization, vt("status"), vt(n.status.local()));
+        self.on(&normalization, vt("method"), n.method.clone());
+        self.on(
+            &normalization,
+            vt("methodVersion"),
+            string(&n.method_version),
+        );
+        self.on(&normalization, vt("calendar"), n.calendar.clone());
+        if let Some(p) = &n.timezone_policy {
+            self.on(&normalization, vt("timezonePolicy"), string(p));
+        }
+        if let Some(v) = &n.tzdb_version {
+            self.on(&normalization, vt("tzdbVersion"), string(v));
+        }
+        if let Some(f) = n.fold_choice {
+            self.on(&normalization, vt("foldChoice"), string(f.as_str()));
+        }
+        Ok(())
+    }
+
+    fn boundary(&mut self, node: &NamedNode, b: &BoundaryInput) -> Result<()> {
+        self.on(node, rdf_type(), vt("Boundary"));
+        let source = match b {
+            BoundaryInput::Known {
+                earliest,
+                latest,
+                precision,
+                source_value,
+            } => {
+                self.on(node, vt("kind"), vt("Known"));
+                self.on(
+                    node,
+                    vt("earliest"),
+                    super::prepare::validity_utc(earliest)?,
+                );
+                self.on(node, vt("latest"), super::prepare::validity_utc(latest)?);
+                self.on(node, vt("precision"), precision.clone());
+                Some(source_value)
+            }
+            BoundaryInput::Unknown { source_value } => {
+                self.on(node, vt("kind"), vt("Unknown"));
+                source_value.as_ref()
+            }
+            BoundaryInput::Unbounded { source_value } => {
+                self.on(node, vt("kind"), vt("Unbounded"));
+                source_value.as_ref()
+            }
+        };
+        if let Some(value) = source {
+            self.on(node, vt("sourceValue"), string(value));
+        }
+        Ok(())
+    }
+
+    fn method<P: Primitives>(&mut self, method: &MethodRef<P>) {
+        self.add(ev("method"), method.method.clone());
+        self.add(ev("methodVersion"), string(method.version.as_ref()));
+    }
+
+    fn scope(&mut self, field: &str, scope: &super::Scope) -> Result<()> {
+        for (predicate, values) in scope {
+            let p = NamedNode::new(predicate.as_str())
+                .map_err(|e| Error::invalid(format!("{field}.scope: {e}")))?;
+            for value in values {
+                no_blank(&format!("{field}.scope"), value)?;
+                self.add(p.clone(), value.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn confidence<P: Primitives>(&mut self, local: &str, value: Option<&Confidence<P>>) {
+        let Some(value) = value else {
+            return;
+        };
+        let node = NamedNode::new_unchecked(format!("{}#{local}", self.subject.as_str()));
+        self.add(ev(local), node.clone());
+        self.on(&node, rdf_type(), ev("Confidence"));
+        self.on(&node, ev("value"), value.value.clone());
+        self.on(&node, ev("scale"), value.scale.clone());
+        self.on(&node, prov("wasAttributedTo"), value.evaluator.clone());
+        if let Some(method) = &value.method {
+            self.on(&node, ev("method"), method.method.clone());
+            self.on(&node, ev("methodVersion"), string(method.version.as_ref()));
+        }
+    }
+}
+
+/// Deterministically relabel blank nodes inside a single triple (including nested
+/// triple terms) to `b0`, `b1`, … in `subject -> object` encounter order. Ground
+/// triples are returned unchanged. Two triples are isomorphic iff their canonicalized
+/// forms are equal, so `ev:expectedTriple` hashes identically before and after scoped
+/// blank-node allocation in the store.
+#[doc(hidden)]
+pub fn canonicalize_triple_blanks(triple: &Triple) -> Triple {
+    fn relabel_blank(b: &oxrdf::BlankNode, map: &mut BTreeMap<String, String>) -> oxrdf::BlankNode {
+        let next = map.len();
+        let label = map
+            .entry(b.as_str().to_string())
+            .or_insert_with(|| format!("b{next}"));
+        oxrdf::BlankNode::new_unchecked(label.as_str())
+    }
+    fn relabel_term(term: &Term, map: &mut BTreeMap<String, String>) -> Term {
+        match term {
+            Term::BlankNode(b) => Term::BlankNode(relabel_blank(b, map)),
+            Term::Triple(t) => Term::Triple(Box::new(relabel_triple(t, map))),
+            other => other.clone(),
+        }
+    }
+    fn relabel_triple(t: &Triple, map: &mut BTreeMap<String, String>) -> Triple {
+        let subject = match &t.subject {
+            NamedOrBlankNode::BlankNode(b) => NamedOrBlankNode::BlankNode(relabel_blank(b, map)),
+            NamedOrBlankNode::NamedNode(n) => NamedOrBlankNode::NamedNode(n.clone()),
+        };
+        let object = relabel_term(&t.object, map);
+        Triple::new(subject, t.predicate.clone(), object)
+    }
+    if !super::prepare::has_blank(triple) {
+        return triple.clone();
+    }
+    let mut map = BTreeMap::new();
+    relabel_triple(triple, &mut map)
+}
+
+/// The digest of a record's immutable content: the sorted digests of its triples,
+/// framed under the record kind, without the large values listed in [`LARGE`].
+/// Blank nodes inside a stored fact's `ev:expectedTriple` are canonicalized in
+/// deterministic traversal order so the digest survives scoped storage allocation.
+/// Exact raw triples are deduplicated before blank-node canonicalization so two
+/// distinct RDF `ev:expectedTriple` values whose blank nodes differ never collapse
+/// to a single digest.
+pub fn record_digest(
+    kind: RecordKind,
+    triples: &[Triple],
+    control: &dyn ControlCheck,
+) -> Result<Sha256Digest> {
+    const EXPECTED_TRIPLE: &str = "urn:x-sparkles:evidence:expectedTriple";
+    let mut seen_raw: std::collections::HashSet<&Triple> =
+        std::collections::HashSet::with_capacity(triples.len());
+    let mut seen_large: BTreeSet<&str> = BTreeSet::new();
+    let mut each = Vec::with_capacity(triples.len());
+    for t in triples {
+        if LARGE.contains(&t.predicate.as_str()) {
+            // which form of retained content the record has is part of its identity,
+            // so that a metadata-only rendition never stands for one with text
+            if !seen_large.insert(t.predicate.as_str()) {
+                continue;
+            }
+            let mut frame = FrameHash::new(b"sparkles-evidence-record-retained-v1", control)?;
+            frame.field(1, t.predicate.as_str().as_bytes())?;
+            each.push(frame.finish()?);
+            continue;
+        }
+        if !seen_raw.insert(t) {
+            continue;
+        }
+        let mut frame = FrameHash::new(b"sparkles-evidence-record-triple-v1", control)?;
+        if t.predicate.as_str() == EXPECTED_TRIPLE
+            && let Term::Triple(inner) = &t.object
+            && super::prepare::has_blank(inner)
+        {
+            let canon = Triple::new(
+                t.subject.clone(),
+                t.predicate.clone(),
+                Term::Triple(Box::new(canonicalize_triple_blanks(inner))),
+            );
+            frame.triple(&canon)?;
+        } else {
+            frame.triple(t)?;
+        }
+        each.push(frame.finish()?);
+    }
+    each.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let mut frame = FrameHash::new(b"sparkles-evidence-record-v1", control)?;
+    frame.field(20, &[kind.tag()])?;
+    for d in &each {
+        frame.field(12, d.as_bytes())?;
+    }
+    frame.finish()
+}
+
+/// Legacy pre-canonicalization record digest that hashes caller blank-node labels
+/// verbatim, used only to recognize existing stored-fact `EvidenceRef` records on
+/// proposal replay and equal-record reuse after upgrade.
+pub fn legacy_record_digest(
+    kind: RecordKind,
+    triples: &[Triple],
+    control: &dyn ControlCheck,
+) -> Result<Sha256Digest> {
+    let mut each = Vec::with_capacity(triples.len());
+    for t in triples {
+        if LARGE.contains(&t.predicate.as_str()) {
+            let mut frame = FrameHash::new(b"sparkles-evidence-record-retained-v1", control)?;
+            frame.field(1, t.predicate.as_str().as_bytes())?;
+            each.push(frame.finish()?);
+            continue;
+        }
+        let mut frame = FrameHash::new(b"sparkles-evidence-record-triple-v1", control)?;
+        frame.triple(t)?;
+        each.push(frame.finish()?);
+    }
+    each.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    each.dedup();
+    let mut frame = FrameHash::new(b"sparkles-evidence-record-v1", control)?;
+    frame.field(20, &[kind.tag()])?;
+    for d in &each {
+        frame.field(12, d.as_bytes())?;
+    }
+    frame.finish()
+}
+
+/// Mint the records of `prepared` for the dataset `dataset` under `settings`, with
+/// their immutable content and the graphs they go to. Source revisions, renditions and
+/// passages go to the source-record graph, and evidence references, claims, evidence
+/// links and assessments to the proposal graph. Refuses a batch without records, a
+/// graph the settings do not give the role, blank nodes in record content other than
+/// a stored fact's expected triple, source-revision self-links or cycles, and an
+/// assessment cycle.
+pub fn plan<'i>(
+    prepared: &PreparedInput<'i>,
+    dataset: Uuid,
+    settings: &Settings,
+    options: &ProposalOptions<'_>,
+    control: &dyn ControlCheck,
+) -> Result<Plan> {
+    plan_with(prepared, dataset, settings.as_ref(), options, control)
+}
+
+#[doc(hidden)]
+pub fn plan_with<'i, P: Primitives>(
+    prepared: &PreparedInput<'i, P>,
+    dataset: Uuid,
+    settings: SettingsRef<'_>,
+    options: &ProposalOptions<'_>,
+    control: &dyn ControlCheck,
+) -> Result<Plan<P>> {
+    control.check()?;
+    let input = prepared.input();
+    if !settings.enabled {
+        return Err(Error::UnsupportedProfile(
+            "the evidence profile is not enabled in this dataset".into(),
+        ));
+    }
+    let sources_used =
+        !(input.revisions.is_empty() && input.renditions.is_empty() && input.passages.is_empty());
+    let proposals_used = !(input.references.is_empty()
+        && input.claims.is_empty()
+        && input.links.is_empty()
+        && input.assessments.is_empty());
+    let identities_used = !input.identities.is_empty();
+    if !sources_used && !proposals_used && !identities_used {
+        return Err(Error::invalid("a proposal holds at least one record"));
+    }
+    if options.identity_graph.is_some() && !identities_used {
+        return Err(Error::invalid(
+            "identityGraph: the proposal has no identity proposal",
+        ));
+    }
+    if options.source_graph.is_some() && !sources_used {
+        return Err(Error::invalid(
+            "sourceGraph: the proposal has no source revision, rendition or passage",
+        ));
+    }
+    if options.proposal_graph.is_some() && !proposals_used {
+        return Err(Error::invalid(
+            "proposalGraph: the proposal has no reference, claim, link or assessment",
+        ));
+    }
+    let source_graph = sources_used
+        .then(|| choose("source", settings.source_records, options.source_graph))
+        .transpose()?;
+    let proposal_graph = proposals_used
+        .then(|| choose("proposal", settings.proposals, options.proposal_graph))
+        .transpose()?;
+    let identity_graph = identities_used
+        .then(|| choose("identity", settings.identity, options.identity_graph))
+        .transpose()?;
+    if let Some(k) = options.idempotency_key
+        && (k.is_empty() || k.len() > 256)
+    {
+        return Err(Error::invalid("idempotencyKey has 1 to 256 bytes"));
+    }
+    let operation = match options.idempotency_key {
+        Some(k) => operation_id(dataset, options.principal, k),
+        None => Uuid::new_v4(),
+    };
+    let mut payload = FrameHash::new(b"sparkles-evidence-proposal-v1", control)?;
+    payload.field(12, prepared.body_digest().as_ref())?;
+    for g in [&source_graph, &proposal_graph] {
+        payload.field(13, g.as_ref().map_or("", |g| g.as_str()).as_bytes())?;
+    }
+    // only a batch with identity proposals frames its identity graph, so that the
+    // payload digests of other batches stay as they were
+    if let Some(g) = &identity_graph {
+        payload.field(14, g.as_str().as_bytes())?;
+    }
+    let payload_digest = P::Digest::from(*payload.finish()?.as_bytes());
+
+    let mut b = Builder {
+        ns: IdentityNamespace::new(dataset, options.principal.clone())?,
+        control,
+        local: BTreeMap::new(),
+    };
+    let mut records: Vec<PlannedRecord<P>> = Vec::new();
+    let mut sources: Vec<NamedNode> = Vec::new();
+    let push = |records: &mut Vec<PlannedRecord<P>>,
+                key: &str,
+                kind: RecordKind,
+                r: Record,
+                graph: &NamedNode|
+     -> Result<()> {
+        let digest = P::Digest::from(*record_digest(kind, &r.triples, control)?.as_bytes());
+        records.push(PlannedRecord {
+            key: key.to_string(),
+            kind,
+            iri: r.subject,
+            graph: graph.clone(),
+            digest,
+            triples: r.triples,
+        });
+        Ok(())
+    };
+    // Source revisions are identified by their own content, so every revision IRI is
+    // known before a lineage reference to another revision of the batch is encoded.
+    for source in &input.revisions {
+        let content = &prepared.content()[source.key.as_ref()];
+        let mut occurrence = content.digest.to_string();
+        if let Some(v) = &source.upstream_version {
+            occurrence.push(' ');
+            occurrence.push_str(v.as_ref());
+        }
+        let iri = b.mint(
+            RecordKind::SourceRevision,
+            source.source_key.as_ref(),
+            &occurrence,
+        )?;
+        b.local.insert(source.key.as_ref(), iri);
+    }
+    let sg = source_graph.as_ref();
+    let pg = proposal_graph.as_ref();
+    // Reject self-links and cycles across batch revisions after all revision IRIs are
+    // minted, catching local, existing-IRI and mixed references alike.
+    if input.revisions.iter().any(|r| r.was_revision_of.is_some()) {
+        let mut links: BTreeMap<&str, NamedNode> = BTreeMap::new();
+        for source in &input.revisions {
+            let Some(predecessor) = &source.was_revision_of else {
+                continue;
+            };
+            let iri = &b.local[source.key.as_ref()];
+            let pred = b.resolve(predecessor)?;
+            if pred == *iri {
+                return Err(Error::invalid(
+                    "revisions.wasRevisionOf: a source revision cannot revise itself",
+                ));
+            }
+            links.insert(iri.as_str(), pred);
+        }
+        let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+        let mut path: Vec<&str> = Vec::new();
+        for &start in links.keys() {
+            if state.get(start).copied().unwrap_or(0) != 0 {
+                continue;
+            }
+            path.clear();
+            let mut cur = start;
+            loop {
+                control.check()?;
+                state.insert(cur, 1);
+                path.push(cur);
+                let Some(next) = links.get(cur) else {
+                    break;
+                };
+                let next = next.as_str();
+                match state.get(next).copied().unwrap_or(0) {
+                    1 => {
+                        return Err(Error::invalid(
+                            "revisions.wasRevisionOf: the batch's source revisions revise each other in a cycle",
+                        ));
+                    }
+                    2 => break,
+                    _ => {
+                        if !links.contains_key(next) {
+                            break;
+                        }
+                        cur = next;
+                    }
+                }
+            }
+            for &node in &path {
+                state.insert(node, 2);
+            }
+        }
+    }
+    for source in &input.revisions {
+        control.check()?;
+        let iri = b.local[source.key.as_ref()].clone();
+        let content = &prepared.content()[source.key.as_ref()];
+        let mut r = Record::new(&iri, RecordKind::SourceRevision);
+        r.add(prov("specializationOf"), source.source.clone());
+        if !sources.contains(&source.source) {
+            sources.push(source.source.clone());
+        }
+        r.add(ev("contentDigest"), string(&content.digest.to_string()));
+        r.add(ev("sourceKey"), string(source.source_key.as_ref()));
+        if let Some(v) = &source.upstream_version {
+            r.add(ev("upstreamVersion"), string(v.as_ref()));
+        }
+        if let Some(predecessor) = &source.was_revision_of {
+            r.add(prov("wasRevisionOf"), b.resolve(predecessor)?);
+        }
+        if let SourceContentView::Retained { bytes, .. } = source.content.view() {
+            r.add(ev("retainedBytes"), base64_literal(bytes));
+        }
+        for locator in &source.metadata.locators {
+            r.add(ev("locator"), locator.clone());
+        }
+        for rights in &source.metadata.reported_rights {
+            no_blank("revisions.reportedRights", rights)?;
+            r.add(ev("reportedRights"), rights.clone());
+        }
+        if let Some(t) = &source.times.published_at {
+            r.add(ev("publishedAt"), t.clone());
+        }
+        if let Some(t) = &source.times.reported_available_at {
+            r.add(ev("reportedAvailableAt"), t.clone());
+        }
+        for upstream in &source.lineage.upstream_revisions {
+            r.add(ev("upstreamSource"), b.resolve(upstream)?);
+        }
+        for family in &source.lineage.families {
+            r.add(ev("sourceFamily"), family.clone());
+        }
+        push(
+            &mut records,
+            source.key.as_ref(),
+            RecordKind::SourceRevision,
+            r,
+            sg.expect("source graph"),
+        )?;
+    }
+    for rendition in &input.renditions {
+        control.check()?;
+        let revision = b.resolve(&rendition.revision)?;
+        let iri = b.mint(
+            RecordKind::Rendition,
+            revision.as_str(),
+            rendition.occurrence_key.as_ref(),
+        )?;
+        let content = &prepared.content()[rendition.key.as_ref()];
+        let mut r = Record::new(&iri, RecordKind::Rendition);
+        r.add(prov("wasDerivedFrom"), revision);
+        r.method(&rendition.conversion);
+        r.add(ev("contentDigest"), string(&content.digest.to_string()));
+        r.add(ev("mediaType"), string(&rendition.media_type));
+        if let Some(l) = &rendition.language {
+            r.add(ev("language"), string(l));
+        }
+        match rendition.content.view() {
+            RenditionContentView::NormalizedText(text) => r.add(ev("normalizedText"), string(text)),
+            RenditionContentView::RetainedBytes(bytes) => {
+                r.add(ev("retainedBytes"), base64_literal(bytes))
+            }
+            RenditionContentView::MetadataOnly(_) => {}
+        }
+        b.local.insert(rendition.key.as_ref(), iri);
+        push(
+            &mut records,
+            rendition.key.as_ref(),
+            RecordKind::Rendition,
+            r,
+            sg.expect("source graph"),
+        )?;
+    }
+    for passage in &input.passages {
+        control.check()?;
+        let revision = b.resolve(&passage.revision)?;
+        let rendition = b.resolve(&passage.rendition)?;
+        let iri = b.mint(
+            RecordKind::Passage,
+            rendition.as_str(),
+            passage.occurrence_key.as_ref(),
+        )?;
+        let mut r = Record::new(&iri, RecordKind::Passage);
+        r.add(oa("hasSource"), rendition);
+        r.add(ev("sourceRevision"), revision);
+        let selector = NamedNode::new_unchecked(format!("{}#selector", iri.as_str()));
+        r.add(oa("hasSelector"), selector.clone());
+        r.on(&selector, rdf_type(), oa("TextPositionSelector"));
+        r.on(&selector, oa("start"), integer(passage.start));
+        r.on(&selector, oa("end"), integer(passage.end));
+        r.add(ev("textDigest"), string(&passage.text_digest.to_string()));
+        if let Some(q) = &passage.quote {
+            r.add(oa("exact"), string(q));
+        }
+        b.local.insert(passage.key.as_ref(), iri);
+        push(
+            &mut records,
+            passage.key.as_ref(),
+            RecordKind::Passage,
+            r,
+            sg.expect("source graph"),
+        )?;
+    }
+    let mut held = Vec::new();
+    for reference in &input.references {
+        control.check()?;
+        let (scope, mut r_fields): (String, Vec<(NamedNode, Term)>) = match reference.target.view()
+        {
+            EvidenceRefTargetView::StoredFact(fact) => {
+                held.push(DatasetHeldCommit {
+                    dataset: fact.dataset,
+                    commit: HeldCommit {
+                        branch: fact.branch,
+                        commit: fact.commit,
+                    },
+                });
+                let mut fields = vec![
+                    (ev("datasetId"), string(&fact.dataset.to_string())),
+                    (ev("branchId"), string(&fact.branch.to_string())),
+                    (ev("commit"), integer(fact.commit)),
+                    (
+                        ev("expectedTriple"),
+                        Term::Triple(Box::new(fact.expected.clone())),
+                    ),
+                ];
+                match &fact.graph {
+                    GraphIdentity::Default => {
+                        fields.push((ev("graphKind"), ev("DefaultGraph").into()));
+                    }
+                    GraphIdentity::Named(g) => {
+                        fields.push((ev("graphKind"), ev("NamedGraph").into()));
+                        fields.push((ev("graph"), g.clone().into()));
+                    }
+                }
+                match &fact.anchor {
+                    None => {}
+                    Some(BlankAnchor::Reifier(n)) => fields.push((ev("reifier"), n.clone().into())),
+                    Some(BlankAnchor::ImportMap(n)) => {
+                        fields.push((ev("skolemMap"), n.clone().into()))
+                    }
+                }
+                (
+                    format!(
+                        "{EV}storedFact:{}:{}:{}",
+                        fact.dataset, fact.branch, fact.commit
+                    ),
+                    fields,
+                )
+            }
+            EvidenceRefTargetView::Passage {
+                revision,
+                rendition,
+                passage,
+            } => {
+                let passage = b.resolve(passage)?;
+                (
+                    passage.as_str().to_string(),
+                    vec![
+                        (ev("sourceRevision"), b.resolve(revision)?.into()),
+                        (ev("rendition"), b.resolve(rendition)?.into()),
+                        (ev("passage"), passage.into()),
+                    ],
+                )
+            }
+            EvidenceRefTargetView::Structured {
+                revision,
+                pointer,
+                method,
+                value_digest,
+            } => {
+                let revision = b.resolve(revision)?;
+                (
+                    revision.as_str().to_string(),
+                    vec![
+                        (ev("sourceRevision"), revision.into()),
+                        (ev("jsonPointer"), string(pointer)),
+                        (ev("valueDigest"), string(&value_digest.to_string())),
+                        (ev("method"), method.method.clone().into()),
+                        (ev("methodVersion"), string(method.version.as_ref())),
+                    ],
+                )
+            }
+        };
+        let iri = b.mint(
+            RecordKind::EvidenceRef,
+            &scope,
+            reference.occurrence_key.as_ref(),
+        )?;
+        let mut r = Record::new(&iri, RecordKind::EvidenceRef);
+        for (p, o) in r_fields.drain(..) {
+            r.add(p, o);
+        }
+        b.local.insert(reference.key.as_ref(), iri);
+        push(
+            &mut records,
+            reference.key.as_ref(),
+            RecordKind::EvidenceRef,
+            r,
+            pg.expect("proposal graph"),
+        )?;
+    }
+    for claim in &input.claims {
+        control.check()?;
+        let revision = b.resolve(&claim.revision)?;
+        no_blank(
+            "claims.proposition",
+            &Term::Triple(Box::new(claim.proposition.clone())),
+        )?;
+        let iri = b.mint(
+            RecordKind::Claim,
+            revision.as_str(),
+            claim.occurrence_key.as_ref(),
+        )?;
+        let mut r = Record::new(&iri, RecordKind::Claim);
+        r.add(
+            NamedNode::new_unchecked(RDF_REIFIES),
+            Term::Triple(Box::new(claim.proposition.clone())),
+        );
+        r.add(
+            ev("claimKind"),
+            ev(match claim.kind {
+                ClaimKind::Reported => "Reported",
+                ClaimKind::Observation => "Observation",
+                ClaimKind::Hypothesis => "Hypothesis",
+                ClaimKind::Preference => "Preference",
+            }),
+        );
+        r.add(
+            ev("polarity"),
+            ev(match claim.polarity {
+                Polarity::Positive => "Positive",
+                Polarity::Negative => "Negative",
+                Polarity::Uncertain => "Uncertain",
+            }),
+        );
+        r.add(prov("wasDerivedFrom"), revision);
+        r.add(prov("wasAttributedTo"), claim.attributed_author.clone());
+        r.scope("claims", &claim.scope)?;
+        r.confidence("sourceConfidence", claim.confidence.source.as_ref());
+        r.confidence("extractionConfidence", claim.confidence.extraction.as_ref());
+        r.confidence("analystConfidence", claim.confidence.analyst.as_ref());
+        if let Some(validity) = &claim.validity {
+            r.validity(validity)?;
+        }
+        b.local.insert(claim.key.as_ref(), iri);
+        push(
+            &mut records,
+            claim.key.as_ref(),
+            RecordKind::Claim,
+            r,
+            pg.expect("proposal graph"),
+        )?;
+    }
+    // Identity proposals are scoped by their set of entities.
+    if let Some(ig) = identity_graph.as_ref() {
+        for identity in &input.identities {
+            control.check()?;
+            let mut entities: Vec<&NamedNode> = identity.entities.iter().collect();
+            entities.sort();
+            let mut scope = FrameHash::new(b"sparkles-evidence-identity-scope-v1", control)?;
+            for e in &entities {
+                scope.field(13, e.as_str().as_bytes())?;
+            }
+            let scope = scope.finish()?.to_string();
+            let iri = b.mint(
+                RecordKind::IdentityProposal,
+                &scope,
+                identity.occurrence_key.as_ref(),
+            )?;
+            let mut r = Record::new(&iri, RecordKind::IdentityProposal);
+            for e in entities {
+                r.add(ev("entity"), e.clone());
+            }
+            r.add(ev("relation"), ev(identity.relation.local()));
+            if let Some(p) = &identity.preferred {
+                r.add(ev("preferredEntity"), p.clone());
+            }
+            r.add(prov("wasAttributedTo"), identity.attributed_author.clone());
+            if let Some(method) = &identity.method {
+                r.method(method);
+            }
+            b.local.insert(identity.key.as_ref(), iri);
+            push(
+                &mut records,
+                identity.key.as_ref(),
+                RecordKind::IdentityProposal,
+                r,
+                ig,
+            )?;
+        }
+    }
+    // An assessment's identity is scoped by its target, which may be another
+    // assessment of the batch, so they are minted once their targets are known.
+    let mut pending: Vec<&super::AssessmentInput<P>> = input.assessments.iter().collect();
+    while !pending.is_empty() {
+        control.check()?;
+        let before = pending.len();
+        let mut later = Vec::new();
+        for assessment in pending {
+            let Ok(target) = b.resolve(&assessment.target) else {
+                later.push(assessment);
+                continue;
+            };
+            let Ok(inputs) = assessment
+                .inputs
+                .iter()
+                .map(|i| b.resolve(i))
+                .collect::<Result<std::collections::BTreeSet<NamedNode>>>()
+            else {
+                later.push(assessment);
+                continue;
+            };
+            no_blank("assessments.conclusion", &assessment.conclusion)?;
+            let iri = b.mint(
+                RecordKind::Assessment,
+                target.as_str(),
+                assessment.occurrence_key.as_ref(),
+            )?;
+            let mut r = Record::new(&iri, RecordKind::Assessment);
+            r.add(ev("target"), target);
+            r.add(ev("conclusion"), assessment.conclusion.clone());
+            r.method(&assessment.method);
+            r.add(
+                ev("configurationDigest"),
+                string(&assessment.configuration_digest.to_string()),
+            );
+            r.add(ev("evaluatedAt"), assessment.evaluated_at.clone());
+            r.add(
+                prov("wasAttributedTo"),
+                assessment.attributed_evaluator.clone(),
+            );
+            r.confidence("analystConfidence", assessment.confidence.as_ref());
+            r.scope("assessments", &assessment.scope)?;
+            for input in inputs {
+                r.add(prov("used"), input);
+            }
+            b.local.insert(assessment.key.as_ref(), iri);
+            push(
+                &mut records,
+                assessment.key.as_ref(),
+                RecordKind::Assessment,
+                r,
+                pg.expect("proposal graph"),
+            )?;
+        }
+        if later.len() == before {
+            return Err(Error::invalid(
+                "assessments: the batch's assessments target or use each other in a cycle",
+            ));
+        }
+        pending = later;
+    }
+    for link in &input.links {
+        control.check()?;
+        let target = b.resolve(&link.target)?;
+        let iri = b.mint(
+            RecordKind::EvidenceLink,
+            target.as_str(),
+            link.occurrence_key.as_ref(),
+        )?;
+        let mut r = Record::new(&iri, RecordKind::EvidenceLink);
+        r.add(ev("target"), target);
+        r.add(ev("evidence"), b.resolve(&link.evidence)?);
+        r.add(
+            ev("relation"),
+            ev(match link.relation {
+                EvidenceRelation::Supports => "Supports",
+                EvidenceRelation::Contradicts => "Contradicts",
+                EvidenceRelation::Mentions => "Mentions",
+            }),
+        );
+        r.add(prov("wasAttributedTo"), link.attributed_author.clone());
+        b.local.insert(link.key.as_ref(), iri);
+        push(
+            &mut records,
+            link.key.as_ref(),
+            RecordKind::EvidenceLink,
+            r,
+            pg.expect("proposal graph"),
+        )?;
+    }
+    // Distinct aliases can mint one identity, as two occurrences with the same keys.
+    let mut seen = std::collections::BTreeSet::new();
+    for r in &records {
+        if !seen.insert(r.iri.as_str()) {
+            return Err(Error::invalid(format!(
+                "{}: another record of the batch has the same identity; give it another occurrence key",
+                r.key
+            )));
+        }
+    }
+    held.sort_unstable();
+    held.dedup();
+    let mut graphs: Vec<NamedNode> = source_graph
+        .iter()
+        .chain(&proposal_graph)
+        .chain(&identity_graph)
+        .cloned()
+        .collect();
+    graphs.sort();
+    graphs.dedup();
+    Ok(Plan {
+        operation,
+        operation_iri: operation_iri(operation),
+        payload_digest,
+        records,
+        graphs,
+        held: held
+            .iter()
+            .filter(|c| c.dataset == dataset)
+            .map(|c| c.commit)
+            .collect(),
+        held_in: held,
+        principal: options.principal.clone(),
+        idempotency_key: options.idempotency_key.map(str::to_owned),
+        sources,
+        source_graph,
+    })
+}
+
+fn base64_literal(bytes: &[u8]) -> Term {
+    Literal::new_typed_literal(
+        base64::engine::general_purpose::STANDARD.encode(bytes),
+        NamedNode::new_unchecked(format!("{XSD}base64Binary")),
+    )
+    .into()
+}
+
+/// Changes to these predicates can alter an operation's hold account.
+pub fn operation_hold_predicates() -> [NamedNode; 2] {
+    [rdf_type(), ev("sourceHoldSets")]
+}
+
+#[doc(hidden)]
+pub fn hold_set_digest(dataset: Uuid, commits: impl IntoIterator<Item = HeldCommit>) -> String {
+    use sha2::Sha256;
+    let mut hash = Sha256::new();
+    hash.update(b"sparkles-evidence-hold-set-v1\0");
+    hash.update(dataset.as_bytes());
+    for commit in commits {
+        hash.update(commit.branch.as_bytes());
+        hash.update(commit.commit.to_be_bytes());
+    }
+    Sha256Digest(hash.finalize().into()).to_string()
+}
+
+impl<P: Primitives> Plan<P> {
+    /// Every held commit, sorted by dataset, branch and commit.
+    pub fn held_in(&self) -> &[DatasetHeldCommit] {
+        &self.held_in
+    }
+
+    /// Every quad the operation publishes, given the commit's `stamp`, the protection
+    /// nonce of each graph it writes, and the hold it acquired. `skip[i]` leaves out the
+    /// record `records[i]`, which an earlier operation already published with equal
+    /// content. The operation's description and receipt go to every graph it writes,
+    /// each with that graph's nonce. A source revision's `ev:firstAvailableAt` is the
+    /// commit's time.
+    pub fn quads(
+        &self,
+        stamp: &Stamp,
+        protection: impl Fn(&NamedNode) -> Option<Uuid>,
+        hold: Option<Uuid>,
+        skip: &[bool],
+    ) -> std::result::Result<Vec<Quad>, P::Error> {
+        let mut out = publish_quads(
+            &Operation {
+                iri: &self.operation_iri,
+                principal: &self.principal,
+                payload_digest: Sha256Digest(*self.payload_digest.as_ref()),
+                idempotency_key: self.idempotency_key.as_deref(),
+                hold,
+                used: None,
+            },
+            &self.graphs,
+            &self.records,
+            stamp,
+            &protection,
+            skip,
+        )?;
+        let hold_sets = if hold.is_some() {
+            self.held_in
+                .chunk_by(|a, b| a.dataset == b.dataset)
+                .map(|set| hold_set_digest(set[0].dataset, set.iter().map(|c| c.commit)))
+                .collect::<Vec<_>>()
+                .join(",")
+        } else {
+            String::new()
+        };
+        for graph in &self.graphs {
+            out.push(Quad::new(
+                self.operation_iri.clone(),
+                ev("sourceHoldSets"),
+                string(&hold_sets),
+                GraphName::NamedNode(graph.clone()),
+            ));
+        }
+        if let Some(g) = &self.source_graph {
+            for s in &self.sources {
+                out.push(Quad::new(
+                    s.clone(),
+                    rdf_type(),
+                    ev("Source"),
+                    GraphName::NamedNode(g.clone()),
+                ));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The description of one typed operation.
+#[doc(hidden)]
+pub struct Operation<'a> {
+    pub iri: &'a NamedNode,
+    pub principal: &'a NamedNode,
+    pub payload_digest: Sha256Digest,
+    pub idempotency_key: Option<&'a str>,
+    pub hold: Option<Uuid>,
+    pub used: Option<&'a NamedNode>,
+}
+
+/// The operation's description in every graph of `graphs`, each with that graph's
+/// protection nonce, and every record of `records` not left out by `skip`, with its
+/// receipt, creation activity, nonce and record digest. A source revision's
+/// `ev:firstAvailableAt` and a withdrawal's `prov:invalidatedAtTime` are the commit's
+/// time. Every record graph must be among `graphs`.
+#[doc(hidden)]
+pub fn publish_quads<P: Primitives>(
+    op: &Operation<'_>,
+    graphs: &[NamedNode],
+    records: &[PlannedRecord<P>],
+    stamp: &Stamp,
+    protection: &dyn Fn(&NamedNode) -> Option<Uuid>,
+    skip: &[bool],
+) -> Result<Vec<Quad>> {
+    let time = date_time(stamp.time_ms);
+    let mut out = Vec::new();
+    let mut quad = |s: &NamedNode, p: NamedNode, o: Term, g: &NamedNode| {
+        out.push(Quad::new(s.clone(), p, o, GraphName::NamedNode(g.clone())));
+    };
+    let iri = op.iri;
+    for g in graphs {
+        let Some(nonce) = protection(g) else {
+            return Err(unprotected(g));
+        };
+        quad(iri, rdf_type(), ev("Operation").into(), g);
+        quad(iri, rdf_type(), prov("Activity").into(), g);
+        quad(
+            iri,
+            prov("wasAssociatedWith"),
+            op.principal.clone().into(),
+            g,
+        );
+        quad(iri, prov("endedAtTime"), time.clone().into(), g);
+        quad(iri, ev("datasetId"), string(&stamp.dataset.to_string()), g);
+        quad(iri, ev("branchId"), string(&stamp.branch.to_string()), g);
+        quad(iri, ev("commit"), integer(stamp.commit), g);
+        quad(
+            iri,
+            ev("payloadDigest"),
+            string(&op.payload_digest.to_string()),
+            g,
+        );
+        quad(iri, ev("graphProtection"), string(&nonce.to_string()), g);
+        if let Some(k) = op.idempotency_key {
+            quad(iri, ev("idempotencyKey"), string(k), g);
+        }
+        if let Some(h) = op.hold {
+            quad(iri, ev("sourceHold"), string(&h.to_string()), g);
+        }
+        if let Some(u) = op.used {
+            quad(iri, prov("used"), u.clone().into(), g);
+        }
+    }
+    for (i, r) in records.iter().enumerate() {
+        if skip.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        for t in &r.triples {
+            let NamedOrBlankNode::NamedNode(s) = &t.subject else {
+                unreachable!("record subjects are IRIs");
+            };
+            quad(s, t.predicate.clone(), t.object.clone(), &r.graph);
+        }
+        quad(
+            &r.iri,
+            ev("availabilityReceipt"),
+            iri.clone().into(),
+            &r.graph,
+        );
+        quad(&r.iri, prov("wasGeneratedBy"), iri.clone().into(), &r.graph);
+        // the record carries its graph's nonce itself, so that no record planted
+        // while the graph was detached can borrow a later operation's marker
+        let nonce = protection(&r.graph).ok_or_else(|| unprotected(&r.graph))?;
+        quad(
+            &r.iri,
+            ev("graphProtection"),
+            string(&nonce.to_string()),
+            &r.graph,
+        );
+        quad(
+            &r.iri,
+            ev("recordDigest"),
+            string(&r.digest.to_string()),
+            &r.graph,
+        );
+        match r.kind {
+            RecordKind::SourceRevision => quad(
+                &r.iri,
+                ev("firstAvailableAt"),
+                time.clone().into(),
+                &r.graph,
+            ),
+            RecordKind::Withdrawal => quad(
+                &r.iri,
+                prov("invalidatedAtTime"),
+                time.clone().into(),
+                &r.graph,
+            ),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The refusal of a write to a graph the evidence owner does not protect.
+pub fn unprotected(g: &NamedNode) -> Error {
+    Error::UnsupportedProfile(format!(
+        "graph <{}> is not protected by the evidence profile; record the evidence settings again",
+        g.as_str()
+    ))
+}
+
+// ------------------------------------------------------- reads under the writer ---
+
+/// A graph and its current protection nonce, `None` when it has none.
+pub type ProtectedGraph = (NamedNode, Option<Uuid>);
+
+/// An operation found in a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedOperation<P: Primitives = DefaultPrimitives> {
+    /// Whether every graph that describes the operation carries that graph's current
+    /// protection nonce.
+    pub authenticated: bool,
+    pub payload_digest: Option<P::Digest>,
+    pub branch: Option<Uuid>,
+    pub commit: Option<u64>,
+    /// When the operation published, as recorded.
+    pub ended_at: Option<Literal>,
+}
+
+/// A recorded operation and the hold ID reported in its original receipt.
+pub struct RecordedOperationDetails<P: Primitives = DefaultPrimitives> {
+    pub operation: RecordedOperation<P>,
+    pub source_hold: Option<Uuid>,
+}
+
+/// A record identity found in a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExistingRecord {
+    Absent,
+    /// The identity has content in `graph`, and nowhere else among the graphs looked at.
+    Present {
+        graph: NamedNode,
+        /// Its `ev:recordDigest`, when it has exactly one.
+        digest: Option<Sha256Digest>,
+        /// Whether its receipt carries the graph's current protection nonce.
+        authenticated: bool,
+    },
+    /// The identity has content in more than one graph.
+    Many,
+}
+
+/// Conservative heap byte charge for a retained [`NamedOrBlankNode`], computed without
+/// allocating.
+fn subject_bytes(subject: &NamedOrBlankNode) -> u64 {
+    match subject {
+        NamedOrBlankNode::NamedNode(n) => (n.as_str().len() as u64).saturating_add(32),
+        NamedOrBlankNode::BlankNode(b) => (b.as_str().len() as u64).saturating_add(32),
+    }
+}
+
+/// Conservative heap byte charge for a retained [`Term`], computed without allocating.
+pub fn term_bytes(term: &Term) -> u64 {
+    match term {
+        Term::NamedNode(n) => (n.as_str().len() as u64).saturating_add(32),
+        Term::BlankNode(b) => (b.as_str().len() as u64).saturating_add(32),
+        Term::Literal(l) => (l.value().len() as u64)
+            .saturating_add(l.datatype().as_str().len() as u64)
+            .saturating_add(l.language().map_or(0, |s| s.len() as u64))
+            .saturating_add(64),
+        Term::Triple(t) => triple_bytes(t).saturating_add(64),
+    }
+}
+
+/// Conservative heap byte charge for a retained [`Triple`], computed without allocating.
+pub fn triple_bytes(triple: &Triple) -> u64 {
+    subject_bytes(&triple.subject)
+        .saturating_add(triple.predicate.as_str().len() as u64)
+        .saturating_add(32)
+        .saturating_add(term_bytes(&triple.object))
+        .saturating_add(std::mem::size_of::<Triple>() as u64)
+}
+
+fn literal_formatted_bytes(literal: &Literal, json_escape: bool) -> u64 {
+    // Opening and closing double quotes (`"` vs `\"`).
+    let mut n: u64 = if json_escape { 4 } else { 2 };
+    for c in literal.value().chars() {
+        n = n.saturating_add(match c {
+            '\u{8}' | '\t' | '\n' | '\u{C}' | '\r' => {
+                if json_escape {
+                    3
+                } else {
+                    2
+                }
+            }
+            '"' | '\\' => {
+                if json_escape {
+                    4
+                } else {
+                    2
+                }
+            }
+            '\0'..='\u{1F}' | '\u{7F}' | '\u{FFFE}' | '\u{FFFF}' => {
+                if json_escape {
+                    7
+                } else {
+                    6
+                }
+            }
+            _ => c.len_utf8() as u64,
+        });
+    }
+    if let Some(lang) = literal.language() {
+        // `@lang` plus optional `--ltr` / `--rtl` base direction suffix.
+        n = n
+            .saturating_add(1)
+            .saturating_add(lang.len() as u64)
+            .saturating_add(6);
+    } else if literal.datatype() != oxrdf::vocab::xsd::STRING {
+        // `^^<datatype>`
+        n = n
+            .saturating_add(4)
+            .saturating_add(literal.datatype().as_str().len() as u64);
+    }
+    n
+}
+
+fn ntriples_subject_bytes(subject: &NamedOrBlankNode) -> u64 {
+    match subject {
+        NamedOrBlankNode::NamedNode(n) => (n.as_str().len() as u64).saturating_add(2),
+        NamedOrBlankNode::BlankNode(b) => (b.as_str().len() as u64).saturating_add(2),
+    }
+}
+
+fn triple_formatted_bytes(triple: &Triple, json_escape: bool) -> u64 {
+    ntriples_subject_bytes(&triple.subject)
+        .saturating_add(1)
+        .saturating_add((triple.predicate.as_str().len() as u64).saturating_add(2))
+        .saturating_add(1)
+        .saturating_add(term_formatted_bytes(&triple.object, json_escape))
+}
+
+fn term_formatted_bytes(term: &Term, json_escape: bool) -> u64 {
+    match term {
+        Term::NamedNode(n) => (n.as_str().len() as u64).saturating_add(2),
+        Term::BlankNode(b) => (b.as_str().len() as u64).saturating_add(2),
+        Term::Literal(l) => literal_formatted_bytes(l, json_escape),
+        // `<<( ... )>>`
+        Term::Triple(t) => triple_formatted_bytes(t, json_escape).saturating_add(8),
+    }
+}
+
+/// Conservative N-Triples byte length of `triple.to_string()`, computed without allocating.
+pub fn ntriples_triple_bytes(triple: &Triple) -> u64 {
+    triple_formatted_bytes(triple, false)
+}
+
+/// Conservative JSON-encoded string byte length of `serde_json::to_string(&triple.to_string())`,
+/// including the surrounding JSON quotes, computed without allocating.
+pub fn json_escaped_ntriples_triple_bytes(triple: &Triple) -> u64 {
+    triple_formatted_bytes(triple, true).saturating_add(2)
+}

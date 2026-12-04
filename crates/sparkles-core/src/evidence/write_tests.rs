@@ -2532,7 +2532,7 @@ fn source_revision_predecessor_writes_prov_was_revision_of_and_rejects_cycles() 
     let rev_digest = p_base.records[0].digest;
     assert!(
         !p_base.records[0]
-            .triples
+            .triples()
             .iter()
             .any(|t| t.predicate.as_str() == "http://www.w3.org/ns/prov#wasRevisionOf")
     );
@@ -2546,7 +2546,7 @@ fn source_revision_predecessor_writes_prov_was_revision_of_and_rejects_cycles() 
     assert_eq!(p_linked.records[0].iri, rev_iri);
     assert_ne!(p_linked.records[0].digest, rev_digest);
     assert_ne!(p_linked.payload_digest, p_base.payload_digest);
-    assert!(p_linked.records[0].triples.iter().any(|t| {
+    assert!(p_linked.records[0].triples().iter().any(|t| {
         t.subject == rev_iri.clone().into()
             && t.predicate.as_str() == "http://www.w3.org/ns/prov#wasRevisionOf"
             && t.object == prior.clone().into()
@@ -2750,11 +2750,13 @@ fn publish_quads_refuses_projection_only_graph() {
     assert!(cap.is_projection_only("urn:ev:output"));
     assert!(cap.protection("urn:ev:output").is_some());
     assert_eq!(cap.record_protection("urn:ev:output"), None);
-    let err = publish_quads(
+    let err = publish_quads::<crate::evidence::CorePrimitives>(
         &Operation {
             iri: &iri("urn:op:1"),
             principal: &iri("urn:p"),
-            payload_digest: Sha256Digest::of_bytes(b"p", &Control::none()).unwrap(),
+            payload_digest: Sha256Digest::of_bytes(b"p", &Control::none())
+                .unwrap()
+                .to_evidence(),
             idempotency_key: None,
             hold: None,
             used: None,
@@ -2771,7 +2773,7 @@ fn publish_quads_refuses_projection_only_graph() {
         &[],
     )
     .unwrap_err();
-    assert_eq!(err.code(), "unsupported-profile");
+    assert_eq!(Error::from(err).code(), "unsupported-profile");
 }
 
 /// On a compacted disk-backed snapshot where preceding graphs are ordered before the

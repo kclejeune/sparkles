@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_control::Control;
 
 fn selected<'a>(source: &'a str, pointer: &str) -> SelectedJsonValue<'a> {
     select_json_lexical_utf8(source, pointer, &Control::none()).unwrap()
@@ -215,9 +216,9 @@ fn repeated_deep_pointers_release_temporary_tokens_and_keep_the_shared_trie() {
     let values = select_json_lexical_utf8_batch(&source, &pointers, &Control::none()).unwrap();
     assert_eq!(values.len(), 2000);
     assert!(values.iter().all(|value| value.utf8 == "0"));
-    let mut once = Memory::new(0, MEMORY_LIMIT).unwrap();
+    let mut once = Memory::<Error>::new(0, MEMORY_LIMIT).unwrap();
     let one = pointer_trie(&[&pointer], &mut once, &Control::none()).unwrap();
-    let mut repeated = Memory::new(0, MEMORY_LIMIT).unwrap();
+    let mut repeated = Memory::<Error>::new(0, MEMORY_LIMIT).unwrap();
     let many = pointer_trie(&pointers, &mut repeated, &Control::none()).unwrap();
     assert_eq!(one.len(), 1025);
     assert_eq!(many.len(), one.len());

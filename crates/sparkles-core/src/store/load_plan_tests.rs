@@ -1547,7 +1547,7 @@ fn reader_source_read_ahead_caps_allocation_capacity() {
     let data = vec![b'a'; 300_000];
     let src = crate::io::ReaderSource::new(std::io::Cursor::new(data));
     let want = 200_001;
-    let held = src.read_ahead(want, &|| Ok(())).unwrap();
+    let held = src.read_ahead::<crate::Error>(want, &|| Ok(())).unwrap();
     assert_eq!(held, want);
     assert!(
         src.head_capacity() <= want,

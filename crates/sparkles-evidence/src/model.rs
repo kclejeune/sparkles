@@ -1,6 +1,10 @@
 use super::{
     ClaimKind, Confidence, EvidenceRelation, GraphIdentity, MethodRef, Polarity, RecordKey,
-    RecordVersion, Sha256Digest,
+    Sha256Digest,
+};
+use crate::{
+    AsEvidenceRefTarget, AsRecordRef, AsRenditionContent, AsSourceContent, DefaultPrimitives,
+    EvidenceRefTargetView, Primitives, RecordRefView, RenditionContentView, SourceContentView,
 };
 use oxrdf::{Literal, NamedNode, Term, Triple};
 use std::collections::BTreeMap;
@@ -11,6 +15,16 @@ use uuid::Uuid;
 pub enum RecordRef {
     Local(RecordKey),
     Existing(NamedNode),
+}
+
+impl AsRecordRef for RecordRef {
+    #[inline]
+    fn view(&self) -> RecordRefView<'_> {
+        match self {
+            RecordRef::Local(key) => RecordRefView::Local(key.as_str()),
+            RecordRef::Existing(iri) => RecordRefView::Existing(iri),
+        }
+    }
 }
 
 /// Exact retained bytes or explicit metadata-only availability.
@@ -25,11 +39,38 @@ pub enum SourceContent {
     },
 }
 
+impl AsSourceContent<Sha256Digest> for SourceContent {
+    #[inline]
+    fn view(&self) -> SourceContentView<'_, Sha256Digest> {
+        match self {
+            SourceContent::Retained {
+                bytes,
+                expected_digest,
+            } => SourceContentView::Retained {
+                bytes,
+                expected_digest: *expected_digest,
+            },
+            SourceContent::MetadataOnly { digest } => {
+                SourceContentView::MetadataOnly { digest: *digest }
+            }
+        }
+    }
+}
+
 /// Declared lineage never claims that missing origins are independent sources.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SourceLineage {
-    pub upstream_revisions: Vec<RecordRef>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceLineage<P: Primitives = DefaultPrimitives> {
+    pub upstream_revisions: Vec<P::RecordRef>,
     pub families: Vec<NamedNode>,
+}
+
+impl<P: Primitives> Default for SourceLineage<P> {
+    fn default() -> Self {
+        Self {
+            upstream_revisions: Vec::new(),
+            families: Vec::new(),
+        }
+    }
 }
 
 /// Locators and reported rights are data, not permission to fetch or retain content.
@@ -48,20 +89,20 @@ pub struct SourceTimes {
 
 /// Native command data; authenticated creation fields are assigned separately.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceRevisionInput {
-    pub version: RecordVersion,
-    pub key: RecordKey,
+pub struct SourceRevisionInput<P: Primitives = DefaultPrimitives> {
+    pub version: P::Version,
+    pub key: P::Key,
     pub source: NamedNode,
-    pub source_key: RecordKey,
-    pub upstream_version: Option<RecordKey>,
-    pub content: SourceContent,
+    pub source_key: P::Key,
+    pub upstream_version: Option<P::Key>,
+    pub content: P::SourceContent,
     pub metadata: SourceMetadata,
     pub times: SourceTimes,
-    pub lineage: SourceLineage,
+    pub lineage: SourceLineage<P>,
     /// The predecessor source revision this revision supersedes, written as
     /// `prov:wasRevisionOf`. Framed only when present so that earlier record
     /// and payload digests stay unchanged.
-    pub was_revision_of: Option<RecordRef>,
+    pub was_revision_of: Option<P::RecordRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,31 +112,42 @@ pub enum RenditionContent {
     MetadataOnly(Sha256Digest),
 }
 
+impl AsRenditionContent<Sha256Digest> for RenditionContent {
+    #[inline]
+    fn view(&self) -> RenditionContentView<'_, Sha256Digest> {
+        match self {
+            RenditionContent::NormalizedText(text) => RenditionContentView::NormalizedText(text),
+            RenditionContent::RetainedBytes(bytes) => RenditionContentView::RetainedBytes(bytes),
+            RenditionContent::MetadataOnly(digest) => RenditionContentView::MetadataOnly(*digest),
+        }
+    }
+}
+
 /// A translation is another rendition with its own key and conversion method.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenditionInput {
-    pub version: RecordVersion,
-    pub key: RecordKey,
-    pub revision: RecordRef,
-    pub occurrence_key: RecordKey,
-    pub conversion: MethodRef,
+pub struct RenditionInput<P: Primitives = DefaultPrimitives> {
+    pub version: P::Version,
+    pub key: P::Key,
+    pub revision: P::RecordRef,
+    pub occurrence_key: P::Key,
+    pub conversion: MethodRef<P>,
     pub media_type: String,
     pub language: Option<String>,
-    pub content: RenditionContent,
-    pub expected_digest: Option<Sha256Digest>,
+    pub content: P::RenditionContent,
+    pub expected_digest: Option<P::Digest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PassageInput {
-    pub version: RecordVersion,
-    pub key: RecordKey,
-    pub revision: RecordRef,
-    pub rendition: RecordRef,
-    pub occurrence_key: RecordKey,
+pub struct PassageInput<P: Primitives = DefaultPrimitives> {
+    pub version: P::Version,
+    pub key: P::Key,
+    pub revision: P::RecordRef,
+    pub rendition: P::RecordRef,
+    pub occurrence_key: P::Key,
     /// Half-open Unicode code point offsets, not UTF-8 byte offsets.
     pub start: u64,
     pub end: u64,
-    pub text_digest: Sha256Digest,
+    pub text_digest: P::Digest,
     pub quote: Option<String>,
 }
 
@@ -132,38 +184,77 @@ pub enum EvidenceRefTarget {
     },
 }
 
+impl AsEvidenceRefTarget<DefaultPrimitives> for EvidenceRefTarget {
+    #[inline]
+    fn view(&self) -> EvidenceRefTargetView<'_, DefaultPrimitives> {
+        match self {
+            EvidenceRefTarget::StoredFact(fact) => EvidenceRefTargetView::StoredFact(fact),
+            EvidenceRefTarget::Passage {
+                revision,
+                rendition,
+                passage,
+            } => EvidenceRefTargetView::Passage {
+                revision,
+                rendition,
+                passage,
+            },
+            EvidenceRefTarget::Structured {
+                revision,
+                pointer,
+                method,
+                value_digest,
+            } => EvidenceRefTargetView::Structured {
+                revision,
+                pointer,
+                method,
+                value_digest: *value_digest,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EvidenceRefInput {
-    pub version: RecordVersion,
-    pub key: RecordKey,
-    pub occurrence_key: RecordKey,
-    pub target: EvidenceRefTarget,
+pub struct EvidenceRefInput<P: Primitives = DefaultPrimitives> {
+    pub version: P::Version,
+    pub key: P::Key,
+    pub occurrence_key: P::Key,
+    pub target: P::EvidenceRefTarget,
 }
 
 /// Domain scope stays distinct from structural profile and creation metadata.
 pub type Scope = BTreeMap<String, Vec<Term>>;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ConfidenceFacets {
-    pub source: Option<Confidence>,
-    pub extraction: Option<Confidence>,
-    pub analyst: Option<Confidence>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfidenceFacets<P: Primitives = DefaultPrimitives> {
+    pub source: Option<Confidence<P>>,
+    pub extraction: Option<Confidence<P>>,
+    pub analyst: Option<Confidence<P>>,
+}
+
+impl<P: Primitives> Default for ConfidenceFacets<P> {
+    fn default() -> Self {
+        Self {
+            source: None,
+            extraction: None,
+            analyst: None,
+        }
+    }
 }
 
 /// One source-specific occurrence; proposition equality does not merge occurrences.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaimInput {
-    pub version: RecordVersion,
-    pub key: RecordKey,
-    pub occurrence_key: RecordKey,
-    pub revision: RecordRef,
+pub struct ClaimInput<P: Primitives = DefaultPrimitives> {
+    pub version: P::Version,
+    pub key: P::Key,
+    pub occurrence_key: P::Key,
+    pub revision: P::RecordRef,
     pub proposition: Triple,
     pub kind: ClaimKind,
     pub polarity: Polarity,
     /// Attributed source author, never an authenticated operation principal.
     pub attributed_author: NamedNode,
     pub scope: Scope,
-    pub confidence: ConfidenceFacets,
+    pub confidence: ConfidenceFacets<P>,
     /// The C27 validity record of this occurrence, written with the claim (spec C27
     /// §4.4). `None` leaves its validity unknown.
     pub validity: Option<ValidityInput>,
@@ -249,33 +340,33 @@ pub struct NormalizationInput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EvidenceLinkInput {
-    pub version: RecordVersion,
-    pub key: RecordKey,
-    pub occurrence_key: RecordKey,
-    pub target: RecordRef,
-    pub evidence: RecordRef,
+pub struct EvidenceLinkInput<P: Primitives = DefaultPrimitives> {
+    pub version: P::Version,
+    pub key: P::Key,
+    pub occurrence_key: P::Key,
+    pub target: P::RecordRef,
+    pub evidence: P::RecordRef,
     pub relation: EvidenceRelation,
     pub attributed_author: NamedNode,
 }
 
 /// Immutable evaluation data. A declaration of a method is not review or admission.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AssessmentInput {
-    pub version: RecordVersion,
-    pub key: RecordKey,
-    pub occurrence_key: RecordKey,
-    pub target: RecordRef,
+pub struct AssessmentInput<P: Primitives = DefaultPrimitives> {
+    pub version: P::Version,
+    pub key: P::Key,
+    pub occurrence_key: P::Key,
+    pub target: P::RecordRef,
     pub conclusion: Term,
-    pub method: MethodRef,
-    pub configuration_digest: Sha256Digest,
+    pub method: MethodRef<P>,
+    pub configuration_digest: P::Digest,
     pub evaluated_at: Literal,
     pub attributed_evaluator: NamedNode,
-    pub confidence: Option<Confidence>,
+    pub confidence: Option<Confidence<P>>,
     pub scope: Scope,
     /// The records the evaluation consumed, written as `prov:used`. A dependent of a
     /// changed record is found through them.
-    pub inputs: Vec<RecordRef>,
+    pub inputs: Vec<P::RecordRef>,
 }
 
 /// The relation an identity proposal proposes between its entities.
@@ -317,10 +408,10 @@ impl IdentityRelation {
 /// A proposed correspondence or separation of exact entity identifiers (spec C25 §6).
 /// It asserts no identity. A review under a matching policy decides it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IdentityInput {
-    pub version: RecordVersion,
-    pub key: RecordKey,
-    pub occurrence_key: RecordKey,
+pub struct IdentityInput<P: Primitives = DefaultPrimitives> {
+    pub version: P::Version,
+    pub key: P::Key,
+    pub occurrence_key: P::Key,
     /// Two to 64 distinct entity IRIs, in any order.
     pub entities: Vec<NamedNode>,
     pub relation: IdentityRelation,
@@ -330,19 +421,34 @@ pub struct IdentityInput {
     /// The attributed proposer, never an authenticated operation principal.
     pub attributed_author: NamedNode,
     /// The matching method that produced the proposal, when one did.
-    pub method: Option<MethodRef>,
+    pub method: Option<MethodRef<P>>,
 }
 
 /// A complete preparation input. It cannot carry an actor, receipt or owner token.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EvidenceInput {
-    pub revisions: Vec<SourceRevisionInput>,
-    pub renditions: Vec<RenditionInput>,
-    pub passages: Vec<PassageInput>,
-    pub references: Vec<EvidenceRefInput>,
-    pub claims: Vec<ClaimInput>,
-    pub links: Vec<EvidenceLinkInput>,
-    pub assessments: Vec<AssessmentInput>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceInput<P: Primitives = DefaultPrimitives> {
+    pub revisions: Vec<SourceRevisionInput<P>>,
+    pub renditions: Vec<RenditionInput<P>>,
+    pub passages: Vec<PassageInput<P>>,
+    pub references: Vec<EvidenceRefInput<P>>,
+    pub claims: Vec<ClaimInput<P>>,
+    pub links: Vec<EvidenceLinkInput<P>>,
+    pub assessments: Vec<AssessmentInput<P>>,
     /// Identity proposals, written to an identity graph.
-    pub identities: Vec<IdentityInput>,
+    pub identities: Vec<IdentityInput<P>>,
+}
+
+impl<P: Primitives> Default for EvidenceInput<P> {
+    fn default() -> Self {
+        Self {
+            revisions: Vec::new(),
+            renditions: Vec::new(),
+            passages: Vec::new(),
+            references: Vec::new(),
+            claims: Vec::new(),
+            links: Vec::new(),
+            assessments: Vec::new(),
+            identities: Vec::new(),
+        }
+    }
 }

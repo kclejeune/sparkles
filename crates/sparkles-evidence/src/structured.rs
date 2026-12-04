@@ -1,9 +1,17 @@
 //! One explicitly versioned selected-value encoding, without a floating-point tree.
 
 use super::{RecordKey, Sha256Digest};
-use crate::{Budget, BudgetKind, Error, Result, nesting, task::Control};
+use crate::{Budget, BudgetKind, ControlCheck, DefaultPrimitives, Error, Primitives, Result};
 use serde::Deserialize;
+use sparkles_io::nesting;
 use std::{borrow::Cow, collections::BTreeSet, io::Read};
+
+/// External memory reservation hook for callers that charge JSON selection scratch
+/// to a shared preparation budget.
+pub trait MemoryReserve<E = Error> {
+    fn add(&mut self, bytes: usize) -> std::result::Result<(), E>;
+    fn remove(&mut self, bytes: usize);
+}
 
 /// The selected JSON value's exact retained UTF-8 bytes, without outer whitespace.
 /// Object order, number spelling and string escapes are preserved. This is not a
@@ -13,13 +21,14 @@ pub const JSON_LEXICAL_UTF8_V1: &str = "urn:x-sparkles:evidence:normalization:js
 /// The encoding is identified by both its immutable method IRI and this version.
 pub const JSON_LEXICAL_UTF8_VERSION: &str = "1";
 
-pub(super) const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+#[doc(hidden)]
+pub const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct SelectedJsonValue<'a> {
+pub struct SelectedJsonValue<'a, P: Primitives = DefaultPrimitives> {
     pub utf8: &'a str,
-    pub digest: Sha256Digest,
+    pub digest: P::Digest,
 }
 
 /// Resolve a strict RFC 6901 pointer without reserializing JSON or rounding numbers.
@@ -29,69 +38,93 @@ pub struct SelectedJsonValue<'a> {
 pub fn select_json_lexical_utf8<'a>(
     source: &'a str,
     pointer: &str,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<SelectedJsonValue<'a>> {
-    let mut selected = select_json_lexical_utf8_batch(source, &[pointer], control)?;
+    select_json_lexical_utf8_as(source, pointer, control)
+}
+
+#[doc(hidden)]
+pub fn select_json_lexical_utf8_as<'a, P: Primitives>(
+    source: &'a str,
+    pointer: &str,
+    control: &dyn ControlCheck,
+) -> Result<SelectedJsonValue<'a, P>> {
+    let mut selected = select_json_lexical_utf8_batch_with::<P, Error>(
+        source,
+        &[pointer],
+        control,
+        MEMORY_LIMIT,
+        None,
+    )?;
     Ok(selected.swap_remove(0))
 }
 
 /// Like [`select_json_lexical_utf8`], charging all temporary and retained selection
-/// scratch directly to `preparation` instead of a separate 64 MiB counter. The caller
-/// is responsible for keeping `source` charged to `preparation`.
-pub(super) fn select_json_lexical_utf8_prepared<'a>(
+/// scratch directly to `reserve` instead of a separate 64 MiB counter. The caller
+/// is responsible for keeping `source` charged to `reserve`.
+#[doc(hidden)]
+pub fn select_json_lexical_utf8_with_reserve<'a, P: Primitives, E: From<Error>>(
     source: &'a str,
     pointer: &str,
-    preparation: &crate::access::Preparation,
-) -> Result<SelectedJsonValue<'a>> {
-    let mut selected = select_json_lexical_utf8_batch_with(
+    control: &dyn ControlCheck,
+    reserve: &mut dyn MemoryReserve<E>,
+) -> std::result::Result<SelectedJsonValue<'a, P>, E> {
+    let mut selected = select_json_lexical_utf8_batch_with::<P, E>(
         source,
         &[pointer],
-        preparation.control(),
+        control,
         MEMORY_LIMIT,
-        Some(preparation),
+        Some(reserve),
     )?;
     Ok(selected.swap_remove(0))
 }
 
 /// A revision is validated and traversed once for its entire set of mandatory
 /// pointers. Outputs retain their input positions, including duplicate pointers.
-pub(super) fn select_json_lexical_utf8_batch<'a>(
+pub fn select_json_lexical_utf8_batch<'a>(
     source: &'a str,
     pointers: &[&str],
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<Vec<SelectedJsonValue<'a>>> {
     select_json_lexical_utf8_batch_limited(source, pointers, MEMORY_LIMIT, control)
 }
 
 /// [`select_json_lexical_utf8_batch`] bounded by `memory_limit` bytes.
-pub(super) fn select_json_lexical_utf8_batch_limited<'a>(
+pub fn select_json_lexical_utf8_batch_limited<'a>(
     source: &'a str,
     pointers: &[&str],
     memory_limit: usize,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<Vec<SelectedJsonValue<'a>>> {
-    select_json_lexical_utf8_batch_with(source, pointers, control, memory_limit, None)
+    select_json_lexical_utf8_batch_with::<DefaultPrimitives, Error>(
+        source,
+        pointers,
+        control,
+        memory_limit,
+        None,
+    )
 }
 
-fn select_json_lexical_utf8_batch_with<'a>(
+fn select_json_lexical_utf8_batch_with<'a, P: Primitives, E: From<Error>>(
     source: &'a str,
     pointers: &[&str],
-    control: &Control,
+    control: &dyn ControlCheck,
     memory_limit: usize,
-    preparation: Option<&crate::access::Preparation>,
-) -> Result<Vec<SelectedJsonValue<'a>>> {
-    let selected = select_json_lexical_utf8_batch_optional_with(
+    reserve: Option<&mut dyn MemoryReserve<E>>,
+) -> std::result::Result<Vec<SelectedJsonValue<'a, P>>, E> {
+    let selected = select_json_lexical_utf8_batch_optional_with::<P, E>(
         source,
         pointers,
         memory_limit,
         control,
-        preparation,
+        reserve,
     )?;
     selected
         .into_iter()
         .map(|value| {
             value.ok_or_else(|| {
                 Error::invalid("span-mismatch: JSON Pointer does not select a retained value")
+                    .into()
             })
         })
         .collect()
@@ -99,35 +132,53 @@ fn select_json_lexical_utf8_batch_with<'a>(
 
 /// Like [`select_json_lexical_utf8_batch_limited`], returning `None` at positions whose
 /// pointer does not select a value so callers can attribute a miss to its exact key.
-pub(super) fn select_json_lexical_utf8_batch_optional<'a>(
+#[doc(hidden)]
+pub fn select_json_lexical_utf8_batch_optional<'a>(
     source: &'a str,
     pointers: &[&str],
     memory_limit: usize,
-    control: &Control,
+    control: &dyn ControlCheck,
 ) -> Result<Vec<Option<SelectedJsonValue<'a>>>> {
-    select_json_lexical_utf8_batch_optional_with(source, pointers, memory_limit, control, None)
+    select_json_lexical_utf8_batch_optional_as(source, pointers, memory_limit, control)
 }
 
-fn select_json_lexical_utf8_batch_optional_with<'a>(
+#[doc(hidden)]
+pub fn select_json_lexical_utf8_batch_optional_as<'a, P: Primitives>(
     source: &'a str,
     pointers: &[&str],
     memory_limit: usize,
-    control: &Control,
-    preparation: Option<&crate::access::Preparation>,
-) -> Result<Vec<Option<SelectedJsonValue<'a>>>> {
+    control: &dyn ControlCheck,
+) -> Result<Vec<Option<SelectedJsonValue<'a, P>>>> {
+    select_json_lexical_utf8_batch_optional_with::<P, Error>(
+        source,
+        pointers,
+        memory_limit,
+        control,
+        None,
+    )
+}
+
+fn select_json_lexical_utf8_batch_optional_with<'a, P: Primitives, E: From<Error>>(
+    source: &'a str,
+    pointers: &[&str],
+    memory_limit: usize,
+    control: &dyn ControlCheck,
+    reserve: Option<&mut dyn MemoryReserve<E>>,
+) -> std::result::Result<Vec<Option<SelectedJsonValue<'a, P>>>, E> {
     control.check()?;
     if pointers.is_empty() {
         return Ok(Vec::new());
     }
     input_bound(source.len())?;
-    let mut memory = match preparation {
-        Some(prep) => {
+    let mut memory = match reserve {
+        Some(res) => {
             let initial = pointers
                 .iter()
                 .fold(0usize, |total, pointer| total.saturating_add(pointer.len()));
-            Memory::prepared(prep, initial)?
+            res.add(initial)?;
+            Memory::External(res)
         }
-        None => Memory::new(
+        None => Memory::<E>::new(
             pointers.iter().fold(source.len(), |total, pointer| {
                 total.saturating_add(pointer.len())
             }),
@@ -136,7 +187,7 @@ fn select_json_lexical_utf8_batch_optional_with<'a>(
     };
     memory.add(
         pointers.len().saturating_mul(
-            (std::mem::size_of::<SelectedJsonValue<'_>>()
+            (std::mem::size_of::<SelectedJsonValue<'_, P>>()
                 + std::mem::size_of::<Option<(usize, usize)>>())
             .saturating_mul(4),
         ),
@@ -213,7 +264,9 @@ fn select_json_lexical_utf8_batch_optional_with<'a>(
                         std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                         std::collections::btree_map::Entry::Vacant(entry) => {
                             memory.add(144)?;
-                            *entry.insert(Sha256Digest::of_bytes(utf8.as_bytes(), control)?)
+                            *entry.insert(P::Digest::from(
+                                *Sha256Digest::of_bytes(utf8.as_bytes(), control)?.as_bytes(),
+                            ))
                         }
                     };
                     values.push(Some(SelectedJsonValue { utf8, digest }));
@@ -251,7 +304,8 @@ fn select_json_lexical_utf8_batch_optional_with<'a>(
                     if !keys.insert(key) {
                         return Err(Error::invalid(
                             "span-mismatch: duplicate decoded JSON object key",
-                        ));
+                        )
+                        .into());
                     }
                     *charged += key_charge;
                     position = whitespace(bytes, end, control)?;
@@ -271,7 +325,8 @@ fn select_json_lexical_utf8_batch_optional_with<'a>(
     }
 }
 
-pub(super) fn validate_pointer(pointer: &str, control: &Control) -> Result<()> {
+#[doc(hidden)]
+pub fn validate_pointer(pointer: &str, control: &dyn ControlCheck) -> Result<()> {
     control.check()?;
     input_bound(pointer.len())?;
     if !pointer.is_empty() && !pointer.starts_with('/') {
@@ -296,11 +351,11 @@ struct PointerTokens<'a> {
     charged: usize,
 }
 
-fn pointer_tokens<'a>(
+fn pointer_tokens<'a, E: From<Error>>(
     pointer: &'a str,
-    memory: &mut Memory,
-    control: &Control,
-) -> Result<PointerTokens<'a>> {
+    memory: &mut Memory<'_, E>,
+    control: &dyn ControlCheck,
+) -> std::result::Result<PointerTokens<'a>, E> {
     let mut tokens: Vec<Cow<'a, str>> = Vec::new();
     let mut charged = 0;
     if let Some(pointer) = pointer.strip_prefix('/') {
@@ -361,21 +416,21 @@ std::thread_local! {
 }
 
 #[cfg(test)]
-fn trie_insertion_step(control: &Control) {
+fn trie_insertion_step(control: &dyn ControlCheck) {
     let steps = TRIE_INSERTIONS.with(|steps| {
         steps.set(steps.get() + 1);
         steps.get()
     });
     if CANCEL_TRIE_AT.with(|target| target.get() == Some(steps)) {
-        control.cancel.cancel();
+        control.test_cancel();
     }
 }
 
-fn pointer_trie<'a>(
+fn pointer_trie<'a, E: From<Error>>(
     pointers: &[&'a str],
-    memory: &mut Memory,
-    control: &Control,
-) -> Result<Vec<PointerNode<'a>>> {
+    memory: &mut Memory<'_, E>,
+    control: &dyn ControlCheck,
+) -> std::result::Result<Vec<PointerNode<'a>>, E> {
     memory.add(std::mem::size_of::<PointerNode<'_>>().saturating_mul(4))?;
     let mut nodes = vec![PointerNode::default()];
     for (output, pointer) in pointers.iter().enumerate() {
@@ -447,7 +502,7 @@ enum Children {
     },
 }
 
-fn whitespace(bytes: &[u8], mut position: usize, control: &Control) -> Result<usize> {
+fn whitespace(bytes: &[u8], mut position: usize, control: &dyn ControlCheck) -> Result<usize> {
     while position < bytes.len() && matches!(bytes[position], b' ' | b'\n' | b'\r' | b'\t') {
         if position.is_multiple_of(CHUNK) {
             control.check()?;
@@ -457,7 +512,7 @@ fn whitespace(bytes: &[u8], mut position: usize, control: &Control) -> Result<us
     Ok(position)
 }
 
-fn string_end(bytes: &[u8], start: usize, control: &Control) -> Result<usize> {
+fn string_end(bytes: &[u8], start: usize, control: &dyn ControlCheck) -> Result<usize> {
     let mut position = start + 1;
     while position < bytes.len() {
         if position.is_multiple_of(CHUNK) {
@@ -472,7 +527,11 @@ fn string_end(bytes: &[u8], start: usize, control: &Control) -> Result<usize> {
     Err(Error::invalid("invalid JSON string"))
 }
 
-fn decode_string(raw: &str, memory: &mut Memory, control: &Control) -> Result<String> {
+fn decode_string<E: From<Error>>(
+    raw: &str,
+    memory: &mut Memory<'_, E>,
+    control: &dyn ControlCheck,
+) -> std::result::Result<String, E> {
     control.check()?;
     // String parsing may temporarily grow a decode scratch allocation. Reserve
     // before allocating, then retain only the actual string and tree-node bound.
@@ -488,21 +547,17 @@ fn decode_string(raw: &str, memory: &mut Memory, control: &Control) -> Result<St
     Ok(decoded)
 }
 
-enum Memory {
+enum Memory<'m, E = Error> {
     Local { used: usize, limit: usize },
-    Prepared(crate::access::Reservation),
+    External(&'m mut dyn MemoryReserve<E>),
 }
-impl Memory {
-    fn new(bytes: usize, limit: usize) -> Result<Self> {
+impl<E: From<Error>> Memory<'_, E> {
+    fn new(bytes: usize, limit: usize) -> std::result::Result<Self, E> {
         let mut memory = Self::Local { used: 0, limit };
         memory.add(bytes)?;
         Ok(memory)
     }
-    fn prepared(preparation: &crate::access::Preparation, bytes: usize) -> Result<Self> {
-        let res = preparation.reserve(bytes as u64)?;
-        Ok(Self::Prepared(res))
-    }
-    fn add(&mut self, bytes: usize) -> Result<()> {
+    fn add(&mut self, bytes: usize) -> std::result::Result<(), E> {
         match self {
             Self::Local { used, limit } => {
                 let requested = used.saturating_add(bytes);
@@ -511,35 +566,33 @@ impl Memory {
                         kind: BudgetKind::Memory,
                         limit: *limit as u64,
                         requested: requested as u64,
-                    }));
+                    })
+                    .into());
                 }
                 *used = requested;
                 Ok(())
             }
-            Self::Prepared(res) => res.grow_by(bytes as u64),
+            Self::External(res) => res.add(bytes),
         }
     }
     fn remove(&mut self, bytes: usize) {
         match self {
             Self::Local { used, .. } => *used = used.saturating_sub(bytes),
-            Self::Prepared(res) => {
-                let next = res.bytes().saturating_sub(bytes as u64);
-                res.release_to(next);
-            }
+            Self::External(res) => res.remove(bytes),
         }
     }
     #[cfg(test)]
     fn used(&self) -> usize {
         match self {
             Self::Local { used, .. } => *used,
-            Self::Prepared(res) => res.bytes() as usize,
+            Self::External(_) => 0,
         }
     }
 }
 
 #[cfg(test)]
 std::thread_local! {
-    pub(super) static JSON_REVISION_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static JSON_REVISION_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Bounded scratch allocated by `serde_json::Deserializer::ignore_value` up to
@@ -547,7 +600,11 @@ std::thread_local! {
 /// plus fixed parser overhead.
 const VALIDATE_SCRATCH_BYTES: usize = nesting::MAX_ELEMENTS.next_power_of_two() * 2 + 2048;
 
-fn validate_json(source: &str, memory: &mut Memory, control: &Control) -> Result<()> {
+fn validate_json<E: From<Error>>(
+    source: &str,
+    memory: &mut Memory<'_, E>,
+    control: &dyn ControlCheck,
+) -> std::result::Result<(), E> {
     #[cfg(test)]
     JSON_REVISION_VALIDATIONS.with(|count| count.set(count.get() + 1));
     let mut nesting = nesting::Scanner::new(nesting::Syntax::Json, nesting::MAX_ELEMENTS);
@@ -570,16 +627,17 @@ fn validate_json(source: &str, memory: &mut Memory, control: &Control) -> Result
     };
     memory.remove(VALIDATE_SCRATCH_BYTES);
     if let Some(error) = reader.failure {
-        return Err(error);
+        return Err(error.into());
     }
     parsed.map_err(|_| Error::invalid("span-mismatch: invalid retained JSON revision"))?;
-    control.check()
+    control.check()?;
+    Ok(())
 }
 
 struct ControlledRead<'a> {
     bytes: &'a [u8],
     until_check: usize,
-    control: &'a Control,
+    control: &'a dyn ControlCheck,
     failure: Option<Error>,
 }
 impl Read for ControlledRead<'_> {

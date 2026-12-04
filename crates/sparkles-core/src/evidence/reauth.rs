@@ -14,8 +14,6 @@
 //! authorize nothing. The runtime that calls them obtains the managed-write capability,
 //! checks administrator authority, drift and preconditions, and makes the one commit.
 
-use super::canonical::FrameHash;
-use super::prepare::{has_blank, locate_boundaries};
 use super::resolve::{KINDS, integer, kind_iri};
 use super::structured::select_json_lexical_utf8_prepared;
 use super::write::{Reads, Stamp, date_time, ev, no_blank, prov, rdf_type, record_digest, string};
@@ -32,6 +30,8 @@ use base64::Engine as _;
 use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term, Triple, vocab::xsd};
 use oxsdatatypes::DateTime;
 use sha2::{Digest as _, Sha256};
+use sparkles_evidence::canonical::FrameHash;
+use sparkles_evidence::prepare::{has_blank, locate_boundaries};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::Read as _;
 use uuid::Uuid;
@@ -274,7 +274,7 @@ pub fn payload_digest(
             }
         }
     }
-    frame.finish()
+    Ok(Sha256Digest::from_evidence(frame.finish()?))
 }
 
 /// Discover every subject typed with a profile [`RecordKind`] in `graph`, sorted, up to
@@ -2213,13 +2213,15 @@ fn verify_passage_content(
                     };
                     let positions = match locate_boundaries(text, offsets, control) {
                         Ok(positions) => positions,
-                        Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
-                        Err(_) => {
-                            return Ok(Err((
-                                ManagedErrorKind::SpanMismatch,
-                                "passage selector exceeds rendition normalizedText",
-                            )));
-                        }
+                        Err(e) => match Error::from(e) {
+                            e @ (Error::Cancelled | Error::Timeout) => return Err(e),
+                            _ => {
+                                return Ok(Err((
+                                    ManagedErrorKind::SpanMismatch,
+                                    "passage selector exceeds rendition normalizedText",
+                                )));
+                            }
+                        },
                     };
                     let selected = &text[positions[0]..positions[positions.len() - 1]];
                     if Sha256Digest::of_bytes(selected.as_bytes(), control)? != text_digest {

@@ -125,6 +125,8 @@ let
     "sparkles-alloc"
     "sparkles-shaclc"
     "sparkles-ontology"
+    "sparkles-io"
+    "sparkles-evidence"
     "sparkles-owl"
     "sparkles-geometry"
     "sparkles-text"
@@ -164,11 +166,14 @@ let
   ];
 
   # Transitive default-feature + dev-dependency closure of
-  # `cargo test --locked -p sparkles-core -p sparkles --lib` (`checks.sparkles-tests`).
+  # `cargo test --locked -p sparkles-io -p sparkles-evidence -p sparkles-core -p sparkles --lib`
+  # (`checks.sparkles-tests`).
   unitTestCrates = [
     "sparkles-alloc"
     "sparkles-budget"
     "sparkles-ontology"
+    "sparkles-io"
+    "sparkles-evidence"
     "sparkles-geometry"
     "sparkles-text"
     "sparkles-graph"
@@ -186,6 +191,8 @@ let
     "sparkles-budget"
     "sparkles-shaclc"
     "sparkles-ontology"
+    "sparkles-io"
+    "sparkles-evidence"
     "sparkles-owl"
     "sparkles-geometry"
     "sparkles-text"
@@ -214,6 +221,8 @@ let
   # root crate from its overlay list fails evaluation immediately.
   cliRoots = [ "sparkles-server" ];
   unitTestRoots = [
+    "sparkles-io"
+    "sparkles-evidence"
     "sparkles-core"
     "sparkles"
   ];

@@ -1,5 +1,6 @@
 use super::*;
-use crate::{Error, task::Control};
+use crate::Error;
+use crate::test_control::Control;
 use oxrdf::{BlankNode, Literal, NamedNode, Term, Triple, vocab::xsd};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -1108,4 +1109,55 @@ fn source_revision_predecessors_preserve_digests_when_absent_and_validate_when_p
         .err()
         .expect("cycle refused");
     assert!(err.to_string().contains("cycle"), "{err}");
+}
+
+#[test]
+fn matches_recorded_digest_accepts_non_static_borrowed_control_check() {
+    struct BorrowedControl<'a>(&'a bool);
+    impl crate::ControlCheck for BorrowedControl<'_> {
+        fn check(&self) -> crate::Result<()> {
+            if *self.0 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn forward(
+        record: &crate::write::PlannedRecord,
+        recorded: Sha256Digest,
+        check: &dyn crate::ControlCheck,
+    ) -> crate::Result<bool> {
+        record.matches_recorded_digest(recorded, check)
+    }
+
+    let input = sample();
+    let prepared = prepare_input(&input, &Control::none()).unwrap();
+    let settings = Settings {
+        enabled: true,
+        source_records: vec!["urn:source".into()],
+        proposals: vec!["urn:proposal".into()],
+        ..Settings::default()
+    };
+    let principal = NamedNode::new_unchecked("urn:principal");
+    let options = crate::write::ProposalOptions {
+        principal: &principal,
+        idempotency_key: Some("non-static-check"),
+        source_graph: None,
+        proposal_graph: None,
+        identity_graph: None,
+    };
+    let plan = crate::write::plan(
+        &prepared,
+        Uuid::nil(),
+        &settings,
+        &options,
+        &Control::none(),
+    )
+    .unwrap();
+    let record = &plan.records[0];
+    let cancelled = false;
+    let control = BorrowedControl(&cancelled);
+    assert!(forward(record, record.digest, &control).unwrap());
 }

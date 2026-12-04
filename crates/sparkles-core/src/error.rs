@@ -416,6 +416,63 @@ impl From<sparkles_graph::Error> for Error {
     }
 }
 
+impl From<sparkles_io::Error> for Error {
+    fn from(e: sparkles_io::Error) -> Self {
+        match e {
+            sparkles_io::Error::Io(e) => Error::Io(e),
+            sparkles_io::Error::RdfParse(m) => Error::RdfParse(m),
+            sparkles_io::Error::DecompressedBytesExceeded { limit, requested } => {
+                Error::BudgetExceeded(Budget {
+                    kind: BudgetKind::DecompressedBytes,
+                    limit,
+                    requested,
+                })
+            }
+            sparkles_io::Error::Unsupported(m) => Error::Unsupported(m),
+            sparkles_io::Error::Invalid(m) => Error::Invalid(m),
+            sparkles_io::Error::Timeout => Error::Timeout,
+            sparkles_io::Error::Cancelled => Error::Cancelled,
+        }
+    }
+}
+
+impl From<sparkles_io::trix::TrixError> for Error {
+    fn from(e: sparkles_io::trix::TrixError) -> Self {
+        Error::RdfParse(e.to_string())
+    }
+}
+
+impl sparkles_io::FromIoError for Error {
+    fn from_io_error(e: io::Error) -> Self {
+        crate::codec::io_error(e)
+    }
+}
+
+impl From<sparkles_evidence::Error> for Error {
+    fn from(e: sparkles_evidence::Error) -> Self {
+        match e {
+            sparkles_evidence::Error::Timeout => Error::Timeout,
+            sparkles_evidence::Error::Cancelled => Error::Cancelled,
+            sparkles_evidence::Error::BudgetExceeded(b) => Error::BudgetExceeded(Budget {
+                kind: match b.kind {
+                    sparkles_evidence::BudgetKind::Memory => BudgetKind::Memory,
+                    sparkles_evidence::BudgetKind::DecompressedBytes => {
+                        BudgetKind::DecompressedBytes
+                    }
+                },
+                limit: b.limit,
+                requested: b.requested,
+            }),
+            sparkles_evidence::Error::Unsupported(m) => Error::Unsupported(m),
+            sparkles_evidence::Error::Invalid(m) => Error::Invalid(m),
+            sparkles_evidence::Error::UnsupportedProfile(m) => crate::managed::ManagedError::error(
+                crate::managed::ManagedErrorKind::UnsupportedProfile,
+                m,
+            ),
+        }
+    }
+}
+
 /// The message of [`Error::Locked`], which names the holder when the lock file records it.
 fn locked_message(path: &std::path::Path, pid: Option<u32>) -> String {
     let path = path.display();
