@@ -970,8 +970,11 @@ fn emit_isolated_zero_length(
 ) -> Result<()> {
     match bound_starts {
         None => {
+            let sides_charge = ctx.charge(0)?;
             let mut starts = StartNodes::new(spec);
-            while let Some(chunk) = starts.next(ctx, graph)? {
+            while let Some((chunk, _chunk_charge)) =
+                starts.next_admitted(ctx, graph, &sides_charge)?
+            {
                 for (i, x) in chunk.into_iter().enumerate() {
                     if i.is_multiple_of(CHECK_STRIDE) {
                         ctx.check()?;
@@ -2124,12 +2127,16 @@ mod tests {
 
     #[test]
     fn eager_bfs_fallback_admits_output_growth_under_tight_budget() {
-        // Regression test for P2: when same-variable `p*` rolls back and falls back from
-        // SCC to the eager BFS loop in `exec::path_graph`, the fallback must admit column
-        // capacity + moving overlap (with exact-size retry) before growing output columns.
-        // With 1 predicate edge and 4,203 active-graph nodes at 60,000 B, both SCC
-        // (65,560 B) and the eager BFS fallback (65,544 B) must refuse row 4,097 with
-        // `BudgetExceeded` instead of allocating an 8,192-entry (65,536 B) column.
+        // Regression test for P2 + P3:
+        // 1. `StartNodes::next_admitted` dynamically bounds and charges its side + merge
+        //    buffers under a tight 60,000 B budget instead of allocating 73–106 KiB upfront.
+        // 2. When same-variable `p*` rolls back and falls back from SCC to eager BFS at
+        //    60,000 B, the fallback actually runs and refuses row 4,097 (`BudgetExceeded`).
+        // 3. When SCC declines upfront (`est_edges * 32 > budget_cap` on 1,300 `ex:p` edges
+        //    at 80,000 B), eager BFS runs, completes all 4,201 rows via exact-size retry
+        //    (`capacity() == 4_201 < 8_192`), and keeps `mem_peak_bytes <= 80_000`.
+        use crate::sparql::exec::VAR_VAR_BFS_FALLBACKS;
+
         let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
         ttl.push_str("ex:a ex:p ex:b .\n");
         for i in 0..4_200usize {
@@ -2137,6 +2144,50 @@ mod tests {
         }
         let store = load_trig(&ttl);
 
+        // 1. Directly verify `StartNodes::next_admitted` stays well within 60,000 B on
+        //    4,203 distinct active-graph nodes and yields every node in ascending order.
+        let snap = store.snapshot();
+        let p_id = snap.lookup_iri("http://ex.org/p").unwrap().0;
+        let spec_star = PathSpec {
+            subj: crate::sparql::plan::PathEnd::Var(0),
+            obj: crate::sparql::plan::PathEnd::Var(0),
+            min: 0,
+            max_one: false,
+            simple: Some((p_id, false)),
+            preds: None,
+            graph: GraphFilter::Default,
+            graph_var: None,
+            edge_vars: None,
+            count: None,
+            src: None,
+        };
+        let mut ctx_starts = Ctx::new(snap);
+        ctx_starts.mem_limit = 60_000;
+        let sides_charge = ctx_starts.charge(0).unwrap();
+        let mut starts = StartNodes::new(&spec_star);
+        let mut seen = 0usize;
+        let mut prev = None;
+        while let Some((chunk, _chunk_charge)) = starts
+            .next_admitted(&ctx_starts, &GraphFilter::Default, &sides_charge)
+            .unwrap()
+        {
+            for &x in &chunk {
+                if let Some(p) = prev {
+                    assert!(x > p, "StartNodes chunk not strictly ascending");
+                }
+                prev = Some(x);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 4_203);
+        assert!(
+            ctx_starts.mem_peak() <= 16_000,
+            "StartNodes peak {} exceeded tight chunk cap under 60,000 B limit",
+            ctx_starts.mem_peak()
+        );
+
+        // 2. At 60,000 B, SCC rolls back and eager BFS fallback runs and refuses row 4,097.
+        let before = VAR_VAR_BFS_FALLBACKS.with(|n| n.get());
         let tight = QueryOptions {
             max_memory_bytes: Some(60_000),
             ..QueryOptions::default()
@@ -2148,6 +2199,12 @@ mod tests {
         )
         .err()
         .expect("expected BudgetExceeded when fallback column growth exceeds 60,000 B");
+        let after = VAR_VAR_BFS_FALLBACKS.with(|n| n.get());
+        assert_eq!(
+            after - before,
+            1,
+            "expected eager BFS fallback to run after SCC rolled back"
+        );
         assert!(
             matches!(
                 err,
@@ -2156,19 +2213,41 @@ mod tests {
             "expected memory BudgetExceeded from eager BFS fallback, got {err:?}"
         );
 
-        // With 80,000 B available, exact-size retry in output growth fits and returns
-        // all 4,203 active-graph nodes (`ex:a`, `ex:b`, `ex:o`, and `ex:iso0..ex:iso4199`).
+        // 3. Force SCC to decline upfront (`1,300 * 32 = 41,600 > 40,000 = budget_cap` at
+        //    80,000 B) with 4,201 active-graph nodes (`2,600` endpoints + `1,600` isolated +
+        //    `ex:o`). Verify eager BFS runs, uses exact-size reservation past 4,096 instead
+        //    of doubling to 8,192, and keeps `mem_peak_bytes <= 80_000`.
+        let mut ttl_bfs = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..1_300usize {
+            ttl_bfs.push_str(&format!("ex:u{i} ex:p ex:v{i} .\n"));
+        }
+        for i in 0..1_600usize {
+            ttl_bfs.push_str(&format!("ex:iso{i} ex:q ex:o .\n"));
+        }
+        let store_bfs = load_trig(&ttl_bfs);
+        let before_bfs = VAR_VAR_BFS_FALLBACKS.with(|n| n.get());
         let fits = QueryOptions {
             max_memory_bytes: Some(80_000),
             ..QueryOptions::default()
         };
         let res = query(
-            store.snapshot(),
+            store_bfs.snapshot(),
             "PREFIX ex: <http://ex.org/> SELECT ?x WHERE { ?x ex:p* ?x }",
             &fits,
         )
         .unwrap();
-        assert_eq!(res.test_table().len(), 4_203);
+        let after_bfs = VAR_VAR_BFS_FALLBACKS.with(|n| n.get());
+        assert_eq!(
+            after_bfs - before_bfs,
+            1,
+            "expected SCC to decline and eager BFS fallback to execute"
+        );
+        assert_eq!(res.test_table().len(), 4_201);
+        assert_eq!(
+            res.test_table().cols[0].capacity(),
+            4_201,
+            "expected exact-size reservation (4,201) in BFS fallback rather than doubling to 8,192"
+        );
         assert!(
             res.mem_peak_bytes <= 80_000,
             "expected mem_peak_bytes {} <= 80_000",
