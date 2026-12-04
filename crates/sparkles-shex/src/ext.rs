@@ -204,7 +204,35 @@ impl Cx<'_, '_, '_> {
         let read = self.read;
         let error = &self.error;
         let value = |v: Id, tc: TcId| env.value(shape, tc, v, read, error);
-        let t = matcher::matches(shape, &neigh, &value, &mut self.budget, self.acts)?;
+        let t = match matcher::matches_budgeted(
+            shape,
+            &neigh,
+            &value,
+            &mut self.budget,
+            self.acts,
+            env.output.budget(),
+            &env.limits,
+        ) {
+            Ok(t) => t,
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<sparkles_core::Error>(),
+                    Some(sparkles_core::Error::BudgetExceeded(b))
+                        if b.kind == sparkles_core::BudgetKind::Memory
+                ) && env.clear_neigh_cache() =>
+            {
+                matcher::matches_budgeted(
+                    shape,
+                    &neigh,
+                    &value,
+                    &mut self.budget,
+                    self.acts,
+                    env.output.budget(),
+                    &env.limits,
+                )?
+            }
+            Err(err) => return Err(err),
+        };
         self.parts.insert(key, t);
         Ok(t)
     }

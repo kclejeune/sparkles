@@ -35,9 +35,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Pair states in the typing.
@@ -56,8 +54,6 @@ const PARALLEL_MIN: usize = 512;
 const DEFAULT_NEIGH_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 /// Number of shards when the cache cap is large enough to shard cleanly.
 const NEIGH_CACHE_SHARDS: usize = 16;
-/// Conservative fixed per-entry container and `Arc` overhead in bytes.
-const NEIGH_CACHE_ENTRY_OVERHEAD: u64 = 128;
 
 /// A cached raw neighbourhood (store `Id`s only, never wave-dependent value verdicts).
 enum CachedNeighData {
@@ -65,18 +61,82 @@ enum CachedNeighData {
     Ok(Neigh),
 }
 
+/// Physical payload accounting attached to the last `Arc<CachedNeigh>` owner.
+struct PayloadAccounting {
+    bytes: u64,
+    live_bytes: Arc<AtomicU64>,
+    reservation: Option<OutputReservation>,
+}
+
+impl Drop for PayloadAccounting {
+    fn drop(&mut self) {
+        // `CachedNeigh::data` drops before `accounting`; release OutputBudget credit
+        // before decrementing local live-payload accounting.
+        drop(self.reservation.take());
+        self.live_bytes.fetch_sub(self.bytes, Ordering::Release);
+    }
+}
+
 struct CachedNeigh {
     data: CachedNeighData,
-    bytes: u64,
-    // Keep the reservation last so `data` drops before memory credit is released.
-    _reservation: OutputReservation,
+    // Keep accounting last so `data` drops before credit and local bytes are released.
+    _accounting: PayloadAccounting,
 }
 
 #[derive(Default)]
 struct NeighShard {
     map: FxHashMap<(Id, ShapeId), Arc<CachedNeigh>>,
     order: VecDeque<(Id, ShapeId)>,
-    bytes: u64,
+    /// Live payload bytes held by entries in `map` plus any evicted entries still held
+    /// by active `Arc<CachedNeigh>` readers.
+    live_payload_bytes: Arc<AtomicU64>,
+    /// Admitted bytes for retained `map` and `order` container storage.
+    container_bytes: u64,
+    // Keep container reservation last so `map` and `order` drop before credit is released.
+    container_reservation: Option<OutputReservation>,
+}
+
+impl NeighShard {
+    fn shrink_containers_if_sparse(&mut self) {
+        let empty = self.map.is_empty();
+        let map_sparse =
+            empty || (self.map.capacity() >= 16 && self.map.len() * 4 <= self.map.capacity());
+        let order_sparse =
+            empty || (self.order.capacity() >= 16 && self.order.len() * 4 <= self.order.capacity());
+        if map_sparse {
+            self.map.shrink_to_fit();
+        }
+        if order_sparse {
+            self.order.shrink_to_fit();
+        }
+        if map_sparse || order_sparse {
+            let actual = actual_container_bytes(self);
+            if actual < self.container_bytes {
+                self.container_bytes = actual;
+                if let Some(res) = &mut self.container_reservation {
+                    let _ = res.release_to(actual);
+                }
+            }
+        }
+    }
+
+    fn evict_one(&mut self) -> bool {
+        let Some(old_key) = self.order.pop_front() else {
+            return false;
+        };
+        if let Some(old) = self.map.remove(&old_key) {
+            drop(old);
+        }
+        self.shrink_containers_if_sparse();
+        true
+    }
+
+    #[cfg(test)]
+    fn total_live_bytes(&self) -> u64 {
+        self.live_payload_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(self.container_bytes)
+    }
 }
 
 /// Bounded, memory-charged cache of raw `(node, shape)` neighbourhoods shared across
@@ -149,6 +209,9 @@ impl NeighCache {
         hit
     }
 
+    /// Best-effort cache insertion. Memory admission failures skip caching so an already
+    /// fetched neighbourhood (or `FailFast` outcome) never fails validation; timeout and
+    /// cancellation still propagate.
     fn insert(
         &self,
         key: (Id, ShapeId),
@@ -159,53 +222,128 @@ impl NeighCache {
         if self.shards.is_empty() {
             return Ok(());
         }
-        let Some(bytes) = cached_neigh_bytes(outcome, neigh) else {
+        let Some(payload_bytes) = cached_neigh_payload_bytes(outcome, neigh) else {
             return Ok(());
         };
-        if bytes > self.shard_cap {
+        if payload_bytes > self.shard_cap {
             return Ok(());
         }
         let mut shard = self.shards[self.shard_index(&key)].write();
         if shard.map.contains_key(&key) {
             return Ok(());
         }
-        while shard.bytes.saturating_add(bytes) > self.shard_cap {
-            let Some(old_key) = shard.order.pop_front() else {
-                break;
+        let payload_res = loop {
+            let Some(proj_container) = projected_container_bytes(&shard) else {
+                return Ok(());
             };
-            if let Some(old) = shard.map.remove(&old_key) {
-                shard.bytes = shard.bytes.saturating_sub(old.bytes);
-                drop(old);
+            let live_payload = shard.live_payload_bytes.load(Ordering::Acquire);
+            let total_after = live_payload
+                .saturating_add(proj_container)
+                .saturating_add(payload_bytes);
+            if total_after > self.shard_cap {
+                if !shard.evict_one() {
+                    return Ok(());
+                }
+                continue;
             }
-        }
-        let reservation = memory.reserve(bytes)?;
+            if proj_container > shard.container_bytes {
+                let grow_res = match &mut shard.container_reservation {
+                    Some(res) => res.grow_to(proj_container),
+                    None => match memory.reserve(proj_container) {
+                        Ok(res) => {
+                            shard.container_reservation = Some(res);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                match grow_res {
+                    Ok(()) => shard.container_bytes = proj_container,
+                    Err(sparkles_core::Error::BudgetExceeded(ref b))
+                        if b.kind == BudgetKind::Memory =>
+                    {
+                        if !shard.evict_one() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            match memory.reserve(payload_bytes) {
+                Ok(res) => break res,
+                Err(sparkles_core::Error::BudgetExceeded(ref b))
+                    if b.kind == BudgetKind::Memory =>
+                {
+                    let actual = actual_container_bytes(&shard);
+                    if actual < shard.container_bytes {
+                        shard.container_bytes = actual;
+                        if let Some(res) = &mut shard.container_reservation {
+                            let _ = res.release_to(actual);
+                        }
+                    }
+                    if !shard.evict_one() {
+                        return Ok(());
+                    }
+                }
+                Err(e) => {
+                    let actual = actual_container_bytes(&shard);
+                    if actual < shard.container_bytes {
+                        shard.container_bytes = actual;
+                        if let Some(res) = &mut shard.container_reservation {
+                            let _ = res.release_to(actual);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        };
         let data = match outcome {
             FetchOutcome::FailFast => CachedNeighData::FailFast,
             FetchOutcome::Ok => CachedNeighData::Ok(clone_neigh_compact(neigh)),
         };
+        shard
+            .live_payload_bytes
+            .fetch_add(payload_bytes, Ordering::AcqRel);
         let entry = Arc::new(CachedNeigh {
             data,
-            bytes,
-            _reservation: reservation,
+            _accounting: PayloadAccounting {
+                bytes: payload_bytes,
+                live_bytes: Arc::clone(&shard.live_payload_bytes),
+                reservation: Some(payload_res),
+            },
         });
         shard.map.insert(key, entry);
         shard.order.push_back(key);
-        shard.bytes = shard.bytes.saturating_add(bytes);
+        let actual = actual_container_bytes(&shard);
+        if actual < shard.container_bytes {
+            shard.container_bytes = actual;
+            if let Some(res) = &mut shard.container_reservation {
+                let _ = res.release_to(actual);
+            }
+        } else if actual > shard.container_bytes
+            && let Some(res) = &mut shard.container_reservation
+            && res.grow_to(actual).is_ok()
+        {
+            shard.container_bytes = actual;
+        }
         Ok(())
     }
 
-    #[cfg(test)]
     fn clear(&self) -> bool {
         let mut freed = false;
         for lock in &self.shards {
             let mut shard = lock.write();
-            if !shard.map.is_empty() {
+            if !shard.map.is_empty() || shard.container_bytes > 0 {
                 freed = true;
                 shard.map.clear();
                 shard.map.shrink_to_fit();
                 shard.order.clear();
                 shard.order.shrink_to_fit();
-                shard.bytes = 0;
+                shard.container_bytes = 0;
+                if let Some(res) = &mut shard.container_reservation {
+                    let _ = res.release_to(0);
+                }
             }
         }
         freed
@@ -213,7 +351,23 @@ impl NeighCache {
 
     #[cfg(test)]
     fn live_bytes(&self) -> u64 {
-        self.shards.iter().map(|s| s.read().bytes).sum()
+        self.shards
+            .iter()
+            .map(|s| s.read().total_live_bytes())
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn live_payload_bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.read().live_payload_bytes.load(Ordering::Acquire))
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn container_bytes(&self) -> u64 {
+        self.shards.iter().map(|s| s.read().container_bytes).sum()
     }
 
     #[cfg(test)]
@@ -239,9 +393,53 @@ fn clone_neigh_compact(n: &Neigh) -> Neigh {
     }
 }
 
-fn cached_neigh_bytes(outcome: FetchOutcome, neigh: &Neigh) -> Option<u64> {
-    let base =
-        (std::mem::size_of::<CachedNeigh>() as u64).checked_add(NEIGH_CACHE_ENTRY_OVERHEAD)?;
+fn map_table_bytes(cap: usize) -> Option<u64> {
+    if cap == 0 {
+        return Some(0);
+    }
+    let min_buckets = cap.checked_mul(8)?.div_ceil(7).max(4);
+    let buckets = min_buckets.checked_next_power_of_two()?;
+    let per_bucket = std::mem::size_of::<((Id, ShapeId), Arc<CachedNeigh>)>().checked_add(1)?;
+    let raw = buckets.checked_mul(per_bucket)?.checked_add(16)?;
+    u64::try_from(raw).ok()
+}
+
+fn order_buf_bytes(cap: usize) -> Option<u64> {
+    if cap == 0 {
+        return Some(0);
+    }
+    let slots = cap.checked_add(1)?.checked_next_power_of_two()?;
+    let raw = slots.checked_mul(std::mem::size_of::<(Id, ShapeId)>())?;
+    u64::try_from(raw).ok()
+}
+
+fn projected_container_bytes(shard: &NeighShard) -> Option<u64> {
+    let next_map_cap = if shard.map.len() < shard.map.capacity() {
+        shard.map.capacity()
+    } else if shard.map.capacity() == 0 {
+        4
+    } else {
+        shard.map.capacity().checked_mul(2)?
+    };
+    let next_order_cap = if shard.order.len() < shard.order.capacity() {
+        shard.order.capacity()
+    } else if shard.order.capacity() == 0 {
+        7
+    } else {
+        shard.order.capacity().checked_mul(2)?.checked_add(1)?
+    };
+    map_table_bytes(next_map_cap)?.checked_add(order_buf_bytes(next_order_cap)?)
+}
+
+fn actual_container_bytes(shard: &NeighShard) -> u64 {
+    map_table_bytes(shard.map.capacity())
+        .and_then(|m| m.checked_add(order_buf_bytes(shard.order.capacity())?))
+        .unwrap_or(u64::MAX)
+}
+
+fn cached_neigh_payload_bytes(outcome: FetchOutcome, neigh: &Neigh) -> Option<u64> {
+    let arc_header = (2 * std::mem::size_of::<usize>()) as u64;
+    let base = (std::mem::size_of::<CachedNeigh>() as u64).checked_add(arc_header)?;
     if outcome == FetchOutcome::FailFast {
         return Some(base);
     }
@@ -261,6 +459,13 @@ fn cached_neigh_bytes(outcome: FetchOutcome, neigh: &Neigh) -> Option<u64> {
     base.checked_add(preds_bytes)?
         .checked_add(outer_bytes)?
         .checked_add(inner_bytes)
+}
+
+fn is_memory_budget_error(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<sparkles_core::Error>(),
+        Some(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+    )
 }
 
 fn neigh_cache_cap(opts: &crate::ValidateOptions) -> u64 {
@@ -425,6 +630,12 @@ impl<'a> Env<'a> {
         self
     }
 
+    /// Drop cached raw neighbourhoods to release their memory reservations back to the
+    /// validation output budget; returns whether any memory was freed.
+    pub(crate) fn clear_neigh_cache(&self) -> bool {
+        self.neigh_cache.clear()
+    }
+
     /// The term of a node id (map nodes not in the store included).
     pub fn term(&self, id: Id) -> sparkles_core::Result<sparkles_core::sparql::output::OwnedTerm> {
         if id.tag() == Tag::Local
@@ -432,12 +643,32 @@ impl<'a> Env<'a> {
         {
             return Ok(t.clone());
         }
-        match self.output.term(id)? {
+        let decoded = match self.output.term(id) {
+            Ok(value) => value,
+            Err(sparkles_core::Error::BudgetExceeded(ref b))
+                if b.kind == BudgetKind::Memory && self.neigh_cache.clear() =>
+            {
+                self.output.term(id)?
+            }
+            Err(e) => return Err(e),
+        };
+        match decoded {
             Some(value) => Ok(value),
-            None => self
+            None => match self
                 .output
                 .budget()
-                .copy_term(oxrdf::NamedNodeRef::new_unchecked("urn:x-sparkles:unknown").into()),
+                .copy_term(oxrdf::NamedNodeRef::new_unchecked("urn:x-sparkles:unknown").into())
+            {
+                Ok(term) => Ok(term),
+                Err(sparkles_core::Error::BudgetExceeded(ref b))
+                    if b.kind == BudgetKind::Memory && self.neigh_cache.clear() =>
+                {
+                    self.output.budget().copy_term(
+                        oxrdf::NamedNodeRef::new_unchecked("urn:x-sparkles:unknown").into(),
+                    )
+                }
+                Err(e) => Err(e),
+            },
         }
     }
 
@@ -547,14 +778,34 @@ impl<'a> Env<'a> {
             }
             None
         };
-        let neigh = match &fetched {
-            Some(entry) => match &entry.data {
-                CachedNeighData::Ok(n) => n,
-                CachedNeighData::FailFast => unreachable!(),
-            },
-            None => &w.neigh,
+        let matched = {
+            let neigh = match &fetched {
+                Some(entry) => match &entry.data {
+                    CachedNeighData::Ok(n) => n,
+                    CachedNeighData::FailFast => unreachable!(),
+                },
+                None => &w.neigh,
+            };
+            self.match_shape(shape, neigh, read, &mut w.cx)
         };
-        self.match_shape(shape, neigh, read, &mut w.cx)
+        match matched {
+            Err(err) if is_memory_budget_error(&err) => {
+                let had_cached = fetched.is_some();
+                drop(fetched);
+                let cleared = self.neigh_cache.clear();
+                if !had_cached && !cleared {
+                    return Err(err);
+                }
+                if had_cached
+                    && neigh::fetch(self.data, &self.plan, node, sid, &mut w.neigh)?
+                        == FetchOutcome::FailFast
+                {
+                    return Ok(Tri::False);
+                }
+                self.match_shape(shape, &w.neigh, read, &mut w.cx)
+            }
+            other => other,
+        }
     }
 
     fn match_shape(
@@ -567,8 +818,15 @@ impl<'a> Env<'a> {
         let error = RefCell::new(None);
         let value = |v: Id, tc: TcId| self.value(shape, tc, v, read, &error);
         let mut budget = Budget::new(self.max_partitions);
-        let r =
-            matcher::matches_budgeted(shape, neigh, &value, &mut budget, cx, self.output.budget())?;
+        let r = matcher::matches_budgeted(
+            shape,
+            neigh,
+            &value,
+            &mut budget,
+            cx,
+            self.output.budget(),
+            &self.limits,
+        )?;
         match error.into_inner() {
             Some(e) => Err(e),
             None => Ok(r),
@@ -1277,5 +1535,410 @@ mod tests {
         let tc: FxHashMap<_, _> = run(&env_cached, &seeds).unwrap().values().collect();
         let tu: FxHashMap<_, _> = run(&env_uncached, &seeds).unwrap().values().collect();
         assert_eq!(tc, tu);
+    }
+
+    #[test]
+    fn extends_ancestor_300_constraints_respects_memory_budget() {
+        // P2 #3: EXTENDS ancestor with 300 overlapping constraints on `ex:p` and a
+        // Hall-deficient neighbourhood (150 constraints accept only 1..=149; 150 accept
+        // all 1..=300) so `ext::plain` invokes `matcher::matches_budgeted`.
+        let mut ttl = String::from("ex:x ex:q 1");
+        for i in 1..=300 {
+            ttl.push_str(&format!(" ; ex:p {i}"));
+        }
+        ttl.push_str(" .\n");
+        let snap = make_store(&ttl);
+
+        let mut base_tcs = String::new();
+        for i in 0..300 {
+            if i > 0 {
+                base_tcs.push_str(" ;\n");
+            }
+            if i < 150 {
+                base_tcs.push_str(&format!(
+                    "ex:p xsd:integer MININCLUSIVE {} MAXINCLUSIVE 149 {{1,1}}",
+                    (i % 60) + 1
+                ));
+            } else {
+                base_tcs.push_str(&format!(
+                    "ex:p xsd:integer MININCLUSIVE {} {{1,1}}",
+                    (i - 150) + 1
+                ));
+            }
+        }
+        let schema = make_schema(&format!(
+            "ex:Base {{ {base_tcs} }}\n\
+             ex:Child EXTENDS @ex:Base {{ ex:q [1] }}"
+        ));
+        let map = ShapeMap(vec![Association {
+            node: NodeSelector::Term(NamedNode::new_unchecked(format!("{EX}x")).into()),
+            shape: ShapeLabel::Iri(format!("{EX}Child")),
+        }]);
+
+        // Uncapped: flow rejects cleanly in polynomial time.
+        let ok = crate::validate(
+            &snap,
+            &schema,
+            &map,
+            &ValidateOptions {
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!ok.conforms);
+
+        // Tight memory limit (64 KiB): `FlowNet` + `ClassStore` for 300 constraints (~100+ KiB)
+        // must be refused with BudgetExceeded(Memory) through `ext::plain`.
+        let err = crate::validate(
+            &snap,
+            &schema,
+            &map,
+            &ValidateOptions {
+                parallel: false,
+                selector_query: Some(QueryOptions {
+                    max_memory_bytes: Some(64 * 1024),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+            ),
+            "expected Memory BudgetExceeded in EXTENDS ancestor, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn hall_deficient_explain_respects_memory_budget() {
+        // P2 #3: Hall-deficient flat EachOf with 60 overlapping constraints on `ex:p`.
+        // Every value matches at least one constraint, so `explain::shape` finds no local
+        // failure and invokes `matcher::matches_budgeted`.
+        let mut ttl = String::from("ex:x");
+        for i in 1..=60 {
+            if i > 1 {
+                ttl.push_str(" ,");
+            } else {
+                ttl.push_str(" ex:p");
+            }
+            ttl.push_str(&format!(" {i}"));
+        }
+        ttl.push_str(" .\n");
+        let snap = make_store(&ttl);
+
+        let mut tcs = String::new();
+        for i in 0..60 {
+            if i > 0 {
+                tcs.push_str(" ;\n");
+            }
+            if i < 30 {
+                tcs.push_str("ex:p xsd:integer MAXINCLUSIVE 29 {1,1}");
+            } else {
+                tcs.push_str("ex:p xsd:integer {1,1}");
+            }
+        }
+        let schema = make_schema(&format!("ex:Hall {{ {tcs} }}"));
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 64 * 1024;
+        let opts = ValidateOptions {
+            parallel: false,
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        )
+        .with_neigh_cache_bytes(0);
+        // Leave < 2 KiB free on the validation output budget so `explain::shape`'s
+        // FlowNet (~5 KiB) must be refused with BudgetExceeded(Memory).
+        let _held = root.budget().reserve(53 * 1024).unwrap();
+        let kind = schema.label(&format!("{EX}Hall")).unwrap();
+        let node = iri_id(&snap, "x");
+        let mut worker = Worker::new(&env.registry, &snap);
+        let read = |_: Id, _: PairKind| Tri::False;
+        let err = crate::explain::explain(&env, &read, schema.prefixes(), &mut worker, node, kind)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+            ),
+            "expected Memory BudgetExceeded in explain::shape, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn cache_admission_failure_does_not_fail_fetched_validation_or_fail_fast() {
+        // P2 #4: 20,000-char IRI + 1,000 integer arcs across 33K / 38K / 64K limits,
+        // covering both conformant validation and fetched structural failure (`FailFast`).
+        let long_local = format!("n{}", "a".repeat(20_000));
+        let long_iri = format!("{EX}{long_local}");
+        let mut nt = String::with_capacity(60_000);
+        for i in 1..=1000 {
+            nt.push_str(&format!(
+                "<{long_iri}> <{EX}p> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+            ));
+        }
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+
+        let schema = make_schema(
+            "ex:Ok { ex:p xsd:integer {1,1000} }
+             ex:Short { ex:p xsd:integer {1,500} }",
+        );
+        let map_ok = ShapeMap(vec![Association {
+            node: NodeSelector::Term(NamedNode::new_unchecked(long_iri.clone()).into()),
+            shape: ShapeLabel::Iri(format!("{EX}Ok")),
+        }]);
+        let map_fail_fast = ShapeMap(vec![Association {
+            node: NodeSelector::Term(NamedNode::new_unchecked(long_iri).into()),
+            shape: ShapeLabel::Iri(format!("{EX}Short")),
+        }]);
+
+        for limit in [33 * 1024, 38 * 1024, 64 * 1024] {
+            let opts = ValidateOptions {
+                parallel: false,
+                selector_query: Some(QueryOptions {
+                    max_memory_bytes: Some(limit),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let ok = crate::validate(&snap, &schema, &map_ok, &opts)
+                .unwrap_or_else(|e| panic!("conformant validation failed at limit={limit}: {e:?}"));
+            assert!(ok.conforms, "expected conformant at limit={limit}");
+
+            let ff = crate::validate(&snap, &schema, &map_fail_fast, &opts).unwrap_or_else(|e| {
+                panic!("FailFast validation failed with error at limit={limit}: {e:?}")
+            });
+            assert!(!ff.conforms, "expected nonconformant at limit={limit}");
+            assert_eq!(ff.results[0].status, crate::Status::Nonconformant);
+        }
+
+        // Cancellation during cache insert must propagate (never swallowed as a cache skip).
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_opts = ValidateOptions {
+            parallel: false,
+            cancel: Some(Arc::clone(&cancel)),
+            ..Default::default()
+        };
+        let cancel_root = crate::shapemap::output_root(&snap, &cancel_opts, None).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        let cache = NeighCache::new(64 * 1024);
+        let empty = Neigh::default();
+        let err = cache
+            .insert(
+                (Id(1), ShapeId(0)),
+                FetchOutcome::FailFast,
+                &empty,
+                cancel_root.budget(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, sparkles_core::Error::Cancelled));
+    }
+
+    #[test]
+    fn raw_neigh_cache_keeps_evicted_reader_bytes_until_last_arc_drops() {
+        // P2 #5: holding a reader `Arc<CachedNeigh>` across eviction must keep its
+        // payload bytes accounted locally and on `OutputBudget` until the reader drops.
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+        let limit = 64 * 1024;
+        let opts = ValidateOptions {
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+
+        let make_neigh = |id: u64, n_vals: usize| Neigh {
+            node: Id(id),
+            preds: vec![Id(10)],
+            values: vec![(0..n_vals as u64).map(Id).collect()],
+            closed_violation: None,
+        };
+        let n1 = make_neigh(1, 50); // ~480 B payload
+        let n2 = make_neigh(2, 50); // ~480 B payload
+        let n3 = make_neigh(3, 50); // ~480 B payload
+        let payload_one = cached_neigh_payload_bytes(FetchOutcome::Ok, &n1).unwrap();
+        // Cap allows 1 entry + containers (~850 B), NOT 2 live payloads (~960 B + containers).
+        let cap = payload_one + 512;
+        let cache = NeighCache::new(cap);
+
+        cache
+            .insert((Id(1), ShapeId(0)), FetchOutcome::Ok, &n1, root.budget())
+            .unwrap();
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(cache.live_payload_bytes(), payload_one);
+        assert!(cache.live_bytes() <= cap);
+
+        // Hold an active reader on entry 1.
+        let reader = cache.get((Id(1), ShapeId(0))).unwrap();
+
+        // Inserting entry 2 evicts entry 1 from `map`, yet entry 1's payload is still live
+        // because `reader` holds it; total live bytes must NOT exceed `cap`, so entry 2 is
+        // skipped rather than overflowing `cap`.
+        cache
+            .insert((Id(2), ShapeId(0)), FetchOutcome::Ok, &n2, root.budget())
+            .unwrap();
+        assert!(cache.get((Id(1), ShapeId(0))).is_none());
+        assert_eq!(cache.live_payload_bytes(), payload_one);
+        assert!(cache.live_bytes() <= cap);
+
+        // Dropping the last reader releases entry 1's payload bytes immediately; now entry 3 fits.
+        drop(reader);
+        assert_eq!(cache.live_payload_bytes(), 0);
+        cache
+            .insert((Id(3), ShapeId(0)), FetchOutcome::Ok, &n3, root.budget())
+            .unwrap();
+        assert!(cache.get((Id(3), ShapeId(0))).is_some());
+        assert_eq!(cache.live_payload_bytes(), payload_one);
+        assert!(cache.live_bytes() <= cap);
+    }
+
+    #[test]
+    fn raw_neigh_cache_replaces_many_small_entries_with_large_entry_and_shrinks_containers() {
+        // P2 #5: container capacity is accounted separately from per-entry payloads; when
+        // many small entries are evicted to make room for one large entry, retained
+        // containers shrink and release their reservation so the large entry fits.
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+        let root = crate::shapemap::output_root(&snap, &ValidateOptions::default(), None).unwrap();
+
+        let cap = 4096u64;
+        let cache = NeighCache::new(cap);
+        let small = Neigh::default();
+        for i in 0..40u64 {
+            cache
+                .insert(
+                    (Id(i), ShapeId(0)),
+                    FetchOutcome::FailFast,
+                    &small,
+                    root.budget(),
+                )
+                .unwrap();
+            assert!(cache.live_bytes() <= cap);
+        }
+        let peak_container = cache.container_bytes();
+        assert!(peak_container > 0);
+        assert!(cache.entry_count() > 1);
+
+        // Large entry (~3.5 KiB) fits only after evicting all small entries AND shrinking
+        // the retained hash-map and eviction-queue buffers.
+        let large = Neigh {
+            node: Id(999),
+            preds: vec![Id(10)],
+            values: vec![(0..430u64).map(Id).collect()],
+            closed_violation: None,
+        };
+        cache
+            .insert(
+                (Id(999), ShapeId(0)),
+                FetchOutcome::Ok,
+                &large,
+                root.budget(),
+            )
+            .unwrap();
+        assert!(cache.get((Id(999), ShapeId(0))).is_some());
+        assert_eq!(cache.entry_count(), 1);
+        assert!(cache.live_bytes() <= cap);
+        assert!(
+            cache.container_bytes() < peak_container,
+            "expected container bytes {} to shrink below peak {}",
+            cache.container_bytes(),
+            peak_container
+        );
+    }
+
+    #[test]
+    fn raw_neigh_cache_parallel_eviction_over_512_pairs() {
+        // P2 #5: >= 512 pairs so `Env::par_map` executes in parallel across rayon workers
+        // under heavy concurrent cache evictions.
+        let n = 640usize;
+        let mut ttl = String::with_capacity(n * 80);
+        for i in 0..n {
+            let next = if i % 64 == 63 { i - 63 } else { i + 1 };
+            // Break every 4th 64-node ring at node 63 so multiple refinement waves run.
+            if !(i % 256 == 63) {
+                ttl.push_str(&format!("ex:n{i} ex:ok 1 .\n"));
+            }
+            ttl.push_str(&format!("ex:n{i} ex:next ex:n{next} .\n"));
+        }
+        let snap = make_store(&ttl);
+        let schema = make_schema("ex:Ring { ex:ok [1] ; ex:next @ex:Ring }");
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let kind = schema.label(&format!("{EX}Ring")).unwrap();
+        let seeds: Vec<_> = (0..n)
+            .map(|i| (iri_id(&snap, &format!("n{i}")), kind))
+            .collect();
+
+        let cap = 16 * 1024u64;
+        let par_opts = ValidateOptions {
+            parallel: true,
+            ..Default::default()
+        };
+        let seq_opts = ValidateOptions {
+            parallel: false,
+            ..Default::default()
+        };
+        let root_par = crate::shapemap::output_root(&snap, &par_opts, None).unwrap();
+        let root_seq = crate::shapemap::output_root(&snap, &seq_opts, None).unwrap();
+
+        let env_par = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &par_opts,
+            &root_par,
+        )
+        .with_neigh_cache_bytes(cap);
+        let env_uncached = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &seq_opts,
+            &root_seq,
+        )
+        .with_neigh_cache_bytes(0);
+
+        let t_par = run(&env_par, &seeds).unwrap();
+        let t_seq = run(&env_uncached, &seeds).unwrap();
+        assert!(t_par.len() >= PARALLEL_MIN);
+
+        let m_par: FxHashMap<_, _> = t_par.values().collect();
+        let m_seq: FxHashMap<_, _> = t_seq.values().collect();
+        assert_eq!(m_par, m_seq);
+        assert!(env_par.neigh_cache.live_bytes() <= cap);
+        assert!(env_par.neigh_cache.clear());
+        assert_eq!(env_par.neigh_cache.live_bytes(), 0);
+        assert_eq!(env_par.neigh_cache.live_payload_bytes(), 0);
+        assert_eq!(env_par.neigh_cache.container_bytes(), 0);
     }
 }

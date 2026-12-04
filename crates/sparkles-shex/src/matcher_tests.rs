@@ -1008,3 +1008,205 @@ fn hard_negative_flat_each_of_rejects_in_polynomial_time() {
     assert_eq!(flow_budget.used, 1);
     assert!(t.elapsed().as_secs_f64() < 0.25, "{:?}", t.elapsed());
 }
+
+#[test]
+fn advisory_flow_precheck_preserves_finite_partition_budget_and_trace() {
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+
+    // P2 #1: flat ambiguous EachOf with resolved TC semantic action under max_partitions = Some(2).
+    // Backtracking uses 2 partitions (1 count vector leaf + 1 assignment); flow is advisory
+    // here and must not charge an extra partition.
+    let mut b = Builder::default();
+    let x = b.tc("p", Dir::Out, None, 1, Some(1));
+    let y = b.tc("p", Dir::Out, None, 1, Some(1));
+    b.acts(x, act("print"));
+    let root = b.each(vec![x, y], 1, Some(1));
+    let s = b.shape(Some(root), &[], false);
+    assert!(is_flat_each_of(&s, root));
+    let n = neigh(vec![vec![1, 2]]);
+
+    let mut b_flow = Budget::new(Some(2));
+    let mut b_back = Budget::new(Some(2));
+    let (mut rec_flow, mut rec_back) = (Recorder::default(), Recorder::default());
+    let r_flow = matches_with(&s, &n, &all_ok, &mut b_flow, &mut rec_flow).unwrap();
+    let r_back = matches_backtrack(&s, &n, &all_ok, &mut b_back, &mut rec_back).unwrap();
+    assert_eq!(r_flow, Tri::True);
+    assert_eq!(r_flow, r_back);
+    assert_eq!(b_flow.used, b_back.used);
+    assert_eq!(b_flow.used, 2);
+    assert_eq!(rec_flow.log, rec_back.log);
+
+    // End-to-end ShExC Test extension print trace with `max_partitions: Some(2)`.
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"@prefix ex: <http://ex.org/> .\nex:n ex:p 1 , 2 .\n".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let schema = crate::Schema::parse_shexc(
+        "PREFIX ex: <http://ex.org/>
+         ex:S { ex:p . %<http://shex.io/extensions/Test/>{ print(o) %} ; ex:p . }",
+        None,
+    )
+    .unwrap();
+    let compiled = crate::compile(&schema, &crate::NoImports).unwrap();
+    let map = crate::ShapeMap::parse("ex:n@ex:S", compiled.prefixes(), None).unwrap();
+    let opts = crate::ValidateOptions {
+        max_partitions: Some(2),
+        semact_trace: true,
+        parallel: false,
+        ..Default::default()
+    };
+    let res = crate::validate(&store.snapshot(), &compiled, &map, &opts).unwrap();
+    assert!(res.conforms);
+    assert_eq!(res.results.len(), 1);
+    assert_eq!(res.results[0].prints.len(), 1);
+}
+
+#[test]
+fn mid_flow_cancellation_and_deadline_propagate_promptly() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    // 1. Mid-classification cancellation: flip cancel flag after 1,500 reads.
+    let mut b = Builder::default();
+    let kids: Vec<TeId> = (0..64).map(|_| b.p("p", 1, Some(1))).collect();
+    let root = b.each(kids, 1, Some(1));
+    let s = b.shape(Some(root), &[], false);
+    let n = neigh(vec![(1..=64).collect()]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let reads = AtomicUsize::new(0);
+    let cancel_in_read = Arc::clone(&cancel);
+    let read = |v: Id, tc: TcId| {
+        if reads.fetch_add(1, Ordering::Relaxed) >= 1500 {
+            cancel_in_read.store(true, Ordering::Relaxed);
+        }
+        Tri::from(tc.0 < 32 && v.0 <= 31 || tc.0 >= 32)
+    };
+    let limits = Limits {
+        cancel: Some(cancel),
+        ..Default::default()
+    };
+    let mut budget = Budget::new(Some(100));
+    let err = matches_with_limits(
+        &s,
+        &n,
+        &read,
+        &mut budget,
+        &mut Recorder::default(),
+        &limits,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::Cancelled)
+        ),
+        "expected Cancelled, got {err:?}"
+    );
+    assert!(reads.load(Ordering::Relaxed) < 64 * 64);
+
+    // 2. Mid-Dinic BFS/DFS cancellation: cancel deterministically inside FlowNet::max_flow.
+    let k = 80usize;
+    let n_nodes = 3 + k + k;
+    let mut n_fwd = k + k + 1;
+    for ci in 0..k {
+        n_fwd += k - ci;
+    }
+    let mut net = FlowNet::new(n_nodes, n_fwd * 2, None).unwrap();
+    let class_base = 3u32;
+    let tc_base = 3u32 + k as u32;
+    for ci in 0..k {
+        let cn = class_base + ci as u32;
+        net.add_edge(FLOW_SRC, cn, 1);
+        for t in ci..k {
+            net.add_edge(cn, tc_base + t as u32, 1);
+        }
+        net.add_edge(tc_base + ci as u32, FLOW_SNK, 1);
+    }
+    net.add_edge(FLOW_OVERFLOW, FLOW_SNK, 1);
+    let mut polls = 0usize;
+    let err = net
+        .max_flow(&mut || {
+            polls += 1;
+            if polls >= 3 {
+                return Err(sparkles_core::Error::Cancelled.into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<sparkles_core::Error>(),
+        Some(sparkles_core::Error::Cancelled)
+    ));
+    assert_eq!(polls, 3);
+
+    // 3. Expired deadline fails immediately with Timeout.
+    let expired = Limits {
+        deadline: Some(Instant::now() - Duration::from_secs(1)),
+        ..Default::default()
+    };
+    let err = matches_with_limits(
+        &s,
+        &n,
+        &all_ok,
+        &mut budget,
+        &mut Recorder::default(),
+        &expired,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<sparkles_core::Error>(),
+        Some(sparkles_core::Error::Timeout)
+    ));
+}
+
+#[test]
+fn class_index_and_option_lists_pre_admit_memory_before_growth() {
+    use sparkles_core::sparql::QueryOptions;
+    use sparkles_core::store::{Store, StoreOptions};
+
+    // 100 constraints and 60 distinct classes each holding ~40-100 option IDs so
+    // `class_index` and option-list storage grow past 32 KiB.
+    let mut b = Builder::default();
+    let kids: Vec<TeId> = (0..100).map(|_| b.p("p", 0, Some(2))).collect();
+    let root = b.each(kids, 1, Some(1));
+    let s = b.shape(Some(root), &[], false);
+    let n = neigh(vec![(1..=60).collect()]);
+    let read = |v: Id, tc: TcId| Tri::from(u64::from(tc.0) >= v.0 - 1);
+
+    let store = Store::in_memory(StoreOptions::default());
+    let snap = store.snapshot();
+    let limit = 64 * 1024;
+    let opts = crate::ValidateOptions {
+        selector_query: Some(QueryOptions {
+            max_memory_bytes: Some(limit),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+    // Leave only ~4 KiB free so class_index / option-list growth must fail pre-admission.
+    let _held = root.budget().reserve(51 * 1024).unwrap();
+    let mut budget = Budget::new(Some(100));
+    let err = matches_with_memory(
+        &s,
+        &n,
+        &read,
+        &mut budget,
+        &mut Recorder::default(),
+        root.budget(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded on class_index/option-list growth, got {err:?}"
+    );
+}
