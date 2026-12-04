@@ -12,14 +12,32 @@ use super::measure::polygons;
 use super::{OpError, guarded, in_crs, made};
 use crate::geom::{Geom, GeomType};
 use geo_index::indices::MutableIndices;
-use geo_index::rtree::sort::{HilbertSort, Sort, SortParams};
+use geo_index::rtree::sort::{Sort, SortParams};
 use geo_index::rtree::{RTree, RTreeBuilder, RTreeIndex};
 use georust::line_intersection::{LineIntersection, line_intersection};
 use georust::{
-    BooleanOps, BoundingRect, Coord, Geometry, GeometryCollection, Intersects, Line, LineString,
-    MultiLineString, MultiPoint, MultiPolygon, Point, Polygon, unary_union,
+    BooleanOps, BoundingRect, Coord, CoordsIter, Geometry, GeometryCollection, Intersects, Line,
+    LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon, unary_union,
 };
 use rustc_hash::FxHashSet;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_RTREE_BOX_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_SNAP_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+fn record_rtree_box_visit() {
+    TEST_RTREE_BOX_VISITS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+#[inline]
+fn record_snap_visit() {
+    TEST_SNAP_VISITS.with(|c| c.set(c.get() + 1));
+}
 
 /// Minimum indexed item count before building an R-tree or hash set.
 const INDEX_MIN_ITEMS: usize = 16;
@@ -179,7 +197,6 @@ fn snap_to_inputs_linear(out: &mut Geometry<f64>, inputs: &[Coord<f64>]) {
 fn dedup_sorted_inputs(inputs: &mut Vec<Coord<f64>>) {
     let mut write = 0usize;
     let mut read = 0usize;
-    let mut seen_y: FxHashSet<u64> = FxHashSet::default();
     while read < inputs.len() {
         let run_x = inputs[read].x;
         let mut run_end = read + 1;
@@ -200,7 +217,10 @@ fn dedup_sorted_inputs(inputs: &mut Vec<Coord<f64>>) {
                 }
             }
         } else {
-            seen_y.clear();
+            // Allocate a run-sized set per run so a single large column cannot leave an
+            // oversized hash table whose `.clear()` would be O(N) on every small run.
+            let mut seen_y: FxHashSet<u64> =
+                FxHashSet::with_capacity_and_hasher(run_len, Default::default());
             for i in read..run_end {
                 let p = inputs[i];
                 if seen_y.insert(canon_f64_bits(p.y)) {
@@ -212,13 +232,6 @@ fn dedup_sorted_inputs(inputs: &mut Vec<Coord<f64>>) {
         read = run_end;
     }
     inputs.truncate(write);
-}
-
-/// No-op `RTreeBuilder` sort for items already ordered by rank-Hilbert key.
-struct PreSorted;
-
-impl Sort<f64> for PreSorted {
-    fn sort(_params: &mut SortParams<f64>, _boxes: &mut [f64], _indices: &mut MutableIndices) {}
 }
 
 /// 16-bit Hilbert curve index for `(x, y)` in `0..=0xFFFF`.
@@ -278,43 +291,45 @@ fn hilbert16(x: u32, y: u32) -> u32 {
     (i1 << 1) | i0
 }
 
-/// Rank-normalized Hilbert-packed 2D R-tree over `inputs` (stably sorted by `x`).
+/// Rank-normalized Hilbert packing for `RTreeBuilder<f64>`.
 ///
-/// Using coordinate ranks rather than raw extents keeps 16-bit Hilbert locality intact
-/// on aligned vertical/horizontal strips, regular grids, and clusters with extreme
-/// outliers. Leaf index `k` maps via `order[k]` to the exact original index in `inputs`,
-/// so range queries recover the minimum index matching the exact snapping predicate.
-struct SnapRTree {
-    tree: RTree<f64>,
-    order: Vec<u32>,
-    stack: std::cell::RefCell<Vec<usize>>,
-}
+/// Sorts boxes by dense ranks of their center coordinates rather than extent-normalized
+/// coordinates, so extreme outliers (e.g. `1e12`) cannot collapse clustered boxes into
+/// the same leaf, and 1D vertical/horizontal stacks pack monotonically with zero overlap.
+struct RankHilbertSort;
 
-impl SnapRTree {
-    fn build(inputs: &[Coord<f64>]) -> Option<Self> {
-        let n = u32::try_from(inputs.len()).ok()?;
-        let n_usize = n as usize;
-        if n_usize == 0 {
-            return None;
+impl Sort<f64> for RankHilbertSort {
+    fn sort(params: &mut SortParams<f64>, boxes: &mut [f64], indices: &mut MutableIndices) {
+        let n = params.num_items;
+        if n <= 1 {
+            return;
         }
-        // `inputs` is already sorted by `x`: assign dense x-ranks in one linear pass.
-        let mut x_rank = vec![0u32; n_usize];
+        let mut cx = Vec::with_capacity(n);
+        let mut cy = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = i * 4;
+            cx.push(0.5 * boxes[base] + 0.5 * boxes[base + 2]);
+            cy.push(0.5 * boxes[base + 1] + 0.5 * boxes[base + 3]);
+        }
+
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        order.sort_unstable_by(|&a, &b| cx[a as usize].total_cmp(&cx[b as usize]));
+        let mut x_rank = vec![0u32; n];
         let mut rx = 0u32;
-        for i in 1..n_usize {
-            if inputs[i].x != inputs[i - 1].x {
+        x_rank[order[0] as usize] = 0;
+        for w in order.windows(2) {
+            if cx[w[1] as usize] != cx[w[0] as usize] {
                 rx += 1;
             }
-            x_rank[i] = rx;
+            x_rank[w[1] as usize] = rx;
         }
-        // Assign dense y-ranks so aligned columns still pack tightly along y regardless
-        // of coordinate scale or outliers.
-        let mut y_order: Vec<u32> = (0..n).collect();
-        y_order.sort_unstable_by(|&a, &b| inputs[a as usize].y.total_cmp(&inputs[b as usize].y));
-        let mut y_rank = vec![0u32; n_usize];
+
+        order.sort_unstable_by(|&a, &b| cy[a as usize].total_cmp(&cy[b as usize]));
+        let mut y_rank = vec![0u32; n];
         let mut ry = 0u32;
-        y_rank[y_order[0] as usize] = 0;
-        for w in y_order.windows(2) {
-            if inputs[w[1] as usize].y != inputs[w[0] as usize].y {
+        y_rank[order[0] as usize] = 0;
+        for w in order.windows(2) {
+            if cy[w[1] as usize] != cy[w[0] as usize] {
                 ry += 1;
             }
             y_rank[w[1] as usize] = ry;
@@ -327,27 +342,95 @@ impl SnapRTree {
                 ((u64::from(r) * 65_535) / u64::from(max_r)) as u32
             }
         };
-        let mut keyed: Vec<(u32, u32)> = (0..n_usize)
-            .map(|i| {
-                (
-                    hilbert16(scale(x_rank[i], rx), scale(y_rank[i], ry)),
-                    i as u32,
-                )
-            })
-            .collect();
-        keyed.sort_unstable_by_key(|&(h, _)| h);
+        let mut keyed: Vec<(u32, u32)> = if rx == 0 {
+            (0..n).map(|i| (y_rank[i], i as u32)).collect()
+        } else if ry == 0 {
+            (0..n).map(|i| (x_rank[i], i as u32)).collect()
+        } else {
+            (0..n)
+                .map(|i| {
+                    (
+                        hilbert16(scale(x_rank[i], rx), scale(y_rank[i], ry)),
+                        i as u32,
+                    )
+                })
+                .collect()
+        };
+        keyed.sort_unstable();
 
-        let mut builder = RTreeBuilder::<f64>::new(n);
-        let mut order = Vec::with_capacity(n_usize);
-        for (_, orig_idx) in keyed {
-            let p = inputs[orig_idx as usize];
-            builder.add(p.x, p.y, p.x, p.y);
-            order.push(orig_idx);
+        let orig_boxes = boxes[..n * 4].to_vec();
+        for (dst, &(_, src_u32)) in keyed.iter().enumerate() {
+            let src = src_u32 as usize;
+            boxes[dst * 4..dst * 4 + 4].copy_from_slice(&orig_boxes[src * 4..src * 4 + 4]);
         }
-        let tree = builder.finish::<PreSorted>();
+        match indices {
+            MutableIndices::U16(arr) => {
+                let orig = arr[..n].to_vec();
+                for (dst, &(_, src)) in keyed.iter().enumerate() {
+                    arr[dst] = orig[src as usize];
+                }
+            }
+            MutableIndices::U32(arr) => {
+                let orig = arr[..n].to_vec();
+                for (dst, &(_, src)) in keyed.iter().enumerate() {
+                    arr[dst] = orig[src as usize];
+                }
+            }
+        }
+    }
+}
+
+/// Rank-normalized Hilbert-packed 2D R-tree over `inputs` (stably sorted by `x`),
+/// augmented with per-node minimum source index (`min_orig_idx`) for branch-and-bound
+/// pruning so finding the earliest qualifying vertex stays O(log N) even when many
+/// vertices fall inside a broad tolerance window.
+struct SnapRTree {
+    tree: RTree<f64>,
+    min_orig_idx: Vec<u32>,
+    stack: std::cell::RefCell<Vec<(u32, usize)>>,
+}
+
+impl SnapRTree {
+    fn build(inputs: &[Coord<f64>]) -> Option<Self> {
+        let n = u32::try_from(inputs.len()).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let mut builder = RTreeBuilder::<f64>::new(n);
+        for p in inputs {
+            builder.add(p.x, p.y, p.x, p.y);
+        }
+        let tree = builder.finish::<RankHilbertSort>();
+
+        let num_nodes = tree.num_nodes();
+        let num_items = tree.num_items() as usize;
+        let indices = tree.indices();
+        let mut min_orig_idx = vec![u32::MAX; num_nodes];
+        for (slot, slot_min) in min_orig_idx.iter_mut().enumerate().take(num_items) {
+            *slot_min = indices.get(slot) as u32;
+        }
+        let node_span = tree.node_size() as usize * 4;
+        let level_bounds = tree.level_bounds();
+        let boxes_len = tree.boxes().len();
+        for slot in num_items..num_nodes {
+            let start_pos = indices.get(slot);
+            let level_end = level_bounds
+                .iter()
+                .copied()
+                .find(|&b| b > start_pos)
+                .unwrap_or(boxes_len);
+            let end_pos = (start_pos + node_span).min(level_end);
+            let mut m = u32::MAX;
+            for child_pos in (start_pos..end_pos).step_by(4) {
+                m = m.min(min_orig_idx[child_pos >> 2]);
+            }
+            debug_assert!(m < n);
+            min_orig_idx[slot] = m;
+        }
+
         Some(Self {
             tree,
-            order,
+            min_orig_idx,
             stack: std::cell::RefCell::new(Vec::new()),
         })
     }
@@ -360,19 +443,94 @@ impl SnapRTree {
         t: f64,
     ) -> Option<Coord<f64>> {
         let [x_lo, y_lo, x_hi, y_hi] = bounds;
-        let mut best_idx = usize::MAX;
+        let boxes = self.tree.boxes();
+        if boxes.is_empty() {
+            return None;
+        }
+        let indices = self.tree.indices();
+        let num_items_pos = self.tree.num_items() as usize * 4;
+        let node_span = self.tree.node_size() as usize * 4;
+        let level_bounds = self.tree.level_bounds();
+
+        let mut best_idx = u32::MAX;
         let mut stack = self.stack.borrow_mut();
-        rtree_visit_box(&self.tree, x_lo, y_lo, x_hi, y_hi, &mut stack, |k| {
-            let orig_idx = self.order[k] as usize;
-            if orig_idx < best_idx {
-                let p = inputs[orig_idx];
-                if p.x >= x_lo && p.x <= x_hi && (p.y - cy).abs() <= t {
-                    best_idx = orig_idx;
+        stack.clear();
+        let root_pos = boxes.len() - 4;
+        stack.push((self.min_orig_idx[root_pos >> 2], root_pos));
+
+        let mut children = [(0u32, 0usize); 16];
+
+        while let Some((node_min_rank, node_index)) = stack.pop() {
+            if node_min_rank >= best_idx {
+                continue;
+            }
+            let level_end = level_bounds
+                .iter()
+                .copied()
+                .find(|&b| b > node_index)
+                .unwrap_or(boxes.len());
+            let end = (node_index + node_span).min(level_end);
+
+            if node_index < num_items_pos {
+                for pos in (node_index..end).step_by(4) {
+                    #[cfg(test)]
+                    record_snap_visit();
+                    let orig_idx = indices.get(pos >> 2) as u32;
+                    if orig_idx >= best_idx {
+                        continue;
+                    }
+                    let node_min_x = boxes[pos];
+                    let node_min_y = boxes[pos + 1];
+                    let node_max_x = boxes[pos + 2];
+                    let node_max_y = boxes[pos + 3];
+                    if x_hi < node_min_x
+                        || y_hi < node_min_y
+                        || x_lo > node_max_x
+                        || y_lo > node_max_y
+                    {
+                        continue;
+                    }
+                    let p = inputs[orig_idx as usize];
+                    if p.x >= x_lo && p.x <= x_hi && (p.y - cy).abs() <= t {
+                        best_idx = orig_idx;
+                    }
+                }
+            } else {
+                let mut child_count = 0usize;
+                for pos in (node_index..end).step_by(4) {
+                    #[cfg(test)]
+                    record_snap_visit();
+                    let slot_min = self.min_orig_idx[pos >> 2];
+                    if slot_min >= best_idx {
+                        continue;
+                    }
+                    let node_min_x = boxes[pos];
+                    let node_min_y = boxes[pos + 1];
+                    let node_max_x = boxes[pos + 2];
+                    let node_max_y = boxes[pos + 3];
+                    if x_hi < node_min_x
+                        || y_hi < node_min_y
+                        || x_lo > node_max_x
+                        || y_lo > node_max_y
+                    {
+                        continue;
+                    }
+                    let child_pos = indices.get(pos >> 2);
+                    if child_count < children.len() {
+                        children[child_count] = (slot_min, child_pos);
+                        child_count += 1;
+                    } else {
+                        stack.push((slot_min, child_pos));
+                    }
+                }
+                // Push descending by subtree min rank so the smallest rank is popped first.
+                children[..child_count].sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                for &(rank, child_pos) in &children[..child_count] {
+                    stack.push((rank, child_pos));
                 }
             }
-            std::ops::ControlFlow::Continue(())
-        });
-        (best_idx != usize::MAX).then(|| inputs[best_idx])
+        }
+        (best_idx != u32::MAX).then(|| inputs[best_idx as usize])
     }
 }
 
@@ -407,15 +565,20 @@ fn snap_coord_indexed(
         return c;
     }
     if hi - lo <= SNAP_LEAF_SIZE {
-        return inputs[lo..hi]
-            .iter()
-            .find(|p| (p.y - c.y).abs() <= t)
-            .copied()
-            .unwrap_or(c);
+        for p in &inputs[lo..hi] {
+            #[cfg(test)]
+            record_snap_visit();
+            if (p.y - c.y).abs() <= t {
+                return *p;
+            }
+        }
+        return c;
     }
     let work = linear_work.get();
     if work + (hi - lo) <= build_threshold {
         for (idx, p) in inputs[lo..hi].iter().enumerate() {
+            #[cfg(test)]
+            record_snap_visit();
             if (p.y - c.y).abs() <= t {
                 linear_work.set(work + idx + 1);
                 return *p;
@@ -493,7 +656,7 @@ fn build_line_rtree(lines: &[Line<f64>]) -> Option<RTree<f64>> {
         let (min_x, min_y, max_x, max_y) = line_bbox(l);
         builder.add(min_x, min_y, max_x, max_y);
     }
-    Some(builder.finish::<HilbertSort>())
+    Some(builder.finish::<RankHilbertSort>())
 }
 
 /// Allocation-free DFS box traversal over a flatbush `RTree<f64>`.
@@ -528,6 +691,8 @@ fn rtree_visit_box(
         let end = (node_index + node_span).min(level_end);
 
         for pos in (node_index..end).step_by(4) {
+            #[cfg(test)]
+            record_rtree_box_visit();
             let node_min_x = boxes[pos];
             let node_min_y = boxes[pos + 1];
             let node_max_x = boxes[pos + 2];
@@ -784,7 +949,7 @@ impl AreaIndex {
             poly_indices.push(idx);
         }
         Self {
-            tree: Some(builder.finish::<HilbertSort>()),
+            tree: Some(builder.finish::<RankHilbertSort>()),
             poly_indices,
         }
     }
@@ -811,8 +976,31 @@ impl AreaIndex {
     }
 }
 
+fn parts_all_finite(areas: &MultiPolygon<f64>, lines: &[Line<f64>], points: &[Coord<f64>]) -> bool {
+    lines.iter().all(line_is_finite)
+        && points.iter().all(|p| p.x.is_finite() && p.y.is_finite())
+        && areas
+            .coords_iter()
+            .all(|c| c.x.is_finite() && c.y.is_finite())
+}
+
+fn parts_geometry_collection(
+    areas: &MultiPolygon<f64>,
+    lines: &[Line<f64>],
+    points: &[Coord<f64>],
+) -> Geometry<f64> {
+    let mut gs: Vec<Geometry<f64>> = Vec::new();
+    if !areas.0.is_empty() {
+        gs.push(Geometry::MultiPolygon(areas.clone()));
+    }
+    gs.extend(lines.iter().map(|l| Geometry::Line(*l)));
+    gs.extend(points.iter().map(|p| Geometry::Point(Point(*p))));
+    Geometry::GeometryCollection(GeometryCollection(gs))
+}
+
 /// Spatial index for point-in-`Parts` queries (areas, lines, and points), matching
-/// `Parts::geometry().intersects(&Point(p))` without materializing a `GeometryCollection`.
+/// `Parts::geometry().intersects(&Point(p))` without materializing a `GeometryCollection`
+/// when all coordinates are finite.
 struct PointHitIndex<'a> {
     areas: &'a MultiPolygon<f64>,
     area_index: AreaIndex,
@@ -821,6 +1009,9 @@ struct PointHitIndex<'a> {
     borrowed_line_index: Option<&'a LineIndex>,
     points: &'a [Coord<f64>],
     point_set: Option<FxHashSet<(u64, u64)>>,
+    /// Exact `GeometryCollection` fallback used whenever any member contains a non-finite
+    /// coordinate so `geo`'s `GeometryCollection::intersects` behavior is preserved identically.
+    non_finite_fallback: Option<Geometry<f64>>,
 }
 
 impl<'a> PointHitIndex<'a> {
@@ -831,6 +1022,21 @@ impl<'a> PointHitIndex<'a> {
         points: &'a [Coord<f64>],
         queries: usize,
     ) -> Self {
+        if !parts_all_finite(areas, lines, points) {
+            return Self {
+                areas,
+                area_index: AreaIndex {
+                    tree: None,
+                    poly_indices: Vec::new(),
+                },
+                lines,
+                owned_line_index: None,
+                borrowed_line_index: None,
+                points,
+                point_set: None,
+                non_finite_fallback: Some(parts_geometry_collection(areas, lines, points)),
+            };
+        }
         let area_index = AreaIndex::build_for_queries(areas, queries);
         let owned_line_index = if borrowed_line_index.is_some() {
             None
@@ -840,9 +1046,7 @@ impl<'a> PointHitIndex<'a> {
         let point_set = if points.len() >= INDEX_MIN_ITEMS && queries >= INDEX_MIN_QUERIES {
             let mut set = FxHashSet::with_capacity_and_hasher(points.len(), Default::default());
             for &q in points {
-                if !q.x.is_nan() && !q.y.is_nan() {
-                    set.insert(coord_key(q));
-                }
+                set.insert(coord_key(q));
             }
             Some(set)
         } else {
@@ -856,10 +1060,14 @@ impl<'a> PointHitIndex<'a> {
             borrowed_line_index,
             points,
             point_set,
+            non_finite_fallback: None,
         }
     }
 
     fn intersects_point(&self, p: Coord<f64>, stack: &mut Vec<usize>) -> bool {
+        if let Some(fallback) = &self.non_finite_fallback {
+            return fallback.intersects(&Point(p));
+        }
         if self.area_index.intersects_point(self.areas, p, stack) {
             return true;
         }
@@ -2138,71 +2346,394 @@ mod tests {
         assert_overlay_parity(&a_small, &b_small, "shuffled_aligned_grid_overlay");
     }
 
-    // ---- Scaling / micro-benchmark tests (EXT-11 + Astra P3) ----
+    // ---- Review round 1 regression & deterministic work-count tests ----
+
+    fn take_rtree_box_visits() -> u64 {
+        TEST_RTREE_BOX_VISITS.with(|c| c.replace(0))
+    }
+
+    fn take_snap_visits() -> u64 {
+        TEST_SNAP_VISITS.with(|c| c.replace(0))
+    }
 
     #[test]
-    fn perf_ext11_10k_sparse_road_overlay_and_agg_union() {
-        // 10,000 disjoint/sparsely-crossing road segments on each side.
-        // Without spatial indexing this is 100M segment-bbox checks per overlay (and ~50M
-        // per aggUnion); with R-tree + Bentley-Saxe indexing it completes in milliseconds.
+    fn ext11_nan_point_hit_index_parity() {
+        // P2 #1: geo 0.33.1's `GeometryCollection::intersects` discards earlier bbox bounds
+        // after a NaN member, so `Difference(Point(0, 0), MultiPoint([(0,0), (NaN,0), (2,0)]))`
+        // keeps `POINT(0 0)` instead of returning `POINT EMPTY`. Verify exact parity with the
+        // `GeometryCollection::intersects` oracle both below and above index thresholds.
+        let p0 = geom_from(Geometry::Point(Point::new(0.0, 0.0)));
+        let mp_nan_small = geom_from(Geometry::MultiPoint(MultiPoint(vec![
+            Point::new(0.0, 0.0),
+            Point::new(f64::NAN, 0.0),
+            Point::new(2.0, 0.0),
+        ])));
+        assert_overlay_parity(&p0, &mp_nan_small, "nan_multipoint_small");
+        let diff_small = overlay(&p0, &mp_nan_small, Difference).unwrap();
+        assert!(!diff_small.empty, "expected POINT(0 0) parity on NaN rhs");
+
+        // Above INDEX_MIN_ITEMS threshold too
+        let mut pts_large: Vec<Point<f64>> =
+            (0..32).map(|i| Point::new(f64::from(i), 0.0)).collect();
+        pts_large[10] = Point::new(f64::NAN, 0.0);
+        let mp_nan_large = geom_from(Geometry::MultiPoint(MultiPoint(pts_large)));
+        assert_overlay_parity(&p0, &mp_nan_large, "nan_multipoint_large");
+
+        // Non-finite Line in GeometryCollection alongside a matching finite Point
+        let gc_nan_line = geom_from(Geometry::GeometryCollection(GeometryCollection(vec![
+            Geometry::Point(Point::new(0.0, 0.0)),
+            Geometry::Line(Line::new(
+                Coord {
+                    x: f64::NAN,
+                    y: 0.0,
+                },
+                Coord { x: 1.0, y: 1.0 },
+            )),
+            Geometry::Point(Point::new(2.0, 0.0)),
+        ])));
+        assert_overlay_parity(&p0, &gc_nan_line, "nan_line_gc");
+    }
+
+    #[test]
+    fn ext11_outlier_interleaved_clusters_subquadratic_visits() {
+        // P2 #2: A single outlier at x = 1e12 must not collapse interleaved finite clusters
+        // into one leaf bucket. Measure deterministic R-tree box visits across N = 512, 1024,
+        // 2048 with zero intersections and verify sub-quadratic scaling.
+        let mut inter_visits = Vec::new();
+        let mut diff_visits = Vec::new();
+        for &n in &[512usize, 1024, 2048] {
+            let mut ls_a = Vec::with_capacity(n);
+            let mut ls_b = Vec::with_capacity(n + 1);
+            for i in 0..n {
+                // Interleave two disjoint spatial clusters across input order.
+                let cluster = if i % 2 == 0 { 0.0 } else { 1_000.0 };
+                let x = cluster + (i as f64) * 2.0;
+                let y = cluster + ((i * 37) % n) as f64 * 2.0;
+                ls_a.push(LineString(vec![Coord { x, y }, Coord { x: x + 0.5, y }]));
+                // Disjoint in y by +1.0 -> zero intersections
+                ls_b.push(LineString(vec![
+                    Coord { x, y: y + 1.0 },
+                    Coord {
+                        x: x + 0.5,
+                        y: y + 1.0,
+                    },
+                ]));
+            }
+            // Extreme outlier that previously collapsed raw 16-bit Hilbert keys to 0.
+            ls_b.push(LineString(vec![
+                Coord { x: 1e12, y: 1e12 },
+                Coord {
+                    x: 1e12 + 1.0,
+                    y: 1e12 + 1.0,
+                },
+            ]));
+
+            let ga = geom_from(Geometry::MultiLineString(MultiLineString(ls_a)));
+            let gb = geom_from(Geometry::MultiLineString(MultiLineString(ls_b)));
+
+            let _ = take_rtree_box_visits();
+            let inter = overlay(&ga, &gb, Intersection).unwrap();
+            let v_inter = take_rtree_box_visits();
+            assert!(inter.empty, "expected empty intersection at N={n}");
+
+            let _ = take_rtree_box_visits();
+            let diff = overlay(&ga, &gb, Difference).unwrap();
+            let v_diff = take_rtree_box_visits();
+            assert!(!diff.empty);
+
+            // Spot-check oracle parity at N = 512
+            if n == 512 {
+                assert_overlay_parity(&ga, &gb, "outlier_clusters_512");
+            }
+
+            // Without rank packing, N = 2048 did ~4.47M visits (> 2000 * N); rank-Hilbert
+            // stays well below 128 * N visits per operation.
+            assert!(
+                v_inter < (n as u64) * 128,
+                "outlier intersection box visits too high at N={n}: {v_inter}"
+            );
+            assert!(
+                v_diff < (n as u64) * 128,
+                "outlier difference box visits too high at N={n}: {v_diff}"
+            );
+            inter_visits.push(v_inter);
+            diff_visits.push(v_diff);
+        }
+        // Going 4x in N (512 -> 2048) grows 16x under O(N^2) vs ~5-6x under O(N log N).
+        assert!(
+            inter_visits[2] < inter_visits[0] * 8,
+            "outlier intersection scaling looks quadratic: {inter_visits:?}"
+        );
+        assert!(
+            diff_visits[2] < diff_visits[0] * 8,
+            "outlier difference scaling looks quadratic: {diff_visits:?}"
+        );
+    }
+
+    #[test]
+    fn astra_p3_broad_tolerance_window_min_rank_pruning() {
+        // P2 #3: On N distinct aligned points `(1e9, i / 4096.0)`, tolerance is `t = 1.0`,
+        // so all N points qualify for every query. Verify both bit-exact parity and O(N log N)
+        // candidate visits (via min_orig_idx branch-and-bound pruning) across N = 512, 1024, 2048.
+        let mut forced_visits = Vec::new();
+        let mut half_distant_visits = Vec::new();
+
+        for &n in &[512usize, 1024, 2048] {
+            let mut pts: Vec<Point<f64>> = (0..n)
+                .map(|i| Point::new(1e9, (i as f64) / 4096.0))
+                .collect();
+            // Deterministically shuffle so qualifying min-rank point is at arbitrary y.
+            let mut state: u64 = 0xfeed_face_cafe_0001 ^ (n as u64);
+            for i in (1..pts.len()).rev() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let j = (state >> 33) as usize % (i + 1);
+                pts.swap(i, j);
+            }
+            let queries: Vec<Point<f64>> = (0..n)
+                .map(|i| Point::new(1e9 + 1e-6, (i as f64) / 4096.0 + 1e-6))
+                .collect();
+
+            let ga = Geometry::MultiPoint(MultiPoint(pts.clone()));
+            let empty = Geometry::GeometryCollection(GeometryCollection(vec![]));
+            let mut want = Geometry::MultiPoint(MultiPoint(queries.clone()));
+            oracle_snap_to_inputs(&mut want, &ga, &empty);
+
+            // 1. Full `snap_to_inputs` parity & work bound
+            let mut got = Geometry::MultiPoint(MultiPoint(queries.clone()));
+            let _ = take_snap_visits();
+            snap_to_inputs(&mut got, &ga, &empty);
+            let v_full = take_snap_visits();
+            assert_geom_bits_eq(&got, &want, &format!("broad_tol_full_{n}"));
+            assert!(
+                v_full < (n as u64) * 128,
+                "broad tolerance snap_to_inputs visits too high at N={n}: {v_full}"
+            );
+
+            // 2. Forced `SnapRTree` directly (build_threshold = 0): exercises min_orig_idx pruning
+            //    on every single query even when all N leaves overlap the query box.
+            let mut inputs: Vec<Coord<f64>> = ga.coords_iter().collect();
+            inputs.sort_by(|p, q| p.x.total_cmp(&q.x));
+            dedup_sorted_inputs(&mut inputs);
+            let forced_tree = std::cell::OnceCell::new();
+            forced_tree.set(SnapRTree::build(&inputs)).ok().unwrap();
+            let linear_work = std::cell::Cell::new(usize::MAX / 2);
+            let want_coords: Vec<Coord<f64>> = want.coords_iter().collect();
+
+            let _ = take_snap_visits();
+            for (idx, (q, want_c)) in queries.iter().zip(want_coords).enumerate() {
+                let got_c = snap_coord_indexed(q.0, &inputs, &forced_tree, &linear_work, 0);
+                assert_coord_bits_eq(got_c, want_c, &format!("broad_tol_tree_{n}[{idx}]"));
+            }
+            let v_tree = take_snap_visits();
+            assert!(
+                v_tree < (n as u64) * 128,
+                "broad tolerance SnapRTree visits too high at N={n}: {v_tree}"
+            );
+            forced_visits.push(v_tree);
+
+            // 3. Half distant (y = 100 + i/4096) + half qualifying (y = i/4096): forces
+            //    `snap_to_inputs` to trigger lazy `SnapRTree` build naturally and prune!
+            let half = n / 2;
+            let mut mixed_pts = Vec::with_capacity(n);
+            for i in 0..half {
+                mixed_pts.push(Point::new(1e9, 100.0 + (i as f64) / 4096.0));
+            }
+            for i in 0..(n - half) {
+                mixed_pts.push(Point::new(1e9, (i as f64) / 4096.0));
+            }
+            let gm = Geometry::MultiPoint(MultiPoint(mixed_pts));
+            let mut got_m = Geometry::MultiPoint(MultiPoint(queries.clone()));
+            let mut want_m = Geometry::MultiPoint(MultiPoint(queries));
+            let _ = take_snap_visits();
+            snap_to_inputs(&mut got_m, &gm, &empty);
+            let v_mixed = take_snap_visits();
+            oracle_snap_to_inputs(&mut want_m, &gm, &empty);
+            assert_geom_bits_eq(&got_m, &want_m, &format!("broad_tol_mixed_{n}"));
+            assert!(
+                v_mixed < (n as u64) * 128,
+                "broad tolerance mixed snap visits too high at N={n}: {v_mixed}"
+            );
+            half_distant_visits.push(v_mixed);
+        }
+
+        // 4x increase in N (512 -> 2048) must stay strictly sub-quadratic (< 8x vs 16x for O(N^2)).
+        assert!(
+            forced_visits[2] < forced_visits[0] * 8,
+            "forced SnapRTree broad-tol scaling looks quadratic: {forced_visits:?}"
+        );
+        assert!(
+            half_distant_visits[2] < half_distant_visits[0] * 8,
+            "mixed snap broad-tol scaling looks quadratic: {half_distant_visits:?}"
+        );
+    }
+
+    #[test]
+    fn astra_p3_dedup_large_column_then_small_columns() {
+        // P2 #4: One large N-entry column followed by N 9-entry columns (just above the
+        // 8-entry linear cutoff). Verify exact first-occurrence bit-preserving parity and
+        // linear behavior without clearing an oversized hash set.
+        let n = 2_048usize;
+        let mut inputs = Vec::with_capacity(n + n * 9);
+        // Large column at x = -0.0 / +0.0
+        inputs.push(Coord { x: -0.0, y: -0.0 });
+        inputs.push(Coord { x: 0.0, y: 0.0 });
+        for i in 1..n {
+            inputs.push(Coord {
+                x: 0.0,
+                y: i as f64,
+            });
+        }
+        // N subsequent 9-entry columns with duplicates and signed zeros
+        for col in 1..=n {
+            let x = col as f64;
+            inputs.push(Coord { x, y: -0.0 });
+            inputs.push(Coord { x, y: 0.0 }); // duplicate of -0.0; must keep -0.0
+            for r in 1..=7 {
+                inputs.push(Coord { x, y: r as f64 });
+            }
+        }
+        inputs.sort_by(|p, q| p.x.total_cmp(&q.x));
+
+        // Reference exact dedup preserving first coordinate bits per (x, y) equality class
+        let mut expected = Vec::with_capacity(inputs.len());
+        let mut seen_ref: FxHashSet<(u64, u64)> = FxHashSet::default();
+        for &p in &inputs {
+            if seen_ref.insert(coord_key(p)) {
+                expected.push(p);
+            }
+        }
+
+        let mut got = inputs.clone();
+        dedup_sorted_inputs(&mut got);
+        assert_eq!(got.len(), expected.len());
+        for (i, (&g_c, &e_c)) in got.iter().zip(&expected).enumerate() {
+            assert_coord_bits_eq(g_c, e_c, &format!("dedup_large_then_small[{i}]"));
+        }
+
+        // Also run `snap_to_inputs` end-to-end on a smaller slice and verify oracle parity
+        let ga = Geometry::MultiPoint(MultiPoint(
+            inputs[..400].iter().copied().map(Point).collect(),
+        ));
+        let empty = Geometry::GeometryCollection(GeometryCollection(vec![]));
+        let queries: Vec<Point<f64>> = (0..20)
+            .map(|c| Point::new(f64::from(c) + 1e-12, 1e-12))
+            .collect();
+        let mut snapped = Geometry::MultiPoint(MultiPoint(queries.clone()));
+        let mut want = Geometry::MultiPoint(MultiPoint(queries));
+        snap_to_inputs(&mut snapped, &ga, &empty);
+        oracle_snap_to_inputs(&mut want, &ga, &empty);
+        assert_geom_bits_eq(&snapped, &want, "dedup_large_then_small_snap");
+    }
+
+    // ---- Deterministic scaling tests (EXT-11 + Astra P3) ----
+
+    #[test]
+    fn perf_ext11_sparse_road_overlay_and_agg_union_scaling() {
+        let make_roads = |n: usize| {
+            let roads_a: Vec<LineString<f64>> = (0..n)
+                .map(|i| {
+                    let x = (i as f64) * 10.0;
+                    let y = ((i % 100) as f64) * 10.0;
+                    LineString(vec![Coord { x, y }, Coord { x: x + 6.0, y }])
+                })
+                .collect();
+            let roads_b: Vec<LineString<f64>> = (0..n)
+                .map(|i| {
+                    let x = (i as f64) * 10.0;
+                    let y = ((i % 100) as f64) * 10.0;
+                    if i % 100 == 0 {
+                        LineString(vec![Coord { x: x + 2.0, y }, Coord { x: x + 8.0, y }])
+                    } else if i % 50 == 0 {
+                        LineString(vec![
+                            Coord {
+                                x: x + 3.0,
+                                y: y - 2.0,
+                            },
+                            Coord {
+                                x: x + 3.0,
+                                y: y + 2.0,
+                            },
+                        ])
+                    } else {
+                        LineString(vec![
+                            Coord { x, y: y + 5.0 },
+                            Coord {
+                                x: x + 6.0,
+                                y: y + 5.0,
+                            },
+                        ])
+                    }
+                })
+                .collect();
+            (
+                geom_from(Geometry::MultiLineString(MultiLineString(roads_a))),
+                geom_from(Geometry::MultiLineString(MultiLineString(roads_b))),
+            )
+        };
+
+        // Verify O(N log N) work growth deterministically across N = 512, 1024, 2048.
+        let mut inter_visits = Vec::new();
+        let mut diff_visits = Vec::new();
+        let mut agg_visits = Vec::new();
+        for &n in &[512usize, 1024, 2048] {
+            let (ga, gb) = make_roads(n);
+            let _ = take_rtree_box_visits();
+            let _ = overlay(&ga, &gb, Intersection).unwrap();
+            inter_visits.push(take_rtree_box_visits());
+
+            let _ = take_rtree_box_visits();
+            let _ = overlay(&ga, &gb, Difference).unwrap();
+            diff_visits.push(take_rtree_box_visits());
+
+            let singles: Vec<Geom> = (0..n)
+                .map(|i| {
+                    let x = (i as f64) * 10.0;
+                    let y = ((i % 100) as f64) * 10.0;
+                    geom_from(Geometry::LineString(LineString(vec![
+                        Coord { x, y },
+                        Coord { x: x + 6.0, y },
+                    ])))
+                })
+                .collect();
+            let refs: Vec<&Geom> = singles.iter().collect();
+            let _ = take_rtree_box_visits();
+            let _ = union_many(&refs).unwrap().unwrap();
+            agg_visits.push(take_rtree_box_visits());
+        }
+        assert!(
+            inter_visits[2] < inter_visits[0] * 8,
+            "sparse road intersection visits grew quadratically: {inter_visits:?}"
+        );
+        assert!(
+            diff_visits[2] < diff_visits[0] * 8,
+            "sparse road difference visits grew quadratically: {diff_visits:?}"
+        );
+        assert!(
+            agg_visits[2] < agg_visits[0] * 10,
+            "sparse road union_many visits grew quadratically: {agg_visits:?}"
+        );
+
+        // 10k sparse road overlay, point-vs-line overlay, and 10k-input `union_many`
+        // checked by exact result counts and deterministic work bounds (no wall-clock assert).
         let n = 10_000usize;
-        let roads_a: Vec<LineString<f64>> = (0..n)
-            .map(|i| {
-                let x = (i as f64) * 10.0;
-                let y = ((i % 100) as f64) * 10.0;
-                LineString(vec![Coord { x, y }, Coord { x: x + 6.0, y }])
-            })
-            .collect();
-        // Every 50th segment crosses a segment of `roads_a`; every 100th overlaps collinearly.
-        let roads_b: Vec<LineString<f64>> = (0..n)
-            .map(|i| {
-                let x = (i as f64) * 10.0;
-                let y = ((i % 100) as f64) * 10.0;
-                if i % 100 == 0 {
-                    LineString(vec![Coord { x: x + 2.0, y }, Coord { x: x + 8.0, y }])
-                } else if i % 50 == 0 {
-                    LineString(vec![
-                        Coord {
-                            x: x + 3.0,
-                            y: y - 2.0,
-                        },
-                        Coord {
-                            x: x + 3.0,
-                            y: y + 2.0,
-                        },
-                    ])
-                } else {
-                    LineString(vec![
-                        Coord { x, y: y + 5.0 },
-                        Coord {
-                            x: x + 6.0,
-                            y: y + 5.0,
-                        },
-                    ])
-                }
-            })
-            .collect();
+        let (ga, gb) = make_roads(n);
 
-        let ga = geom_from(Geometry::MultiLineString(MultiLineString(roads_a)));
-        let gb = geom_from(Geometry::MultiLineString(MultiLineString(roads_b)));
-
-        let t0 = std::time::Instant::now();
+        let _ = take_rtree_box_visits();
         let inter = overlay(&ga, &gb, Intersection).unwrap();
-        let inter_ms = t0.elapsed().as_millis();
+        let v_inter_10k = take_rtree_box_visits();
 
-        let t1 = std::time::Instant::now();
+        let _ = take_rtree_box_visits();
         let diff = overlay(&ga, &gb, Difference).unwrap();
-        let diff_ms = t1.elapsed().as_millis();
+        let v_diff_10k = take_rtree_box_visits();
 
-        let t_u = std::time::Instant::now();
+        let _ = take_rtree_box_visits();
         let uni = overlay(&ga, &gb, Union).unwrap();
-        let union_ms = t_u.elapsed().as_millis();
+        let v_union_10k = take_rtree_box_visits();
 
-        let t_sd = std::time::Instant::now();
+        let _ = take_rtree_box_visits();
         let sym = overlay(&ga, &gb, SymDifference).unwrap();
-        let sym_ms = t_sd.elapsed().as_millis();
+        let v_sym_10k = take_rtree_box_visits();
 
-        // Expected intersection: 100 collinear overlaps + 100 crossing points
         match &inter.g {
             Geometry::GeometryCollection(gc) => {
                 assert_eq!(gc.0.len(), 2);
@@ -2220,7 +2751,6 @@ mod tests {
         assert!(!uni.empty);
         assert!(!sym.empty);
 
-        // Sparse 10k points against 10k road segments (verifies PointHitIndex & dedup)
         let pts: Vec<Point<f64>> = (0..n)
             .map(|i| {
                 let x = (i as f64) * 10.0 + 3.0;
@@ -2229,15 +2759,14 @@ mod tests {
             })
             .collect();
         let gp = geom_from(Geometry::MultiPoint(MultiPoint(pts)));
-        let t_pt = std::time::Instant::now();
+        let _ = take_rtree_box_visits();
         let pt_inter = overlay(&gp, &ga, Intersection).unwrap();
-        let pt_ms = t_pt.elapsed().as_millis();
+        let v_pt_10k = take_rtree_box_visits();
         match &pt_inter.g {
             Geometry::MultiPoint(mp) => assert_eq!(mp.0.len(), n / 10),
             other => panic!("unexpected point-line intersection: {other:?}"),
         }
 
-        // Also test `union_many` across 10,000 individual 1-segment LineStrings
         let single_geoms: Vec<Geom> = (0..n)
             .map(|i| {
                 let x = (i as f64) * 10.0;
@@ -2249,84 +2778,106 @@ mod tests {
             })
             .collect();
         let refs: Vec<&Geom> = single_geoms.iter().collect();
-        let t2 = std::time::Instant::now();
+        let _ = take_rtree_box_visits();
         let agg = union_many(&refs).unwrap().unwrap();
-        let agg_ms = t2.elapsed().as_millis();
-
+        let v_agg_10k = take_rtree_box_visits();
         match &agg.g {
             Geometry::MultiLineString(mls) => assert_eq!(mls.0.len(), n),
             other => panic!("unexpected union_many geom: {other:?}"),
         }
 
-        eprintln!(
-            "[perf_ext11_10k] intersection={inter_ms}ms difference={diff_ms}ms union={union_ms}ms symdiff={sym_ms}ms pt_line={pt_ms}ms union_many(10k)={agg_ms}ms"
+        // Brute force on 10k x 10k would be 100M box checks; indexed stays orders of magnitude below.
+        assert!(
+            v_inter_10k < (n as u64) * 128,
+            "10k inter visits: {v_inter_10k}"
         );
-        // Generous ceiling to avoid CI flakiness while catching any regression back to O(N^2)
-        assert!(inter_ms < 5_000, "10k intersection too slow: {inter_ms}ms");
-        assert!(diff_ms < 5_000, "10k difference too slow: {diff_ms}ms");
-        assert!(union_ms < 5_000, "10k union too slow: {union_ms}ms");
-        assert!(sym_ms < 5_000, "10k symdiff too slow: {sym_ms}ms");
-        assert!(pt_ms < 5_000, "10k point-line too slow: {pt_ms}ms");
-        assert!(agg_ms < 5_000, "10k union_many too slow: {agg_ms}ms");
+        assert!(
+            v_diff_10k < (n as u64) * 128,
+            "10k diff visits: {v_diff_10k}"
+        );
+        assert!(
+            v_union_10k < (n as u64) * 128,
+            "10k union visits: {v_union_10k}"
+        );
+        assert!(
+            v_sym_10k < (n as u64) * 384,
+            "10k symdiff visits: {v_sym_10k}"
+        );
+        assert!(
+            v_pt_10k < (n as u64) * 128,
+            "10k pt-line visits: {v_pt_10k}"
+        );
+        assert!(
+            v_agg_10k < (n as u64) * 512,
+            "10k union_many visits: {v_agg_10k}"
+        );
     }
 
     #[test]
-    fn perf_astra_p3_10k_aligned_cadastral_snap() {
-        // 10,000 vertices on 2 aligned vertical cadastral strips (x = 10.0 and x = 11.0),
-        // shuffled in y order, plus an extreme outlier at (1e9, 1e9) to verify rank-Hilbert
-        // immunity, plus 10,000 perturbed query vertices.
-        // Without a 2D range index, each query linearly scans ~5,000 vertices on the same x
-        // (~50M comparisons); with `SnapRTree`, it finishes in a few milliseconds.
-        let rows = 5_000usize;
-        let mut input_pts = Vec::with_capacity(rows * 2 + 1);
-        for r in 0..rows {
-            let y = (r as f64) * 1.3;
-            input_pts.push(Point::new(10.0, y));
-            input_pts.push(Point::new(11.0, y));
-        }
-        input_pts.push(Point::new(1e9, 1e9));
-        // Shuffle input points deterministically so y is unsorted within each x column
-        let mut state: u64 = 0x1234_5678_9abc_def0;
-        for i in (1..input_pts.len()).rev() {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let j = (state >> 33) as usize % (i + 1);
-            input_pts.swap(i, j);
-        }
-        let queries: Vec<Point<f64>> = (0..rows)
-            .flat_map(|r| {
-                let y = (r as f64) * 1.3;
-                [
-                    Point::new(10.0 + 1e-11, y - 1e-11),
-                    Point::new(11.0 - 1e-11, y + 1e-11),
-                ]
-            })
-            .collect();
-
-        let ga = Geometry::MultiPoint(MultiPoint(input_pts));
+    fn perf_astra_p3_aligned_cadastral_snap_scaling() {
         let empty = Geometry::GeometryCollection(GeometryCollection(vec![]));
-        let mut indexed_out = Geometry::MultiPoint(MultiPoint(queries.clone()));
-        let t0 = std::time::Instant::now();
-        snap_to_inputs(&mut indexed_out, &ga, &empty);
-        let indexed_ms = t0.elapsed().as_millis();
+        let run_strip = |n: usize| -> u64 {
+            let rows = n / 2;
+            let mut input_pts = Vec::with_capacity(n + 1);
+            for r in 0..rows {
+                let y = (r as f64) * 1.3;
+                input_pts.push(Point::new(10.0, y));
+                input_pts.push(Point::new(11.0, y));
+            }
+            input_pts.push(Point::new(1e9, 1e9));
+            let mut state: u64 = 0x1234_5678_9abc_def0 ^ (n as u64);
+            for i in (1..input_pts.len()).rev() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let j = (state >> 33) as usize % (i + 1);
+                input_pts.swap(i, j);
+            }
+            let queries: Vec<Point<f64>> = (0..rows)
+                .flat_map(|r| {
+                    let y = (r as f64) * 1.3;
+                    [
+                        Point::new(10.0 + 1e-11, y - 1e-11),
+                        Point::new(11.0 - 1e-11, y + 1e-11),
+                    ]
+                })
+                .collect();
+            let ga = Geometry::MultiPoint(MultiPoint(input_pts));
+            let mut indexed_out = Geometry::MultiPoint(MultiPoint(queries));
+            let _ = take_snap_visits();
+            snap_to_inputs(&mut indexed_out, &ga, &empty);
+            let visits = take_snap_visits();
 
-        // Spot-check exact restoration on every vertex
-        let Geometry::MultiPoint(mp) = &indexed_out else {
-            panic!("expected MultiPoint");
+            let Geometry::MultiPoint(mp) = &indexed_out else {
+                panic!("expected MultiPoint");
+            };
+            for r in 0..rows {
+                let y = (r as f64) * 1.3;
+                assert_coord_bits_eq(mp.0[2 * r].0, Coord { x: 10.0, y }, "strip_col0");
+                assert_coord_bits_eq(mp.0[2 * r + 1].0, Coord { x: 11.0, y }, "strip_col1");
+            }
+            visits
         };
-        for r in 0..rows {
-            let y = (r as f64) * 1.3;
-            assert_coord_bits_eq(mp.0[2 * r].0, Coord { x: 10.0, y }, "strip_col0");
-            assert_coord_bits_eq(mp.0[2 * r + 1].0, Coord { x: 11.0, y }, "strip_col1");
-        }
 
-        // Compare timing against the brute-force oracle on the same 10k input
-        let mut oracle_out = Geometry::MultiPoint(MultiPoint(queries));
-        let t1 = std::time::Instant::now();
-        oracle_snap_to_inputs(&mut oracle_out, &ga, &empty);
-        let oracle_ms = t1.elapsed().as_millis();
-        assert_geom_bits_eq(&indexed_out, &oracle_out, "10k_aligned_snap_parity");
+        // Deterministic O(N log N) scaling across N = 512, 1024, 2048
+        let v512 = run_strip(512);
+        let v1024 = run_strip(1024);
+        let v2048 = run_strip(2048);
+        assert!(
+            v2048 < v512 * 8,
+            "aligned strip snap visits grew quadratically: [{v512}, {v1024}, {v2048}]"
+        );
+        assert!(
+            v2048 < 2048 * 128,
+            "2048 aligned strip visits too high: {v2048}"
+        );
 
-        // Also test a 100x100 aligned grid (10,000 unique grid corners, shuffled)
+        // 10k shuffled aligned cadastral strip + 100x100 shuffled aligned grid
+        let v10k = run_strip(10_000);
+        assert!(
+            v10k < 10_000 * 128,
+            "10k aligned strip visits too high: {v10k}"
+        );
+
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut grid_pts = Vec::with_capacity(10_000);
         for c in 0..100 {
             for r in 0..100 {
@@ -2345,19 +2896,14 @@ mod tests {
         let gg = Geometry::MultiPoint(MultiPoint(grid_pts));
         let mut grid_got = Geometry::MultiPoint(MultiPoint(grid_queries.clone()));
         let mut grid_want = Geometry::MultiPoint(MultiPoint(grid_queries));
-        let t2 = std::time::Instant::now();
+        let _ = take_snap_visits();
         snap_to_inputs(&mut grid_got, &gg, &empty);
-        let grid_ms = t2.elapsed().as_millis();
+        let v_grid = take_snap_visits();
         oracle_snap_to_inputs(&mut grid_want, &gg, &empty);
         assert_geom_bits_eq(&grid_got, &grid_want, "100x100_grid_snap_parity");
-
-        eprintln!(
-            "[perf_astra_p3_10k] strip_indexed={indexed_ms}ms strip_oracle={oracle_ms}ms grid_100x100={grid_ms}ms"
-        );
         assert!(
-            indexed_ms < 2_000,
-            "10k aligned snap too slow: {indexed_ms}ms"
+            v_grid < 10_000 * 128,
+            "100x100 grid snap visits too high: {v_grid}"
         );
-        assert!(grid_ms < 2_000, "100x100 grid snap too slow: {grid_ms}ms");
     }
 }
