@@ -2,7 +2,7 @@
 //! RDF serialization and evaluation over the data graph.
 
 use crate::data::DataGraph;
-use crate::memo::{hash_buckets_for_len, hash_bytes_for_len, hash_table_bytes};
+use crate::memo::{hash_buckets_for_len, hash_table_bytes};
 use crate::shapes::G;
 use crate::vocab::{rdf, sh};
 use anyhow::{Result, anyhow, bail};
@@ -12,6 +12,7 @@ use sparkles_budget::{MemoryLease, ParentHandle};
 use sparkles_core::id::Id;
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -534,13 +535,27 @@ const MIN_SINGLE_SHARD_BUDGET_BYTES: usize = 512;
 type PathCacheKey = (SubPathId, Id);
 type PathMapEntry = (PathCacheKey, Arc<CachedSlice>);
 
+/// Decrements the owning shard's live payload byte counter when the last `Arc<CachedSlice>`
+/// reference drops (including after shard eviction while an active reader still holds it).
+struct LiveBytesGuard {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for LiveBytesGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 /// A deduplicated value slice stored in [`PathCache`].
 ///
-/// The optional parent [`MemoryLease`] is declared after `ids` so the heap slice is
-/// freed before its parent reservation is released, including when a reader holds an
-/// `Arc` clone past shard eviction.
+/// `_live_guard` and `_lease` are declared after `ids` so the heap slice is freed before
+/// its live-byte counter and parent reservation are released, including when an active
+/// reader holds an `Arc` clone past shard eviction.
 pub(crate) struct CachedSlice {
     ids: Box<[Id]>,
+    _live_guard: LiveBytesGuard,
     _lease: Option<MemoryLease>,
 }
 
@@ -556,9 +571,25 @@ const ARC_CACHED_SLICE_HEADER: usize = {
     (raw + align - 1) & !(align - 1)
 };
 
+/// Heap allocation size of `ArcInner<AtomicUsize>` (one per shard for live payload tracking).
+const ARC_ATOMIC_BYTES: usize =
+    2 * std::mem::size_of::<usize>() + std::mem::size_of::<AtomicUsize>();
+
 #[inline]
 const fn arc_cached_slice_bytes(len: usize) -> usize {
     ARC_CACHED_SLICE_HEADER.saturating_add(len.saturating_mul(std::mem::size_of::<Id>()))
+}
+
+/// Usable entry capacity of a hashbrown SwissTable with `buckets` physical buckets.
+#[inline]
+const fn usable_capacity(buckets: usize) -> usize {
+    if buckets == 0 {
+        0
+    } else if buckets < 8 {
+        buckets - 1
+    } else {
+        (buckets / 8) * 7
+    }
 }
 
 #[inline]
@@ -576,11 +607,6 @@ impl CachedSlice {
     #[inline]
     pub(crate) fn as_slice(&self) -> &[Id] {
         &self.ids
-    }
-
-    #[inline]
-    fn retained_bytes(&self) -> usize {
-        arc_cached_slice_bytes(self.ids.len())
     }
 }
 
@@ -617,12 +643,22 @@ impl PathValues {
 struct PathShardState {
     map: FxHashMap<PathCacheKey, Arc<CachedSlice>>,
     order: VecDeque<PathCacheKey>,
-    payload_bytes: usize,
+    /// Monotonic physical bucket count of `map` (unlike `HashMap::capacity()`, this never
+    /// shrinks when SwissTable tombstones accumulate).
+    physical_buckets: usize,
+    /// Monotonic physical capacity of `order`.
+    physical_queue_cap: usize,
+    /// Total bytes across all live `CachedSlice`s allocated by this shard, including
+    /// evicted slices still held by active readers.
+    live_payload_bytes: Arc<AtomicUsize>,
     // Declared LAST so `map` and `order` drop before releasing their parent credit.
     container_lease: Option<MemoryLease>,
 }
 
 type PathShard = RwLock<PathShardState>;
+
+/// Fixed per-shard overhead: the `RwLock<PathShardState>` element plus its `Arc<AtomicUsize>`.
+const SHARD_FIXED_OVERHEAD: usize = std::mem::size_of::<PathShard>() + ARC_ATOMIC_BYTES;
 
 /// Query-scoped, strictly byte-bounded sharded cache for complex SHACL property-path
 /// suffixes and transitive closures.
@@ -637,9 +673,9 @@ pub(crate) struct PathCache {
     // Declared AFTER `shards` so the shard array drops before releasing its parent credit.
     array_lease: Option<MemoryLease>,
     #[cfg(test)]
-    hits: std::sync::atomic::AtomicUsize,
+    hits: AtomicUsize,
     #[cfg(test)]
-    evictions: std::sync::atomic::AtomicUsize,
+    evictions: AtomicUsize,
 }
 
 impl PathCache {
@@ -665,9 +701,9 @@ impl PathCache {
             shards: Box::new([]),
             array_lease: None,
             #[cfg(test)]
-            hits: std::sync::atomic::AtomicUsize::new(0),
+            hits: AtomicUsize::new(0),
             #[cfg(test)]
-            evictions: std::sync::atomic::AtomicUsize::new(0),
+            evictions: AtomicUsize::new(0),
         }
     }
 
@@ -677,7 +713,7 @@ impl PathCache {
         if num_shards == 0 || max_entries == 0 {
             return Self::disabled(parent);
         }
-        let array_bytes = num_shards * std::mem::size_of::<PathShard>();
+        let array_bytes = num_shards * SHARD_FIXED_OVERHEAD;
         let array_lease = match &parent {
             Some(p) => match p.reserve(array_bytes as u64) {
                 Ok(lease) => Some(lease),
@@ -699,9 +735,9 @@ impl PathCache {
             shards,
             array_lease,
             #[cfg(test)]
-            hits: std::sync::atomic::AtomicUsize::new(0),
+            hits: AtomicUsize::new(0),
             #[cfg(test)]
-            evictions: std::sync::atomic::AtomicUsize::new(0),
+            evictions: AtomicUsize::new(0),
         }
     }
 
@@ -714,25 +750,23 @@ impl PathCache {
     }
 
     /// Pick `(num_shards, shard_byte_budget, max_entry_bytes, max_buckets, max_entries)`.
-    /// Capping `max_entries < max_buckets / 2` guarantees hashbrown's SwissTable always
-    /// rehashes tombstones in place once at `max_buckets` rather than doubling capacity.
+    /// Capping `max_entries < usable_capacity(max_buckets) / 2` guarantees hashbrown's
+    /// SwissTable always rehashes tombstones in place once at `max_buckets` rather than
+    /// doubling capacity under FIFO churn.
     fn layout_for_cap(cap_bytes: usize) -> (usize, usize, usize, usize, usize) {
-        let shard_size = std::mem::size_of::<PathShard>();
         let container_limits = |shard_budget: usize| -> (usize, usize) {
             let max_container = shard_budget / 2;
             let mut max_buckets = 0usize;
             let mut max_entries = 0usize;
-            let mut buckets = 4usize;
+            // Start at 8 buckets (usable = 7, usable / 2 = 3, max_entries = 2) because a
+            // 4-bucket table has usable = 3 (usable / 2 = 1) and can double even at 1 item.
+            let mut buckets = 8usize;
             loop {
-                let entries = (buckets / 2).saturating_sub(1);
+                let entries = (usable_capacity(buckets) / 2).saturating_sub(1);
                 let steady = hash_table_bytes::<PathMapEntry>(buckets)
                     .saturating_add(queue_bytes_for_cap(entries));
                 // Ensure even the final doubling into `buckets` fits within `shard_budget`.
-                let prev_map = if buckets > 4 {
-                    hash_table_bytes::<PathMapEntry>(buckets / 2)
-                } else {
-                    0
-                };
+                let prev_map = hash_table_bytes::<PathMapEntry>(buckets / 2);
                 let grow_peak = steady.saturating_add(prev_map);
                 if entries > 0 && steady <= max_container && grow_peak <= shard_budget {
                     max_buckets = buckets;
@@ -749,9 +783,10 @@ impl PathCache {
         };
         let mut num_shards = MAX_PATH_CACHE_SHARDS;
         while num_shards >= 1 {
-            let min_total = num_shards.saturating_mul(shard_size + MIN_SHARD_BUDGET_BYTES);
+            let min_total =
+                num_shards.saturating_mul(SHARD_FIXED_OVERHEAD + MIN_SHARD_BUDGET_BYTES);
             if cap_bytes >= min_total {
-                let shard_budget = (cap_bytes - num_shards * shard_size) / num_shards;
+                let shard_budget = (cap_bytes - num_shards * SHARD_FIXED_OVERHEAD) / num_shards;
                 let (max_buckets, max_entries) = container_limits(shard_budget);
                 if max_entries > 0 {
                     return (
@@ -765,8 +800,8 @@ impl PathCache {
             }
             num_shards /= 2;
         }
-        if cap_bytes >= shard_size + MIN_SINGLE_SHARD_BUDGET_BYTES {
-            let shard_budget = cap_bytes - shard_size;
+        if cap_bytes >= SHARD_FIXED_OVERHEAD + MIN_SINGLE_SHARD_BUDGET_BYTES {
+            let shard_budget = cap_bytes - SHARD_FIXED_OVERHEAD;
             let (max_buckets, max_entries) = container_limits(shard_budget);
             if max_entries > 0 {
                 return (1, shard_budget, shard_budget / 2, max_buckets, max_entries);
@@ -795,6 +830,12 @@ impl PathCache {
         !self.shards.is_empty() && self.shard_byte_budget > 0
     }
 
+    /// Maximum number of `Id`s that can ever fit in a single cached slice.
+    #[inline]
+    pub(crate) fn max_entry_ids(&self) -> usize {
+        self.max_entry_bytes.saturating_sub(ARC_CACHED_SLICE_HEADER) / std::mem::size_of::<Id>()
+    }
+
     #[inline]
     fn shard_idx(&self, sub: SubPathId, node: Id) -> usize {
         let h = (sub.0 as u64).wrapping_mul(0x517cc1b727220a95)
@@ -815,7 +856,7 @@ impl PathCache {
             .cloned();
         #[cfg(test)]
         if hit.is_some() {
-            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.hits.fetch_add(1, Ordering::Relaxed);
         }
         hit
     }
@@ -837,19 +878,23 @@ impl PathCache {
             return PathValues::Cached(Arc::clone(existing));
         }
 
-        // Compute conservative peak bytes (including old + new buffer overlap when growing
-        // hashbrown — including possible tombstone rehash doubling up to `max_buckets_per_shard` —
-        // or VecDeque) and FIFO-evict until the new entry fits within budget and `max_entries_per_shard`.
+        // Compute conservative peak bytes using true monotonic physical container sizes and
+        // live payload bytes (which still include evicted slices held by active readers).
+        // Because `max_entries_per_shard < usable_capacity(max_buckets_per_shard) / 2`,
+        // hashbrown always rehashes tombstones in place once at `max_buckets_per_shard`.
         let max_buckets = self.max_buckets_per_shard;
-        let peak_for = |state: &PathShardState| -> (usize, usize, usize) {
-            let cur_buckets = hash_buckets_for_len(state.map.capacity());
+        let peak_for = |state: &PathShardState| -> (usize, usize) {
+            let cur_buckets = state.physical_buckets;
             let cur_map = hash_table_bytes::<PathMapEntry>(cur_buckets);
-            let cur_q = queue_bytes_for_cap(state.order.capacity());
+            let cur_q = queue_bytes_for_cap(state.physical_queue_cap);
             let next_len = state.map.len() + 1;
-            let map_might_grow = next_len > state.map.capacity()
-                || (cur_buckets < max_buckets && next_len >= cur_buckets / 2);
-            let next_buckets = if map_might_grow {
-                cur_buckets.saturating_mul(2).max(4).min(max_buckets)
+            let next_buckets = if cur_buckets == 0 {
+                // First insert allocates 4 buckets (conservatively cap at 8 if allowed).
+                8usize.min(max_buckets)
+            } else if cur_buckets < max_buckets
+                && (next_len > state.map.capacity() || next_len >= usable_capacity(cur_buckets) / 2)
+            {
+                cur_buckets.saturating_mul(2).min(max_buckets)
             } else {
                 cur_buckets
             };
@@ -857,7 +902,7 @@ impl PathCache {
             let map_grow_peak = if next_map > cur_map { next_map } else { 0 };
             let q_grows = next_len > state.order.capacity();
             let next_q = if q_grows {
-                queue_bytes_for_cap(next_len)
+                queue_bytes_for_cap(next_len).max(cur_q)
             } else {
                 cur_q
             };
@@ -866,14 +911,15 @@ impl PathCache {
                 .saturating_add(cur_q)
                 .saturating_add(map_grow_peak)
                 .saturating_add(q_grow_peak);
+            let live_payload = state.live_payload_bytes.load(Ordering::Acquire);
             let total_peak = container_peak
-                .saturating_add(state.payload_bytes)
+                .saturating_add(live_payload)
                 .saturating_add(entry_bytes);
-            (total_peak, container_peak, cur_map.saturating_add(cur_q))
+            (total_peak, container_peak)
         };
 
         loop {
-            let (total_peak, _, _) = peak_for(&state);
+            let (total_peak, _) = peak_for(&state);
             if state.map.len() < self.max_entries_per_shard && total_peak <= self.shard_byte_budget
             {
                 break;
@@ -882,15 +928,15 @@ impl PathCache {
                 return PathValues::Owned(vals);
             };
             if let Some(old_val) = state.map.remove(&old_key) {
-                state.payload_bytes = state.payload_bytes.saturating_sub(old_val.retained_bytes());
+                // Dropping `old_val` immediately decrements `live_payload_bytes` if no
+                // reader holds a clone, or keeps those bytes charged while still held.
                 drop(old_val);
                 #[cfg(test)]
-                self.evictions
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        let (total_peak, container_peak, prev_container_bytes) = peak_for(&state);
+        let (total_peak, container_peak) = peak_for(&state);
         if total_peak > self.shard_byte_budget {
             return PathValues::Owned(vals);
         }
@@ -930,18 +976,36 @@ impl PathCache {
             }
         }
 
+        state
+            .live_payload_bytes
+            .fetch_add(entry_bytes, Ordering::AcqRel);
         let arc = Arc::new(CachedSlice {
             ids: vals.into_boxed_slice(),
+            _live_guard: LiveBytesGuard {
+                counter: Arc::clone(&state.live_payload_bytes),
+                bytes: entry_bytes,
+            },
             _lease: entry_lease,
         });
         state.map.insert(key, Arc::clone(&arc));
         state.order.push_back(key);
-        state.payload_bytes += entry_bytes;
+        state.physical_buckets = state
+            .physical_buckets
+            .max(hash_buckets_for_len(state.map.capacity()));
+        state.physical_queue_cap = state.physical_queue_cap.max(state.order.capacity());
+        debug_assert!(
+            state.physical_buckets <= self.max_buckets_per_shard,
+            "hashbrown grew past max_buckets_per_shard: {} > {} (len={}, cap={})",
+            state.physical_buckets,
+            self.max_buckets_per_shard,
+            state.map.len(),
+            state.map.capacity()
+        );
 
         // Release temporary growth-overlap credit after the old container buffer is freed.
-        let steady_container = hash_bytes_for_len::<PathMapEntry>(state.map.capacity())
-            .saturating_add(queue_bytes_for_cap(state.order.capacity()))
-            .max(prev_container_bytes) as u64;
+        let steady_container = hash_table_bytes::<PathMapEntry>(state.physical_buckets)
+            .saturating_add(queue_bytes_for_cap(state.physical_queue_cap))
+            as u64;
         if let Some(lease) = &mut state.container_lease
             && lease.bytes() > steady_container
         {
@@ -953,25 +1017,49 @@ impl PathCache {
 
     #[cfg(test)]
     pub(crate) fn hits(&self) -> usize {
-        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+        self.hits.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
     pub(crate) fn evictions(&self) -> usize {
-        self.evictions.load(std::sync::atomic::Ordering::Relaxed)
+        self.evictions.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_physical_buckets(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.read().unwrap().physical_buckets)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_buckets_per_shard(&self) -> usize {
+        self.max_buckets_per_shard
     }
 
     #[cfg(test)]
     pub(crate) fn allocated_bytes_upper_bound(&self) -> usize {
-        let mut total = self.shards.len() * std::mem::size_of::<PathShard>();
+        let mut total = self.shards.len() * SHARD_FIXED_OVERHEAD;
         for shard in self.shards.iter() {
             let state = shard.read().unwrap();
-            total += hash_bytes_for_len::<PathMapEntry>(state.map.capacity());
-            total += queue_bytes_for_cap(state.order.capacity());
-            total += state.payload_bytes;
+            total += hash_table_bytes::<PathMapEntry>(state.physical_buckets);
+            total += queue_bytes_for_cap(state.physical_queue_cap);
+            total += state.live_payload_bytes.load(Ordering::Acquire);
         }
         total
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRED_STEP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_pred_step_reads() -> usize {
+    PRED_STEP_READS.replace(0)
 }
 
 /// Evaluate a lowered [`SubPathId`] over `data` using the bounded [`PathCache`].
@@ -1003,6 +1091,8 @@ fn eval_subpath_inner(
                 if !is_root && let Some(hit) = cache.get(sub, node) {
                     return Ok(PathValues::Cached(hit));
                 }
+                #[cfg(test)]
+                PRED_STEP_READS.with(|c| c.set(c.get() + 1));
                 let vs = if *inverse {
                     data.subjects_checked(*pred, node, check)?
                 } else {
@@ -1115,31 +1205,7 @@ fn eval_subpath_inner(
                     return Ok(PathValues::Cached(hit));
                 }
                 if is_root {
-                    let step = eval_subpath_inner(arena, cache, *inner, data, node, true, check)?;
-                    if step.is_empty() {
-                        return Ok(PathValues::Owned(vec![node]));
-                    }
-                    let mut out = vec![node];
-                    let mut seen = FxHashSet::default();
-                    seen.insert(node);
-                    for &v in step.as_slice() {
-                        check()?;
-                        if v == node {
-                            continue;
-                        }
-                        let sub_closure = eval_closure_cached(
-                            arena, cache, sub, sub, *inner, true, data, v, check,
-                        )?;
-                        for (j, &w) in sub_closure.as_slice().iter().enumerate() {
-                            if j.is_multiple_of(256) {
-                                check()?;
-                            }
-                            if seen.insert(w) {
-                                out.push(w);
-                            }
-                        }
-                    }
-                    Ok(PathValues::Owned(out))
+                    eval_root_closure(arena, cache, sub, sub, *inner, true, data, node, check)
                 } else {
                     eval_closure_cached(arena, cache, sub, sub, *inner, true, data, node, check)
                 }
@@ -1152,54 +1218,17 @@ fn eval_subpath_inner(
                     return Ok(PathValues::Cached(hit));
                 }
                 if is_root {
-                    let step = eval_subpath_inner(arena, cache, *inner, data, node, true, check)?;
-                    match step.as_slice() {
-                        [] => Ok(PathValues::Owned(Vec::new())),
-                        [only] if *only != node => eval_closure_cached(
-                            arena,
-                            cache,
-                            *zero_or_more,
-                            *zero_or_more,
-                            *inner,
-                            true,
-                            data,
-                            *only,
-                            check,
-                        ),
-                        many => {
-                            let mut out = Vec::new();
-                            let mut seen = FxHashSet::default();
-                            for &v in many {
-                                check()?;
-                                if v == node {
-                                    if seen.insert(node) {
-                                        out.push(node);
-                                    }
-                                    continue;
-                                }
-                                let sub_closure = eval_closure_cached(
-                                    arena,
-                                    cache,
-                                    *zero_or_more,
-                                    *zero_or_more,
-                                    *inner,
-                                    true,
-                                    data,
-                                    v,
-                                    check,
-                                )?;
-                                for (j, &w) in sub_closure.as_slice().iter().enumerate() {
-                                    if j.is_multiple_of(256) {
-                                        check()?;
-                                    }
-                                    if seen.insert(w) {
-                                        out.push(w);
-                                    }
-                                }
-                            }
-                            Ok(PathValues::Owned(out))
-                        }
-                    }
+                    eval_root_closure(
+                        arena,
+                        cache,
+                        sub,
+                        *zero_or_more,
+                        *inner,
+                        false,
+                        data,
+                        node,
+                        check,
+                    )
                 } else {
                     eval_closure_cached(
                         arena,
@@ -1216,6 +1245,233 @@ fn eval_subpath_inner(
             }
         }
     })
+}
+
+enum ClosureAttempt {
+    Complete(PathValues),
+    Oversized {
+        visited: Vec<Id>,
+        remaining_frontier: Vec<Id>,
+    },
+}
+
+/// Evaluate a root `ZeroOrMore` (`zero = true`) or `OneOrMore` (`zero = false`) closure.
+///
+/// Caches each immediate successor's `ZeroOrMore` closure when it fits within
+/// `max_entry_ids`, skips successors already covered in `seen`, and switches to a single
+/// shared root frontier as soon as any successor closure exceeds the per-entry cap so
+/// cycles and converging DAGs never re-traverse already-visited nodes.
+#[allow(clippy::too_many_arguments)]
+fn eval_root_closure(
+    arena: &PathArena,
+    cache: &PathCache,
+    _self_id: SubPathId,
+    zero_or_more_id: SubPathId,
+    inner: SubPathId,
+    zero: bool,
+    data: &DataGraph,
+    node: Id,
+    check: &impl Fn() -> sparkles_core::Result<()>,
+) -> anyhow::Result<PathValues> {
+    let step = eval_subpath_inner(arena, cache, inner, data, node, true, check)?;
+    if step.is_empty() {
+        return Ok(PathValues::Owned(if zero {
+            vec![node]
+        } else {
+            Vec::new()
+        }));
+    }
+    // Single non-self successor fast path for `OneOrMore`: `R+(node) == R*(only)`.
+    if !zero
+        && let [only] = step.as_slice()
+        && *only != node
+    {
+        return eval_closure_cached(
+            arena,
+            cache,
+            zero_or_more_id,
+            zero_or_more_id,
+            inner,
+            true,
+            data,
+            *only,
+            check,
+        );
+    }
+
+    let mut out = Vec::new();
+    let mut seen = FxHashSet::default();
+    if zero {
+        seen.insert(node);
+        out.push(node);
+    }
+    let mut shared_frontier = Vec::new();
+    let max_entry_ids = cache.max_entry_ids();
+    let mut oversized = !cache.is_enabled() || max_entry_ids == 0;
+
+    for &v in step.as_slice() {
+        check()?;
+        if v == node {
+            if seen.insert(node) {
+                out.push(node);
+            }
+            continue;
+        }
+        if seen.contains(&v) {
+            continue;
+        }
+        if let Some(hit) = cache.get(zero_or_more_id, v) {
+            for (j, &w) in hit.as_slice().iter().enumerate() {
+                if j.is_multiple_of(256) {
+                    check()?;
+                }
+                if seen.insert(w) {
+                    out.push(w);
+                }
+            }
+            continue;
+        }
+        if !oversized {
+            match try_eval_closure_cacheable(
+                arena,
+                cache,
+                zero_or_more_id,
+                inner,
+                data,
+                v,
+                max_entry_ids,
+                check,
+            )? {
+                ClosureAttempt::Complete(sub_vals) => {
+                    for (j, &w) in sub_vals.as_slice().iter().enumerate() {
+                        if j.is_multiple_of(256) {
+                            check()?;
+                        }
+                        if seen.insert(w) {
+                            out.push(w);
+                        }
+                    }
+                }
+                ClosureAttempt::Oversized {
+                    visited,
+                    remaining_frontier,
+                } => {
+                    oversized = true;
+                    for f in remaining_frontier {
+                        if f != node && !seen.contains(&f) {
+                            shared_frontier.push(f);
+                        }
+                    }
+                    for (j, w) in visited.into_iter().enumerate() {
+                        if j.is_multiple_of(256) {
+                            check()?;
+                        }
+                        if seen.insert(w) {
+                            out.push(w);
+                        }
+                    }
+                }
+            }
+        } else {
+            seen.insert(v);
+            out.push(v);
+            shared_frontier.push(v);
+        }
+    }
+
+    while let Some(n) = shared_frontier.pop() {
+        check()?;
+        let next_step = eval_subpath_inner(arena, cache, inner, data, n, false, check)?;
+        for &w in next_step.as_slice() {
+            check()?;
+            if seen.contains(&w) {
+                continue;
+            }
+            if w == node {
+                seen.insert(node);
+                out.push(node);
+                continue;
+            }
+            if let Some(hit) = cache.get(zero_or_more_id, w) {
+                for (j, &u) in hit.as_slice().iter().enumerate() {
+                    if j.is_multiple_of(256) {
+                        check()?;
+                    }
+                    if seen.insert(u) {
+                        out.push(u);
+                    }
+                }
+                continue;
+            }
+            seen.insert(w);
+            out.push(w);
+            shared_frontier.push(w);
+        }
+    }
+
+    Ok(PathValues::Owned(out))
+}
+
+/// Attempt to compute and cache `ZeroOrMore(inner)` starting at `start` while its size
+/// stays within `max_entry_ids`. If the closure grows past `max_entry_ids` (so it can
+/// never be admitted to the cache), stops immediately and returns the visited nodes plus
+/// remaining frontier for the caller's shared root traversal.
+#[allow(clippy::too_many_arguments)]
+fn try_eval_closure_cacheable(
+    arena: &PathArena,
+    cache: &PathCache,
+    zero_or_more_id: SubPathId,
+    inner: SubPathId,
+    data: &DataGraph,
+    start: Id,
+    max_entry_ids: usize,
+    check: &impl Fn() -> sparkles_core::Result<()>,
+) -> anyhow::Result<ClosureAttempt> {
+    check()?;
+    if let Some(hit) = cache.get(zero_or_more_id, start) {
+        return Ok(ClosureAttempt::Complete(PathValues::Cached(hit)));
+    }
+    let mut out = vec![start];
+    let mut seen = FxHashSet::default();
+    seen.insert(start);
+    let mut frontier = vec![start];
+
+    while let Some(n) = frontier.pop() {
+        check()?;
+        let step = eval_subpath_inner(arena, cache, inner, data, n, false, check)?;
+        for &v in step.as_slice() {
+            check()?;
+            if seen.contains(&v) {
+                continue;
+            }
+            if let Some(hit) = cache.get(zero_or_more_id, v) {
+                for (j, &w) in hit.as_slice().iter().enumerate() {
+                    if j.is_multiple_of(256) {
+                        check()?;
+                    }
+                    if seen.insert(w) {
+                        out.push(w);
+                    }
+                }
+                continue;
+            }
+            seen.insert(v);
+            out.push(v);
+            frontier.push(v);
+        }
+        if out.len() > max_entry_ids {
+            return Ok(ClosureAttempt::Oversized {
+                visited: out,
+                remaining_frontier: frontier,
+            });
+        }
+    }
+
+    Ok(ClosureAttempt::Complete(cache.insert(
+        zero_or_more_id,
+        start,
+        out,
+    )))
 }
 
 /// Compute a full `ZeroOrMore` (`zero = true`) or `OneOrMore` (`zero = false`) closure
@@ -2044,5 +2300,250 @@ mod cache_tests {
                 .len();
         }
         assert_eq!(r2.results.len(), oracle_count);
+    }
+
+    #[test]
+    fn ordered_node_expr_limit_over_one_or_more_matches_cache_on_and_off() {
+        // Immediate neighbors `ex:a1`, `ex:a2` precede grandchildren `ex:b1`, `ex:b2` in
+        // deterministic BFS-like discovery order. Splicing `ex:a1`'s cached closure would
+        // reorder `ex:b1` ahead of `ex:a2`, changing `shnex:limit 2` results.
+        let store = load_ttl(
+            "@prefix ex: <http://ex.org/> .
+             ex:root a ex:Root ; ex:p ex:a1 , ex:a2 .
+             ex:a1 ex:p ex:b1 , ex:b2 .
+             ex:a2 ex:p ex:c1 .",
+        );
+        let snap = store.snapshot();
+
+        let shapes = Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> .
+                 @prefix shnex: <http://www.w3.org/ns/shacl-node-expr#> .
+                 @prefix ex: <http://ex.org/> .
+                 ex:S a sh:NodeShape ;
+                     sh:targetClass ex:Root ;
+                     sh:property [
+                         sh:path ex:firstTwo ;
+                         sh:values [
+                             shnex:limit 2 ;
+                             shnex:nodes [ shnex:pathValues [ sh:oneOrMorePath ex:p ] ] ;
+                         ] ;
+                         sh:in ( ex:a1 ex:a2 ) ;
+                         sh:minCount 2 ;
+                         sh:maxCount 2 ;
+                     ] ;
+                     sh:property [
+                         sh:path [ sh:oneOrMorePath ex:p ] ;
+                         sh:minCount 5 ;
+                     ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+
+        let cache_on = crate::validate(
+            &snap,
+            &shapes,
+            &ValidateOptions {
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cache_off = crate::validate(
+            &snap,
+            &shapes,
+            &ValidateOptions {
+                parallel: false,
+                query_memory: Some(64 * 1024),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            cache_on.conforms,
+            "expected conformance with cache on: {cache_on:?}"
+        );
+        assert_eq!(cache_on, cache_off);
+
+        // Also evaluate the shnex:limit expression directly across cache-on and cache-off.
+        let root_term = Term::NamedNode(NamedNode::new_unchecked("http://ex.org/root"));
+        let limit_expr = shapes
+            .shapes
+            .iter()
+            .find_map(|s| s.values)
+            .expect("sh:values expression");
+        let on_vals = crate::eval_expression(
+            &snap,
+            &shapes,
+            limit_expr,
+            Some(&root_term),
+            &[],
+            &ValidateOptions {
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let off_vals = crate::eval_expression(
+            &snap,
+            &shapes,
+            limit_expr,
+            Some(&root_term),
+            &[],
+            &ValidateOptions {
+                parallel: false,
+                query_memory: Some(64 * 1024),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(on_vals, off_vals);
+        assert_eq!(on_vals.len(), 2);
+    }
+
+    #[test]
+    fn fifo_churn_and_held_evicted_slices_never_exceed_budget_or_grow_table() {
+        // Exercise multiple caps including 64-bucket shards across 600+ FIFO insert/evict
+        // cycles, holding evicted Arc<CachedSlice> references across subsequent inserts.
+        for cap in [4096usize, 8192, 16384, 64 * 1024] {
+            let (parent, live, peak) = bounded_parent(cap as u64);
+            let mut held_evicted: Vec<PathValues> = Vec::new();
+            {
+                let cache = PathCache::with_cap_bytes(cap, Some(parent));
+                assert!(cache.is_enabled());
+                let sub = SubPathId(0);
+                for i in 0..700u64 {
+                    let key_id = Id(i + 1);
+                    let vals = vec![Id(i + 1000), Id(i + 2000), Id(i + 3000)];
+                    let res = cache.insert(sub, key_id, vals);
+                    // Hold several early slices past their eventual FIFO eviction.
+                    if i < 4 && matches!(res, PathValues::Cached(_)) {
+                        held_evicted.push(res);
+                    }
+                    assert!(
+                        cache.max_physical_buckets() <= cache.max_buckets_per_shard(),
+                        "cap {cap} iter {i}: physical buckets {} exceeded max {}",
+                        cache.max_physical_buckets(),
+                        cache.max_buckets_per_shard()
+                    );
+                    assert!(
+                        cache.allocated_bytes_upper_bound() <= cap,
+                        "cap {cap} iter {i}: upper bound {} exceeded cap {cap}",
+                        cache.allocated_bytes_upper_bound()
+                    );
+                    assert!(
+                        peak.load(Ordering::Relaxed) <= cap as u64,
+                        "cap {cap} iter {i}: parent peak {} exceeded cap {cap}",
+                        peak.load(Ordering::Relaxed)
+                    );
+                }
+                assert!(
+                    cache.evictions() > 100,
+                    "cap {cap}: expected heavy FIFO churn evictions, got {}",
+                    cache.evictions()
+                );
+                // While held_evicted slices remain alive, their bytes are still charged.
+                if !held_evicted.is_empty() {
+                    let expected_held = held_evicted.len() * arc_cached_slice_bytes(3);
+                    drop(cache);
+                    assert_eq!(
+                        live.load(Ordering::Relaxed) as usize,
+                        expected_held,
+                        "cap {cap}: evicted slices held by readers must remain charged until dropped"
+                    );
+                }
+            }
+            drop(held_evicted);
+            assert_eq!(
+                live.load(Ordering::Relaxed),
+                0,
+                "cap {cap}: all parent reservations must release when cache and readers drop"
+            );
+        }
+    }
+
+    #[test]
+    fn root_closure_oversized_cycle_and_converging_dag_avoid_redundant_edge_reads() {
+        // Case A: Converging DAG — root -> s0..s15 -> hub -> c0 -> ... -> c99.
+        // Choose a small cache cap so max_entry_ids < 40 (closures of s_i and hub exceed cap).
+        let mut dag_ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..16 {
+            writeln!(dag_ttl, "ex:root ex:p ex:s{i} .").unwrap();
+            writeln!(dag_ttl, "ex:s{i} ex:p ex:hub .").unwrap();
+        }
+        writeln!(dag_ttl, "ex:hub ex:p ex:c0 .").unwrap();
+        for i in 0..99 {
+            writeln!(dag_ttl, "ex:c{i} ex:p ex:c{} .", i + 1).unwrap();
+        }
+        let dag_store = load_ttl(&dag_ttl);
+        let shapes = Shapes::default();
+        let (dag_dg, _) = DataGraph::new(dag_store.snapshot(), None, &[], &[], &shapes).unwrap();
+        let p_dag = CPath::Pred(resolve_id(&dag_dg, "http://ex.org/p"));
+        let zom_dag = CPath::ZeroOrMore(Box::new(p_dag.clone()));
+        let oom_dag = CPath::OneOrMore(Box::new(p_dag));
+        let mut arena = PathArena::default();
+        let zom_id = arena.lower_checked(&zom_dag, &|| Ok(())).unwrap();
+        let oom_id = arena.lower_checked(&oom_dag, &|| Ok(())).unwrap();
+
+        let small_cache = PathCache::with_cap_bytes(1024, None);
+        assert!(small_cache.is_enabled());
+        assert!(
+            small_cache.max_entry_ids() < 50,
+            "expected max_entry_ids < 50 so closures exceed per-entry cap, got {}",
+            small_cache.max_entry_ids()
+        );
+
+        let root_dag = resolve_id(&dag_dg, "http://ex.org/root");
+        for (path, sub) in [(&zom_dag, zom_id), (&oom_dag, oom_id)] {
+            take_pred_step_reads();
+            let got =
+                eval_subpath_checked(&arena, &small_cache, sub, &dag_dg, root_dag, &|| Ok(()))
+                    .unwrap();
+            let reads = take_pred_step_reads();
+            let exp = as_set(&path.eval(&dag_dg, root_dag).unwrap());
+            assert_eq!(as_set(got.as_slice()), exp);
+            // Total reachable nodes = root (1) + s0..s15 (16) + hub (1) + c0..c99 (100) = 118.
+            // Without shared frontier, 16 siblings would each re-read all 101 hub+chain nodes (> 1600 reads).
+            assert!(
+                reads <= 125,
+                "converging DAG overshot linear edge reads: {reads} reads for 118 nodes"
+            );
+        }
+
+        // Case B: Directed cycle — root -> v0..v15 where v0 -> v1 -> ... -> v99 -> v0.
+        let mut cyc_ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..16 {
+            writeln!(cyc_ttl, "ex:root ex:p ex:v{i} .").unwrap();
+        }
+        for i in 0..100 {
+            writeln!(cyc_ttl, "ex:v{i} ex:p ex:v{} .", (i + 1) % 100).unwrap();
+        }
+        let cyc_store = load_ttl(&cyc_ttl);
+        let (cyc_dg, _) = DataGraph::new(cyc_store.snapshot(), None, &[], &[], &shapes).unwrap();
+        let p_cyc = CPath::Pred(resolve_id(&cyc_dg, "http://ex.org/p"));
+        let zom_cyc = CPath::ZeroOrMore(Box::new(p_cyc.clone()));
+        let oom_cyc = CPath::OneOrMore(Box::new(p_cyc));
+        let mut cyc_arena = PathArena::default();
+        let zom_cyc_id = cyc_arena.lower_checked(&zom_cyc, &|| Ok(())).unwrap();
+        let oom_cyc_id = cyc_arena.lower_checked(&oom_cyc, &|| Ok(())).unwrap();
+        let root_cyc = resolve_id(&cyc_dg, "http://ex.org/root");
+
+        for (path, sub) in [(&zom_cyc, zom_cyc_id), (&oom_cyc, oom_cyc_id)] {
+            let cyc_cache = PathCache::with_cap_bytes(1024, None);
+            take_pred_step_reads();
+            let got =
+                eval_subpath_checked(&cyc_arena, &cyc_cache, sub, &cyc_dg, root_cyc, &|| Ok(()))
+                    .unwrap();
+            let reads = take_pred_step_reads();
+            let exp = as_set(&path.eval(&cyc_dg, root_cyc).unwrap());
+            assert_eq!(as_set(got.as_slice()), exp);
+            // Total nodes = root (1) + v0..v99 (100) = 101.
+            assert!(
+                reads <= 105,
+                "directed cycle overshot linear edge reads: {reads} reads for 101 nodes"
+            );
+        }
     }
 }

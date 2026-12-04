@@ -1657,7 +1657,9 @@ fn complex_property_paths_sweep_and_cache_match_per_focus_oracle() {
          ex:Chain1 ex:next ex:Chain2 .\n",
     );
     let mut focus_iris = Vec::new();
-    for i in 0..320 {
+    // > 1,024 focuses so `sweep_complex_property` enters its `parallel && >= 512` branch
+    // across multiple `par_chunks(1024)` partitions.
+    for i in 0..1_200 {
         let iri = format!("http://ex.org/item{i}");
         focus_iris.push(iri);
         let cls = match i % 4 {
@@ -1749,7 +1751,8 @@ fn complex_property_paths_sweep_and_cache_match_per_focus_oracle() {
         ..Default::default()
     };
 
-    let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &base_opts);
+    // Oracle runs per-focus with cache explicitly disabled (`tight_opts`).
+    let oracle = per_focus_oracle(&snap, &shapes, &focus_iris, &tight_opts);
     let serial = validate(&snap, &shapes, &base_opts).unwrap();
     let par = validate(&snap, &shapes, &par_opts).unwrap();
     let tight = validate(&snap, &shapes, &tight_opts).unwrap();

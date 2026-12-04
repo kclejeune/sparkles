@@ -979,10 +979,95 @@ mod batch_tests {
     }
 
     #[test]
-    fn construct_batch_falls_back_cleanly_on_tight_parent_memory_without_leaking() {
+    fn nullable_positive_bounded_range_on_absent_focus_falls_back_and_matches_per_focus() {
+        let store = load_ttl(
+            "@prefix ex: <http://ex.org/> .
+             ex:s1 ex:p ex:m1 .
+             ex:m1 ex:p ex:m2 .
+             ex:s2 ex:q ex:m3 .",
+        );
+        let snap = store.snapshot();
+
+        // Includes absent focus nodes ex:ghost1, ex:ghost2 on both sides of a nullable
+        // positive bounded range `((ex:p?){1}|ex:q)` plus a non-nullable positive range
+        // `(ex:p{1,2})` which should still batch in 1 plan.
+        let shapes = Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> .
+                 @prefix ex: <http://ex.org/> .
+                 ex:S a sh:NodeShape ;
+                     sh:targetNode ex:s1 , ex:s2 , ex:ghost1 , ex:ghost2 ;
+                     sh:rule [
+                         a sh:SPARQLRule ;
+                         sh:order 1 ;
+                         sh:construct '''
+                             PREFIX ex: <http://ex.org/>
+                             CONSTRUCT {{ $this ex:fwd ?x }}
+                             WHERE {{ $this ((ex:p?){{1}}|ex:q) ?x }}
+                         ''' ;
+                     ] ;
+                     sh:rule [
+                         a sh:SPARQLRule ;
+                         sh:order 2 ;
+                         sh:construct '''
+                             PREFIX ex: <http://ex.org/>
+                             CONSTRUCT {{ $this ex:rev ?x }}
+                             WHERE {{ ?x ((ex:p?){{1}}|ex:q) $this }}
+                         ''' ;
+                     ] ;
+                     sh:rule [
+                         a sh:SPARQLRule ;
+                         sh:order 3 ;
+                         sh:construct '''
+                             PREFIX ex: <http://ex.org/>
+                             CONSTRUCT {{ $this ex:pos ?x }}
+                             WHERE {{ $this ex:p{{1,2}} ?x }}
+                         ''' ;
+                     ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let rules = shapes.rules().unwrap();
+        assert_eq!(rules.len(), 3);
+
+        let rd = RuleData::new(snap, &shapes, None, &[], &ValidateOptions::default()).unwrap();
+        let session = rd.session(&shapes).unwrap();
+        let expected_plans = [4usize, 4usize, 1usize];
+        for (idx, (rule, want_plans)) in rules.iter().zip(expected_plans).enumerate() {
+            crate::sparql::take_embedded_plans();
+            let actual = collect_rule(&session, rule, false);
+            assert_eq!(
+                crate::sparql::take_embedded_plans(),
+                want_plans,
+                "rule #{idx} unexpected plan count"
+            );
+            let scalar = collect_rule(&session, rule, true);
+            assert_eq!(actual, scalar, "rule #{idx} scalar-vs-batched mismatch");
+        }
+    }
+
+    #[test]
+    fn construct_batch_falls_back_cleanly_on_later_chunk_parent_refusal_without_leaking() {
+        // With query_memory = 512 KiB, chunk_size = 512.
+        // Chunk 0 (512 focuses `a000..a511`, 1 row each) succeeds in batched mode.
+        // Chunk 1 (32 focuses `z000..z031`, 500 rows each = 16,000 rows) fits within
+        // `query_memory` when parent is unbounded, but exceeds `tight_limit`, forcing
+        // later-chunk fallback after releasing 100% of batch parent reservations.
         let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
-        for i in 0..80 {
-            writeln!(ttl, "ex:n{i} a ex:Item ; ex:v \"val_{i}\" .").unwrap();
+        for i in 0..512 {
+            writeln!(
+                ttl,
+                "ex:a{i:03} a ex:Item , ex:Chunk0 ; ex:v \"small_{i}\" ."
+            )
+            .unwrap();
+        }
+        for i in 0..32 {
+            writeln!(ttl, "ex:z{i:03} a ex:Item .").unwrap();
+            for j in 0..500 {
+                writeln!(ttl, "ex:z{i:03} ex:v \"big_{i}_{j}\" .").unwrap();
+            }
         }
         let store = load_ttl(&ttl);
         let snap = store.snapshot();
@@ -1010,61 +1095,189 @@ mod batch_tests {
             panic!("expected one rule");
         };
 
-        let live = Arc::new(AtomicU64::new(0));
-        let refusals = Arc::new(AtomicU64::new(0));
-        let live_r = Arc::clone(&live);
-        let refusals_r = Arc::clone(&refusals);
-        let live_f = Arc::clone(&live);
-        let limit = 256 * 1024u64;
-        let domain = sparkles_budget::MemoryDomain::new();
-        let parent = domain.parent(
-            move |bytes| {
-                let mut cur = live_r.load(Ordering::Relaxed);
-                loop {
-                    let next = cur
-                        .checked_add(bytes)
-                        .ok_or(sparkles_budget::ParentRefused::Overflow)?;
-                    if next > limit {
-                        refusals_r.fetch_add(1, Ordering::Relaxed);
-                        return Err(sparkles_budget::ParentRefused::Limit {
-                            limit,
-                            requested: bytes,
-                            scope: sparkles_budget::Scope::Work,
-                        });
+        let make_parent = |limit: u64| {
+            let live = Arc::new(AtomicU64::new(0));
+            let peak = Arc::new(AtomicU64::new(0));
+            let refusals = Arc::new(AtomicU64::new(0));
+            let live_after_refusal = Arc::new(AtomicU64::new(u64::MAX));
+            let live_r = Arc::clone(&live);
+            let peak_r = Arc::clone(&peak);
+            let refusals_r = Arc::clone(&refusals);
+            let first_after_r = Arc::clone(&live_after_refusal);
+            let live_f = Arc::clone(&live);
+            let domain = sparkles_budget::MemoryDomain::new();
+            let handle = domain.parent(
+                move |bytes| {
+                    let had_refusal = refusals_r.load(Ordering::Relaxed) > 0;
+                    let mut cur = live_r.load(Ordering::Relaxed);
+                    loop {
+                        let next = cur
+                            .checked_add(bytes)
+                            .ok_or(sparkles_budget::ParentRefused::Overflow)?;
+                        if next > limit {
+                            refusals_r.fetch_add(1, Ordering::Relaxed);
+                            first_after_r.store(u64::MAX, Ordering::Relaxed);
+                            return Err(sparkles_budget::ParentRefused::Limit {
+                                limit,
+                                requested: bytes,
+                                scope: sparkles_budget::Scope::Work,
+                            });
+                        }
+                        match live_r.compare_exchange_weak(
+                            cur,
+                            next,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => {
+                                if had_refusal {
+                                    let _ = first_after_r.compare_exchange(
+                                        u64::MAX,
+                                        cur,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                peak_r.fetch_max(next, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                            Err(actual) => cur = actual,
+                        }
                     }
-                    match live_r.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => return Ok(()),
-                        Err(actual) => cur = actual,
-                    }
-                }
-            },
-            move |bytes| {
-                live_f.fetch_sub(bytes, Ordering::Relaxed);
-            },
-        );
+                },
+                move |bytes| {
+                    live_f.fetch_sub(bytes, Ordering::Relaxed);
+                },
+            );
+            (handle, live, peak, refusals, live_after_refusal)
+        };
 
+        let query_mem = Some(512 * 1024u64);
+        // 1. Measure single-focus scalar peak, chunk-0 peak, and full batched peak.
+        let (p_scalar, _, scalar_peak, _, _) = make_parent(u64::MAX);
+        let rd_scalar = RuleData::new(
+            snap.clone(),
+            &shapes,
+            None,
+            &[],
+            &ValidateOptions {
+                query_memory: query_mem,
+                query_memory_parent: Some(p_scalar),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected = collect_rule(&rd_scalar.session(&shapes).unwrap(), rule, true);
+        assert_eq!(expected.len(), 512 + 32 * 500);
+
+        let c0_shapes = Shapes::parse(
+            &format!(
+                "@prefix sh: <{SH_NS}> .
+                 @prefix ex: <http://ex.org/> .
+                 ex:S0 a sh:NodeShape ;
+                     sh:targetClass ex:Chunk0 ;
+                     sh:rule [
+                         a sh:SPARQLRule ;
+                         sh:construct '''
+                             PREFIX ex: <http://ex.org/>
+                             CONSTRUCT {{ $this ex:copy ?v }}
+                             WHERE {{ $this ex:v ?v }}
+                         ''' ;
+                     ] ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let [c0_rule] = c0_shapes.rules().unwrap() else {
+            panic!("expected one rule");
+        };
+        let (p_c0, _, c0_peak, _, _) = make_parent(u64::MAX);
+        let rd_c0 = RuleData::new(
+            snap.clone(),
+            &c0_shapes,
+            None,
+            &[],
+            &ValidateOptions {
+                query_memory: query_mem,
+                query_memory_parent: Some(p_c0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = collect_rule(&rd_c0.session(&c0_shapes).unwrap(), c0_rule, false);
+
+        let (p_full, _, full_peak, _, _) = make_parent(u64::MAX);
+        let rd_full = RuleData::new(
+            snap.clone(),
+            &shapes,
+            None,
+            &[],
+            &ValidateOptions {
+                query_memory: query_mem,
+                query_memory_parent: Some(p_full),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = collect_rule(&rd_full.session(&shapes).unwrap(), rule, false);
+
+        let min_ok = scalar_peak
+            .load(Ordering::Relaxed)
+            .max(c0_peak.load(Ordering::Relaxed));
+        let full_p = full_peak.load(Ordering::Relaxed);
+        assert!(
+            full_p > min_ok + 4096,
+            "expected chunk-1 batched peak ({full_p}) > chunk-0/scalar peak ({min_ok})"
+        );
+        let tight_limit = min_ok + (full_p - min_ok) / 3;
+
+        // 2. Run under tight_limit: chunk 0 succeeds in batched mode, chunk 1 hits parent
+        //    refusal, batch context releases all parent reservations, and only chunk 1
+        //    retries in scalar mode without re-emitting chunk 0.
+        let (parent, live, peak, refusals, live_after_refusal) = make_parent(tight_limit);
         let opts = ValidateOptions {
-            query_memory: Some(128 * 1024),
+            query_memory: query_mem,
             query_memory_parent: Some(parent),
             ..Default::default()
         };
         let rd = RuleData::new(snap.clone(), &shapes, None, &[], &opts).unwrap();
         let session = rd.session(&shapes).unwrap();
-        let got = collect_rule(&session, rule, false);
-        let expected = collect_rule(&session, rule, true);
+        crate::sparql::take_embedded_plans();
+        let mut emitted_vec: Vec<[Node; 3]> = Vec::new();
+        session
+            .run(rule, &mut |triple| {
+                emitted_vec.push(triple);
+                Ok(())
+            })
+            .unwrap();
+        let plans = crate::sparql::take_embedded_plans();
         drop(session);
         drop(rd);
-        assert_eq!(got, expected);
-        assert_eq!(got.len(), 80);
+
+        assert!(
+            refusals.load(Ordering::Relaxed) >= 1,
+            "expected chunk-1 parent refusal under tight_limit={tight_limit}"
+        );
+        assert_eq!(
+            live_after_refusal.load(Ordering::Relaxed),
+            0,
+            "failed chunk-1 batch must release all parent reservations before scalar retry"
+        );
+        assert_eq!(
+            plans,
+            1 + 32,
+            "expected 1 batched plan (chunk 0) + 32 scalar retry plans (chunk 1)"
+        );
+        assert!(peak.load(Ordering::Relaxed) <= tight_limit);
         assert_eq!(
             live.load(Ordering::Relaxed),
             0,
             "all parent memory reservations must be released"
         );
+        // No duplicate emissions from chunk 0 and exact parity with scalar oracle.
+        assert_eq!(emitted_vec.len(), expected.len());
+        let got: FxHashSet<[Node; 3]> = emitted_vec.into_iter().collect();
+        assert_eq!(got, expected);
     }
 }

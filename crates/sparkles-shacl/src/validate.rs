@@ -454,8 +454,6 @@ pub(crate) struct Engine<'a> {
     path_arena: PathArena,
     /// Lowered sub-path id for each complex shape path (`None` for node or simple predicate shapes).
     shape_subpaths: Vec<Option<SubPathId>>,
-    /// Lowered sub-path id for each complex `shnex:pathValues` expression path.
-    expr_subpaths: Vec<Option<SubPathId>>,
     /// Query-scoped bounded suffix & closure cache for complex property paths.
     pub(crate) path_cache: PathCache,
     strat: ShapeStratification,
@@ -567,20 +565,6 @@ impl<'a> Engine<'a> {
             };
             shape_subpaths.push(sub);
         }
-        let mut expr_subpaths = Vec::with_capacity(expr_paths.len());
-        for (i, path) in expr_paths.iter().enumerate() {
-            if i.is_multiple_of(256) {
-                check()?;
-            }
-            let sub = match path {
-                Some(p) if crate::sweep::simple_pred(p).is_none() => {
-                    has_complex_path = true;
-                    Some(path_arena.lower_checked(p, &check)?)
-                }
-                _ => None,
-            };
-            expr_subpaths.push(sub);
-        }
         let strat = ShapeStratification::build(shapes, &check)?;
         let conforms_memo = ConformsMemo::new(opts.query_memory);
         let path_cache = PathCache::new(
@@ -597,7 +581,6 @@ impl<'a> Engine<'a> {
             expr_paths,
             path_arena,
             shape_subpaths,
-            expr_subpaths,
             path_cache,
             strat,
             conforms_memo,
@@ -1175,13 +1158,10 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Evaluate `shnex:pathValues` on the original deterministic traversal order because
+    /// ordered node expressions (`shnex:limit`, `shnex:offset`, `shnex:findFirst`) observe
+    /// the returned sequence order.
     pub(crate) fn eval_expr_path(&self, expr_idx: usize, node: Id) -> Result<Vec<Id>> {
-        if let Some(sub) = self.expr_subpaths[expr_idx]
-            && !self.has_result_cap()
-            && self.path_cache.is_enabled()
-        {
-            return Ok(self.eval_subpath(sub, node)?.into_vec());
-        }
         match &self.expr_paths[expr_idx] {
             Some(path) => self.eval_path(path, node),
             None => Ok(Vec::new()),

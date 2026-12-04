@@ -927,7 +927,7 @@ fn path_may_match_zero_length(path: &spargebra::algebra::PropertyPathExpression)
     use spargebra::algebra::PropertyPathExpression as PP;
     match path {
         PP::ZeroOrMore(_) | PP::ZeroOrOne(_) => true,
-        PP::Range { min, .. } => *min == 0,
+        PP::Range { path, min, .. } => *min == 0 || path_may_match_zero_length(path),
         PP::Reverse(a) | PP::OneOrMore(a) => path_may_match_zero_length(a),
         PP::Alternative(a, b) => path_may_match_zero_length(a) || path_may_match_zero_length(b),
         PP::Sequence(a, b) => path_may_match_zero_length(a) && path_may_match_zero_length(b),
