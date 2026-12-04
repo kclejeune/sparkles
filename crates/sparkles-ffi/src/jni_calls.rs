@@ -3,9 +3,10 @@
 //! Every other call goes through UniFFI and JNA. These functions call the same Rust methods
 //! as the UniFFI exports and pass the same bytes, so only the transport changes. They take
 //! the handles that UniFFI gave the Kotlin objects and borrow the objects behind them. The
-//! Kotlin side holds the object's UniFFI call counter for the duration of the call
-//! (`uniffiBorrowHandle`, added to the generated classes by the `ffiBindings` task), so the
-//! object cannot be freed while it is borrowed. Objects these functions create are handed
+//! Kotlin side holds the object's UniFFI call counter and a `Reference.reachabilityFence`
+//! for the duration of the call (`uniffiBorrowHandle`, added to the generated classes by
+//! the `ffiBindings` task), so neither explicit `close()` nor GC / `Cleaner` can free the
+//! object while it is borrowed. Objects these functions create are handed
 //! out as UniFFI handles, which the Kotlin side wraps in the generated classes, and freed
 //! as UniFFI frees them.
 //!
@@ -53,14 +54,17 @@ unsafe fn jni<'a>(env: Env) -> &'a JNINativeInterface__1_6 {
 /// Refuses a zero handle so a null/uninitialized native handle never forms a null reference.
 ///
 /// # Safety
-/// If non-zero, `handle` must be one UniFFI made for a `T`, and the Kotlin object that owns
-/// it must hold its call counter until the borrow ends.
+/// If non-zero, `handle` must be one UniFFI made for a `T`, and the Kotlin wrapper that owns
+/// it must BOTH hold its UniFFI call counter AND remain strongly reachable on the JVM (via
+/// `Reference.reachabilityFence(this)`) until the borrow ends, so neither explicit `close()`
+/// nor GC / `Cleaner` can free the handle during `'a`.
 unsafe fn borrow<'a, T>(handle: jlong) -> FfiResult<&'a T> {
     if handle == 0 {
         return Err(FfiError::new(ErrorKind::Invalid, "null native handle"));
     }
     // SAFETY: `handle` is non-zero and caller guarantees it is a live UniFFI `Arc::into_raw`
-    // handle for `T` kept alive by the Kotlin call counter for `'a`.
+    // handle for `T` kept alive by both the Kotlin call counter and
+    // `Reference.reachabilityFence(this)` for `'a`.
     Ok(unsafe { &*(handle as u64 as usize as *const T) })
 }
 
@@ -346,7 +350,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
 ) -> jlong {
     call(env, 0, || {
         // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         Ok(handle(ds.begin_read()))
     })
@@ -362,7 +367,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
 ) -> jboolean {
     call(env, false, || {
         // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         Ok(ds.rdfs_enabled())
     })
@@ -380,7 +386,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // SAFETY: `env` and `pattern` (if non-null) are valid JNI handles for this call.
         let pattern = unsafe { read_bytes(env, pattern) }?;
         // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         ds.contains(pattern)
     })
@@ -398,7 +405,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // SAFETY: `env` and `pattern` (if non-null) are valid JNI handles for this call.
         let pattern = unsafe { read_bytes(env, pattern) }?;
         // SAFETY: Kotlin passes a UniFFI `FfiReadTxn` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let t = unsafe { borrow::<FfiReadTxn>(txn) }?;
         t.contains(pattern)
     })
@@ -417,7 +425,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // SAFETY: `env` and `patterns` (if non-null) are valid JNI handles for this call.
         let patterns = unsafe { read_bytes(env, patterns) }?;
         // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         let found = ds.contains_all(patterns)?;
         // SAFETY: `env` is the valid `JNIEnv` for this native call.
@@ -438,7 +447,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // SAFETY: `env` and `patterns` (if non-null) are valid JNI handles for this call.
         let patterns = unsafe { read_bytes(env, patterns) }?;
         // SAFETY: Kotlin passes a UniFFI `FfiReadTxn` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let t = unsafe { borrow::<FfiReadTxn>(txn) }?;
         let found = t.contains_all(patterns)?;
         // SAFETY: `env` is the valid `JNIEnv` for this native call.
@@ -485,7 +495,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // SAFETY: `env` and `out` (if non-null) are valid JNI handles for this call.
         unsafe { check_out(env, out) }?;
         // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         let r = ds.find(pattern, first_rows.max(0) as u32)?;
         // SAFETY: `env` and `out` are valid JNI handles for this call.
@@ -509,7 +520,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // SAFETY: `env` and `out` (if non-null) are valid JNI handles for this call.
         unsafe { check_out(env, out) }?;
         // SAFETY: Kotlin passes a UniFFI `FfiReadTxn` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let t = unsafe { borrow::<FfiReadTxn>(txn) }?;
         let r = t.find(pattern, first_rows.max(0) as u32)?;
         // SAFETY: `env` and `out` are valid JNI handles for this call.
@@ -526,7 +538,8 @@ fn cursor_next_with_limit(
 ) -> jbyteArray {
     call(env, null_mut(), || {
         // SAFETY: Kotlin passes a UniFFI `FfiCursor` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let c = unsafe { borrow::<FfiCursor>(cursor) }?;
         // SAFETY: `env` and `out` (if non-null) are valid JNI handles for this call.
         unsafe { check_out(env, out) }?;
@@ -582,7 +595,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // SAFETY: `env` and `options` (if non-null) are valid JNI handles for this call.
         let opts = query_opts(&unsafe { read_bytes(env, options) }?)?;
         // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         Ok(handle(ds.prepare_query(text, opts)?))
     })
@@ -603,7 +617,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // SAFETY: `env` and `options` (if non-null) are valid JNI handles for this call.
         let opts = query_opts(&unsafe { read_bytes(env, options) }?)?;
         // SAFETY: Kotlin passes a UniFFI `FfiReadTxn` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let t = unsafe { borrow::<FfiReadTxn>(txn) }?;
         Ok(handle(t.prepare_query(text, opts)?))
     })
@@ -621,7 +636,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
 ) -> jbyteArray {
     call(env, null_mut(), || {
         // SAFETY: Kotlin passes a UniFFI `FfiQuery` handle (or 0, rejected by `borrow`)
-        // while holding its UniFFI call counter for the duration of this JNI call.
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let q = unsafe { borrow::<FfiQuery>(query) }?;
         let e = q.execute_with(first_rows.max(0) as u32, auto)?;
         let mut buf = Vec::with_capacity(e.batch.len() + 64);
@@ -642,7 +658,9 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     auto: jboolean,
 ) -> jbyteArray {
     call(env, null_mut(), || {
-        // SAFETY: `query` is a live `FfiQuery` handle passed by `SparklesJni` under its borrow guard.
+        // SAFETY: Kotlin passes a UniFFI `FfiQuery` handle (or 0, rejected by `borrow`)
+        // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
+        // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let q = unsafe { borrow::<FfiQuery>(query) }?;
         let te = q.execute_with_timed(first_rows.max(0) as u32, auto)?;
         let mut buf = Vec::with_capacity(te.execution.batch.len() + 72);
@@ -662,9 +680,10 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     call(env, (), || {
         // SAFETY: Kotlin's clean action hands ownership of the live UniFFI `FfiReadTxn`
         // handle (or 0) over once. Explicit `close()` is serialized with active borrows
-        // by the call counter; GC-triggered cleanup assumes the JVM caller keeps the
-        // wrapper reachable across each native borrow (e.g., via `Reference.reachabilityFence`
-        // or active call-counter protection).
+        // by the call counter, and `uniffiBorrowHandle` / `callWithHandle` /
+        // `uniffiCloneHandle` keep the wrapper strongly reachable via
+        // `Reference.reachabilityFence(this)` across every native call so GC-triggered
+        // cleanup cannot run while a borrow is in flight.
         unsafe { free::<FfiReadTxn>(txn) };
         Ok(())
     })
@@ -680,9 +699,10 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     call(env, (), || {
         // SAFETY: Kotlin's clean action hands ownership of the live UniFFI `FfiQuery`
         // handle (or 0) over once. Explicit `close()` is serialized with active borrows
-        // by the call counter; GC-triggered cleanup assumes the JVM caller keeps the
-        // wrapper reachable across each native borrow (e.g., via `Reference.reachabilityFence`
-        // or active call-counter protection).
+        // by the call counter, and `uniffiBorrowHandle` / `callWithHandle` /
+        // `uniffiCloneHandle` keep the wrapper strongly reachable via
+        // `Reference.reachabilityFence(this)` across every native call so GC-triggered
+        // cleanup cannot run while a borrow is in flight.
         unsafe { free::<FfiQuery>(query) };
         Ok(())
     })
@@ -698,9 +718,10 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     call(env, (), || {
         // SAFETY: Kotlin's clean action hands ownership of the live UniFFI `FfiCursor`
         // handle (or 0) over once. Explicit `close()` is serialized with active borrows
-        // by the call counter; GC-triggered cleanup assumes the JVM caller keeps the
-        // wrapper reachable across each native borrow (e.g., via `Reference.reachabilityFence`
-        // or active call-counter protection).
+        // by the call counter, and `uniffiBorrowHandle` / `callWithHandle` /
+        // `uniffiCloneHandle` keep the wrapper strongly reachable via
+        // `Reference.reachabilityFence(this)` across every native call so GC-triggered
+        // cleanup cannot run while a borrow is in flight.
         unsafe { free::<FfiCursor>(cursor) };
         Ok(())
     })
