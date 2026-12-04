@@ -236,10 +236,25 @@ fn graph_name(snap: &Snapshot, g: Id) -> Option<String> {
     }
 }
 
+/// Whether a CRS84 envelope `[min_lon, min_lat, max_lon, max_lat]` is finite and lies
+/// within valid WGS 84 geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+#[inline]
+pub(crate) fn wgs84_box_in_bounds(b: [f64; 4]) -> bool {
+    b[0].is_finite()
+        && b[1].is_finite()
+        && b[2].is_finite()
+        && b[3].is_finite()
+        && b[0] >= -180.0
+        && b[2] <= 180.0
+        && b[1] >= -90.0
+        && b[3] <= 90.0
+}
+
 /// Flag bit on [`SlotCert`]: every in-scope base quad on this predicate slot (including
 /// non-vocab inline values, IRIs, blank nodes, non-geometry literals, and skipped
 /// geometries) was indexed as a non-pair `Slot::Geom` entry, and every such entry is a
-/// non-empty WGS 84 (`CrsId::is_wgs84`) geometry.
+/// non-empty WGS 84 (`CrsId::is_wgs84`) geometry with a finite envelope within valid
+/// geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
 pub(crate) const SLOT_CERT_CLEAN_WGS84: u32 = 1 << 0;
 const SLOT_CERT_FLAGS_MASK: u32 = SLOT_CERT_CLEAN_WGS84;
 /// Bytes of one [`SlotCert`] record in `rtree.spkg` (v4).
@@ -278,6 +293,9 @@ impl SlotCert {
                 return false;
             }
             if self.total_in_scope == 0 && self.max_vertices != 0 {
+                return false;
+            }
+            if self.total_in_scope > 0 && self.max_vertices == 0 {
                 return false;
             }
         }
@@ -703,18 +721,27 @@ pub(crate) fn build_base(
     });
     for r in &rows {
         if let Some(&(_, slot)) = preds.iter().find(|(p, _)| *p == r.p) {
-            let si = usize::from(slot);
-            base.slot_rows[si] += 1;
-            if !wgs84::is_pair(r.o)
-                && !dup_iris.contains(cfg.predicates[si].as_str())
-                && let Some(e) = column.base_entry(r.o)
-            {
-                indexed_non_pair[si] += 1;
-                max_vertices[si] = max_vertices[si].max(e.vertices());
-                if !(e.crs().known().is_some_and(|c| c.is_wgs84())
-                    && e.meta().is_some_and(|m| !m.is_empty()))
-                {
-                    all_wgs84[si] = false;
+            base.slot_rows[usize::from(slot)] += 1;
+        }
+        if !wgs84::is_pair(r.o)
+            && let Some(e) = column.base_entry(r.o)
+        {
+            let verts = e.vertices();
+            let valid_wgs84 = e.crs().known().is_some_and(|c| c.is_wgs84())
+                && e.meta().is_some_and(|m| !m.is_empty())
+                && verts > 0
+                && wgs84_box_in_bounds(e.bbox84());
+            for &(p, slot) in &preds {
+                if p != r.p {
+                    continue;
+                }
+                let si = usize::from(slot);
+                max_vertices[si] = max_vertices[si].max(verts);
+                if !dup_iris.contains(cfg.predicates[si].as_str()) {
+                    indexed_non_pair[si] += 1;
+                    if !valid_wgs84 {
+                        all_wgs84[si] = false;
+                    }
                 }
             }
         }
@@ -1437,6 +1464,15 @@ mod tests {
             flags: SLOT_CERT_CLEAN_WGS84,
         };
         assert!(!empty_bad_verts.is_valid(0, 100));
+        let populated_zero_verts = SlotCert {
+            total_in_scope: 10,
+            max_vertices: 0,
+            flags: SLOT_CERT_CLEAN_WGS84,
+        };
+        assert!(
+            !populated_zero_verts.is_valid(10, 100),
+            "populated clean slot must have max_vertices > 0"
+        );
         let unknown_flag = SlotCert {
             total_in_scope: 10,
             max_vertices: 1,

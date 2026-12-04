@@ -22,6 +22,7 @@ use super::column::{ColumnEntry, Slot, classify_controlled, round_out};
 use super::config::DistanceModel;
 use super::exec::{Counters, config, state};
 use super::geom::Geom;
+use super::index::wgs84_box_in_bounds;
 use super::ops::{distance, in_crs};
 use super::search::{self, Rechecked, SearchStats};
 use super::tree::PackedTree;
@@ -328,22 +329,27 @@ pub(crate) fn rows_without_distance_charged(
     )
 }
 
-/// Whether an indexed `ColumnEntry` is proven to have a transform-free, error-free
-/// distance to `q` on the WGS 84 subset without decoding its geometry coordinates.
+/// Whether an indexed `ColumnEntry` is proven to have a transform-free, error-free,
+/// finite distance to `q` on the WGS 84 subset without decoding its geometry coordinates.
 #[inline]
 fn entry_proven_measurable_wgs84(entry: &ColumnEntry, q: &Geom, op_vertices: u64) -> bool {
     !q.empty
         && q.crs.known().is_some_and(|c| c.is_wgs84())
+        && q.bbox84().is_some_and(wgs84_box_in_bounds)
         && entry.crs().known().is_some_and(|c| c.is_wgs84())
         && entry.meta().is_some_and(|m| !m.is_empty())
+        && wgs84_box_in_bounds(entry.bbox84())
         && u64::from(entry.vertices()).saturating_add(u64::from(q.vertices)) <= op_vertices
 }
 
 /// Whether the snapshot's spatial index base certifies that every in-scope base quad on
-/// `pred` is a non-empty WGS 84 geometry whose distance to `q` is transform-free and
-/// within `ctx.geo.op_vertices()`.
+/// `pred` is a non-empty, in-bounds WGS 84 geometry whose distance to `q` is
+/// transform-free, finite, and within `ctx.geo.op_vertices()`.
 fn base_proven_clean_wgs84(ctx: &Ctx, pred: Id, q: &Geom, graph: &GraphFilter) -> Result<bool> {
-    if q.empty || !q.crs.known().is_some_and(|c| c.is_wgs84()) {
+    if q.empty
+        || !q.crs.known().is_some_and(|c| c.is_wgs84())
+        || !q.bbox84().is_some_and(wgs84_box_in_bounds)
+    {
         return Ok(false);
     }
     let snap = &*ctx.snap;
@@ -432,6 +438,8 @@ fn rows_without_distance_inner(
         q: &spec.q,
         w_first: spec.w_first,
         op_vertices: ctx.geo.op_vertices(),
+        model: cfg.distance,
+        metres_per_unit: spec.metres_per_unit,
         crs: FxHashMap::default(),
     };
     let mut rechecked = Rechecked::new(ctx)?;
@@ -613,17 +621,29 @@ fn rows_without_distance_inner(
 }
 
 /// Whether the distance between a geometry and the constant can be computed, as the
-/// function computes it: within the operation limit, and with a transform between the
-/// two CRSs in the direction of the call (the first argument's CRS is the frame).
+/// function computes it: within the operation limit, with a transform between the
+/// two CRSs in the direction of the call (the first argument's CRS is the frame), and
+/// with a finite result (for out-of-range geographic coordinates).
 struct Measurable<'a> {
     q: &'a GeomRef,
     w_first: bool,
     op_vertices: u64,
+    model: DistanceModel,
+    metres_per_unit: f64,
     /// CRS IRI → whether the constant has a transform into it
     crs: FxHashMap<String, bool>,
 }
 
 impl Measurable<'_> {
+    fn exact_distance_finite(&self, g: &Geom) -> bool {
+        let res = if self.w_first {
+            distance::distance_m(g, self.q, self.model)
+        } else {
+            distance::distance_m(self.q, g, self.model)
+        };
+        res.is_ok_and(|m| (m / self.metres_per_unit).is_finite())
+    }
+
     fn measurable(&mut self, g: &Geom) -> bool {
         if g.empty
             || self.q.empty
@@ -634,8 +654,10 @@ impl Measurable<'_> {
         }
         let q_wgs84 = self.q.crs.known().is_some_and(|c| c.is_wgs84());
         let g_wgs84 = g.crs.known().is_some_and(|c| c.is_wgs84());
+        let both_in_bounds = self.q.bbox84().is_some_and(wgs84_box_in_bounds)
+            && g.bbox84().is_some_and(wgs84_box_in_bounds);
         if q_wgs84 && g_wgs84 {
-            return true;
+            return both_in_bounds || self.exact_distance_finite(g);
         }
         let wgs84 = super::crs::CrsRef::Known(super::crs::CRS84);
         if self.w_first {
@@ -646,7 +668,10 @@ impl Measurable<'_> {
                         .crs
                         .entry(wgs84.iri().to_string())
                         .or_insert_with(|| in_crs(self.q, &wgs84).is_ok());
-                q_ok && (g_wgs84 || in_crs(g, &wgs84).is_ok())
+                if !(q_ok && (g_wgs84 || in_crs(g, &wgs84).is_ok())) {
+                    return false;
+                }
+                both_in_bounds || self.exact_distance_finite(g)
             } else {
                 // `distance_m` transforms the constant into the row's projected CRS (`pair`).
                 let q = self.q;
@@ -662,7 +687,10 @@ impl Measurable<'_> {
                     .crs
                     .entry(wgs84.iri().to_string())
                     .or_insert_with(|| in_crs(self.q, &wgs84).is_ok());
-            q_ok && (g_wgs84 || in_crs(g, &wgs84).is_ok())
+            if !(q_ok && (g_wgs84 || in_crs(g, &wgs84).is_ok())) {
+                return false;
+            }
+            both_in_bounds || self.exact_distance_finite(g)
         } else {
             in_crs(g, &self.q.crs).is_ok()
         }
@@ -2006,11 +2034,25 @@ mod fastpath_tests {
         let parsed = spargebra::SparqlParser::new()
             .parse_query(&format!("{PFX}{q}"))
             .unwrap();
-        let spargebra::Query::Select { pattern, .. } = parsed else {
+        let spargebra::Query::Select {
+            dataset, pattern, ..
+        } = parsed
+        else {
             panic!("expected SELECT");
         };
-        let ctx = Ctx::new(snap.clone());
+        let mut ctx = Ctx::new(snap.clone());
         ctx.geo.set_op_vertices(snap.geo_op_vertices);
+        if let Some(d) = dataset {
+            let resolve = |iris: &[NamedNode]| -> Vec<Id> {
+                iris.iter()
+                    .filter_map(|n| snap.lookup_iri(n.as_str()))
+                    .collect()
+            };
+            ctx.dataset.default = Some(resolve(&d.default));
+            if let Some(named) = &d.named {
+                ctx.dataset.named = Some(resolve(named));
+            }
+        }
         let plan = Planner::new(&ctx)
             .plan(&pattern, &ActiveGraph::Default, Vec::new())
             .unwrap();
@@ -2378,6 +2420,10 @@ mod fastpath_tests {
         let snap0 = ds.snapshot();
         let sp0 = find_knn_spec(&snap0, q_merged).expect("SpatialKnn merged");
         assert!(
+            sp0.scan.dedup,
+            "merged FROM graphs must set scan.dedup=true"
+        );
+        assert!(
             !sp0.errors,
             "clean merged graph must eliminate errors at plan time"
         );
@@ -2403,6 +2449,10 @@ mod fastpath_tests {
         .unwrap();
         let snap1 = ds.snapshot();
         let sp1 = find_knn_spec(&snap1, q_merged).expect("SpatialKnn after delete");
+        assert!(
+            sp1.scan.dedup,
+            "merged FROM graphs must set scan.dedup=true"
+        );
         assert!(
             !sp1.errors,
             "pure base deletion with no delta inserts keeps fast path"
@@ -2432,6 +2482,10 @@ mod fastpath_tests {
         .unwrap();
         let snap2 = ds.snapshot();
         let sp2 = find_knn_spec(&snap2, q_merged).expect("SpatialKnn with valid delta");
+        assert!(
+            sp2.scan.dedup,
+            "merged FROM graphs must set scan.dedup=true"
+        );
         assert!(
             sp2.errors,
             "non-empty delta.ins runs delta-only error check"
@@ -2667,6 +2721,20 @@ mod fastpath_tests {
             !scan_proven_error_free_wgs84(&ctx, &scan, pred, &proj_q, &GraphFilter::Default)
                 .unwrap()
         );
+        // Out-of-bounds WGS 84 query geometry (latitude > 90° or longitude > 180°) is rejected.
+        for bad_wkt in [
+            "POINT(0 91)",
+            "POINT(0 -91)",
+            "POINT(181 0)",
+            "POINT(-181 0)",
+        ] {
+            let bad_q = super::super::parse(bad_wkt, super::super::WKT_LITERAL).unwrap();
+            assert!(
+                !scan_proven_error_free_wgs84(&ctx, &scan, pred, &bad_q, &GraphFilter::Default)
+                    .unwrap(),
+                "out-of-bounds query {bad_wkt} must not use fast path"
+            );
+        }
         // Non-WGS84 geographic query geometry (NAD83 EPSG:4269 under geo-epsg) is rejected.
         #[cfg(feature = "geo-epsg")]
         {
@@ -2685,6 +2753,110 @@ mod fastpath_tests {
                 !scan_proven_error_free_wgs84(&ctx, &scan, pred, &nad83_q, &GraphFilter::Default)
                     .unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn out_of_range_wgs84_coordinates_not_certified_and_sort_first() {
+        // Exact regression fixture: POINT(0 75), 130 nearby valid WGS 84 points, and a
+        // distant MULTIPOINT containing out-of-range latitudes 91°, 92°, 93° whose
+        // geodesic distance evaluates to non-finite (unbound `?d`), which must sort first
+        // under `ORDER BY ?d LIMIT 1` in both argument directions.
+        let mut ttl = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        for i in 0..130 {
+            let lon = (i as f64) * 0.005;
+            let lat = 75.0 + ((i % 10) as f64) * 0.005;
+            ttl.push_str(&format!(
+                "ex:near{i} geo:asWKT \"POINT({lon:.4} {lat:.4})\"^^geo:wktLiteral .\n"
+            ));
+        }
+        ttl.push_str(
+            "ex:bad_lat geo:asWKT \"MULTIPOINT ((60 91), (60 92), (60 93), (60 0))\"^^geo:wktLiteral .\n",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            load_trig(&ds, &ttl);
+            ds.compact().unwrap();
+            ds.enable_geo(GeoConfig::default()).unwrap();
+        }
+        let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        ds.wait_geo().unwrap();
+        let snap = ds.snapshot();
+
+        let as_wkt = snap
+            .lookup_term(&Term::NamedNode(NamedNode::new_unchecked(
+                crate::geo::vocab::AS_WKT,
+            )))
+            .unwrap();
+        let slot = snap.geo.as_deref().unwrap().predicate_slot(as_wkt).unwrap();
+        assert!(
+            !base_of(&snap).slot_cert(slot).unwrap().is_clean_wgs84(),
+            "slot containing out-of-range WGS 84 latitude > 90 must not be certified"
+        );
+
+        for q in [
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 75)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 1",
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(0 75)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 1",
+        ] {
+            let sp = find_knn_spec(&snap, q).expect("SpatialKnn");
+            assert!(
+                sp.errors,
+                "out-of-range WGS 84 geometry must keep errors=true: {q}"
+            );
+            let rows = assert_knn_parity(&snap, q);
+            assert_eq!(rows.len(), 1, "{q}");
+            assert_eq!(
+                rows[0][0],
+                Some(Term::NamedNode(NamedNode::new_unchecked(
+                    "http://example.org/bad_lat"
+                ))),
+                "out-of-range latitude row with non-finite distance must sort first: {q}"
+            );
+            assert_eq!(rows[0][1], None, "distance must be unbound (error): {q}");
+        }
+
+        // Also verify an out-of-range WGS 84 geometry inserted via delta on a clean base
+        // is caught and sorts first without certifying the entry.
+        let store_delta = Store::in_memory(StoreOptions::default());
+        let mut clean_ttl = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        for i in 0..130 {
+            let lon = (i as f64) * 0.005;
+            let lat = 75.0 + ((i % 10) as f64) * 0.005;
+            clean_ttl.push_str(&format!(
+                "ex:near{i} geo:asWKT \"POINT({lon:.4} {lat:.4})\"^^geo:wktLiteral .\n"
+            ));
+        }
+        load_trig(&store_delta, &clean_ttl);
+        store_delta.enable_geo(GeoConfig::default()).unwrap();
+        store_delta
+            .update(
+                "PREFIX ex: <http://example.org/> PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+                 INSERT DATA { ex:delta_bad_lat geo:asWKT \"MULTIPOINT ((60 91), (60 92), (60 93), (60 0))\"^^geo:wktLiteral }",
+            )
+            .unwrap();
+        let snap_delta = store_delta.snapshot();
+        for q in [
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 75)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 1",
+            "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(\"POINT(0 75)\"^^geo:wktLiteral, ?w) AS ?d) } ORDER BY ?d ?g LIMIT 1",
+        ] {
+            let rows = assert_knn_parity(&snap_delta, q);
+            assert_eq!(rows.len(), 1, "{q}");
+            assert_eq!(
+                rows[0][0],
+                Some(Term::NamedNode(NamedNode::new_unchecked(
+                    "http://example.org/delta_bad_lat"
+                ))),
+                "delta out-of-range latitude row must sort first: {q}"
+            );
+            assert_eq!(rows[0][1], None);
         }
     }
 }
