@@ -947,6 +947,42 @@ pub fn format_number_checked(
 ) -> EvalResult<String> {
     let p = parse_pattern(picture, admit)?;
     let (dec, sep, minus) = symbols(locale);
+    let affixes_cap = (p.prefix.capacity() as u64)
+        .saturating_add(p.suffix.capacity() as u64)
+        .saturating_add(
+            p.neg
+                .as_ref()
+                .map_or(0, |(np, ns)| (np.capacity() + ns.capacity()) as u64),
+        );
+    // Handle NaN and infinity before finite-number buffer estimation so infinity admits
+    // only the parsed affixes plus the exact output string capacity.
+    if let FormatValue::Double(x) = v {
+        if x.is_nan() {
+            admit(affixes_cap.saturating_add(3))?;
+            return Ok("NaN".into());
+        }
+        let scaled = x * f64::from(p.multiplier);
+        if scaled.is_infinite() {
+            let (pre, suf, add_minus) = match (&p.neg, scaled < 0.0) {
+                (Some((np, ns)), true) => (np.as_str(), ns.as_str(), false),
+                (None, true) => (p.prefix.as_str(), p.suffix.as_str(), true),
+                _ => (p.prefix.as_str(), p.suffix.as_str(), false),
+            };
+            let out_len = (if add_minus { minus.len_utf8() } else { 0 })
+                .saturating_add(pre.len())
+                .saturating_add('\u{221e}'.len_utf8())
+                .saturating_add(suf.len());
+            admit(affixes_cap.saturating_add(out_len as u64))?;
+            let mut out = String::with_capacity(out_len);
+            if add_minus {
+                out.push(minus);
+            }
+            out.push_str(pre);
+            out.push('\u{221e}');
+            out.push_str(suf);
+            return Ok(out);
+        }
+    }
     // Admit working digit, grouping, padding, and output buffers before formatting.
     // Engineering notation (`exp.is_some()` with optional integer digits) shifts the
     // mantissa by multiples of `max_int`, producing up to `max_int + 1` integer digits.
@@ -959,13 +995,6 @@ pub fn format_number_checked(
     } else {
         int_est
     };
-    let affixes_cap = (p.prefix.capacity() as u64)
-        .saturating_add(p.suffix.capacity() as u64)
-        .saturating_add(
-            p.neg
-                .as_ref()
-                .map_or(0, |(np, ns)| (np.capacity() + ns.capacity()) as u64),
-        );
     let affixes = (p.prefix.len() as u64)
         .saturating_add(p.suffix.len() as u64)
         .saturating_add(
@@ -974,19 +1003,22 @@ pub fn format_number_checked(
                 .map_or(0, |(np, ns)| (np.len() + ns.len()) as u64),
         );
     let frac_est = p.max_frac.max(p.min_frac) as u64;
-    let exp_est = p.exp.map_or(0, |e| (e as u64).saturating_add(32));
+    let exp_est = p.exp.map_or(0, |e| {
+        (e as u64)
+            .saturating_add(minus.len_utf8() as u64)
+            .saturating_add(24)
+    });
     let body_len = grouped_int_est
         .saturating_add(frac_est)
         .saturating_add(exp_est)
         .saturating_add(8);
-    // Peak during body construction: `int` + `padded`/`grouped` + `frac` + `frac_out` + `e` + `body`.
+    // Peak during padding/grouping: `affixes_cap` + `raw_int`/`padded` + `grouped` + `frac` + `frac_out`.
     let peak_build = affixes_cap
         .saturating_add(int_est)
         .saturating_add(grouped_int_est)
         .saturating_add(frac_est.saturating_mul(2))
-        .saturating_add(exp_est.saturating_mul(2))
         .saturating_add(4096);
-    // Peak during final affix assembly: `affixes_cap` + `body` + `out`.
+    // Peak during body or final affix assembly: `affixes_cap` + `affixes` + 2×`body_len`.
     let peak_final = affixes_cap
         .saturating_add(affixes)
         .saturating_add(body_len.saturating_mul(2))
@@ -998,18 +1030,7 @@ pub fn format_number_checked(
             (n < 0, Digits::parse(&n.unsigned_abs().to_string()))
         }
         FormatValue::Double(x) => {
-            if x.is_nan() {
-                return Ok("NaN".into());
-            }
             let x = x * f64::from(p.multiplier);
-            if x.is_infinite() {
-                let (pre, suf) = match (&p.neg, x < 0.0) {
-                    (Some((np, ns)), true) => (np.clone(), ns.clone()),
-                    (None, true) => (format!("{minus}{}", p.prefix), p.suffix.clone()),
-                    _ => (p.prefix.clone(), p.suffix.clone()),
-                };
-                return Ok(format!("{pre}\u{221e}{suf}"));
-            }
             let neg = x.is_sign_negative();
             // the exact binary value, rounded half to even below
             (neg, Digits::parse(&format!("{:.1100}", x.abs())))
@@ -1018,14 +1039,17 @@ pub fn format_number_checked(
     let body = match p.exp {
         None => {
             let r = round_half_even(&digits, digits.point + p.max_frac as i64);
-            let (int, frac) = r.fixed(p.max_frac);
-            let int = int.trim_start_matches('0');
-            let pad = p.min_int.saturating_sub(int.len());
-            let mut padded = String::with_capacity(pad + int.len());
+            drop(digits);
+            let (raw_int, frac) = r.fixed(p.max_frac);
+            drop(r);
+            let trimmed_int = raw_int.trim_start_matches('0');
+            let pad = p.min_int.saturating_sub(trimmed_int.len());
+            let mut padded = String::with_capacity(pad + trimmed_int.len());
             for _ in 0..pad {
                 padded.push('0');
             }
-            padded.push_str(int);
+            padded.push_str(trimmed_int);
+            drop(raw_int);
             let trimmed_frac = frac.trim_end_matches('0');
             let mut frac_out = String::with_capacity(trimmed_frac.len().max(p.min_frac));
             frac_out.push_str(trimmed_frac);
@@ -1036,7 +1060,9 @@ pub fn format_number_checked(
             let int = if p.group == 0 {
                 padded
             } else {
-                group(&padded, sep, p.group)
+                let grouped = group(&padded, sep, p.group);
+                drop(padded);
+                grouped
             };
             if frac_out.is_empty() {
                 int
@@ -1045,6 +1071,8 @@ pub fn format_number_checked(
                 out.push_str(&int);
                 out.push(dec);
                 out.push_str(&frac_out);
+                drop(int);
+                drop(frac_out);
                 out
             }
         }
@@ -1069,23 +1097,29 @@ pub fn format_number_checked(
                 sig.max(1) as i64
             };
             let r = round_half_even(&digits, keep);
+            drop(digits);
             let shifted = Digits {
                 neg: false,
-                digits: r.digits.clone(),
+                digits: r.digits,
                 point: r.point - exp,
             };
             let int_digits = int_digits.max(1);
-            let (int, frac) = shifted.fixed(p.max_frac);
-            let trimmed = int.trim_start_matches('0');
-            let pad = int_digits.saturating_sub(int.len());
+            let (raw_int, frac) = shifted.fixed(p.max_frac);
+            drop(shifted);
+            let trimmed = raw_int.trim_start_matches('0');
+            let pad = int_digits.saturating_sub(raw_int.len());
             let int = if pad == 0 && trimmed.is_empty() {
+                drop(raw_int);
                 "0".to_string()
+            } else if pad == 0 && trimmed.len() == raw_int.len() {
+                raw_int
             } else {
                 let mut padded = String::with_capacity(pad + trimmed.len());
                 for _ in 0..pad {
                     padded.push('0');
                 }
                 padded.push_str(trimmed);
+                drop(raw_int);
                 padded
             };
             let trimmed_frac = frac.trim_end_matches('0');
@@ -1095,8 +1129,9 @@ pub fn format_number_checked(
                 frac_out.push('0');
             }
             drop(frac);
-            let e = format!("{:0w$}", exp.abs(), w = min_exp);
-            let e = if exp < 0 { format!("{minus}{e}") } else { e };
+            let exp_digits = exp.unsigned_abs().to_string();
+            let exp_pad = min_exp.saturating_sub(exp_digits.len());
+            let exp_len = (if exp < 0 { minus.len_utf8() } else { 0 }) + exp_pad + exp_digits.len();
             let cap = int.len()
                 + if frac_out.is_empty() {
                     0
@@ -1104,7 +1139,7 @@ pub fn format_number_checked(
                     dec.len_utf8() + frac_out.len()
                 }
                 + 1
-                + e.len();
+                + exp_len;
             let mut out = String::with_capacity(cap);
             out.push_str(&int);
             if !frac_out.is_empty() {
@@ -1112,7 +1147,15 @@ pub fn format_number_checked(
                 out.push_str(&frac_out);
             }
             out.push('E');
-            out.push_str(&e);
+            if exp < 0 {
+                out.push(minus);
+            }
+            for _ in 0..exp_pad {
+                out.push('0');
+            }
+            out.push_str(&exp_digits);
+            drop(int);
+            drop(frac_out);
             out
         }
     };
@@ -1292,5 +1335,110 @@ mod tests {
         assert_eq!(n("00.###E0", Double(0.00123)), "12.3E-4");
         assert_eq!(n("##0.#####E0", Double(12345.0)), "12.345E3");
         assert_eq!(n("'#'0", Integer(5)), "#5");
+    }
+
+    #[test]
+    fn format_number_live_peak_stays_within_admitted_ceilings() {
+        let cases: &[(&str, FormatValue, String, Option<&str>, u64)] = &[
+            (
+                "engineering-optional-width",
+                FormatValue::Double(0.1),
+                format!("{}0E0", "#".repeat(600_000)),
+                None,
+                1_433_600,
+            ),
+            (
+                "grouped-fixed-fr",
+                FormatValue::Double(1.1),
+                format!("{},0.0", "0".repeat(100_000)),
+                Some("fr"),
+                849_920,
+            ),
+            (
+                "exponent-padding-sv",
+                FormatValue::Double(0.1),
+                format!("0E{}", "0".repeat(50_000)),
+                Some("sv"),
+                112_640,
+            ),
+            (
+                "pos-infinity-large-prefix",
+                FormatValue::Double(f64::INFINITY),
+                format!("'{}'0", "a".repeat(120_000)),
+                None,
+                300_000,
+            ),
+            (
+                "neg-infinity-large-prefix",
+                FormatValue::Double(f64::NEG_INFINITY),
+                format!("'{}'0", "a".repeat(120_000)),
+                None,
+                300_000,
+            ),
+        ];
+
+        for (label, value, picture, locale, ceiling) in cases {
+            let v = match value {
+                FormatValue::Integer(n) => FormatValue::Integer(*n),
+                FormatValue::Double(x) => FormatValue::Double(*x),
+            };
+            let mut max_admitted = 0u64;
+            let (res, stats) = crate::test_alloc::record_alloc_stats(|| {
+                format_number_checked(v, picture, *locale, &mut |bytes| {
+                    if bytes > *ceiling {
+                        return Err(TypeError);
+                    }
+                    max_admitted = max_admitted.max(bytes);
+                    Ok(())
+                })
+            });
+            let out = res.unwrap_or_else(|_| {
+                panic!("{label}: expected format_number_checked to fit within ceiling {ceiling}")
+            });
+            assert!(
+                max_admitted <= *ceiling,
+                "{label}: admitted {max_admitted} exceeded ceiling {ceiling}"
+            );
+            assert!(
+                (stats.peak_live as u64) <= max_admitted,
+                "{label}: live peak {} exceeded admitted {max_admitted} (ceiling {ceiling})",
+                stats.peak_live
+            );
+            assert!(
+                (stats.peak_live as u64) <= *ceiling,
+                "{label}: live peak {} exceeded ceiling {ceiling}",
+                stats.peak_live
+            );
+            if *label == "pos-infinity-large-prefix" {
+                assert_eq!(out.len(), 120_000 + '\u{221e}'.len_utf8());
+                assert!(out.ends_with('\u{221e}'));
+            } else if *label == "neg-infinity-large-prefix" {
+                assert_eq!(out.len(), 1 + 120_000 + '\u{221e}'.len_utf8());
+                assert!(out.starts_with('-') && out.ends_with('\u{221e}'));
+            }
+        }
+
+        // Under a 200,000 B ceiling, +inf with a 120,000 B prefix must refuse before allocating
+        // the second 120 KB copy.
+        let inf_picture = format!("'{}'0", "a".repeat(120_000));
+        let (res, stats) = crate::test_alloc::record_alloc_stats(|| {
+            format_number_checked(
+                FormatValue::Double(f64::INFINITY),
+                &inf_picture,
+                None,
+                &mut |bytes| {
+                    if bytes > 200_000 {
+                        return Err(TypeError);
+                    }
+                    Ok(())
+                },
+            )
+        });
+        assert!(res.is_err());
+        assert!(
+            stats.peak_live <= 200_000,
+            "refused +inf exceeded 200,000 B ceiling: live peak {}",
+            stats.peak_live
+        );
     }
 }

@@ -3839,8 +3839,8 @@ fn extension_charged<'c>(
                 };
                 let out = super::fnformat::sprintf_checked(&format, &values, &mut admit)?;
                 drop(values);
-                drop(arg_scratch);
                 drop(arg_guards);
+                drop(arg_scratch);
                 drop(format);
                 drop(format_arg);
                 finish_charged_string(ctx, None, out, out_scratch)
