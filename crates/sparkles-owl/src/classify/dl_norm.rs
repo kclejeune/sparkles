@@ -4542,6 +4542,13 @@ fn normalize_within(
 
         // Fresh disjoint complement classes `NotA` (with `Disjoint(A, NotA)`) allocated lazily
         // for signed cubes when a role with a compact minimum also sees upper bounds or negations.
+        // Keep `budget`'s accumulated output bytes in sync after every `all.push_disjoint` so
+        // subsequent complement and signed-cube checks include all retained disjointness buffers
+        // and charge old + prospective outer capacity together on growth.
+        let base_non_out_accum = irreflexive
+            .capacity()
+            .saturating_mul(size_of::<Role>())
+            .saturating_add(atoms.bytes());
         let mut not_class_for_atom: FxHashMap<u32, Ex> = FxHashMap::default();
         let mut get_or_make_not_class = |it: &mut Interner,
                                          all: &mut Out,
@@ -4560,7 +4567,7 @@ fn normalize_within(
             if budget.is_bounded() {
                 let fc_g = it.fresh_class_growth().unwrap_or(usize::MAX);
                 let dj_g = vec_grow_for(&all.disjoint, 1).unwrap_or(usize::MAX);
-                let pair_g = 2usize.saturating_mul(size_of::<Ex>());
+                let pair_g = 24usize.saturating_add(2usize.saturating_mul(size_of::<Ex>()));
                 budget.check(
                     it,
                     staging_bytes
@@ -4573,6 +4580,9 @@ fn normalize_within(
             }
             let nx = it.fresh_class();
             all.push_disjoint(vec![atom_ex, nx]);
+            if budget.is_bounded() {
+                budget.set_accum(all.bytes_fast().saturating_add(base_non_out_accum));
+            }
             not_class_for_atom.insert(aid, nx);
             Ok(nx)
         };
@@ -9560,7 +9570,42 @@ mod tests {
     fn r4_p1_signed_cube_normalization_respects_tight_memory_budget() {
         let r = self::role("r");
         let r_prop = ObjectProperty::new("http://ex.org/r");
-        let axs_owned = [
+        let allowed = Allowed {
+            counting: true,
+            order: false,
+            algebraic: true,
+            ..Allowed::default()
+        };
+
+        // Non-Horn witness axiom so both positive-only baseline and signed ontologies take Tier D.
+        let non_horn = AxiomKind::SubClassOf(
+            c("S"),
+            ClassExpression::ObjectUnionOf([c("A"), c("B")].into_iter().collect()),
+        );
+
+        // Case A: `<= 4`-atom signed-cube branch (4 atoms `A, B, C, D` => 4 lazy complements).
+        let small_names = ["S", "A", "B", "C", "D"];
+        let small_pos_only = [
+            non_horn.clone(),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("A")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("B")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("C")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("D")))),
+            ),
+        ];
+        let small_signed = [
+            non_horn.clone(),
             AxiomKind::SubClassOf(
                 c("S"),
                 ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("A")))),
@@ -9578,47 +9623,259 @@ mod tests {
                 ClassExpression::ObjectMaxCardinality(100, r.clone(), Some(Box::new(c("D")))),
             ),
         ];
-        let ax_refs: Vec<&AxiomKind> = axs_owned.iter().collect();
-        let allowed = Allowed {
-            counting: true,
-            order: false,
-            ..Allowed::default()
-        };
 
-        let mut saw_memory_halt = false;
-        let mut saw_ok = false;
-        for cap in [2_048usize, 4_096, 8_192, 16_384, 32_768, 65_536, 262_144] {
-            let mut it = Interner::new();
-            let mut ax = Axioms::default();
-            for name in ["S", "A", "B", "C", "D"] {
-                it.class(&Class::new(format!("http://ex.org/{name}")));
+        // Case B: `5..=8`-atom signed-cube branch (6 atoms `A..F`, 3 under `Max` => `nk = 3`
+        // lazy complements retained in `all.disjoint`).
+        let mid_names = ["S", "A", "B", "C", "D", "E", "F"];
+        let mid_pos_only = [
+            non_horn.clone(),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("A")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("B")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("C")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("D")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("E")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("F")))),
+            ),
+        ];
+        let mid_signed = [
+            non_horn,
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("A")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("B")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMinCardinality(100, r.clone(), Some(Box::new(c("C")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMaxCardinality(100, r.clone(), Some(Box::new(c("D")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMaxCardinality(100, r.clone(), Some(Box::new(c("E")))),
+            ),
+            AxiomKind::SubClassOf(
+                c("S"),
+                ClassExpression::ObjectMaxCardinality(100, r.clone(), Some(Box::new(c("F")))),
+            ),
+        ];
+
+        for (label, names, pos_only, signed_axs, min_complements) in [
+            (
+                "<=4 atoms",
+                &small_names[..],
+                &small_pos_only[..],
+                &small_signed[..],
+                4usize,
+            ),
+            (
+                "5..=8 atoms",
+                &mid_names[..],
+                &mid_pos_only[..],
+                &mid_signed[..],
+                3usize,
+            ),
+        ] {
+            let mk_state = || {
+                let mut it = Interner::new();
+                let ax = Axioms::default();
+                for name in names {
+                    it.class(&Class::new(format!("http://ex.org/{name}")));
+                }
+                it.role(RoleName::Object(r_prop.clone()));
+                it.role(RoleName::Inverse(r_prop.clone()));
+                (it, ax)
+            };
+
+            // Measure baseline fresh class count for positive-only normalization (no lazy `NotA`).
+            let (mut it_pos, mut ax_pos) = mk_state();
+            let pos_refs: Vec<&AxiomKind> = pos_only.iter().collect();
+            let pos_norm = normalize_within(
+                &pos_refs,
+                &mut it_pos,
+                &mut ax_pos,
+                None,
+                &|| false,
+                allowed,
+                ORDER_RELATIONS,
+                true,
+                true,
+            )
+            .expect("positive-only normalization must succeed")
+            .expect("positive-only normalization must return Norm");
+            // Subtract post-subset `hyp` fresh classes to get the exact fresh-class count
+            // right before the signed-cube complement pass begins.
+            let pos_fresh = it_pos
+                .nodes
+                .iter()
+                .filter(|n| matches!(n, Node::Fresh(_)))
+                .count();
+            let pre_complement_classes = pos_fresh.saturating_sub(pos_norm.1.hyp.len());
+
+            // Confirm unbounded signed run creates all `min_complements` lazy complement classes
+            // and retains them in `ax.disjoint`.
+            let signed_refs: Vec<&AxiomKind> = signed_axs.iter().collect();
+            let (mut it_full, mut ax_full) = mk_state();
+            let full_norm = normalize_within(
+                &signed_refs,
+                &mut it_full,
+                &mut ax_full,
+                None,
+                &|| false,
+                allowed,
+                ORDER_RELATIONS,
+                true,
+                true,
+            )
+            .expect("unbounded signed normalization must succeed")
+            .expect("signed normalization must return Norm");
+            let full_non_hyp_fresh = it_full
+                .nodes
+                .iter()
+                .filter(|n| matches!(n, Node::Fresh(_)))
+                .count()
+                .saturating_sub(full_norm.1.hyp.len());
+            assert!(
+                full_non_hyp_fresh >= pre_complement_classes + min_complements,
+                "{label}: expected >= {min_complements} lazy complement classes (pre={pre_complement_classes}, full_non_hyp={full_non_hyp_fresh})"
+            );
+            assert!(
+                ax_full.disjoint.len() >= min_complements,
+                "{label}: expected >= {min_complements} disjointness pairs, got {}",
+                ax_full.disjoint.len()
+            );
+            assert!(
+                full_norm
+                    .1
+                    .card
+                    .subset_exists
+                    .iter()
+                    .any(|(_, _, neg, _)| !neg.is_empty()),
+                "{label}: expected signed overlap cubes with non-empty neg"
+            );
+
+            // Walk the exact cap-boundary staircase (`cap = next_used`) and verify that:
+            // (1) we hit `Halt::Memory` STRICTLY AFTER the first complement class has been
+            //     allocated and retained in `all.disjoint` (more `Node::Fresh` entries than
+            //     `pre_complement_classes`, before `hyp` runs),
+            // (2) subsequent caps strictly increase past the retained disjointness delta, and
+            // (3) advancing past the final watermark succeeds with `Ok(Some(_))`.
+            let mut cap = 1usize;
+            let mut post_first_comp_halts: Vec<(usize, usize, usize)> = Vec::new();
+            let mut reached_ok = false;
+            for _step in 0..512 {
+                let (mut it, mut ax) = mk_state();
+                match normalize_within(
+                    &signed_refs,
+                    &mut it,
+                    &mut ax,
+                    Some(cap),
+                    &|| false,
+                    allowed,
+                    ORDER_RELATIONS,
+                    true,
+                    true,
+                ) {
+                    Ok(Some(_)) => {
+                        reached_ok = true;
+                        break;
+                    }
+                    Ok(None) => panic!("{label}: unexpected Ok(None) at cap={cap}"),
+                    Err(Halt::Memory(used)) => {
+                        assert!(
+                            used > cap,
+                            "{label}: Halt::Memory({used}) must exceed cap={cap}"
+                        );
+                        let cls_count = it
+                            .nodes
+                            .iter()
+                            .filter(|n| matches!(n, Node::Fresh(_)))
+                            .count();
+                        if cls_count > pre_complement_classes
+                            && cls_count <= pre_complement_classes + min_complements
+                        {
+                            post_first_comp_halts.push((cap, used, cls_count));
+                        }
+                        cap = used;
+                    }
+                    Err(other) => panic!("{label}: unexpected halt at cap={cap}: {other:?}"),
+                }
             }
-            it.role(RoleName::Object(r_prop.clone()));
-            it.role(RoleName::Inverse(r_prop.clone()));
-            let res = normalize_within(
-                &ax_refs,
-                &mut it,
-                &mut ax,
-                Some(cap),
+            assert!(
+                reached_ok,
+                "{label}: staircase walk must reach Ok(Some(_)) (stopped at cap={cap})"
+            );
+            assert!(
+                post_first_comp_halts.len() >= 2,
+                "{label}: expected >= 2 distinct cap-boundary halts after 1st complement is retained (pre={pre_complement_classes}, full_non_hyp={full_non_hyp_fresh}), got {post_first_comp_halts:?}"
+            );
+            // At the first post-complement halt, verify that stepping cap down by 1 byte
+            // from `used` still refuses with `Halt::Memory(used)` while `used` itself advances
+            // strictly further (proving exact boundary sensitivity to retained `all.disjoint`).
+            let (_, boundary_used, boundary_cls) = post_first_comp_halts[0];
+            let (mut it_below, mut ax_below) = mk_state();
+            let below = normalize_within(
+                &signed_refs,
+                &mut it_below,
+                &mut ax_below,
+                Some(boundary_used - 1),
                 &|| false,
                 allowed,
                 ORDER_RELATIONS,
                 true,
                 true,
             );
-            match res {
-                Ok(_) => {
-                    saw_ok = true;
+            assert!(
+                matches!(below, Err(Halt::Memory(u)) if u == boundary_used),
+                "{label}: cap={} (1 B below boundary {boundary_used}) must halt at exact {boundary_used}, got {:?}",
+                boundary_used - 1,
+                below.err()
+            );
+            let (mut it_at, mut ax_at) = mk_state();
+            let at = normalize_within(
+                &signed_refs,
+                &mut it_at,
+                &mut ax_at,
+                Some(boundary_used),
+                &|| false,
+                allowed,
+                ORDER_RELATIONS,
+                true,
+                true,
+            );
+            match at {
+                Ok(Some(_)) => {}
+                Err(Halt::Memory(next_u)) => {
+                    assert!(
+                        next_u > boundary_used,
+                        "{label}: cap={boundary_used} must advance past boundary (got {next_u}, cls={boundary_cls})"
+                    );
                 }
-                Err(Halt::Memory(_)) => {
-                    saw_memory_halt = true;
-                }
-                Err(other) => panic!("unexpected halt at cap={cap}: {other:?}"),
+                Ok(None) => panic!("{label}: unexpected Ok(None) at cap={boundary_used}"),
+                Err(other) => panic!("{label}: unexpected halt at cap={boundary_used}: {other:?}"),
             }
         }
-        assert!(
-            saw_memory_halt && saw_ok,
-            "expected both tight-cap Halt::Memory and full Ok across signed-cube normalization sweep"
-        );
     }
 }
