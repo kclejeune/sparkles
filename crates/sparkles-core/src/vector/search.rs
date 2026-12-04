@@ -137,6 +137,22 @@ impl BoundedTopK {
         }
     }
 
+    /// Pre-allocate exact capacity `k` once up front so parallel workers never reallocate
+    /// or transiently hold old + new buffers concurrently during `push`.
+    fn with_capacity(metric: Metric, k: usize) -> Self {
+        if metric.higher_is_better() {
+            BoundedTopK::Higher {
+                k,
+                heap: BinaryHeap::with_capacity(k),
+            }
+        } else {
+            BoundedTopK::Lower {
+                k,
+                heap: BinaryHeap::with_capacity(k),
+            }
+        }
+    }
+
     fn bytes(&self) -> u64 {
         let cap = match self {
             BoundedTopK::Higher { heap, .. } => heap.capacity(),
@@ -1519,7 +1535,9 @@ impl Ctx<'_> {
                 check()?;
                 let slice = &subjects[w.start..w.end];
                 let window = &seg.ids[w.seg_lo..w.seg_hi];
-                let mut top = BoundedTopK::new(q.metric, w.cap);
+                // Pre-reserve exact admitted capacity `w.cap` so concurrent workers never
+                // overlap old + new buffers via reallocation.
+                let mut top = BoundedTopK::with_capacity(q.metric, w.cap);
                 let mut pos = 0usize;
                 let mut prev_s = (w.start > 0).then(|| subjects[w.start - 1]);
                 let mut scored = 0u64;
@@ -3576,30 +3594,54 @@ mod tests {
             .unwrap();
         assert!(store2.wait_vector_catch_up(std::time::Duration::from_secs(30)));
 
-        // Querying `retained_snap` enters the graph-only mask builder and scans 5,000 live
-        // nodes whose delta ranges are empty in `retained_snap`. Poll #1 fires inside that
-        // live-mask loop (well before traversal), so cancelling on poll #1 stops planning.
+        // Calling `plan_ann` directly on `retained_snap` enters the graph-only mask
+        // builder and scans 200 frozen nodes (< 4,096) followed by 5,000 live nodes whose
+        // delta ranges are empty in `retained_snap`. If empty live ranges stopped
+        // advancing the counter, `plan_ann` would return `Ok` with 0 polls instead of
+        // cancelling inside the live-mask loop.
+        let built2 = retained_snap
+            .generation
+            .vectors
+            .built("emb")
+            .expect("built index");
+        let live2 = built2.live.read();
+        assert_eq!(live2.nodes(), 5_000);
+        let q_retained = Search {
+            pred: pred2,
+            query: &[1.0, 0.0, 0.0, 0.0],
+            k: 5,
+            metric: Metric::Cosine,
+            graph: &only_keep2,
+            dedup: false,
+            distinct_subject: false,
+            subjects: None,
+            mode: SearchMode::default(),
+        };
+        let empty_deleted = FxHashSet::default();
+        let ctx_retained = Ctx {
+            snap: &retained_snap,
+            q: &q_retained,
+            qnorm: norm(q_retained.query),
+            deleted: &empty_deleted,
+        };
         let empty_live_polls = AtomicUsize::new(0);
-        let err = search(
-            &retained_snap,
-            &Search {
-                pred: pred2,
-                query: &[1.0, 0.0, 0.0, 0.0],
-                k: 5,
-                metric: Metric::Cosine,
-                graph: &only_keep2,
-                dedup: false,
-                distinct_subject: false,
-                subjects: None,
-                mode: SearchMode::default(),
-            },
+        let err = plan_ann(
+            &ctx_retained,
+            &built2,
+            &built2.segment,
+            &live2,
+            built2.config.hnsw.unwrap(),
+            0,
+            0,
             &|| {
                 empty_live_polls.fetch_add(1, Ordering::Relaxed);
                 Err(Error::Cancelled)
             },
+            &mut |_| Ok(()),
         );
         assert!(matches!(err, Err(Error::Cancelled)));
         assert_eq!(empty_live_polls.load(Ordering::Relaxed), 1);
+        drop(live2);
 
         // 3) Graph-directory enumeration with > 4,096 distinct graphs polls cancellation
         // before mask admission or traversal begins.
@@ -3751,71 +3793,119 @@ mod tests {
         let (expected, expected_info) = search(&snap, &q_2048, &|| Ok(())).unwrap();
         assert_eq!((expected.len(), expected_info.scored), (2_048, 4_096));
 
-        // 2) Tight 150,000-byte limit: exceeds serial peak (98,304 B) and would have
-        // admitted naive parallel parts (~131 KB) while failing merge (~229 KB). With
-        // merge headroom included in the parallel decision, it falls back cleanly to
-        // serial dynamic growth and returns bit-identical top-2,048 results.
-        let (tight_hits, tight_info) = search_with_admit(&snap, &q_2048, &|| Ok(()), &mut |b| {
-            if b > 150_000 {
-                Err(Error::BudgetExceeded(crate::Budget {
-                    kind: crate::BudgetKind::Memory,
-                    limit: 150_000,
-                    requested: b,
-                }))
-            } else {
-                Ok(())
-            }
-        })
-        .unwrap();
-        assert_eq!((tight_hits.len(), tight_info.scored), (2_048, 4_096));
-        for (a, b) in tight_hits.iter().zip(&expected) {
+        // Verify pre-reserved worker heap never reallocates while filling past `cap`.
+        let mut worker_heap = BoundedTopK::with_capacity(Metric::Cosine, 2_048);
+        assert_eq!(
+            worker_heap.bytes(),
+            BoundedTopK::bytes_for(2_048).unwrap(),
+            "with_capacity must reserve exact admitted capacity up front"
+        );
+        for i in 0..4_096u64 {
+            worker_heap.push(Hit {
+                s: i,
+                o: i,
+                g: 0,
+                score: (i as f32) * 1e-4,
+            });
             assert_eq!(
-                (a.s, a.o, a.g, a.score.to_bits()),
-                (b.s, b.o, b.g, b.score.to_bits())
+                worker_heap.bytes(),
+                BoundedTopK::bytes_for(2_048).unwrap(),
+                "worker heap must never grow or reallocate beyond admitted capacity"
             );
         }
 
-        // 3) Dynamic budget tightening: allow the initial parallel admission, then lower
-        // the limit to 150,000 bytes during merge. The merge must release parallel parts
-        // and fall back to serial mode with exact results and no double-counted `scored`.
-        let mut saw_parallel_admit = false;
-        let (dyn_hits, dyn_info) = search_with_admit(&snap, &q_2048, &|| Ok(()), &mut |b| {
-            if !saw_parallel_admit && b > 150_000 {
-                saw_parallel_admit = true;
-                return Ok(());
-            }
-            if b > 150_000 {
-                Err(Error::BudgetExceeded(crate::Budget {
-                    kind: crate::BudgetKind::Memory,
-                    limit: 150_000,
-                    requested: b,
-                }))
-            } else {
-                Ok(())
-            }
-        })
-        .unwrap();
-        assert_eq!((dyn_hits.len(), dyn_info.scored), (2_048, 4_096));
-        for (a, b) in dyn_hits.iter().zip(&expected) {
-            assert_eq!(
-                (a.s, a.o, a.g, a.score.to_bits()),
-                (b.s, b.o, b.g, b.score.to_bits())
+        // Run parallel / merge-fallback assertions inside a dedicated 2-thread Rayon pool
+        // so the test does not depend on `RAYON_NUM_THREADS` and deterministically enters
+        // the parallel path.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            // 2) Tight 150,000-byte limit: exceeds serial peak (98,304 B) and would have
+            // admitted naive parallel parts (~131 KB) while failing merge (~229 KB). With
+            // merge headroom included in the parallel decision, it falls back cleanly to
+            // serial dynamic growth and returns bit-identical top-2,048 results.
+            let mut refused_parallel = false;
+            let (tight_hits, tight_info) =
+                search_with_admit(&snap, &q_2048, &|| Ok(()), &mut |b| {
+                    if b > 150_000 {
+                        refused_parallel = true;
+                        Err(Error::BudgetExceeded(crate::Budget {
+                            kind: crate::BudgetKind::Memory,
+                            limit: 150_000,
+                            requested: b,
+                        }))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap();
+            assert!(
+                refused_parallel,
+                "150,000-byte limit must reject parallel+merge headroom reservation"
             );
-        }
-
-        // 4) Budget below serial peak (50,000 < 98,304 B) still fails cleanly.
-        let err = search_with_admit(&snap, &q_2048, &|| Ok(()), &mut |b| {
-            if b > 50_000 {
-                Err(Error::BudgetExceeded(crate::Budget {
-                    kind: crate::BudgetKind::Memory,
-                    limit: 50_000,
-                    requested: b,
-                }))
-            } else {
-                Ok(())
+            assert_eq!((tight_hits.len(), tight_info.scored), (2_048, 4_096));
+            for (a, b) in tight_hits.iter().zip(&expected) {
+                assert_eq!(
+                    (a.s, a.o, a.g, a.score.to_bits()),
+                    (b.s, b.o, b.g, b.score.to_bits())
+                );
             }
+
+            // 3) Dynamic budget tightening: allow the initial parallel admission, then
+            // lower the limit to 150,000 bytes during merge. The merge must release
+            // parallel parts and fall back to serial mode with exact results and no
+            // double-counted `scored`.
+            let mut saw_parallel_admit = false;
+            let mut refused_merge_admit = false;
+            let (dyn_hits, dyn_info) = search_with_admit(&snap, &q_2048, &|| Ok(()), &mut |b| {
+                if !saw_parallel_admit && b > 150_000 {
+                    saw_parallel_admit = true;
+                    return Ok(());
+                }
+                if b > 150_000 {
+                    refused_merge_admit = true;
+                    Err(Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Memory,
+                        limit: 150_000,
+                        requested: b,
+                    }))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+            assert!(
+                saw_parallel_admit,
+                "callback must accept initial parallel reservation"
+            );
+            assert!(
+                refused_merge_admit,
+                "callback must refuse merge reservation to exercise merge fallback"
+            );
+            assert_eq!((dyn_hits.len(), dyn_info.scored), (2_048, 4_096));
+            for (a, b) in dyn_hits.iter().zip(&expected) {
+                assert_eq!(
+                    (a.s, a.o, a.g, a.score.to_bits()),
+                    (b.s, b.o, b.g, b.score.to_bits())
+                );
+            }
+
+            // 4) Budget below serial peak (50,000 < 98,304 B) still fails cleanly.
+            let err = search_with_admit(&snap, &q_2048, &|| Ok(()), &mut |b| {
+                if b > 50_000 {
+                    Err(Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Memory,
+                        limit: 50_000,
+                        requested: b,
+                    }))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(err, Err(Error::BudgetExceeded(_))));
         });
-        assert!(matches!(err, Err(Error::BudgetExceeded(_))));
     }
 
     #[test]

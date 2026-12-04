@@ -941,18 +941,20 @@ Phases 1b and 2 landed on 2026-10-02.
   once per generation), and cut to k. A row's score is the same on every path. The exact
   path runs instead when `exact:true` is set, the snapshot is a past state, the metric
   differs from the index's, the graph is still being built, at most `exactThreshold`
-  rows are in scope, or the active graph holds less than 5 % of the rows. A graph search
-  that finds fewer than k rows while more exist widens `ef` four times over, up to 4096,
-  and then falls back. Plan counters report `method`, `exactBecause`, `ef`, `rows`,
-  `scored` and the overlay counts.
+  rows are in scope, or the active graph holds less than 1 % of graph nodes. A graph
+  search that finds fewer than k rows while more exist widens `ef` four times over, up
+  to 4096, and then falls back. Plan counters report `method`, `exactBecause`, `ef`,
+  `rows`, `scored` and the overlay counts.
 * **Bound queries.** A variable query, or `candidates:join`, makes the search a node over
   the rest of its group, attached after the group's joins, paths and triple-term
   unpacking. It runs once per distinct query value (literal or entity, at most 1000,
   else `507`), and `candidates:join` scores only the rows of the bound subjects, found in
   the PSO-ordered segment, ranking them exactly by default. An explicit `ef` option
   permits approximate filtered HNSW candidate selection over the bound subjects when an
-  eligible graph is ready and selectivity is above the exact cutoff, while `exact:true`
-  still takes precedence over `ef`. `distinct:subject` keeps the best row per subject.
+  eligible graph is ready, the accepted bound subjects cover at least 1 % of graph nodes,
+  and the accepted node count is greater than both `exactThreshold` and `k`, while
+  `exact:true` still takes precedence over `ef`. `distinct:subject` keeps the best row per
+  subject.
 * **Recall endpoint.** `POST /$/vector/{ds}/{name}/recall` answers synchronously with
   `{ k, samples, ef, recall, hnswMs, exactMs }`, using stored vectors as queries.
 
