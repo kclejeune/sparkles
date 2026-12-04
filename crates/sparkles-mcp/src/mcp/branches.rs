@@ -18,7 +18,9 @@
 
 use super::errors::ToolError;
 use super::render::Prefixes;
-use super::schemas::{ToolDef, ds, prefixes, strings, to};
+use super::schemas::{
+    SchemaExt, ToolDef, any_arr, any_val, arr, at_sel, input_obj, int, int_range, obj, obj_req, s,
+};
 use super::tools::{Tools, dataset_prefixes, parse, selector};
 use super::{Call, McpConfig, McpServer, Outcome};
 use crate::auth::{Endpoint, Level, Principal, on_branch};
@@ -1175,121 +1177,100 @@ fn writes_some_graph(p: &Principal, q: &str) -> bool {
 
 /// The definitions of the branch tools.
 pub fn tool_defs(cfg: &McpConfig) -> Vec<ToolDef> {
-    let branch_item = json!({"type":"object","required":["name","created","lastChange","ahead","behind","protected","scratch"],"properties":{
-        "name":{"type":"string"},"head":{"type":["integer","null"]},
-        "created":{"type":"string"},"lastChange":{"type":"string"},
-        "upstream":{"type":["string","null"]},
-        "from":{"type":"object","properties":{"branch":{"type":["string","null"]},"commit":{"type":"integer"}}},
-        "ahead":{"type":"integer"},"behind":{"type":"integer"},
-        "protected":{"type":"boolean"},"scratch":{"type":"boolean"},
-        "creator":{"type":"string"},"sharedWith":strings(),"keep":{"type":"boolean"},"expires":{"type":"string"},
-        "expiresSoon":{"type":"boolean"},"note":{"type":"string"}}});
+    let branch_item = obj_req("name created lastChange ahead behind protected scratch")
+        .strs("name created lastChange creator expires note")
+        .nullables("integer", "head")
+        .nullables("string", "upstream")
+        .p("from", obj().nullables("string", "branch").ints("commit"))
+        .ints("ahead behind")
+        .bools("protected scratch keep expiresSoon")
+        .str_arrs("sharedWith");
     vec![
-        ToolDef {
-            name: "list_branches",
-            title: "List branches",
-            description: "List the branches of a dataset that you may see, main first: each with its head commit, its creation time and last change, how far it is ahead of and behind its upstream, whether it is protected, and whether it is a scratch branch made by create_branch, with its creator, whether it is kept and, when the server expires idle scratch branches, when it will expire and whether that falls within the dataset's warning window (`expiresSoon`). Pass a branch name as `branch` to the other tools to read or write it.",
-            input: json!({"type":"object","additionalProperties":false,"properties":{
-                "dataset": ds()}}),
-            output: Some(
-                json!({"type":"object","required":["dataset","branches"],"properties":{
-                "dataset":{"type":"string"},
-                "branches":{"type":"array","items":branch_item}}}),
-            ),
-            read_only: true,
-            open_world: false,
-            destructive: false,
-        },
-        ToolDef {
-            name: "create_branch",
-            title: "Create a scratch branch",
-            description: "Create a scratch branch of a dataset for writes you are unsure of, so main stays unchanged: write there with assert_facts or sparql_update and `branch`, read it back with `branch`, then merge it with merge_branch or discard it with delete_branch. A branch costs a few kilobytes until it is compacted. The branch starts at the head of `from` (main by default) or at the commit `at` names. With `keep: true` it never expires. A dataset may limit how many scratch branches each caller has.",
-            input: json!({"type":"object","additionalProperties":false,"required":["name"],"properties":{
-                "dataset": ds(),
-                "name": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$","description":"The new branch's name"},
-                "from": {"type":"string","description":"The branch to start from (default main)"},
-                "at": super::schemas::at_sel(),
-                "note": {"type":"string","maxLength":1024,"description":"A note shown in branch listings"},
-                "keep": {"type":"boolean","default":false,"description":"Keep the branch until it is merged or deleted, even when the server expires idle scratch branches"}}}),
-            output: Some(
-                json!({"type":"object","required":["dataset","name","created","scratch","creator"],"properties":{
-                "dataset":{"type":"string"},"name":{"type":"string"},"head":{"type":["integer","null"]},
-                "created":{"type":"string"},"scratch":{"type":"boolean"},"creator":{"type":"string"},"keep":{"type":"boolean"},
-                "from":{"type":"object"},"expires":{"type":"string"}}}),
-            ),
-            read_only: false,
-            open_world: false,
-            destructive: false,
-        },
-        ToolDef {
-            name: "handoff_branch",
-            title: "Hand off a scratch branch",
-            description: "Share a scratch branch with one or more reviewer principals (such as `user:reviewer-claire`) so they see it in `sparkles://{ds}/branches` and may review, merge, or delete it within their own grants. Only the branch's creator or a branch admin may hand it off, and handoff never widens any principal's grants.",
-            input: json!({"type":"object","additionalProperties":false,"required":["name","to"],"properties":{
-                "dataset": ds(),
-                "name": {"type":"string","description":"The scratch branch to hand off"},
-                "to": {"type":"array","maxItems":MAX_HANDOFF_RECIPIENTS,"items":{"type":"string","minLength":1,"maxLength":200,"pattern":sparkles::branch::PRINCIPAL_ID_PATTERN},"description":"Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to share the scratch branch with (replaces the current handoff list). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 length limit (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`."},
-                "note": {"type":"string","maxLength":1024,"description":"Optional handoff note recorded on the branch"},
-                "keep": {"type":"boolean","description":"Optional keep flag to protect the branch from scratch expiry while awaiting review"}}}),
-            output: Some(
-                json!({"type":"object","required":["dataset","name","creator","sharedWith","keep"],"properties":{
-                "dataset":{"type":"string"},"name":{"type":"string"},"head":{"type":["integer","null"]},
-                "creator":{"type":"string"},"sharedWith":strings(),"keep":{"type":"boolean"},
-                "note":{"type":"string"}}}),
-            ),
-            read_only: false,
-            open_world: false,
-            destructive: false,
-        },
-        ToolDef {
-            name: "merge_branch",
-            title: "Merge a branch",
-            description: "Merge a branch into another (main by default). By default this is a preview (dryRun true): it lists the changes, whether they conflict, the outcome of the target's validation guard and the storage check, and returns `expect`, the heads it saw. To merge, call again with dryRun false and that `expect`: if either branch moved in between, the merge fails with head-moved and nothing changes. Conflicting merges are refused: a person resolves conflicts on the merge page of the UI or with `sparkles merge`. With grants limited to some graphs you may merge only scratch branches you created, and only into graphs you may write.",
-            input: json!({"type":"object","additionalProperties":false,"required":["source"],"properties":{
-                "dataset": ds(),
-                "source": {"type":"string","description":"The branch to merge"},
-                "target": {"type":"string","description":"The branch to merge into (default main)"},
-                "dryRun": {"type":"boolean","default":true,"description":"Preview the merge without writing (the default)"},
-                "expect": {"type":"object","additionalProperties":false,"properties":{
-                    "source":{"type":"integer","minimum":0},"target":{"type":"integer","minimum":0}},
-                    "description":"The heads a preview returned; required with dryRun false"},
-                "message": {"type":"string","maxLength":1024,"description":"The merge commit's message"},
-                "squash": {"type":"boolean","default":false,"description":"Make one commit without a second parent"},
-                "changes": {"type":"integer","minimum":0,"maximum":MAX_CHANGES,"description":"With dryRun, list up to this many changed quads"},
-                "timeoutSeconds": to(cfg)}}),
-            output: Some(
-                json!({"type":"object","required":["dataset","committed"],"properties":{
-                "dataset":{"type":"string"},"committed":{"type":"boolean"},
-                "dryRun":{"type":"boolean"},"wouldCommit":{"type":"boolean"},"mergeable":{"type":"boolean"},
-                "upToDate":{"type":"boolean"},"conflicts":{},
-                "expect":{"type":"object","properties":{"source":{"type":"integer"},"target":{"type":"integer"}}},
-                "merge":{"type":"object"},"validation":{"type":"object"},
-                "graphs":{"type":"array"},"changes":{"type":"object"},
-                "storage":{"enum":["fits","refused"]},"error":{"type":"string"},
-                "merged":{"type":"boolean"},"fastForward":{"type":"boolean"},
-                "source":{"type":"object"},"target":{"type":"object"},"commit":{},
-                "elapsedMs":{"type":"number"},"prefixes":prefixes()}}),
-            ),
-            read_only: false,
-            open_world: false,
-            destructive: true,
-        },
-        ToolDef {
-            name: "delete_branch",
-            title: "Delete a branch",
-            description: "Delete a branch and its commits, for instance a scratch branch whose writes you discard. A branch with commits its upstream does not have needs force. With grants limited to some graphs you may delete only scratch branches you created. main cannot be deleted.",
-            input: json!({"type":"object","additionalProperties":false,"required":["name"],"properties":{
-                "dataset": ds(),
-                "name": {"type":"string","description":"The branch to delete"},
-                "force": {"type":"boolean","default":false,"description":"Delete it also when it has commits that were never merged"}}}),
-            output: Some(
-                json!({"type":"object","required":["dataset","deleted"],"properties":{
-                "dataset":{"type":"string"},"deleted":{"type":"string"},"note":strings()}}),
-            ),
-            read_only: false,
-            open_world: false,
-            destructive: true,
-        },
+        ToolDef::read(
+            "list_branches",
+            "List branches",
+            "List the branches of a dataset that you may see, main first: each with its head commit, its creation time and last change, how far it is ahead of and behind its upstream, whether it is protected, and whether it is a scratch branch made by create_branch, with its creator, whether it is kept and, when the server expires idle scratch branches, when it will expire and whether that falls within the dataset's warning window (`expiresSoon`). Pass a branch name as `branch` to the other tools to read or write it.",
+            input_obj("").with_dataset(),
+            obj_req("dataset branches").strs("dataset").a("branches", branch_item),
+        ),
+        ToolDef::write(
+            "create_branch",
+            "Create a scratch branch",
+            "Create a scratch branch of a dataset for writes you are unsure of, so main stays unchanged: write there with assert_facts or sparql_update and `branch`, read it back with `branch`, then merge it with merge_branch or discard it with delete_branch. A branch costs a few kilobytes until it is compacted. The branch starts at the head of `from` (main by default) or at the commit `at` names. With `keep: true` it never expires. A dataset may limit how many scratch branches each caller has.",
+            input_obj("name")
+                .with_dataset()
+                .p("name", s().pattern("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").desc("The new branch's name"))
+                .s("from", "The branch to start from (default main)")
+                .p("at", at_sel())
+                .p("note", s().max_len(1024).desc("A note shown in branch listings"))
+                .bd("keep", false, "Keep the branch until it is merged or deleted, even when the server expires idle scratch branches"),
+            obj_req("dataset name created scratch creator")
+                .strs("dataset name created creator expires")
+                .nullables("integer", "head")
+                .bools("scratch keep")
+                .objs("from"),
+            false,
+        ),
+        ToolDef::write(
+            "handoff_branch",
+            "Hand off a scratch branch",
+            "Share a scratch branch with one or more reviewer principals (such as `user:reviewer-claire`) so they see it in `sparkles://{ds}/branches` and may review, merge, or delete it within their own grants. Only the branch's creator or a branch admin may hand it off, and handoff never widens any principal's grants.",
+            input_obj("name to")
+                .with_dataset()
+                .s("name", "The scratch branch to hand off")
+                .p(
+                    "to",
+                    arr(s().len(1, 200).pattern(sparkles::branch::PRINCIPAL_ID_PATTERN))
+                        .max_items(MAX_HANDOFF_RECIPIENTS as u64)
+                        .desc("Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to share the scratch branch with (replaces the current handoff list). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 length limit (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`."),
+                )
+                .p("note", s().max_len(1024).desc("Optional handoff note recorded on the branch"))
+                .b("keep", "Optional keep flag to protect the branch from scratch expiry while awaiting review"),
+            obj_req("dataset name creator sharedWith keep")
+                .strs("dataset name creator note")
+                .nullables("integer", "head")
+                .str_arrs("sharedWith")
+                .bools("keep"),
+            false,
+        ),
+        ToolDef::write(
+            "merge_branch",
+            "Merge a branch",
+            "Merge a branch into another (main by default). By default this is a preview (dryRun true): it lists the changes, whether they conflict, the outcome of the target's validation guard and the storage check, and returns `expect`, the heads it saw. To merge, call again with dryRun false and that `expect`: if either branch moved in between, the merge fails with head-moved and nothing changes. Conflicting merges are refused: a person resolves conflicts on the merge page of the UI or with `sparkles merge`. With grants limited to some graphs you may merge only scratch branches you created, and only into graphs you may write.",
+            input_obj("source")
+                .with_dataset()
+                .s("source", "The branch to merge")
+                .s("target", "The branch to merge into (default main)")
+                .bd("dryRun", true, "Preview the merge without writing (the default)")
+                .p("expect", input_obj("").desc("The heads a preview returned; required with dryRun false").p("source", int().min(0)).p("target", int().min(0)))
+                .p("message", s().max_len(1024).desc("The merge commit's message"))
+                .bd("squash", false, "Make one commit without a second parent")
+                .p("changes", int_range(0, MAX_CHANGES).desc("With dryRun, list up to this many changed quads"))
+                .with_timeout(cfg),
+            obj_req("dataset committed")
+                .strs("dataset error")
+                .bools("committed dryRun wouldCommit mergeable upToDate merged fastForward")
+                .p("conflicts", any_val())
+                .p("expect", obj().ints("source target"))
+                .objs("merge validation changes source target")
+                .p("graphs", any_arr())
+                .e("storage", "fits refused")
+                .p("commit", any_val())
+                .nums("elapsedMs")
+                .with_prefixes(),
+            true,
+        ),
+        ToolDef::write(
+            "delete_branch",
+            "Delete a branch",
+            "Delete a branch and its commits, for instance a scratch branch whose writes you discard. A branch with commits its upstream does not have needs force. With grants limited to some graphs you may delete only scratch branches you created. main cannot be deleted.",
+            input_obj("name")
+                .with_dataset()
+                .s("name", "The branch to delete")
+                .bd("force", false, "Delete it also when it has commits that were never merged"),
+            obj_req("dataset deleted").strs("dataset deleted").str_arrs("note"),
+            true,
+        ),
     ]
 }
 

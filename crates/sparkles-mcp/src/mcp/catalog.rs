@@ -2,12 +2,12 @@
 
 use super::Outcome;
 use super::errors::ToolError;
-use super::schemas::ToolDef;
+use super::schemas::{SchemaExt, ToolDef, const_v, input_obj, int};
 use super::tools::{Tools, parse};
 use crate::auth::ServerPerm;
 use crate::resources::{Pin, harvest, load, manager, mint, recipe};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sparkles::guard::WriteOptions;
 
 pub(super) const READ: &[&str] = &[
@@ -24,40 +24,28 @@ pub(super) const WRITE: &[&str] = &[
     "catalog_mint_iri",
 ];
 
-fn schema(required: &[&str], properties: Value) -> Value {
-    json!({"type":"object", "required":required, "properties":properties, "additionalProperties":false})
-}
-
 pub(super) fn tool_defs() -> Vec<ToolDef> {
-    let dataset = super::schemas::ds();
-    let string = || json!({"type":"string"});
-    let object = || json!({"type":"object"});
-    let seq = || json!({"type":"integer","minimum":0});
-    let pin = || {
-        schema(
-            &["resource", "version"],
-            json!({"resource":string(),"version":string()}),
-        )
-    };
+    let seq = || int().min(0);
+    let pin = || input_obj("resource version").strs("resource version");
     let recipe = || {
-        schema(
-            &["kind", "format", "inputs"],
-            json!({
-                "kind":{"const":"recipe"}, "format":{"const":1},
-                "inputs":{"type":"array","items":schema(&["source", "graph"], json!({
-                    "source":pin(),"graph":string(),"files":{"type":["string","null"]},
-                    "rdfFormat":{"type":["string","null"]}
-                }))},
-                "prefixes":object(), "recommendedIndexes":object()
-            }),
-        )
+        input_obj("kind format inputs")
+            .p("kind", const_v("recipe"))
+            .p("format", const_v(1))
+            .a(
+                "inputs",
+                input_obj("source graph")
+                    .p("source", pin())
+                    .strs("graph")
+                    .nullables("string", "files rdfFormat"),
+            )
+            .objs("prefixes recommendedIndexes")
     };
     let defs = [
         (
             "catalog_sources",
             "List catalog sources",
             "List server catalog sources with their versions. Requires server admin.",
-            schema(&[], json!({})),
+            input_obj("").emit_empty_required(),
             false,
             false,
         ),
@@ -65,7 +53,7 @@ pub(super) fn tool_defs() -> Vec<ToolDef> {
             "catalog_plan",
             "Plan a catalog load",
             "Resolve a recipe's pinned files and graph targets. Requires server admin.",
-            schema(&["recipe"], json!({"recipe":recipe()})),
+            input_obj("recipe").p("recipe", recipe()),
             false,
             false,
         ),
@@ -73,13 +61,12 @@ pub(super) fn tool_defs() -> Vec<ToolDef> {
             "catalog_harvest",
             "Preview resource metadata",
             "Parse an uploaded public catalog document. Requires server admin.",
-            schema(
-                &["kind", "document"],
-                json!({
-                    "kind":{"enum":["obo-foundry","bioregistry","lov","ckan","databus","dcat","qleverfile"]},
-                    "document":string()
-                }),
-            ),
+            input_obj("kind document")
+                .e(
+                    "kind",
+                    "obo-foundry bioregistry lov ckan databus dcat qleverfile",
+                )
+                .strs("document"),
             false,
             false,
         ),
@@ -95,10 +82,9 @@ pub(super) fn tool_defs() -> Vec<ToolDef> {
             "catalog_manifest",
             "Read a source manifest",
             "Read the provenance for a load commit. Requires server admin and full Query access.",
-            schema(
-                &["dataset", "commit"],
-                json!({"dataset":dataset,"commit":seq()}),
-            ),
+            input_obj("dataset commit")
+                .with_dataset()
+                .p("commit", seq()),
             false,
             false,
         ),
@@ -106,10 +92,9 @@ pub(super) fn tool_defs() -> Vec<ToolDef> {
             "catalog_load",
             "Load pinned sources",
             "Verify pinned source files and replace every target graph in one commit. Requires server admin and Query and Upload grants on the target graphs.",
-            schema(
-                &["dataset", "recipe"],
-                json!({"dataset":dataset,"recipe":recipe()}),
-            ),
+            input_obj("dataset recipe")
+                .with_dataset()
+                .p("recipe", recipe()),
             true,
             true,
         ),
@@ -117,10 +102,9 @@ pub(super) fn tool_defs() -> Vec<ToolDef> {
             "catalog_reload",
             "Reload pinned sources",
             "Replace the graphs of a source manifest using the same checksum-pinned files. Requires server admin, full Query access and Upload grants on the target graphs.",
-            schema(
-                &["dataset", "commit"],
-                json!({"dataset":dataset,"commit":seq()}),
-            ),
+            input_obj("dataset commit")
+                .with_dataset()
+                .p("commit", seq()),
             true,
             true,
         ),
@@ -128,10 +112,9 @@ pub(super) fn tool_defs() -> Vec<ToolDef> {
             "catalog_install_bundle",
             "Install a vocabulary bundle",
             "Replace each pinned vocabulary graph and install its prefixes on main. Requires server admin and Query and Upload grants on the target graphs.",
-            schema(
-                &["dataset", "resource", "version"],
-                json!({"dataset":dataset,"resource":string(),"version":string()}),
-            ),
+            input_obj("dataset resource version")
+                .with_dataset()
+                .strs("resource version"),
             true,
             true,
         ),
@@ -139,10 +122,9 @@ pub(super) fn tool_defs() -> Vec<ToolDef> {
             "catalog_mint_iri",
             "Mint a vocabulary IRI",
             "Reserve an IRI according to the vocabulary policy on main. Requires full Query access and Update access to the reservation graph.",
-            schema(
-                &["dataset", "resource"],
-                json!({"dataset":dataset,"resource":string(),"label":string()}),
-            ),
+            input_obj("dataset resource")
+                .with_dataset()
+                .strs("resource label"),
             true,
             false,
         ),
@@ -153,7 +135,7 @@ pub(super) fn tool_defs() -> Vec<ToolDef> {
                 name,
                 title,
                 description,
-                input,
+                input: input.into(),
                 output: None,
                 read_only: !write,
                 open_world: destructive,
