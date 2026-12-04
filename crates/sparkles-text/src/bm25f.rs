@@ -26,7 +26,7 @@ use crate::Analyzer;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use tantivy::fastfield::AliveBitSet;
 use tantivy::fieldnorm::FieldNormReader;
@@ -77,31 +77,31 @@ fn blocks_for_df(df: u32) -> usize {
 }
 
 #[inline]
-fn block_max_entry_bytes(key: &BlockMaxKey, num_blocks: usize) -> usize {
+fn block_max_entry_bytes_len(term_bytes_cap: usize, blocks_cap: usize) -> usize {
     std::mem::size_of::<BlockMaxKey>()
-        .saturating_add(key.term_bytes.len())
+        .saturating_add(term_bytes_cap)
         .saturating_add(std::mem::size_of::<TermBlockMax>())
-        .saturating_add(num_blocks.saturating_mul(std::mem::size_of::<BlockMaxEntry>()))
+        .saturating_add(blocks_cap.saturating_mul(std::mem::size_of::<BlockMaxEntry>()))
         .saturating_add(64)
 }
 
 #[inline]
 fn block_max_seen_key_bytes(key: &BlockMaxKey) -> usize {
     std::mem::size_of::<BlockMaxKey>()
-        .saturating_add(key.term_bytes.len())
+        .saturating_add(key.term_bytes.capacity())
         .saturating_add(32)
 }
 
 fn union_df_key_bytes(key: &UnionDfKey) -> usize {
     let mut bytes = std::mem::size_of::<UnionDfKey>()
-        .saturating_add(key.terms.len().saturating_mul(std::mem::size_of::<(
+        .saturating_add(key.terms.capacity().saturating_mul(std::mem::size_of::<(
             u32,
             Option<Analyzer>,
             Vec<u8>,
         )>()))
         .saturating_add(64);
     for (_, _, term_bytes) in &key.terms {
-        bytes = bytes.saturating_add(term_bytes.len());
+        bytes = bytes.saturating_add(term_bytes.capacity());
     }
     bytes
 }
@@ -186,6 +186,11 @@ type SegmentLiveKey = (SegmentId, Option<Opstamp>, u32, u32);
 /// Canonical searcher live generation (sorted by `SegmentId`).
 type SearcherGenKey = Vec<SegmentLiveKey>;
 
+#[cfg(test)]
+thread_local! {
+    static UNION_DF_OWNED_KEY_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Canonical exact-signature union DF key: sorted, deduplicated
 /// `(field_id, field_analyzer, serialized_term_bytes)`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -194,25 +199,84 @@ struct UnionDfKey {
 }
 
 impl UnionDfKey {
-    fn from_terms(terms: &[&Term], field_analyzers: &[(Field, Option<Analyzer>)]) -> Self {
-        let mut entries: Vec<(u32, Option<Analyzer>, Vec<u8>)> = terms
-            .iter()
-            .map(|t| {
-                let field = t.field();
-                let analyzer = field_analyzers
-                    .iter()
-                    .find(|(f, _)| *f == field)
-                    .and_then(|(_, a)| *a);
-                (
-                    field.field_id(),
-                    analyzer,
-                    t.serialized_value_bytes().to_vec(),
-                )
-            })
-            .collect();
-        entries.sort_unstable();
-        entries.dedup();
-        Self { terms: entries }
+    /// Canonicalizes `terms` using borrowed slices and checks the exact byte budget *before*
+    /// cloning any owned term bytes. Returns `None` without building an owned key if the
+    /// deduplicated signature exceeds `max_bytes`.
+    fn try_from_terms_within_budget(
+        terms: &[&Term],
+        field_analyzers: &[(Field, Option<Analyzer>)],
+        max_bytes: usize,
+    ) -> Option<(Self, usize)> {
+        let base_bytes = std::mem::size_of::<UnionDfKey>().saturating_add(64);
+        if base_bytes > max_bytes {
+            return None;
+        }
+        let entry_overhead = std::mem::size_of::<(u32, Option<Analyzer>, Vec<u8>)>();
+        let lookup_analyzer = |field: Field| {
+            field_analyzers
+                .iter()
+                .find(|(f, _)| *f == field)
+                .and_then(|(_, a)| *a)
+        };
+
+        let mut borrowed: Vec<(u32, Option<Analyzer>, &[u8])> = Vec::new();
+        let mut est_bytes = base_bytes;
+
+        if terms.len() <= 16 {
+            for &t in terms {
+                let item = (
+                    t.field().field_id(),
+                    lookup_analyzer(t.field()),
+                    t.serialized_value_bytes(),
+                );
+                if !borrowed.contains(&item) {
+                    est_bytes = est_bytes
+                        .saturating_add(entry_overhead)
+                        .saturating_add(item.2.len());
+                    if est_bytes > max_bytes {
+                        return None;
+                    }
+                    borrowed.push(item);
+                }
+            }
+        } else {
+            let mut seen: FxHashSet<(u32, Option<Analyzer>, &[u8])> = FxHashSet::default();
+            for &t in terms {
+                let item = (
+                    t.field().field_id(),
+                    lookup_analyzer(t.field()),
+                    t.serialized_value_bytes(),
+                );
+                if seen.insert(item) {
+                    est_bytes = est_bytes
+                        .saturating_add(entry_overhead)
+                        .saturating_add(item.2.len());
+                    if est_bytes > max_bytes {
+                        return None;
+                    }
+                    borrowed.push(item);
+                }
+            }
+        }
+        borrowed.sort_unstable();
+
+        // Only allocate owned term bytes once the deduplicated signature passed admission.
+        #[cfg(test)]
+        UNION_DF_OWNED_KEY_BUILDS.with(|c| c.set(c.get() + 1));
+
+        let mut owned = Vec::with_capacity(borrowed.len());
+        for (field_id, analyzer, bytes) in borrowed {
+            let mut v = Vec::with_capacity(bytes.len());
+            v.extend_from_slice(bytes);
+            owned.push((field_id, analyzer, v));
+        }
+        owned.shrink_to_fit();
+        let key = Self { terms: owned };
+        let actual_bytes = union_df_key_bytes(&key);
+        if actual_bytes > max_bytes {
+            return None;
+        }
+        Some((key, actual_bytes))
     }
 }
 
@@ -234,11 +298,31 @@ struct BlockMaxEntry {
     max_contrib: f64,
 }
 
+/// Drop guard attached to a shared `TermBlockMax` so evicted or obsolete summaries remain
+/// charged in `Bm25fStatsCache::block_max_live_bytes` until after the last `Arc` owner
+/// deallocates its `blocks` vector.
+#[derive(Debug)]
+struct BlockMaxLiveCharge {
+    cache: Arc<Bm25fStatsCache>,
+    bytes: usize,
+}
+
+impl Drop for BlockMaxLiveCharge {
+    fn drop(&mut self) {
+        self.cache
+            .block_max_live_bytes
+            .fetch_sub(self.bytes, AtomicOrdering::AcqRel);
+    }
+}
+
 /// Cached per-block normalized-TF upper bounds for one `(segment, field, term)`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct TermBlockMax {
     blocks: Vec<BlockMaxEntry>,
     global_max_contrib: f64,
+    // Declared last so `blocks` is deallocated before `BlockMaxLiveCharge::drop` releases
+    // the live byte charge when the final `Arc<TermBlockMax>` drops.
+    _charge: Option<BlockMaxLiveCharge>,
 }
 
 /// Snapshot of cache hit/miss, admission refusal, and Block-Max WAND pruning counters.
@@ -264,14 +348,13 @@ struct Bm25fStatsCacheState {
     segment_union_df: FxHashMap<SegmentLiveKey, FxHashMap<UnionDfKey, u64>>,
     segment_union_df_entries: usize,
     segment_union_df_bytes: usize,
-    block_max: FxHashMap<BlockMaxKey, (Arc<TermBlockMax>, usize)>,
-    block_max_retained_bytes: usize,
+    block_max: FxHashMap<BlockMaxKey, Arc<TermBlockMax>>,
     block_max_reserved_bytes: usize,
     block_max_seen: FxHashSet<BlockMaxKey>,
     block_max_seen_bytes: usize,
 }
 
-/// RAII capacity reservation ensuring scratch + retained memory for a `TermBlockMax`
+/// RAII capacity reservation ensuring scratch + live memory for a `TermBlockMax`
 /// summary stays strictly within `Bm25fStatsCache::max_block_max_bytes`.
 struct BlockMaxReservation {
     cache: Arc<Bm25fStatsCache>,
@@ -280,47 +363,70 @@ struct BlockMaxReservation {
 }
 
 impl BlockMaxReservation {
-    fn commit(mut self, key: BlockMaxKey, summary: Arc<TermBlockMax>) {
-        let actual_bytes = block_max_entry_bytes(&key, summary.blocks.len());
+    /// Commits `summary` into the cache under `key`, returning the shared `Arc<TermBlockMax>`
+    /// handle. On a racing duplicate commit, drops the duplicate and returns the winning
+    /// cached handle so no uncharged private copy survives.
+    fn commit(mut self, key: BlockMaxKey, mut summary: TermBlockMax) -> Option<Arc<TermBlockMax>> {
+        summary.blocks.shrink_to_fit();
+        let actual_bytes =
+            block_max_entry_bytes_len(key.term_bytes.capacity(), summary.blocks.capacity());
         let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
         state.block_max_reserved_bytes = state
             .block_max_reserved_bytes
             .saturating_sub(self.reserved_bytes);
         self.committed = true;
 
+        // Racing duplicate commit: drop our duplicate and return the winning cached handle!
+        if let Some(existing) = state.block_max.get(&key) {
+            return Some(Arc::clone(existing));
+        }
         if actual_bytes > self.cache.max_block_max_bytes {
             self.cache.record_block_max_refusal();
-            return;
+            return None;
         }
-        if state.block_max.contains_key(&key) {
-            return;
-        }
-        if state
-            .block_max_retained_bytes
+        let live = self
+            .cache
+            .block_max_live_bytes
+            .load(AtomicOrdering::Acquire);
+        if live
             .saturating_add(state.block_max_reserved_bytes)
             .saturating_add(actual_bytes)
             > self.cache.max_block_max_bytes
         {
+            // Evicting unreferenced entries synchronously drops their `Arc`s and releases
+            // their live bytes; entries still pinned by active cursors remain charged!
             state.block_max.clear();
-            state.block_max_retained_bytes = 0;
         }
-        if state.block_max_reserved_bytes.saturating_add(actual_bytes)
+        let live_after = self
+            .cache
+            .block_max_live_bytes
+            .load(AtomicOrdering::Acquire);
+        if live_after
+            .saturating_add(state.block_max_reserved_bytes)
+            .saturating_add(actual_bytes)
             > self.cache.max_block_max_bytes
         {
             self.cache.record_block_max_refusal();
-            return;
+            return None;
         }
         if state.block_max_seen.remove(&key) {
             state.block_max_seen_bytes = state
                 .block_max_seen_bytes
                 .saturating_sub(block_max_seen_key_bytes(&key));
         }
-        state.block_max_retained_bytes =
-            state.block_max_retained_bytes.saturating_add(actual_bytes);
-        state.block_max.insert(key, (summary, actual_bytes));
+        self.cache
+            .block_max_live_bytes
+            .fetch_add(actual_bytes, AtomicOrdering::AcqRel);
+        summary._charge = Some(BlockMaxLiveCharge {
+            cache: Arc::clone(&self.cache),
+            bytes: actual_bytes,
+        });
+        let arc = Arc::new(summary);
+        state.block_max.insert(key, Arc::clone(&arc));
         self.cache
             .block_max_builds
             .fetch_add(1, AtomicOrdering::Relaxed);
+        Some(arc)
     }
 }
 
@@ -347,6 +453,9 @@ pub struct Bm25fStatsCache {
     max_block_max_bytes: usize,
     max_union_df_bytes: usize,
     max_block_max_seen_bytes: usize,
+    /// Total bytes across all live `Arc<TermBlockMax>` summaries (both cached and evicted
+    /// summaries still referenced by active cursors).
+    block_max_live_bytes: AtomicUsize,
     union_df_searcher_hits: AtomicU64,
     union_df_segment_hits: AtomicU64,
     union_df_misses: AtomicU64,
@@ -369,7 +478,7 @@ impl Bm25fStatsCache {
         Self::with_budgets(DEFAULT_MAX_BLOCK_MAX_BYTES, DEFAULT_MAX_UNION_DF_BYTES)
     }
 
-    /// Creates a cache with explicit byte caps for Block-Max summaries (retained + in-flight)
+    /// Creates a cache with explicit byte caps for Block-Max summaries (live + in-flight)
     /// and union-DF signatures.
     pub fn with_budgets(max_block_max_bytes: usize, max_union_df_bytes: usize) -> Self {
         Self {
@@ -377,6 +486,7 @@ impl Bm25fStatsCache {
             max_block_max_bytes,
             max_union_df_bytes,
             max_block_max_seen_bytes: DEFAULT_MAX_BLOCK_MAX_SEEN_BYTES.min(max_block_max_bytes),
+            block_max_live_bytes: AtomicUsize::new(0),
             union_df_searcher_hits: AtomicU64::new(0),
             union_df_segment_hits: AtomicU64::new(0),
             union_df_misses: AtomicU64::new(0),
@@ -401,6 +511,11 @@ impl Bm25fStatsCache {
             block_max_refusals: self.block_max_refusals.load(AtomicOrdering::Relaxed),
             pruned_blocks: self.pruned_blocks.load(AtomicOrdering::Relaxed),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_max_live_bytes(&self) -> usize {
+        self.block_max_live_bytes.load(AtomicOrdering::Acquire)
     }
 
     #[inline]
@@ -449,10 +564,11 @@ impl Bm25fStatsCache {
             .map(union_df_key_bytes)
             .sum();
 
+        // Dropping obsolete map entries decrements `block_max_live_bytes` only for summaries
+        // with no remaining active cursor owners; pinned summaries stay charged until dropped.
         state
             .block_max
             .retain(|k, _| live_seg_ids.contains(&k.segment_id));
-        state.block_max_retained_bytes = state.block_max.values().map(|(_, bytes)| *bytes).sum();
 
         state
             .block_max_seen
@@ -466,7 +582,7 @@ impl Bm25fStatsCache {
 
     fn get_block_max(&self, key: &BlockMaxKey) -> Option<Arc<TermBlockMax>> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let found = state.block_max.get(key).map(|(tbm, _)| Arc::clone(tbm));
+        let found = state.block_max.get(key).cloned();
         if found.is_some() {
             self.block_max_hits.fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -496,7 +612,7 @@ impl Bm25fStatsCache {
         false
     }
 
-    /// Admits scratch + retained capacity for a `TermBlockMax` of `needed_bytes` *before*
+    /// Admits scratch + live capacity for a `TermBlockMax` of `needed_bytes` *before*
     /// allocating the summary vector or scanning postings.
     fn try_reserve_block_max(self: &Arc<Self>, needed_bytes: usize) -> Option<BlockMaxReservation> {
         if needed_bytes == 0 || needed_bytes > self.max_block_max_bytes {
@@ -504,18 +620,24 @@ impl Bm25fStatsCache {
             return None;
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.block_max_reserved_bytes.saturating_add(needed_bytes) > self.max_block_max_bytes {
-            self.record_block_max_refusal();
-            return None;
-        }
-        if state
-            .block_max_retained_bytes
+        let live = self.block_max_live_bytes.load(AtomicOrdering::Acquire);
+        if live
             .saturating_add(state.block_max_reserved_bytes)
             .saturating_add(needed_bytes)
             > self.max_block_max_bytes
         {
+            // Evict cached entries so unreferenced summaries deallocate and release their
+            // live bytes; summaries still owned by active cursors stay charged.
             state.block_max.clear();
-            state.block_max_retained_bytes = 0;
+        }
+        let live_after = self.block_max_live_bytes.load(AtomicOrdering::Acquire);
+        if live_after
+            .saturating_add(state.block_max_reserved_bytes)
+            .saturating_add(needed_bytes)
+            > self.max_block_max_bytes
+        {
+            self.record_block_max_refusal();
+            return None;
         }
         state.block_max_reserved_bytes =
             state.block_max_reserved_bytes.saturating_add(needed_bytes);
@@ -1099,12 +1221,20 @@ fn exact_live_union_doc_freq(
     if let Some(cache) = cache
         && let Some(live_gen) = searcher_live_gen(searcher)
     {
-        let key = UnionDfKey::from_terms(terms, field_analyzers);
-        let key_bytes = union_df_key_bytes(&key);
-        let cacheable_key = key_bytes <= cache.max_union_df_bytes;
-        if !cacheable_key {
+        let Some((key, key_bytes)) = UnionDfKey::try_from_terms_within_budget(
+            terms,
+            field_analyzers,
+            cache.max_union_df_bytes,
+        ) else {
             cache.record_union_df_refusal();
-        } else {
+            let mut total = 0u64;
+            for seg in searcher.segment_readers() {
+                total = total.saturating_add(segment_live_union_df(seg, terms)?);
+            }
+            return Ok(total.min(live_total_docs));
+        };
+
+        {
             let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
             Bm25fStatsCache::sync_generation(&mut state, &live_gen);
             if let Some(&cached) = state.searcher_union_df.get(&key) {
@@ -1120,15 +1250,13 @@ fn exact_live_union_doc_freq(
             let seg_key = segment_live_key(seg);
             // Check per-segment cache so unchanged segments avoid re-scanning after
             // incremental commits or deletes in other segments.
-            let seg_cached = if cacheable_key {
+            let seg_cached = {
                 let state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
                 state
                     .segment_union_df
                     .get(&seg_key)
                     .and_then(|m| m.get(&key))
                     .copied()
-            } else {
-                None
             };
             let seg_df = if let Some(df) = seg_cached {
                 cache
@@ -1138,11 +1266,13 @@ fn exact_live_union_doc_freq(
             } else {
                 cache.union_df_misses.fetch_add(1, AtomicOrdering::Relaxed);
                 let df = segment_live_union_df(seg, terms)?;
-                if cacheable_key {
-                    let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
-                    Bm25fStatsCache::sync_generation(&mut state, &live_gen);
+                let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+                Bm25fStatsCache::sync_generation(&mut state, &live_gen);
+                let cloned_key = key.clone();
+                let cloned_bytes = union_df_key_bytes(&cloned_key);
+                if cloned_bytes <= cache.max_union_df_bytes {
                     if state.segment_union_df_entries >= MAX_UNION_DF_ENTRIES
-                        || state.segment_union_df_bytes.saturating_add(key_bytes)
+                        || state.segment_union_df_bytes.saturating_add(cloned_bytes)
                             > cache.max_union_df_bytes
                     {
                         state.segment_union_df.clear();
@@ -1150,10 +1280,10 @@ fn exact_live_union_doc_freq(
                         state.segment_union_df_bytes = 0;
                     }
                     let entry = state.segment_union_df.entry(seg_key).or_default();
-                    if entry.insert(key.clone(), df).is_none() {
+                    if entry.insert(cloned_key, df).is_none() {
                         state.segment_union_df_entries += 1;
                         state.segment_union_df_bytes =
-                            state.segment_union_df_bytes.saturating_add(key_bytes);
+                            state.segment_union_df_bytes.saturating_add(cloned_bytes);
                     }
                 }
                 df
@@ -1162,20 +1292,16 @@ fn exact_live_union_doc_freq(
         }
 
         let total = total.min(live_total_docs);
-        if cacheable_key {
-            let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
-            Bm25fStatsCache::sync_generation(&mut state, &live_gen);
-            if state.searcher_union_df.len() >= MAX_UNION_DF_ENTRIES
-                || state.searcher_union_df_bytes.saturating_add(key_bytes)
-                    > cache.max_union_df_bytes
-            {
-                state.searcher_union_df.clear();
-                state.searcher_union_df_bytes = 0;
-            }
-            if state.searcher_union_df.insert(key, total).is_none() {
-                state.searcher_union_df_bytes =
-                    state.searcher_union_df_bytes.saturating_add(key_bytes);
-            }
+        let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        Bm25fStatsCache::sync_generation(&mut state, &live_gen);
+        if state.searcher_union_df.len() >= MAX_UNION_DF_ENTRIES
+            || state.searcher_union_df_bytes.saturating_add(key_bytes) > cache.max_union_df_bytes
+        {
+            state.searcher_union_df.clear();
+            state.searcher_union_df_bytes = 0;
+        }
+        if state.searcher_union_df.insert(key, total).is_none() {
+            state.searcher_union_df_bytes = state.searcher_union_df_bytes.saturating_add(key_bytes);
         }
         return Ok(total);
     }
@@ -1482,6 +1608,7 @@ fn build_term_block_max(
     TermBlockMax {
         blocks,
         global_max_contrib,
+        _charge: None,
     }
 }
 
@@ -1551,26 +1678,26 @@ impl Bm25fFieldCursor {
         if term_info.doc_freq as usize > POSTINGS_BLOCK_SIZE
             && let Some(cache_arc) = cache
         {
-            let bm_key = BlockMaxKey {
-                segment_id: reader.segment_id(),
-                field_id: pf.field.field_id(),
-                term_bytes: term.serialized_value_bytes().to_vec(),
-                b_bits: pf.b.to_bits(),
-                avgdl_bits: pf.avgdl.to_bits(),
-                weight_bits: pf.weight.to_bits(),
-            };
-            if let Some(found) = cache_arc.get_block_max(&bm_key) {
-                cached_blocks = Some(found);
+            // Derive exact block count and memory footprint from DF *before* cloning key
+            // bytes, admitting, allocating, or scanning postings.
+            let expected_blocks = blocks_for_df(term_info.doc_freq);
+            let raw_term_bytes = term.serialized_value_bytes();
+            let needed_bytes = block_max_entry_bytes_len(raw_term_bytes.len(), expected_blocks);
+            if needed_bytes > cache_arc.max_block_max_bytes() {
+                // Oversized summary: refuse immediately without cloning key bytes, touching
+                // `block_max_seen`, allocating a summary vector, or scanning postings.
+                cache_arc.record_block_max_refusal();
             } else {
-                // Derive exact block count and memory footprint from DF *before* admitting,
-                // allocating, or scanning postings.
-                let expected_blocks = blocks_for_df(term_info.doc_freq);
-                let needed_bytes = block_max_entry_bytes(&bm_key, expected_blocks);
-                if needed_bytes > cache_arc.max_block_max_bytes() {
-                    // Oversized summary: refuse immediately without touching `block_max_seen`,
-                    // allocating a summary vector, or scanning postings, and fall back to
-                    // on-demand loaded-block bounds.
-                    cache_arc.record_block_max_refusal();
+                let bm_key = BlockMaxKey {
+                    segment_id: reader.segment_id(),
+                    field_id: pf.field.field_id(),
+                    term_bytes: raw_term_bytes.to_vec(),
+                    b_bits: pf.b.to_bits(),
+                    avgdl_bits: pf.avgdl.to_bits(),
+                    weight_bits: pf.weight.to_bits(),
+                };
+                if let Some(found) = cache_arc.get_block_max(&bm_key) {
+                    cached_blocks = Some(found);
                 } else if cache_arc.note_block_max_access(&bm_key) {
                     // Second access to an admitted multi-block term: reserve capacity before
                     // scanning and allocating the summary vector.
@@ -1580,14 +1707,13 @@ impl Bm25fFieldCursor {
                             &term_info,
                             IndexRecordOption::WithFreqs,
                         )?;
-                        let built = Arc::new(build_term_block_max(
+                        let built = build_term_block_max(
                             scan_bsp,
                             &fieldnorms,
                             &pf.norm_lut,
                             expected_blocks,
-                        ));
-                        reservation.commit(bm_key, Arc::clone(&built));
-                        cached_blocks = Some(built);
+                        );
+                        cached_blocks = reservation.commit(bm_key, built);
                     }
                 } else if let Some(reservation) = cache_arc.try_reserve_block_max(needed_bytes) {
                     recorder = Some(BlockMaxRecorder {
@@ -1780,11 +1906,12 @@ impl Bm25fFieldCursor {
         if let Some(rec) = self.recorder.take()
             && !rec.recorded.is_empty()
         {
-            let summary = Arc::new(TermBlockMax {
+            let summary = TermBlockMax {
                 blocks: rec.recorded,
                 global_max_contrib: rec.recorded_max,
-            });
-            rec.reservation.commit(rec.key, summary);
+                _charge: None,
+            };
+            let _ = rec.reservation.commit(rec.key, summary);
         }
     }
 
@@ -4611,5 +4738,190 @@ mod tests {
             .unwrap();
             assert_eq!(got, expected, "weird params k1={k1} w={weight} b={b}");
         }
+    }
+
+    /// Round 2 P2 #1 regression: Evicted/obsolete `TermBlockMax` summaries stay charged
+    /// until the last `Arc` owner drops, and a racing duplicate commit drops its duplicate
+    /// and returns the winning cached handle.
+    #[test]
+    fn evicted_block_max_stays_charged_until_last_cursor_drops_and_racing_commit_shares_handle() {
+        let mut sb = Schema::builder();
+        let f_body = sb.add_text_field("body", TEXT);
+        let schema = sb.build();
+        let index = Index::create_in_ram(schema);
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+
+        for _ in 0..200 {
+            let mut doc = TantivyDocument::default();
+            doc.add_text(f_body, "alpha beta");
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let seg = &searcher.segment_readers()[0];
+        let fn_reader = seg.fieldnorms_readers().get_field(f_body).unwrap().unwrap();
+
+        let term_a = Term::from_field_text(f_body, "alpha");
+        let term_b = Term::from_field_text(f_body, "beta");
+        let pf_a = PreparedField::new(f_body, vec![term_a.clone()], 1.0, 0.75, 2.0);
+        let pf_b = PreparedField::new(f_body, vec![term_b.clone()], 1.0, 0.75, 2.0);
+
+        let one_summary_bytes =
+            block_max_entry_bytes_len(term_a.serialized_value_bytes().len(), blocks_for_df(200));
+        // Budget fits exactly ONE summary!
+        let cache = Arc::new(Bm25fStatsCache::with_budgets(one_summary_bytes, 4096));
+
+        // Pass 1 on "alpha": notes access and drops before EOF (does not commit).
+        {
+            let _c =
+                Bm25fFieldCursor::open(0, seg, &pf_a, &term_a, fn_reader.clone(), Some(&cache))
+                    .unwrap()
+                    .unwrap();
+        }
+        assert_eq!(cache.block_max_live_bytes(), 0);
+
+        // Pass 2 on "alpha": promotes and caches summary; keep `cursor_a` alive!
+        let cursor_a =
+            Bm25fFieldCursor::open(0, seg, &pf_a, &term_a, fn_reader.clone(), Some(&cache))
+                .unwrap()
+                .unwrap();
+        assert!(cursor_a.cached_blocks.is_some());
+        assert_eq!(cache.block_max_live_bytes(), one_summary_bytes);
+
+        // While `cursor_a` holds its `Arc<TermBlockMax>`, opening "beta" tries to evict the
+        // map to fit within the 1-summary budget — "alpha" is evicted from the map, yet its
+        // live bytes MUST remain charged and "beta" MUST be refused!
+        let cursor_b_refused =
+            Bm25fFieldCursor::open(0, seg, &pf_b, &term_b, fn_reader.clone(), Some(&cache))
+                .unwrap()
+                .unwrap();
+        assert!(cursor_b_refused.cached_blocks.is_none());
+        assert!(cursor_b_refused.recorder.is_none());
+        assert_eq!(
+            cache.block_max_live_bytes(),
+            one_summary_bytes,
+            "evicted summary pinned by active cursor must stay charged"
+        );
+        assert!(cache.stats().block_max_refusals >= 1);
+        drop(cursor_b_refused);
+
+        // Dropping `cursor_a` frees the last `Arc<TermBlockMax>` and releases the charge!
+        drop(cursor_a);
+        assert_eq!(
+            cache.block_max_live_bytes(),
+            0,
+            "live bytes must return to 0 after last Arc owner drops"
+        );
+
+        // Now "beta" fits cleanly (note: pass 1 already marked it seen in `block_max_seen`,
+        // so this open promotes and caches it immediately).
+        let cursor_b = Bm25fFieldCursor::open(0, seg, &pf_b, &term_b, fn_reader, Some(&cache))
+            .unwrap()
+            .unwrap();
+        let beta_bytes =
+            block_max_entry_bytes_len(term_b.serialized_value_bytes().len(), blocks_for_df(200));
+        assert!(cursor_b.cached_blocks.is_some());
+        assert_eq!(cache.block_max_live_bytes(), beta_bytes);
+        drop(cursor_b);
+        // Cache still holds its own Arc, so live bytes stay `beta_bytes` until eviction.
+        assert_eq!(cache.block_max_live_bytes(), beta_bytes);
+
+        // Racing duplicate commit: second committer gets the winning cached Arc handle and
+        // live bytes are charged only once.
+        let race_cache = Arc::new(Bm25fStatsCache::with_budgets(one_summary_bytes * 4, 4096));
+        let key = BlockMaxKey {
+            segment_id: seg.segment_id(),
+            field_id: f_body.field_id(),
+            term_bytes: term_a.serialized_value_bytes().to_vec(),
+            b_bits: 0.75f32.to_bits(),
+            avgdl_bits: 2.0f64.to_bits(),
+            weight_bits: 1.0f32.to_bits(),
+        };
+        let r1 = race_cache.try_reserve_block_max(one_summary_bytes).unwrap();
+        let r2 = race_cache.try_reserve_block_max(one_summary_bytes).unwrap();
+        let s1 = TermBlockMax {
+            blocks: vec![
+                BlockMaxEntry {
+                    last_doc: 127,
+                    max_contrib: 1.0,
+                },
+                BlockMaxEntry {
+                    last_doc: 199,
+                    max_contrib: 2.0,
+                },
+            ],
+            global_max_contrib: 2.0,
+            _charge: None,
+        };
+        let s2 = TermBlockMax {
+            blocks: s1.blocks.clone(),
+            global_max_contrib: 2.0,
+            _charge: None,
+        };
+        let h1 = r1.commit(key.clone(), s1).unwrap();
+        let h2 = r2.commit(key, s2).unwrap();
+        assert!(
+            Arc::ptr_eq(&h1, &h2),
+            "racing duplicate commit must drop duplicate and return winning cached handle"
+        );
+        assert_eq!(race_cache.block_max_live_bytes(), one_summary_bytes);
+    }
+
+    /// Round 2 P2 #2 regression: Over-budget union-DF signatures must be refused on borrowed
+    /// inputs before cloning any owned term bytes, and duplicate-heavy inputs must not
+    /// retain uncharged excess `Vec` capacity.
+    #[test]
+    fn union_df_key_refuses_before_cloning_and_charges_exact_capacity_on_duplicates() {
+        let mut sb = Schema::builder();
+        let f_a = sb.add_text_field("a", TEXT);
+        let f_b = sb.add_text_field("b", TEXT);
+        let schema = sb.build();
+        let index = Index::create_in_ram(schema);
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        for _ in 0..10 {
+            let mut doc = TantivyDocument::default();
+            doc.add_text(f_a, "fox");
+            doc.add_text(f_b, "wolf");
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+
+        let ta = Term::from_field_text(f_a, "fox");
+        let tb = Term::from_field_text(f_b, "wolf");
+
+        // 1. Over-budget signature: must refuse *before* constructing any owned `UnionDfKey`.
+        let tiny_cache = Bm25fStatsCache::with_budgets(1024, 64);
+        UNION_DF_OWNED_KEY_BUILDS.with(|c| c.set(0));
+        let df =
+            exact_live_union_doc_freq(&searcher, &[&ta, &tb], 10, &[], Some(&tiny_cache)).unwrap();
+        assert_eq!(df, 10);
+        assert_eq!(tiny_cache.stats().union_df_refusals, 1);
+        assert_eq!(
+            UNION_DF_OWNED_KEY_BUILDS.with(|c| c.get()),
+            0,
+            "over-budget union-DF signature must not clone owned key bytes"
+        );
+
+        // 2. Duplicate-heavy input (500 copies of the same term) under a tight 512-byte
+        //    budget: deduplicates on borrowed slices first, fits cleanly, and retains zero
+        //    uncharged excess `Vec` capacity.
+        let dup_terms: Vec<&Term> = vec![&ta; 500];
+        UNION_DF_OWNED_KEY_BUILDS.with(|c| c.set(0));
+        let (key, charged) =
+            UnionDfKey::try_from_terms_within_budget(&dup_terms, &[], 512).unwrap();
+        assert_eq!(UNION_DF_OWNED_KEY_BUILDS.with(|c| c.get()), 1);
+        assert_eq!(key.terms.len(), 1);
+        assert_eq!(
+            key.terms.capacity(),
+            1,
+            "deduplicated key must not retain excess Vec capacity"
+        );
+        assert_eq!(key.terms[0].2.capacity(), key.terms[0].2.len());
+        assert_eq!(charged, union_df_key_bytes(&key));
+        assert!(charged <= 512);
     }
 }
