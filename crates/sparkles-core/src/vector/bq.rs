@@ -135,6 +135,17 @@ impl BqTable {
         if means.iter().any(|x| !x.is_finite()) {
             return None;
         }
+        // Canonical unused tail bits in the final `u64` word of every row must be zero so
+        // XOR + POPCNT never depends on corrupted padding bits.
+        let rem = dim % 64;
+        if rem != 0 {
+            let pad_mask = !((1u64 << rem) - 1);
+            for row in codes.chunks_exact(words) {
+                if (row[words - 1] & pad_mask) != 0 {
+                    return None;
+                }
+            }
+        }
         Some(BqTable {
             dim,
             words,
@@ -147,6 +158,8 @@ impl BqTable {
     }
 
     /// Build a [`BqTable`] deterministically in parallel over `node_rows` of `seg`.
+    /// Partial sums are computed per fixed-size chunk and combined in fixed chunk order so
+    /// the resulting means and sign bits are bit-identical across Rayon thread counts.
     pub(crate) fn build(
         seg: &Segment,
         node_rows: &[u32],
@@ -169,58 +182,60 @@ impl BqTable {
         let cancelled = AtomicBool::new(false);
         let ineligible = AtomicBool::new(false);
 
-        // Pass 1: compute per-dimension mean in f64 (unit-normalized for Cosine).
-        let sums = node_rows
+        // Pass 1: compute per-chunk sums in parallel, then reduce in fixed chunk order so
+        // floating-point rounding never varies with Rayon thread scheduling.
+        let chunk_sums: Vec<Vec<f64>> = node_rows
             .par_chunks(256)
-            .fold(
-                || vec![0.0f64; dim],
-                |mut acc, chunk| {
-                    if cancelled.load(Ordering::Relaxed) || ineligible.load(Ordering::Relaxed) {
-                        return acc;
-                    }
-                    if cancel() {
+            .map(|chunk| {
+                let mut acc = vec![0.0f64; dim];
+                if cancelled.load(Ordering::Relaxed) || ineligible.load(Ordering::Relaxed) {
+                    return acc;
+                }
+                if cancel() {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return acc;
+                }
+                for (ci, &r) in chunk.iter().enumerate() {
+                    if ci & 63 == 63 && cancel() {
                         cancelled.store(true, Ordering::Relaxed);
                         return acc;
                     }
-                    for &r in chunk {
-                        let row = seg.row(r as usize);
-                        let inv_norm = if metric == Metric::Cosine {
-                            let nm = seg.norms[r as usize] as f64;
-                            if nm == 0.0 || !nm.is_finite() {
-                                ineligible.store(true, Ordering::Relaxed);
-                                return acc;
-                            }
-                            1.0 / nm
-                        } else {
-                            1.0
-                        };
-                        for (a, &x) in acc.iter_mut().zip(row) {
-                            let v = (x as f64) * inv_norm;
-                            if !v.is_finite() {
-                                ineligible.store(true, Ordering::Relaxed);
-                                return acc;
-                            }
-                            *a += v;
+                    let row = seg.row(r as usize);
+                    let inv_norm = if metric == Metric::Cosine {
+                        let nm = seg.norms[r as usize] as f64;
+                        if nm == 0.0 || !nm.is_finite() {
+                            ineligible.store(true, Ordering::Relaxed);
+                            return acc;
                         }
+                        1.0 / nm
+                    } else {
+                        1.0
+                    };
+                    for (a, &x) in acc.iter_mut().zip(row) {
+                        let v = (x as f64) * inv_norm;
+                        if !v.is_finite() {
+                            ineligible.store(true, Ordering::Relaxed);
+                            return acc;
+                        }
+                        *a += v;
                     }
-                    acc
-                },
-            )
-            .reduce(
-                || vec![0.0f64; dim],
-                |mut a, b| {
-                    for (x, y) in a.iter_mut().zip(b) {
-                        *x += y;
-                    }
-                    a
-                },
-            );
+                }
+                acc
+            })
+            .collect();
 
         if cancelled.load(Ordering::Relaxed) || cancel() {
             return BqBuild::Cancelled;
         }
         if ineligible.load(Ordering::Relaxed) {
             return BqBuild::Ineligible;
+        }
+
+        let mut sums = vec![0.0f64; dim];
+        for part in chunk_sums {
+            for (dst, src) in sums.iter_mut().zip(part) {
+                *dst += src;
+            }
         }
 
         let inv_n = 1.0 / (n as f64);
@@ -299,6 +314,55 @@ impl BqTable {
     #[inline]
     pub(crate) fn dist(&self, x: u32, q: &BqQuery) -> f32 {
         hamming_u64(self.row(x), &q.words) as f32
+    }
+
+    /// Streaming zero-allocation Hamming distance between an unquantized `f32` live-layer
+    /// vector `v` and prepared query `q`, using this table's centering `means` so frozen
+    /// and live nodes compete on the exact same `[0..=dim]` Hamming scale during HNSW
+    /// traversal.
+    #[inline]
+    pub(crate) fn dist_f32(&self, v: &[f32], v_norm: f32, q: &BqQuery) -> f32 {
+        if v.len() != self.dim {
+            return f32::INFINITY;
+        }
+        let inv_norm = if self.metric == Metric::Cosine {
+            let nm = v_norm as f64;
+            if nm == 0.0 || !nm.is_finite() {
+                return f32::INFINITY;
+            }
+            1.0 / nm
+        } else {
+            1.0
+        };
+        let mut sum = 0u32;
+        if self.metric == Metric::Cosine {
+            for (w_idx, (vc, mc)) in v.chunks(64).zip(self.means.chunks(64)).enumerate() {
+                let mut word = 0u64;
+                for (bit, (&x, &m)) in vc.iter().zip(mc).enumerate() {
+                    if !x.is_finite() {
+                        return f32::INFINITY;
+                    }
+                    if ((x as f64) * inv_norm) >= (m as f64) {
+                        word |= 1u64 << bit;
+                    }
+                }
+                sum += (word ^ q.words[w_idx]).count_ones();
+            }
+        } else {
+            for (w_idx, (vc, mc)) in v.chunks(64).zip(self.means.chunks(64)).enumerate() {
+                let mut word = 0u64;
+                for (bit, (&x, &m)) in vc.iter().zip(mc).enumerate() {
+                    if !x.is_finite() {
+                        return f32::INFINITY;
+                    }
+                    if x >= m {
+                        word |= 1u64 << bit;
+                    }
+                }
+                sum += (word ^ q.words[w_idx]).count_ones();
+            }
+        }
+        sum as f32
     }
 
     /// Prefetch node `x`'s packed bit words into L1 cache.
@@ -591,5 +655,89 @@ mod tests {
             )
             .is_none()
         );
+        // Non-zero padding bits beyond `dim % 64` are rejected.
+        assert!(
+            BqTable::from_mapped(
+                65,
+                1,
+                2,
+                Metric::Cosine,
+                Slice::Owned(vec![0.0; 65]),
+                Slice::Owned(vec![0u64, 1u64 << 1]), // bit 1 is padding for dim=65
+            )
+            .is_none()
+        );
+        assert!(
+            BqTable::from_mapped(
+                65,
+                1,
+                2,
+                Metric::Cosine,
+                Slice::Owned(vec![0.0; 65]),
+                Slice::Owned(vec![u64::MAX, 1u64]), // only bit 0 is valid for dim=65
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn bq_dist_f32_matches_packed_and_mean_reduction_is_thread_deterministic() {
+        let dim = 130;
+        let n = 1_024usize;
+        // Mix large opposite magnitudes with small boundary residuals so regrouped
+        // floating-point reductions would drift across thread counts.
+        let mut vecs = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut v = vec![0.0f32; dim];
+            for (d, slot) in v.iter_mut().enumerate() {
+                let big = match (i + d) % 3 {
+                    0 => 1.0e7f32,
+                    1 => -1.0e7f32,
+                    _ => 0.0f32,
+                };
+                let tiny = (((i * 17 + d * 31) % 7) as f32 - 3.0) * 1.0e-3;
+                *slot = big + tiny;
+            }
+            vecs.push(v);
+        }
+        let seg = make_segment(&vecs);
+        let nodes: Vec<u32> = (0..n as u32).collect();
+
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+
+        for metric in [Metric::Cosine, Metric::Euclidean, Metric::Dot] {
+            let bq1 = pool1.install(|| match BqTable::build(&seg, &nodes, metric, &|| false) {
+                BqBuild::Ready(t) => t,
+                _ => panic!("expected Ready"),
+            });
+            let bq4 = pool4.install(|| match BqTable::build(&seg, &nodes, metric, &|| false) {
+                BqBuild::Ready(t) => t,
+                _ => panic!("expected Ready"),
+            });
+            let m1: Vec<u32> = bq1.means_slice().iter().map(|x| x.to_bits()).collect();
+            let m4: Vec<u32> = bq4.means_slice().iter().map(|x| x.to_bits()).collect();
+            assert_eq!(m1, m4, "means must be bit-identical across thread counts ({metric:?})");
+            assert_eq!(
+                bq1.codes_slice(),
+                bq4.codes_slice(),
+                "codes must be bit-identical across thread counts ({metric:?})"
+            );
+
+            let q = &vecs[7];
+            let qn = norm(q);
+            let bq_q = bq1.prepare_query(q, qn).unwrap();
+            for i in [0u32, 1, 17, 511, 1023] {
+                let packed = bq1.dist(i, &bq_q);
+                let live = bq1.dist_f32(seg.row(i as usize), seg.norms[i as usize], &bq_q);
+                assert_eq!(packed, live, "live streaming Hamming must match packed ({metric:?})");
+            }
+        }
     }
 }

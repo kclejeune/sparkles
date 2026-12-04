@@ -678,6 +678,11 @@ impl F16Table {
         if dim == 0 || n == 0 {
             return F16Build::Ineligible;
         }
+        // Protect explicit F16 traversal against severe common-offset precision loss on
+        // Euclidean and dot-product data (same guard as HalfSpace HNSW construction).
+        if metric != Metric::Cosine && super::index::HalfSpace::has_severe_offset(seg, node_rows) {
+            return F16Build::Ineligible;
+        }
         let Some(total) = n.checked_mul(dim) else {
             return F16Build::Ineligible;
         };
@@ -746,15 +751,19 @@ impl F16Table {
             if qnorm == 0.0 || !qnorm.is_finite() {
                 return None;
             }
-            let mut buf = Vec::with_capacity(self.dim);
-            for &x in query {
-                let v = x / qnorm;
-                if !v.is_finite() {
-                    return None;
+            // Stream normalization through a fixed stack chunk so no extra heap scratch is
+            // allocated beyond `q_f16` (matching `F16Table::query_bytes`).
+            let mut buf = [0.0f32; 64];
+            for (src, dst) in query.chunks(64).zip(q_f16.chunks_mut(64)) {
+                for (b, &x) in buf.iter_mut().zip(src) {
+                    let v = x / qnorm;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    *b = v;
                 }
-                buf.push(v);
+                super::fast::to_f16(&buf[..src.len()], dst);
             }
-            super::fast::to_f16(&buf, &mut q_f16);
         } else {
             if query.iter().any(|x| !x.is_finite() || x.abs() > 65_000.0) {
                 return None;
@@ -910,12 +919,13 @@ impl QuantTable {
             Quantization::Pq {
                 subspaces, bits, ..
             } => {
-                let Some(est) =
-                    PqTable::estimated_bytes(node_rows.len(), seg.dim, subspaces, bits)
+                // Budget the peak training + encoding scratch, not just the final table.
+                let Some(peak) =
+                    PqTable::training_peak_bytes(node_rows.len(), seg.dim, subspaces, bits)
                 else {
                     return QuantBuild::None;
                 };
-                if used_bytes.saturating_add(est) > budget {
+                if used_bytes.checked_add(peak).is_none_or(|t| t > budget) {
                     return QuantBuild::None;
                 }
                 match PqTable::build(seg, node_rows, metric, subspaces, bits, cancel) {
@@ -957,7 +967,7 @@ impl QuantTable {
         }
     }
 
-    /// Approximate graph distance from node `x` to `q` (lower is nearer).
+    /// Approximate graph distance from frozen node `x` to `q` (lower is nearer).
     #[inline]
     pub(crate) fn dist(&self, x: u32, q: &QuantQuery<'_>) -> f32 {
         match (self, q) {
@@ -966,6 +976,25 @@ impl QuantTable {
             (QuantTable::Bq(t), QuantQuery::Bq(qq)) => t.dist(x, qq),
             (QuantTable::Pq(t), QuantQuery::Pq(qq)) => t.dist(x, qq),
             _ => unreachable!("QuantQuery variant must match QuantTable variant"),
+        }
+    }
+
+    /// Approximate graph distance from an unquantized live-layer vector `v` to `q`, on the
+    /// exact same distance scale as [`Self::dist`] (streaming Hamming for BQ; `graph_dist`
+    /// for SQ8, F16, and PQ).
+    #[inline]
+    pub(crate) fn dist_live(
+        &self,
+        metric: Metric,
+        query: &[f32],
+        qnorm: f32,
+        v: &[f32],
+        v_norm: f32,
+        q: &QuantQuery<'_>,
+    ) -> f32 {
+        match (self, q) {
+            (QuantTable::Bq(t), QuantQuery::Bq(qq)) => t.dist_f32(v, v_norm, qq),
+            _ => super::graph_dist(metric, query, qnorm, v, v_norm),
         }
     }
 

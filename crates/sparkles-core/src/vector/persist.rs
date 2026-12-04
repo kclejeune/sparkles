@@ -334,23 +334,35 @@ impl Mapped {
             return Err(bad("section table out of bounds"));
         }
         let mut table = Vec::with_capacity(sections);
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(sections);
         for i in 0..sections {
-            let (o, l) = (
-                u64_at(HEADER + i * 16) as usize,
-                u64_at(HEADER + i * 16 + 8) as usize,
-            );
-            if !o.is_multiple_of(ALIGN) || o < table_end || o.checked_add(l).is_none_or(|e| e > f0)
-            {
+            let (Some(o), Some(l)) = (
+                usize::try_from(u64_at(HEADER + i * 16)).ok(),
+                usize::try_from(u64_at(HEADER + i * 16 + 8)).ok(),
+            ) else {
+                return Err(bad("section out of bounds"));
+            };
+            let Some(end) = o.checked_add(l) else {
+                return Err(bad("section out of bounds"));
+            };
+            if !o.is_multiple_of(ALIGN) || o < table_end || end > f0 {
                 return Err(bad("section out of bounds"));
             }
             table.push((o, l));
+            spans.push((o, end));
+        }
+        spans.sort_unstable();
+        if spans.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err(bad("overlapping sections"));
         }
         let mut parts: Vec<&[u8]> = vec![&map[0..table_end]];
         parts.extend(table.iter().take(2).map(|&(o, l)| &map[o..o + l]));
         if crc32(&parts) != u32_at(f0) {
             return Err(bad("checksum mismatch"));
         }
-        if verify_data {
+        // Always verify v2 payload checksums on open so corrupted quantized payloads (PQ
+        // codes/centroids, BQ means/codes/padding bits, F16 codes) are caught immediately.
+        if verify_data || version == FILE_VERSION_V2 {
             let rest: Vec<&[u8]> = table.iter().skip(2).map(|&(o, l)| &map[o..o + l]).collect();
             if crc32(&rest) != u32_at(f0 + 4) {
                 return Err(bad("data checksum mismatch"));
@@ -500,5 +512,29 @@ mod tests {
                 "unexpected error for version {bad_ver}: {err:?}"
             );
         }
+
+        // Overlapping sections (even with recomputed checksums) are cleanly refused.
+        let mut raw = std::fs::read(&p2).unwrap();
+        // Point section 3 at the exact same offset/len as section 2.
+        let sec2_entry = raw[HEADER + 2 * 16..HEADER + 3 * 16].to_vec();
+        raw[HEADER + 3 * 16..HEADER + 4 * 16].copy_from_slice(&sec2_entry);
+        let table_end = HEADER + 4 * 16;
+        let f0 = raw.len() - FOOTER;
+        let s0_off = u64::from_le_bytes(raw[HEADER..HEADER + 8].try_into().unwrap()) as usize;
+        let s0_len = u64::from_le_bytes(raw[HEADER + 8..HEADER + 16].try_into().unwrap()) as usize;
+        let s1_off = u64::from_le_bytes(raw[HEADER + 16..HEADER + 24].try_into().unwrap()) as usize;
+        let s1_len = u64::from_le_bytes(raw[HEADER + 24..HEADER + 32].try_into().unwrap()) as usize;
+        let new_hcrc = crc32(&[
+            &raw[0..table_end],
+            &raw[s0_off..s0_off + s0_len],
+            &raw[s1_off..s1_off + s1_len],
+        ]);
+        raw[f0..f0 + 4].copy_from_slice(&new_hcrc.to_le_bytes());
+        let p_ov = file_of(d.path(), "overlap");
+        std::fs::write(&p_ov, &raw).unwrap();
+        assert!(matches!(
+            Mapped::open(&p_ov, Some(&id), false),
+            Err(Problem::Unusable(ref s)) if s.contains("overlapping")
+        ));
     }
 }

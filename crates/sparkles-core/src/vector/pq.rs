@@ -120,7 +120,56 @@ impl PqTable {
             .checked_add(TABLE_OVERHEAD_BYTES)
     }
 
-    /// Bytes required to hold a prepared [`PqQuery`] lookup table.
+    /// Estimated peak memory footprint (in bytes) during PQ codebook training and encoding,
+    /// including training index buffer, concurrent per-subspace clustering buffers, and
+    /// final codebook + codes. Returns `None` on overflow or invalid parameters.
+    pub(crate) fn training_peak_bytes(
+        nodes: usize,
+        dim: usize,
+        subspaces: usize,
+        bits: u8,
+    ) -> Option<u64> {
+        let final_table = Self::estimated_bytes(nodes, dim, subspaces, bits)?;
+        let m = Self::resolve_subspaces(dim, subspaces);
+        let train_n = nodes.min(MAX_TRAIN_SAMPLES);
+        let k = (1usize << bits).min(train_n.max(1));
+        let max_w = dim.div_ceil(m);
+        let centroids = (k as u64)
+            .checked_mul(dim as u64)?
+            .checked_mul(size_of::<f32>() as u64)?;
+
+        // Phase 1 (k-means training): training node indices + accumulated subspace
+        // codebooks + active worker clustering scratch (pts, min_d, assign, errors,
+        // sums, counts, centroids_sub).
+        let active = rayon::current_num_threads().min(m).max(1) as u64;
+        let train_indices = (train_n as u64).checked_mul(size_of::<u32>() as u64)?;
+        let per_sub_pts = (train_n as u64)
+            .checked_mul(max_w as u64)?
+            .checked_mul(size_of::<f32>() as u64)?;
+        let per_sub_work = (train_n as u64)
+            .checked_mul((size_of::<f64>() * 2 + size_of::<usize>()) as u64)?
+            .checked_add(
+                (k as u64)
+                    .checked_mul(max_w as u64)?
+                    .checked_mul((size_of::<f64>() + size_of::<f32>()) as u64)?,
+            )?
+            .checked_add((k as u64).checked_mul(size_of::<usize>() as u64)?)?;
+        let active_scratch = active.checked_mul(per_sub_pts.checked_add(per_sub_work)?)?;
+        // Flatten holds both `sub_codebooks` and `centroids` briefly.
+        let train_peak = train_indices
+            .checked_add(centroids)?
+            .checked_add(centroids.max(active_scratch))?;
+
+        // Phase 2 (encoding): `centroids` + `codes` + per-worker `dim` f32 normalization buf.
+        let encode_scratch = (rayon::current_num_threads().max(1) as u64)
+            .checked_mul(dim as u64)?
+            .checked_mul(size_of::<f32>() as u64)?;
+        let encode_peak = final_table.checked_add(encode_scratch)?;
+
+        Some(train_peak.max(encode_peak))
+    }
+
+    /// Bytes required to hold a prepared [`PqQuery`] lookup table (no extra heap scratch).
     pub(crate) fn query_bytes(&self) -> u64 {
         (self.m as u64)
             .saturating_mul(self.k_centroids as u64)
@@ -239,72 +288,51 @@ impl PqTable {
         let cancelled = AtomicBool::new(false);
         let ineligible = AtomicBool::new(false);
 
-        // Build deterministic evenly strided training sample (unit-normalized for Cosine).
-        let mut train = vec![0.0f32; train_n * dim];
-        train
-            .par_chunks_mut(dim)
-            .enumerate()
-            .for_each(|(ti, out)| {
-                if cancelled.load(Ordering::Relaxed) || ineligible.load(Ordering::Relaxed) {
-                    return;
+        // Deterministic evenly strided training sample indices (avoids materializing a
+        // duplicate full `train_n * dim` f32 matrix alongside per-subspace buffers).
+        let mut train_rows = Vec::with_capacity(train_n);
+        for ti in 0..train_n {
+            if ti & 255 == 255 && cancel() {
+                return PqBuild::Cancelled;
+            }
+            let node_idx = (ti as u64 * n as u64 / train_n as u64) as usize;
+            let r = node_rows[node_idx];
+            if metric == Metric::Cosine {
+                let nm = seg.norms[r as usize] as f64;
+                if nm == 0.0 || !nm.is_finite() {
+                    return PqBuild::Ineligible;
                 }
-                if ti & 63 == 0 && cancel() {
-                    cancelled.store(true, Ordering::Relaxed);
-                    return;
-                }
-                let node_idx = (ti as u64 * n as u64 / train_n as u64) as usize;
-                let r = node_rows[node_idx] as usize;
-                let row = seg.row(r);
-                let inv_norm = if metric == Metric::Cosine {
-                    let nm = seg.norms[r] as f64;
-                    if nm == 0.0 || !nm.is_finite() {
-                        ineligible.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                    1.0 / nm
-                } else {
-                    1.0
-                };
-                for (dst, &x) in out.iter_mut().zip(row) {
-                    let v = ((x as f64) * inv_norm) as f32;
-                    if !v.is_finite() {
-                        ineligible.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                    *dst = v;
-                }
-            });
-
-        if cancelled.load(Ordering::Relaxed) || cancel() {
-            return PqBuild::Cancelled;
-        }
-        if ineligible.load(Ordering::Relaxed) {
-            return PqBuild::Ineligible;
+            }
+            train_rows.push(r);
         }
 
-        // Train each subspace codebook in parallel with deterministic k-means++ + Lloyd.
+        // Train each subspace codebook in parallel with deterministic f64 k-means++ + Lloyd.
         let sub_codebooks: Vec<Vec<f32>> = (0..m)
             .into_par_iter()
             .map(|s| {
                 let (start, end) = subspace_range(dim, m, s);
                 let w = end - start;
                 train_subspace_kmeans(
-                    &train,
-                    train_n,
-                    dim,
+                    seg,
+                    &train_rows,
+                    metric,
                     start,
                     w,
                     k_centroids,
                     s,
                     &cancelled,
+                    &ineligible,
                     cancel,
                 )
             })
             .collect();
-        drop(train);
+        drop(train_rows);
 
         if cancelled.load(Ordering::Relaxed) || cancel() {
             return PqBuild::Cancelled;
+        }
+        if ineligible.load(Ordering::Relaxed) {
+            return PqBuild::Ineligible;
         }
 
         let mut centroids = Vec::with_capacity(total_centroids);
@@ -316,7 +344,9 @@ impl PqTable {
         }
         debug_assert_eq!(centroids.len(), total_centroids);
 
-        // Encode every node vector into `m` centroid indices in parallel.
+        // Encode every node vector into `m` centroid indices in parallel using f64
+        // distances (preserving distinct subnormal & extreme finite vectors) with
+        // fine-grained cancellation polling.
         let mut codes = vec![0u8; total_codes];
         codes
             .par_chunks_mut(m)
@@ -328,7 +358,7 @@ impl PqTable {
                     if cancelled.load(Ordering::Relaxed) || ineligible.load(Ordering::Relaxed) {
                         return;
                     }
-                    if idx & 63 == 0 && cancel() {
+                    if idx & 15 == 0 && cancel() {
                         cancelled.store(true, Ordering::Relaxed);
                         return;
                     }
@@ -356,13 +386,22 @@ impl PqTable {
                         }
                         row
                     };
+                    let mut ops = 0usize;
                     for (s, out_code) in out_codes.iter_mut().enumerate() {
                         let (start, end) = subspace_range(dim, m, s);
                         let w = end - start;
+                        ops += k_centroids.saturating_mul(w);
+                        if ops >= 16_384 {
+                            ops = 0;
+                            if cancelled.load(Ordering::Relaxed) || cancel() {
+                                cancelled.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        }
                         let sub = &src[start..end];
                         let cb_base = start * k_centroids;
                         let cb = &centroids[cb_base..cb_base + k_centroids * w];
-                        *out_code = nearest_centroid(sub, cb, k_centroids, w) as u8;
+                        *out_code = nearest_centroid_f64(sub, cb, k_centroids, w) as u8;
                     }
                 },
             );
@@ -387,7 +426,9 @@ impl PqTable {
     }
 
     /// Precompute the `m * k_centroids` Asymmetric Distance Computation lookup table for
-    /// `query`. Returns `None` if `query` cannot produce finite LUT entries.
+    /// `query` with zero extra heap scratch beyond `lut`. Returns `None` if `query`
+    /// cannot produce finite, rank-preserving LUT entries (triggering exact `f32`
+    /// traversal).
     pub(crate) fn prepare_query(&self, query: &[f32], qnorm: f32) -> Option<PqQuery> {
         if query.len() != self.dim || query.iter().any(|x| !x.is_finite()) {
             return None;
@@ -401,39 +442,41 @@ impl PqTable {
         } else {
             1.0
         };
-        let mut q_buf = Vec::new();
-        let q_vec: &[f32] = if self.metric == Metric::Cosine {
-            q_buf.reserve(self.dim);
-            for &x in query {
-                let v = ((x as f64) * inv_norm) as f32;
-                if !v.is_finite() {
-                    return None;
-                }
-                q_buf.push(v);
-            }
-            &q_buf
-        } else {
-            query
-        };
 
         let mut lut = vec![0.0f32; self.m * self.k_centroids];
+        let mut worst_sum = 0.0f64;
         for s in 0..self.m {
             let (start, end) = subspace_range(self.dim, self.m, s);
             let w = end - start;
-            let q_sub = &q_vec[start..end];
+            let q_sub = &query[start..end];
             let cb_base = start * self.k_centroids;
             let lut_sub = &mut lut[s * self.k_centroids..(s + 1) * self.k_centroids];
+            let mut sub_max_abs = 0.0f64;
             for (c, slot) in lut_sub.iter_mut().enumerate() {
                 let cent = &self.centroids[cb_base + c * w..cb_base + (c + 1) * w];
-                let val = match self.metric {
-                    Metric::Euclidean => sub_l2sq(q_sub, cent),
-                    Metric::Cosine | Metric::Dot => -sub_dot(q_sub, cent),
+                let val_f64 = match self.metric {
+                    Metric::Euclidean => sub_l2sq_f64(q_sub, cent),
+                    Metric::Cosine => -(sub_dot_f64(q_sub, cent) * inv_norm),
+                    Metric::Dot => -sub_dot_f64(q_sub, cent),
                 };
+                if !val_f64.is_finite() {
+                    return None;
+                }
+                let val = val_f64 as f32;
                 if !val.is_finite() {
                     return None;
                 }
+                // Reject severe underflow that collapses distinct non-zero distances to 0.
+                if val_f64 != 0.0 && val == 0.0 && self.metric != Metric::Cosine {
+                    return None;
+                }
+                sub_max_abs = sub_max_abs.max(val_f64.abs());
                 *slot = val;
             }
+            worst_sum += sub_max_abs;
+        }
+        if !worst_sum.is_finite() || worst_sum > (f32::MAX as f64) * 0.5 {
+            return None;
         }
         Some(PqQuery { lut })
     }
@@ -516,31 +559,33 @@ impl PqTable {
     }
 }
 
+/// Squared L2 distance in `f64` so subnormal differences never underflow to 0 and
+/// extreme finite `f32` separations never overflow to `+inf`.
 #[inline]
-fn sub_l2sq(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum = 0.0f32;
+fn sub_l2sq_f64(a: &[f32], b: &[f32]) -> f64 {
+    let mut sum = 0.0f64;
     for (&x, &y) in a.iter().zip(b) {
-        let d = x - y;
+        let d = (x as f64) - (y as f64);
         sum += d * d;
     }
     sum
 }
 
 #[inline]
-fn sub_dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum = 0.0f32;
+fn sub_dot_f64(a: &[f32], b: &[f32]) -> f64 {
+    let mut sum = 0.0f64;
     for (&x, &y) in a.iter().zip(b) {
-        sum += x * y;
+        sum += (x as f64) * (y as f64);
     }
     sum
 }
 
 #[inline]
-fn nearest_centroid(sub: &[f32], centroids: &[f32], k: usize, w: usize) -> usize {
+fn nearest_centroid_f64(sub: &[f32], centroids: &[f32], k: usize, w: usize) -> usize {
     let mut best_c = 0usize;
-    let mut best_d = f32::INFINITY;
+    let mut best_d = f64::INFINITY;
     for c in 0..k {
-        let d = sub_l2sq(sub, &centroids[c * w..(c + 1) * w]);
+        let d = sub_l2sq_f64(sub, &centroids[c * w..(c + 1) * w]);
         if d < best_d {
             best_d = d;
             best_c = c;
@@ -562,28 +607,55 @@ fn splitmix_unit_f64(z: &mut u64) -> f64 {
     ((splitmix_next(z) >> 11) as f64) / ((1u64 << 53) as f64)
 }
 
-/// Train one subspace's `k` centroids of width `w` with deterministic k-means++ seeding
-/// and Lloyd updates (empty clusters re-seeded to the highest-error sample).
+/// Train one subspace's `k` centroids of width `w` directly from `seg` with deterministic
+/// `f64` k-means++ seeding, Lloyd updates (re-seeding empty clusters followed by another
+/// assignment pass), and fine-grained cancellation polling.
 #[allow(clippy::too_many_arguments)]
 fn train_subspace_kmeans(
-    train: &[f32],
-    train_n: usize,
-    dim: usize,
+    seg: &Segment,
+    train_rows: &[u32],
+    metric: Metric,
     start: usize,
     w: usize,
     k: usize,
     subspace_idx: usize,
     cancelled: &AtomicBool,
+    ineligible: &AtomicBool,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> Vec<f32> {
     let mut centroids = vec![0.0f32; k * w];
-    if cancelled.load(Ordering::Relaxed) {
+    if cancelled.load(Ordering::Relaxed) || ineligible.load(Ordering::Relaxed) {
         return centroids;
     }
-    // Extract contiguous subspace matrix for cache-friendly inner loops.
+    let train_n = train_rows.len();
+    // Extract contiguous subspace matrix directly from `seg` (unit-normalized for Cosine).
     let mut pts = Vec::with_capacity(train_n * w);
-    for i in 0..train_n {
-        pts.extend_from_slice(&train[i * dim + start..i * dim + start + w]);
+    for (ti, &r) in train_rows.iter().enumerate() {
+        if ti & 255 == 255 && (cancelled.load(Ordering::Relaxed) || cancel()) {
+            cancelled.store(true, Ordering::Relaxed);
+            return centroids;
+        }
+        let row = seg.row(r as usize);
+        let sub = &row[start..start + w];
+        if metric == Metric::Cosine {
+            let inv = 1.0 / (seg.norms[r as usize] as f64);
+            for &x in sub {
+                let v = ((x as f64) * inv) as f32;
+                if !v.is_finite() {
+                    ineligible.store(true, Ordering::Relaxed);
+                    return centroids;
+                }
+                pts.push(v);
+            }
+        } else {
+            for &x in sub {
+                if !x.is_finite() {
+                    ineligible.store(true, Ordering::Relaxed);
+                    return centroids;
+                }
+                pts.push(x);
+            }
+        }
     }
     if k >= train_n {
         centroids[..train_n * w].copy_from_slice(&pts);
@@ -591,33 +663,41 @@ fn train_subspace_kmeans(
     }
 
     let mut rng = SEED ^ (subspace_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    // k-means++ initialization
+    // k-means++ initialization using f64 squared distances.
     let first = (splitmix_next(&mut rng) as usize) % train_n;
     centroids[0..w].copy_from_slice(&pts[first * w..(first + 1) * w]);
     let mut min_d = vec![f64::INFINITY; train_n];
+    let mut ops = 0usize;
     for c in 1..k {
-        if c & 15 == 0 && (cancelled.load(Ordering::Relaxed) || cancel()) {
-            cancelled.store(true, Ordering::Relaxed);
-            return centroids;
-        }
         let prev = &centroids[(c - 1) * w..c * w];
         let mut total = 0.0f64;
         for (i, d_slot) in min_d.iter_mut().enumerate() {
-            let d = sub_l2sq(&pts[i * w..(i + 1) * w], prev) as f64;
+            ops += w;
+            if ops >= 16_384 {
+                ops = 0;
+                if cancelled.load(Ordering::Relaxed) || cancel() {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return centroids;
+                }
+            }
+            let d = sub_l2sq_f64(&pts[i * w..(i + 1) * w], prev);
             if d < *d_slot {
                 *d_slot = d;
             }
-            if d_slot.is_finite() {
+            if d_slot.is_finite() && *d_slot > 0.0 {
                 total += *d_slot;
             }
         }
         let chosen = if total > 0.0 && total.is_finite() {
             let mut target = splitmix_unit_f64(&mut rng) * total;
-            let mut pick = train_n - 1;
+            let mut pick = (first + c) % train_n;
             for (i, &d) in min_d.iter().enumerate() {
+                if !d.is_finite() || d <= 0.0 {
+                    continue;
+                }
+                pick = i;
                 target -= d;
                 if target <= 0.0 {
-                    pick = i;
                     break;
                 }
             }
@@ -628,9 +708,10 @@ fn train_subspace_kmeans(
         centroids[c * w..(c + 1) * w].copy_from_slice(&pts[chosen * w..(chosen + 1) * w]);
     }
 
-    // Lloyd iterations
+    // Lloyd iterations with f64 distances, fine-grained cancellation polling, and a
+    // guaranteed reassignment pass after any empty-cluster re-seeding.
     let mut assign = vec![usize::MAX; train_n];
-    let mut errors = vec![0.0f32; train_n];
+    let mut errors = vec![0.0f64; train_n];
     let mut sums = vec![0.0f64; k * w];
     let mut counts = vec![0usize; k];
 
@@ -642,12 +723,21 @@ fn train_subspace_kmeans(
         sums.fill(0.0);
         counts.fill(0);
         let mut changed = 0usize;
+        let mut ops = 0usize;
         for i in 0..train_n {
+            ops += k.saturating_mul(w);
+            if ops >= 16_384 {
+                ops = 0;
+                if cancelled.load(Ordering::Relaxed) || cancel() {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return centroids;
+                }
+            }
             let pt = &pts[i * w..(i + 1) * w];
             let mut best_c = 0usize;
-            let mut best_d = f32::INFINITY;
+            let mut best_d = f64::INFINITY;
             for c in 0..k {
-                let d = sub_l2sq(pt, &centroids[c * w..(c + 1) * w]);
+                let d = sub_l2sq_f64(pt, &centroids[c * w..(c + 1) * w]);
                 if d < best_d {
                     best_d = d;
                     best_c = c;
@@ -664,25 +754,31 @@ fn train_subspace_kmeans(
                 *s_val += x as f64;
             }
         }
-        let mut max_shift = 0.0f32;
+        let mut max_shift = 0.0f64;
+        let mut reseeded = false;
         for c in 0..k {
             if counts[c] > 0 {
                 let inv = 1.0 / counts[c] as f64;
                 let cent = &mut centroids[c * w..(c + 1) * w];
                 let sum_slice = &sums[c * w..(c + 1) * w];
-                let mut shift = 0.0f32;
+                let mut shift = 0.0f64;
                 for (cv, &sv) in cent.iter_mut().zip(sum_slice) {
                     let next = (sv * inv) as f32;
-                    let diff = next - *cv;
+                    let diff = (next as f64) - (*cv as f64);
                     shift += diff * diff;
                     *cv = next;
                 }
                 max_shift = max_shift.max(shift);
             } else {
                 // Re-seed empty cluster to the point with highest current squared error.
+                reseeded = true;
                 let mut worst_i = 0usize;
-                let mut worst_e = -1.0f32;
+                let mut worst_e = -1.0f64;
                 for (i, &e) in errors.iter().enumerate() {
+                    if i & 1023 == 1023 && (cancelled.load(Ordering::Relaxed) || cancel()) {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return centroids;
+                    }
                     if e > worst_e {
                         worst_e = e;
                         worst_i = i;
@@ -691,10 +787,9 @@ fn train_subspace_kmeans(
                 errors[worst_i] = 0.0;
                 centroids[c * w..(c + 1) * w]
                     .copy_from_slice(&pts[worst_i * w..(worst_i + 1) * w]);
-                max_shift = f32::INFINITY;
             }
         }
-        if changed == 0 || max_shift < 1e-6 {
+        if !reseeded && (changed == 0 || max_shift < 1e-12) {
             break;
         }
     }
@@ -860,6 +955,68 @@ mod tests {
                 Slice::Owned(vec![0, 4]), // code 4 >= k_centroids (4)
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn pq_preserves_subnormals_extremes_small_n_duplicates_and_wide_subspace_cancel() {
+        // 1) Distinct 1D subnormals must get distinct codes (f64 distances avoid f32 underflow).
+        let sub_seg = make_segment(&[vec![1e-42f32], vec![2e-42f32]]);
+        let pq_sub = match PqTable::build(&sub_seg, &[0, 1], Metric::Dot, 1, 8, &|| false) {
+            PqBuild::Ready(t) => t,
+            _ => panic!("expected Ready for subnormals"),
+        };
+        assert_ne!(
+            pq_sub.codes_slice()[0],
+            pq_sub.codes_slice()[1],
+            "distinct subnormals must map to distinct PQ codes"
+        );
+        let q_big = [1e38f32];
+        let pq_q = pq_sub.prepare_query(&q_big, norm(&q_big)).unwrap();
+        let d0 = pq_sub.dist(0, &pq_q);
+        let d1 = pq_sub.dist(1, &pq_q);
+        assert!(d0.is_finite() && d1.is_finite() && d1 < d0, "d0={d0}, d1={d1}");
+
+        // 2) Extreme finite vectors (±1e30) stay distinct without +inf collapse.
+        let ext_seg = make_segment(&[vec![-1e30f32, 1e30], vec![1e30f32, -1e30]]);
+        let pq_ext = match PqTable::build(&ext_seg, &[0, 1], Metric::Dot, 1, 8, &|| false) {
+            PqBuild::Ready(t) => t,
+            _ => panic!("expected Ready for extreme finite values"),
+        };
+        assert_ne!(pq_ext.codes_slice()[0], pq_ext.codes_slice()[1]);
+
+        // 3) Small N (N=1) and all-duplicate samples build cleanly.
+        let one_seg = make_segment(&[vec![1.0, 2.0, 3.0, 4.0]]);
+        assert!(matches!(
+            PqTable::build(&one_seg, &[0], Metric::Euclidean, 2, 4, &|| false),
+            PqBuild::Ready(_)
+        ));
+        let dup_seg = make_segment(&vec![vec![3.0, -1.0, 2.0, 0.5]; 64]);
+        let dup_nodes: Vec<u32> = (0..64).collect();
+        assert!(matches!(
+            PqTable::build(&dup_seg, &dup_nodes, Metric::Euclidean, 2, 4, &|| false),
+            PqBuild::Ready(_)
+        ));
+
+        // 4) Single wide subspace (m=1, dim=256, n=600) interrupts mid-Lloyd loop on cancel.
+        let wide_vecs: Vec<Vec<f32>> = (0..600)
+            .map(|i| (0..256).map(|d| ((i * 19 + d * 7) as f32 * 0.05).sin()).collect())
+            .collect();
+        let wide_seg = make_segment(&wide_vecs);
+        let wide_nodes: Vec<u32> = (0..600).collect();
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let res = PqTable::build(&wide_seg, &wide_nodes, Metric::Euclidean, 1, 8, &|| {
+            polls.fetch_add(1, Ordering::Relaxed) >= 4
+        });
+        assert!(matches!(res, PqBuild::Cancelled));
+        assert!(polls.load(Ordering::Relaxed) >= 4);
+
+        // 5) Training peak estimate exceeds resident table bytes (accounts for scratch).
+        let final_b = PqTable::estimated_bytes(2_000, 128, 16, 8).unwrap();
+        let peak_b = PqTable::training_peak_bytes(2_000, 128, 16, 8).unwrap();
+        assert!(
+            peak_b > final_b,
+            "training peak ({peak_b}) must exceed final table ({final_b})"
         );
     }
 }

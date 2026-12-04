@@ -7,8 +7,7 @@
 //! result is the best rows among the graph's candidates and the inserted rows.
 
 use super::cache::{
-    CachedResult, FilterSignature, MAX_CACHED_DELTA_ROWS, MAX_CACHED_GRAPHS, MAX_CACHED_SUBJECTS,
-    VectorCacheKey,
+    CacheKeyRef, CachedResult, MAX_CACHED_DELTA_ROWS, MAX_CACHED_GRAPHS, MAX_CACHED_SUBJECTS,
 };
 use super::config::SearchMode;
 use super::hnsw::{self, NodeMask};
@@ -405,6 +404,14 @@ pub(crate) fn search_with_admit(
         Some(b) if b.segment.dim == dim => Base::Index(b),
         _ => Base::Implicit(gv.predicate(snap, q.pred, budget())?),
     };
+    // Acquire the live-layer read lock once for configured indexes so `live_revision`,
+    // cache lookup, ANN planning, delta coverage, and HNSW traversal observe one
+    // consistent live-layer snapshot.
+    let mut live_guard = match &base {
+        Base::Index(b) => Some(b.live.read()),
+        Base::Implicit(_) => None,
+    };
+    let live_revision = live_guard.as_deref().map_or(0, LiveState::revision);
     // the snapshot's changes to this predicate
     let pi = Perm::Pso.index();
     let lo = [q.pred, 0, 0, 0];
@@ -412,23 +419,26 @@ pub(crate) fn search_with_admit(
     let del_count = snap.delta.del[pi].count_between(&lo, &hi);
     let ins_count_cache = snap.delta.ins[pi].count_between(&lo, &hi);
 
-    // Per-generation bounded vector result cache lookup (skipped for uncacheable /
-    // historical snapshots, indexes still building, or oversized filters/deltas).
-    let cache_key = build_cache_key(
+    // Zero-allocation per-generation bounded vector result cache lookup (skipped for
+    // uncacheable / historical snapshots, indexes still building, or oversized filters).
+    let cache_draft = build_cache_key_draft(
         snap,
         q,
         configured.is_some(),
         &base,
+        live_revision,
         dim,
         ins_count_cache,
         del_count,
     );
-    if let Some(ref key) = cache_key
-        && let Some(cached) = gv.result_cache().get(key)
-    {
-        check()?;
-        admit((cached.hits.len() as u64).saturating_mul(size_of::<Hit>() as u64))?;
-        return Ok((cached.hits, cached.info));
+    if let Some(ref draft) = cache_draft {
+        let key_ref = draft.as_ref(q);
+        if let Some(cached) = gv
+            .result_cache()
+            .get_ref_with_admit(&key_ref, check, admit)?
+        {
+            return Ok((cached.hits, cached.info));
+        }
     }
     let del_est_bytes = table_bytes(table_capacity(del_count), size_of::<[u64; 3]>()) as u64;
     admit(del_est_bytes)?;
@@ -457,30 +467,33 @@ pub(crate) fn search_with_admit(
     };
     // Whether the graph answers, decided before the inserted rows are read: the rows its
     // live layer holds are then found through it and not scored here.
-    let mut live_guard = None;
     let mut plan: Option<std::result::Result<AnnPlan, Option<&'static str>>> = None;
     if let (Base::Index(b), Some(seg)) = (&base, seg) {
         match ann_eligible(snap, b, q) {
-            Err(reason) => plan = Some(Err(reason)),
+            Err(reason) => {
+                live_guard = None;
+                plan = Some(Err(reason));
+            }
             Ok(h) => {
-                let guard = b.live.read();
                 let planned = plan_ann(
                     &ctx,
                     b,
                     seg,
-                    &guard,
+                    live_guard.as_deref().expect("live read lock held for index"),
                     h,
                     deleted_in_graph,
                     del_bytes,
                     check,
                     admit,
                 )?;
-                if planned.is_ok() {
-                    live_guard = Some(guard);
+                if planned.is_err() {
+                    live_guard = None;
                 }
                 plan = Some(planned);
             }
         }
+    } else {
+        live_guard = None;
     }
     let mask_bytes = plan
         .as_ref()
@@ -639,32 +652,93 @@ pub(crate) fn search_with_admit(
         out.shrink_to_fit();
     }
     admit(hit_bytes(&out))?;
-    if let Some(key) = cache_key {
-        let effective_budget = budget().saturating_sub(gv.used_bytes());
-        gv.result_cache().insert_with_limit(
-            key,
-            CachedResult {
-                hits: out.clone(),
-                info: info.clone(),
-            },
-            effective_budget,
-        );
+    if let Some(ref draft) = cache_draft {
+        let key_ref = draft.as_ref(q);
+        let key_heap = key_ref.owned_heap_bytes();
+        let out_copy_bytes = (out.len() as u64)
+            .saturating_mul(size_of::<Hit>() as u64)
+            .saturating_add(info.index.as_ref().map_or(0, |s| s.len() as u64));
+        let effective_budget = budget().saturating_sub(gv.index_used_bytes());
+        if gv
+            .result_cache()
+            .can_fit_entry_bytes(key_heap, out_copy_bytes, effective_budget)
+        {
+            let fill_peak = hit_bytes(&out)
+                .saturating_add(key_heap)
+                .saturating_add(out_copy_bytes);
+            match admit(fill_peak) {
+                Ok(()) => {
+                    gv.result_cache().insert_with_limit(
+                        key_ref.to_owned_key(),
+                        CachedResult {
+                            hits: out.clone(),
+                            info: info.clone(),
+                        },
+                        effective_budget,
+                    );
+                }
+                Err(Error::BudgetExceeded(_)) => {
+                    // Tight query memory budget refuses transient cache-fill scratch
+                    // without failing the already-completed search.
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
     Ok((out, info))
 }
 
-/// Construct a sound per-generation [`VectorCacheKey`] if this query is eligible for
+/// Stack-backed cache key draft that avoids heap allocation during cache lookup and only
+/// materializes an owned [`super::cache::VectorCacheKey`] after cache-fill pre-admission.
+struct CacheKeyDraft {
+    generation_uid: u64,
+    snapshot_version: u64,
+    commit: u64,
+    pred: u64,
+    index_build_id: u64,
+    index_config_hash: u64,
+    live_revision: u64,
+    accepted_graphs: [u64; MAX_CACHED_GRAPHS],
+    accepted_len: usize,
+}
+
+impl CacheKeyDraft {
+    fn as_ref<'a>(&'a self, q: &'a Search<'_>) -> CacheKeyRef<'a> {
+        CacheKeyRef::new(
+            self.generation_uid,
+            self.snapshot_version,
+            self.commit,
+            self.pred,
+            self.index_build_id,
+            self.index_config_hash,
+            self.live_revision,
+            q.query,
+            q.metric,
+            q.k,
+            q.mode.exact,
+            q.mode.ef,
+            q.dedup,
+            q.distinct_subject,
+            &self.accepted_graphs[..self.accepted_len],
+            q.subjects,
+        )
+    }
+}
+
+/// Construct a zero-allocation stack [`CacheKeyDraft`] if this query is eligible for
 /// result caching; returns `None` if uncacheable (historical/uncommitted view, index
 /// still building, or oversized subject/graph/delta sets).
-fn build_cache_key(
+#[allow(clippy::too_many_arguments)]
+fn build_cache_key_draft(
     snap: &Snapshot,
     q: &Search<'_>,
     has_configured: bool,
     base: &Base,
+    live_revision: u64,
     dim: usize,
     ins_count: usize,
     del_count: usize,
-) -> Option<VectorCacheKey> {
+) -> Option<CacheKeyDraft> {
     if !snap.cacheable || snap.historical {
         return None;
     }
@@ -674,80 +748,87 @@ fn build_cache_key(
     if ins_count.saturating_add(del_count) > MAX_CACHED_DELTA_ROWS {
         return None;
     }
-    let (index_build_id, index_config_hash, live_nodes, base_graphs): (u64, u64, usize, Vec<u64>) =
-        match base {
-            Base::Index(b) => {
-                if b.hnsw_pending {
-                    return None;
-                }
-                if b.graph_rows.len() > MAX_CACHED_GRAPHS {
-                    return None;
-                }
-                let graphs: Vec<u64> = b.graph_rows.iter().map(|&(g, _)| g).collect();
-                (b.build_id, b.config.build_hash(), b.live.read().nodes(), graphs)
+    let mut all_graphs = [0u64; MAX_CACHED_GRAPHS];
+    let mut all_len = 0usize;
+    let (index_build_id, index_config_hash) = match base {
+        Base::Index(b) => {
+            if b.hnsw_pending || b.graph_rows.len() > MAX_CACHED_GRAPHS {
+                return None;
             }
-            Base::Implicit(pv) => {
-                if has_configured {
-                    // Configured index is still building its base segment.
+            for &(g, _) in b.graph_rows.iter() {
+                all_graphs[all_len] = g;
+                all_len += 1;
+            }
+            (b.build_id, b.config.build_hash())
+        }
+        Base::Implicit(pv) => {
+            if has_configured {
+                // Configured index is still building its base segment.
+                return None;
+            }
+            if let Some(seg) = pv.by_dim.get(&dim) {
+                if seg.graphs.len() > MAX_CACHED_GRAPHS {
                     return None;
                 }
-                let graphs = match pv.by_dim.get(&dim) {
-                    Some(seg) => {
-                        if seg.graphs.len() > MAX_CACHED_GRAPHS {
-                            return None;
-                        }
-                        seg.graphs.clone()
-                    }
-                    None => Vec::new(),
-                };
-                (0, 0, 0, graphs)
+                for &g in &seg.graphs {
+                    all_graphs[all_len] = g;
+                    all_len += 1;
+                }
             }
-        };
+            (0, 0)
+        }
+    };
 
-    let mut all_graphs = base_graphs;
     if ins_count > 0 || del_count > 0 {
         let pi = Perm::Pso.index();
         let lo = [q.pred, 0, 0, 0];
         let hi = [q.pred, u64::MAX, u64::MAX, u64::MAX];
+        let mut insert_graph = |gid: u64| -> bool {
+            if let Err(pos) = all_graphs[..all_len].binary_search(&gid) {
+                if all_len >= MAX_CACHED_GRAPHS {
+                    return false;
+                }
+                all_graphs.copy_within(pos..all_len, pos + 1);
+                all_graphs[pos] = gid;
+                all_len += 1;
+            }
+            true
+        };
         if ins_count > 0 {
             for k in snap.delta.ins[pi].range(lo..=hi) {
-                all_graphs.push(k[3]);
+                if !insert_graph(k[3]) {
+                    return None;
+                }
             }
         }
         if del_count > 0 {
             for k in snap.delta.del[pi].range(lo..=hi) {
-                all_graphs.push(k[3]);
+                if !insert_graph(k[3]) {
+                    return None;
+                }
             }
-        }
-        all_graphs.sort_unstable();
-        all_graphs.dedup();
-        if all_graphs.len() > MAX_CACHED_GRAPHS {
-            return None;
         }
     }
 
-    let accepted_graphs: Vec<u64> = all_graphs
-        .into_iter()
-        .filter(|&g| (q.graph)(g))
-        .collect();
-    let filter = FilterSignature::new(accepted_graphs, q.subjects.map(|s| s.to_vec()));
-    Some(VectorCacheKey::new(
-        snap.generation.uid,
-        snap.version,
-        snap.commit,
-        q.pred,
+    let mut accepted_len = 0usize;
+    for i in 0..all_len {
+        let g = all_graphs[i];
+        if (q.graph)(g) {
+            all_graphs[accepted_len] = g;
+            accepted_len += 1;
+        }
+    }
+    Some(CacheKeyDraft {
+        generation_uid: snap.generation.uid,
+        snapshot_version: snap.version,
+        commit: snap.commit,
+        pred: q.pred,
         index_build_id,
         index_config_hash,
-        live_nodes,
-        q.query,
-        q.metric,
-        q.k,
-        q.mode.exact,
-        q.mode.ef,
-        q.dedup,
-        q.distinct_subject,
-        filter,
-    ))
+        live_revision,
+        accepted_graphs: all_graphs,
+        accepted_len,
+    })
 }
 
 fn hit_bytes(hits: &Vec<Hit>) -> u64 {
@@ -783,9 +864,10 @@ fn inserted_rows_charged(
         return Ok((Vec::new(), 0, 0));
     }
     if let Some(l) = live
-        && l.is_caught_up(snap, ins_count as u64)
+        && q.subjects.is_none()
+        && let Some(covered) = l.caught_up_for_graph(snap, ins_count as u64, q.graph)
     {
-        return Ok((Vec::new(), ins_count as u64, 0));
+        return Ok((Vec::new(), covered, 0));
     }
     let mut top = BoundedTopK::new(q.metric, q.k.min(ins_count));
     let mut covered = 0u64;
@@ -799,11 +881,14 @@ fn inserted_rows_charged(
         if q.subjects.is_some_and(|s| s.binary_search(&k[1]).is_err()) {
             continue;
         }
-        if let Some(l) = live
-            && l.node_of(k[1], k[2]).is_some()
-        {
-            covered += (q.graph)(k[3]) as u64;
-            continue;
+        if let Some(l) = live {
+            if l.node_of(k[1], k[2]).is_some() {
+                covered += (q.graph)(k[3]) as u64;
+                continue;
+            }
+            if l.seen(k[1], k[2]) {
+                continue;
+            }
         }
         let Some(v) = gv.overlay_vector(snap, k[2]) else {
             continue;
@@ -1810,6 +1895,12 @@ impl Ctx<'_> {
                 graph_dist(q.metric, q.query, self.qnorm, seg.row(r), seg.norms[r])
             } else {
                 let (v, n) = live.vector(x);
+                if let (Some(qt), Some(qq)) = (quant, quant_query.as_ref()) {
+                    let d = qt.dist_live(q.metric, q.query, self.qnorm, v, n, qq);
+                    if d.is_finite() {
+                        return d;
+                    }
+                }
                 graph_dist(q.metric, q.query, self.qnorm, v, n)
             }
         };
@@ -4237,15 +4328,24 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(info.method, "hnsw", "{label}");
-                // Every returned hit must have the exact f32 score of the exact path.
+                // Every returned hit (not only those overlapping exact top-k) must match
+                // the exact f32 score computed directly over the segment bit-for-bit.
+                let built = snap.generation.vectors.built("emb").unwrap();
+                let seg = &built.segment;
+                let qn = norm(qv);
                 for g in &got {
-                    if let Some(e) = exact.iter().find(|e| (e.s, e.o, e.g) == (g.s, g.o, g.g)) {
-                        assert_eq!(
-                            g.score.to_bits(),
-                            e.score.to_bits(),
-                            "{label}: rescored hit must match exact f32 score bit-for-bit"
-                        );
-                    }
+                    let row_idx = seg
+                        .ids
+                        .iter()
+                        .position(|&r| r == [g.s, g.o, g.g])
+                        .expect("returned hit must exist in segment");
+                    let expected_score = score(metric, qv, qn, seg.row(row_idx), seg.norms[row_idx])
+                        .expect("returned hit must be scorable");
+                    assert_eq!(
+                        g.score.to_bits(),
+                        expected_score.to_bits(),
+                        "{label}: rescored hit must match exact f32 score bit-for-bit"
+                    );
                 }
                 recall_sum += hit_recall(&got, &exact);
             }
@@ -4478,5 +4578,451 @@ mod tests {
         assert_ne!(snap3.generation.uid, snap1.generation.uid);
         let s_gen = snap3.generation.vectors.result_cache_stats();
         assert_eq!((s_gen.hits, s_gen.misses, s_gen.entries, s_gen.used_bytes), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn bq_mixed_tier_search_with_live_nodes_does_not_crowd_out_frozen_nodes() {
+        let dim = 128usize;
+        let store = Store::in_memory(StoreOptions::default());
+        store.sequential_vector_builds(true);
+        store.pause_vector_catch_up(true);
+
+        // Query vector q: all +1.0 (balanced zero-mean frozen dataset keeps BQ means ~ 0.0).
+        let qv = vec![1.0f32; dim];
+
+        // Build 120 diverse zero-mean frozen vectors: 59 antipodal pairs of random ±1
+        // vectors (so per-dimension mean is ~0.0 and HNSW forms a healthy navigable graph)
+        // + 1 extra far vector + 1 target frozen vector `urn:frozen:best` with only 4 sign
+        // flips (cosine = 120/128 = 0.9375, Hamming = 4).
+        let mut z = 77_331u64;
+        let mut base_nt = String::new();
+        for i in 0..59usize {
+            let mut v = vec![0.0f32; dim];
+            // Place 48 +1s and 80 -1s at pseudo-random coordinates so cosine < 0 and
+            // paired with -v gives exact zero mean across the pair.
+            let mut perm: Vec<usize> = (0..dim).collect();
+            for j in (1..dim).rev() {
+                let k = (splitmix_f32(&mut z) * (j + 1) as f32) as usize % (j + 1);
+                perm.swap(j, k);
+            }
+            for &idx in &perm[..64] {
+                v[idx] = 1.0;
+            }
+            for &idx in &perm[64..] {
+                v[idx] = -1.0;
+            }
+            let neg: Vec<f32> = v.iter().map(|x| -x).collect();
+            base_nt.push_str(&format!(
+                "<urn:frozen:p:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+            base_nt.push_str(&format!(
+                "<urn:frozen:n:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&neg)
+            ));
+        }
+        let mut frozen_far = vec![-1.0f32; dim];
+        for x in frozen_far.iter_mut().take(4) {
+            *x = 1.0;
+        }
+        base_nt.push_str(&format!(
+            "<urn:frozen:far> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+            crate::vector::canonical(&frozen_far)
+        ));
+        let mut frozen_best = vec![1.0f32; dim];
+        for x in frozen_best.iter_mut().take(4) {
+            *x = -1.0;
+        }
+        base_nt.push_str(&format!(
+            "<urn:frozen:best> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+            crate::vector::canonical(&frozen_best)
+        ));
+        store
+            .load(&[Source::from_bytes(
+                base_nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+
+        let cfg = crate::vector::VectorIndexConfig {
+            metric: Metric::Cosine,
+            hnsw: Some(crate::vector::HnswConfig {
+                m: 12,
+                ef_construction: 64,
+                ef_search: 24,
+            }),
+            exact_threshold: 0,
+            quantization: crate::vector::Quantization::bq(Some(32), false),
+            ..crate::vector::VectorIndexConfig::new("urn:emb", dim)
+        };
+        store.create_vector_index("emb_bq", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb_bq").unwrap().state, "ready");
+
+        // Insert 120 distinct orthogonal live vectors (> rerank_k = 32; cosine = 0.0 ->
+        // graph_dist = 1.0, Hamming = 64) plus 1 closer live vector `urn:live:best` (exact
+        // match to q, Hamming = 0). Under the old mixed-scale bug, 120 live orthogonal
+        // nodes had distance 1.0 < 4.0 and crowded `urn:frozen:best` out of the top-32
+        // HNSW candidate pool!
+        let mut live_nt = String::new();
+        for i in 0..120usize {
+            let mut perm: Vec<usize> = (0..dim).collect();
+            for j in (1..dim).rev() {
+                let k = (splitmix_f32(&mut z) * (j + 1) as f32) as usize % (j + 1);
+                perm.swap(j, k);
+            }
+            let mut v = vec![0.0f32; dim];
+            for &idx in &perm[..64] {
+                v[idx] = 1.0;
+            }
+            for &idx in &perm[64..] {
+                v[idx] = -1.0;
+            }
+            live_nt.push_str(&format!(
+                "<urn:live:orth:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        live_nt.push_str(&format!(
+            "<urn:live:best> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+            crate::vector::canonical(&qv)
+        ));
+        store
+            .load(&[Source::from_bytes(
+                live_nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+
+        let snap = store.snapshot();
+        let built = snap.generation.vectors.built("emb_bq").unwrap();
+        let added = super::super::live::catch_up(&snap, &built, &|| false);
+        assert_eq!(added, 121);
+
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let live_best_id = snap.lookup_iri("urn:live:best").unwrap().0;
+        let frozen_best_id = snap.lookup_iri("urn:frozen:best").unwrap().0;
+        let all_graphs = |_: u64| true;
+
+        let (hits, info) = search(
+            &snap,
+            &Search {
+                pred,
+                query: &qv,
+                k: 10,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(info.method, "hnsw");
+        assert_eq!(hits[0].s, live_best_id, "closest live node must rank #1");
+        assert_eq!(
+            hits[1].s, frozen_best_id,
+            "closer frozen node (Hamming 4) must not be crowded out by 120 orthogonal live nodes (Hamming 64)"
+        );
+    }
+
+    #[test]
+    fn generation_budget_evicts_result_cache_on_growth_and_tight_query_admit() {
+        let dim = 32;
+        let all = clustered_vecs(320, dim, 8, 91_007);
+        let (data, queries) = all.split_at(300);
+        let (store, _, _) = indexed_clustered_store(data, Metric::Cosine, 8, 32);
+
+        // Load a second unindexed predicate `<urn:emb2>` into the same generation base.
+        let mut nt2 = String::new();
+        for (i, (_, v)) in data.iter().enumerate() {
+            nt2.push_str(&format!(
+                "<urn:p2:{i:04}> <urn:emb2> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt2.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+
+        let snap = store.snapshot();
+        let gv = &snap.generation.vectors;
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let pred2 = snap.lookup_iri("urn:emb2").unwrap().0;
+        let all_graphs = |_: u64| true;
+
+        // Warm cache with 15 distinct queries on `<urn:emb>`.
+        for (_, qv) in &queries[..15] {
+            let _ = search(
+                &snap,
+                &Search {
+                    pred,
+                    query: qv,
+                    k: 10,
+                    metric: Metric::Cosine,
+                    graph: &all_graphs,
+                    dedup: false,
+                    distinct_subject: false,
+                    subjects: None,
+                    mode: SearchMode::default(),
+                },
+                &|| Ok(()),
+            )
+            .unwrap();
+        }
+        let stats_warm = gv.result_cache_stats();
+        assert_eq!(stats_warm.entries, 15);
+        assert!(stats_warm.used_bytes > 0);
+        assert_eq!(
+            gv.used_bytes(),
+            gv.index_used_bytes() + stats_warm.used_bytes,
+            "generation used_bytes must include result cache bytes"
+        );
+
+        // Packing `<urn:emb2>` under a tight budget that fits index + emb2 (but NOT
+        // index + emb2 + full cache) must evict cache entries and stay within budget.
+        let emb2_est = (data.len() * (dim * 4 + 4 + 24)) as u64;
+        let tight_gen_budget = gv.index_used_bytes() + emb2_est + 512;
+        assert!(tight_gen_budget < gv.used_bytes() + emb2_est);
+        let pv2 = gv.predicate(&snap, pred2, tight_gen_budget).unwrap();
+        assert!(pv2.bytes > 0);
+        assert!(
+            gv.used_bytes() <= tight_gen_budget,
+            "evicting result cache on generation growth must keep used_bytes ({}) <= budget ({tight_gen_budget})",
+            gv.used_bytes()
+        );
+        assert!(gv.result_cache_stats().evictions > 0);
+
+        // Tight query `admit`:
+        // 1) Miss where cache-fill scratch (`key_heap` for 300 subjects + query = ~2.5 KiB)
+        //    exceeds a 1,500 B query budget while serial subject search (`k = 2`) fits well
+        //    within 1,500 B -> search MUST succeed and skip caching cleanly.
+        gv.clear_result_cache();
+        let mut sub_ids: Vec<u64> = (0..data.len())
+            .map(|i| snap.lookup_iri(&format!("urn:e:{i:06}")).unwrap().0)
+            .collect();
+        sub_ids.sort_unstable();
+        let q_miss = &queries[16].1;
+        let q_search = Search {
+            pred,
+            query: q_miss,
+            k: 2,
+            metric: Metric::Cosine,
+            graph: &all_graphs,
+            dedup: false,
+            distinct_subject: false,
+            subjects: Some(&sub_ids),
+            mode: SearchMode::default(),
+        };
+        let mut refused_fill = false;
+        let (hits_ok, _) = search_with_admit(&snap, &q_search, &|| Ok(()), &mut |b| {
+            if b > 1_500 {
+                refused_fill = true;
+                Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 1_500,
+                    requested: b,
+                }))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(hits_ok.len(), 2);
+        assert!(
+            refused_fill,
+            "tight query admit must reject transient cache-fill key/value scratch"
+        );
+        assert_eq!(
+            gv.result_cache_stats().entries,
+            0,
+            "refused cache fill must not insert into cache"
+        );
+
+        // With generous budget, the same query populates the cache.
+        let _ = search(&snap, &q_search, &|| Ok(())).unwrap();
+        assert_eq!(gv.result_cache_stats().entries, 1);
+
+        // 2) Cache hit where `admit` refuses `copy_bytes` -> fails cleanly before cloning.
+        let hit_err = search_with_admit(&snap, &q_search, &|| Ok(()), &mut |b| {
+            if b > 0 {
+                Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: 0,
+                    requested: b,
+                }))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(
+            matches!(hit_err, Err(Error::BudgetExceeded(_))),
+            "cache hit must pre-admit cloned result bytes before cloning"
+        );
+    }
+
+    #[test]
+    fn cache_invalidates_on_skipped_literal_catch_up_and_preserves_graph_filtered_counts() {
+        let dim = 16;
+        let all = clustered_vecs(120, dim, 6, 44_123);
+        let (data, queries) = all.split_at(100);
+        let (store, _, _) = indexed_clustered_store(data, Metric::Cosine, 8, 32);
+        store.pause_vector_catch_up(true);
+
+        // Insert 5 non-vector literals on the indexed predicate `<urn:emb>`.
+        let mut bad_nq = String::new();
+        for i in 0..5usize {
+            bad_nq.push_str(&format!(
+                "<urn:bad:{i}> <urn:emb> \"not-a-vector-{i}\" <urn:g:0> .\n"
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                bad_nq.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+
+        let snap1 = store.snapshot();
+        let pred = snap1.lookup_iri("urn:emb").unwrap().0;
+        let built = snap1.generation.vectors.built("emb").unwrap();
+        let all_graphs = |_: u64| true;
+        let qv = &queries[0].1;
+
+        let (_, info_before) = search(
+            &snap1,
+            &Search {
+                pred,
+                query: qv,
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!((info_before.inserted, info_before.pending), (0, 0));
+        let rev_before = built.live.read().revision();
+        let stats_before = snap1.generation.vectors.result_cache_stats();
+        assert_eq!((stats_before.hits, stats_before.misses), (0, 1));
+
+        // Catch up skips the 5 non-vector literals: live.nodes() stays 0, revision advances.
+        let added = super::super::live::catch_up(&snap1, &built, &|| false);
+        assert_eq!(added, 0);
+        assert_eq!(built.live.read().nodes(), 0);
+        assert!(
+            built.live.read().revision() > rev_before,
+            "catching up skipped literals must advance live_revision"
+        );
+
+        // Repeat query on the SAME snapshot after catch-up:
+        // - misses the pre-catch-up cache entry (revision changed)
+        // - still reports inserted=0, pending=0 (never inflates skipped literals into inserted!)
+        let (_, info_after) = search(
+            &snap1,
+            &Search {
+                pred,
+                query: qv,
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!((info_after.inserted, info_after.pending), (0, 0));
+        let stats_after = snap1.generation.vectors.result_cache_stats();
+        assert_eq!(stats_after.hits, 0);
+        assert_eq!(stats_after.misses, 2);
+
+        // Insert 4 valid vectors in <urn:g:0> and 6 valid vectors in <urn:g:1>, catch up,
+        // and verify graph-filtered queries report exact filtered `inserted` counts.
+        let mut good_nq = String::new();
+        for (i, (_, v)) in queries[1..5].iter().enumerate() {
+            good_nq.push_str(&format!(
+                "<urn:good0:{i}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:0> .\n",
+                crate::vector::canonical(v)
+            ));
+        }
+        for (i, (_, v)) in queries[5..11].iter().enumerate() {
+            good_nq.push_str(&format!(
+                "<urn:good1:{i}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:1> .\n",
+                crate::vector::canonical(v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                good_nq.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let snap2 = store.snapshot();
+        assert_eq!(super::super::live::catch_up(&snap2, &built, &|| false), 10);
+
+        let g0 = snap2.lookup_iri("urn:g:0").unwrap().0;
+        let only_g0 = |g: u64| g == g0;
+        let (_, info_g0) = search(
+            &snap2,
+            &Search {
+                pred,
+                query: qv,
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &only_g0,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            (info_g0.inserted, info_g0.pending),
+            (4, 0),
+            "graph-filtered caught-up query must report exact filtered inserted count"
+        );
+
+        let (_, info_all) = search(
+            &snap2,
+            &Search {
+                pred,
+                query: qv,
+                k: 5,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: false,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            (info_all.inserted, info_all.pending),
+            (10, 0),
+            "unfiltered caught-up query must report exact indexed count (excluding skipped literals)"
+        );
     }
 }

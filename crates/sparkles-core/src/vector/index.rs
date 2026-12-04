@@ -198,14 +198,38 @@ impl GenerationVectors {
         out
     }
 
-    /// Bytes of packed vectors and graphs (mapped files count as resident).
-    pub fn used_bytes(&self) -> u64 {
-        self.by_pred.lock().values().map(|p| p.bytes).sum::<u64>()
-            + self.built.read().values().map(|b| b.bytes()).sum::<u64>()
+    /// Bytes of packed vectors and graphs (mapped files count as resident), excluding
+    /// the evictable per-generation result cache.
+    pub(crate) fn index_used_bytes(&self) -> u64 {
+        self.by_pred
+            .lock()
+            .values()
+            .map(|p| p.bytes)
+            .sum::<u64>()
+            .saturating_add(
+                self.built
+                    .read()
+                    .values()
+                    .map(|b| b.bytes())
+                    .sum::<u64>(),
+            )
     }
 
-    /// Bytes in use apart from index `name` and the implicit partition of `pred`, which
-    /// a build of that index replaces.
+    /// Bytes of packed vectors, graphs and cached search results (mapped files count as
+    /// resident).
+    pub fn used_bytes(&self) -> u64 {
+        self.index_used_bytes()
+            .saturating_add(self.result_cache.used_bytes())
+    }
+
+    /// Evict result-cache entries so `index_used_bytes() + needed_extra + cache <= budget`.
+    pub(crate) fn trim_result_cache_for(&self, budget: u64, needed_extra: u64) {
+        let target = budget.saturating_sub(self.index_used_bytes().saturating_add(needed_extra));
+        self.result_cache.trim_to(target);
+    }
+
+    /// Bytes in use apart from index `name`, the implicit partition of `pred` (which a
+    /// build of that index replaces), and the evictable result cache.
     fn used_bytes_without(&self, name: &str, pred: Option<u64>) -> u64 {
         self.by_pred
             .lock()
@@ -213,13 +237,14 @@ impl GenerationVectors {
             .filter(|(p, _)| Some(**p) != pred)
             .map(|(_, v)| v.bytes)
             .sum::<u64>()
-            + self
-                .built
-                .read()
-                .iter()
-                .filter(|(n, _)| n.as_str() != name)
-                .map(|(_, b)| b.bytes())
-                .sum::<u64>()
+            .saturating_add(
+                self.built
+                    .read()
+                    .iter()
+                    .filter(|(n, _)| n.as_str() != name)
+                    .map(|(_, b)| b.bytes())
+                    .sum::<u64>(),
+            )
     }
 
     /// Record that carrying index `name` over to this generation was declined.
@@ -297,6 +322,7 @@ impl GenerationVectors {
             self.result_cache.clear();
         }
         self.built.write().insert(b.name.clone(), b);
+        self.trim_result_cache_for(super::budget(), 0);
     }
 
     /// The names of the indexes built (or being built) for this generation.
@@ -353,13 +379,14 @@ impl GenerationVectors {
         }
         let packed = pack(snap, p, None, &|_| {}, &|| false, None)?;
         let bytes: u64 = packed.by_dim.values().map(Segment::bytes).sum();
+        self.trim_result_cache_for(budget, bytes);
         let used = self.used_bytes();
-        if used + bytes > budget {
+        if used.saturating_add(bytes) > budget {
             // the packed vectors of every predicate share one budget
             return Err(Error::BudgetExceeded(crate::Budget {
                 kind: crate::BudgetKind::Memory,
                 limit: budget,
-                requested: used + bytes,
+                requested: used.saturating_add(bytes),
             }));
         }
         let pv = Arc::new(PredicateVectors {
@@ -1029,9 +1056,34 @@ pub(crate) fn build_index(
         match read_file(&path, ident, name, cfg, pred) {
             Ok(mut b) => {
                 let used = gv.used_bytes_without(name, pred);
+                if used.saturating_add(b.bytes()) > ctl.budget {
+                    // Drop mapped quantization first if the unquantized base graph fits
+                    // under the current budget; otherwise refuse to reopen over budget.
+                    if let Some(g) = b.graph.as_mut().and_then(Arc::get_mut)
+                        && g.quant.is_some()
+                    {
+                        g.quant = None;
+                    }
+                    if used.saturating_add(b.bytes()) > ctl.budget {
+                        return Ok(Outcome::OverBudget(format!(
+                            "index {name} needs {} bytes; {} of {} bytes are free (--vector-memory-mb)",
+                            b.bytes(),
+                            ctl.budget.saturating_sub(used),
+                            ctl.budget
+                        )));
+                    }
+                    if cancelled() {
+                        return Ok(Outcome::Cancelled);
+                    }
+                    gv.result_cache()
+                        .trim_to(ctl.budget.saturating_sub(used.saturating_add(b.bytes())));
+                    return Ok(Outcome::Ready(Arc::new(b)));
+                }
                 if !attach_quant(&mut b, used, ctl.budget, ctl.cancel) || cancelled() {
                     return Ok(Outcome::Cancelled);
                 }
+                gv.result_cache()
+                    .trim_to(ctl.budget.saturating_sub(used.saturating_add(b.bytes())));
                 return Ok(Outcome::Ready(Arc::new(b)));
             }
             Err(Problem::Missing) => {}
@@ -1124,6 +1176,8 @@ pub(crate) fn build_index(
     });
     let need = segment.bytes() + graph_estimate;
     let used = gv.used_bytes_without(name, pred);
+    gv.result_cache()
+        .trim_to(ctl.budget.saturating_sub(used.saturating_add(need)));
     if used + need > ctl.budget {
         return Ok(Outcome::OverBudget(format!(
             "index {name} needs {need} bytes; {} of {} bytes are free (--vector-memory-mb)",
@@ -1249,27 +1303,32 @@ pub(crate) fn build_index(
     built.built_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if let (Some((dir, ident)), true) = (&ctl.files, ctl.write) {
         let path = persist::file_of(dir, name);
-        let written = gv.with_files(|| {
+        enum WriteStep {
+            Written(Box<Built>),
+            Cancelled,
+            Failed(String),
+        }
+        let step = gv.with_files(|| {
             if cancelled() {
-                return None;
+                return WriteStep::Cancelled;
             }
             let r = write_file(&path, ident, &built)
                 .map_err(|e| e.to_string())
                 .and_then(|()| read_file(&path, ident, name, cfg, pred).map_err(|p| p.to_string()));
-            if r.is_err() || cancelled() {
+            if cancelled() {
                 persist::remove(dir, Some(name));
-                if cancelled() {
-                    return None;
+                return WriteStep::Cancelled;
+            }
+            match r {
+                Ok(b) => WriteStep::Written(Box::new(b)),
+                Err(e) => {
+                    persist::remove(dir, Some(name));
+                    WriteStep::Failed(e)
                 }
             }
-            Some(r)
         });
-        match written.flatten() {
-            Some(Ok(mut b)) => {
-                if cancelled() {
-                    gv.with_files(|| persist::remove(dir, Some(name)));
-                    return Ok(Outcome::Cancelled);
-                }
+        match step {
+            Some(WriteStep::Written(mut b)) => {
                 // Keep in-memory quantization tables that are not persisted in `.spkv`
                 // (SQ8, or the optional SQ8 rescore table attached to a mapped BQ table).
                 if let (Some(src), Some(dst)) = (
@@ -1289,19 +1348,28 @@ pub(crate) fn build_index(
                 b.opened = false;
                 b.built_ms = built.built_ms;
                 b.carried = built.carried;
-                return Ok(Outcome::Ready(Arc::new(b)));
+                gv.result_cache()
+                    .trim_to(ctl.budget.saturating_sub(used.saturating_add(b.bytes())));
+                return Ok(Outcome::Ready(Arc::from(b)));
             }
-            Some(Err(e)) => tracing::warn!(
+            Some(WriteStep::Cancelled) => return Ok(Outcome::Cancelled),
+            Some(WriteStep::Failed(e)) => tracing::warn!(
                 target: "sparkles::vector::index",
                 "cannot write vector index file {}: {e}; the index stays in memory",
                 path.display()
             ),
-            None => {}
+            None => {
+                if cancelled() {
+                    return Ok(Outcome::Cancelled);
+                }
+            }
         }
     }
     if cancelled() {
         return Ok(Outcome::Cancelled);
     }
+    gv.result_cache()
+        .trim_to(ctl.budget.saturating_sub(used.saturating_add(built.bytes())));
     Ok(Outcome::Ready(Arc::new(built)))
 }
 
@@ -1510,20 +1578,27 @@ fn read_file(
     if meta.len() < META_WORDS + 1 {
         return Err(bad("short meta section"));
     }
-    let dim = meta[0] as usize;
+    let dim = usize::try_from(meta[0]).map_err(|_| bad("bad dimension"))?;
     let file_pred = (meta[4] != u64::MAX).then_some(meta[4]);
     if dim != cfg.dimension || file_pred != pred {
         return Err(bad("built for another predicate or dimension"));
     }
-    let ngraphs = meta[META_WORDS] as usize;
-    if meta.len() != META_WORDS + 1 + 2 * ngraphs {
+    let ngraphs = usize::try_from(meta[META_WORDS]).map_err(|_| bad("bad meta section"))?;
+    let expected_meta = ngraphs
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(META_WORDS + 1))
+        .ok_or_else(|| bad("bad meta section"))?;
+    if meta.len() != expected_meta {
         return Err(bad("bad meta section"));
     }
     let graph_rows: Vec<(u64, u64)> = (0..ngraphs)
         .map(|i| (meta[META_WORDS + 1 + 2 * i], meta[META_WORDS + 2 + 2 * i]))
         .collect();
     let graphs: Vec<u64> = graph_rows.iter().map(|&(g, _)| g).collect();
-    let rows = f.rows as usize;
+    let rows = usize::try_from(f.rows).map_err(|_| bad("bad row count"))?;
+    let expected_data = rows
+        .checked_mul(dim)
+        .ok_or_else(|| bad("data size overflow"))?;
     let seg = Segment {
         dim,
         ids: f.slice(1).ok_or_else(|| bad("bad ids section"))?,
@@ -1531,21 +1606,35 @@ fn read_file(
         data: f.slice(3).ok_or_else(|| bad("bad data section"))?,
         graphs,
     };
-    if seg.ids.len() != rows || seg.norms.len() != rows || seg.data.len() != rows * dim {
+    if seg.ids.len() != rows || seg.norms.len() != rows || seg.data.len() != expected_data {
         return Err(bad("sections disagree with the row count"));
+    }
+    if meta[5] > 1 {
+        return Err(bad("bad graph flag"));
     }
     let has_graph = meta[5] == 1;
     if has_graph != cfg.hnsw.is_some() {
         return Err(bad("built with another graph setting"));
     }
     let (graph, node_rows) = if has_graph {
-        let (m, entry, top, nodes) = (
-            meta[6] as usize,
-            meta[7] as u32,
-            meta[8] as usize,
-            meta[9] as usize,
-        );
-        let base_sections = 6 + 2 * top;
+        let h = cfg
+            .hnsw
+            .ok_or_else(|| bad("built with another graph setting"))?;
+        let m = usize::try_from(meta[6]).map_err(|_| bad("bad graph m"))?;
+        let entry = u32::try_from(meta[7]).map_err(|_| bad("bad graph entry"))?;
+        let top = usize::try_from(meta[8]).map_err(|_| bad("bad graph top"))?;
+        let nodes = usize::try_from(meta[9]).map_err(|_| bad("bad graph nodes"))?;
+        if m != h.m
+            || !(2..=super::config::MAX_M).contains(&m)
+            || top > hnsw::MAX_LEVEL
+            || nodes > rows
+        {
+            return Err(bad("bad graph metadata"));
+        }
+        let base_sections = top
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(6))
+            .ok_or_else(|| bad("bad graph sections"))?;
         if f.version == FILE_VERSION_V1 && f.sections() != base_sections {
             return Err(bad("bad graph sections"));
         }
@@ -1578,8 +1667,8 @@ fn read_file(
                     if !matches!(cfg.quantization, Quantization::F16) {
                         return Err(bad("built for another quantization mode"));
                     }
-                    let qdim = qmeta[1] as usize;
-                    let qnodes = qmeta[2] as usize;
+                    let qdim = usize::try_from(qmeta[1]).map_err(|_| bad("bad f16 dim"))?;
+                    let qnodes = usize::try_from(qmeta[2]).map_err(|_| bad("bad f16 nodes"))?;
                     if qdim != dim || qnodes != nodes {
                         return Err(bad("f16 quantization dimensions disagree"));
                     }
@@ -1598,9 +1687,9 @@ fn read_file(
                     if !matches!(cfg.quantization, Quantization::Bq { .. }) {
                         return Err(bad("built for another quantization mode"));
                     }
-                    let qdim = qmeta[1] as usize;
-                    let qnodes = qmeta[2] as usize;
-                    let words = qmeta[3] as usize;
+                    let qdim = usize::try_from(qmeta[1]).map_err(|_| bad("bad bq dim"))?;
+                    let qnodes = usize::try_from(qmeta[2]).map_err(|_| bad("bad bq nodes"))?;
+                    let words = usize::try_from(qmeta[3]).map_err(|_| bad("bad bq words"))?;
                     if qdim != dim || qnodes != nodes {
                         return Err(bad("bq quantization dimensions disagree"));
                     }
@@ -1625,15 +1714,18 @@ fn read_file(
                     else {
                         return Err(bad("built for another quantization mode"));
                     };
-                    let qdim = qmeta[1] as usize;
-                    let qnodes = qmeta[2] as usize;
-                    let qm = qmeta[3] as usize;
-                    let qk = qmeta[4] as usize;
-                    let qbits = qmeta[5] as u8;
+                    let qdim = usize::try_from(qmeta[1]).map_err(|_| bad("bad pq dim"))?;
+                    let qnodes = usize::try_from(qmeta[2]).map_err(|_| bad("bad pq nodes"))?;
+                    let qm = usize::try_from(qmeta[3]).map_err(|_| bad("bad pq subspaces"))?;
+                    let qk = usize::try_from(qmeta[4]).map_err(|_| bad("bad pq centroids"))?;
+                    let qbits = u8::try_from(qmeta[5]).map_err(|_| bad("bad pq bits"))?;
                     if qdim != dim
                         || qnodes != nodes
                         || qm != PqTable::resolve_subspaces(dim, subspaces)
                         || qbits != bits
+                        || qbits == 0
+                        || qbits > 8
+                        || qk > nodes.max(1)
                     {
                         return Err(bad("pq quantization parameters disagree"));
                     }
@@ -2216,5 +2308,518 @@ mod tests {
                 "carry cancelled at poll {trip_at}/{max_polls} left files behind: {entries:?}"
             );
         }
+    }
+
+    /// Recompute header CRC, head_crc (header + table + sections 0..2), and rest_crc
+    /// (sections 2..) in a raw `.spkv` byte buffer so tests can isolate parser checks.
+    fn reseal_spkv_crcs(bytes: &mut [u8]) {
+        let mut hcrc = flate2::Crc::new();
+        hcrc.update(&bytes[0..56]);
+        bytes[56..60].copy_from_slice(&hcrc.sum().to_le_bytes());
+        let nsec = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let table_end = 64 + nsec * 16;
+        let mut ranges = Vec::with_capacity(nsec);
+        for i in 0..nsec {
+            let off = u64::from_le_bytes(bytes[64 + i * 16..72 + i * 16].try_into().unwrap())
+                as usize;
+            let len = u64::from_le_bytes(bytes[72 + i * 16..80 + i * 16].try_into().unwrap())
+                as usize;
+            ranges.push((off, len));
+        }
+        let mut head = flate2::Crc::new();
+        head.update(&bytes[0..table_end]);
+        for &(off, len) in ranges.iter().take(2) {
+            head.update(&bytes[off..off + len]);
+        }
+        let mut rest = flate2::Crc::new();
+        for &(off, len) in ranges.iter().skip(2) {
+            rest.update(&bytes[off..off + len]);
+        }
+        let foot = bytes.len() - 32;
+        bytes[foot..foot + 4].copy_from_slice(&head.sum().to_le_bytes());
+        bytes[foot + 4..foot + 8].copy_from_slice(&rest.sum().to_le_bytes());
+    }
+
+    #[test]
+    fn malformed_spkv_v1_and_v2_files_fail_cleanly_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let dim = 10; // non-multiple of 64 to exercise BQ padding bit validation
+        let n = 80usize;
+        let mut nt = String::new();
+        for i in 0..n {
+            let v: Vec<f32> = (0..dim)
+                .map(|d| ((i * 17 + d * 11) as f32 * 0.13).sin() + 0.5)
+                .collect();
+            nt.push_str(&format!(
+                "<urn:m:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri("urn:emb").map(|i| i.0);
+        let files_dir = persist::dir_of(dir.path());
+
+        let write_one = |name: &str, quant: Quantization| -> (VectorIndexConfig, Identity, PathBuf) {
+            let cfg = VectorIndexConfig {
+                hnsw: Some(HnswConfig {
+                    m: 6,
+                    ef_construction: 24,
+                    ef_search: 24,
+                }),
+                exact_threshold: 0,
+                quantization: quant,
+                ..VectorIndexConfig::new("urn:emb", dim)
+            };
+            let ident = Identity {
+                config_hash: cfg.build_hash(),
+                base_seq: 1,
+                quads: n as u64,
+                terms: n as u64,
+            };
+            let ctl = BuildCtl {
+                budget: crate::vector::budget(),
+                progress: &|_| {},
+                cancel: &|| false,
+                files: Some((files_dir.clone(), ident)),
+                load: false,
+                write: true,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            };
+            assert!(matches!(
+                build_index(&snap, name, &cfg, &ctl, &|_| {}).unwrap(),
+                Outcome::Ready(_)
+            ));
+            let path = persist::file_of(&files_dir, name);
+            (cfg, ident, path)
+        };
+
+        // 1) v1 file with overflowing/extreme `top` and `m` fails cleanly without panic.
+        let (v1_cfg, v1_ident, v1_path) = write_one("v1_bad", Quantization::Sq8);
+        let orig_v1 = std::fs::read(&v1_path).unwrap();
+        let meta_off = u64::from_le_bytes(orig_v1[64..72].try_into().unwrap()) as usize;
+        for (word_idx, bad_val, label) in [
+            (8usize, (1u64 << 63) + 1, "top=2^63+1"),
+            (8usize, u64::MAX, "top=u64::MAX"),
+            (6usize, u64::MAX, "m=u64::MAX"),
+        ] {
+            let mut tampered = orig_v1.clone();
+            let pos = meta_off + word_idx * 8;
+            tampered[pos..pos + 8].copy_from_slice(&bad_val.to_le_bytes());
+            reseal_spkv_crcs(&mut tampered);
+            let p = files_dir.join(format!("tamper_{word_idx}_{bad_val}.spkv"));
+            std::fs::write(&p, &tampered).unwrap();
+            let err = read_file(&p, &v1_ident, "v1_bad", &v1_cfg, pred);
+            assert!(
+                matches!(err, Err(Problem::Unusable(_))),
+                "{label} must fail cleanly with Problem::Unusable"
+            );
+        }
+
+        // 2) v2 PQ file: single-byte payload corruption is caught on open via rest_crc.
+        let (pq_cfg, pq_ident, pq_path) =
+            write_one("v2_pq", Quantization::pq(2, 4, Some(32)));
+        let mut pq_bytes = std::fs::read(&pq_path).unwrap();
+        let nsec = u32::from_le_bytes(pq_bytes[12..16].try_into().unwrap()) as usize;
+        let last_off =
+            u64::from_le_bytes(pq_bytes[64 + (nsec - 1) * 16..72 + (nsec - 1) * 16].try_into().unwrap())
+                as usize;
+        pq_bytes[last_off] ^= 0x01;
+        let p_pq_bad = files_dir.join("v2_pq_corrupt.spkv");
+        std::fs::write(&p_pq_bad, &pq_bytes).unwrap();
+        assert!(
+            matches!(
+                read_file(&p_pq_bad, &pq_ident, "v2_pq", &pq_cfg, pred),
+                Err(Problem::Unusable(_))
+            ),
+            "corrupted v2 PQ payload byte must be rejected by rest_crc on open"
+        );
+
+        // 3) v2 BQ file: non-zero padding bit (even with valid CRC) and unknown quant tag
+        // are cleanly refused.
+        let (bq_cfg, bq_ident, bq_path) =
+            write_one("v2_bq", Quantization::bq(Some(32), false));
+        let orig_bq = std::fs::read(&bq_path).unwrap();
+        let nsec_bq = u32::from_le_bytes(orig_bq[12..16].try_into().unwrap()) as usize;
+        let codes_off = u64::from_le_bytes(
+            orig_bq[64 + (nsec_bq - 1) * 16..72 + (nsec_bq - 1) * 16]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let mut bq_pad_bad = orig_bq.clone();
+        // Flip bit 63 of the first code word (dim=10 -> bits 10..64 must be 0).
+        bq_pad_bad[codes_off + 7] |= 0x80;
+        reseal_spkv_crcs(&mut bq_pad_bad);
+        let p_bq_pad = files_dir.join("v2_bq_pad.spkv");
+        std::fs::write(&p_bq_pad, &bq_pad_bad).unwrap();
+        assert!(
+            matches!(
+                read_file(&p_bq_pad, &bq_ident, "v2_bq", &bq_cfg, pred),
+                Err(Problem::Unusable(_))
+            ),
+            "non-zero BQ padding bit must be rejected even with valid CRC"
+        );
+
+        let qmeta_off = u64::from_le_bytes(
+            orig_bq[64 + (nsec_bq - 3) * 16..72 + (nsec_bq - 3) * 16]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let mut bq_tag_bad = orig_bq.clone();
+        bq_tag_bad[qmeta_off..qmeta_off + 8].copy_from_slice(&99u64.to_le_bytes());
+        reseal_spkv_crcs(&mut bq_tag_bad);
+        let p_bq_tag = files_dir.join("v2_bq_tag.spkv");
+        std::fs::write(&p_bq_tag, &bq_tag_bad).unwrap();
+        assert!(
+            matches!(
+                read_file(&p_bq_tag, &bq_ident, "v2_bq", &bq_cfg, pred),
+                Err(Problem::Unusable(_))
+            ),
+            "unknown quantization tag must be rejected"
+        );
+    }
+
+    #[test]
+    fn spkv_v2_reopen_enforces_current_budget_and_drops_quant_before_refusing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let dim = 64;
+        let n = 200usize;
+        let mut nt = String::new();
+        for i in 0..n {
+            let v: Vec<f32> = (0..dim)
+                .map(|d| ((i * 23 + d * 7) as f32 * 0.05).sin() + 0.3)
+                .collect();
+            nt.push_str(&format!(
+                "<urn:rb:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let files_dir = persist::dir_of(dir.path());
+        let cfg = VectorIndexConfig {
+            hnsw: Some(HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 32,
+            }),
+            exact_threshold: 0,
+            quantization: Quantization::F16,
+            ..VectorIndexConfig::new("urn:emb", dim)
+        };
+        let ident = Identity {
+            config_hash: cfg.build_hash(),
+            base_seq: 1,
+            quads: n as u64,
+            terms: n as u64,
+        };
+        let ctl_write = BuildCtl {
+            budget: crate::vector::budget(),
+            progress: &|_| {},
+            cancel: &|| false,
+            files: Some((files_dir.clone(), ident)),
+            load: false,
+            write: true,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        let built = match build_index(&snap, "emb_f16", &cfg, &ctl_write, &|_| {}).unwrap() {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready"),
+        };
+        let full_bytes = built.bytes();
+        let quant_bytes = built
+            .graph
+            .as_ref()
+            .unwrap()
+            .quant
+            .as_ref()
+            .unwrap()
+            .bytes();
+        assert!(quant_bytes > 0);
+        let base_bytes = full_bytes - quant_bytes;
+
+        // 1) Budget between base_bytes and full_bytes: reopen drops mapped quant table
+        // and succeeds within budget using exact f32 traversal.
+        let mid_budget = base_bytes + quant_bytes / 2;
+        assert!(mid_budget < full_bytes && mid_budget >= base_bytes);
+        let ctl_mid = BuildCtl {
+            budget: mid_budget,
+            progress: &|_| {},
+            cancel: &|| false,
+            files: Some((files_dir.clone(), ident)),
+            load: true,
+            write: false,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        let mid = match build_index(&snap, "emb_f16", &cfg, &ctl_mid, &|_| {}).unwrap() {
+            Outcome::Ready(b) => b,
+            Outcome::OverBudget(m) => panic!("expected base reopen to fit, got OverBudget({m})"),
+            Outcome::Cancelled => panic!("unexpected Cancelled"),
+        };
+        assert!(mid.opened);
+        assert!(
+            mid.graph.as_ref().unwrap().quant.is_none(),
+            "reopen under tight budget must drop mapped quant table"
+        );
+        assert!(mid.bytes() <= mid_budget);
+
+        // 2) Budget below base_bytes: reopen refuses with Outcome::OverBudget.
+        let ctl_tiny = BuildCtl {
+            budget: base_bytes.saturating_sub(1),
+            progress: &|_| {},
+            cancel: &|| false,
+            files: Some((files_dir, ident)),
+            load: true,
+            write: false,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        assert!(
+            matches!(
+                build_index(&snap, "emb_f16", &cfg, &ctl_tiny, &|_| {}).unwrap(),
+                Outcome::OverBudget(_)
+            ),
+            "reopen below base index bytes must return Outcome::OverBudget"
+        );
+    }
+
+    #[test]
+    fn pq_training_over_budget_and_explicit_f16_severe_offset_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let dim = 32;
+        let n = 400usize;
+        let mut nt = String::new();
+        for i in 0..n {
+            // Large common offset (4096.0) with small ±0.25 spread to test F16 offset guard.
+            let v: Vec<f32> = (0..dim)
+                .map(|d| 4096.0 + ((i * 31 + d * 17) as f32 * 0.09).sin() * 0.25)
+                .collect();
+            nt.push_str(&format!(
+                "<urn:g:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+
+        // 1) Explicit Quantization::F16 on severe-offset Euclidean data must decline F16
+        // table and fall back cleanly to exact f32 traversal.
+        let f16_cfg = VectorIndexConfig {
+            metric: Metric::Euclidean,
+            hnsw: Some(HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 32,
+            }),
+            exact_threshold: 0,
+            quantization: Quantization::F16,
+            ..VectorIndexConfig::new("urn:emb", dim)
+        };
+        let ctl_f16 = BuildCtl {
+            budget: crate::vector::budget(),
+            progress: &|_| {},
+            cancel: &|| false,
+            files: None,
+            load: false,
+            write: false,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        let f16_built = match build_index(&snap, "emb_offset", &f16_cfg, &ctl_f16, &|_| {}).unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready"),
+        };
+        assert!(
+            f16_built.graph.as_ref().unwrap().quant.is_none(),
+            "explicit Quantization::F16 must decline on severe-offset Euclidean vectors"
+        );
+
+        // 2) PQ index whose resident table fits in budget, while transient k-means
+        // training peak exceeds budget, must decline PQ cleanly without overshooting.
+        let pq_cfg = VectorIndexConfig {
+            metric: Metric::Cosine,
+            hnsw: Some(HnswConfig {
+                m: 8,
+                ef_construction: 32,
+                ef_search: 32,
+            }),
+            exact_threshold: 0,
+            quantization: Quantization::pq(8, 8, Some(64)),
+            ..VectorIndexConfig::new("urn:emb", dim)
+        };
+        let resident_pq = PqTable::estimated_bytes(n, dim, 8, 8).unwrap();
+        let peak_pq = PqTable::training_peak_bytes(n, dim, 8, 8).unwrap();
+        assert!(peak_pq > resident_pq);
+
+        let base_built = match build_index(
+            &snap,
+            "emb_base",
+            &VectorIndexConfig {
+                quantization: Quantization::F32,
+                ..pq_cfg.clone()
+            },
+            &ctl_f16,
+            &|_| {},
+        )
+        .unwrap()
+        {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready"),
+        };
+        // Graph estimate in build_index is 1.1x base graph, so verify our tight budget
+        // admits the base build + resident PQ table, yet stays strictly below base + peak.
+        let graph_est = n as u64 * ((2 * 8 + 1) * 4 + 4) * 11 / 10;
+        let need_base = base_built.segment.bytes() + graph_est;
+        let tight_budget = base_built.bytes() + resident_pq + 1024;
+        assert!(
+            tight_budget >= need_base && tight_budget < base_built.bytes() + peak_pq,
+            "test budget window invalid: tight={tight_budget}, need_base={need_base}, peak_total={}",
+            base_built.bytes() + peak_pq
+        );
+        let ctl_pq = BuildCtl {
+            budget: tight_budget,
+            progress: &|_| {},
+            cancel: &|| false,
+            files: None,
+            load: false,
+            write: false,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        let pq_built = match build_index(&snap, "emb_pq", &pq_cfg, &ctl_pq, &|_| {}).unwrap() {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready with PQ declined"),
+        };
+        assert!(
+            pq_built.graph.as_ref().unwrap().quant.is_none(),
+            "PQ must be declined when training peak exceeds budget"
+        );
+    }
+
+    #[test]
+    fn post_write_cancellation_and_retire_leave_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let dim = 8;
+        let mut nt = String::new();
+        for i in 0..64usize {
+            let v: Vec<f32> = (0..dim).map(|d| ((i + d) as f32 * 0.1).sin() + 1.0).collect();
+            nt.push_str(&format!(
+                "<urn:r:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let cfg = VectorIndexConfig {
+            hnsw: Some(HnswConfig {
+                m: 6,
+                ef_construction: 16,
+                ef_search: 16,
+            }),
+            exact_threshold: 0,
+            quantization: Quantization::F32,
+            ..VectorIndexConfig::new("urn:emb", dim)
+        };
+        let ident = Identity {
+            config_hash: cfg.build_hash(),
+            base_seq: 1,
+            quads: 64,
+            terms: 64,
+        };
+
+        // Measure total cancel polls on a clean write.
+        let clean_dir = tempfile::tempdir().unwrap();
+        let count = AtomicUsize::new(0);
+        let ctl_clean = BuildCtl {
+            budget: crate::vector::budget(),
+            progress: &|_| {},
+            cancel: &|| {
+                count.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+            files: Some((clean_dir.path().to_path_buf(), ident)),
+            load: false,
+            write: true,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        assert!(matches!(
+            build_index(&snap, "emb_retire", &cfg, &ctl_clean, &|_| {}).unwrap(),
+            Outcome::Ready(_)
+        ));
+        let last_poll = count.load(Ordering::Relaxed).saturating_sub(1);
+
+        // Trip cancellation on the post-write poll inside `with_files` while a second
+        // thread concurrently attempts `gv.retire()`. The file must be removed inside
+        // the same critical section before `retire()` completes.
+        let target_dir = tempfile::tempdir().unwrap();
+        let polls = AtomicUsize::new(0);
+        let cancel_at_post_write = || polls.fetch_add(1, Ordering::Relaxed) >= last_poll;
+        let ctl = BuildCtl {
+            budget: crate::vector::budget(),
+            progress: &|_| {},
+            cancel: &cancel_at_post_write,
+            files: Some((target_dir.path().to_path_buf(), ident)),
+            load: false,
+            write: true,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        let res = build_index(&snap, "emb_retire", &cfg, &ctl, &|_| {}).unwrap();
+        assert!(matches!(res, Outcome::Cancelled));
+        snap.generation.vectors.retire();
+        let entries: Vec<_> = std::fs::read_dir(target_dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "post-write cancellation must leave no .spkv/.tmp file: {entries:?}"
+        );
     }
 }
