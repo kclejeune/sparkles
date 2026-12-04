@@ -1648,6 +1648,20 @@ mod model {
                     if s.writer_file_bytes < 4 {
                         out.push(Action::SpillWriteFrame { op, frame_bytes: 2 });
                     }
+                    // When the server extent cap is tighter than the query byte cap, probe
+                    // crossing into the next extent from an already-open writer.
+                    if cfg.server_spill_limit_extents < cfg.query_spill_limit_bytes
+                        && s.writer_file_bytes > 0
+                        && s.writer_file_bytes <= cfg.server_spill_limit_extents
+                    {
+                        let cross = cfg.server_spill_limit_extents - s.writer_file_bytes + 2;
+                        if s.writer_file_bytes + cross <= cfg.query_spill_limit_bytes {
+                            out.push(Action::SpillWriteFrame {
+                                op,
+                                frame_bytes: cross,
+                            });
+                        }
+                    }
                     out.push(Action::AbortSpillFault { op });
                     out.push(Action::FinishSpillWriter { op });
                     out.push(Action::CancelOp { op });
@@ -1823,13 +1837,23 @@ mod model {
                     }
                     StepOutcome::Rejected(RefusalKind::SpillServerExtent) => {
                         report.spill_server_extent_refusals_verified += 1;
-                        record_witness(
-                            &mut report,
-                            &nodes,
-                            "spill_server_extent_refusal",
-                            idx,
-                            action,
-                        );
+                        if cur.disk_file_bytes > 0 {
+                            record_witness(
+                                &mut report,
+                                &nodes,
+                                "spill_server_extent_after_partial_write",
+                                idx,
+                                action,
+                            );
+                        } else {
+                            record_witness(
+                                &mut report,
+                                &nodes,
+                                "spill_server_extent_refusal",
+                                idx,
+                                action,
+                            );
+                        }
                     }
                     StepOutcome::Rejected(RefusalKind::Cancelled) => {
                         report.cancelled_rejections_verified += 1;
@@ -2727,7 +2751,11 @@ fn concrete_ledger_trace_replay_promotion_spill_and_panic_unwind() {
     }));
     assert_injected_unwind(panic_result, "ledger_replay_mid_spill", "concrete replay");
     assert_eq!(ctx.live_bytes_direct(), 2 * UNIT);
+    // No `check_output` refusal occurred in this test, so `ctx.mem_peak()` directly reflects
+    // the exact true whole-lifecycle admitted high-water (`7 * UNIT <= MEM_LIMIT`).
+    assert_eq!(ctx.mem_peak(), 7 * UNIT);
     assert!(ctx.mem_peak() <= MEM_LIMIT);
+    assert_eq!(grant.peak(), GRANULE);
     assert_eq!(spill.reserved_bytes(), 0);
     assert!(spill_leftovers(tmp.path()).is_empty());
 
@@ -2852,6 +2880,30 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
     let report_spill_server_extent = model::explore_bfs::<1>(&cfg_spill_server_extent).unwrap();
     assert!(!report_spill_server_extent.truncated);
 
+    // 1-extent server spill cap (`server_spill_limit_extents = 4`) below 2-extent query cap
+    // (`query_spill_limit_bytes = 8`): admits Frame 1 inside Extent 1, then refuses a 2nd frame
+    // on the SAME already-open writer attempting to cross into Extent 2 (`SpillServerExtent`).
+    let cfg_spill_second_extent = ModelConfig {
+        mem_limit: 8,
+        pool_capacity: 8,
+        initial_sibling_granted: 0,
+        allow_sibling_churn: false,
+        eager_step: 1,
+        live_step: 1,
+        live_slack: 1,
+        granule: 4,
+        initial_grant_floor: 16,
+        shrink_slack: 16,
+        query_spill_limit_bytes: 8,
+        server_spill_limit_extents: 4,
+        spill_extent: 4,
+        max_depth: 5,
+        max_states: 30_000,
+        bug: InjectedBug::None,
+    };
+    let report_spill_second_extent = model::explore_bfs::<1>(&cfg_spill_second_extent).unwrap();
+    assert!(!report_spill_second_extent.truncated);
+
     let mut to_replay: Vec<(&'static str, Vec<Action>, ModelConfig)> = Vec::new();
     for (tag, trace) in report_main.witness_traces {
         to_replay.push((tag, trace, cfg_main));
@@ -2893,6 +2945,18 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
             cfg_spill_server_extent,
         ));
     }
+    {
+        let (_, trace) = report_spill_second_extent
+            .witness_traces
+            .iter()
+            .find(|(t, _)| *t == "spill_server_extent_after_partial_write")
+            .expect("missing spill_server_extent_after_partial_write witness");
+        to_replay.push((
+            "spill_server_extent_after_partial_write",
+            trace.clone(),
+            cfg_spill_second_extent,
+        ));
+    }
 
     for expected_tag in [
         "promote_with_live_charges",
@@ -2903,6 +2967,7 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
         "spill_finish_after_reload",
         "spill_query_limit_after_partial_write",
         "spill_server_extent_refusal",
+        "spill_server_extent_after_partial_write",
         "cancel_with_active_spill",
         "panic_unwind_with_active_spill",
         "check_output_refused",
@@ -2922,7 +2987,29 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
     let store = Store::in_memory(StoreOptions::default());
     let sample_ids: Vec<Id> = (0..64).map(|i| Id::from_i64(i).unwrap()).collect();
 
-    // Measure one standalone frame's serialized byte delta independently.
+    // Wide incompressible frame fixture for crossing the real 64 MiB `EXTENT` boundary in a
+    // single frame write on an already-open writer (refused inside `QuerySpill::reserve` BEFORE
+    // any bytes of the 2nd frame ever touch disk!).
+    const WIDE_COLS: usize = 2100;
+    const WIDE_ROWS: usize = sparkles_core::spill::FRAME_ROWS;
+    let wide_incompressible_col: Vec<Id> = {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        (0..WIDE_ROWS)
+            .map(|_| {
+                s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                let signed = ((z >> 9) as i64) - (1i64 << 54);
+                Id::from_i64(signed).unwrap()
+            })
+            .collect()
+    };
+    let wide_cols_1row: Vec<&[Id]> = vec![&wide_incompressible_col[..1]; WIDE_COLS];
+    let wide_cols_full: Vec<&[Id]> = vec![wide_incompressible_col.as_slice(); WIDE_COLS];
+
+    // Measure one standalone narrow frame's serialized byte delta independently.
     let expected_frame_delta: u64 = {
         let tmp_m = tempfile::tempdir().unwrap();
         let sp_m = open_spill(tmp_m.path(), 2 * EXTENT, EXTENT, false);
@@ -2936,7 +3023,25 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
     };
     assert!(expected_frame_delta > 16);
 
+    // Measure one standalone 1-row wide frame's serialized byte delta independently.
+    let wide_frame1_delta: u64 = {
+        let tmp_m = tempfile::tempdir().unwrap();
+        let sp_m = open_spill(tmp_m.path(), 2 * EXTENT, EXTENT, false);
+        let qs_m = Arc::new(sp_m.query(None));
+        let mut w_m = qs_m.create(SpillKind::SortRun, WIDE_COLS).unwrap();
+        assert_eq!(w_m.bytes(), HEADER_BYTES);
+        w_m.write(&wide_cols_1row, 1).unwrap();
+        w_m.bytes() - HEADER_BYTES
+    };
+    assert!(wide_frame1_delta > 16 && HEADER_BYTES + wide_frame1_delta < EXTENT);
+
     for (tag, trace, cfg) in to_replay {
+        let use_wide_crossing = tag == "spill_server_extent_after_partial_write";
+        let active_frame_delta = if use_wide_crossing {
+            wide_frame1_delta
+        } else {
+            expected_frame_delta
+        };
         let pool = QueryPool::new(cfg.pool_capacity * UNIT);
         let mut sibling: Option<Arc<PoolGrant>> =
             if cfg.initial_sibling_granted > 0 || cfg.allow_sibling_churn {
@@ -3272,45 +3377,83 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                         }
                         StepOutcome::Rejected(RefusalKind::SpillServerExtent) => {
                             // Replay a REAL `Spill::take_extent()` server-extent refusal!
-                            assert!(
-                                ops[op].writer.is_none(),
-                                "{tag}: expected server-extent refusal on fresh writer create"
-                            );
-                            let expected_req = spill.reserved_bytes() + EXTENT;
-                            let err = qspill
-                                .create(SpillKind::SortRun, 1)
-                                .err()
-                                .expect("expected real Spill::take_extent refusal");
-                            assert!(
-                                matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == spill.capacity() && b.requested == expected_req),
-                                "{tag}: expected real SpillServerExtent (limit={}, requested={expected_req}), got {err:?}",
-                                spill.capacity()
-                            );
-                            assert_eq!(
-                                qspill.written_bytes(),
-                                0,
-                                "{tag}: refused SpillServerExtent mutated qspill.written_bytes()"
-                            );
+                            if let Some(w) = ops[op].writer.as_mut() {
+                                // Already-open writer with an admitted first frame crosses from
+                                // Extent 1 into Extent 2 and hits the 1-extent server cap!
+                                assert!(
+                                    use_wide_crossing,
+                                    "{tag}: open-writer server-extent refusal requires wide crossing fixture"
+                                );
+                                let before_bytes = w.bytes();
+                                let before_written = qspill.written_bytes();
+                                let expected_req = spill.reserved_bytes() + EXTENT;
+                                let err = w.write(&wide_cols_full, WIDE_ROWS).unwrap_err();
+                                assert!(
+                                    matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == spill.capacity() && b.requested == expected_req),
+                                    "{tag}: expected real 2nd-extent SpillServerExtent (limit={}, requested={expected_req}), got {err:?}",
+                                    spill.capacity()
+                                );
+                                // Existing first-extent bytes MUST remain accounted on the live
+                                // writer, query counter, and server extent reservation until drop!
+                                assert_eq!(
+                                    w.bytes(),
+                                    before_bytes,
+                                    "{tag}: refused 2nd-extent write mutated writer.bytes()"
+                                );
+                                assert_eq!(
+                                    qspill.written_bytes(),
+                                    before_written,
+                                    "{tag}: refused 2nd-extent write mutated qspill.written_bytes()"
+                                );
+                                assert_eq!(
+                                    spill.reserved_bytes(),
+                                    EXTENT + sibling_spill_extents,
+                                    "{tag}: existing 1st extent must remain reserved while writer is alive"
+                                );
+                            } else {
+                                let expected_req = spill.reserved_bytes() + EXTENT;
+                                let err = qspill
+                                    .create(SpillKind::SortRun, 1)
+                                    .err()
+                                    .expect("expected real Spill::take_extent refusal");
+                                assert!(
+                                    matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Spill && b.limit == spill.capacity() && b.requested == expected_req),
+                                    "{tag}: expected real SpillServerExtent (limit={}, requested={expected_req}), got {err:?}",
+                                    spill.capacity()
+                                );
+                                assert_eq!(
+                                    qspill.written_bytes(),
+                                    0,
+                                    "{tag}: refused SpillServerExtent mutated qspill.written_bytes()"
+                                );
+                            }
                         }
                         StepOutcome::Admitted => {
                             if ops[op].writer.is_none() {
-                                let mut w = qspill.create(SpillKind::SortRun, 1).unwrap();
+                                let cols = if use_wide_crossing { WIDE_COLS } else { 1 };
+                                let mut w = qspill.create(SpillKind::SortRun, cols).unwrap();
                                 assert_eq!(w.bytes(), HEADER_BYTES);
-                                w.set_frame_rows(sample_ids.len());
+                                if !use_wide_crossing {
+                                    w.set_frame_rows(sample_ids.len());
+                                }
                                 ops[op].writer = Some(w);
                             }
                             let w = ops[op].writer.as_mut().unwrap();
                             let before = w.bytes();
-                            w.write(&[sample_ids.as_slice()], sample_ids.len()).unwrap();
+                            if use_wide_crossing {
+                                w.write(&wide_cols_1row, 1).unwrap();
+                            } else {
+                                w.write(&[sample_ids.as_slice()], sample_ids.len()).unwrap();
+                            }
                             ops[op].written_frames += 1;
                             assert_eq!(
                                 w.bytes() - before,
-                                expected_frame_delta,
+                                active_frame_delta,
                                 "{tag}: frame write byte delta mismatch"
                             );
                             assert_eq!(
                                 w.bytes(),
-                                HEADER_BYTES + ops[op].written_frames as u64 * expected_frame_delta,
+                                HEADER_BYTES + ops[op].written_frames as u64 * active_frame_delta,
                                 "{tag}: serialized writer file length mismatch"
                             );
                         }
@@ -3556,7 +3699,7 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                                 0,
                                 "{tag}: modeled disk bytes must be a 2-unit frame multiple"
                             );
-                            HEADER_BYTES + (model_bytes / 2) * expected_frame_delta
+                            HEADER_BYTES + (model_bytes / 2) * active_frame_delta
                         } else {
                             0
                         }
@@ -3566,7 +3709,7 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                     .iter()
                     .map(|o| {
                         if o.writer.is_some() || o.run.is_some() {
-                            HEADER_BYTES + o.written_frames as u64 * expected_frame_delta
+                            HEADER_BYTES + o.written_frames as u64 * active_frame_delta
                         } else {
                             0
                         }
@@ -3999,16 +4142,27 @@ fn eager_rows(store: &Store, q: &str, keep_order: bool) -> Vec<String> {
 struct CursorRun {
     rows: Vec<String>,
     plan: CursorPlan,
-    /// Independent admitted high-water mark observed via `MemoryMeter::live_bytes()`.
-    admitted_high_water: u64,
+    /// Between-pull live-byte high-water mark sampled via `MemoryMeter::live_bytes()`.
+    /// Note: `QueryMemoryLedger` does not expose a separate whole-pull admitted-only peak
+    /// distinct from `CursorStats::mem_peak_bytes`; whole-pull physical pool peak is tracked
+    /// separately via `grant_peak` (`PoolGrant::peak()`), while exact low-level admitted
+    /// `Ctx::mem_peak()` (without output refusals) is verified directly in the `Ctx` tests.
+    sampled_live_high_water: u64,
+    /// Whole-pull physical `PoolGrant::peak()` observed across the entire query lifetime.
+    grant_peak: u64,
     /// Historical `CursorStats::mem_peak_bytes` (attempted-output contract).
     peak: u64,
 }
 
-/// Run a strict cursor query, tracking `admitted_high_water` (via `MemoryMeter::live_bytes()`)
-/// separately from historical attempted-output `stats.mem_peak_bytes`, and asserting zero
-/// leaked charges, `grant.used() == 0`, `pool.granted() == 0`, and `spill.reserved_bytes() == 0`
-/// on EVERY exit path.
+/// Run a strict cursor query, observing:
+/// - between-pull `sampled_live_high_water` via `MemoryMeter::live_bytes()` (`<= mem_limit`),
+/// - whole-pull physical `grant_peak` via `PoolGrant::peak()` (`== stats.granted_bytes`,
+///   `<= mem_limit.div_ceil(GRANULE) * GRANULE`),
+/// - historical attempted-output `stats.mem_peak_bytes` under its own contract (monotonic and
+///   `>= sampled_live_high_water`).
+///
+/// Asserts zero leaked charges, `grant.used() == 0`, `pool.granted() == 0`, and
+/// `spill.reserved_bytes() == 0` on EVERY exit path.
 #[allow(clippy::too_many_arguments)]
 fn run_checked_cursor(
     store: &Store,
@@ -4065,24 +4219,24 @@ fn run_checked_cursor(
 
     let meter = cursor.memory_meter();
     let mut rows = Vec::new();
-    let mut admitted_high_water = meter.live_bytes();
+    let mut sampled_live_high_water = meter.live_bytes();
     let mut prev_peak = cursor.stats().mem_peak_bytes;
 
     let pull_res: Result<(), Error> = (|| {
         while let Some(batch) = cursor.next_batch()? {
             let live = meter.live_bytes();
-            admitted_high_water = admitted_high_water.max(live);
+            sampled_live_high_water = sampled_live_high_water.max(live);
             let stats = cursor.stats();
-            // Admitted live high-water MUST NEVER exceed `mem_limit`.
+            // Sampled live bytes MUST NEVER exceed `mem_limit`.
             assert!(
-                admitted_high_water <= mem_limit,
-                "admitted_high_water={admitted_high_water} exceeded mem_limit={mem_limit} for {q}"
+                sampled_live_high_water <= mem_limit,
+                "sampled_live_high_water={sampled_live_high_water} exceeded mem_limit={mem_limit} for {q}"
             );
-            // Attempted-output `stats.mem_peak_bytes` is checked under its own contract
-            // (monotonic and >= admitted_high_water), NOT as a proxy for admitted high-water.
+            // Historical `stats.mem_peak_bytes` is checked under its own contract
+            // (monotonic and >= sampled_live_high_water), NOT as a proxy for admitted high-water.
             assert!(
-                stats.mem_peak_bytes >= admitted_high_water,
-                "mem_peak_bytes={} < admitted_high_water={admitted_high_water} for {q}",
+                stats.mem_peak_bytes >= sampled_live_high_water,
+                "mem_peak_bytes={} < sampled_live_high_water={sampled_live_high_water} for {q}",
                 stats.mem_peak_bytes
             );
             assert!(
@@ -4102,15 +4256,30 @@ fn run_checked_cursor(
         Ok(())
     })();
 
-    admitted_high_water = admitted_high_water.max(meter.live_bytes());
+    sampled_live_high_water = sampled_live_high_water.max(meter.live_bytes());
     let stats = cursor.stats();
+    let grant_peak = grant.peak();
+    let max_grant_ceiling = mem_limit.div_ceil(GRANULE).saturating_mul(GRANULE);
     assert!(
-        admitted_high_water <= mem_limit,
-        "admitted_high_water={admitted_high_water} exceeded mem_limit={mem_limit} for {q}"
+        sampled_live_high_water <= mem_limit,
+        "sampled_live_high_water={sampled_live_high_water} exceeded mem_limit={mem_limit} for {q}"
+    );
+    assert_eq!(
+        stats.granted_bytes,
+        Some(grant_peak),
+        "CursorStats::granted_bytes mismatch with PoolGrant::peak() for {q}"
     );
     assert!(
-        stats.mem_peak_bytes >= prev_peak && stats.mem_peak_bytes >= admitted_high_water,
-        "final mem_peak_bytes={} regressed below prev_peak={prev_peak}/admitted={admitted_high_water} for {q}",
+        grant_peak >= sampled_live_high_water,
+        "whole-pull grant_peak={grant_peak} < sampled_live_high_water={sampled_live_high_water} for {q}"
+    );
+    assert!(
+        grant_peak <= max_grant_ceiling,
+        "whole-pull grant_peak={grant_peak} exceeded granule-rounded mem_limit ceiling {max_grant_ceiling} for {q}"
+    );
+    assert!(
+        stats.mem_peak_bytes >= prev_peak && stats.mem_peak_bytes >= sampled_live_high_water,
+        "final mem_peak_bytes={} regressed below prev_peak={prev_peak}/sampled={sampled_live_high_water} for {q}",
         stats.mem_peak_bytes
     );
 
@@ -4158,7 +4327,8 @@ fn run_checked_cursor(
     Ok(CursorRun {
         rows,
         plan,
-        admitted_high_water,
+        sampled_live_high_water,
+        grant_peak,
         peak: stats.mem_peak_bytes,
     })
 }
@@ -4234,15 +4404,20 @@ fn verify_operator_tight_budget_and_spill(
         .unwrap_or_else(|e| panic!("{label} (encrypted={encrypted}) failed: {e:?}"));
 
         assert!(
-            spilled.admitted_high_water <= tight_limit,
-            "{label}: admitted_high_water={} > tight_limit={tight_limit}",
-            spilled.admitted_high_water
+            spilled.sampled_live_high_water <= tight_limit,
+            "{label}: sampled_live_high_water={} > tight_limit={tight_limit}",
+            spilled.sampled_live_high_water
         );
         assert!(
-            spilled.peak >= spilled.admitted_high_water,
-            "{label}: attempted peak={} < admitted_high_water={}",
+            spilled.grant_peak <= tight_limit.div_ceil(GRANULE) * GRANULE,
+            "{label}: whole-pull grant_peak={} exceeded granule ceiling for tight_limit={tight_limit}",
+            spilled.grant_peak
+        );
+        assert!(
+            spilled.peak >= spilled.sampled_live_high_water,
+            "{label}: attempted peak={} < sampled_live_high_water={}",
             spilled.peak,
-            spilled.admitted_high_water
+            spilled.sampled_live_high_water
         );
         assert!(
             node_counter(&spilled.plan, plan_op, "spilledBytes").is_some_and(|b| b > 0),
@@ -4352,15 +4527,20 @@ fn concrete_combined_pipeline_under_tight_shared_budget() {
     .unwrap();
     assert_eq!(res.rows, expected);
     assert!(
-        res.admitted_high_water <= tight_limit,
-        "combined admitted_high_water={} > tight_limit={tight_limit}",
-        res.admitted_high_water
+        res.sampled_live_high_water <= tight_limit,
+        "combined sampled_live_high_water={} > tight_limit={tight_limit}",
+        res.sampled_live_high_water
     );
     assert!(
-        res.peak >= res.admitted_high_water,
-        "combined peak={} < admitted_high_water={}",
+        res.grant_peak <= tight_limit.div_ceil(GRANULE) * GRANULE,
+        "combined whole-pull grant_peak={} exceeded granule ceiling for tight_limit={tight_limit}",
+        res.grant_peak
+    );
+    assert!(
+        res.peak >= res.sampled_live_high_water,
+        "combined peak={} < sampled_live_high_water={}",
         res.peak,
-        res.admitted_high_water
+        res.sampled_live_high_water
     );
     let join_spilled = node_counter(&res.plan, "HashJoin", "spilledBytes").unwrap_or(0);
     let group_spilled = node_counter(&res.plan, "GroupBy", "spilledBytes").unwrap_or(0);
