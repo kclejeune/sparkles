@@ -653,6 +653,11 @@ impl F16Table {
         if dim == 0 || codes.len() != nodes.checked_mul(dim)? {
             return None;
         }
+        // Reject non-finite IEEE-754 binary16 encodings (exponent all 1s: Inf or NaN),
+        // which `F16Table::build` never emits.
+        if codes.iter().any(|&c| (c & 0x7c00) == 0x7c00) {
+            return None;
+        }
         Some(F16Table {
             dim,
             nodes,
@@ -890,10 +895,12 @@ impl QuantTable {
                 }
             }
             Quantization::Bq { sq8_rescore, .. } => {
-                let Some(bq_est) = BqTable::estimated_bytes(node_rows.len(), seg.dim) else {
+                // Budget peak build memory (wave-bounded f64 mean accumulators + final
+                // table), not just the final resident table.
+                let Some(bq_peak) = BqTable::build_peak_bytes(node_rows.len(), seg.dim) else {
                     return QuantBuild::None;
                 };
-                if used_bytes.saturating_add(bq_est) > budget {
+                if used_bytes.checked_add(bq_peak).is_none_or(|t| t > budget) {
                     return QuantBuild::None;
                 }
                 let mut table = match BqTable::build(seg, node_rows, metric, cancel) {
@@ -954,11 +961,7 @@ impl QuantTable {
     }
 
     /// Prepare a query for traversal against this table.
-    pub(crate) fn prepare_query<'a>(
-        &self,
-        query: &'a [f32],
-        qnorm: f32,
-    ) -> Option<QuantQuery<'a>> {
+    pub(crate) fn prepare_query<'a>(&self, query: &'a [f32], qnorm: f32) -> Option<QuantQuery<'a>> {
         match self {
             QuantTable::Sq8(t) => t.prepare_query(query, qnorm).map(QuantQuery::Sq8),
             QuantTable::F16(t) => t.prepare_query(query, qnorm).map(QuantQuery::F16),

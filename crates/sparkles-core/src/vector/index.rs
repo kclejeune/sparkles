@@ -2,14 +2,15 @@
 //! search, and the configured indexes built in the background ([`build_index`]).
 
 use super::bq::BqTable;
-use super::cache::{CacheStats, VectorResultCache};
+use super::cache::{CacheStats, CachedResult, VectorCacheKey, VectorResultCache};
 use super::config::{Quantization, VectorIndexConfig, VectorSkipped};
 use super::hnsw::{self, Graph};
-use super::persist::{self, FILE_VERSION_V1, FILE_VERSION_V2, Identity, Mapped, Out, Problem, Slice};
+use super::persist::{
+    self, FILE_VERSION_V1, FILE_VERSION_V2, Identity, Mapped, Out, Problem, Slice,
+};
 use super::pq::PqTable;
 use super::quant::{
-    F16Table, QUANT_TAG_BQ, QUANT_TAG_F16, QUANT_TAG_PQ, QuantBuild, QuantTable, Sq8Build,
-    Sq8Table,
+    F16Table, QUANT_TAG_BQ, QUANT_TAG_F16, QUANT_TAG_PQ, QuantBuild, QuantTable, Sq8Build, Sq8Table,
 };
 use super::{Metric, from_key, graph_dist, norm};
 use crate::error::{Error, Result};
@@ -122,13 +123,21 @@ pub struct Built {
 }
 
 impl Built {
-    /// Heap and mapped bytes: the segment, the graph and the live layer of nodes
-    /// inserted since the build. Takes the live layer's read lock.
+    /// Heap and mapped bytes: the segment, the graph (counting mapped `.spkv` files at
+    /// their full mapped file size) and the live layer of nodes inserted since the build.
+    /// Takes the live layer's read lock.
     pub fn bytes(&self) -> u64 {
-        self.segment.bytes()
-            + self.graph.as_ref().map_or(0, |g| g.bytes())
-            + self.node_rows.len() as u64 * 4
-            + self.live.read().bytes()
+        let base = self
+            .segment
+            .bytes()
+            .saturating_add(self.graph.as_ref().map_or(0, |g| g.bytes()))
+            .saturating_add(self.node_rows.len() as u64 * 4);
+        let resident = if self.mapped() {
+            base.max(self.file_bytes)
+        } else {
+            base
+        };
+        resident.saturating_add(self.live.read().bytes())
     }
 
     pub fn mapped(&self) -> bool {
@@ -164,6 +173,46 @@ pub struct GenerationVectors {
     embedder: RwLock<Option<std::sync::Weak<super::embed::Embedder>>>,
     /// per-generation memory-bounded LRU cache for repeated vector search results
     result_cache: VectorResultCache,
+    /// serializes generation memory reservations and cache commits so concurrent cache
+    /// fills cannot observe stale headroom across predicate packing, index installs, or
+    /// live-layer growth. Always acquired outermost (never while holding `live` or cache).
+    budget_mu: Mutex<()>,
+    /// bytes reserved for in-flight live-layer growth batches so concurrent cache commits
+    /// cannot consume headroom already claimed by catch-up.
+    reserved_bytes: AtomicU64,
+}
+
+/// RAII reservation of generation memory headroom for an in-flight live-layer growth batch.
+pub(crate) struct GrowthReservation<'a> {
+    gv: &'a GenerationVectors,
+    bytes: u64,
+    released: bool,
+}
+
+impl<'a> GrowthReservation<'a> {
+    /// Release the reservation atomically under `budget_mu` and trim the result cache if
+    /// actual post-growth bytes exceed `budget`.
+    pub(crate) fn finish(mut self, budget: u64) {
+        let _guard = self.gv.budget_mu.lock();
+        if !self.released {
+            self.gv
+                .reserved_bytes
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+            self.released = true;
+        }
+        self.gv.trim_result_cache_locked(budget, 0);
+    }
+}
+
+impl Drop for GrowthReservation<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            self.gv
+                .reserved_bytes
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+            self.released = true;
+        }
+    }
 }
 
 /// Parsed delta vectors by literal id, and their bytes.
@@ -198,21 +247,16 @@ impl GenerationVectors {
         out
     }
 
-    /// Bytes of packed vectors and graphs (mapped files count as resident), excluding
-    /// the evictable per-generation result cache.
+    /// Bytes of packed vectors, graphs, and active growth reservations (mapped files
+    /// count as resident), excluding the evictable per-generation result cache.
     pub(crate) fn index_used_bytes(&self) -> u64 {
         self.by_pred
             .lock()
             .values()
             .map(|p| p.bytes)
             .sum::<u64>()
-            .saturating_add(
-                self.built
-                    .read()
-                    .values()
-                    .map(|b| b.bytes())
-                    .sum::<u64>(),
-            )
+            .saturating_add(self.built.read().values().map(|b| b.bytes()).sum::<u64>())
+            .saturating_add(self.reserved_bytes.load(Ordering::Acquire))
     }
 
     /// Bytes of packed vectors, graphs and cached search results (mapped files count as
@@ -223,9 +267,52 @@ impl GenerationVectors {
     }
 
     /// Evict result-cache entries so `index_used_bytes() + needed_extra + cache <= budget`.
-    pub(crate) fn trim_result_cache_for(&self, budget: u64, needed_extra: u64) {
+    /// Caller must hold `self.budget_mu`.
+    fn trim_result_cache_locked(&self, budget: u64, needed_extra: u64) {
         let target = budget.saturating_sub(self.index_used_bytes().saturating_add(needed_extra));
         self.result_cache.trim_to(target);
+    }
+
+    /// Atomically trim evictable result-cache entries and reserve up to `max_bytes` of
+    /// headroom under `budget_mu` for an in-flight live-layer growth batch. Returns
+    /// `(available_room, reservation)` where `reservation` reserves `actual_reserve(available_room)`
+    /// bytes until [`GrowthReservation::finish`] runs.
+    pub(crate) fn reserve_live_growth(
+        &self,
+        budget: u64,
+        max_bytes: u64,
+        per_row: u64,
+        actual_rows: impl FnOnce(u64) -> u64,
+    ) -> GrowthReservation<'_> {
+        let _guard = self.budget_mu.lock();
+        self.trim_result_cache_locked(budget, max_bytes);
+        let room = budget.saturating_sub(self.used_bytes());
+        let fit = room / per_row.max(1);
+        let rows_taken = actual_rows(fit);
+        let reserved = rows_taken.saturating_mul(per_row);
+        if reserved > 0 {
+            self.reserved_bytes.fetch_add(reserved, Ordering::AcqRel);
+        }
+        GrowthReservation {
+            gv: self,
+            bytes: reserved,
+            released: false,
+        }
+    }
+
+    /// Commit a search result into the generation cache while computing the live
+    /// headroom atomically under `budget_mu`, preventing concurrent generation growth
+    /// from racing with cache insertion.
+    pub(crate) fn insert_cached_result(
+        &self,
+        key: VectorCacheKey,
+        value: CachedResult,
+        budget: u64,
+    ) -> bool {
+        let _guard = self.budget_mu.lock();
+        let effective_budget = budget.saturating_sub(self.index_used_bytes());
+        self.result_cache
+            .insert_with_limit(key, value, effective_budget)
     }
 
     /// Bytes in use apart from index `name`, the implicit partition of `pred` (which a
@@ -315,6 +402,7 @@ impl GenerationVectors {
     /// Install a build of an index (replacing the previous one); the implicit partition
     /// of its predicate goes, as the index's segment replaces it.
     pub(crate) fn install(&self, b: Arc<Built>) {
+        let _guard = self.budget_mu.lock();
         if let Some(p) = b.pred {
             self.by_pred.lock().remove(&p);
             self.result_cache.invalidate_pred(p);
@@ -322,7 +410,7 @@ impl GenerationVectors {
             self.result_cache.clear();
         }
         self.built.write().insert(b.name.clone(), b);
-        self.trim_result_cache_for(super::budget(), 0);
+        self.trim_result_cache_locked(super::budget(), 0);
     }
 
     /// The names of the indexes built (or being built) for this generation.
@@ -379,7 +467,11 @@ impl GenerationVectors {
         }
         let packed = pack(snap, p, None, &|_| {}, &|| false, None)?;
         let bytes: u64 = packed.by_dim.values().map(Segment::bytes).sum();
-        self.trim_result_cache_for(budget, bytes);
+        let _guard = self.budget_mu.lock();
+        if let Some(v) = self.by_pred.lock().get(&p) {
+            return Ok(v.clone());
+        }
+        self.trim_result_cache_locked(budget, bytes);
         let used = self.used_bytes();
         if used.saturating_add(bytes) > budget {
             // the packed vectors of every predicate share one budget
@@ -1056,28 +1148,17 @@ pub(crate) fn build_index(
         match read_file(&path, ident, name, cfg, pred) {
             Ok(mut b) => {
                 let used = gv.used_bytes_without(name, pred);
-                if used.saturating_add(b.bytes()) > ctl.budget {
-                    // Drop mapped quantization first if the unquantized base graph fits
-                    // under the current budget; otherwise refuse to reopen over budget.
-                    if let Some(g) = b.graph.as_mut().and_then(Arc::get_mut)
-                        && g.quant.is_some()
-                    {
-                        g.quant = None;
-                    }
-                    if used.saturating_add(b.bytes()) > ctl.budget {
-                        return Ok(Outcome::OverBudget(format!(
-                            "index {name} needs {} bytes; {} of {} bytes are free (--vector-memory-mb)",
-                            b.bytes(),
-                            ctl.budget.saturating_sub(used),
-                            ctl.budget
-                        )));
-                    }
-                    if cancelled() {
-                        return Ok(Outcome::Cancelled);
-                    }
-                    gv.result_cache()
-                        .trim_to(ctl.budget.saturating_sub(used.saturating_add(b.bytes())));
-                    return Ok(Outcome::Ready(Arc::new(b)));
+                let resident = b.bytes();
+                if used.saturating_add(resident) > ctl.budget {
+                    // Mapped `.spkv` files retain their full mmap across every slice; refuse
+                    // the over-budget mapping outright instead of dropping `g.quant` while
+                    // leaving its pages mapped.
+                    drop(b);
+                    return Ok(Outcome::OverBudget(format!(
+                        "index {name} needs {resident} bytes; {} of {} bytes are free (--vector-memory-mb)",
+                        ctl.budget.saturating_sub(used),
+                        ctl.budget
+                    )));
                 }
                 if !attach_quant(&mut b, used, ctl.budget, ctl.cancel) || cancelled() {
                     return Ok(Outcome::Cancelled);
@@ -1312,18 +1393,28 @@ pub(crate) fn build_index(
             if cancelled() {
                 return WriteStep::Cancelled;
             }
-            let r = write_file(&path, ident, &built)
-                .map_err(|e| e.to_string())
-                .and_then(|()| read_file(&path, ident, name, cfg, pred).map_err(|p| p.to_string()));
+            if let Err(e) = write_file(&path, ident, &built) {
+                // `write_file` failed before renaming its temp file into place: do NOT
+                // unlink any pre-existing file at `path`.
+                return WriteStep::Failed(e.to_string());
+            }
+            // From this point on, `path` is this attempt's published file.
             if cancelled() {
                 persist::remove(dir, Some(name));
                 return WriteStep::Cancelled;
             }
-            match r {
-                Ok(b) => WriteStep::Written(Box::new(b)),
-                Err(e) => {
+            match read_file(&path, ident, name, cfg, pred) {
+                Ok(b) => {
+                    if cancelled() {
+                        persist::remove(dir, Some(name));
+                        WriteStep::Cancelled
+                    } else {
+                        WriteStep::Written(Box::new(b))
+                    }
+                }
+                Err(p) => {
                     persist::remove(dir, Some(name));
-                    WriteStep::Failed(e)
+                    WriteStep::Failed(p.to_string())
                 }
             }
         });
@@ -1337,10 +1428,8 @@ pub(crate) fn build_index(
                 ) {
                     if dst.quant.is_none() {
                         dst.quant = Some(src);
-                    } else if let (
-                        QuantTable::Bq(src_bq),
-                        Some(QuantTable::Bq(dst_bq)),
-                    ) = (src.as_ref(), dst.quant.as_mut().and_then(Arc::get_mut))
+                    } else if let (QuantTable::Bq(src_bq), Some(QuantTable::Bq(dst_bq))) =
+                        (src.as_ref(), dst.quant.as_mut().and_then(Arc::get_mut))
                     {
                         dst_bq.set_sq8(src_bq.sq8_arc());
                     }
@@ -1368,8 +1457,10 @@ pub(crate) fn build_index(
     if cancelled() {
         return Ok(Outcome::Cancelled);
     }
-    gv.result_cache()
-        .trim_to(ctl.budget.saturating_sub(used.saturating_add(built.bytes())));
+    gv.result_cache().trim_to(
+        ctl.budget
+            .saturating_sub(used.saturating_add(built.bytes())),
+    );
     Ok(Outcome::Ready(Arc::new(built)))
 }
 
@@ -1502,7 +1593,9 @@ fn write_file(path: &std::path::Path, ident: &Identity, b: &Built) -> Result<()>
         meta.extend([*gid, *n]);
     }
     let mut quant_meta: Vec<u64> = Vec::new();
-    let persist_quant = g.and_then(|g| g.quant.as_deref()).filter(|q| q.persists_in_spkv());
+    let persist_quant = g
+        .and_then(|g| g.quant.as_deref())
+        .filter(|q| q.persists_in_spkv());
     if let Some(q) = persist_quant {
         match q {
             QuantTable::F16(f16) => {
@@ -1672,6 +1765,13 @@ fn read_file(
                     if qdim != dim || qnodes != nodes {
                         return Err(bad("f16 quantization dimensions disagree"));
                     }
+                    // Enforce the same non-Cosine severe-offset eligibility guard on mapped
+                    // reopen that `F16Table::build` enforces on fresh builds.
+                    if cfg.metric != Metric::Cosine
+                        && HalfSpace::has_severe_offset(&seg, &node_rows)
+                    {
+                        return Err(bad("f16 quantization ineligible for severe-offset data"));
+                    }
                     let codes: Slice<u16> = f
                         .slice(base_sections + 1)
                         .ok_or_else(|| bad("bad f16 codes section"))?;
@@ -1721,11 +1821,12 @@ fn read_file(
                     let qbits = u8::try_from(qmeta[5]).map_err(|_| bad("bad pq bits"))?;
                     if qdim != dim
                         || qnodes != nodes
+                        || nodes == 0
                         || qm != PqTable::resolve_subspaces(dim, subspaces)
                         || qbits != bits
                         || qbits == 0
                         || qbits > 8
-                        || qk > nodes.max(1)
+                        || qk != (1usize << qbits).min(nodes)
                     {
                         return Err(bad("pq quantization parameters disagree"));
                     }
@@ -2028,8 +2129,12 @@ mod tests {
             assert!(reloaded.opened, "{name} should have been opened from disk");
             let g = reloaded.graph.as_ref().unwrap();
             match quant {
-                Quantization::Sq8 => assert!(matches!(g.quant.as_deref(), Some(QuantTable::Sq8(_)))),
-                Quantization::F16 => assert!(matches!(g.quant.as_deref(), Some(QuantTable::F16(_)))),
+                Quantization::Sq8 => {
+                    assert!(matches!(g.quant.as_deref(), Some(QuantTable::Sq8(_))))
+                }
+                Quantization::F16 => {
+                    assert!(matches!(g.quant.as_deref(), Some(QuantTable::F16(_))))
+                }
                 Quantization::Bq { sq8_rescore, .. } => {
                     let Some(QuantTable::Bq(bq)) = g.quant.as_deref() else {
                         panic!("expected mapped BQ table");
@@ -2124,7 +2229,13 @@ mod tests {
                     let mut exact: Vec<(f32, u32)> = (0..n as u32)
                         .map(|i| {
                             (
-                                graph_dist(metric, q, qn, seg.row(i as usize), seg.norms[i as usize]),
+                                graph_dist(
+                                    metric,
+                                    q,
+                                    qn,
+                                    seg.row(i as usize),
+                                    seg.norms[i as usize],
+                                ),
                                 i,
                             )
                         })
@@ -2150,29 +2261,46 @@ mod tests {
 
         // Centered Euclidean: f16 preserves high recall and is NOT flagged as severe offset.
         let (euc0_f32, euc0_f16, euc0_severe) = measure(Metric::Euclidean, 0.0);
-        eprintln!("[f16-recall] Euclidean offset=0: f32={euc0_f32:.4}, raw_f16={euc0_f16:.4}, severe_offset={euc0_severe}");
+        eprintln!(
+            "[f16-recall] Euclidean offset=0: f32={euc0_f32:.4}, raw_f16={euc0_f16:.4}, severe_offset={euc0_severe}"
+        );
         assert!(!euc0_severe);
         assert!(euc0_f32 >= 0.95 && euc0_f16 >= 0.95);
 
         // Large-offset Euclidean (offset=5000: binary16 ULP=4.0 destroys ±0.5 spread):
         // guard flags severe offset so production build falls back to f32 and keeps recall >= 0.95.
         let (euc5k_f32, euc5k_f16, euc5k_severe) = measure(Metric::Euclidean, 5000.0);
-        eprintln!("[f16-recall] Euclidean offset=5000: f32={euc5k_f32:.4}, raw_f16={euc5k_f16:.4}, severe_offset={euc5k_severe}");
-        assert!(euc5k_severe, "offset=5000 Euclidean must trigger HalfSpace f32 fallback");
+        eprintln!(
+            "[f16-recall] Euclidean offset=5000: f32={euc5k_f32:.4}, raw_f16={euc5k_f16:.4}, severe_offset={euc5k_severe}"
+        );
+        assert!(
+            euc5k_severe,
+            "offset=5000 Euclidean must trigger HalfSpace f32 fallback"
+        );
         assert!(euc5k_f32 >= 0.95);
-        assert!(euc5k_f16 < euc5k_f32, "raw f16 degrades on extreme Euclidean offset");
+        assert!(
+            euc5k_f16 < euc5k_f32,
+            "raw f16 degrades on extreme Euclidean offset"
+        );
 
         // Centered Dot: f16 preserves high recall and is NOT flagged.
         let (dot0_f32, dot0_f16, dot0_severe) = measure(Metric::Dot, 0.0);
-        eprintln!("[f16-recall] Dot offset=0: f32={dot0_f32:.4}, raw_f16={dot0_f16:.4}, severe_offset={dot0_severe}");
+        eprintln!(
+            "[f16-recall] Dot offset=0: f32={dot0_f32:.4}, raw_f16={dot0_f16:.4}, severe_offset={dot0_severe}"
+        );
         assert!(!dot0_severe);
         assert!(dot0_f32 >= 0.95 && dot0_f16 >= 0.95);
 
         // Large-offset Dot (offset=5000): guard flags severe offset so production build
         // falls back to f32 and keeps recall >= 0.95.
         let (dot5k_f32, dot5k_f16, dot5k_severe) = measure(Metric::Dot, 5000.0);
-        eprintln!("[f16-recall] Dot offset=5000: f32={dot5k_f32:.4}, raw_f16={dot5k_f16:.4}, severe_offset={dot5k_severe}");
-        assert!(dot5k_severe, "offset=5000 Dot must trigger HalfSpace f32 fallback");
+        eprintln!(
+            "[f16-recall] Dot offset=5000: f32={dot5k_f32:.4}, raw_f16={dot5k_f16:.4}, severe_offset={dot5k_severe}"
+        );
+        assert!(
+            dot5k_severe,
+            "offset=5000 Dot must trigger HalfSpace f32 fallback"
+        );
         assert!(dot5k_f32 >= 0.95);
         let _ = dot5k_f16;
     }
@@ -2270,7 +2398,10 @@ mod tests {
             _ => panic!("expected Ready on uncancelled carry"),
         }
         let max_polls = total_polls.load(Ordering::Relaxed);
-        assert!(max_polls >= 4, "expected multiple cancel polls, got {max_polls}");
+        assert!(
+            max_polls >= 4,
+            "expected multiple cancel polls, got {max_polls}"
+        );
 
         // Deterministically cancel at every single poll point 0..max_polls and verify:
         // 1) Outcome::Cancelled is returned;
@@ -2320,10 +2451,10 @@ mod tests {
         let table_end = 64 + nsec * 16;
         let mut ranges = Vec::with_capacity(nsec);
         for i in 0..nsec {
-            let off = u64::from_le_bytes(bytes[64 + i * 16..72 + i * 16].try_into().unwrap())
-                as usize;
-            let len = u64::from_le_bytes(bytes[72 + i * 16..80 + i * 16].try_into().unwrap())
-                as usize;
+            let off =
+                u64::from_le_bytes(bytes[64 + i * 16..72 + i * 16].try_into().unwrap()) as usize;
+            let len =
+                u64::from_le_bytes(bytes[72 + i * 16..80 + i * 16].try_into().unwrap()) as usize;
             ranges.push((off, len));
         }
         let mut head = flate2::Crc::new();
@@ -2368,41 +2499,42 @@ mod tests {
         let pred = snap.lookup_iri("urn:emb").map(|i| i.0);
         let files_dir = persist::dir_of(dir.path());
 
-        let write_one = |name: &str, quant: Quantization| -> (VectorIndexConfig, Identity, PathBuf) {
-            let cfg = VectorIndexConfig {
-                hnsw: Some(HnswConfig {
-                    m: 6,
-                    ef_construction: 24,
-                    ef_search: 24,
-                }),
-                exact_threshold: 0,
-                quantization: quant,
-                ..VectorIndexConfig::new("urn:emb", dim)
+        let write_one =
+            |name: &str, quant: Quantization| -> (VectorIndexConfig, Identity, PathBuf) {
+                let cfg = VectorIndexConfig {
+                    hnsw: Some(HnswConfig {
+                        m: 6,
+                        ef_construction: 24,
+                        ef_search: 24,
+                    }),
+                    exact_threshold: 0,
+                    quantization: quant,
+                    ..VectorIndexConfig::new("urn:emb", dim)
+                };
+                let ident = Identity {
+                    config_hash: cfg.build_hash(),
+                    base_seq: 1,
+                    quads: n as u64,
+                    terms: n as u64,
+                };
+                let ctl = BuildCtl {
+                    budget: crate::vector::budget(),
+                    progress: &|_| {},
+                    cancel: &|| false,
+                    files: Some((files_dir.clone(), ident)),
+                    load: false,
+                    write: true,
+                    sequential: true,
+                    carry: None,
+                    carry_only: false,
+                };
+                assert!(matches!(
+                    build_index(&snap, name, &cfg, &ctl, &|_| {}).unwrap(),
+                    Outcome::Ready(_)
+                ));
+                let path = persist::file_of(&files_dir, name);
+                (cfg, ident, path)
             };
-            let ident = Identity {
-                config_hash: cfg.build_hash(),
-                base_seq: 1,
-                quads: n as u64,
-                terms: n as u64,
-            };
-            let ctl = BuildCtl {
-                budget: crate::vector::budget(),
-                progress: &|_| {},
-                cancel: &|| false,
-                files: Some((files_dir.clone(), ident)),
-                load: false,
-                write: true,
-                sequential: true,
-                carry: None,
-                carry_only: false,
-            };
-            assert!(matches!(
-                build_index(&snap, name, &cfg, &ctl, &|_| {}).unwrap(),
-                Outcome::Ready(_)
-            ));
-            let path = persist::file_of(&files_dir, name);
-            (cfg, ident, path)
-        };
 
         // 1) v1 file with overflowing/extreme `top` and `m` fails cleanly without panic.
         let (v1_cfg, v1_ident, v1_path) = write_one("v1_bad", Quantization::Sq8);
@@ -2427,13 +2559,14 @@ mod tests {
         }
 
         // 2) v2 PQ file: single-byte payload corruption is caught on open via rest_crc.
-        let (pq_cfg, pq_ident, pq_path) =
-            write_one("v2_pq", Quantization::pq(2, 4, Some(32)));
+        let (pq_cfg, pq_ident, pq_path) = write_one("v2_pq", Quantization::pq(2, 4, Some(32)));
         let mut pq_bytes = std::fs::read(&pq_path).unwrap();
         let nsec = u32::from_le_bytes(pq_bytes[12..16].try_into().unwrap()) as usize;
-        let last_off =
-            u64::from_le_bytes(pq_bytes[64 + (nsec - 1) * 16..72 + (nsec - 1) * 16].try_into().unwrap())
-                as usize;
+        let last_off = u64::from_le_bytes(
+            pq_bytes[64 + (nsec - 1) * 16..72 + (nsec - 1) * 16]
+                .try_into()
+                .unwrap(),
+        ) as usize;
         pq_bytes[last_off] ^= 0x01;
         let p_pq_bad = files_dir.join("v2_pq_corrupt.spkv");
         std::fs::write(&p_pq_bad, &pq_bytes).unwrap();
@@ -2447,8 +2580,7 @@ mod tests {
 
         // 3) v2 BQ file: non-zero padding bit (even with valid CRC) and unknown quant tag
         // are cleanly refused.
-        let (bq_cfg, bq_ident, bq_path) =
-            write_one("v2_bq", Quantization::bq(Some(32), false));
+        let (bq_cfg, bq_ident, bq_path) = write_one("v2_bq", Quantization::bq(Some(32), false));
         let orig_bq = std::fs::read(&bq_path).unwrap();
         let nsec_bq = u32::from_le_bytes(orig_bq[12..16].try_into().unwrap()) as usize;
         let codes_off = u64::from_le_bytes(
@@ -2487,10 +2619,77 @@ mod tests {
             ),
             "unknown quantization tag must be rejected"
         );
+
+        // 4) Checksum-valid noncanonical PQ (`qk < min(2^bits, nodes)`): write a valid
+        //    checksum file whose `qk` is 4 instead of 16 (with matching shortened centroids
+        //    and clamped codes) and verify `read_file` rejects it cleanly.
+        let orig_pq = std::fs::read(&pq_path).unwrap();
+        let nsec_pq = u32::from_le_bytes(orig_pq[12..16].try_into().unwrap()) as usize;
+        let pq_qmeta_off = u64::from_le_bytes(
+            orig_pq[64 + (nsec_pq - 3) * 16..72 + (nsec_pq - 3) * 16]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let pq_cent_entry = 64 + (nsec_pq - 2) * 16;
+        let pq_codes_off = u64::from_le_bytes(
+            orig_pq[64 + (nsec_pq - 1) * 16..72 + (nsec_pq - 1) * 16]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let pq_codes_len = u64::from_le_bytes(
+            orig_pq[72 + (nsec_pq - 1) * 16..80 + (nsec_pq - 1) * 16]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let mut pq_small_k = orig_pq.clone();
+        // Set qk = 4 (strictly < min(2^4, 80) = 16), shorten centroids length to 4*dim*4,
+        // and clamp all codes to 0..4 so `PqTable::from_mapped` would accept if unchecked.
+        pq_small_k[pq_qmeta_off + 4 * 8..pq_qmeta_off + 5 * 8].copy_from_slice(&4u64.to_le_bytes());
+        let new_cent_len = (4 * dim * 4) as u64;
+        pq_small_k[pq_cent_entry + 8..pq_cent_entry + 16]
+            .copy_from_slice(&new_cent_len.to_le_bytes());
+        for b in &mut pq_small_k[pq_codes_off..pq_codes_off + pq_codes_len] {
+            *b &= 0x03;
+        }
+        reseal_spkv_crcs(&mut pq_small_k);
+        let p_pq_small_k = files_dir.join("v2_pq_small_k.spkv");
+        std::fs::write(&p_pq_small_k, &pq_small_k).unwrap();
+        assert!(
+            matches!(
+                read_file(&p_pq_small_k, &pq_ident, "v2_pq", &pq_cfg, pred),
+                Err(Problem::Unusable(_))
+            ),
+            "noncanonical PQ qk < min(2^bits, nodes) must be rejected even with valid CRC"
+        );
+
+        // 5) Checksum-valid F16 file containing a non-finite IEEE-754 half code (+Inf 0x7c00
+        //    and NaN 0x7e00) must be rejected cleanly by `F16Table::from_mapped`.
+        let (f16_cfg, f16_ident, f16_path) = write_one("v2_f16", Quantization::F16);
+        let orig_f16 = std::fs::read(&f16_path).unwrap();
+        let nsec_f16 = u32::from_le_bytes(orig_f16[12..16].try_into().unwrap()) as usize;
+        let f16_codes_off = u64::from_le_bytes(
+            orig_f16[64 + (nsec_f16 - 1) * 16..72 + (nsec_f16 - 1) * 16]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        for (bad_half, label) in [(0x7c00u16, "+Inf"), (0x7e00u16, "NaN")] {
+            let mut f16_bad = orig_f16.clone();
+            f16_bad[f16_codes_off..f16_codes_off + 2].copy_from_slice(&bad_half.to_le_bytes());
+            reseal_spkv_crcs(&mut f16_bad);
+            let p_f16_bad = files_dir.join(format!("v2_f16_{bad_half:04x}.spkv"));
+            std::fs::write(&p_f16_bad, &f16_bad).unwrap();
+            assert!(
+                matches!(
+                    read_file(&p_f16_bad, &f16_ident, "v2_f16", &f16_cfg, pred),
+                    Err(Problem::Unusable(_))
+                ),
+                "checksum-valid F16 payload with {label} must be rejected"
+            );
+        }
     }
 
     #[test]
-    fn spkv_v2_reopen_enforces_current_budget_and_drops_quant_before_refusing() {
+    fn spkv_v2_reopen_enforces_current_budget_and_refuses_over_budget_mapping() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
         let dim = 64;
@@ -2547,6 +2746,8 @@ mod tests {
             _ => panic!("expected Ready"),
         };
         let full_bytes = built.bytes();
+        let file_bytes = built.file_bytes;
+        assert!(full_bytes >= file_bytes && file_bytes > 0);
         let quant_bytes = built
             .graph
             .as_ref()
@@ -2556,10 +2757,12 @@ mod tests {
             .unwrap()
             .bytes();
         assert!(quant_bytes > 0);
-        let base_bytes = full_bytes - quant_bytes;
+        let base_bytes = full_bytes.saturating_sub(quant_bytes);
 
-        // 1) Budget between base_bytes and full_bytes: reopen drops mapped quant table
-        // and succeeds within budget using exact f32 traversal.
+        // 1) Budget between base_bytes and full mapped file size: dropping `g.quant` would
+        //    still keep the full v2 mmap resident through the segment/graph slices, so
+        //    reopen must refuse with `Outcome::OverBudget` instead of retaining an
+        //    over-budget mapping.
         let mid_budget = base_bytes + quant_bytes / 2;
         assert!(mid_budget < full_bytes && mid_budget >= base_bytes);
         let ctl_mid = BuildCtl {
@@ -2573,21 +2776,18 @@ mod tests {
             carry: None,
             carry_only: false,
         };
-        let mid = match build_index(&snap, "emb_f16", &cfg, &ctl_mid, &|_| {}).unwrap() {
-            Outcome::Ready(b) => b,
-            Outcome::OverBudget(m) => panic!("expected base reopen to fit, got OverBudget({m})"),
-            Outcome::Cancelled => panic!("unexpected Cancelled"),
-        };
-        assert!(mid.opened);
         assert!(
-            mid.graph.as_ref().unwrap().quant.is_none(),
-            "reopen under tight budget must drop mapped quant table"
+            matches!(
+                build_index(&snap, "emb_f16", &cfg, &ctl_mid, &|_| {}).unwrap(),
+                Outcome::OverBudget(_)
+            ),
+            "over-budget v2 mmap must be refused rather than keeping quantized pages mapped"
         );
-        assert!(mid.bytes() <= mid_budget);
 
-        // 2) Budget below base_bytes: reopen refuses with Outcome::OverBudget.
-        let ctl_tiny = BuildCtl {
-            budget: base_bytes.saturating_sub(1),
+        // 2) Budget at or above full mapped file size: reopen succeeds and keeps mapped
+        //    bytes strictly within budget.
+        let ctl_fit = BuildCtl {
+            budget: full_bytes,
             progress: &|_| {},
             cancel: &|| false,
             files: Some((files_dir, ident)),
@@ -2597,13 +2797,211 @@ mod tests {
             carry: None,
             carry_only: false,
         };
+        let reopened = match build_index(&snap, "emb_f16", &cfg, &ctl_fit, &|_| {}).unwrap() {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready when full mapped file fits in budget"),
+        };
+        assert!(reopened.opened);
+        assert!(reopened.mapped());
+        assert!(reopened.file_bytes <= full_bytes);
+        assert!(reopened.bytes() <= full_bytes);
+        assert!(matches!(
+            reopened.graph.as_ref().unwrap().quant.as_deref(),
+            Some(QuantTable::F16(_))
+        ));
+    }
+
+    #[test]
+    fn pre_fix_v2_f16_and_pq_files_invalidate_and_rebuild_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let dim = 8;
+        let n = 40usize;
+        let mut nt = String::new();
+        for i in 0..n {
+            // Severe-offset Euclidean data (4096.0 + tiny spread).
+            let v: Vec<f32> = (0..dim)
+                .map(|d| 4096.0 + ((i * 11 + d * 3) as f32 * 0.05).sin() * 0.25)
+                .collect();
+            nt.push_str(&format!(
+                "<urn:pf:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri("urn:emb").map(|i| i.0);
+        let files_dir = persist::dir_of(dir.path());
+
+        let f16_cfg = VectorIndexConfig {
+            metric: Metric::Euclidean,
+            hnsw: Some(HnswConfig {
+                m: 6,
+                ef_construction: 24,
+                ef_search: 24,
+            }),
+            exact_threshold: 0,
+            quantization: Quantization::F16,
+            ..VectorIndexConfig::new("urn:emb", dim)
+        };
+        // Compute the pre-fix Round-1 build_hash (`"f16"` without version tag `2`) and
+        // verify current `build_hash()` differs so pre-fix v2 F16 files cannot reopen.
+        let r1_f16_hash = {
+            let key = serde_json::json!([
+                1u32,
+                FILE_VERSION_V2,
+                f16_cfg.predicate,
+                f16_cfg.dimension,
+                f16_cfg.metric,
+                f16_cfg.hnsw.map(|h| (h.m, h.ef_construction)),
+                "f16",
+            ]);
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in serde_json::to_vec(&key).unwrap() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        };
+        assert_ne!(
+            f16_cfg.build_hash(),
+            r1_f16_hash,
+            "v2 F16 build_hash must invalidate pre-fix files"
+        );
+
+        let pq_cfg = VectorIndexConfig {
+            metric: Metric::Dot,
+            hnsw: Some(HnswConfig {
+                m: 6,
+                ef_construction: 24,
+                ef_search: 24,
+            }),
+            exact_threshold: 0,
+            quantization: Quantization::pq(2, 4, Some(32)),
+            ..VectorIndexConfig::new("urn:emb", dim)
+        };
+        let r1_pq_hash = {
+            let key = serde_json::json!([
+                1u32,
+                FILE_VERSION_V2,
+                pq_cfg.predicate,
+                pq_cfg.dimension,
+                pq_cfg.metric,
+                pq_cfg.hnsw.map(|h| (h.m, h.ef_construction)),
+                ["pq", 2usize, 4u8],
+            ]);
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in serde_json::to_vec(&key).unwrap() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        };
+        assert_ne!(
+            pq_cfg.build_hash(),
+            r1_pq_hash,
+            "v2 PQ build_hash must invalidate pre-fix files"
+        );
+
+        // Synthesize a checksum-valid v2 F16 file on severe-offset Euclidean data using
+        // the CURRENT `build_hash` (simulating a pre-fix F16 table) and verify BOTH:
+        // 1) `read_file` directly refuses it via the severe-offset eligibility guard;
+        // 2) `build_index(load=true, write=true)` discards it and rebuilds with `quant=None`.
+        let ctl_base = BuildCtl {
+            budget: crate::vector::budget(),
+            progress: &|_| {},
+            cancel: &|| false,
+            files: None,
+            load: false,
+            write: false,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        let base_built = match build_index(&snap, "emb_pf", &f16_cfg, &ctl_base, &|_| {}).unwrap() {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready"),
+        };
+        assert!(base_built.graph.as_ref().unwrap().quant.is_none());
+        let mut synthetic = clone_meta(&base_built);
+        let mut g_owned = Graph {
+            m: base_built.graph.as_ref().unwrap().m,
+            entry: base_built.graph.as_ref().unwrap().entry,
+            top: base_built.graph.as_ref().unwrap().top,
+            nodes: base_built.graph.as_ref().unwrap().nodes,
+            level0: Slice::Owned(base_built.graph.as_ref().unwrap().level0.to_vec()),
+            upper: base_built
+                .graph
+                .as_ref()
+                .unwrap()
+                .upper
+                .iter()
+                .map(|(ns, ls)| (Slice::Owned(ns.to_vec()), Slice::Owned(ls.to_vec())))
+                .collect(),
+            quant: Some(Arc::new(QuantTable::F16(
+                F16Table::from_mapped(
+                    dim,
+                    base_built.node_rows.len(),
+                    Metric::Euclidean,
+                    Slice::Owned(vec![0x6800u16; base_built.node_rows.len() * dim]),
+                )
+                .unwrap(),
+            ))),
+        };
+        synthetic.graph = Some(Arc::new(std::mem::replace(
+            &mut g_owned,
+            Graph {
+                m: 6,
+                entry: 0,
+                top: 0,
+                nodes: 0,
+                level0: Slice::Owned(Vec::new()),
+                upper: Vec::new(),
+                quant: None,
+            },
+        )));
+        let ident = Identity {
+            config_hash: f16_cfg.build_hash(),
+            base_seq: 1,
+            quads: n as u64,
+            terms: n as u64,
+        };
+        let bad_path = persist::file_of(&files_dir, "emb_pf");
+        write_file(&bad_path, &ident, &synthetic).unwrap();
         assert!(
             matches!(
-                build_index(&snap, "emb_f16", &cfg, &ctl_tiny, &|_| {}).unwrap(),
-                Outcome::OverBudget(_)
+                read_file(&bad_path, &ident, "emb_pf", &f16_cfg, pred),
+                Err(Problem::Unusable(_))
             ),
-            "reopen below base index bytes must return Outcome::OverBudget"
+            "mapped F16 severe-offset table must be rejected on reopen"
         );
+        let ctl_reopen = BuildCtl {
+            budget: crate::vector::budget(),
+            progress: &|_| {},
+            cancel: &|| false,
+            files: Some((files_dir, ident)),
+            load: true,
+            write: true,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        let rebuilt = match build_index(&snap, "emb_pf", &f16_cfg, &ctl_reopen, &|_| {}).unwrap() {
+            Outcome::Ready(b) => b,
+            _ => panic!("expected Ready rebuild"),
+        };
+        assert!(
+            !rebuilt.opened,
+            "ineligible mapped F16 file must trigger rebuild"
+        );
+        assert!(rebuilt.graph.as_ref().unwrap().quant.is_none());
     }
 
     #[test]
@@ -2731,13 +3129,15 @@ mod tests {
     }
 
     #[test]
-    fn post_write_cancellation_and_retire_leave_no_file() {
+    fn pre_rename_write_failure_preserves_existing_file_and_concurrent_retire_cleans_up() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
         let dim = 8;
         let mut nt = String::new();
         for i in 0..64usize {
-            let v: Vec<f32> = (0..dim).map(|d| ((i + d) as f32 * 0.1).sin() + 1.0).collect();
+            let v: Vec<f32> = (0..dim)
+                .map(|d| ((i + d) as f32 * 0.1).sin() + 1.0)
+                .collect();
             nt.push_str(&format!(
                 "<urn:r:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
                 crate::vector::canonical(&v)
@@ -2769,7 +3169,39 @@ mod tests {
             terms: 64,
         };
 
-        // Measure total cancel polls on a clean write.
+        // 1) Pre-rename failure: an existing published destination file must NOT be
+        //    unlinked if creating the sibling `.spkv.tmp` fails before rename.
+        let preserve_dir = tempfile::tempdir().unwrap();
+        let dest = persist::file_of(preserve_dir.path(), "emb_keep");
+        let sentinel = b"existing-published-spkv-sentinel";
+        std::fs::write(&dest, sentinel).unwrap();
+        // Block `File::create(&tmp)` by placing a directory at the `.spkv.tmp` path.
+        let tmp_blocker = dest.with_extension(format!("{}.tmp", persist::EXT));
+        std::fs::create_dir(&tmp_blocker).unwrap();
+        let ctl_fail = BuildCtl {
+            budget: crate::vector::budget(),
+            progress: &|_| {},
+            cancel: &|| false,
+            files: Some((preserve_dir.path().to_path_buf(), ident)),
+            load: false,
+            write: true,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        assert!(matches!(
+            build_index(&snap, "emb_keep", &cfg, &ctl_fail, &|_| {}).unwrap(),
+            Outcome::Ready(_)
+        ));
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            sentinel,
+            "pre-rename write failure must never unlink a pre-existing destination file"
+        );
+
+        // 2) Synchronized concurrent `retire()` while `with_files` holds the lock during
+        //    post-write cancellation: the retiring thread blocks until `with_files` removes
+        //    its published file and releases the lock, leaving zero files behind.
         let clean_dir = tempfile::tempdir().unwrap();
         let count = AtomicUsize::new(0);
         let ctl_clean = BuildCtl {
@@ -2792,12 +3224,34 @@ mod tests {
         ));
         let last_poll = count.load(Ordering::Relaxed).saturating_sub(1);
 
-        // Trip cancellation on the post-write poll inside `with_files` while a second
-        // thread concurrently attempts `gv.retire()`. The file must be removed inside
-        // the same critical section before `retire()` completes.
         let target_dir = tempfile::tempdir().unwrap();
+        let entered_post_write = Arc::new(std::sync::Barrier::new(2));
+        let retired_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let snap_retire = snap.clone();
+        let b_retire = entered_post_write.clone();
+        let r_done = retired_done.clone();
+        let retire_thread = std::thread::spawn(move || {
+            b_retire.wait();
+            snap_retire.generation.vectors.retire();
+            r_done.store(true, Ordering::Release);
+        });
+
         let polls = AtomicUsize::new(0);
-        let cancel_at_post_write = || polls.fetch_add(1, Ordering::Relaxed) >= last_poll;
+        let cancel_at_post_write = || {
+            let p = polls.fetch_add(1, Ordering::Relaxed);
+            if p == last_poll {
+                entered_post_write.wait();
+                // Give the retiring thread a chance to enter `retire()` and block on
+                // `retired.lock()`, verifying it cannot complete until `with_files` exits.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(
+                    !retired_done.load(Ordering::Acquire),
+                    "retire() must remain serialized behind with_files cleanup"
+                );
+                return true;
+            }
+            p > last_poll
+        };
         let ctl = BuildCtl {
             budget: crate::vector::budget(),
             progress: &|_| {},
@@ -2810,8 +3264,9 @@ mod tests {
             carry_only: false,
         };
         let res = build_index(&snap, "emb_retire", &cfg, &ctl, &|_| {}).unwrap();
+        retire_thread.join().unwrap();
+        assert!(retired_done.load(Ordering::Acquire));
         assert!(matches!(res, Outcome::Cancelled));
-        snap.generation.vectors.retire();
         let entries: Vec<_> = std::fs::read_dir(target_dir.path())
             .unwrap()
             .flatten()
@@ -2819,7 +3274,7 @@ mod tests {
             .collect();
         assert!(
             entries.is_empty(),
-            "post-write cancellation must leave no .spkv/.tmp file: {entries:?}"
+            "post-write cancellation under concurrent retire must leave no files: {entries:?}"
         );
     }
 }

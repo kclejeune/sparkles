@@ -479,7 +479,14 @@ mod tests {
         let u16_sec = [1u16, 2, 3, 4];
 
         let p1 = file_of(d.path(), "v1");
-        write_version(&p1, FILE_VERSION_V1, &id, 1, &[Out::of(&meta), Out::of(&ids)]).unwrap();
+        write_version(
+            &p1,
+            FILE_VERSION_V1,
+            &id,
+            1,
+            &[Out::of(&meta), Out::of(&ids)],
+        )
+        .unwrap();
         let m1 = Mapped::open(&p1, Some(&id), true).unwrap();
         assert_eq!(m1.version, FILE_VERSION_V1);
 

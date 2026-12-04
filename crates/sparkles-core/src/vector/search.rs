@@ -333,10 +333,9 @@ pub struct SearchInfo {
     pub rows: u64,
     /// base rows scored
     pub scored: u64,
-    /// rows the snapshot inserted since the generation's base, in scope. When the graph's
-    /// live layer has caught up with the snapshot, this is every inserted row of the
-    /// predicate, not only those in the search's graph scope, because counting in scope
-    /// would cost the walk over the rows that the caught-up layer lets the search skip.
+    /// rows the snapshot inserted since the generation's base that are in scope and
+    /// scorable (excluding skipped literals); caught-up searches use the fast-path count
+    /// only when all tracked inserted graphs are accepted and no subject filter is active.
     pub inserted: u64,
     /// of those, the rows scored exactly because the graph does not hold them yet (all
     /// of them unless the graph answered)
@@ -377,6 +376,16 @@ pub(crate) fn search_with_admit(
     check: &(dyn Fn() -> Result<()> + Sync),
     admit: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<(Vec<Hit>, SearchInfo)> {
+    search_with_admit_and_budget(snap, q, check, admit, budget())
+}
+
+fn search_with_admit_and_budget(
+    snap: &Snapshot,
+    q: &Search<'_>,
+    check: &(dyn Fn() -> Result<()> + Sync),
+    admit: &mut dyn FnMut(u64) -> Result<()>,
+    gen_budget: u64,
+) -> Result<(Vec<Hit>, SearchInfo)> {
     let dim = q.query.len();
     let qnorm = norm(q.query);
     if q.metric == Metric::Cosine && qnorm == 0.0 {
@@ -402,7 +411,7 @@ pub(crate) fn search_with_admit(
     }
     let base = match configured.as_ref().and_then(|(n, _)| gv.built(n)) {
         Some(b) if b.segment.dim == dim => Base::Index(b),
-        _ => Base::Implicit(gv.predicate(snap, q.pred, budget())?),
+        _ => Base::Implicit(gv.predicate(snap, q.pred, gen_budget)?),
     };
     // Acquire the live-layer read lock once for configured indexes so `live_revision`,
     // cache lookup, ANN planning, delta coverage, and HNSW traversal observe one
@@ -437,6 +446,7 @@ pub(crate) fn search_with_admit(
             .result_cache()
             .get_ref_with_admit(&key_ref, check, admit)?
         {
+            admit(hit_bytes(&cached.hits))?;
             return Ok((cached.hits, cached.info));
         }
     }
@@ -479,7 +489,9 @@ pub(crate) fn search_with_admit(
                     &ctx,
                     b,
                     seg,
-                    live_guard.as_deref().expect("live read lock held for index"),
+                    live_guard
+                        .as_deref()
+                        .expect("live read lock held for index"),
                     h,
                     deleted_in_graph,
                     del_bytes,
@@ -651,31 +663,36 @@ pub(crate) fn search_with_admit(
         admit((out.capacity().saturating_add(out.len())) as u64 * hit_size as u64)?;
         out.shrink_to_fit();
     }
-    admit(hit_bytes(&out))?;
+    let result_bytes = hit_bytes(&out);
+    admit(result_bytes)?;
     if let Some(ref draft) = cache_draft {
         let key_ref = draft.as_ref(q);
         let key_heap = key_ref.owned_heap_bytes();
         let out_copy_bytes = (out.len() as u64)
             .saturating_mul(size_of::<Hit>() as u64)
             .saturating_add(info.index.as_ref().map_or(0, |s| s.len() as u64));
-        let effective_budget = budget().saturating_sub(gv.index_used_bytes());
+        let precheck_budget = gen_budget.saturating_sub(gv.index_used_bytes());
         if gv
             .result_cache()
-            .can_fit_entry_bytes(key_heap, out_copy_bytes, effective_budget)
+            .can_fit_entry_bytes(key_heap, out_copy_bytes, precheck_budget)
         {
-            let fill_peak = hit_bytes(&out)
+            let fill_peak = result_bytes
                 .saturating_add(key_heap)
                 .saturating_add(out_copy_bytes);
             match admit(fill_peak) {
                 Ok(()) => {
-                    gv.result_cache().insert_with_limit(
+                    gv.insert_cached_result(
                         key_ref.to_owned_key(),
                         CachedResult {
                             hits: out.clone(),
                             info: info.clone(),
                         },
-                        effective_budget,
+                        gen_budget,
                     );
+                    // Transient cache-fill scratch (`VectorCacheKey` and cloned result) is
+                    // now owned by the generation cache or dropped; restore the query's
+                    // live charge to the returned result buffer only.
+                    admit(result_bytes)?;
                 }
                 Err(Error::BudgetExceeded(_)) => {
                     // Tight query memory budget refuses transient cache-fill scratch
@@ -4245,45 +4262,76 @@ mod tests {
         let all = clustered_vecs(2_030, dim, 25, 342_026);
         let (data, queries) = all.split_at(2_000);
 
-        let build_with_quant = |quant: crate::vector::Quantization, metric: Metric| -> (Store, u64) {
-            let store = Store::in_memory(StoreOptions::default());
-            store.sequential_vector_builds(true);
-            let mut nq = String::with_capacity(data.len() * dim * 10);
-            for (i, (_, v)) in data.iter().enumerate() {
-                nq.push_str(&format!(
-                    "<urn:q:{i:06}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:0> .\n",
-                    crate::vector::canonical(v),
-                ));
-            }
-            store
-                .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
-                .unwrap();
-            store.compact().unwrap();
-            let cfg = crate::vector::VectorIndexConfig {
-                hnsw: Some(crate::vector::HnswConfig {
-                    m: 16,
-                    ef_construction: 96,
-                    ef_search: 64,
-                }),
-                exact_threshold: 0,
-                metric,
-                quantization: quant,
-                ..crate::vector::VectorIndexConfig::new("urn:emb", dim)
+        let build_with_quant =
+            |quant: crate::vector::Quantization, metric: Metric| -> (Store, u64) {
+                let store = Store::in_memory(StoreOptions::default());
+                store.sequential_vector_builds(true);
+                let mut nq = String::with_capacity(data.len() * dim * 10);
+                for (i, (_, v)) in data.iter().enumerate() {
+                    nq.push_str(&format!(
+                        "<urn:q:{i:06}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:0> .\n",
+                        crate::vector::canonical(v),
+                    ));
+                }
+                store
+                    .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+                    .unwrap();
+                store.compact().unwrap();
+                let cfg = crate::vector::VectorIndexConfig {
+                    hnsw: Some(crate::vector::HnswConfig {
+                        m: 16,
+                        ef_construction: 96,
+                        ef_search: 64,
+                    }),
+                    exact_threshold: 0,
+                    metric,
+                    quantization: quant,
+                    ..crate::vector::VectorIndexConfig::new("urn:emb", dim)
+                };
+                store.create_vector_index("emb", cfg).unwrap();
+                assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+                let pred = store.snapshot().lookup_iri("urn:emb").unwrap().0;
+                (store, pred)
             };
-            store.create_vector_index("emb", cfg).unwrap();
-            assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
-            let pred = store.snapshot().lookup_iri("urn:emb").unwrap().0;
-            (store, pred)
-        };
 
         let all_graphs = |_: u64| true;
         let cases = [
-            ("bq-f32-cosine", crate::vector::Quantization::bq(Some(256), false), Metric::Cosine, 0.90),
-            ("bq-sq8-cosine", crate::vector::Quantization::bq(Some(256), true), Metric::Cosine, 0.90),
-            ("pq-cosine", crate::vector::Quantization::pq(16, 8, Some(128)), Metric::Cosine, 0.92),
-            ("pq-euclidean", crate::vector::Quantization::pq(16, 8, Some(128)), Metric::Euclidean, 0.92),
-            ("pq-dot", crate::vector::Quantization::pq(16, 8, Some(128)), Metric::Dot, 0.92),
-            ("f16-cosine", crate::vector::Quantization::F16, Metric::Cosine, 0.95),
+            (
+                "bq-f32-cosine",
+                crate::vector::Quantization::bq(Some(256), false),
+                Metric::Cosine,
+                0.90,
+            ),
+            (
+                "bq-sq8-cosine",
+                crate::vector::Quantization::bq(Some(256), true),
+                Metric::Cosine,
+                0.90,
+            ),
+            (
+                "pq-cosine",
+                crate::vector::Quantization::pq(16, 8, Some(128)),
+                Metric::Cosine,
+                0.92,
+            ),
+            (
+                "pq-euclidean",
+                crate::vector::Quantization::pq(16, 8, Some(128)),
+                Metric::Euclidean,
+                0.92,
+            ),
+            (
+                "pq-dot",
+                crate::vector::Quantization::pq(16, 8, Some(128)),
+                Metric::Dot,
+                0.92,
+            ),
+            (
+                "f16-cosine",
+                crate::vector::Quantization::F16,
+                Metric::Cosine,
+                0.95,
+            ),
         ];
 
         for (label, quant, metric, min_recall) in cases {
@@ -4339,8 +4387,9 @@ mod tests {
                         .iter()
                         .position(|&r| r == [g.s, g.o, g.g])
                         .expect("returned hit must exist in segment");
-                    let expected_score = score(metric, qv, qn, seg.row(row_idx), seg.norms[row_idx])
-                        .expect("returned hit must be scorable");
+                    let expected_score =
+                        score(metric, qv, qn, seg.row(row_idx), seg.norms[row_idx])
+                            .expect("returned hit must be scorable");
                     assert_eq!(
                         g.score.to_bits(),
                         expected_score.to_bits(),
@@ -4418,7 +4467,10 @@ mod tests {
         assert_eq!(hits_a.len(), hits_b.len());
         assert_eq!(info_a.method, info_b.method);
         for (a, b) in hits_a.iter().zip(&hits_b) {
-            assert_eq!((a.s, a.o, a.g, a.score.to_bits()), (b.s, b.o, b.g, b.score.to_bits()));
+            assert_eq!(
+                (a.s, a.o, a.g, a.score.to_bits()),
+                (b.s, b.o, b.g, b.score.to_bits())
+            );
         }
 
         // 2) Different graph filter, different k, different metric, different subjects all miss.
@@ -4577,7 +4629,10 @@ mod tests {
         let snap3 = store.snapshot();
         assert_ne!(snap3.generation.uid, snap1.generation.uid);
         let s_gen = snap3.generation.vectors.result_cache_stats();
-        assert_eq!((s_gen.hits, s_gen.misses, s_gen.entries, s_gen.used_bytes), (0, 0, 0, 0));
+        assert_eq!(
+            (s_gen.hits, s_gen.misses, s_gen.entries, s_gen.used_bytes),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
@@ -5023,6 +5078,250 @@ mod tests {
             (info_all.inserted, info_all.pending),
             (10, 0),
             "unfiltered caught-up query must report exact indexed count (excluding skipped literals)"
+        );
+    }
+
+    #[test]
+    fn concurrent_cache_fill_paused_across_live_growth_respects_budget() {
+        let dim = 256;
+        let all = clustered_vecs(120, dim, 6, 61_203);
+        let (data, queries) = all.split_at(80);
+        let (store, _, _) = indexed_clustered_store(data, Metric::Cosine, 8, 32);
+        store.pause_vector_catch_up(true);
+
+        // Insert 30 delta vectors that live catch-up will add into `built.live` (~36 KiB).
+        let mut delta_nq = String::new();
+        for (i, (_, v)) in queries[..30].iter().enumerate() {
+            delta_nq.push_str(&format!(
+                "<urn:cg:{i:04}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:0> .\n",
+                crate::vector::canonical(v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                delta_nq.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let built = snap.generation.vectors.built("emb").unwrap();
+        let gv = &snap.generation.vectors;
+        let before_index = gv.index_used_bytes();
+
+        // 30 live nodes (256D) plus their reverse `side` links on frozen nodes add ~43.5 KiB
+        // to `index_used_bytes()`. Set `tight_budget = before_index + 44_000`:
+        // - Before catch-up: 44 KiB free, so `can_fit_entry_bytes` passes easily for a
+        //   ~1.5 KiB cache entry and search pauses inside `admit(fill_peak)`.
+        // - Thread 2 runs `catch_up_with_budget`, adding all 30 live nodes (~43.5 KiB) and
+        //   leaving < 600 B of headroom.
+        // - When search resumes into `gv.insert_cached_result(..., tight_budget)`, it
+        //   recomputes headroom atomically under `budget_mu`, refuses the stale cache fill,
+        //   and keeps `gv.used_bytes() <= tight_budget` strictly intact!
+        let tight_budget = before_index + 44_000;
+        let qv = queries[35].1.clone();
+        let all_graphs = |_: u64| true;
+
+        let paused_in_fill = Arc::new(std::sync::Barrier::new(2));
+        let catch_up_done = Arc::new(std::sync::Barrier::new(2));
+
+        let snap_bg = snap.clone();
+        let built_bg = built.clone();
+        let b1 = paused_in_fill.clone();
+        let b2 = catch_up_done.clone();
+        let bg = std::thread::spawn(move || {
+            b1.wait();
+            let added = super::super::live::catch_up_with_budget(
+                &snap_bg,
+                &built_bg,
+                &|| false,
+                tight_budget,
+            );
+            assert!(
+                added > 0,
+                "catch-up must grow live layer into the budget headroom"
+            );
+            b2.wait();
+        });
+
+        // Predict `result_bytes` (`k = 10` -> 320 B) and `fill_peak` (> `result_bytes` +
+        // `256 * 4 = 1024 B`). After seeing the final `admit(result_bytes)` (`320 B`),
+        // the next `admit(b)` with `b > 320` is `admit(fill_peak)`!
+        let k = 10usize;
+        let result_b = (k * size_of::<Hit>()) as u64;
+        let mut saw_result_admit = false;
+        let mut did_pause = false;
+        let q = Search {
+            pred,
+            query: &qv,
+            k,
+            metric: Metric::Cosine,
+            graph: &all_graphs,
+            dedup: false,
+            distinct_subject: false,
+            subjects: None,
+            mode: SearchMode::default(),
+        };
+        let (hits, _) = search_with_admit_and_budget(
+            &snap,
+            &q,
+            &|| Ok(()),
+            &mut |b| {
+                if !did_pause && saw_result_admit && b > result_b {
+                    did_pause = true;
+                    paused_in_fill.wait();
+                    catch_up_done.wait();
+                } else if b == result_b {
+                    saw_result_admit = true;
+                }
+                Ok(())
+            },
+            tight_budget,
+        )
+        .unwrap();
+        bg.join().unwrap();
+        assert_eq!(hits.len(), k);
+        assert!(did_pause, "search must have paused in cache-fill admission");
+        assert!(
+            gv.used_bytes() <= tight_budget,
+            "concurrent cache fill across live growth must never exceed generation budget: used={} > budget={tight_budget}",
+            gv.used_bytes()
+        );
+        assert_eq!(
+            gv.result_cache_stats().entries,
+            0,
+            "paused cache fill must see post-growth headroom under budget_mu and decline"
+        );
+    }
+
+    #[test]
+    fn cache_fill_restores_query_charge_for_eager_sparql_output_admission() {
+        // 5,000 vectors of dim=4 with k=4,500:
+        // - result_bytes = 4,500 * 32 = 144,000 B
+        // - fill_peak    >= 144,000 + 16 + 144,003 = 288,019 B
+        // - SPARQL output (4,500 rows * 2 cols * 8 B) = 72,000 B (> 64 KiB table floor)
+        // Retaining `fill_peak` into `ctx.check_output` would request >= 360,019 B,
+        // whereas restoring charge to `result_bytes` requests 216,000 B (well under limit).
+        let dim = 4usize;
+        let n = 5_000usize;
+        let k = 4_500usize;
+        let store = Store::in_memory(StoreOptions::default());
+        store.sequential_vector_builds(true);
+        let mut nt = String::new();
+        let qv = vec![1.0f32, 0.5, 0.25, 0.75];
+        for i in 0..n {
+            let v = [
+                ((i * 7) as f32 * 0.01).sin() + 1.1,
+                ((i * 11) as f32 * 0.01).cos() + 1.1,
+                ((i * 13) as f32 * 0.01).sin() + 1.1,
+                0.5,
+            ];
+            nt.push_str(&format!(
+                "<urn:sp:{i:05}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let cfg = crate::vector::VectorIndexConfig {
+            metric: Metric::Cosine,
+            hnsw: Some(crate::vector::HnswConfig {
+                m: 8,
+                ef_construction: 16,
+                ef_search: 64,
+            }),
+            exact_threshold: 0,
+            ..crate::vector::VectorIndexConfig::new("urn:emb", dim)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let all_graphs = |_: u64| true;
+
+        // 1) Direct `search_with_admit`: verify cache fill runs AND the final admit call
+        //    restores live charge back down from `fill_peak` to `hit_bytes(&out)`.
+        let mut max_admitted = 0u64;
+        let mut last_admitted = 0u64;
+        let (hits, _) = search_with_admit(
+            &snap,
+            &Search {
+                pred,
+                query: &qv,
+                k,
+                metric: Metric::Cosine,
+                graph: &all_graphs,
+                dedup: false,
+                distinct_subject: true,
+                subjects: None,
+                mode: SearchMode::default(),
+            },
+            &|| Ok(()),
+            &mut |b| {
+                max_admitted = max_admitted.max(b);
+                last_admitted = b;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.len(), k);
+        assert_eq!(snap.generation.vectors.result_cache_stats().entries, 1);
+        let result_bytes = (k * size_of::<Hit>()) as u64;
+        assert!(
+            max_admitted >= result_bytes.saturating_mul(2),
+            "cache fill must admit fill_peak ({max_admitted}) >= 2 * result_bytes"
+        );
+        assert_eq!(
+            last_admitted, result_bytes,
+            "search_with_admit must restore live charge to result_bytes ({result_bytes}) after cache fill"
+        );
+
+        // 2) Eager SPARQL caller: clear cache and set `max_memory_bytes` strictly below
+        //    `fill_peak + output_bytes` (288,019 + 72,000 = 360,019 B) while fitting both
+        //    `max_admitted` during cache fill and `result_bytes + output_bytes` (216,000 B)
+        //    during `ctx.check_output`.
+        snap.generation.vectors.clear_result_cache();
+        let sparql = format!(
+            "SELECT (COUNT(*) AS ?c) WHERE {{ \
+               (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:emb> \"{}\"^^<urn:x-sparkles:vector> {k} \"distinct:subject\") \
+             }}",
+            crate::vector::canonical(&qv)
+        );
+        let output_bytes = (k as u64) * 2 * 8;
+        let fill_peak_lower = result_bytes.saturating_mul(2);
+        let tight_sparql_limit = max_admitted + 32_768;
+        assert!(
+            tight_sparql_limit < fill_peak_lower + output_bytes,
+            "limit ({tight_sparql_limit}) must be strictly below un-restored fill_peak + output ({})",
+            fill_peak_lower + output_bytes
+        );
+        let opts = crate::sparql::QueryOptions {
+            max_memory_bytes: Some(tight_sparql_limit),
+            ..Default::default()
+        };
+        let res = crate::sparql::query(snap.clone(), &sparql, &opts).unwrap();
+        let rows = res.rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        let first = rows.into_iter().next().unwrap();
+        assert_eq!(
+            first.values()[0].as_ref().map(|v| v.to_string()),
+            Some(format!(
+                "\"{k}\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+            ))
+        );
+        assert_eq!(
+            snap.generation.vectors.result_cache_stats().entries,
+            1,
+            "eager SPARQL query must populate the cache AND pass output admission after charge restoration"
         );
     }
 }

@@ -138,9 +138,11 @@ impl PqTable {
             .checked_mul(dim as u64)?
             .checked_mul(size_of::<f32>() as u64)?;
 
-        // Phase 1 (k-means training): training node indices + accumulated subspace
-        // codebooks + active worker clustering scratch (pts, min_d, assign, errors,
-        // sums, counts, centroids_sub).
+        // Phase 1 (k-means training): training node indices + `sub_codebooks` Vec
+        // descriptors + accumulated subspace codebooks + active worker clustering scratch.
+        // Flattening drops `train_rows` and worker scratch, then briefly holds
+        // `sub_codebooks` (descriptors + centroid data) alongside flat `centroids`.
+        let sub_desc = (m as u64).checked_mul(size_of::<Vec<f32>>() as u64)?;
         let active = rayon::current_num_threads().min(m).max(1) as u64;
         let train_indices = (train_n as u64).checked_mul(size_of::<u32>() as u64)?;
         let per_sub_pts = (train_n as u64)
@@ -155,10 +157,12 @@ impl PqTable {
             )?
             .checked_add((k as u64).checked_mul(size_of::<usize>() as u64)?)?;
         let active_scratch = active.checked_mul(per_sub_pts.checked_add(per_sub_work)?)?;
-        // Flatten holds both `sub_codebooks` and `centroids` briefly.
-        let train_peak = train_indices
+        let train_phase = train_indices
+            .checked_add(sub_desc)?
             .checked_add(centroids)?
-            .checked_add(centroids.max(active_scratch))?;
+            .checked_add(active_scratch)?;
+        let flatten_phase = sub_desc.checked_add(centroids)?.checked_add(centroids)?;
+        let train_peak = train_phase.max(flatten_phase);
 
         // Phase 2 (encoding): `centroids` + `codes` + per-worker `dim` f32 normalization buf.
         let encode_scratch = (rayon::current_num_threads().max(1) as u64)
@@ -785,8 +789,7 @@ fn train_subspace_kmeans(
                     }
                 }
                 errors[worst_i] = 0.0;
-                centroids[c * w..(c + 1) * w]
-                    .copy_from_slice(&pts[worst_i * w..(worst_i + 1) * w]);
+                centroids[c * w..(c + 1) * w].copy_from_slice(&pts[worst_i * w..(worst_i + 1) * w]);
             }
         }
         if !reseeded && (changed == 0 || max_shift < 1e-12) {
@@ -874,10 +877,7 @@ mod tests {
             };
             assert_eq!(pq.subspaces(), 16);
             assert_eq!(pq.k_centroids(), 256);
-            assert_eq!(
-                pq.bytes(),
-                PqTable::estimated_bytes(n, dim, 16, 8).unwrap()
-            );
+            assert_eq!(pq.bytes(), PqTable::estimated_bytes(n, dim, 16, 8).unwrap());
 
             let k = 10;
             let rerank_k = 64;
@@ -886,7 +886,8 @@ mod tests {
                 let qn = norm(q);
                 let mut exact: Vec<(f32, u32)> = (0..n as u32)
                     .map(|i| {
-                        let d = graph_dist(metric, q, qn, seg.row(i as usize), seg.norms[i as usize]);
+                        let d =
+                            graph_dist(metric, q, qn, seg.row(i as usize), seg.norms[i as usize]);
                         (d, i)
                     })
                     .collect();
@@ -975,7 +976,10 @@ mod tests {
         let pq_q = pq_sub.prepare_query(&q_big, norm(&q_big)).unwrap();
         let d0 = pq_sub.dist(0, &pq_q);
         let d1 = pq_sub.dist(1, &pq_q);
-        assert!(d0.is_finite() && d1.is_finite() && d1 < d0, "d0={d0}, d1={d1}");
+        assert!(
+            d0.is_finite() && d1.is_finite() && d1 < d0,
+            "d0={d0}, d1={d1}"
+        );
 
         // 2) Extreme finite vectors (±1e30) stay distinct without +inf collapse.
         let ext_seg = make_segment(&[vec![-1e30f32, 1e30], vec![1e30f32, -1e30]]);
@@ -998,25 +1002,54 @@ mod tests {
             PqBuild::Ready(_)
         ));
 
-        // 4) Single wide subspace (m=1, dim=256, n=600) interrupts mid-Lloyd loop on cancel.
+        // 4) Single wide subspace (m=1, dim=256, n=600): first measure total polls across
+        // an uncancelled run, then trip cancel mid-way (well past extraction polls, inside
+        // k-means++ / Lloyd iterations) and verify prompt cancellation.
         let wide_vecs: Vec<Vec<f32>> = (0..600)
-            .map(|i| (0..256).map(|d| ((i * 19 + d * 7) as f32 * 0.05).sin()).collect())
+            .map(|i| {
+                (0..256)
+                    .map(|d| ((i * 19 + d * 7) as f32 * 0.05).sin())
+                    .collect()
+            })
             .collect();
         let wide_seg = make_segment(&wide_vecs);
         let wide_nodes: Vec<u32> = (0..600).collect();
+        let total_polls = std::sync::atomic::AtomicUsize::new(0);
+        assert!(matches!(
+            PqTable::build(&wide_seg, &wide_nodes, Metric::Euclidean, 1, 8, &|| {
+                total_polls.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+            PqBuild::Ready(_)
+        ));
+        let full_polls = total_polls.load(Ordering::Relaxed);
+        assert!(
+            full_polls > 20,
+            "expected fine-grained k-means++/Lloyd cancel polls, got {full_polls}"
+        );
+        let mid_trip = full_polls / 2;
         let polls = std::sync::atomic::AtomicUsize::new(0);
         let res = PqTable::build(&wide_seg, &wide_nodes, Metric::Euclidean, 1, 8, &|| {
-            polls.fetch_add(1, Ordering::Relaxed) >= 4
+            polls.fetch_add(1, Ordering::Relaxed) >= mid_trip
         });
         assert!(matches!(res, PqBuild::Cancelled));
-        assert!(polls.load(Ordering::Relaxed) >= 4);
+        let seen_polls = polls.load(Ordering::Relaxed);
+        assert!(seen_polls >= mid_trip && seen_polls < full_polls);
 
-        // 5) Training peak estimate exceeds resident table bytes (accounts for scratch).
-        let final_b = PqTable::estimated_bytes(2_000, 128, 16, 8).unwrap();
-        let peak_b = PqTable::training_peak_bytes(2_000, 128, 16, 8).unwrap();
-        assert!(
-            peak_b > final_b,
-            "training peak ({peak_b}) must exceed final table ({final_b})"
-        );
+        // 5) Training peak estimate covers `sub_codebooks` descriptor array plus both
+        // centroid copies during flattening (257 nodes, 16,384D, 1,024 subspaces, 8-bit).
+        let pool8 = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        pool8.install(|| {
+            let peak_edge = PqTable::training_peak_bytes(257, 16_384, 1_024, 8).unwrap();
+            let centroids = 256u64 * 16_384 * size_of::<f32>() as u64;
+            let flatten_min = 1_024u64 * size_of::<Vec<f32>>() as u64 + 2 * centroids;
+            assert!(
+                peak_edge >= flatten_min,
+                "PQ training peak ({peak_edge}) must cover flatten descriptors + two centroid copies ({flatten_min})"
+            );
+        });
     }
 }

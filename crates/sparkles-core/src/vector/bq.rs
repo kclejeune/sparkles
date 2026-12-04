@@ -68,6 +68,29 @@ impl BqTable {
         codes.checked_add(means)?.checked_add(TABLE_OVERHEAD_BYTES)
     }
 
+    /// Estimated peak memory footprint during [`BqTable::build`], including wave-bounded
+    /// deterministic `f64` mean-reduction accumulators alongside the output `means` vector,
+    /// or `None` on overflow.
+    pub(crate) fn build_peak_bytes(nodes: usize, dim: usize) -> Option<u64> {
+        let final_table = Self::estimated_bytes(nodes, dim)?;
+        let chunks = nodes.div_ceil(256);
+        let acc_bytes = (dim as u64).checked_mul(size_of::<f64>() as u64)?;
+        let means_bytes = (dim as u64).checked_mul(size_of::<f32>() as u64)?;
+        let wave_chunks = if chunks <= 1 {
+            0usize
+        } else {
+            rayon::current_num_threads().max(1).min(chunks)
+        };
+        let wave_bufs = (wave_chunks as u64)
+            .checked_mul(acc_bytes.checked_add(size_of::<Vec<f64>>() as u64)?)?;
+        // Pass 1 holds `sums` plus up to one wave of parallel chunk accumulators, then
+        // holds `sums` + `means` while converting to f32 before dropping `sums`.
+        let pass1_peak = acc_bytes
+            .checked_add(wave_bufs)?
+            .max(acc_bytes.checked_add(means_bytes)?);
+        Some(final_table.max(pass1_peak))
+    }
+
     /// Bytes required to hold a prepared [`BqQuery`] for `dim`.
     pub(crate) fn query_bytes(dim: usize) -> u64 {
         (Self::words_for(dim) as u64).saturating_mul(size_of::<u64>() as u64)
@@ -182,60 +205,80 @@ impl BqTable {
         let cancelled = AtomicBool::new(false);
         let ineligible = AtomicBool::new(false);
 
-        // Pass 1: compute per-chunk sums in parallel, then reduce in fixed chunk order so
-        // floating-point rounding never varies with Rayon thread scheduling.
-        let chunk_sums: Vec<Vec<f64>> = node_rows
-            .par_chunks(256)
-            .map(|chunk| {
-                let mut acc = vec![0.0f64; dim];
-                if cancelled.load(Ordering::Relaxed) || ineligible.load(Ordering::Relaxed) {
-                    return acc;
-                }
-                if cancel() {
+        // Pass 1: accumulate per-chunk sums in bounded waves of at most `threads` chunks
+        // and fold each wave in fixed chunk order so floating-point rounding is bit-identical
+        // across Rayon thread counts while peak scratch stays O(threads * dim).
+        let accumulate_chunk = |chunk: &[u32], acc: &mut [f64]| {
+            if cancelled.load(Ordering::Relaxed) || ineligible.load(Ordering::Relaxed) {
+                return;
+            }
+            if cancel() {
+                cancelled.store(true, Ordering::Relaxed);
+                return;
+            }
+            for (ci, &r) in chunk.iter().enumerate() {
+                if ci & 63 == 63 && cancel() {
                     cancelled.store(true, Ordering::Relaxed);
-                    return acc;
+                    return;
                 }
-                for (ci, &r) in chunk.iter().enumerate() {
-                    if ci & 63 == 63 && cancel() {
-                        cancelled.store(true, Ordering::Relaxed);
-                        return acc;
+                let row = seg.row(r as usize);
+                let inv_norm = if metric == Metric::Cosine {
+                    let nm = seg.norms[r as usize] as f64;
+                    if nm == 0.0 || !nm.is_finite() {
+                        ineligible.store(true, Ordering::Relaxed);
+                        return;
                     }
-                    let row = seg.row(r as usize);
-                    let inv_norm = if metric == Metric::Cosine {
-                        let nm = seg.norms[r as usize] as f64;
-                        if nm == 0.0 || !nm.is_finite() {
-                            ineligible.store(true, Ordering::Relaxed);
-                            return acc;
-                        }
-                        1.0 / nm
-                    } else {
-                        1.0
-                    };
-                    for (a, &x) in acc.iter_mut().zip(row) {
-                        let v = (x as f64) * inv_norm;
-                        if !v.is_finite() {
-                            ineligible.store(true, Ordering::Relaxed);
-                            return acc;
-                        }
-                        *a += v;
+                    1.0 / nm
+                } else {
+                    1.0
+                };
+                for (a, &x) in acc.iter_mut().zip(row) {
+                    let v = (x as f64) * inv_norm;
+                    if !v.is_finite() {
+                        ineligible.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    *a += v;
+                }
+            }
+        };
+
+        let mut sums = vec![0.0f64; dim];
+        let total_chunks = n.div_ceil(256);
+        if total_chunks <= 1 {
+            accumulate_chunk(node_rows, &mut sums);
+        } else {
+            let wave_chunks = rayon::current_num_threads().max(1).min(total_chunks);
+            let wave_rows = wave_chunks.saturating_mul(256);
+            for wave in node_rows.chunks(wave_rows) {
+                if cancelled.load(Ordering::Relaxed)
+                    || ineligible.load(Ordering::Relaxed)
+                    || cancel()
+                {
+                    cancelled.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let wave_sums: Vec<Vec<f64>> = wave
+                    .par_chunks(256)
+                    .map(|chunk| {
+                        let mut acc = vec![0.0f64; dim];
+                        accumulate_chunk(chunk, &mut acc);
+                        acc
+                    })
+                    .collect();
+                for part in wave_sums {
+                    for (dst, src) in sums.iter_mut().zip(part) {
+                        *dst += src;
                     }
                 }
-                acc
-            })
-            .collect();
+            }
+        }
 
         if cancelled.load(Ordering::Relaxed) || cancel() {
             return BqBuild::Cancelled;
         }
         if ineligible.load(Ordering::Relaxed) {
             return BqBuild::Ineligible;
-        }
-
-        let mut sums = vec![0.0f64; dim];
-        for part in chunk_sums {
-            for (dst, src) in sums.iter_mut().zip(part) {
-                *dst += src;
-            }
         }
 
         let inv_n = 1.0 / (n as f64);
@@ -545,8 +588,14 @@ mod tests {
             let qn = norm(q);
             let mut exact: Vec<(f32, u32)> = (0..n as u32)
                 .map(|i| {
-                    let s = score(Metric::Cosine, q, qn, seg.row(i as usize), seg.norms[i as usize])
-                        .unwrap();
+                    let s = score(
+                        Metric::Cosine,
+                        q,
+                        qn,
+                        seg.row(i as usize),
+                        seg.norms[i as usize],
+                    )
+                    .unwrap();
                     (s, i)
                 })
                 .collect();
@@ -723,7 +772,10 @@ mod tests {
             });
             let m1: Vec<u32> = bq1.means_slice().iter().map(|x| x.to_bits()).collect();
             let m4: Vec<u32> = bq4.means_slice().iter().map(|x| x.to_bits()).collect();
-            assert_eq!(m1, m4, "means must be bit-identical across thread counts ({metric:?})");
+            assert_eq!(
+                m1, m4,
+                "means must be bit-identical across thread counts ({metric:?})"
+            );
             assert_eq!(
                 bq1.codes_slice(),
                 bq4.codes_slice(),
@@ -736,8 +788,60 @@ mod tests {
             for i in [0u32, 1, 17, 511, 1023] {
                 let packed = bq1.dist(i, &bq_q);
                 let live = bq1.dist_f32(seg.row(i as usize), seg.norms[i as usize], &bq_q);
-                assert_eq!(packed, live, "live streaming Hamming must match packed ({metric:?})");
+                assert_eq!(
+                    packed, live,
+                    "live streaming Hamming must match packed ({metric:?})"
+                );
             }
         }
+    }
+
+    #[test]
+    fn bq_build_peak_accounts_for_mean_reduction_scratch_on_high_dim_small_n() {
+        let dim = 16_384usize;
+        let n = 16usize;
+        let final_est = BqTable::estimated_bytes(n, dim).unwrap();
+        let peak_est = BqTable::build_peak_bytes(n, dim).unwrap();
+        let sums_plus_means = (dim as u64) * (size_of::<f64>() + size_of::<f32>()) as u64;
+        assert!(
+            peak_est >= sums_plus_means && peak_est > final_est,
+            "BQ peak ({peak_est}) must cover f64 sums + f32 means ({sums_plus_means}) > final ({final_est})"
+        );
+
+        let vecs: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                (0..dim)
+                    .map(|d| if (i + d) % 2 == 0 { 1.0 } else { -1.0 })
+                    .collect()
+            })
+            .collect();
+        let seg = make_segment(&vecs);
+        let nodes: Vec<u32> = (0..n as u32).collect();
+        // Budget between final_est and peak_est must decline cleanly in QuantTable::build.
+        let mid_budget = final_est + (peak_est - final_est) / 2;
+        assert!(matches!(
+            super::super::quant::QuantTable::build(
+                super::super::config::Quantization::bq(Some(32), false),
+                &seg,
+                &nodes,
+                Metric::Cosine,
+                0,
+                mid_budget,
+                &|| false,
+            ),
+            super::super::quant::QuantBuild::None
+        ));
+        assert!(matches!(
+            super::super::quant::QuantTable::build(
+                super::super::config::Quantization::bq(Some(32), false),
+                &seg,
+                &nodes,
+                Metric::Cosine,
+                0,
+                peak_est,
+                &|| false,
+            ),
+            super::super::quant::QuantBuild::Ready(_)
+        ));
     }
 }

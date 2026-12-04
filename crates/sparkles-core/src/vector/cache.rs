@@ -112,10 +112,9 @@ impl FilterSignature {
 
     fn heap_bytes(&self) -> u64 {
         let g = (self.accepted_graphs.capacity() as u64).saturating_mul(size_of::<u64>() as u64);
-        let s = self
-            .subjects
-            .as_ref()
-            .map_or(0, |v| (v.capacity() as u64).saturating_mul(size_of::<u64>() as u64));
+        let s = self.subjects.as_ref().map_or(0, |v| {
+            (v.capacity() as u64).saturating_mul(size_of::<u64>() as u64)
+        });
         g.saturating_add(s)
     }
 }
@@ -285,9 +284,9 @@ impl<'a> CacheKeyRef<'a> {
     pub(crate) fn owned_heap_bytes(&self) -> u64 {
         let q = (self.query.len() as u64).saturating_mul(size_of::<u32>() as u64);
         let g = (self.accepted_graphs.len() as u64).saturating_mul(size_of::<u64>() as u64);
-        let s = self
-            .subjects
-            .map_or(0, |v| (v.len() as u64).saturating_mul(size_of::<u64>() as u64));
+        let s = self.subjects.map_or(0, |v| {
+            (v.len() as u64).saturating_mul(size_of::<u64>() as u64)
+        });
         q.saturating_add(g).saturating_add(s)
     }
 
@@ -658,42 +657,53 @@ impl VectorResultCache {
     }
 
     /// Zero-allocation borrowed lookup with pre-admission and cancellation check before
-    /// cloning the cached result.
+    /// cloning the cached result. If the entry is replaced with a larger payload while
+    /// the lock is dropped for `check`/`admit`, retries admission under the updated size
+    /// before cloning so a caller never clones more bytes than it admitted.
     pub(crate) fn get_ref_with_admit(
         &self,
         key: &CacheKeyRef<'_>,
         check: &dyn Fn() -> Result<()>,
         admit: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<Option<CachedResult>> {
-        let copy_bytes = {
-            let mut inner = self.inner.lock();
-            if inner.max_bytes == 0 {
-                inner.misses += 1;
-                return Ok(None);
-            }
-            match inner.map.get(key).copied() {
-                Some(idx) => inner.nodes[idx].as_ref().map(|n| n.value.copy_bytes()),
-                None => {
+        let mut admitted: Option<u64> = None;
+        loop {
+            let needed = {
+                let mut inner = self.inner.lock();
+                if inner.max_bytes == 0 {
                     inner.misses += 1;
-                    return Ok(None);
+                    None
+                } else if let Some(&idx) = inner.map.get(key) {
+                    if let Some(copy_bytes) =
+                        inner.nodes[idx].as_ref().map(|n| n.value.copy_bytes())
+                    {
+                        if admitted.is_some_and(|a| copy_bytes <= a) {
+                            inner.detach(idx);
+                            inner.push_front(idx);
+                            inner.hits += 1;
+                            return Ok(inner.nodes[idx].as_ref().map(|n| n.value.clone()));
+                        }
+                        Some(copy_bytes)
+                    } else {
+                        inner.misses += 1;
+                        None
+                    }
+                } else {
+                    inner.misses += 1;
+                    None
                 }
-            }
-        };
-        let Some(copy_bytes) = copy_bytes else {
-            return Ok(None);
-        };
-        // Check cancellation and admit the cloned hit/index buffers BEFORE cloning.
-        check()?;
-        admit(copy_bytes)?;
-        let mut inner = self.inner.lock();
-        if let Some(&idx) = inner.map.get(key) {
-            inner.detach(idx);
-            inner.push_front(idx);
-            inner.hits += 1;
-            return Ok(inner.nodes[idx].as_ref().map(|n| n.value.clone()));
+            };
+            let Some(copy_bytes) = needed else {
+                if admitted.is_some() {
+                    admit(0)?;
+                }
+                return Ok(None);
+            };
+            // Check cancellation and admit the cloned hit/index buffers BEFORE cloning.
+            check()?;
+            admit(copy_bytes)?;
+            admitted = Some(copy_bytes);
         }
-        inner.misses += 1;
-        Ok(None)
     }
 
     /// Fast pre-check before allocating an owned key and cloning `(hits, info)` for cache
@@ -1101,5 +1111,97 @@ mod tests {
         cache.invalidate_pred(10);
         assert!(cache.get(&base).is_none());
         assert!(cache.get(&other_pred).is_some());
+    }
+
+    #[test]
+    fn get_ref_with_admit_rechecks_size_when_entry_is_replaced_between_locks() {
+        let cache = VectorResultCache::new(1 << 20);
+        let key = make_key(1, 10, 1.0, 100, vec![0]);
+        assert!(cache.insert(key.clone(), make_val(1)));
+
+        let q = [1.0f32, 0.5, -0.25, 1.0];
+        let g = [0u64];
+        let kref = CacheKeyRef::new(
+            1,
+            1,
+            1,
+            10,
+            1,
+            42,
+            0,
+            &q,
+            Metric::Cosine,
+            100,
+            false,
+            Some(64),
+            false,
+            false,
+            &g,
+            None,
+        );
+
+        // 1) Replace the 1-hit value with a 100-hit value during the first `check()`
+        //    callback under a tight limit (200 B: fits 1 hit = 32 B, rejects 100 hits = 3200 B).
+        //    `get_ref_with_admit` must detect growth on the second lock, re-admit, and fail
+        //    with `BudgetExceeded` WITHOUT cloning the 100-hit value.
+        let replaced = std::cell::Cell::new(false);
+        let mut seen_admits = Vec::new();
+        let err = cache.get_ref_with_admit(
+            &kref,
+            &|| {
+                if !replaced.replace(true) {
+                    assert!(cache.insert(key.clone(), make_val(100)));
+                }
+                Ok(())
+            },
+            &mut |b| {
+                seen_admits.push(b);
+                if b > 200 {
+                    Err(crate::error::Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Memory,
+                        limit: 200,
+                        requested: b,
+                    }))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(
+            matches!(err, Err(crate::error::Error::BudgetExceeded(_))),
+            "growing replacement must be rejected before cloning"
+        );
+        assert_eq!(
+            seen_admits,
+            vec![size_of::<Hit>() as u64, (100 * size_of::<Hit>()) as u64],
+            "must admit initial 1-hit size, then re-admit 100-hit size after replacement"
+        );
+
+        // 2) Under a generous budget, replacing 1-hit with 100-hit retries admission and
+        //    returns the 100-hit result after admitting all 100 hits.
+        assert!(cache.insert(key.clone(), make_val(1)));
+        let replaced2 = std::cell::Cell::new(false);
+        let mut seen_admits2 = Vec::new();
+        let got = cache
+            .get_ref_with_admit(
+                &kref,
+                &|| {
+                    if !replaced2.replace(true) {
+                        assert!(cache.insert(key.clone(), make_val(100)));
+                    }
+                    Ok(())
+                },
+                &mut |b| {
+                    seen_admits2.push(b);
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .expect("must hit after re-admission");
+        assert_eq!(got.hits.len(), 100);
+        assert_eq!(
+            seen_admits2,
+            vec![size_of::<Hit>() as u64, (100 * size_of::<Hit>()) as u64]
+        );
     }
 }

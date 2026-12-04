@@ -433,13 +433,15 @@ impl VectorIndexConfig {
             let qkey = match self.quantization {
                 Quantization::Sq8 => serde_json::json!("sq8"),
                 Quantization::F32 => serde_json::json!("f32"),
-                Quantization::F16 => serde_json::json!("f16"),
+                // Version-tag F16 and PQ build hashes so pre-fix v2 files (without the
+                // severe-offset F16 guard or f64 PQ training) cleanly invalidate and rebuild.
+                Quantization::F16 => serde_json::json!(["f16", 2]),
                 Quantization::Bq { sq8_rescore, .. } => {
                     serde_json::json!(["bq", sq8_rescore])
                 }
                 Quantization::Pq {
                     subspaces, bits, ..
-                } => serde_json::json!(["pq", subspaces, bits]),
+                } => serde_json::json!(["pq", 2, subspaces, bits]),
             };
             serde_json::json!([
                 FORMAT_VERSION,
@@ -752,7 +754,8 @@ mod tests {
             (r#""binary""#, Quantization::bq(None, false)),
             (r#""pq""#, Quantization::pq(0, DEFAULT_PQ_BITS, None)),
         ] {
-            let s = format!(r#"{{"predicate":"http://x/emb","dimension":64,"quantization":{raw}}}"#);
+            let s =
+                format!(r#"{{"predicate":"http://x/emb","dimension":64,"quantization":{raw}}}"#);
             let cfg: VectorIndexConfig = serde_json::from_str(&s).unwrap();
             assert_eq!(cfg.quantization, expected, "raw={raw}");
             assert!(cfg.validate().is_ok());

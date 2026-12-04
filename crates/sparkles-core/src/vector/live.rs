@@ -631,41 +631,53 @@ fn record_caught_graph(graphs: &mut Option<Vec<u64>>, gid: u64) {
     }
 }
 
-/// Insert `keys` into `b`'s live layer within the vector memory budget, trimming evictable
-/// result-cache entries first so the live layer gets full budget headroom. Returns
-/// `(nodes_added, budget_exhausted)`.
+/// Insert `keys` into `b`'s live layer within the vector memory budget, coordinating
+/// cache eviction and growth reservation atomically with concurrent result-cache commits.
+/// Returns `(nodes_added, budget_exhausted)`.
 fn insert_batch_budgeted(
     snap: &Snapshot,
     b: &Built,
     p: &Params,
     keys: Vec<(u64, u64)>,
+    budget: u64,
 ) -> (usize, bool) {
     let gv = &snap.generation.vectors;
     let dim = b.segment.dim;
     let per_row = row_bytes(b, p);
-    let need = (keys.len() as u64).saturating_mul(per_row);
-    let budget = super::budget();
-    gv.trim_result_cache_for(budget, need);
-    let room = budget.saturating_sub(gv.used_bytes());
-    let mut fit = room / per_row.max(1);
-    let mut items: Vec<Item> = Vec::with_capacity(keys.len());
+    let parsed: Vec<Item> = keys
+        .into_iter()
+        .map(|key| (key, gv.overlay_vector(snap, key.1)))
+        .collect();
+    let valid_total = parsed
+        .iter()
+        .filter(|(_, v)| v.as_ref().is_some_and(|v| v.len() == dim))
+        .count() as u64;
+    let need = valid_total.saturating_mul(per_row);
+
+    let mut items: Vec<Item> = Vec::with_capacity(parsed.len());
     let mut left = false;
-    for key in keys {
-        let v = gv.overlay_vector(snap, key.1);
-        if v.as_ref().is_some_and(|v| v.len() == dim) {
-            if fit == 0 {
-                left = true;
-                continue;
+    let reservation = gv.reserve_live_growth(budget, need, per_row, |mut fit| {
+        let mut taken = 0u64;
+        for (key, v) in parsed {
+            if v.as_ref().is_some_and(|v| v.len() == dim) {
+                if fit == 0 {
+                    left = true;
+                    continue;
+                }
+                fit -= 1;
+                taken += 1;
             }
-            fit -= 1;
+            items.push((key, v));
         }
-        items.push((key, v));
-    }
+        taken
+    });
+
     let added = if !items.is_empty() {
         b.live.insert(b, items, p)
     } else {
         0
     };
+    reservation.finish(budget);
     (added, left)
 }
 
@@ -680,6 +692,7 @@ fn flush_diff_chunk(
     indexed: &mut u64,
     graphs: &mut Option<Vec<u64>>,
     cancel: &dyn Fn() -> bool,
+    budget: u64,
 ) -> (usize, bool) {
     if chunk.is_empty() {
         return (0, false);
@@ -720,20 +733,29 @@ fn flush_diff_chunk(
         if cancel() {
             return (total, true);
         }
-        let (added, left) = insert_batch_budgeted(snap, b, p, sub.to_vec());
+        let (added, left) = insert_batch_budgeted(snap, b, p, sub.to_vec(), budget);
         total += added;
         if left {
             return (total, true);
         }
     }
+    if cancel() {
+        return (total, true);
+    }
     if !pending_added.is_empty() {
         let st = b.live.read();
-        for (s, o, g) in pending_added {
+        for (i, (s, o, g)) in pending_added.into_iter().enumerate() {
+            if i & 255 == 255 && cancel() {
+                return (total, true);
+            }
             if st.node_of(s, o).is_some() {
                 *indexed = indexed.saturating_add(1);
                 record_caught_graph(graphs, g);
             }
         }
+    }
+    if cancel() {
+        return (total, true);
     }
     if *indexed == 0 {
         *graphs = Some(Vec::new());
@@ -746,14 +768,23 @@ fn flush_diff_chunk(
 /// the layer counts against. Returns the nodes added.
 ///
 /// Incremental catch-up bounds both scan work and peak scratch memory:
-/// 1. When a prior caught-up watermark (`Caught::ins`) exists, [`KeySet::symmetric_difference`]
-///    skips shared B+ tree leaves without reading their keys, polls cancellation across all
-///    changed keys (including unrelated predicates), and streams target-predicate changes
-///    in bounded chunks of at most [`SCAN_BATCH`] rows.
+/// 1. When a prior caught-up watermark (`Caught::ins`) exists,
+///    [`KeySet::symmetric_difference_range_cancellable`] seeks directly to the predicate
+///    range with O(tree height) leaf cursors, skips shared leaves while polling `cancel`,
+///    and streams target-predicate changes in bounded chunks of at most [`SCAN_BATCH`] rows.
 /// 2. On an initial cold pass (no watermark yet), a forward `Bound<[u64; 4]>` cursor
 ///    advances in chunks of at most [`SCAN_BATCH`] rows and [`BATCH`] unseen pairs, polling
-///    cancellation every 256 scanned rows.
+///    cancellation during scanning, counting, and before watermark publication.
 pub(crate) fn catch_up(snap: &Snapshot, b: &Built, cancel: &dyn Fn() -> bool) -> usize {
+    catch_up_with_budget(snap, b, cancel, super::budget())
+}
+
+pub(crate) fn catch_up_with_budget(
+    snap: &Snapshot,
+    b: &Built,
+    cancel: &dyn Fn() -> bool,
+    budget: u64,
+) -> usize {
     let (Some(_), Some(pred), Some(p)) = (b.graph.as_ref(), pred_in(b, snap), params_of(b)) else {
         return 0;
     };
@@ -768,6 +799,9 @@ pub(crate) fn catch_up(snap: &Snapshot, b: &Built, cancel: &dyn Fn() -> bool) ->
         && prev.ins.same(ins_set)
     {
         if prev.commit < snap.commit {
+            if cancel() {
+                return 0;
+            }
             let mut st = b.live.state.write();
             if st.caught.as_ref().is_none_or(|c| c.commit <= snap.commit) {
                 st.caught = Some(Caught {
@@ -783,60 +817,69 @@ pub(crate) fn catch_up(snap: &Snapshot, b: &Built, cancel: &dyn Fn() -> bool) ->
         return 0;
     }
 
-    // Fast path 2: streaming incremental diff against the previous caught-up watermark.
+    // Fast path 2: streaming incremental diff against the previous caught-up watermark
+    // using bounded O(height) leaf cursors scoped directly to `[lo, hi]`.
     if let Some(prev) = prev_caught {
         if cancel() {
             return 0;
         }
         let mut pred_scanned = 0u64;
-        let mut all_diff_seen = 0u64;
         let mut total_added = 0usize;
         let mut indexed = prev.indexed;
         let mut graphs = prev.graphs.clone();
         let mut chunk: Vec<([u64; 4], bool)> = Vec::new();
         let mut aborted = false;
 
-        ins_set.symmetric_difference(&prev.ins, |k| {
-            all_diff_seen += 1;
-            if all_diff_seen & 255 == 255 && cancel() {
-                aborted = true;
-                return false;
-            }
-            if k[0] > pred {
-                return false;
-            }
-            if k[0] != pred {
-                return true;
-            }
-            pred_scanned += 1;
-            chunk.push((*k, ins_set.contains(k)));
-            if chunk.len() >= SCAN_BATCH {
-                let (added, stop) =
-                    flush_diff_chunk(snap, b, &p, &mut chunk, &mut indexed, &mut graphs, cancel);
-                total_added += added;
-                if stop {
-                    aborted = true;
-                    return false;
+        let completed =
+            ins_set.symmetric_difference_range_cancellable(&prev.ins, &lo, &hi, cancel, |k| {
+                pred_scanned += 1;
+                chunk.push((*k, ins_set.contains(k)));
+                if chunk.len() >= SCAN_BATCH {
+                    let (added, stop) = flush_diff_chunk(
+                        snap,
+                        b,
+                        &p,
+                        &mut chunk,
+                        &mut indexed,
+                        &mut graphs,
+                        cancel,
+                        budget,
+                    );
+                    total_added += added;
+                    if stop {
+                        aborted = true;
+                        return false;
+                    }
                 }
-            }
-            true
-        });
+                true
+            });
 
         b.live
             .catch_up_rows_scanned
             .fetch_add(pred_scanned, Ordering::Relaxed);
-        if aborted || cancel() {
+        if !completed || aborted || cancel() {
             return total_added;
         }
         if !chunk.is_empty() {
-            let (added, stop) =
-                flush_diff_chunk(snap, b, &p, &mut chunk, &mut indexed, &mut graphs, cancel);
+            let (added, stop) = flush_diff_chunk(
+                snap,
+                b,
+                &p,
+                &mut chunk,
+                &mut indexed,
+                &mut graphs,
+                cancel,
+                budget,
+            );
             total_added += added;
             if stop || cancel() {
                 return total_added;
             }
         }
         let rows = ins_set.count_between(&lo, &hi) as u64;
+        if cancel() {
+            return total_added;
+        }
         let mut st = b.live.state.write();
         if st.caught.as_ref().is_none_or(|c| c.commit <= snap.commit) {
             st.caught = Some(Caught {
@@ -897,32 +940,44 @@ pub(crate) fn catch_up(snap: &Snapshot, b: &Built, cancel: &dyn Fn() -> bool) ->
         b.live
             .catch_up_rows_scanned
             .fetch_add(scanned as u64, Ordering::Relaxed);
-        if cancelled {
+        if cancelled || cancel() {
             return total;
         }
 
         let hit_cap = keys.len() >= BATCH || scanned >= SCAN_BATCH;
         if !keys.is_empty() {
-            let (added, left) = insert_batch_budgeted(snap, b, &p, keys);
+            let (added, left) = insert_batch_budgeted(snap, b, &p, keys, budget);
             total += added;
             if left {
                 return total;
             }
         }
+        if cancel() {
+            return total;
+        }
         if !unseen_rows.is_empty() {
             let st = b.live.read();
-            for (s, o, g) in unseen_rows {
+            for (i, (s, o, g)) in unseen_rows.into_iter().enumerate() {
+                if i & 255 == 255 && cancel() {
+                    return total;
+                }
                 if st.node_of(s, o).is_some() {
                     indexed_total += 1;
                     record_caught_graph(&mut graphs, g);
                 }
             }
         }
+        if cancel() {
+            return total;
+        }
         if hit_cap && let Some(lk) = last_key {
             cursor = Bound::Excluded(lk);
             continue;
         }
         let rows = ins_set.count_between(&lo, &hi) as u64;
+        if cancel() {
+            return total;
+        }
         let mut st = b.live.state.write();
         if st.caught.as_ref().is_none_or(|c| c.commit <= snap.commit) {
             st.caught = Some(Caught {
@@ -1018,7 +1073,11 @@ mod tests {
             ));
         }
         store
-            .load(&[Source::from_bytes(base.into_bytes(), RdfFormat::NTriples, None)])
+            .load(&[Source::from_bytes(
+                base.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
             .unwrap();
         store.compact().unwrap();
         let cfg = VectorIndexConfig {
@@ -1043,7 +1102,11 @@ mod tests {
             ));
         }
         store
-            .load(&[Source::from_bytes(c1.into_bytes(), RdfFormat::NTriples, None)])
+            .load(&[Source::from_bytes(
+                c1.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
             .unwrap();
 
         let snap1 = store.snapshot();
@@ -1075,7 +1138,11 @@ mod tests {
             ));
         }
         store
-            .load(&[Source::from_bytes(c2.into_bytes(), RdfFormat::NTriples, None)])
+            .load(&[Source::from_bytes(
+                c2.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
             .unwrap();
 
         let snap2 = store.snapshot();
@@ -1161,12 +1228,8 @@ mod tests {
             ));
         }
         del_q.push_str("} }");
-        crate::sparql::update::update(
-            &store,
-            &del_q,
-            &crate::sparql::QueryOptions::default(),
-        )
-        .unwrap();
+        crate::sparql::update::update(&store, &del_q, &crate::sparql::QueryOptions::default())
+            .unwrap();
         let snap2 = store.snapshot();
         assert_eq!(catch_up(&snap2, &built, &|| false), 0);
         assert_eq!(overlay_split(&snap2, &built), (150, 0));
@@ -1182,25 +1245,18 @@ mod tests {
             ));
         }
         store
-            .load(&[Source::from_bytes(
-                mg.into_bytes(),
-                RdfFormat::NQuads,
-                None,
-            )])
+            .load(&[Source::from_bytes(mg.into_bytes(), RdfFormat::NQuads, None)])
             .unwrap();
         let snap3 = store.snapshot();
         assert_eq!(catch_up(&snap3, &built, &|| false), 1);
         assert_eq!(overlay_split(&snap3, &built), (230, 0));
         assert_eq!(built.live.overlay_split_rows_scanned(), 0);
 
-        // 4) Unrelated-predicate churn (600 triples on <urn:aaa_other>, which sorts before
-        // or alongside <urn:emb>): cancel trips mid-diff on unrelated keys, preserves the
-        // previous watermark, and retry finishes cleanly.
+        // 4) Unrelated-predicate churn (600 triples on <urn:aaa_other>): range-scoped
+        // leaf cursor seeks directly to <urn:emb> without scanning unrelated predicates.
         let mut other = String::new();
         for i in 0..600usize {
-            other.push_str(&format!(
-                "<urn:o:{i:04}> <urn:aaa_other> \"val-{i}\" .\n"
-            ));
+            other.push_str(&format!("<urn:o:{i:04}> <urn:aaa_other> \"val-{i}\" .\n"));
         }
         store
             .load(&[Source::from_bytes(
@@ -1210,15 +1266,13 @@ mod tests {
             )])
             .unwrap();
         let snap4 = store.snapshot();
-        let polls = AtomicUsize::new(0);
-        let cancel_unrelated = || polls.fetch_add(1, Ordering::Relaxed) >= 2;
-        assert_eq!(catch_up(&snap4, &built, &cancel_unrelated), 0);
-        assert!(
-            polls.load(Ordering::Relaxed) >= 2,
-            "catch_up must poll cancel during unrelated-predicate symmetric_difference"
-        );
-        // Retry with cancel=false completes cleanly.
+        let scan_before_other = built.live.catch_up_rows_scanned();
         assert_eq!(catch_up(&snap4, &built, &|| false), 0);
+        assert_eq!(
+            built.live.catch_up_rows_scanned() - scan_before_other,
+            0,
+            "unrelated-predicate churn must scan 0 target rows"
+        );
         assert_eq!(overlay_split(&snap4, &built), (230, 0));
 
         // 5) Large multi-chunk diff (> SCAN_BATCH = 4096 rows): cancel mid-chunk, verify
@@ -1256,5 +1310,112 @@ mod tests {
         assert_eq!(partial + rest, 5_000);
         assert_eq!(overlay_split(&snap5, &built), (5_230, 0));
         assert_eq!(built.live.overlay_split_rows_scanned(), 0);
+
+        // 6) Cancellation during a shared-leaf run BEFORE any changed key is yielded:
+        //    5,230 rows span > 80 leaves under `<urn:emb>`. Insert 1 trailing vector so
+        //    all leading leaves are shared; cancel trips on the 3rd poll (inside the
+        //    shared-leaf skip loop) before the single new key is ever delivered!
+        let tail_nq = format!(
+            "<urn:tail:one> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> <urn:g:0> .\n",
+            crate::vector::canonical(&[0.9, 0.1, 0.2, 0.3])
+        );
+        store
+            .load(&[Source::from_bytes(
+                tail_nq.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let snap6 = store.snapshot();
+        let shared_polls = AtomicUsize::new(0);
+        let before_shared_scan = built.live.catch_up_rows_scanned();
+        let added_shared = catch_up(&snap6, &built, &|| {
+            shared_polls.fetch_add(1, Ordering::Relaxed) >= 2
+        });
+        assert_eq!(
+            added_shared, 0,
+            "cancellation inside shared-leaf run must abort before indexing trailing key"
+        );
+        assert_eq!(
+            built.live.catch_up_rows_scanned() - before_shared_scan,
+            0,
+            "must cancel during shared-leaf skip before yielding any changed key"
+        );
+        assert!(shared_polls.load(Ordering::Relaxed) >= 2);
+        // Watermark stayed at snap5; retry indexes the 1 trailing key and catches up.
+        assert_eq!(catch_up(&snap6, &built, &|| false), 1);
+        assert_eq!(overlay_split(&snap6, &built), (5_231, 0));
+        assert_eq!(built.live.overlay_split_rows_scanned(), 0);
+
+        // 7) Cold pass final short-batch cancellation BEFORE watermark publication:
+        //    build a fresh store with 16 delta rows (< BATCH), trip cancel right after
+        //    batch insertion (before publishing `st.caught`), and verify `st.caught`
+        //    stays `None` until retry succeeds.
+        let store2 = Store::in_memory(StoreOptions::default());
+        store2.sequential_vector_builds(true);
+        store2.pause_vector_catch_up(true);
+        let mut base2 = String::new();
+        for i in 0..16usize {
+            base2.push_str(&format!(
+                "<urn:c2b:{i:02}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&[1.0, i as f32 * 0.1, 0.2, 0.3])
+            ));
+        }
+        store2
+            .load(&[Source::from_bytes(
+                base2.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store2.compact().unwrap();
+        store2
+            .create_vector_index(
+                "emb",
+                VectorIndexConfig {
+                    hnsw: Some(HnswConfig {
+                        m: 8,
+                        ef_construction: 32,
+                        ef_search: 32,
+                    }),
+                    exact_threshold: 0,
+                    ..VectorIndexConfig::new("urn:emb", 4)
+                },
+            )
+            .unwrap();
+        assert_eq!(store2.wait_vector_index("emb").unwrap().state, "ready");
+        let mut short_d = String::new();
+        for i in 0..16usize {
+            short_d.push_str(&format!(
+                "<urn:c2d:{i:02}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                crate::vector::canonical(&[0.5, i as f32 * 0.1, 0.7, 0.1])
+            ));
+        }
+        store2
+            .load(&[Source::from_bytes(
+                short_d.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap_c2 = store2.snapshot();
+        let built2 = snap_c2.generation.vectors.built("emb").unwrap();
+        // Polls on a 16-row cold pass: 0 (loop entry), 1 (post-scan), 2 (post-insert),
+        // 3 (post-unseen count), 4 (pre-watermark publish). Trip at poll 2 so insertion
+        // ran but watermark MUST NOT be published!
+        let cold_polls = AtomicUsize::new(0);
+        let added_c2 = catch_up(&snap_c2, &built2, &|| {
+            cold_polls.fetch_add(1, Ordering::Relaxed) >= 2
+        });
+        assert_eq!(added_c2, 16);
+        assert!(
+            built2.live.read().caught.is_none(),
+            "cancellation after final short-batch insertion must not publish cold watermark"
+        );
+        // Retry publishes the watermark cleanly without re-inserting already-seen nodes.
+        assert_eq!(catch_up(&snap_c2, &built2, &|| false), 0);
+        assert!(built2.live.read().caught.is_some());
+        assert_eq!(overlay_split(&snap_c2, &built2), (16, 0));
+        assert_eq!(built2.live.overlay_split_rows_scanned(), 0);
     }
 }
