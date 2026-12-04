@@ -317,11 +317,11 @@ jobs:
             done
           done
       - name: Collect the mbx store to its size limit
-        if: ${{ github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         run: |
           mbx gc
           du -sh "$(dirname "$(mbx cache dir)")"
-      - if: ${{ github.ref == 'refs/heads/main' }}
+      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v4
         with:
           path: *mbx-store
@@ -338,7 +338,7 @@ jobs:
     name: Build tests
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    timeout-minutes: 45
+    timeout-minutes: 60
     # SPARKLES_RUNNER_LARGE for same-repository events, GitHub's runner otherwise
     runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps:
@@ -399,28 +399,20 @@ jobs:
       # get it next to the archive. The Jena clients job gets the server binary alone.
       - name: Disk space before test archive
         run: &free-disk-wait scripts/ci-free-disk.sh wait
-      # One managed-target lease (scripts/cargo-sparkles-task) covers the workspace's
-      # library unit tests, both archive commands and the copy of the server binary.
-      # Without it Boxington collects the target after the first command, and the next
-      # rebuilds the workspace.
+      # One managed-target lease (scripts/cargo-sparkles-task) covers both archive
+      # commands and the copy of the server binary. Without it Boxington collects the
+      # target after the first command, and the next rebuilds the workspace.
       #
       # The server implementation is split across `sparkles-runtime` (core HTTP/SPARQL
       # runtime, auth, replication, backup and observability), `sparkles-mcp` (MCP,
       # ingest, GraphRAG, Ask and Explain), `sparkles-openapi`, `sparkles-lsp`, and
-      # `sparkles-server` (CLI, UI and the thin `sparkles` binary). The first command
-      # (`mbx test --locked --workspace --lib --no-run`) builds the ordinary upstream
-      # libraries (`sparkles-runtime`, `sparkles-mcp`, `sparkles-openapi`, `sparkles-lsp`)
-      # needed to link downstream unit-test binaries alongside each crate's `cfg(test)`
-      # library unit-test harness. Because the ordinary and `cfg(test)` compiles of
-      # `sparkles-runtime` and `sparkles-mcp` can overlap inside that step, this two-step
-      # sequence separates library unit-test compilation from integration tests and binary
-      # linking rather than guaranteeing non-overlapping ordinary/test builds of each
-      # extracted crate. The archive commands that follow find those library targets fresh
-      # because they keep the same `--workspace`, `--locked`, features and profile.
-      # A sampler prints memory, swap, load and the largest compilers every 30 seconds
-      # (use its runner RSS measurements to decide whether the split compile graph needs
-      # further staging or a different job limit), and the commands stop at 38 minutes, so
-      # a run that still stalls fails inside the step, lists its processes and keeps its log.
+      # `sparkles-server` (CLI, UI and the thin `sparkles` binary). Running
+      # `mbx nextest archive --locked --workspace` directly avoids an artificial barrier
+      # before integration tests so Cargo can overlap small (~300-500 MiB) integration
+      # test compiles with the long `sparkles-core` unit-test tail. A sampler prints
+      # memory, swap, load and the largest compilers every 30 seconds, and the commands
+      # stop at 52 minutes so a stall fails inside the step, lists its processes and
+      # preserves its log within the 60-minute job limit.
       - name: Build the test archives
         run: |
           scripts/ci-memory.sh 30 &
@@ -428,9 +420,7 @@ jobs:
           trap 'kill "$sampler" 2> /dev/null || true' EXIT
           mkdir -p "$RUNNER_TEMP/archive" "$RUNNER_TEMP/heavy" "$RUNNER_TEMP/server"
           # shellcheck disable=SC2016 # the inner shell expands the variables
-          PATH="$PWD/scripts:$PATH" timeout --kill-after=1m 38m mbx sparkles-task -- bash -euo pipefail -c '
-            echo "server unit tests from $(date -u +%H:%M:%S)"
-            mbx test --locked --workspace --lib --no-run
+          PATH="$PWD/scripts:$PATH" timeout --kill-after=1m 52m mbx sparkles-task -- bash -euo pipefail -c '
             echo "full archive from $(date -u +%H:%M:%S)"
             mbx nextest archive --locked --workspace --zstd-level -7 --archive-file "$RUNNER_TEMP/raw.tar.zst"
             echo "heavy archive from $(date -u +%H:%M:%S)"
@@ -454,11 +444,11 @@ jobs:
           cp "$RUNNER_TEMP/archive/build-workspace" "$RUNNER_TEMP/heavy/"
           ls -l "$RUNNER_TEMP"/archive/* "$RUNNER_TEMP"/heavy/* "$RUNNER_TEMP"/server/*
       - name: Collect the mbx store to its size limit
-        if: ${{ github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         run: |
           mbx gc
           du -sh "$(dirname "$(mbx cache dir)")"
-      - if: ${{ github.ref == 'refs/heads/main' }}
+      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v4
         with:
           path: *mbx-store
