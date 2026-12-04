@@ -1909,6 +1909,46 @@ impl Ctx {
         }
     }
 
+    /// Direct live-bytes read for integration tests compiled with `failpoints`.
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn live_bytes_direct(&self) -> u64 {
+        self.live_bytes()
+    }
+
+    /// Promote the ledger if needed and switch it to cursor accounting while charges
+    /// remain live (for integration tests compiled with `failpoints`).
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn enter_cursor_mode_for_test(&self) -> Result<()> {
+        self.memory().cursor_mode()
+    }
+
+    /// Admit optional cursor prefetch bytes and pin the active prefetch scope until
+    /// the returned guard drops (for integration tests compiled with `failpoints`).
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn admit_prefetch_for_test(&self, need: u64) -> Result<PrefetchPinForTest<'_>> {
+        let ledger = self.memory();
+        ledger.admit_prefetch(self.grant(), self.mem_limit, need)?;
+        Ok(PrefetchPinForTest { ledger })
+    }
+
+    /// Total decode + optional prefetch envelope bytes currently admitted on the ledger
+    /// (for integration tests compiled with `failpoints`).
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn prefetch_envelope_bytes_for_test(&self) -> u64 {
+        self.memory.get().map_or(0, |l| l.envelope_reserved())
+    }
+
+    /// Release cursor work (decode/prefetch envelope and regexes) for integration tests.
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn release_cursor_work_for_test(&self) {
+        self.release_cursor_work();
+    }
+
     pub fn new(snap: Arc<Snapshot>) -> Ctx {
         let aggregate_errors = snap.aggregate_errors;
         Ctx {
@@ -5829,6 +5869,13 @@ impl Charge<'_> {
         Ok(())
     }
 
+    /// In-place resize hook for integration tests compiled with `failpoints`.
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn resize_for_test(&self, bytes: u64) -> Result<()> {
+        self.resize(bytes)
+    }
+
     /// Consume another live charge on this exact context without a release interval.
     /// Every check precedes mutation, including for an empty but owned source.
     pub(super) fn adopt_charge(&self, source: &mut Option<Charge<'_>>) -> Result<()> {
@@ -6130,6 +6177,20 @@ impl Drop for PrefetchScratch<'_> {
         if let Self::Cursor { ledger, .. } = self {
             ledger.end_prefetch();
         }
+    }
+}
+
+/// RAII prefetch-scope pin for integration tests compiled with `failpoints`.
+#[cfg(feature = "failpoints")]
+#[doc(hidden)]
+pub struct PrefetchPinForTest<'a> {
+    ledger: &'a QueryMemoryLedger,
+}
+
+#[cfg(feature = "failpoints")]
+impl Drop for PrefetchPinForTest<'_> {
+    fn drop(&mut self) {
+        self.ledger.end_prefetch();
     }
 }
 
