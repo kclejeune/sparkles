@@ -1940,6 +1940,29 @@ mod streaming_full {
     const VOCAB_CHUNK_IDS: usize = 4096;
     /// Delta vocab ids resolved per read-lock chunk.
     const DELTA_KEY_CHUNK: usize = 4096;
+    /// Maximum delta key payload bytes resolved while holding `dvocab`'s read lock once.
+    const DELTA_KEY_CHUNK_BYTES: u64 = 4 << 20;
+    /// Poll `interrupt` during vocab merge every this many emitted keys or key bytes.
+    const VOCAB_POLL_KEYS: u64 = 1024;
+    const VOCAB_POLL_BYTES: u64 = 1 << 20;
+    /// Poll `interrupt` inside checked in-place sorts every this many sift steps.
+    const SORT_POLL_EVERY: u64 = 4096;
+    /// Fixed `BufWriter` footprint of [`VocabWriter`] (`1 MiB` data + `8 KiB` offsets).
+    const VOCAB_WRITER_FIXED_BYTES: u64 = (1 << 20) + (8 << 10);
+    /// Fixed entry buffer footprint of FSST [`VocabWriter`] (`FC_BLOCK * 4096 * 8 = 512 KiB`).
+    const FSST_WRITER_ENTS_BYTES: u64 = (FC_BLOCK * 4096 * 8) as u64;
+    /// Maximum buffered suffix bytes before FSST [`VocabWriter`] flushes a batch.
+    const FSST_WRITER_BATCH_CAP: usize = 64 << 20;
+    /// Fixed `BufWriter` footprint of [`PermWriter`] (`1 MiB` data + `64 KiB` seg).
+    const PERM_WRITER_FIXED_BYTES: u64 = (1 << 20) + (64 << 10);
+    /// Approximate metadata bytes accumulated in [`PermWriter`] per output block.
+    const PERM_BLOCK_META_BYTES: u64 = 104;
+    /// Fixed `BufWriter` footprint of [`crate::patterns::PatternCollector`].
+    const PATTERN_WRITER_FIXED_BYTES: u64 = 1 << 20;
+
+    /// Progress line emitted only after streaming full compaction completes, cleans up
+    /// scratch files, and syncs the generation directory.
+    pub(super) const STREAMING_FULL_COMPLETE: &str = "streaming full compaction: complete";
 
     const DEAD_U32: u32 = u32::MAX;
     const DEAD_U64: u64 = u64::MAX;
@@ -1954,25 +1977,92 @@ mod streaming_full {
         NonMonotonic(&'static str),
     }
 
-    enum PermStreamResult {
-        Done(Perm, Option<Box<StreamingStatsCollector>>, u64),
+    enum PermStreamResult<'a> {
+        Done(Perm, Option<Box<StreamingStatsCollector<'a>>>, u64),
         Fallback(&'static str),
+        PeerStopped,
     }
 
-    /// Removes the temporary scratch directory on drop (normal finish, fallback, or error).
-    struct TmpDirGuard(PathBuf);
+    enum PermSortAbort {
+        Error(Error),
+        PeerStopped,
+    }
+
+    enum AdmitFailure {
+        /// Only the non-binding `sort_mem_quads * 32` heuristic ceiling was exceeded.
+        HeuristicFallback,
+        /// A binding memory limit (`max_memory_bytes` or `private_memory`) refused admission.
+        Binding(Error),
+    }
+
+    impl AdmitFailure {
+        fn into_outcome(self, reason: &'static str) -> Result<Outcome> {
+            match self {
+                AdmitFailure::HeuristicFallback => Ok(Outcome::Fallback(reason)),
+                AdmitFailure::Binding(e) => Err(e),
+            }
+        }
+
+        fn into_merge_abort(self, reason: &'static str) -> MergeAbort {
+            match self {
+                AdmitFailure::HeuristicFallback => MergeAbort::NonMonotonic(reason),
+                AdmitFailure::Binding(e) => MergeAbort::Error(e),
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    fn take_failpoint(store: &Store, name: &'static str) -> bool {
+        let hook = store.failpoints.lock().get(name).cloned();
+        if let Some(h) = hook {
+            h(store);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(not(any(test, feature = "failpoints")))]
+    fn take_failpoint(_store: &Store, _name: &'static str) -> bool {
+        false
+    }
+
+    /// Removes the temporary scratch directory on explicit completion or best-effort drop.
+    struct TmpDirGuard(Option<PathBuf>);
+
+    impl TmpDirGuard {
+        fn new(path: PathBuf) -> Self {
+            Self(Some(path))
+        }
+
+        /// Remove the scratch directory and surface any I/O error other than `NotFound`.
+        fn remove_checked(mut self) -> Result<()> {
+            if let Some(path) = self.0.take() {
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(())
+        }
+    }
 
     impl Drop for TmpDirGuard {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Some(path) = self.0.take() {
+                let _ = std::fs::remove_dir_all(path);
+            }
         }
     }
 
     /// Remove everything streaming compaction wrote inside `dir` except `BUILDING_FILE`,
     /// so a fallback to [`Builder`] starts from a clean generation directory.
     pub(super) fn cleanup_dir_except_marker(dir: &Path) -> Result<()> {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return Ok(());
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
         };
         for entry in rd {
             let entry = entry?;
@@ -1980,10 +2070,20 @@ mod streaming_full {
                 continue;
             }
             let path = entry.path();
-            if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(path)?;
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let res = if file_type.is_dir() {
+                std::fs::remove_dir_all(&path)
             } else {
-                std::fs::remove_file(path)?;
+                std::fs::remove_file(&path)
+            };
+            match res {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(())
@@ -2109,42 +2209,100 @@ mod streaming_full {
     }
 
     /// Memory admission tracker for streaming compaction working sets.
+    ///
+    /// Separates the non-binding heuristic ceiling (`sort_mem_quads * 32`, which may fall
+    /// back to `Builder`) from binding limits (`store.opts.max_memory_bytes` and
+    /// `store.private_memory`, whose refusals return `Error::BudgetExceeded`).
     struct StreamingMemory {
-        limit: u64,
+        heuristic_limit: u64,
+        binding_limit: Option<u64>,
         used: u64,
         lease: Option<sparkles_budget::MemoryLease>,
     }
 
     impl StreamingMemory {
         fn new(
-            limit: u64,
+            heuristic_limit: u64,
+            binding_limit: Option<u64>,
             private_memory: Option<&Mutex<sparkles_budget::LiveCredit>>,
-        ) -> Option<Self> {
+        ) -> Result<Self> {
             let lease = match private_memory {
-                Some(pm) => Some(pm.lock().parent().reserve(0).ok()?),
+                Some(pm) => Some(
+                    pm.lock()
+                        .parent()
+                        .reserve(0)
+                        .map_err(crate::access::preparation::parent_error)?,
+                ),
                 None => None,
             };
-            Some(StreamingMemory {
-                limit,
+            Ok(StreamingMemory {
+                heuristic_limit,
+                binding_limit,
                 used: 0,
                 lease,
             })
         }
 
-        fn try_admit(&mut self, bytes: u64) -> bool {
-            let Some(next) = self.used.checked_add(bytes) else {
-                return false;
-            };
-            if next > self.limit {
-                return false;
+        fn has_binding(&self) -> bool {
+            self.binding_limit.is_some() || self.lease.is_some()
+        }
+
+        fn effective_limit(&self) -> u64 {
+            self.binding_limit
+                .map_or(self.heuristic_limit, |b| self.heuristic_limit.min(b))
+        }
+
+        fn available(&self) -> u64 {
+            self.effective_limit().saturating_sub(self.used)
+        }
+
+        fn try_admit(&mut self, bytes: u64) -> std::result::Result<(), AdmitFailure> {
+            if bytes == 0 {
+                return Ok(());
             }
-            if let Some(lease) = &mut self.lease
-                && lease.try_grow(bytes).is_err()
+            let Some(next) = self.used.checked_add(bytes) else {
+                if let Some(limit) = self.binding_limit {
+                    return Err(AdmitFailure::Binding(Error::BudgetExceeded(
+                        crate::error::Budget {
+                            kind: crate::error::BudgetKind::Memory,
+                            limit,
+                            requested: u64::MAX,
+                        },
+                    )));
+                }
+                if let Some(lease) = &mut self.lease
+                    && let Err(e) = lease.try_grow(bytes)
+                {
+                    return Err(AdmitFailure::Binding(
+                        crate::access::preparation::parent_error(e),
+                    ));
+                }
+                return Err(AdmitFailure::HeuristicFallback);
+            };
+            if let Some(limit) = self.binding_limit
+                && next > limit
             {
-                return false;
+                return Err(AdmitFailure::Binding(Error::BudgetExceeded(
+                    crate::error::Budget {
+                        kind: crate::error::BudgetKind::Memory,
+                        limit,
+                        requested: next,
+                    },
+                )));
+            }
+            if let Some(lease) = &mut self.lease {
+                lease.try_grow(bytes).map_err(|e| {
+                    AdmitFailure::Binding(crate::access::preparation::parent_error(e))
+                })?;
+            }
+            if next > self.heuristic_limit {
+                if let Some(lease) = &mut self.lease {
+                    let _ = lease.shrink(bytes);
+                }
+                return Err(AdmitFailure::HeuristicFallback);
             }
             self.used = next;
-            true
+            Ok(())
         }
 
         fn release(&mut self, bytes: u64) {
@@ -2154,6 +2312,101 @@ mod streaming_full {
                 let _ = lease.shrink(drop_bytes);
             }
         }
+    }
+
+    /// RAII guard that releases admitted bytes back to [`StreamingMemory`] on drop.
+    struct AdmitGuard<'a> {
+        mem: &'a Mutex<StreamingMemory>,
+        bytes: u64,
+    }
+
+    impl<'a> AdmitGuard<'a> {
+        fn new(mem: &'a Mutex<StreamingMemory>) -> Self {
+            Self { mem, bytes: 0 }
+        }
+
+        fn try_admit(&mut self, bytes: u64) -> std::result::Result<(), AdmitFailure> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            self.mem.lock().try_admit(bytes)?;
+            self.bytes = self.bytes.saturating_add(bytes);
+            Ok(())
+        }
+
+        fn release_some(&mut self, bytes: u64) {
+            let drop_bytes = bytes.min(self.bytes);
+            if drop_bytes > 0 {
+                self.mem.lock().release(drop_bytes);
+                self.bytes -= drop_bytes;
+            }
+        }
+
+        fn release_all(&mut self) {
+            let all = std::mem::take(&mut self.bytes);
+            if all > 0 {
+                self.mem.lock().release(all);
+            }
+        }
+    }
+
+    impl Drop for AdmitGuard<'_> {
+        fn drop(&mut self) {
+            self.release_all();
+        }
+    }
+
+    /// Pre-admit `Vec<T>` growth (both old and new buffers live during reallocation) before
+    /// reserving capacity.
+    fn admit_vec_grow<T>(
+        vec: &mut Vec<T>,
+        cap_bytes: &mut u64,
+        admitted: &mut AdmitGuard<'_>,
+        add: usize,
+    ) -> std::result::Result<(), AdmitFailure> {
+        let old_cap = vec.capacity();
+        let len = vec.len();
+        if len.saturating_add(add) <= old_cap {
+            return Ok(());
+        }
+        let elem = std::mem::size_of::<T>();
+        let next_cap = sparkles_budget::sizes::vec_grown(old_cap, len, add, elem);
+        let next_bytes = (next_cap as u64).saturating_mul(elem as u64);
+        admitted.try_admit(next_bytes)?;
+        vec.reserve(add);
+        let old_bytes = *cap_bytes;
+        *cap_bytes = next_bytes;
+        admitted.release_some(old_bytes);
+        Ok(())
+    }
+
+    /// Checked in-place sort polling `interrupt` every [`SORT_POLL_EVERY`] sift steps.
+    fn sort_checked_interrupted<T: Ord>(values: &mut [T], interrupt: &InterruptFn) -> Result<()> {
+        let mut steps = 0u64;
+        sparkles_budget::sort_checked(values, || {
+            steps += 1;
+            if steps.is_multiple_of(SORT_POLL_EVERY) {
+                interrupt()?;
+            }
+            Ok(())
+        })
+    }
+
+    #[inline]
+    fn poll_vocab_work(
+        keys: &mut u64,
+        bytes: &mut u64,
+        key_len: usize,
+        interrupt: &InterruptFn,
+    ) -> std::result::Result<(), MergeAbort> {
+        *keys += 1;
+        *bytes = bytes.saturating_add(key_len as u64);
+        if *keys >= VOCAB_POLL_KEYS || *bytes >= VOCAB_POLL_BYTES {
+            *keys = 0;
+            *bytes = 0;
+            interrupt().map_err(MergeAbort::Error)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -2174,8 +2427,8 @@ mod streaming_full {
     }
 
     /// Collects planner statistics while a permutation is streamed in sorted order,
-    /// matching `builder::StatsCollector`.
-    struct StreamingStatsCollector {
+    /// matching `builder::StatsCollector`, while charging dynamic growth to `mem`.
+    struct StreamingStatsCollector<'a> {
         perm: Perm,
         rdf_type: Option<u64>,
         prev: Option<Key>,
@@ -2184,19 +2437,29 @@ mod streaming_full {
         run_count: u64,
         run_distinct1: u64,
         out: Vec<(u64, u64, u64)>,
+        out_cap_bytes: u64,
         classes: Vec<(u64, u64)>,
+        classes_cap_bytes: u64,
         class_cur: Option<(u64, u64, u64)>,
         cs_cur: Vec<(u64, u64)>,
+        cs_cur_cap_bytes: u64,
         cs_classes: Vec<(u64, u64)>,
+        cs_classes_cap_bytes: u64,
         cs_preds: Vec<u64>,
+        cs_preds_cap_bytes: u64,
+        cs_counts: Vec<u64>,
+        cs_counts_cap_bytes: u64,
         charsets: FxHashMap<Box<[u64]>, (u64, Vec<u64>)>,
+        charsets_table_bytes: u64,
         cs_others: u64,
         cs_rest: RestTally,
+        cs_rest_table_bytes: u64,
         patterns: Option<crate::patterns::PatternCollector>,
+        admitted: AdmitGuard<'a>,
     }
 
-    impl StreamingStatsCollector {
-        fn new(perm: Perm, rdf_type: Option<u64>) -> Self {
+    impl<'a> StreamingStatsCollector<'a> {
+        fn new(perm: Perm, rdf_type: Option<u64>, mem: &'a Mutex<StreamingMemory>) -> Self {
             StreamingStatsCollector {
                 perm,
                 rdf_type,
@@ -2206,24 +2469,48 @@ mod streaming_full {
                 run_count: 0,
                 run_distinct1: 0,
                 out: Vec::new(),
+                out_cap_bytes: 0,
                 classes: Vec::new(),
+                classes_cap_bytes: 0,
                 class_cur: None,
                 cs_cur: Vec::new(),
+                cs_cur_cap_bytes: 0,
                 cs_classes: Vec::new(),
+                cs_classes_cap_bytes: 0,
                 cs_preds: Vec::new(),
+                cs_preds_cap_bytes: 0,
+                cs_counts: Vec::new(),
+                cs_counts_cap_bytes: 0,
                 charsets: FxHashMap::default(),
+                charsets_table_bytes: 0,
                 cs_others: 0,
                 cs_rest: Default::default(),
+                cs_rest_table_bytes: 0,
                 patterns: None,
+                admitted: AdmitGuard::new(mem),
             }
         }
 
-        fn charset_done(&mut self) {
+        fn charset_done(&mut self) -> std::result::Result<(), AdmitFailure> {
             if self.cs_cur.is_empty() {
-                return;
+                return Ok(());
             }
-            self.cs_cur.append(&mut self.cs_classes);
+            if !self.cs_classes.is_empty() {
+                admit_vec_grow(
+                    &mut self.cs_cur,
+                    &mut self.cs_cur_cap_bytes,
+                    &mut self.admitted,
+                    self.cs_classes.len(),
+                )?;
+                self.cs_cur.append(&mut self.cs_classes);
+            }
             self.cs_preds.clear();
+            admit_vec_grow(
+                &mut self.cs_preds,
+                &mut self.cs_preds_cap_bytes,
+                &mut self.admitted,
+                self.cs_cur.len(),
+            )?;
             self.cs_preds.extend(self.cs_cur.iter().map(|&(p, _)| p));
             let room = self.charsets.len() < MAX_CHARSETS_SEEN;
             match self.charsets.get_mut(&self.cs_preds[..]) {
@@ -2234,6 +2521,22 @@ mod streaming_full {
                     }
                 }
                 None if room => {
+                    let entry_payload_bytes = (self.cs_preds.len() as u64).saturating_mul(16);
+                    self.admitted.try_admit(entry_payload_bytes)?;
+                    let old_cap = self.charsets.capacity();
+                    if self.charsets.len() == old_cap {
+                        let next_cap =
+                            sparkles_budget::sizes::table_grown(old_cap, self.charsets.len(), 1);
+                        let next_table_bytes = sparkles_budget::sizes::table_bytes_for::<(
+                            Box<[u64]>,
+                            (u64, Vec<u64>),
+                        )>(next_cap) as u64;
+                        self.admitted.try_admit(next_table_bytes)?;
+                        self.charsets.reserve(1);
+                        let old_table_bytes = self.charsets_table_bytes;
+                        self.charsets_table_bytes = next_table_bytes;
+                        self.admitted.release_some(old_table_bytes);
+                    }
                     self.charsets.insert(
                         self.cs_preds.clone().into_boxed_slice(),
                         (1, self.cs_cur.iter().map(|&(_, c)| c).collect()),
@@ -2241,20 +2544,55 @@ mod streaming_full {
                 }
                 None => {
                     self.cs_others += 1;
-                    let counts: Vec<u64> = self.cs_cur.iter().map(|&(_, c)| c).collect();
-                    self.cs_rest.add(1, &self.cs_preds, &counts, 1);
+                    self.cs_counts.clear();
+                    admit_vec_grow(
+                        &mut self.cs_counts,
+                        &mut self.cs_counts_cap_bytes,
+                        &mut self.admitted,
+                        self.cs_cur.len(),
+                    )?;
+                    self.cs_counts.extend(self.cs_cur.iter().map(|&(_, c)| c));
+                    let new_items = self
+                        .cs_preds
+                        .iter()
+                        .filter(|p| !self.cs_rest.items.contains_key(*p))
+                        .count();
+                    let old_cap = self.cs_rest.items.capacity();
+                    if self.cs_rest.items.len().saturating_add(new_items) > old_cap {
+                        let next_cap = sparkles_budget::sizes::table_grown(
+                            old_cap,
+                            self.cs_rest.items.len(),
+                            new_items,
+                        );
+                        let next_table_bytes =
+                            sparkles_budget::sizes::table_bytes_for::<(u64, (i64, i64))>(next_cap)
+                                as u64;
+                        self.admitted.try_admit(next_table_bytes)?;
+                        self.cs_rest.items.reserve(new_items);
+                        let old_table_bytes = self.cs_rest_table_bytes;
+                        self.cs_rest_table_bytes = next_table_bytes;
+                        self.admitted.release_some(old_table_bytes);
+                    }
+                    self.cs_rest.add(1, &self.cs_preds, &self.cs_counts, 1);
                 }
             }
             self.cs_cur.clear();
+            Ok(())
         }
 
         #[inline]
-        fn push(&mut self, k: &Key) {
+        fn push(&mut self, k: &Key) -> std::result::Result<(), AdmitFailure> {
             let new0 = self.prev.is_none_or(|p| p[0] != k[0]);
             if new0 {
                 if let Some(p) = self.prev
                     && self.runs
                 {
+                    admit_vec_grow(
+                        &mut self.out,
+                        &mut self.out_cap_bytes,
+                        &mut self.admitted,
+                        1,
+                    )?;
                     self.out.push((p[0], self.run_count, self.run_distinct1));
                 }
                 self.distinct0 += 1;
@@ -2270,18 +2608,34 @@ mod streaming_full {
                     p.push(k);
                 }
                 if new0 {
-                    self.charset_done();
+                    self.charset_done()?;
                 }
                 match self.cs_cur.last_mut() {
                     Some((p, c)) if *p == k[1] => *c += 1,
-                    _ => self.cs_cur.push((k[1], 1)),
+                    _ => {
+                        admit_vec_grow(
+                            &mut self.cs_cur,
+                            &mut self.cs_cur_cap_bytes,
+                            &mut self.admitted,
+                            1,
+                        )?;
+                        self.cs_cur.push((k[1], 1));
+                    }
                 }
                 if Some(k[1]) == self.rdf_type
                     && let Some(item) = class_item(k[2])
                 {
                     match self.cs_classes.last_mut() {
                         Some((x, c)) if *x == item => *c += 1,
-                        _ => self.cs_classes.push((item, 1)),
+                        _ => {
+                            admit_vec_grow(
+                                &mut self.cs_classes,
+                                &mut self.cs_classes_cap_bytes,
+                                &mut self.admitted,
+                                1,
+                            )?;
+                            self.cs_classes.push((item, 1));
+                        }
                     }
                 }
             }
@@ -2295,6 +2649,12 @@ mod streaming_full {
                     }
                     cur => {
                         if let Some((c, n, _)) = cur.take() {
+                            admit_vec_grow(
+                                &mut self.classes,
+                                &mut self.classes_cap_bytes,
+                                &mut self.admitted,
+                                1,
+                            )?;
                             self.classes.push((c, n));
                         }
                         *cur = Some((k[1], 1, k[2]));
@@ -2302,18 +2662,34 @@ mod streaming_full {
                 }
             }
             self.prev = Some(*k);
+            Ok(())
         }
 
-        fn finish(mut self, stats: &mut Stats) -> Option<crate::patterns::PatternCollector> {
-            if let Some(p) = self.prev
+        fn flush(&mut self) -> std::result::Result<(), AdmitFailure> {
+            if let Some(p) = self.prev.take()
                 && self.runs
             {
+                admit_vec_grow(
+                    &mut self.out,
+                    &mut self.out_cap_bytes,
+                    &mut self.admitted,
+                    1,
+                )?;
                 self.out.push((p[0], self.run_count, self.run_distinct1));
             }
             if let Some((c, n, _)) = self.class_cur.take() {
+                admit_vec_grow(
+                    &mut self.classes,
+                    &mut self.classes_cap_bytes,
+                    &mut self.admitted,
+                    1,
+                )?;
                 self.classes.push((c, n));
             }
-            self.charset_done();
+            self.charset_done()
+        }
+
+        fn finish(mut self, stats: &mut Stats) -> Option<crate::patterns::PatternCollector> {
             match self.perm {
                 Perm::Spo => {
                     stats.distinct_subjects = self.distinct0;
@@ -2366,21 +2742,30 @@ mod streaming_full {
     }
 
     /// Train an FSST encoder on bounded suffix samples of the live base vocabulary and
-    /// live delta keys.
+    /// live delta keys, charging all sample, prefix, and decoder scratch to `mem`.
     fn train_fsst_encoder(
         vocab: &Vocab,
         live_base: &[u64],
         base_vocab_len: usize,
         delta_entries: &[(Vec<u8>, u64)],
+        mem: &Mutex<StreamingMemory>,
         interrupt: &InterruptFn,
-    ) -> Result<fsst::Encoder> {
+    ) -> std::result::Result<fsst::Encoder, MergeAbort> {
+        let mut scratch_guard = AdmitGuard::new(mem);
+        let ids_cap = FSST_TRAIN_BLOCKS * FC_BLOCK;
+        let ids_bytes = (ids_cap as u64).saturating_mul(8);
+        scratch_guard
+            .try_admit(ids_bytes)
+            .map_err(|f| f.into_merge_abort("memory budget exceeded training FSST encoder"))?;
+        let mut ids = Vec::with_capacity(ids_cap);
+
         let mut samples: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+        let mut samples_cap_bytes = [0u64; 2];
         let mut sample_bytes = [0usize; 2];
         let split = (vocab.first_triple() as usize).min(base_vocab_len);
         let ranges = [(0usize, split, 0usize), (split, base_vocab_len, 1usize)];
-        let mut ids = Vec::with_capacity(FSST_TRAIN_BLOCKS * FC_BLOCK);
         for (lo, hi, kind) in ranges {
-            interrupt()?;
+            interrupt().map_err(MergeAbort::Error)?;
             if lo >= hi {
                 continue;
             }
@@ -2403,12 +2788,28 @@ mod streaming_full {
             if ids.is_empty() {
                 continue;
             }
-            let mut prev = Vec::new();
+            let mut prev: Vec<u8> = Vec::new();
+            let mut prev_cap_bytes = 0u64;
             let mut count_in_group = 0usize;
+            let mut decoder_guard = AdmitGuard::new(mem);
+            let mut decoder_admitted = 0u64;
             vocab.get_sorted_checked(
                 &ids,
-                |_| Ok(()),
-                |_, key| -> Result<()> {
+                |new_cap| -> std::result::Result<(), MergeAbort> {
+                    let target = new_cap as u64;
+                    if target > decoder_admitted {
+                        decoder_guard
+                            .try_admit(target - decoder_admitted)
+                            .map_err(|f| {
+                                f.into_merge_abort(
+                                    "memory budget exceeded decoding vocabulary for FSST training",
+                                )
+                            })?;
+                        decoder_admitted = target;
+                    }
+                    Ok(())
+                },
+                |_, key| -> std::result::Result<(), MergeAbort> {
                     if sample_bytes[kind] >= fsst::TRAIN_BYTES {
                         return Ok(());
                     }
@@ -2418,23 +2819,55 @@ mod streaming_full {
                     if count_in_group > 0 && !prev.is_empty() {
                         let shared = prev.iter().zip(key).take_while(|(a, b)| a == b).count();
                         let suffix = &key[shared..];
-                        if !suffix.is_empty() {
-                            sample_bytes[kind] += suffix.len();
-                            samples[kind].push(suffix.to_vec());
+                        let rem = fsst::TRAIN_BYTES.saturating_sub(sample_bytes[kind]);
+                        let take = suffix.len().min(rem);
+                        if take > 0 {
+                            admit_vec_grow(
+                                &mut samples[kind],
+                                &mut samples_cap_bytes[kind],
+                                &mut scratch_guard,
+                                1,
+                            )
+                            .map_err(|f| {
+                                f.into_merge_abort("memory budget exceeded collecting FSST samples")
+                            })?;
+                            scratch_guard.try_admit(take as u64).map_err(|f| {
+                                f.into_merge_abort("memory budget exceeded collecting FSST samples")
+                            })?;
+                            let mut copy = Vec::with_capacity(take);
+                            copy.extend_from_slice(&suffix[..take]);
+                            sample_bytes[kind] += take;
+                            samples[kind].push(copy);
                         }
                     }
+                    let prev_take = key.len().min(fsst::TRAIN_BYTES);
                     prev.clear();
-                    prev.extend_from_slice(key);
+                    admit_vec_grow(
+                        &mut prev,
+                        &mut prev_cap_bytes,
+                        &mut scratch_guard,
+                        prev_take,
+                    )
+                    .map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded collecting FSST samples")
+                    })?;
+                    prev.extend_from_slice(&key[..prev_take]);
                     count_in_group = (count_in_group + 1) % FC_BLOCK;
                     Ok(())
                 },
             )?;
+            drop(prev);
+            scratch_guard.release_some(prev_cap_bytes);
+            drop(decoder_guard);
         }
+        drop(ids);
+        scratch_guard.release_some(ids_bytes);
+
         // Top up from sorted live delta keys when the base sample was small.
         let mut prev_delta: [Option<&[u8]>; 2] = [None, None];
         for (i, (key, _)) in delta_entries.iter().enumerate() {
             if i.is_multiple_of(4096) {
-                interrupt()?;
+                interrupt().map_err(MergeAbort::Error)?;
             }
             let kind = usize::from(!fsst::is_first_kind(key));
             if sample_bytes[kind] >= fsst::TRAIN_BYTES {
@@ -2447,9 +2880,25 @@ mod streaming_full {
                     .take_while(|(a, b)| a == b)
                     .count();
                 let suffix = &key[shared..];
-                if !suffix.is_empty() {
-                    sample_bytes[kind] += suffix.len();
-                    samples[kind].push(suffix.to_vec());
+                let rem = fsst::TRAIN_BYTES.saturating_sub(sample_bytes[kind]);
+                let take = suffix.len().min(rem);
+                if take > 0 {
+                    admit_vec_grow(
+                        &mut samples[kind],
+                        &mut samples_cap_bytes[kind],
+                        &mut scratch_guard,
+                        1,
+                    )
+                    .map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded collecting FSST samples")
+                    })?;
+                    scratch_guard.try_admit(take as u64).map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded collecting FSST samples")
+                    })?;
+                    let mut copy = Vec::with_capacity(take);
+                    copy.extend_from_slice(&suffix[..take]);
+                    sample_bytes[kind] += take;
+                    samples[kind].push(copy);
                 }
             }
             prev_delta[kind] = Some(key.as_slice());
@@ -2460,7 +2909,8 @@ mod streaming_full {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn stream_remap_perm(
+    fn stream_remap_perm<'a>(
+        store: &Store,
         dir: &Path,
         tmp: &Path,
         g: &Generation,
@@ -2470,30 +2920,74 @@ mod streaming_full {
         delta_ins_quads: &[[u64; 4]],
         rdf_type: Option<u64>,
         bopts: &BuildOptions,
+        pattern_budget: usize,
+        mem: &'a Mutex<StreamingMemory>,
+        peer_stop: &AtomicBool,
         interrupt: &InterruptFn,
-    ) -> Result<PermStreamResult> {
-        interrupt()?;
+    ) -> Result<PermStreamResult<'a>> {
+        let check_stop = || -> Result<bool> {
+            if peer_stop.load(Ordering::Acquire) {
+                return Ok(true);
+            }
+            if let Err(e) = interrupt() {
+                peer_stop.store(true, Ordering::Release);
+                return Err(e);
+            }
+            Ok(false)
+        };
+
+        if check_stop()? {
+            return Ok(PermStreamResult::PeerStopped);
+        }
         let mut ins_keys: Vec<Key> = Vec::with_capacity(delta_ins_quads.len());
         if !delta_ins_quads.is_empty() {
             let order = perm.order();
             for (i, q) in delta_ins_quads.iter().enumerate() {
-                if i.is_multiple_of(INTERRUPT_EVERY as usize) {
-                    interrupt()?;
+                if i.is_multiple_of(INTERRUPT_EVERY as usize) && check_stop()? {
+                    return Ok(PermStreamResult::PeerStopped);
                 }
                 ins_keys.push([q[order[0]], q[order[1]], q[order[2]], q[order[3]]]);
             }
-            ins_keys.sort_unstable();
+            let mut steps = 0u64;
+            match sparkles_budget::sort_checked(&mut ins_keys, || {
+                steps += 1;
+                if steps.is_multiple_of(SORT_POLL_EVERY) {
+                    if peer_stop.load(Ordering::Acquire) {
+                        return Err(PermSortAbort::PeerStopped);
+                    }
+                    interrupt().map_err(PermSortAbort::Error)?;
+                }
+                Ok(())
+            }) {
+                Ok(()) => {}
+                Err(PermSortAbort::PeerStopped) => return Ok(PermStreamResult::PeerStopped),
+                Err(PermSortAbort::Error(e)) => {
+                    peer_stop.store(true, Ordering::Release);
+                    return Err(e);
+                }
+            }
             ins_keys.dedup();
-            interrupt()?;
+            if check_stop()? {
+                return Ok(PermStreamResult::PeerStopped);
+            }
         }
-        let mut w = PermWriter::create(dir, perm)?;
+        let mut w = match PermWriter::create(dir, perm) {
+            Ok(w) => w,
+            Err(e) => {
+                peer_stop.store(true, Ordering::Release);
+                return Err(e);
+            }
+        };
+        if perm == Perm::Pso && take_failpoint(store, "streaming-full-mid-perm-io-error") {
+            peer_stop.store(true, Ordering::Release);
+            return Err(Error::Io(std::io::Error::other(
+                "injected mid-permutation io error",
+            )));
+        }
         let mut col = has_stats(perm).then(|| {
-            let mut c = StreamingStatsCollector::new(perm, rdf_type);
+            let mut c = StreamingStatsCollector::new(perm, rdf_type, mem);
             if perm == Perm::Spo && bopts.patterns {
-                c.patterns = Some(crate::patterns::PatternCollector::new(
-                    tmp,
-                    bopts.pattern_bytes,
-                ));
+                c.patterns = Some(crate::patterns::PatternCollector::new(tmp, pattern_budget));
             }
             c
         });
@@ -2503,26 +2997,62 @@ mod streaming_full {
         let mut prev_base: Option<Key> = None;
         let mut last_emitted: Option<Key> = None;
         let mut emitted_since_poll = 0u64;
-        let mut emit =
-            |k: Key, w: &mut PermWriter, col: &mut Option<StreamingStatsCollector>| -> Result<()> {
-                if last_emitted == Some(k) {
-                    return Ok(());
-                }
-                debug_assert!(
-                    last_emitted.is_none_or(|l| l < k),
-                    "merged keys out of order"
-                );
-                last_emitted = Some(k);
-                if let Some(c) = col.as_mut() {
-                    c.push(&k);
-                }
-                w.push(k)
-            };
-        for b in 0..idx.blocks.len() {
-            if b.is_multiple_of(16) {
-                interrupt()?;
+
+        enum EmitAbort {
+            Error(Error),
+            Fallback(&'static str),
+        }
+
+        let mut emit = |k: Key,
+                        w: &mut PermWriter,
+                        col: &mut Option<StreamingStatsCollector<'a>>|
+         -> std::result::Result<(), EmitAbort> {
+            if last_emitted == Some(k) {
+                return Ok(());
             }
-            let block = idx.decode_block(b)?;
+            debug_assert!(
+                last_emitted.is_none_or(|l| l < k),
+                "merged keys out of order"
+            );
+            last_emitted = Some(k);
+            if let Some(c) = col.as_mut() {
+                c.push(&k).map_err(|f| match f {
+                    AdmitFailure::HeuristicFallback => {
+                        EmitAbort::Fallback("memory budget exceeded collecting permutation stats")
+                    }
+                    AdmitFailure::Binding(e) => EmitAbort::Error(e),
+                })?;
+            }
+            w.push(k).map_err(EmitAbort::Error)
+        };
+
+        macro_rules! try_emit {
+            ($k:expr) => {
+                match emit($k, &mut w, &mut col) {
+                    Ok(()) => {}
+                    Err(EmitAbort::Error(e)) => {
+                        peer_stop.store(true, Ordering::Release);
+                        return Err(e);
+                    }
+                    Err(EmitAbort::Fallback(why)) => {
+                        peer_stop.store(true, Ordering::Release);
+                        return Ok(PermStreamResult::Fallback(why));
+                    }
+                }
+            };
+        }
+
+        for b in 0..idx.blocks.len() {
+            if b.is_multiple_of(16) && check_stop()? {
+                return Ok(PermStreamResult::PeerStopped);
+            }
+            let block = match idx.decode_block(b) {
+                Ok(block) => block,
+                Err(e) => {
+                    peer_stop.store(true, Ordering::Release);
+                    return Err(e);
+                }
+            };
             let n = block.len();
             let c0 = &block.cols[0][..n];
             let c1 = &block.cols[1][..n];
@@ -2534,34 +3064,37 @@ mod streaming_full {
                 for i in 0..n {
                     let old_k = [c0[i], c1[i], c2[i], c3[i]];
                     let Some(new_k) = base_remap.remap_base_key(old_k) else {
+                        peer_stop.store(true, Ordering::Release);
                         return Ok(PermStreamResult::Fallback(
                             "base permutation holds an unmapped or non-monotonic id",
                         ));
                     };
                     if prev_base.is_some_and(|p| new_k <= p) {
+                        peer_stop.store(true, Ordering::Release);
                         return Ok(PermStreamResult::Fallback(
                             "remapped base permutation is not strictly increasing",
                         ));
                     }
                     prev_base = Some(new_k);
                     while ins_i < ins_keys.len() && ins_keys[ins_i] < new_k {
-                        emit(ins_keys[ins_i], &mut w, &mut col)?;
+                        try_emit!(ins_keys[ins_i]);
                         ins_i += 1;
                         emitted_since_poll += 1;
-                        if emitted_since_poll.is_multiple_of(INTERRUPT_EVERY) {
-                            interrupt()?;
+                        if emitted_since_poll.is_multiple_of(INTERRUPT_EVERY) && check_stop()? {
+                            return Ok(PermStreamResult::PeerStopped);
                         }
                     }
                     if ins_i < ins_keys.len() && ins_keys[ins_i] == new_k {
                         ins_i += 1;
                     }
-                    emit(new_k, &mut w, &mut col)?;
+                    try_emit!(new_k);
                 }
             } else {
                 for i in 0..n {
                     let old_k = [c0[i], c1[i], c2[i], c3[i]];
                     if let Some(d) = del_iter.peek() {
                         if **d < old_k {
+                            peer_stop.store(true, Ordering::Release);
                             return Err(Error::Corrupt(format!(
                                 "{}: deleted key {d:?} is not in block {b}",
                                 perm.name()
@@ -2573,30 +3106,33 @@ mod streaming_full {
                         }
                     }
                     let Some(new_k) = base_remap.remap_base_key(old_k) else {
+                        peer_stop.store(true, Ordering::Release);
                         return Ok(PermStreamResult::Fallback(
                             "base permutation holds an unmapped or non-monotonic id",
                         ));
                     };
                     if prev_base.is_some_and(|p| new_k <= p) {
+                        peer_stop.store(true, Ordering::Release);
                         return Ok(PermStreamResult::Fallback(
                             "remapped base permutation is not strictly increasing",
                         ));
                     }
                     prev_base = Some(new_k);
                     while ins_i < ins_keys.len() && ins_keys[ins_i] < new_k {
-                        emit(ins_keys[ins_i], &mut w, &mut col)?;
+                        try_emit!(ins_keys[ins_i]);
                         ins_i += 1;
                         emitted_since_poll += 1;
-                        if emitted_since_poll.is_multiple_of(INTERRUPT_EVERY) {
-                            interrupt()?;
+                        if emitted_since_poll.is_multiple_of(INTERRUPT_EVERY) && check_stop()? {
+                            return Ok(PermStreamResult::PeerStopped);
                         }
                     }
                     if ins_i < ins_keys.len() && ins_keys[ins_i] == new_k {
                         ins_i += 1;
                     }
-                    emit(new_k, &mut w, &mut col)?;
+                    try_emit!(new_k);
                 }
                 if let Some(d) = del_iter.peek().filter(|d| ***d <= block_last) {
+                    peer_stop.store(true, Ordering::Release);
                     return Err(Error::Corrupt(format!(
                         "{}: deleted key {d:?} is not in block {b}",
                         perm.name()
@@ -2605,20 +3141,42 @@ mod streaming_full {
             }
         }
         if del_iter.peek().is_some() {
+            peer_stop.store(true, Ordering::Release);
             return Err(Error::Corrupt(format!(
                 "{}: deleted keys past the last block",
                 perm.name()
             )));
         }
         while ins_i < ins_keys.len() {
-            if emitted_since_poll.is_multiple_of(INTERRUPT_EVERY) {
-                interrupt()?;
+            if emitted_since_poll.is_multiple_of(INTERRUPT_EVERY) && check_stop()? {
+                return Ok(PermStreamResult::PeerStopped);
             }
-            emit(ins_keys[ins_i], &mut w, &mut col)?;
+            try_emit!(ins_keys[ins_i]);
             ins_i += 1;
             emitted_since_poll += 1;
         }
-        let rows = w.finish(dir, perm)?;
+        if let Some(c) = col.as_mut() {
+            match c.flush() {
+                Ok(()) => {}
+                Err(AdmitFailure::HeuristicFallback) => {
+                    peer_stop.store(true, Ordering::Release);
+                    return Ok(PermStreamResult::Fallback(
+                        "memory budget exceeded finalizing permutation stats",
+                    ));
+                }
+                Err(AdmitFailure::Binding(e)) => {
+                    peer_stop.store(true, Ordering::Release);
+                    return Err(e);
+                }
+            }
+        }
+        let rows = match w.finish(dir, perm) {
+            Ok(rows) => rows,
+            Err(e) => {
+                peer_stop.store(true, Ordering::Release);
+                return Err(e);
+            }
+        };
         Ok(PermStreamResult::Done(perm, col.map(Box::new), rows))
     }
 
@@ -2637,9 +3195,6 @@ mod streaming_full {
             return Ok(Outcome::Fallback("snapshot carries a visibility mask"));
         }
         let g = &snap.generation;
-        if g.perm(Perm::Spo).blocks.is_empty() {
-            return Ok(Outcome::Fallback("base generation has no blocks to remap"));
-        }
         let Ok(base_vocab_len) = usize::try_from(g.vocab.len()) else {
             return Ok(Outcome::Fallback("base vocabulary length exceeds usize"));
         };
@@ -2647,26 +3202,32 @@ mod streaming_full {
             return Ok(Outcome::Fallback("base vocabulary exceeds 60-bit payload"));
         }
 
-        let mut mem_limit = (bopts.sort_mem_quads as u64).saturating_mul(32);
-        if let Some(max) = store.opts.max_memory_bytes {
-            mem_limit = mem_limit.min(max);
+        let heuristic_limit = (bopts.sort_mem_quads as u64).saturating_mul(32);
+        let mem = Mutex::new(StreamingMemory::new(
+            heuristic_limit,
+            store.opts.max_memory_bytes,
+            store.private_memory.as_ref(),
+        )?);
+        if g.perm(Perm::Spo).blocks.is_empty() && !mem.lock().has_binding() {
+            return Ok(Outcome::Fallback("base generation has no blocks to remap"));
         }
-        let Some(mut mem) = StreamingMemory::new(mem_limit, store.private_memory.as_ref()) else {
-            return Ok(Outcome::Fallback("private memory admission refused"));
-        };
 
         // ---- 1. Liveness scan (tombstones subtracted before translation) & tag proof ----
         let bitset_words = base_vocab_len.div_ceil(64);
         let bitset_bytes = (bitset_words as u64).saturating_mul(8);
-        if !mem.try_admit(bitset_bytes) {
-            return Ok(Outcome::Fallback(
-                "memory budget exceeded by base vocabulary liveness bitset",
-            ));
+        let mut bitset_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = bitset_guard.try_admit(bitset_bytes) {
+            return abort.into_outcome("memory budget exceeded by base vocabulary liveness bitset");
         }
         let mut live_base = vec![0u64; bitset_words];
         let mut surviving_base_quads = 0u64;
         {
             let spo = g.perm(Perm::Spo);
+            let max_spo_rows = spo.blocks.iter().map(|b| b.rows as u64).max().unwrap_or(0);
+            let mut spo_decode_guard = AdmitGuard::new(&mem);
+            if let Err(abort) = spo_decode_guard.try_admit(max_spo_rows.saturating_mul(32)) {
+                return abort.into_outcome("memory budget exceeded by SPO liveness decode buffer");
+            }
             let mut del = snap.delta.del[Perm::Spo.index()].iter().peekable();
             for b in 0..spo.blocks.len() {
                 if b.is_multiple_of(16) {
@@ -2722,11 +3283,13 @@ mod streaming_full {
             }
         }
 
-        // Collect live vocab & delta ids referenced by delta inserts.
+        // Collect live vocab & delta ids referenced by delta inserts, pre-admitting table
+        // growth BEFORE reallocating `live_delta_set`.
         let delta_ins_spo = &snap.delta.ins[Perm::Spo.index()];
         let delta_ins_count = delta_ins_spo.len() as u64;
         let mut live_delta_set: FxHashSet<u64> = FxHashSet::default();
-        let mut delta_set_admitted = 0u64;
+        let mut delta_set_guard = AdmitGuard::new(&mem);
+        let mut delta_set_cap_bytes = 0u64;
         for (i, k) in delta_ins_spo.iter().enumerate() {
             if i.is_multiple_of(4096) {
                 interrupt()?;
@@ -2744,21 +3307,26 @@ mod streaming_full {
                     if payload >= snap.dvocab_len {
                         return Err(Error::Corrupt(format!("dangling id {:?}", Id(raw))));
                     }
-                    let old_cap = live_delta_set.capacity();
-                    if live_delta_set.insert(payload) {
-                        let new_cap = live_delta_set.capacity();
-                        if new_cap > old_cap {
-                            let grow = sparkles_budget::sizes::table_bytes_for::<u64>(new_cap)
-                                .saturating_sub(sparkles_budget::sizes::table_bytes_for::<u64>(
-                                    old_cap,
-                                )) as u64;
-                            if !mem.try_admit(grow) {
-                                return Ok(Outcome::Fallback(
+                    if !live_delta_set.contains(&payload) {
+                        let old_cap = live_delta_set.capacity();
+                        if live_delta_set.len() == old_cap {
+                            let next_cap = sparkles_budget::sizes::table_grown(
+                                old_cap,
+                                live_delta_set.len(),
+                                1,
+                            );
+                            let next_bytes =
+                                sparkles_budget::sizes::table_bytes_for::<u64>(next_cap) as u64;
+                            if let Err(abort) = delta_set_guard.try_admit(next_bytes) {
+                                return abort.into_outcome(
                                     "memory budget exceeded collecting live delta terms",
-                                ));
+                                );
                             }
-                            delta_set_admitted = delta_set_admitted.saturating_add(grow);
+                            live_delta_set.reserve(1);
+                            delta_set_guard.release_some(delta_set_cap_bytes);
+                            delta_set_cap_bytes = next_bytes;
                         }
+                        live_delta_set.insert(payload);
                     }
                 } else if !is_unchanged_base_tag(tag_bits) {
                     return Ok(Outcome::Fallback(
@@ -2768,64 +3336,85 @@ mod streaming_full {
             }
         }
 
-        // Resolve live delta keys in chunks so we do not hold dvocab's read lock across
-        // long stretches and can poll cancellation.
-        let mut live_delta_ids: Vec<u64> = live_delta_set.into_iter().collect();
-        mem.release(delta_set_admitted);
-        let live_delta_count = live_delta_ids.len() as u64;
+        // Pre-admit `live_delta_ids` while `live_delta_set` is still resident, then drain and
+        // release the hash set.
+        let live_delta_count = live_delta_set.len() as u64;
         let ids_bytes = live_delta_count.saturating_mul(8);
-        if !mem.try_admit(ids_bytes) {
-            return Ok(Outcome::Fallback(
-                "memory budget exceeded by live delta id list",
-            ));
+        let mut live_delta_ids_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = live_delta_ids_guard.try_admit(ids_bytes) {
+            return abort.into_outcome("memory budget exceeded by live delta id list");
         }
-        live_delta_ids.sort_unstable();
+        let mut live_delta_ids: Vec<u64> = Vec::with_capacity(live_delta_set.len());
+        live_delta_ids.extend(live_delta_set);
+        drop(delta_set_guard);
+        sort_checked_interrupted(&mut live_delta_ids, interrupt)?;
 
+        // Resolve live delta keys in chunks bounded by both key count and payload bytes,
+        // pre-admitting each key's bytes BEFORE copying it out of `dvocab`.
         let entry_overhead = std::mem::size_of::<(Vec<u8>, u64)>() as u64;
-        let mut delta_entries_admitted = live_delta_count.saturating_mul(entry_overhead);
-        if !mem.try_admit(delta_entries_admitted) {
-            return Ok(Outcome::Fallback(
-                "memory budget exceeded by live delta entries",
-            ));
+        let mut delta_entries_guard = AdmitGuard::new(&mem);
+        if let Err(abort) =
+            delta_entries_guard.try_admit(live_delta_count.saturating_mul(entry_overhead))
+        {
+            return abort.into_outcome("memory budget exceeded by live delta entries");
         }
         let mut delta_entries: Vec<(Vec<u8>, u64)> = Vec::with_capacity(live_delta_ids.len());
-        for chunk in live_delta_ids.chunks(DELTA_KEY_CHUNK) {
+        let mut resolve_idx = 0usize;
+        while resolve_idx < live_delta_ids.len() {
             interrupt()?;
-            let mut key_bytes = 0u64;
-            let mut empty_key = false;
-            let resolved: Result<Vec<(Vec<u8>, u64)>> = g.dvocab.with(|d| {
-                let mut out = Vec::with_capacity(chunk.len());
-                for &did in chunk {
-                    let key = d.get(did).ok_or_else(|| {
-                        Error::Corrupt(format!("dangling id {:?}", Id::delta(did)))
-                    })?;
+            enum ResolveStop {
+                Done,
+                EmptyKey,
+                Admit(AdmitFailure),
+                Error(Error),
+            }
+            let stop = g.dvocab.with(|d| {
+                let mut chunk_count = 0usize;
+                let mut chunk_bytes = 0u64;
+                while resolve_idx < live_delta_ids.len() {
+                    let did = live_delta_ids[resolve_idx];
+                    let Some(key) = d.get(did) else {
+                        return ResolveStop::Error(Error::Corrupt(format!(
+                            "dangling id {:?}",
+                            Id::delta(did)
+                        )));
+                    };
                     if key.is_empty() {
-                        empty_key = true;
+                        return ResolveStop::EmptyKey;
+                    }
+                    let klen = key.len() as u64;
+                    if let Err(abort) = delta_entries_guard.try_admit(klen) {
+                        return ResolveStop::Admit(abort);
+                    }
+                    let mut copy = Vec::with_capacity(key.len());
+                    copy.extend_from_slice(key);
+                    delta_entries.push((copy, did));
+                    resolve_idx += 1;
+                    chunk_count += 1;
+                    chunk_bytes = chunk_bytes.saturating_add(klen);
+                    if chunk_count >= DELTA_KEY_CHUNK || chunk_bytes >= DELTA_KEY_CHUNK_BYTES {
                         break;
                     }
-                    key_bytes = key_bytes.saturating_add(key.len() as u64);
-                    out.push((key.to_vec(), did));
                 }
-                Ok(out)
+                ResolveStop::Done
             });
-            if empty_key {
-                return Ok(Outcome::Fallback("delta vocabulary contains an empty key"));
+            match stop {
+                ResolveStop::Done => {}
+                ResolveStop::EmptyKey => {
+                    return Ok(Outcome::Fallback("delta vocabulary contains an empty key"));
+                }
+                ResolveStop::Admit(abort) => {
+                    return abort.into_outcome("memory budget exceeded by live delta key bytes");
+                }
+                ResolveStop::Error(e) => return Err(e),
             }
-            let batch = resolved?;
-            if !mem.try_admit(key_bytes) {
-                return Ok(Outcome::Fallback(
-                    "memory budget exceeded by live delta key bytes",
-                ));
-            }
-            delta_entries_admitted = delta_entries_admitted.saturating_add(key_bytes);
-            delta_entries.extend(batch);
         }
         drop(live_delta_ids);
-        mem.release(ids_bytes);
-        delta_entries.sort_unstable();
+        drop(live_delta_ids_guard);
+        sort_checked_interrupted(&mut delta_entries, interrupt)?;
 
-        // Pre-check memory admission for remap tables and permutation delta merge buffers
-        // BEFORE creating any files in `dir`.
+        // Pre-check memory admission for remap tables, vocabulary writer, and at least one
+        // permutation worker BEFORE creating any files in `dir`.
         let live_base_count: u64 = live_base.iter().map(|w| u64::from(w.count_ones())).sum();
         let max_new_terms = live_base_count.saturating_add(live_delta_count);
         let use_u32 = max_new_terms < u64::from(DEAD_U32);
@@ -2840,30 +3429,83 @@ mod streaming_full {
         let delta_ins_quads_bytes = delta_ins_count.saturating_mul(32);
         let one_perm_delta_bytes = delta_ins_count.saturating_mul(32);
 
-        if !mem.try_admit(base_remap_bytes.saturating_add(delta_remap_bytes)) {
-            return Ok(Outcome::Fallback(
-                "memory budget exceeded by vocabulary remap table",
-            ));
-        }
-        let perm_phase_base = base_remap_bytes.saturating_add(delta_ins_quads_bytes);
-        if delta_ins_count > 0 && perm_phase_base.saturating_add(one_perm_delta_bytes) > mem.limit {
-            return Ok(Outcome::Fallback(
-                "memory budget exceeded by delta insert sort buffer",
-            ));
-        }
-        let max_threads = bopts.threads.max(1).min(Perm::ALL.len());
-        let perm_concurrency = if delta_ins_count == 0 {
-            max_threads
+        let est_rows = surviving_base_quads.saturating_add(delta_ins_count);
+        let max_base_block_rows = Perm::ALL
+            .iter()
+            .flat_map(|&p| g.perm(p).blocks.iter().map(|b| b.rows as u64))
+            .max()
+            .unwrap_or(0);
+        let writer_buf_bytes = est_rows
+            .min(crate::index::BLOCK_ROWS as u64)
+            .saturating_mul(32);
+        let writer_encode_bytes = est_rows
+            .min(crate::index::BLOCK_ROWS as u64)
+            .saturating_mul(4);
+        let perm_meta_bytes = est_rows
+            .div_ceil(crate::index::BLOCK_ROWS as u64)
+            .saturating_mul(PERM_BLOCK_META_BYTES);
+        let decode_block_bytes = max_base_block_rows.saturating_mul(32);
+        let one_perm_worker_bytes = PERM_WRITER_FIXED_BYTES
+            .saturating_add(writer_buf_bytes)
+            .saturating_add(writer_encode_bytes)
+            .saturating_add(perm_meta_bytes)
+            .saturating_add(decode_block_bytes)
+            .saturating_add(one_perm_delta_bytes);
+        let spo_pattern_fixed_bytes = if bopts.patterns {
+            PATTERN_WRITER_FIXED_BYTES
         } else {
-            let avail = mem.limit.saturating_sub(perm_phase_base);
-            ((avail / one_perm_delta_bytes) as usize).clamp(1, max_threads)
+            0
         };
+
+        let mut base_remap_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = base_remap_guard.try_admit(base_remap_bytes) {
+            return abort.into_outcome("memory budget exceeded by vocabulary remap table");
+        }
+        let mut delta_remap_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = delta_remap_guard.try_admit(delta_remap_bytes) {
+            return abort.into_outcome("memory budget exceeded by delta vocabulary remap table");
+        }
+
+        let codec = bopts.vocab_codec.unwrap_or_default();
+        let vocab_writer_fixed_bytes =
+            VOCAB_WRITER_FIXED_BYTES.saturating_add(if codec == VocabCodec::Fsst {
+                FSST_WRITER_ENTS_BYTES
+            } else {
+                0
+            });
+        let id_chunk_bytes = (VOCAB_CHUNK_IDS as u64).saturating_mul(8);
+        let mut vocab_writer_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = vocab_writer_guard.try_admit(vocab_writer_fixed_bytes) {
+            return abort.into_outcome("memory budget exceeded by vocabulary writer buffers");
+        }
+        let mut id_chunk_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = id_chunk_guard.try_admit(id_chunk_bytes) {
+            return abort.into_outcome("memory budget exceeded by vocabulary chunk buffer");
+        }
+
+        // Verify that the minimum permutation phase footprint (base remap + translated delta
+        // inserts + 1 permutation worker + SPO pattern BufWriter) fits before creating files.
+        let perm_phase_min = base_remap_bytes
+            .saturating_add(delta_ins_quads_bytes)
+            .saturating_add(one_perm_worker_bytes)
+            .saturating_add(spo_pattern_fixed_bytes);
+        {
+            let mut m = mem.lock();
+            if perm_phase_min > m.used {
+                let probe = perm_phase_min - m.used;
+                if let Err(abort) = m.try_admit(probe) {
+                    return abort
+                        .into_outcome("memory budget exceeded by permutation worker working set");
+                }
+                m.release(probe);
+            }
+        }
 
         // ---- 2. Merge live base vocab with sorted live delta keys ----
         std::fs::create_dir_all(dir)?;
         let tmp = dir.join("tmp");
         std::fs::create_dir_all(&tmp)?;
-        let tmp_guard = TmpDirGuard(tmp.clone());
+        let tmp_guard = TmpDirGuard::new(tmp.clone());
 
         if let Some(p) = &o.progress {
             p(&format!(
@@ -2872,17 +3514,21 @@ mod streaming_full {
         }
         interrupt()?;
 
-        let codec = bopts.vocab_codec.unwrap_or_default();
         let mut vw = match codec {
             VocabCodec::Front => VocabWriter::create(dir)?,
             VocabCodec::Fsst => {
-                let enc = train_fsst_encoder(
+                let enc = match train_fsst_encoder(
                     &g.vocab,
                     &live_base,
                     base_vocab_len,
                     &delta_entries,
+                    &mem,
                     interrupt,
-                )?;
+                ) {
+                    Ok(enc) => enc,
+                    Err(MergeAbort::Error(e)) => return Err(e),
+                    Err(MergeAbort::NonMonotonic(why)) => return Ok(Outcome::Fallback(why)),
+                };
                 VocabWriter::create_fsst(dir, enc)?
             }
         };
@@ -2892,21 +3538,66 @@ mod streaming_full {
             FxHashMap::with_capacity_and_hasher(live_delta_count as usize, Default::default());
         let mut di = 0usize;
         let mut prev_key: Vec<u8> = Vec::new();
+        let mut prev_key_admitted = 0u64;
+        let mut vocab_scratch_guard = AdmitGuard::new(&mem);
         let mut has_emitted = false;
         let mut prev_base_new_id: Option<u64> = None;
+        let mut vocab_work_keys = 0u64;
+        let mut vocab_work_bytes = 0u64;
+        let mut lower_delta_fp_fired = false;
 
-        let emit_delta = |delta_entries: &[(Vec<u8>, u64)],
-                          di: &mut usize,
-                          vw: &mut VocabWriter,
-                          delta_remap: &mut FxHashMap<u64, u64>,
-                          prev_key: &mut Vec<u8>,
-                          has_emitted: &mut bool|
-         -> std::result::Result<(), MergeAbort> {
-            let key = &delta_entries[*di].0;
-            if *has_emitted && key.as_slice() <= prev_key.as_slice() {
-                return Err(MergeAbort::NonMonotonic(
-                    "delta vocabulary keys are not strictly increasing",
-                ));
+        let is_fsst = codec == VocabCodec::Fsst;
+        let mut fsst_pushed = 0u64;
+        let mut fsst_ents_in_batch = 0usize;
+        let mut fsst_cur_batch_bytes = 0usize;
+        let mut fsst_batch_admitted = 0u64;
+
+        let push_vocab_key = |key: &[u8],
+                              vw: &mut VocabWriter,
+                              prev_key: &mut Vec<u8>,
+                              prev_key_admitted: &mut u64,
+                              vocab_scratch_guard: &mut AdmitGuard<'_>,
+                              vocab_writer_guard: &mut AdmitGuard<'_>,
+                              fsst_pushed: &mut u64,
+                              fsst_ents_in_batch: &mut usize,
+                              fsst_cur_batch_bytes: &mut usize,
+                              fsst_batch_admitted: &mut u64|
+         -> std::result::Result<u64, MergeAbort> {
+            // Pre-admit key buffer growth covering `prev_key`, `VocabWriter::prev`, and `buf`.
+            let want_prev = (key.len() as u64).saturating_mul(3);
+            if want_prev > *prev_key_admitted {
+                vocab_scratch_guard
+                    .try_admit(want_prev - *prev_key_admitted)
+                    .map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded by vocabulary key scratch")
+                    })?;
+                *prev_key_admitted = want_prev;
+            }
+            if is_fsst {
+                let shared = if (*fsst_pushed as usize).is_multiple_of(FC_BLOCK) {
+                    0
+                } else {
+                    prev_key.iter().zip(key).take_while(|(a, b)| a == b).count()
+                };
+                let suffix_len = key.len().saturating_sub(shared);
+                let next_bytes = fsst_cur_batch_bytes.saturating_add(suffix_len);
+                if next_bytes as u64 > *fsst_batch_admitted {
+                    let grow = (next_bytes as u64) - *fsst_batch_admitted;
+                    vocab_writer_guard.try_admit(grow).map_err(|f| {
+                        f.into_merge_abort("memory budget exceeded by FSST vocabulary batch")
+                    })?;
+                    *fsst_batch_admitted = next_bytes as u64;
+                }
+                *fsst_cur_batch_bytes = next_bytes;
+                *fsst_ents_in_batch += 1;
+                *fsst_pushed += 1;
+                if *fsst_ents_in_batch == FC_BLOCK * 4096
+                    || (*fsst_cur_batch_bytes >= FSST_WRITER_BATCH_CAP
+                        && (*fsst_ents_in_batch).is_multiple_of(FC_BLOCK))
+                {
+                    *fsst_ents_in_batch = 0;
+                    *fsst_cur_batch_bytes = 0;
+                }
             }
             let new_id = vw.push(key).map_err(MergeAbort::Error)?;
             if new_id > crate::id::PAYLOAD_MASK {
@@ -2916,6 +3607,43 @@ mod streaming_full {
             }
             prev_key.clear();
             prev_key.extend_from_slice(key);
+            Ok(new_id)
+        };
+
+        let emit_delta = |delta_entries: &[(Vec<u8>, u64)],
+                          di: &mut usize,
+                          vw: &mut VocabWriter,
+                          delta_remap: &mut FxHashMap<u64, u64>,
+                          prev_key: &mut Vec<u8>,
+                          prev_key_admitted: &mut u64,
+                          vocab_scratch_guard: &mut AdmitGuard<'_>,
+                          vocab_writer_guard: &mut AdmitGuard<'_>,
+                          fsst_pushed: &mut u64,
+                          fsst_ents_in_batch: &mut usize,
+                          fsst_cur_batch_bytes: &mut usize,
+                          fsst_batch_admitted: &mut u64,
+                          has_emitted: &mut bool,
+                          vocab_work_keys: &mut u64,
+                          vocab_work_bytes: &mut u64|
+         -> std::result::Result<(), MergeAbort> {
+            let key = &delta_entries[*di].0;
+            if *has_emitted && key.as_slice() <= prev_key.as_slice() {
+                return Err(MergeAbort::NonMonotonic(
+                    "delta vocabulary keys are not strictly increasing",
+                ));
+            }
+            let new_id = push_vocab_key(
+                key,
+                vw,
+                prev_key,
+                prev_key_admitted,
+                vocab_scratch_guard,
+                vocab_writer_guard,
+                fsst_pushed,
+                fsst_ents_in_batch,
+                fsst_cur_batch_bytes,
+                fsst_batch_admitted,
+            )?;
             *has_emitted = true;
             while *di < delta_entries.len()
                 && delta_entries[*di].0.as_slice() == prev_key.as_slice()
@@ -2923,15 +3651,30 @@ mod streaming_full {
                 delta_remap.insert(delta_entries[*di].1, new_id);
                 *di += 1;
             }
-            Ok(())
+            poll_vocab_work(vocab_work_keys, vocab_work_bytes, prev_key.len(), interrupt)
         };
 
         let mut id_chunk: Vec<u64> = Vec::with_capacity(VOCAB_CHUNK_IDS);
         let mut process_chunk = |chunk: &[u64]| -> Result<Option<&'static str>> {
             interrupt()?;
-            match g.vocab.get_sorted_checked(
+            let mut decoder_guard = AdmitGuard::new(&mem);
+            let mut decoder_admitted = 0u64;
+            let res = g.vocab.get_sorted_checked(
                 chunk,
-                |_| Ok(()),
+                |new_cap| -> std::result::Result<(), MergeAbort> {
+                    let target = new_cap as u64;
+                    if target > decoder_admitted {
+                        decoder_guard
+                            .try_admit(target - decoder_admitted)
+                            .map_err(|f| {
+                                f.into_merge_abort(
+                                    "memory budget exceeded decoding base vocabulary",
+                                )
+                            })?;
+                        decoder_admitted = target;
+                    }
+                    Ok(())
+                },
                 |old_id, base_key| -> std::result::Result<(), MergeAbort> {
                     if base_key.is_empty() {
                         return Err(MergeAbort::NonMonotonic("empty base vocabulary key"));
@@ -2943,20 +3686,39 @@ mod streaming_full {
                             &mut vw,
                             &mut delta_remap,
                             &mut prev_key,
+                            &mut prev_key_admitted,
+                            &mut vocab_scratch_guard,
+                            &mut vocab_writer_guard,
+                            &mut fsst_pushed,
+                            &mut fsst_ents_in_batch,
+                            &mut fsst_cur_batch_bytes,
+                            &mut fsst_batch_admitted,
                             &mut has_emitted,
+                            &mut vocab_work_keys,
+                            &mut vocab_work_bytes,
                         )?;
+                        if !lower_delta_fp_fired {
+                            lower_delta_fp_fired = true;
+                            store.failpoint("streaming-full-after-lower-delta-vocab");
+                        }
                     }
                     if has_emitted && base_key <= prev_key.as_slice() {
                         return Err(MergeAbort::NonMonotonic(
                             "base vocabulary keys are not strictly increasing",
                         ));
                     }
-                    let new_id = vw.push(base_key).map_err(MergeAbort::Error)?;
-                    if new_id > crate::id::PAYLOAD_MASK {
-                        return Err(MergeAbort::NonMonotonic(
-                            "vocabulary exceeded 60-bit payload",
-                        ));
-                    }
+                    let new_id = push_vocab_key(
+                        base_key,
+                        &mut vw,
+                        &mut prev_key,
+                        &mut prev_key_admitted,
+                        &mut vocab_scratch_guard,
+                        &mut vocab_writer_guard,
+                        &mut fsst_pushed,
+                        &mut fsst_ents_in_batch,
+                        &mut fsst_cur_batch_bytes,
+                        &mut fsst_batch_admitted,
+                    )?;
                     if prev_base_new_id.is_some_and(|prev| new_id <= prev) {
                         return Err(MergeAbort::NonMonotonic(
                             "base vocabulary remapping is not strictly monotonic",
@@ -2964,16 +3726,21 @@ mod streaming_full {
                     }
                     prev_base_new_id = Some(new_id);
                     base_remap.set(old_id as usize, new_id);
-                    prev_key.clear();
-                    prev_key.extend_from_slice(base_key);
                     has_emitted = true;
                     while di < delta_entries.len() && delta_entries[di].0.as_slice() == base_key {
                         delta_remap.insert(delta_entries[di].1, new_id);
                         di += 1;
                     }
-                    Ok(())
+                    poll_vocab_work(
+                        &mut vocab_work_keys,
+                        &mut vocab_work_bytes,
+                        base_key.len(),
+                        interrupt,
+                    )
                 },
-            ) {
+            );
+            drop(decoder_guard);
+            match res {
                 Ok(()) => Ok(None),
                 Err(MergeAbort::Error(e)) => Err(e),
                 Err(MergeAbort::NonMonotonic(why)) => Ok(Some(why)),
@@ -3003,29 +3770,35 @@ mod streaming_full {
             return Ok(Outcome::Fallback(why));
         }
         drop(id_chunk);
+        drop(id_chunk_guard);
 
-        let mut tail_steps = 0u64;
         while di < delta_entries.len() {
-            if tail_steps.is_multiple_of(4096) {
-                interrupt()?;
-            }
             match emit_delta(
                 &delta_entries,
                 &mut di,
                 &mut vw,
                 &mut delta_remap,
                 &mut prev_key,
+                &mut prev_key_admitted,
+                &mut vocab_scratch_guard,
+                &mut vocab_writer_guard,
+                &mut fsst_pushed,
+                &mut fsst_ents_in_batch,
+                &mut fsst_cur_batch_bytes,
+                &mut fsst_batch_admitted,
                 &mut has_emitted,
+                &mut vocab_work_keys,
+                &mut vocab_work_bytes,
             ) {
                 Ok(()) => {}
                 Err(MergeAbort::Error(e)) => return Err(e),
                 Err(MergeAbort::NonMonotonic(why)) => return Ok(Outcome::Fallback(why)),
             }
-            tail_steps += 1;
         }
         drop(prev_key);
+        drop(vocab_scratch_guard);
         drop(delta_entries);
-        mem.release(delta_entries_admitted);
+        drop(delta_entries_guard);
 
         if !base_remap.is_strictly_monotonic_for(&live_base, base_vocab_len) {
             return Ok(Outcome::Fallback(
@@ -3033,16 +3806,19 @@ mod streaming_full {
             ));
         }
         drop(live_base);
-        mem.release(bitset_bytes);
+        drop(bitset_guard);
 
         let terms = vw.finish()?;
+        drop(vocab_writer_guard);
         interrupt()?;
+        if take_failpoint(store, "streaming-full-force-late-fallback") {
+            return Ok(Outcome::Fallback("injected late fallback"));
+        }
 
         // ---- 3. Translate delta insert quads once into new ids ----
-        if !mem.try_admit(delta_ins_quads_bytes) {
-            return Ok(Outcome::Fallback(
-                "memory budget exceeded by translated delta inserts",
-            ));
+        let mut delta_ins_quads_guard = AdmitGuard::new(&mem);
+        if let Err(abort) = delta_ins_quads_guard.try_admit(delta_ins_quads_bytes) {
+            return abort.into_outcome("memory budget exceeded by translated delta inserts");
         }
         let mut delta_ins_quads: Vec<[u64; 4]> = Vec::with_capacity(delta_ins_count as usize);
         for (i, k) in delta_ins_spo.iter().enumerate() {
@@ -3064,7 +3840,7 @@ mod streaming_full {
             delta_ins_quads.push([s, p, obj, gr]);
         }
         drop(delta_remap);
-        mem.release(delta_remap_bytes);
+        drop(delta_remap_guard);
 
         let fsst = codec == VocabCodec::Fsst;
         let new_vocab = Vocab::open_codec(dir, fsst)?;
@@ -3083,20 +3859,57 @@ mod streaming_full {
         }
         interrupt()?;
 
-        let mut built: Vec<(Perm, Option<Box<StreamingStatsCollector>>, u64)> =
-            Vec::with_capacity(Perm::ALL.len());
-        for chunk in Perm::ALL.chunks(perm_concurrency) {
-            interrupt()?;
-            let chunk_bytes = (chunk.len() as u64).saturating_mul(one_perm_delta_bytes);
-            if !mem.try_admit(chunk_bytes) {
-                return Ok(Outcome::Fallback(
-                    "memory budget exceeded during permutation merge",
-                ));
+        let mut pattern_guard = AdmitGuard::new(&mem);
+        let mut pattern_budget = 0usize;
+        if bopts.patterns {
+            if let Err(abort) = pattern_guard.try_admit(spo_pattern_fixed_bytes) {
+                return abort.into_outcome("memory budget exceeded by pattern collector writer");
             }
-            let results: Vec<Result<PermStreamResult>> = chunk
+            let max_possible_pattern_bytes = est_rows.saturating_mul(80).max(4096);
+            let avail_for_patterns = mem.lock().available().saturating_sub(one_perm_worker_bytes);
+            let mut want_pattern_bytes = (bopts.pattern_bytes as u64)
+                .min(max_possible_pattern_bytes)
+                .min(avail_for_patterns);
+            while want_pattern_bytes > 0 {
+                if pattern_guard.try_admit(want_pattern_bytes).is_ok() {
+                    pattern_budget = want_pattern_bytes as usize;
+                    break;
+                }
+                want_pattern_bytes /= 2;
+            }
+        }
+
+        let max_threads = bopts.threads.max(1).min(Perm::ALL.len());
+        let mut built: Vec<(Perm, Option<Box<StreamingStatsCollector<'_>>>, u64)> =
+            Vec::with_capacity(Perm::ALL.len());
+        let mut perm_idx = 0usize;
+        while perm_idx < Perm::ALL.len() {
+            interrupt()?;
+            let remaining = Perm::ALL.len() - perm_idx;
+            let avail = mem.lock().available();
+            let mut batch_len = ((avail / one_perm_worker_bytes.max(1)) as usize)
+                .clamp(1, max_threads.min(remaining));
+            let mut chunk_guard = AdmitGuard::new(&mem);
+            loop {
+                let chunk_bytes = (batch_len as u64).saturating_mul(one_perm_worker_bytes);
+                match chunk_guard.try_admit(chunk_bytes) {
+                    Ok(()) => break,
+                    Err(_) if batch_len > 1 => {
+                        batch_len = (batch_len / 2).max(1);
+                    }
+                    Err(abort) => {
+                        return abort
+                            .into_outcome("memory budget exceeded during permutation merge");
+                    }
+                }
+            }
+            let chunk = &Perm::ALL[perm_idx..perm_idx + batch_len];
+            let peer_stop = AtomicBool::new(false);
+            let results: Vec<Result<PermStreamResult<'_>>> = chunk
                 .par_iter()
                 .map(|&perm| {
                     stream_remap_perm(
+                        store,
                         dir,
                         &tmp,
                         g,
@@ -3106,28 +3919,40 @@ mod streaming_full {
                         &delta_ins_quads,
                         rdf_type,
                         bopts,
+                        pattern_budget,
+                        &mem,
+                        &peer_stop,
                         interrupt,
                     )
                 })
                 .collect();
-            mem.release(chunk_bytes);
+            drop(chunk_guard);
+            let mut first_err: Option<Error> = None;
             let mut fallback: Option<&'static str> = None;
             for res in results {
-                match res? {
-                    PermStreamResult::Done(perm, col, rows) => built.push((perm, col, rows)),
-                    PermStreamResult::Fallback(why) => {
+                match res {
+                    Ok(PermStreamResult::Done(perm, col, rows)) => built.push((perm, col, rows)),
+                    Ok(PermStreamResult::Fallback(why)) => {
                         fallback.get_or_insert(why);
                     }
+                    Ok(PermStreamResult::PeerStopped) => {}
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
                 }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
             if let Some(why) = fallback {
                 return Ok(Outcome::Fallback(why));
             }
+            perm_idx += batch_len;
         }
         drop(delta_ins_quads);
-        mem.release(delta_ins_quads_bytes);
+        drop(delta_ins_quads_guard);
         drop(base_remap);
-        mem.release(base_remap_bytes);
+        drop(base_remap_guard);
 
         // ---- 5. Finalize statistics, correlations, patterns, reifiers, metadata ----
         built.sort_by_key(|(p, _, _)| p.index());
@@ -3174,9 +3999,14 @@ mod streaming_full {
                 if let Some(pr) = &o.progress {
                     pr("streaming full compaction: writing predicate patterns");
                 }
-                p.finish(dir)?
+                let info = p.finish(dir)?;
+                drop(pattern_guard);
+                info
             }
-            None => crate::patterns::PatternInfo::skipped(crate::patterns::DISABLED_FOR_BUILD),
+            None => {
+                drop(pattern_guard);
+                crate::patterns::PatternInfo::skipped(crate::patterns::DISABLED_FOR_BUILD)
+            }
         };
 
         let reifiers = if rdf_reifies.is_some() {
@@ -3214,9 +4044,12 @@ mod streaming_full {
             &dir.join("meta.json"),
             &serde_json::to_vec_pretty(&meta).unwrap(),
         )?;
-        drop(tmp_guard);
+        tmp_guard.remove_checked()?;
         sync_dir(dir)?;
         interrupt()?;
+        if let Some(p) = &o.progress {
+            p(STREAMING_FULL_COMPLETE);
+        }
         Ok(Outcome::Built(meta))
     }
 }
@@ -3444,6 +4277,248 @@ mod tests {
         assert!(dir.path().join(BUILDING_FILE).is_file());
         assert!(!dir.path().join("vocab.dat").exists());
         assert!(!dir.path().join("tmp").exists());
+
+        // Missing directory is treated as already clean, while non-NotFound errors surface.
+        streaming_full::cleanup_dir_except_marker(&dir.path().join("missing-dir")).unwrap();
+        let not_a_dir = dir.path().join("regular-file");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let err = streaming_full::cleanup_dir_except_marker(&not_a_dir).unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "expected Io error, got {err}");
+    }
+
+    #[test]
+    fn streaming_full_pre_admits_delta_keys_and_enforces_binding_private_memory_budget() {
+        let limit = Arc::new(std::sync::atomic::AtomicU64::new(64 << 20));
+        let live = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let refused = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let parent = sparkles_budget::MemoryDomain::new().parent(
+            {
+                let limit = limit.clone();
+                let live = live.clone();
+                let peak = peak.clone();
+                let refused = refused.clone();
+                move |bytes| {
+                    let lim = limit.load(Ordering::SeqCst);
+                    loop {
+                        let cur = live.load(Ordering::SeqCst);
+                        let next = cur.saturating_add(bytes);
+                        if next > lim {
+                            refused.fetch_add(1, Ordering::SeqCst);
+                            return Err(sparkles_budget::ParentRefused::Limit {
+                                limit: lim,
+                                requested: next,
+                                scope: sparkles_budget::Scope::Local,
+                            });
+                        }
+                        if live
+                            .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            peak.fetch_max(next, Ordering::SeqCst);
+                            return Ok(());
+                        }
+                    }
+                }
+            },
+            {
+                let live = live.clone();
+                move |bytes| {
+                    live.fetch_sub(bytes, Ordering::SeqCst);
+                }
+            },
+        );
+
+        let store = Store::private_memory(StoreOptions::default(), Some(parent)).unwrap();
+        let mut nt = String::new();
+        for i in 0..20 {
+            nt.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+        }
+        store
+            .load(&[crate::io::Source::from_bytes(
+                nt.into_bytes(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        // Compact once under generous limit so quads move into a non-empty base generation.
+        store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Insert an oversized 512 KiB live delta literal under the generous limit.
+        let big = "x".repeat(512 << 10);
+        crate::sparql::update::update(
+            &store,
+            &format!("INSERT DATA {{ <urn:big> <urn:p> \"{big}\" }}"),
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+
+        let live_before = live.load(Ordering::SeqCst);
+        let tight_limit = live_before.saturating_add(128 << 10);
+        limit.store(tight_limit, Ordering::SeqCst);
+        peak.store(live_before, Ordering::SeqCst);
+        refused.store(0, Ordering::SeqCst);
+
+        let err = store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "binding private_memory refusal must return BudgetExceeded, got {err}"
+        );
+        assert!(
+            refused.load(Ordering::SeqCst) > 0,
+            "expected parent budget refusal"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) <= tight_limit,
+            "peak {} exceeded tight limit {tight_limit}",
+            peak.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            live_before,
+            "streaming compaction must release all leased bytes on failure"
+        );
+    }
+
+    #[test]
+    fn streaming_full_accounts_for_delete_only_worker_scratch_and_empty_base_binding_budget() {
+        // 1. Delete-only compaction under a tight binding max_memory_bytes must refuse
+        // instead of bypassing into Builder, because PermWriter scratch exceeds 512 KiB.
+        let dir = tempfile::tempdir().unwrap();
+        let tight_root = dir.path().join("tight-del");
+        let store = Store::open(
+            &tight_root,
+            StoreOptions {
+                bulk_threshold: 0,
+                max_memory_bytes: Some(512 << 10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut nt = String::new();
+        for i in 0..50 {
+            nt.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+        }
+        store
+            .load(&[crate::io::Source::from_bytes(
+                nt.as_bytes().to_vec(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { <urn:s0> <urn:p> \"v0\" . <urn:s1> <urn:p> \"v1\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+        let err = store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                threads: Some(4),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "delete-only compaction must honor binding max_memory_bytes, got {err}"
+        );
+
+        // 2. Delete-only compaction under a 4 MiB binding budget with 7 threads requested
+        // clamps concurrency cleanly and completes via streaming without exceeding budget.
+        let bounded_root = dir.path().join("bounded-del");
+        let bounded = Store::open(
+            &bounded_root,
+            StoreOptions {
+                bulk_threshold: 0,
+                max_memory_bytes: Some(4 << 20),
+                build: crate::builder::BuildOptions {
+                    patterns: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        bounded
+            .load(&[crate::io::Source::from_bytes(
+                nt.into_bytes(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        crate::sparql::update::update(
+            &bounded,
+            "DELETE DATA { <urn:s0> <urn:p> \"v0\" . <urn:s1> <urn:p> \"v1\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+        let msgs: Arc<Mutex<Vec<String>>> = Default::default();
+        let rep = bounded
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                threads: Some(7),
+                progress: Some(Arc::new({
+                    let msgs = msgs.clone();
+                    move |m: &str| msgs.lock().push(m.to_string())
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rep.mode, "full");
+        assert_eq!(rep.quads, 48);
+        assert_eq!(
+            msgs.lock().last().map(String::as_str),
+            Some(streaming_full::STREAMING_FULL_COMPLETE),
+            "expected streaming completion, saw {:?}",
+            *msgs.lock()
+        );
+        let check = crate::check::check(&bounded_root, &Default::default()).unwrap();
+        assert_eq!(
+            check.status,
+            crate::check::Status::Ok,
+            "{}",
+            check.to_text()
+        );
+
+        // 3. Empty-base store with a binding budget must not bypass checked admission into Builder.
+        let empty_base_root = dir.path().join("empty-base-tight");
+        let empty_base = Store::open(
+            &empty_base_root,
+            StoreOptions {
+                bulk_threshold: 1_000_000,
+                max_memory_bytes: Some(256 << 10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::sparql::update::update(
+            &empty_base,
+            "INSERT DATA { <urn:a> <urn:p> \"hello\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+        let err = empty_base
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "empty-base binding budget must return BudgetExceeded, got {err}"
+        );
     }
 
     #[test]
