@@ -858,10 +858,20 @@ fn enablement_waits_for_detached_writers() {
             !early,
             "persistent {persistent}: enablement returned before the writer it raced (deleted: {deleted:?}, committed: {committed:?})"
         );
-        // a later write of the retained handle is refused
-        let mut t = dev.write();
-        put(&mut t, Some(M), "after");
-        assert!(t.commit().is_err());
+        // a later write of the retained handle is refused (at intern or commit)
+        let after = (|| -> Result<bool> {
+            let mut t = dev.write();
+            let s = t.intern(&Term::NamedNode(NamedNode::new("urn:s").unwrap()))?;
+            let p = t.intern(&Term::NamedNode(NamedNode::new("urn:p").unwrap()))?;
+            let o = t.intern(&Term::Literal(Literal::new_simple_literal("after")))?;
+            let g = t.intern(&Term::NamedNode(NamedNode::new(M).unwrap()))?;
+            t.insert([s, p, o, g])?;
+            t.commit().map(|r| r.committed)
+        })();
+        assert!(
+            after.is_err(),
+            "persistent {persistent}: later write of retained handle must be refused: {after:?}"
+        );
     }
 }
 

@@ -492,7 +492,10 @@ impl<E: GuardEngine> CommitGuard for GenericCommitGuard<E> {
                 if let (Some((root, hash)), Some(_)) = (&self.persist, &p.exact)
                     && let Err(e) = StatusFile::of(&p.baseline, hash).write(root)
                 {
-                    tracing::warn!("cannot write {STATUS_FILE}: {e}");
+                    tracing::warn!(
+                        target: "sparkles::guard::generic",
+                        "cannot write {STATUS_FILE}: {e}"
+                    );
                 }
             }
             // A commit the guard did not judge: the state is unknown.

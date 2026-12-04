@@ -4625,26 +4625,26 @@ impl Store {
         let already_locked_id = writer.as_ref().map(|_| e.id);
         if retire {
             // Its store stays for the branches created from it, read-only. Wait for any
-            // concurrent open to install into `set.stores`, then serialize with any
-            // in-flight writer and drain active group commits without holding table,
-            // hold, or publish locks.
+            // concurrent open to install into `set.stores`, mark retired/protected, close
+            // and drain group commits without blocking on an active writer lock (whose
+            // callback may wait for forced deletion), then fence derived sidecar
+            // publication.
             let retired_store = {
                 let _opening = set.opening.lock();
                 set.stores.lock().get(&e.id).cloned()
             };
             if let Some(s) = retired_store {
-                if already_locked_id != Some(e.id) {
-                    let mut w = s.writer.lock();
-                    let _ = s.drain_group(&mut w, None);
-                    w.tap = None;
-                    let _fence = s.branching.sidecar_fence.write();
-                    s.branching.retired.store(true, Ordering::Release);
-                    s.branching.protected.store(true, Ordering::Release);
-                } else {
-                    let _fence = s.branching.sidecar_fence.write();
-                    s.branching.retired.store(true, Ordering::Release);
-                    s.branching.protected.store(true, Ordering::Release);
+                s.branching.retired.store(true, Ordering::Release);
+                s.branching.protected.store(true, Ordering::Release);
+                if let Some(group) = &s.group {
+                    let _ = group.close_and_drain(&s);
                 }
+                if let Some(w) = writer.as_mut().filter(|_| already_locked_id == Some(e.id)) {
+                    w.tap = None;
+                } else if let Some(mut w) = s.writer.try_lock() {
+                    w.tap = None;
+                }
+                let _fence = s.branching.sidecar_fence.write();
             }
         }
         drop(writer);
@@ -4666,19 +4666,21 @@ impl Store {
         }
         for store in &removed_stores {
             // Mark deleted immediately so any waiting writer or active compaction sees
-            // it right away, then lock the writer, drain active group commits, poison
-            // the writer, and fence derived sidecar publication before removing storage.
+            // it right away, close and drain active group commits without blocking on an
+            // active writer lock (whose callback may wait for forced deletion; active
+            // writers poison on release when `deleted` is set), fence derived sidecar
+            // publication, and poison the writer when idle before removing storage.
             store.branching.deleted.store(true, Ordering::Release);
-            {
-                let mut w = store.writer.lock();
-                let _ = store.drain_group(&mut w, None);
+            if let Some(group) = &store.group {
+                let _ = group.close_and_drain(store);
+            }
+            let _fence = store.branching.sidecar_fence.write();
+            if let Some(mem) = &store.mem_history {
+                mem.lock().branch_bases.clear();
+            }
+            if let Some(mut w) = store.writer.try_lock() {
                 w.poisoned = true;
                 w.tap = None;
-                let _fence = store.branching.sidecar_fence.write();
-                store.branching.deleted.store(true, Ordering::Release);
-                if let Some(mem) = &store.mem_history {
-                    mem.lock().branch_bases.clear();
-                }
             }
             // Wait for any in-flight compaction on this branch to observe deletion/poison
             // and finish cleaning up its build directory before removing the branch dir.

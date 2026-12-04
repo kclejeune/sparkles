@@ -669,26 +669,6 @@ mod tests {
 
     #[test]
     fn detached_strong_zero_store_remains_busy_until_its_real_drop_finishes() {
-        use crate::guard::{Candidate, CommitGuard, ValidationSummary};
-        struct Pause {
-            hit: mpsc::Sender<()>,
-            go: Mutex<mpsc::Receiver<()>>,
-        }
-        impl CommitGuard for Pause {
-            fn check(&self, _: &Candidate<'_>) -> Result<ValidationSummary> {
-                unreachable!()
-            }
-            fn describe(&self) -> String {
-                "pause real detached close".into()
-            }
-            fn close(&self, _: &crate::commit::CommitInfo, _: &super::super::Snapshot) {
-                self.hit.send(()).unwrap();
-                self.go
-                    .lock()
-                    .recv_timeout(Duration::from_secs(10))
-                    .unwrap();
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
         let mut main = Store::open(dir.path(), Default::default()).unwrap();
         main.create_branch("detached", &Default::default()).unwrap();
@@ -697,10 +677,14 @@ mod tests {
         let weak = Arc::downgrade(&child);
         let (hit, ready) = mpsc::channel();
         let (release, go) = mpsc::channel();
-        child.set_guard(Some(Arc::new(Pause {
-            hit,
-            go: Mutex::new(go),
-        })));
+        let go = Mutex::new(go);
+        child.set_failpoint(
+            "store-drop",
+            Some(Arc::new(move |_| {
+                hit.send(()).unwrap();
+                go.lock().recv_timeout(Duration::from_secs(10)).unwrap();
+            })),
+        );
         let worker = std::thread::spawn(move || drop(child));
         let entered = ready.recv_timeout(Duration::from_secs(5));
         let zero = weak.upgrade().is_none();

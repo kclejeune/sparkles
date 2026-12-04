@@ -134,6 +134,9 @@ struct State {
     /// the prefix that is synchronized and being published
     publishing: Option<Stage>,
     failed: bool,
+    /// the branch was deleted or retired: admit no further commits while letting any
+    /// already-synchronized prefix finish publishing
+    branch_closed: bool,
     /// commits and bytes queued or in a stage
     commits: usize,
     bytes: u64,
@@ -146,7 +149,7 @@ impl State {
     }
 
     fn idle(&self) -> bool {
-        !self.busy() && self.queue.is_empty() && !self.failed
+        !self.busy() && self.queue.is_empty() && !self.failed && !self.branch_closed
     }
 }
 
@@ -230,8 +233,14 @@ impl Coordinator {
         s.commits >= MAX_COMMITS || s.bytes.saturating_add(bytes) > MAX_BYTES
     }
 
-    pub fn enqueue(&self, p: Pending) -> Result<()> {
+    pub fn enqueue(&self, store: &Store, p: Pending) -> Result<()> {
         let mut s = self.state.lock();
+        if s.branch_closed {
+            return Err(store
+                .check_branch_writable()
+                .err()
+                .unwrap_or(Error::Poisoned));
+        }
         if s.failed {
             return Err(Error::Poisoned);
         }
@@ -246,8 +255,14 @@ impl Coordinator {
     /// holds the writer lock after draining or confirming `idle()`, so no fence runs and
     /// nothing is queued; sealing here guarantees this caller leads its own group of one
     /// without ever parking.
-    pub fn enqueue_and_seal_idle(&self, p: Pending) -> Result<Vec<Pending>> {
+    pub fn enqueue_and_seal_idle(&self, store: &Store, p: Pending) -> Result<Vec<Pending>> {
         let mut s = self.state.lock();
+        if s.branch_closed {
+            return Err(store
+                .check_branch_writable()
+                .err()
+                .unwrap_or(Error::Poisoned));
+        }
         if s.failed {
             return Err(Error::Poisoned);
         }
@@ -264,6 +279,17 @@ impl Coordinator {
             revoked: false,
         });
         Ok(vec![p])
+    }
+
+    /// Stop admitting new commits for a deleted or retired branch and drain any active
+    /// or queued fences without acquiring the writer lock. Already-synchronized prefixes
+    /// finish publishing while unsynchronized queued commits refuse under `publish_fence`.
+    pub fn close_and_drain(&self, store: &Store) -> Result<()> {
+        {
+            let mut s = self.state.lock();
+            s.branch_closed = true;
+        }
+        self.drain(store, None)
     }
 
     /// A later transaction failed after its commit number was taken. No fence runs again,
@@ -1255,7 +1281,7 @@ impl WriteTxn<'_> {
                     }
                 }
             }
-            let batch = group.enqueue_and_seal_idle(pending)?;
+            let batch = group.enqueue_and_seal_idle(store, pending)?;
             let solo_head = SoloHead {
                 store,
                 w,
@@ -1274,7 +1300,7 @@ impl WriteTxn<'_> {
             // one before releasing the writer lock so this caller leads immediately
             // without ever parking, while arriving writers can still enqueue for the next
             // fence during I/O.
-            let batch = match group.enqueue_and_seal_idle(pending) {
+            let batch = match group.enqueue_and_seal_idle(store, pending) {
                 Ok(batch) => batch,
                 Err(e) => {
                     w.poisoned = true;
@@ -1287,7 +1313,7 @@ impl WriteTxn<'_> {
             store.commit_stats.waited(queued.elapsed());
         } else {
             w.head = c;
-            if let Err(e) = group.enqueue(pending) {
+            if let Err(e) = group.enqueue(store, pending) {
                 w.poisoned = true;
                 return Err(e);
             }

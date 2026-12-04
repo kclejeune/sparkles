@@ -354,12 +354,16 @@ jobs:
       # A compile can exceed the physical memory of a 16 GB runner, so a job adds swap,
       # 16 GiB unless it sets SWAP_GIB, as scripts/ci-swap.sh describes. It is a file in the
       # root file system, or zram where the root is on device mapper, since swap writes to
-      # a file on a device-mapper snapshot can hang the VM. The test build sets 2. It compiles its two
-      # largest rustc processes one after the other, and the larger of them peaks near
-      # 11 GiB. A runner with memory and swap near the 20 GB of two overlapping compiles
-      # lets such a regression thrash for the whole job limit, where less swap ends the
-      # build sooner with an out-of-memory kill and its log. The step prints the memory and
-      # swap it ends with, so a run records the total the runner had.
+      # a file on a device-mapper snapshot can hang the VM. The test build sets 2. Splitting
+      # the server across `sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`,
+      # `sparkles-mcp` and `sparkles-server` broke up the monolithic compile, though the
+      # `--lib` pass still compiles ordinary upstream libraries alongside library
+      # `cfg(test)` harnesses so `sparkles-runtime` and `sparkles-mcp` compiles can overlap.
+      # A large swap lets overlapping compiles thrash for the whole job limit instead of
+      # ending sooner with an out-of-memory kill and its log, while the archive step's RSS
+      # sampler (`scripts/ci-memory.sh`) records peak memory across the split graph. The
+      # step prints the memory and swap it ends with, so a run records the total the runner
+      # had.
       - name: Add swap
         if: runner.os == 'Linux'
         shell: bash

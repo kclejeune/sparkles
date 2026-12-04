@@ -469,3 +469,25 @@ async fn the_overview_groups_the_dataset_by_a_built_hierarchy() {
     assert_eq!(other["available"], false, "{other}");
     assert_eq!(other["unavailable"], "none", "{other}");
 }
+
+#[tokio::test]
+async fn memberships_on_a_branch_say_they_are_not_available() {
+    let f = fixture(4);
+    let (s, b) = call(
+        &f.app,
+        "POST",
+        "/$/branches/org",
+        Some(json!({ "name": "dev" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, m) = call(
+        &f.app,
+        "POST",
+        "/$/graphrag/org/memberships?branch=dev",
+        Some(json!({ "nodes": ["http://ex/a"] })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    assert_eq!(m["available"], false, "{m}");
+}

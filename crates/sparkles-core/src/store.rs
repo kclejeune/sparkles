@@ -7425,7 +7425,16 @@ impl Store {
             self.drain_group(&mut guard, None).ok();
         }
         drop(waiting);
-        self.begin(WriterGuard { guard, family }, kind, opts, idle_group)
+        self.begin(
+            WriterGuard {
+                store: self,
+                guard,
+                family,
+            },
+            kind,
+            opts,
+            idle_group,
+        )
     }
 
     /// Write transactions waiting for the writer lock right now. A long holder of the
@@ -7498,7 +7507,7 @@ impl Store {
     /// The family and writer locks, waited for under the same request controls.
     fn raw_writer(&self, o: &crate::guard::WriteOptions) -> Result<WriterGuard<'_>> {
         let family = Arc::new(self.shared_family(o)?);
-        let w = {
+        let mut w = {
             // counted while it waits, so a long holder of the lock can give way
             let _waiting = Waiting::new(&self.writers_waiting);
             #[cfg(any(test, feature = "failpoints"))]
@@ -7521,9 +7530,15 @@ impl Store {
             }
         };
         if self.branching.deleted.load(Ordering::Acquire) {
+            w.poisoned = true;
+            w.tap = None;
             return Err(crate::branch::no_such_branch(&self.branch_name()));
         }
-        Ok(WriterGuard { guard: w, family })
+        Ok(WriterGuard {
+            store: self,
+            guard: w,
+            family,
+        })
     }
 
     fn lock_writer(&self, o: &crate::guard::WriteOptions) -> Result<WriterGuard<'_>> {
@@ -9693,8 +9708,20 @@ fn apply(generation: &Generation, delta: &mut Delta, q: &[Id; 4], insert: bool, 
 /// Declaration order releases the writer mutex before the last permit, including
 /// on unwind. Pending publication clones this Arc rather than entering again.
 struct WriterGuard<'a> {
+    store: &'a Store,
     guard: MutexGuard<'a, WriterState>,
     family: Arc<family::FamilyPermit>,
+}
+
+impl Drop for WriterGuard<'_> {
+    fn drop(&mut self) {
+        if self.store.branching.deleted.load(Ordering::Acquire) {
+            self.guard.poisoned = true;
+            self.guard.tap = None;
+        } else if self.store.branching.retired.load(Ordering::Acquire) {
+            self.guard.tap = None;
+        }
+    }
 }
 
 impl std::ops::Deref for WriterGuard<'_> {
@@ -11640,6 +11667,7 @@ impl Collector {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        self.failpoint("store-drop");
         let mut close_panic = None;
         #[cfg(feature = "text")]
         self.stop_text_recovery();
@@ -11649,7 +11677,8 @@ impl Drop for Store {
         // process (or a restore's swap) may own next
         {
             let mut w = self.guarded_writer();
-            if self.group.as_ref().is_some_and(|g| g.failed()) {
+            let deleted = self.branching.deleted.load(Ordering::Acquire);
+            if deleted || self.group.as_ref().is_some_and(|g| g.failed()) {
                 w.poisoned = true;
             }
             // a guard keeps what it knows of the head for the next open
