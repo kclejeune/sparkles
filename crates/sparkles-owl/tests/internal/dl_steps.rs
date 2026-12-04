@@ -42,7 +42,9 @@ fn case(path: &Path) -> Case {
     classes.insert(THING.to_string());
     classes.insert(NOTHING.to_string());
     let want = reference(
-        &std::fs::read_to_string(path.with_extension("hermit.ofn")).unwrap(),
+        &super::oracle_store::read_oracle_string(path, "hermit")
+            .unwrap()
+            .unwrap(),
         &classes,
     );
     Case {

@@ -4,6 +4,8 @@
 //! classified with the universals left out as the rule says, with every one kept, and,
 //! for the cases that need one, with none, which must lose an answer.
 
+use super::differential_tests::oracle_store;
+
 use super::horn::{RangeUniversals, with_range_universals};
 use super::{Classifier, Limits};
 use crate::model::*;
@@ -94,13 +96,11 @@ fn fixture(name: &str) -> (Vec<Axiom>, BTreeSet<String>, BTreeSet<(String, Strin
         ofn_read::parse(&std::fs::read_to_string(d.join(format!("{name}.ofn"))).unwrap()).unwrap();
     // HermiT 1.4.5.519 misses the range of a superproperty of a chain's result, so the
     // reference of such a fixture is Konclude 0.7.0's, which entails it
-    let konclude = d.join(format!("{name}.konclude.ofn"));
-    let reference = if konclude.exists() {
-        konclude
-    } else {
-        d.join(format!("{name}.hermit.ofn"))
-    };
-    let text = std::fs::read_to_string(reference).unwrap();
+    let case = d.join(format!("{name}.ofn"));
+    let text = oracle_store::read_oracle_string(&case, "konclude")
+        .unwrap()
+        .or_else(|| oracle_store::read_oracle_string(&case, "hermit").unwrap())
+        .unwrap();
     let (classes, want) = hermit(&text);
     (doc.axioms, classes, want)
 }

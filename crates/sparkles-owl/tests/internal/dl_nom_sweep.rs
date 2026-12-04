@@ -32,7 +32,9 @@ struct Run {
 }
 
 fn run(case: &Path, limits: &Limits) -> Run {
-    let want = std::fs::read_to_string(case.with_extension("hermit.ofn")).unwrap();
+    let want = super::oracle_store::read_oracle_string(case, "hermit")
+        .unwrap()
+        .unwrap();
     let doc = ofn_read::parse(&std::fs::read_to_string(case).unwrap()).unwrap();
     let mut classes: BTreeSet<String> = doc
         .axioms
@@ -254,7 +256,7 @@ fn sweep() {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.ends_with(".ofn") && n.matches('.').count() == 1)
             })
-            .filter(|p| p.with_extension("hermit.ofn").exists())
+            .filter(|p| super::oracle_store::has_oracle(p, "hermit").unwrap())
             .collect();
         cases.sort();
         for case in cases {

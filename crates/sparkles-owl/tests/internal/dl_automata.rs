@@ -55,9 +55,9 @@ fn case(path: &Path) -> Case {
     classes.insert(THING.to_string());
     classes.insert(NOTHING.to_string());
     // what either reasoner entails, since each misses subsumptions that the other finds
-    let want = ["hermit.ofn", "konclude.ofn"]
+    let want = ["hermit", "konclude"]
         .iter()
-        .filter_map(|e| std::fs::read_to_string(path.with_extension(e)).ok())
+        .filter_map(|e| super::oracle_store::read_oracle_string(path, e).unwrap())
         .map(|t| reference(&t, &classes))
         .reduce(|a, b| &a | &b);
     Case {

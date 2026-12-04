@@ -74,7 +74,9 @@ fn case(path: &Path) -> Case {
         .collect();
     classes.insert(THING.to_string());
     classes.insert(NOTHING.to_string());
-    let text = std::fs::read_to_string(path.with_extension("hermit.ofn")).unwrap();
+    let text = super::oracle_store::read_oracle_string(path, "hermit")
+        .unwrap()
+        .unwrap();
     let (hermit, hermit_inconsistent) = reference(&text, &classes);
     Case {
         name: path.file_stem().unwrap().to_str().unwrap().to_string(),

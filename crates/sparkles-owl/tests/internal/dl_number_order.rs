@@ -667,7 +667,9 @@ fn the_fixtures_with_minimums_keep_their_answers_with_the_order() {
         names.insert(THING.to_string());
         names.insert(NOTHING.to_string());
         let want = reference(
-            &std::fs::read_to_string(case.with_extension("hermit.ofn")).unwrap(),
+            &super::oracle_store::read_oracle_string(case, "hermit")
+                .unwrap()
+                .unwrap(),
             &names,
         );
         let answer = |order: bool, threads: usize, expansion: Expansion| {

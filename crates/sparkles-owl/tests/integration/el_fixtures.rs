@@ -117,8 +117,7 @@ fn the_classifier_entails_what_a_complete_reasoner_entails() {
     let mut differs = Vec::new();
     let mut failures = Vec::new();
     for case in &cases {
-        let hermit = case.with_extension("hermit.ofn");
-        let Ok(want) = std::fs::read_to_string(&hermit) else {
+        let Some(want) = super::oracle_store::read_oracle_string(case, "hermit").unwrap() else {
             continue;
         };
         let doc = ofn_read::parse(&std::fs::read_to_string(case).unwrap()).unwrap();
@@ -157,7 +156,7 @@ fn the_classifier_entails_what_a_complete_reasoner_entails() {
                 got.difference(&want).collect::<Vec<_>>()
             ));
         }
-        if let Ok(other) = std::fs::read_to_string(case.with_extension("konclude.ofn"))
+        if let Some(other) = super::oracle_store::read_oracle_string(case, "konclude").unwrap()
             && !other.trim().is_empty()
         {
             konclude += 1;
