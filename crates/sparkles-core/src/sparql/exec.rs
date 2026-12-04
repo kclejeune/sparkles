@@ -8,7 +8,8 @@ use super::join::hash::{
 };
 use super::join::merge;
 use super::plan::{
-    Agg, GraphFilter, JoinAlgo, Kind, Node, OrderedTopK, PathEnd, PathSpec, RangeSpec, ScanSpec,
+    Agg, GraphFilter, JoinAlgo, Kind, Node, OrderedTopK, PathEnd, PathSpec, RangeSpec,
+    ReifierScanSpec, ScanSpec,
 };
 use super::sortkey::{Entry, Screen, SortKey, TopK};
 use super::table::{InputCredit, Materialized, Table, VarId};
@@ -884,6 +885,11 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
                     patterns.push(p.clone());
                 }
             }
+            Kind::ReifierScan(spec) => {
+                if let Some(p) = &spec.src {
+                    patterns.push(p.clone());
+                }
+            }
             Kind::MultiwayJoin(spec) => {
                 for atom in &spec.atoms {
                     if let Some(p) = &atom.src {
@@ -941,6 +947,7 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
         | Kind::HalfJoin { .. }
         | Kind::PatternCount(_)
         | Kind::PatternScan(_)
+        | Kind::ReifierScan(_)
         | Kind::MultiwayJoin(_) => of(ctx, n),
         _ => None,
     }
@@ -1759,6 +1766,13 @@ fn run_node<'ctx>(
             let (t, nt) = super::patternplan::run_scan(ctx, spec, &n.vars)?;
             note = Some(nt);
             t
+        }
+        Kind::ReifierScan(spec) => {
+            let (t, _, probed) = reifier_scan_limited(ctx, spec, &n.vars, None)?;
+            note = Some(format!("[probed {probed} reifier candidates]"));
+            let (table, credit) = t.into_fast_parts()?;
+            output_fast = Some(credit);
+            table
         }
         Kind::Slice {
             offset,
@@ -3251,6 +3265,16 @@ pub(super) fn leaf_rows<'ctx>(
             let mut rows = finish(Materialized::plain(t), Vec::new(), complete)?;
             if let Some((_, info, _)) = &mut rows {
                 info.description = format!("{} {}", info.description, spec.uses.note());
+            }
+            Ok(rows)
+        }
+        Kind::ReifierScan(spec) => {
+            let (t, complete, probed) = reifier_scan_limited(ctx, spec, &n.vars, Some(want))
+                .inspect_err(|_| fail(ctx, n, start, Vec::new()))?;
+            let mut rows = finish(t, Vec::new(), complete)?;
+            if let Some((_, info, _)) = &mut rows {
+                info.description =
+                    format!("{} [probed {probed} reifier candidates]", info.description);
             }
             Ok(rows)
         }
@@ -5334,6 +5358,162 @@ pub(super) fn join_count(ctx: &Ctx, l: &Table, r: &Table, merge: bool) -> Result
         }
     }
     Ok(join_pairs(ctx, l, r, &lay, merge, &mut None)?.0.len() as u64)
+}
+
+/// Selective `rdf:reifies` scan over `reifiers.bin` and `Delta::reifiers_ins` in a
+/// single known graph, verifying visibility, exact endpoint position and IRI after
+/// hashing, predicate, non-IRI constants, and repeated-variable equalities while
+/// charging decode buffers and output rows against the query memory budget.
+fn reifier_scan_limited<'ctx>(
+    ctx: &'ctx Ctx,
+    spec: &ReifierScanSpec,
+    vars: &[VarId],
+    limit: Option<usize>,
+) -> Result<(Materialized<'ctx>, bool, u64)> {
+    let mut out = Materialized::empty_fast(ctx, vars, &[])?;
+    let spo = Perm::Spo.index();
+    let col_for = |pe: &PathEnd| -> Option<usize> {
+        match pe {
+            PathEnd::Var(v) => vars.iter().position(|x| *x == *v),
+            PathEnd::Const(_) => None,
+        }
+    };
+    let ends = [
+        &spec.reifier,
+        &spec.parts[0],
+        &spec.parts[1],
+        &spec.parts[2],
+    ];
+    let cols = [
+        col_for(ends[0]),
+        col_for(ends[1]),
+        col_for(ends[2]),
+        col_for(ends[3]),
+    ];
+    let mut row_buf = [Id::UNDEF; 4];
+    let row = &mut row_buf[..vars.len()];
+    let mut probed = 0u64;
+
+    let mut process = |s: Id, tt: Id, is_base: bool| -> Result<bool> {
+        if probed.is_multiple_of(256) {
+            ctx.check()?;
+        }
+        probed += 1;
+        if let PathEnd::Const(expected_s) = spec.reifier
+            && s != expected_s
+        {
+            return Ok(true);
+        }
+        let key = [s.0, spec.reifies.0, tt.0, spec.graph.0];
+        if is_base {
+            if ctx.snap.delta.del[spo].contains(&key) {
+                return Ok(true);
+            }
+            if !ctx.snap.perm(Perm::Spo).contains(&ctx.snap.cache, &key)? {
+                return Ok(true);
+            }
+        } else if !ctx.snap.delta.ins[spo].contains(&key) {
+            return Ok(true);
+        }
+
+        let decode = ctx.charge(0)?;
+        let Some(oxrdf::Term::Triple(tr)) = ctx.term_checked_into(tt, &decode)? else {
+            return Ok(true);
+        };
+        // Verify exact constant IRIs and endpoint positions before interning anything
+        // into query-local storage so hash collisions and wrong-position matches never
+        // retain decoded terms.
+        if let Some(expected_s) = &spec.expected_iris[0]
+            && !matches!(
+                &tr.subject,
+                oxrdf::NamedOrBlankNode::NamedNode(n) if n.as_str() == expected_s.as_ref()
+            )
+        {
+            return Ok(true);
+        }
+        if let Some(expected_p) = &spec.expected_iris[1]
+            && tr.predicate.as_str() != expected_p.as_ref()
+        {
+            return Ok(true);
+        }
+        if let Some(expected_o) = &spec.expected_iris[2]
+            && !matches!(
+                &tr.object,
+                oxrdf::Term::NamedNode(n) if n.as_str() == expected_o.as_ref()
+            )
+        {
+            return Ok(true);
+        }
+
+        let comp_s = match (&spec.parts[0], &spec.expected_iris[0]) {
+            (PathEnd::Const(k), Some(_)) => *k,
+            _ => ctx.try_intern_term(&tr.subject.clone().into())?,
+        };
+        let comp_p = match (&spec.parts[1], &spec.expected_iris[1]) {
+            (PathEnd::Const(k), Some(_)) => *k,
+            _ => ctx.try_intern_term(&oxrdf::Term::NamedNode(tr.predicate.clone()))?,
+        };
+        let comp_o = match (&spec.parts[2], &spec.expected_iris[2]) {
+            (PathEnd::Const(k), Some(_)) => *k,
+            _ => ctx.try_intern_term(&tr.object)?,
+        };
+        drop(tr);
+        drop(decode);
+        ctx.check()?;
+
+        row.fill(Id::UNDEF);
+        let vals = [s, comp_s, comp_p, comp_o];
+        for idx in 0..4 {
+            match ends[idx] {
+                PathEnd::Const(k) => {
+                    if vals[idx] != *k {
+                        return Ok(true);
+                    }
+                }
+                PathEnd::Var(_) => {
+                    let col = cols[idx].unwrap();
+                    if row[col].is_undef() {
+                        row[col] = vals[idx];
+                    } else if row[col] != vals[idx] {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        if let Some(lim) = limit
+            && out.table.len >= lim
+        {
+            return Ok(false);
+        }
+        let next_len = out.table.len + 1;
+        ctx.check_output_rows(next_len)?;
+        out.reserve_rows(ctx, next_len)?;
+        out.table.push_row(row);
+        Ok(true)
+    };
+
+    let mut truncated = false;
+    if let Some(file) = &ctx.snap.generation.reifiers.file {
+        for (s, tt) in file.lookup(spec.graph, spec.probe_hash) {
+            if !process(s, tt, true)? {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    if !truncated {
+        for key in ctx.snap.delta.reifiers_ins.range(
+            [spec.graph.0, spec.probe_hash, 0, 0]
+                ..=[spec.graph.0, spec.probe_hash, u64::MAX, u64::MAX],
+        ) {
+            if !process(Id(key[2]), Id(key[3]), false)? {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    ctx.check()?;
+    Ok((out, !truncated, probed))
 }
 
 /// Decompose RDF 1.2 triple terms: rows whose `t` is not a triple term, or whose
@@ -16901,7 +17081,7 @@ mod string_order_tests {
             ("not-eq", Expr::Not(Box::new(eq.clone()))),
             (
                 "in",
-                Expr::In(var(), vec![Expr::Const(iri), Expr::Const(iri)]),
+                Expr::In(var(), vec![Expr::Const(iri), Expr::Const(iri)], None),
             ),
             (
                 "is-iri",
@@ -20898,5 +21078,86 @@ mod map_batch_tests {
             visited <= 4_096,
             "expected cancellation within 4,096-entry stride, visited {visited}"
         );
+    }
+
+    #[test]
+    fn reifier_scan_rejects_synthetic_hash_collision_and_matches_unindexed_fallback() {
+        use crate::sparql::{QueryOptions, query};
+        use crate::store::{Store, StoreOptions};
+        use oxrdf::{NamedNode, Term, Triple};
+        use std::sync::Arc;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let reifies = crate::reifiers::RDF_REIFIES;
+        crate::sparql::update::update(
+            &store,
+            &format!(
+                "INSERT DATA {{ GRAPH <urn:g> {{\
+                 <urn:c_other> <{reifies}> <<( <urn:other_s> <urn:p> <urn:other_o> )>> .\
+                 <urn:c_obj> <{reifies}> <<( <urn:other_s> <urn:p> <urn:target> )>> .\
+                 <urn:c_hit> <{reifies}> <<( <urn:target> <urn:p> <urn:o> )>> . }} }}"
+            ),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+
+        let mut snap = (*store.snapshot()).clone();
+        let g_id = snap.lookup_iri("urn:g").unwrap();
+        let c_other_id = snap.lookup_iri("urn:c_other").unwrap();
+        let other_tt = snap
+            .lookup_term(&Term::Triple(Box::new(Triple::new(
+                NamedNode::new_unchecked("urn:other_s"),
+                NamedNode::new_unchecked("urn:p"),
+                NamedNode::new_unchecked("urn:other_o"),
+            ))))
+            .unwrap();
+        // Inject a synthetic hash collision for <urn:target> pointing at c_other's live
+        // rdf:reifies quad whose triple term does not contain <urn:target>.
+        let target_hash = crate::reifiers::term_hash(b"urn:target");
+        snap.delta
+            .reifiers_ins
+            .insert([g_id.0, target_hash, c_other_id.0, other_tt.0]);
+
+        let indexed = Arc::new(snap);
+
+        let q = format!(
+            "SELECT ?c ?p ?o WHERE {{ GRAPH <urn:g> {{ ?c <{reifies}> <<( <urn:target> ?p ?o )>> }} }}"
+        );
+        let q_oracle = format!(
+            "SELECT ?c ?p ?o WHERE {{ GRAPH <urn:g> {{ ?c ?rp <<( <urn:target> ?p ?o )>> FILTER(STR(?rp) = \"{reifies}\") }} }}"
+        );
+        let opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        let r_idx = query(indexed.clone(), &q, &opts).unwrap();
+        let r_oracle = query(indexed, &q_oracle, &opts).unwrap();
+
+        let idx_plan = format!("{:?}", r_idx.plan());
+        let oracle_plan = format!("{:?}", r_oracle.plan());
+        assert!(
+            idx_plan.contains("ReifierScan"),
+            "expected ReifierScan in indexed plan: {idx_plan}"
+        );
+        assert!(
+            !oracle_plan.contains("ReifierScan") && oracle_plan.contains("TripleTerm"),
+            "expected TripleTerm fallback in oracle plan: {oracle_plan}"
+        );
+
+        let rows_idx: Vec<_> = r_idx
+            .rows()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.values().to_vec())
+            .collect();
+        let rows_oracle: Vec<_> = r_oracle
+            .rows()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.values().to_vec())
+            .collect();
+        assert_eq!(rows_idx.len(), 1);
+        assert_eq!(rows_idx, rows_oracle);
+        assert!(format!("{rows_idx:?}").contains("urn:c_hit"));
     }
 }

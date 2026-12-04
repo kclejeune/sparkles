@@ -638,7 +638,7 @@ pub enum Expr {
     Eq(Box<Expr>, Box<Expr>),
     SameTerm(Box<Expr>, Box<Expr>),
     Cmp(Box<Expr>, Box<Expr>, CmpOp),
-    In(Box<Expr>, Vec<Expr>),
+    In(Box<Expr>, Vec<Expr>, Option<Arc<IriInSet>>),
     Arith(Box<Expr>, Box<Expr>, ArithOp),
     Neg(Box<Expr>),
     Pos(Box<Expr>),
@@ -672,7 +672,113 @@ pub enum Func {
     Registered(Arc<super::extensions::ScalarDescriptor>),
 }
 
+/// Minimum list length for compiling an all-IRI constant `IN` / `NOT IN` list into a
+/// pre-hashed [`IriInSet`].
+pub(super) const IRI_IN_HASH_THRESHOLD: usize = 8;
+
+/// Pre-hashed membership index for a long all-IRI constant `IN` / `NOT IN` list.
+///
+/// Stores the canonical [`Id`] of each constant IRI in the list so exact IRI inputs probe
+/// in O(1), while non-IRI inputs and mixed or dynamic lists fall back to exact scalar
+/// evaluation. Its heap backing is pre-admitted against query memory before allocation
+/// and held until the last `Arc<IriInSet>` drops.
+pub struct IriInSet {
+    ids: FxHashSet<Id>,
+    bytes: u64,
+    _charge: BackingCredit,
+}
+
+impl std::fmt::Debug for IriInSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IriInSet")
+            .field("len", &self.ids.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl IriInSet {
+    /// Byte size of an [`IriInSet`] holding `len` entries (`Arc` header + hash table).
+    pub(super) fn estimated_bytes(len: usize) -> u64 {
+        let header = (size_of::<Self>() + 2 * size_of::<usize>()) as u64;
+        let table = sparkles_budget::sizes::table_bytes_for::<Id>(len) as u64;
+        header.saturating_add(table)
+    }
+
+    /// Build a pre-admitted IRI probe set when `list` is long enough and contains only
+    /// constant IRIs. Returns `None` if `list` is short, mixed, contains non-IRIs, or if
+    /// the query memory budget cannot admit the hash table (falling back to linear scan).
+    pub(super) fn try_compile(ctx: &Ctx, list: &[Expr]) -> Option<Arc<Self>> {
+        if list.len() < IRI_IN_HASH_THRESHOLD || ctx.has_memory_failure() {
+            return None;
+        }
+        if ctx.check().is_err() {
+            return None;
+        }
+        for e in list {
+            match e {
+                Expr::Const(id) if !id.is_undef() && ctx.kind(*id) == TermKind::Iri => {}
+                _ => return None,
+            }
+        }
+        let bytes = Self::estimated_bytes(list.len());
+        let credit = if let Some(prep) = &ctx.source_preparation {
+            match prep.reserve(bytes) {
+                Ok(res) => BackingCredit::Reservation(res),
+                Err(_) => return None,
+            }
+        } else {
+            match ctx.retained_charge(bytes) {
+                Ok(Some(charge)) => BackingCredit::Retained(charge),
+                Ok(None) => {
+                    if ctx.try_retain_bytes(bytes).is_err() {
+                        return None;
+                    }
+                    BackingCredit::None
+                }
+                Err(_) => return None,
+            }
+        };
+        let mut ids = FxHashSet::default();
+        if ids.try_reserve(list.len()).is_err() {
+            return None;
+        }
+        for e in list {
+            if let Expr::Const(id) = e {
+                ids.insert(*id);
+            }
+        }
+        Some(Arc::new(Self {
+            ids,
+            bytes,
+            _charge: credit,
+        }))
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, id: Id) -> bool {
+        self.ids.contains(&id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
 impl Expr {
+    /// Construct an `IN` expression, compiling a pre-admitted [`IriInSet`] when `list` is
+    /// a long all-IRI constant list.
+    pub(super) fn in_expr(ctx: &Ctx, lhs: Box<Expr>, list: Vec<Expr>) -> Self {
+        let iri_set = IriInSet::try_compile(ctx, &list);
+        Expr::In(lhs, list, iri_set)
+    }
+
     /// The constant term id, if this is a constant.
     pub fn const_id(&self) -> Option<Id> {
         match self {
@@ -708,7 +814,7 @@ impl Expr {
                 b.visit_vars(out)?;
             }
             Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => a.visit_vars(out)?,
-            Expr::In(a, list) => {
+            Expr::In(a, list, _) => {
                 a.visit_vars(out)?;
                 for expr in list {
                     expr.visit_vars(out)?;
@@ -784,7 +890,7 @@ impl Expr {
             | Expr::Cmp(a, b, _)
             | Expr::Arith(a, b, _) => a.has_exists() || b.has_exists(),
             Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => a.has_exists(),
-            Expr::In(a, l) => a.has_exists() || l.iter().any(|e| e.has_exists()),
+            Expr::In(a, l, _) => a.has_exists() || l.iter().any(|e| e.has_exists()),
             Expr::If(a, b, c) => a.has_exists() || b.has_exists() || c.has_exists(),
             Expr::Coalesce(l) | Expr::Call(_, l) => l.iter().any(|e| e.has_exists()),
         }
@@ -806,7 +912,7 @@ impl Expr {
                 b.exists_specs(out);
             }
             Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => a.exists_specs(out),
-            Expr::In(a, l) => {
+            Expr::In(a, l, _) => {
                 a.exists_specs(out);
                 l.iter().for_each(|e| e.exists_specs(out));
             }
@@ -869,7 +975,7 @@ impl Expr {
             | Expr::Cmp(a, b, _)
             | Expr::Arith(a, b, _) => any(a) || any(b),
             Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => any(a),
-            Expr::In(a, l) => any(a) || l.iter().any(any),
+            Expr::In(a, l, _) => any(a) || l.iter().any(any),
             Expr::If(a, b, c) => any(a) || any(b) || any(c),
             Expr::Coalesce(l) => l.iter().any(any),
             Expr::Call(g, args) => f(g) || args.iter().any(any),
@@ -894,7 +1000,7 @@ impl Expr {
             | Expr::Cmp(a, b, _)
             | Expr::Arith(a, b, _) => within(a) && within(b),
             Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => within(a),
-            Expr::In(a, l) => within(a) && l.iter().all(within),
+            Expr::In(a, l, _) => within(a) && l.iter().all(within),
             Expr::If(a, b, c) => within(a) && within(b) && within(c),
             Expr::Coalesce(l) => l.iter().all(within),
             Expr::Call(f, args) => allowed(f) && args.iter().all(within),
@@ -1004,7 +1110,7 @@ impl Expr {
                 b.write_cache_key(ctx, out);
                 out.push(')');
             }
-            Expr::In(a, list) => {
+            Expr::In(a, list, _) => {
                 out.push_str("(in ");
                 a.write_cache_key(ctx, out);
                 out.push(' ');
@@ -1189,7 +1295,7 @@ impl Expr {
                 text.write_str("sameTerm")?;
                 binary(ctx, text, a, ",", b, term)
             }
-            Expr::In(a, list) => {
+            Expr::In(a, list, _) => {
                 a.write_description_with(ctx, text, term)?;
                 text.write_str(" IN ")?;
                 arguments(ctx, text, list, term)
@@ -1423,8 +1529,32 @@ pub(super) fn eval_charged<'c>(
                 },
             })))
         }
-        Expr::In(a, list) => {
+        Expr::In(a, list, iri_set) => {
             let x = eval_charged(a, row, ctx)?;
+            if let Some(set) = iri_set {
+                match &x.val {
+                    Val::Id(id) | Val::Dec(id, _)
+                        if !id.is_undef() && ctx.kind(*id) == TermKind::Iri =>
+                    {
+                        return Ok(ChargedVal::uncharged(b(set.contains(*id))));
+                    }
+                    Val::V(Value::Iri(iri)) => {
+                        let matched = match ctx.lookup_existing_iri(iri) {
+                            Ok(Some(id)) => set.contains(id),
+                            Ok(None) => false,
+                            Err(error) => {
+                                ctx.fail_memory(&error);
+                                return Err(TypeError);
+                            }
+                        };
+                        return Ok(ChargedVal::uncharged(b(matched)));
+                    }
+                    _ => {
+                        // Non-IRI input (literal, blank node, triple term, etc.):
+                        // fall back to exact scalar evaluation.
+                    }
+                }
+            }
             let mut err = false;
             for e in list {
                 match eval_charged(e, row, ctx).and_then(|y| val_eq(x.val.clone(), y.val, ctx)) {
@@ -1581,7 +1711,7 @@ pub fn value_vars(e: &Expr, ctx: &Ctx, out: &mut Vec<VarId>) {
         Expr::Const(_) | Expr::Lit(..) | Expr::Bound(_) | Expr::Exists(_) => {}
         Expr::SameTerm(a, b) if simple(a) && simple(b) => {}
         Expr::Eq(a, b) if (atomic(a) && simple(b)) || (simple(a) && atomic(b)) => {}
-        Expr::In(a, l) if simple(a) && l.iter().all(atomic) => {}
+        Expr::In(a, l, _) if simple(a) && l.iter().all(atomic) => {}
         Expr::Call(
             Func::Builtin(Function::IsIri | Function::IsBlank | Function::IsLiteral),
             args,
@@ -4142,7 +4272,7 @@ pub(super) fn compile_expression<T>(
         E::GreaterOrEqual(a, c) => Expr::Cmp(bx(a)?, bx(c)?, CmpOp::Ge),
         E::Less(a, c) => Expr::Cmp(bx(a)?, bx(c)?, CmpOp::Lt),
         E::LessOrEqual(a, c) => Expr::Cmp(bx(a)?, bx(c)?, CmpOp::Le),
-        E::In(a, l) => Expr::In(bx(a)?, compile_list(l)?),
+        E::In(a, l) => Expr::in_expr(ctx, bx(a)?, compile_list(l)?),
         E::Add(a, c) => Expr::Arith(bx(a)?, bx(c)?, ArithOp::Add),
         E::Subtract(a, c) => Expr::Arith(bx(a)?, bx(c)?, ArithOp::Sub),
         E::Multiply(a, c) => Expr::Arith(bx(a)?, bx(c)?, ArithOp::Mul),
@@ -4627,5 +4757,209 @@ mod exists_admission_tests {
             largest_fn_loc < (64 << 10),
             "format-number locale allocated {largest_fn_loc} bytes"
         );
+    }
+
+    #[test]
+    fn iri_in_set_compiles_charges_and_matches_scalar_fallback() {
+        use crate::io::Source;
+        use crate::store::{Store, StoreOptions};
+
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                b"<urn:hit0> <urn:p> <urn:hit250> .\n<urn:miss> <urn:p> <urn:other> .\n".to_vec(),
+                oxrdfio::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+
+        let make_iris = |n: usize| -> Vec<Expression> {
+            (0..n)
+                .map(|i| Expression::NamedNode(NamedNode::new_unchecked(format!("urn:hit{i}"))))
+                .collect()
+        };
+
+        let ctx = Arc::new(Ctx::new(store.snapshot()));
+        ctx.attach_owner();
+        let subst = FxHashMap::default();
+        let no_exists = |_: &GraphPattern| -> Arc<ExistsSpec> { unreachable!() };
+        let compiler = Compiler {
+            ctx: &ctx,
+            subst: &subst,
+            exists: &no_exists,
+        };
+        let lhs = Expression::Variable(oxrdf::Variable::new_unchecked("x"));
+
+        // Short list (< threshold) stays linear without allocating a hash set.
+        let short_in = compiler.compile(&Expression::In(
+            Box::new(lhs.clone()),
+            make_iris(IRI_IN_HASH_THRESHOLD - 1),
+        ));
+        assert!(matches!(&short_in, Expr::In(_, _, None)));
+
+        // Long mixed list (containing a literal or expression) stays linear.
+        let mut mixed_items = make_iris(IRI_IN_HASH_THRESHOLD);
+        mixed_items.push(Expression::Literal(Literal::from(42i64)));
+        let mixed_in = compiler.compile(&Expression::In(Box::new(lhs.clone()), mixed_items));
+        assert!(matches!(&mixed_in, Expr::In(_, _, None)));
+
+        // Long numeric list around 2^53 stays linear (never hashed canonically).
+        let mut num_items: Vec<Expression> = (0..IRI_IN_HASH_THRESHOLD)
+            .map(|i| Expression::Literal(Literal::from(i as i64)))
+            .collect();
+        num_items.push(Expression::Literal(Literal::from(9_007_199_254_740_992i64)));
+        let num_in = compiler.compile(&Expression::In(Box::new(lhs.clone()), num_items));
+        assert!(matches!(&num_in, Expr::In(_, _, None)));
+
+        // 500-IRI all-constant list builds a pre-admitted IriInSet and charges memory.
+        let before = ctx.live_bytes();
+        let long_in = compiler.compile(&Expression::In(Box::new(lhs.clone()), make_iris(500)));
+        let (list_ref, set_arc) = match &long_in {
+            Expr::In(_, list, Some(set)) => (list.clone(), Arc::clone(set)),
+            _ => panic!("expected compiled IriInSet"),
+        };
+        assert_eq!(set_arc.len(), 500);
+        assert_eq!(set_arc.bytes(), IriInSet::estimated_bytes(500));
+        assert!(
+            ctx.live_bytes() >= before + set_arc.bytes(),
+            "live bytes {} must cover IriInSet {}",
+            ctx.live_bytes(),
+            set_arc.bytes()
+        );
+
+        // Differential parity between hashed IriInSet and unhashed scalar list on diverse inputs.
+        let scalar_in = Expr::In(Box::new(Expr::Var(ctx.var("x"))), list_ref, None);
+        let x_var = ctx.var("x");
+        let long_iri_str = format!("urn:long:{}", "a".repeat(300));
+        let stored_hit = ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:hit0")));
+        let local_hit = ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:hit499")));
+        let stored_miss = ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:miss")));
+        let bnode = ctx.intern_term(&Term::BlankNode(oxrdf::BlankNode::new_unchecked("b1")));
+        let int_lit = ctx.intern_term(&Term::Literal(Literal::from(9_007_199_254_740_993i64)));
+        let nan_lit = ctx.intern_term(&Term::Literal(Literal::from(f64::NAN)));
+        let custom_lit = ctx.intern_term(&Term::Literal(Literal::new_typed_literal(
+            "abc",
+            NamedNode::new_unchecked("urn:custom"),
+        )));
+        let invalid_int = ctx.intern_term(&Term::Literal(Literal::new_typed_literal(
+            "not-an-int",
+            xsd::INTEGER,
+        )));
+
+        let test_ids = [
+            Id::UNDEF,
+            stored_hit,
+            local_hit,
+            stored_miss,
+            bnode,
+            int_lit,
+            nan_lit,
+            custom_lit,
+            invalid_int,
+        ];
+        let mut table = Table::new(vec![x_var]);
+        for id in test_ids {
+            table.push_row(&[id]);
+        }
+        let map = vec![Some(0); (x_var as usize) + 1];
+        for (i, &id) in test_ids.iter().enumerate() {
+            let row = Row {
+                table: &table,
+                i,
+                map: &map,
+                dec: None,
+                exists: None,
+            };
+            let hashed = eval(&long_in, &row, &ctx).map(|v| v.into_id(&ctx));
+            let scalar = eval(&scalar_in, &row, &ctx).map(|v| v.into_id(&ctx));
+            assert_eq!(hashed, scalar, "row {i} id={id:?}");
+            if id.is_undef() {
+                assert!(hashed.is_err(), "unbound must error");
+            }
+        }
+
+        // Dynamic Val::V(Value::Iri) matching, non-matching, and >256-byte long IRI.
+        let dyn_cases = [
+            (
+                Expr::Call(
+                    Func::Builtin(Function::Iri),
+                    vec![Expr::Lit(Id::UNDEF, Value::Str("urn:hit250".into()))],
+                ),
+                true,
+            ),
+            (
+                Expr::Call(
+                    Func::Builtin(Function::Iri),
+                    vec![Expr::Lit(Id::UNDEF, Value::Str("urn:hit499".into()))],
+                ),
+                true,
+            ),
+            (
+                Expr::Call(
+                    Func::Builtin(Function::Iri),
+                    vec![Expr::Lit(Id::UNDEF, Value::Str("urn:absent".into()))],
+                ),
+                false,
+            ),
+            (
+                Expr::Call(
+                    Func::Builtin(Function::Iri),
+                    vec![Expr::Lit(Id::UNDEF, Value::Str(long_iri_str.into()))],
+                ),
+                false,
+            ),
+        ];
+        let empty_table = Table::unit();
+        let empty_row = Row {
+            table: &empty_table,
+            i: 0,
+            map: &[],
+            dec: None,
+            exists: None,
+        };
+        for (dyn_lhs, expected) in dyn_cases {
+            let hashed_expr = Expr::In(
+                Box::new(dyn_lhs.clone()),
+                match &scalar_in {
+                    Expr::In(_, l, _) => l.clone(),
+                    _ => unreachable!(),
+                },
+                Some(Arc::clone(&set_arc)),
+            );
+            let scalar_expr = Expr::In(
+                Box::new(dyn_lhs),
+                match &scalar_in {
+                    Expr::In(_, l, _) => l.clone(),
+                    _ => unreachable!(),
+                },
+                None,
+            );
+            let h = eval(&hashed_expr, &empty_row, &ctx).unwrap().into_id(&ctx);
+            let s = eval(&scalar_expr, &empty_row, &ctx).unwrap().into_id(&ctx);
+            assert_eq!(h, s);
+            assert_eq!(h, Id::from_bool(expected));
+        }
+
+        // Tight memory budget refuses IriInSet pre-admission without allocating it,
+        // falling back cleanly to scalar evaluation.
+        let set_bytes = IriInSet::estimated_bytes(500);
+        let mut tight_inner = Ctx::new(store.snapshot());
+        tight_inner.mem_limit = set_bytes / 2;
+        let tight = Arc::new(tight_inner);
+        tight.attach_owner();
+        let stored_only_list: Vec<Expr> = (0..500).map(|_| Expr::Const(stored_hit)).collect();
+        let tight_in = Expr::in_expr(&tight, Box::new(Expr::Const(stored_hit)), stored_only_list);
+        assert!(
+            matches!(&tight_in, Expr::In(_, _, None)),
+            "tight budget must skip IriInSet allocation and fall back to scalar"
+        );
+        assert!(
+            tight.mem_peak() <= tight.mem_limit,
+            "peak {} exceeded tight limit {}",
+            tight.mem_peak(),
+            tight.mem_limit
+        );
+        let res = eval(&tight_in, &empty_row, &tight).unwrap().into_id(&tight);
+        assert_eq!(res, Id::from_bool(true));
     }
 }

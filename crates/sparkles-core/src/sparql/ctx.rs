@@ -3711,6 +3711,36 @@ impl Ctx {
         id.tag() == Tag::Local && !self.local_facts
     }
 
+    /// Look up an IRI's canonical `Id` in the snapshot or query-local vocabulary without
+    /// inserting a new local entry. Uses a stack buffer for short IRIs and charges scratch
+    /// memory for long IRIs.
+    pub(super) fn lookup_existing_iri(&self, iri: &str) -> Result<Option<Id>> {
+        let len = iri
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
+        if len <= 256 {
+            let mut buf = [0u8; 256];
+            buf[0] = b'<';
+            buf[1..len].copy_from_slice(iri.as_bytes());
+            let key = &buf[..len];
+            if let Some(id) = self.snap.lookup_key(key) {
+                return Ok(Some(id));
+            }
+            return Ok(self.local.read().find(key).map(Id::local));
+        }
+        let _scratch = self.charge(len as u64)?;
+        let mut key = Vec::new();
+        key.try_reserve_exact(len)
+            .map_err(|_| self.memory_exceeded(len as u64))?;
+        key.push(b'<');
+        key.extend_from_slice(iri.as_bytes());
+        if let Some(id) = self.snap.lookup_key(&key) {
+            return Ok(Some(id));
+        }
+        Ok(self.local.read().find(&key).map(Id::local))
+    }
+
     /// Fallible variant of [`Ctx::intern_key`] that returns memory refusals without
     /// latching [`Ctx::memory_failure`].
     pub(crate) fn try_intern_key(&self, key: &[u8]) -> Result<Id> {

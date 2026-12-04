@@ -129,6 +129,7 @@ fn refs(ctx: &Ctx, node: &Node, held: &mut Reservation) -> Result<Option<Box<Pla
         Kind::Path { spec, .. } => pattern(spec.src.as_ref())?,
         Kind::PatternCount(spec) => pattern(spec.src.as_ref())?,
         Kind::PatternScan(spec) => pattern(spec.src.as_ref())?,
+        Kind::ReifierScan(spec) => pattern(spec.src.as_ref())?,
         Kind::MultiwayJoin(spec) => {
             for atom in &spec.atoms {
                 pattern(atom.src.as_ref())?;

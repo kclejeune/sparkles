@@ -355,6 +355,7 @@ fn plain(node: &Node, left: &mut usize) -> bool {
         | Kind::GraphNames(_)
         | Kind::Empty
         | Kind::PatternScan(_)
+        | Kind::ReifierScan(_)
         | Kind::MultiwayJoin(_)
         | Kind::Join { .. }
         | Kind::Union
@@ -399,7 +400,7 @@ fn effect_free(expr: &Expr, left: &mut usize) -> bool {
         | Expr::Cmp(a, b, _)
         | Expr::Arith(a, b, _) => effect_free(a, left) && effect_free(b, left),
         Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => effect_free(a, left),
-        Expr::In(a, list) => effect_free(a, left) && list.iter().all(|e| effect_free(e, left)),
+        Expr::In(a, list, _) => effect_free(a, left) && list.iter().all(|e| effect_free(e, left)),
         Expr::If(a, b, c) => effect_free(a, left) && effect_free(b, left) && effect_free(c, left),
     }
 }
@@ -434,6 +435,7 @@ fn first_cost(node: &Node, want: f64, left: &mut usize) -> f64 {
         Kind::Scan(_)
         | Kind::RangeScan(..)
         | Kind::PatternScan(_)
+        | Kind::ReifierScan(_)
         | Kind::MultiwayJoin(_)
         | Kind::Values(_)
         | Kind::SharedValues(_)

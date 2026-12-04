@@ -3156,7 +3156,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
                 seen_patterns,
                 seen_view_patterns,
             )),
-            Expr::In(a, list) => list.iter().fold(
+            Expr::In(a, list, _) => list.iter().fold(
                 expr_extra_bytes(
                     a,
                     charge_node,

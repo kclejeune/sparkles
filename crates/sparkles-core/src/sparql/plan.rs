@@ -661,8 +661,33 @@ pub enum Kind {
     PatternCount(Box<super::patternplan::PatternCountSpec>),
     /// `spk:hasPredicate` read from the predicate patterns
     PatternScan(Box<super::patternplan::PatternScanSpec>),
+    /// Selective `rdf:reifies` triple-term scan via `reifiers.bin` and `Delta::reifiers_ins`
+    ReifierScan(Box<ReifierScanSpec>),
     /// Worst-case optimal multiway Leapfrog Triejoin over sorted permutation tries
     MultiwayJoin(Box<super::join::leapfrog::MultiwayJoinSpec>),
+}
+
+/// Selective pushdown of an asserted `rdf:reifies` triple pattern paired with a
+/// top-level constant IRI endpoint inside its triple term, probing `reifiers.bin`
+/// and `Delta::reifiers_ins` in a single known graph.
+#[derive(Clone, Debug)]
+pub struct ReifierScanSpec {
+    /// Known graph to probe (`Id::DEFAULT_GRAPH` for the default graph, or a named graph).
+    pub graph: Id,
+    /// Store id of `rdf:reifies`.
+    pub reifies: Id,
+    /// Reifier subject term (outer triple pattern subject): variable or constant.
+    pub reifier: PathEnd,
+    /// Triple-term component patterns `[subject, predicate, object]`.
+    pub parts: [PathEnd; 3],
+    /// Exact expected IRI strings for any constant IRI components in `parts`
+    /// `[subject, predicate, object]`, verified directly on decoded triple terms
+    /// before interning components into query-local storage.
+    pub expected_iris: [Option<Arc<str>>; 3],
+    /// 64-bit `reifiers::term_hash` of the selected top-level IRI endpoint to probe.
+    pub probe_hash: u64,
+    /// Source triple pattern for `PlanRefs` / EXPLAIN diagnostics.
+    pub src: Option<Arc<PlanPattern>>,
 }
 
 #[derive(Clone)]
@@ -857,6 +882,7 @@ impl Node {
             Kind::AlgoCall(_) => "AlgoCall",
             Kind::PatternCount(_) => "PatternCount",
             Kind::PatternScan(_) => "PatternScan",
+            Kind::ReifierScan(_) => "ReifierScan",
             Kind::MultiwayJoin(_) => "MultiwayJoin",
         }
     }
@@ -3806,6 +3832,203 @@ impl<'a> Planner<'a> {
         n
     }
 
+    /// Fuse eligible `(reifier, rdf:reifies, <<( s p o )>>)` triple patterns in a single
+    /// known graph with a selective top-level constant IRI endpoint into [`Kind::ReifierScan`],
+    /// probing `reifiers.bin` and `Delta::reifiers_ins` directly instead of scanning all
+    /// reified triples and unpacking every candidate.
+    fn fuse_reifier_scans(
+        &self,
+        triples: &mut PlanningVec<Triple>,
+        unpacks: &mut PlanningVec<UnpackItem>,
+        paths: &PlanningVec<PathItem>,
+        nodes: &mut PlanningVec<Node>,
+        filters: &[Expr],
+    ) -> Result<()> {
+        if unpacks.is_empty()
+            || self.ctx.local_facts
+            || !self.ctx.snap.generation.reifiers.is_indexed()
+        {
+            return Ok(());
+        }
+        let Some(reifies_id) = self.ctx.snap.lookup_key(crate::reifiers::RDF_REIFIES_KEY) else {
+            return Ok(());
+        };
+        let snap = &self.ctx.snap;
+
+        let mut ti = 0usize;
+        while ti < triples.len() {
+            let t = &triples[ti];
+            if t.t[1] != PT::C(reifies_id) {
+                ti += 1;
+                continue;
+            }
+            let PT::V(t_var) = t.t[2] else {
+                ti += 1;
+                continue;
+            };
+            if t.t[0] == PT::V(t_var) {
+                ti += 1;
+                continue;
+            }
+            if let PT::C(sid) = t.t[0]
+                && self.ctx.unknown_const(sid)
+            {
+                ti += 1;
+                continue;
+            }
+            let Some(ui) = unpacks.iter().position(|u| u.t == t_var) else {
+                ti += 1;
+                continue;
+            };
+            // Ensure `t_var` is consumed solely by this unpack item.
+            let used_elsewhere = triples.iter().enumerate().any(|(j, other)| {
+                (j != ti && other.t.contains(&PT::V(t_var)))
+                    || matches!(other.graph, ActiveGraph::Var(g) if g == t_var)
+            }) || paths.iter().any(|p| {
+                p.s == PT::V(t_var)
+                    || p.o == PT::V(t_var)
+                    || matches!(p.graph, ActiveGraph::Var(g) if g == t_var)
+            }) || nodes.iter().any(|n| n.vars.contains(&t_var))
+                || unpacks.iter().enumerate().any(|(j, other)| {
+                    (j != ui && other.t == t_var) || other.parts.contains(&PT::V(t_var))
+                })
+                || filters.iter().any(|f| {
+                    f.visit_vars(&mut |v| if v == t_var { Err(()) } else { Ok(()) })
+                        .is_err()
+                });
+            if used_elsewhere {
+                ti += 1;
+                continue;
+            }
+            let Some((gf, None)) = self.graph_filter(&t.graph)? else {
+                ti += 1;
+                continue;
+            };
+            let graph = match gf {
+                GraphFilter::One(g) => Id(g),
+                GraphFilter::Default => Id::DEFAULT_GRAPH,
+                _ => {
+                    ti += 1;
+                    continue;
+                }
+            };
+            let u = &unpacks[ui];
+            let const_iri = |pt: PT| -> Option<Arc<str>> {
+                let PT::C(id) = pt else {
+                    return None;
+                };
+                match self.ctx.plan_term(id) {
+                    Some(Term::NamedNode(n)) => Some(Arc::from(n.as_str())),
+                    _ => None,
+                }
+            };
+            let iri_s = const_iri(u.parts[0]);
+            let iri_p = const_iri(u.parts[1]);
+            let iri_o = const_iri(u.parts[2]);
+
+            let probe_for = |iri: &Arc<str>| -> (u64, u64) {
+                let hash = crate::reifiers::term_hash(iri.as_bytes());
+                let base = snap
+                    .generation
+                    .reifiers
+                    .file
+                    .as_ref()
+                    .map_or(0, |f| f.count(graph, hash));
+                let delta = snap
+                    .delta
+                    .reifiers_ins
+                    .count_range([graph.0, hash, 0, 0]..=[graph.0, hash, u64::MAX, u64::MAX])
+                    as u64;
+                (hash, base.saturating_add(delta))
+            };
+            let chosen = match (&iri_s, &iri_o) {
+                (Some(s), Some(o)) => {
+                    let ps = probe_for(s);
+                    let po = probe_for(o);
+                    if po.1 < ps.1 { po } else { ps }
+                }
+                (Some(s), None) => probe_for(s),
+                (None, Some(o)) => probe_for(o),
+                (None, None) => {
+                    ti += 1;
+                    continue;
+                }
+            };
+            let (probe_hash, candidates) = chosen;
+
+            let selective = match t.t[0] {
+                PT::C(sid) => {
+                    let scan_est = snap.count(Perm::Gspo, &[graph.0, sid.0, reifies_id.0])?;
+                    (candidates == 0 && scan_est > 0) || candidates.saturating_mul(2) < scan_est
+                }
+                PT::V(_) => {
+                    if candidates == 0 || candidates <= 64 {
+                        true
+                    } else {
+                        let g_count = snap.count(Perm::Gspo, &[graph.0])?;
+                        let p_count = snap
+                            .predicate_count(Perm::Pso, &[reifies_id.0])
+                            .unwrap_or_else(|| {
+                                snap.count(Perm::Pso, &[reifies_id.0]).unwrap_or(u64::MAX)
+                            });
+                        let scan_est = g_count.min(p_count);
+                        candidates.saturating_mul(2) <= scan_est
+                    }
+                }
+            };
+            if !selective {
+                ti += 1;
+                continue;
+            }
+
+            let to_end = |pt: PT| match pt {
+                PT::C(id) => PathEnd::Const(id),
+                PT::V(v) => PathEnd::Var(v),
+            };
+            let reifier = to_end(t.t[0]);
+            let parts = u.parts.map(to_end);
+            let mut vars = Vec::with_capacity(4);
+            for pt in [t.t[0], u.parts[0], u.parts[1], u.parts[2]] {
+                if let PT::V(v) = pt
+                    && !vars.contains(&v)
+                {
+                    vars.push(v);
+                }
+            }
+            let expected_iris = [iri_s, iri_p, iri_o];
+            let desc = format!(
+                "{} rdf:reifies <<( {} {} {} )>>",
+                self.pt_str(&t.t[0]),
+                self.pt_str(&u.parts[0]),
+                self.pt_str(&u.parts[1]),
+                self.pt_str(&u.parts[2]),
+            );
+            let iri_bytes: usize = expected_iris.iter().flatten().map(|s| s.len()).sum();
+            self.admit_payload(|layout| {
+                layout.slots::<ReifierScanSpec>(1)?;
+                layout.add(iri_bytes)?;
+                layout.slots::<VarId>(vars.len() * 2)?;
+                layout.map::<VarId, f64>(vars.len())?;
+                layout.add(desc.len())
+            })?;
+            let spec = ReifierScanSpec {
+                graph,
+                reifies: reifies_id,
+                reifier,
+                parts,
+                expected_iris,
+                probe_hash,
+                src: t.src.clone(),
+            };
+            let est = candidates as f64;
+            let node = Node::leaf(Kind::ReifierScan(Box::new(spec)), vars, est, desc);
+            nodes.push(node)?;
+            triples.remove(ti);
+            unpacks.remove(ui);
+        }
+        Ok(())
+    }
+
     /// `GRAPH ?g { P }` can bind ?g as a scan column when P is a plain join group that
     /// does not mention ?g itself.
     fn simple_graph_group(&self, name: &NamedNodePattern, inner: &GraphPattern) -> bool {
@@ -4679,6 +4902,11 @@ impl<'a> Planner<'a> {
                 binds.push((v, c))?;
             }
         }
+
+        // Selective reifier index pushdown: fuse an explicit asserted `rdf:reifies`
+        // pattern in a single known graph with its top-level constant-IRI triple-term
+        // unpack into a direct `reifiers.bin` / `Delta::reifiers_ins` probe.
+        self.fuse_reifier_scans(&mut triples, &mut unpacks, &paths, &mut nodes, &filters)?;
 
         // A FILTER of the group tests the join of all its elements. It can run earlier, on
         // part of the join, when each of its variables has its final value there. A
@@ -5584,8 +5812,11 @@ impl<'a> Planner<'a> {
                         .iter()
                         .map(|n| Expr::Const(self.ctx.intern_term(&Term::NamedNode(n.clone()))))
                         .collect();
-                    let filters =
-                        vec![Expr::Not(Box::new(Expr::In(Box::new(Expr::Var(pv)), list)))];
+                    let filters = vec![Expr::Not(Box::new(Expr::in_expr(
+                        self.ctx,
+                        Box::new(Expr::Var(pv)),
+                        list,
+                    )))];
                     if let Some(built) = built {
                         self.retain_planning(built);
                     }
@@ -8760,7 +8991,7 @@ fn substitute(e: &mut Expr, v: VarId, c: Id) -> Result<()> {
             substitute(b, v, c)?;
         }
         Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => substitute(a, v, c)?,
-        Expr::In(a, l) => {
+        Expr::In(a, l, _) => {
             substitute(a, v, c)?;
             for e in l {
                 substitute(e, v, c)?;

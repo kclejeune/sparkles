@@ -242,7 +242,7 @@ fn impurity_with(
         | Expr::Cmp(a, b, _)
         | Expr::Arith(a, b, _) => impurity(a).or_else(|| impurity(b)),
         Expr::Not(a) | Expr::Neg(a) | Expr::Pos(a) => impurity(a),
-        Expr::In(a, l) => impurity(a).or_else(|| l.iter().find_map(impurity)),
+        Expr::In(a, l, _) => impurity(a).or_else(|| l.iter().find_map(impurity)),
         Expr::If(a, b, c) => impurity(a).or_else(|| impurity(b)).or_else(|| impurity(c)),
         Expr::Const(_) | Expr::Lit(..) | Expr::Var(_) | Expr::Bound(_) => None,
     }
