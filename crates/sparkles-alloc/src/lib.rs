@@ -35,8 +35,10 @@ unsafe impl GlobalAlloc for Mimalloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.align() <= WORD {
+            // SAFETY: `mi_malloc` returns a `WORD`-aligned block (or null on OOM), which satisfies `layout.align() <= WORD`.
             unsafe { sys::mi_malloc(layout.size()) as *mut u8 }
         } else {
+            // SAFETY: `layout.align()` is a valid power-of-two alignment from `Layout`.
             unsafe { sys::mi_malloc_aligned(layout.size(), layout.align()) as *mut u8 }
         }
     }
@@ -44,14 +46,17 @@ unsafe impl GlobalAlloc for Mimalloc {
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if layout.align() <= WORD {
+            // SAFETY: `mi_zalloc` returns a zeroed `WORD`-aligned block (or null on OOM), satisfying `layout.align() <= WORD`.
             unsafe { sys::mi_zalloc(layout.size()) as *mut u8 }
         } else {
+            // SAFETY: `layout.align()` is a valid power-of-two alignment from `Layout`.
             unsafe { sys::mi_zalloc_aligned(layout.size(), layout.align()) as *mut u8 }
         }
     }
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+        // SAFETY: `GlobalAlloc::dealloc` caller guarantees `ptr` is a live block allocated by mimalloc.
         unsafe { sys::mi_free(ptr as *mut c_void) }
     }
 
@@ -59,8 +64,10 @@ unsafe impl GlobalAlloc for Mimalloc {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let ptr = ptr as *mut c_void;
         if layout.align() <= WORD {
+            // SAFETY: caller guarantees `ptr` was allocated with `layout` (`align <= WORD`) via mimalloc.
             unsafe { sys::mi_realloc(ptr, new_size) as *mut u8 }
         } else {
+            // SAFETY: caller guarantees `ptr` was allocated with `layout` via mimalloc and `layout.align()` is a power of two.
             unsafe { sys::mi_realloc_aligned(ptr, new_size, layout.align()) as *mut u8 }
         }
     }
@@ -78,6 +85,7 @@ pub fn collect() {
 ///
 /// `ptr` must be a live block from mimalloc.
 pub unsafe fn usable_size(ptr: *const u8) -> usize {
+    // SAFETY: caller guarantees `ptr` points to a live block allocated by mimalloc.
     unsafe { sys::mi_usable_size(ptr as *const c_void) }
 }
 

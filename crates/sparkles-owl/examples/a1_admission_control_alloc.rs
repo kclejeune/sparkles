@@ -40,6 +40,7 @@ unsafe impl GlobalAlloc for Counting {
         if active {
             requested(layout.size());
         }
+        // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
         let p = unsafe { sparkles_alloc::Mimalloc.alloc(layout) };
         if active {
             if p.is_null() {
@@ -55,6 +56,7 @@ unsafe impl GlobalAlloc for Counting {
         if active {
             requested(layout.size());
         }
+        // SAFETY: caller upholds `GlobalAlloc::alloc_zeroed` layout preconditions.
         let p = unsafe { sparkles_alloc::Mimalloc.alloc_zeroed(layout) };
         if active {
             if p.is_null() {
@@ -69,6 +71,7 @@ unsafe impl GlobalAlloc for Counting {
         if ACTIVE.load(Ordering::Relaxed) {
             held(-(layout.size() as i64));
         }
+        // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`p` from `Mimalloc` with `layout`).
         unsafe { sparkles_alloc::Mimalloc.dealloc(p, layout) }
     }
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
@@ -76,6 +79,7 @@ unsafe impl GlobalAlloc for Counting {
         if active {
             requested(size);
         }
+        // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`p` from `Mimalloc` with `layout`).
         let replacement = unsafe { sparkles_alloc::Mimalloc.realloc(p, layout, size) };
         if active {
             if replacement.is_null() {

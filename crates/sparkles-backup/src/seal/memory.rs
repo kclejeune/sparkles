@@ -12,10 +12,11 @@ pub(crate) struct LockedKey {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     used: usize,
 }
-// The mapping is immutable after construction and remains owned until the last
-// shared reference drops. Drop has exclusive access and zeroes before unmapping.
+// SAFETY: the anonymous mapping is immutable after construction and remains owned until the
+// last shared reference drops; `Drop` has exclusive access and zeroizes before unmapping.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 unsafe impl Send for LockedKey {}
+// SAFETY: `&LockedKey` exposes only read-only access to the immutable anonymous mapping.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 unsafe impl Sync for LockedKey {}
 impl LockedKey {
@@ -35,12 +36,14 @@ impl LockedKey {
                     "macOS protected repository keys require zero soft and hard core-dump limits",
                 ));
             }
-            // SAFETY: anonymous private mapping; all failures unmap before returning.
+            // SAFETY: `sysconf(_SC_PAGESIZE)` has no pointer arguments or preconditions.
             let length = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             if length < 1 || bytes.is_empty() || bytes.len() > length as usize {
                 return Err(unavailable());
             }
             let length = length as usize;
+            // SAFETY: requests a fresh anonymous private mapping of `length` (one page) bytes;
+            // checked against `MAP_FAILED` and unmapped on every error path below.
             let mapping = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -54,22 +57,29 @@ impl LockedKey {
             if mapping == libc::MAP_FAILED {
                 return Err(unavailable());
             }
+            // SAFETY: `mapping` is a live anonymous mapping of `length` bytes owned here.
             let locked = unsafe { libc::mlock(mapping, length) } == 0;
             #[cfg(any(target_os = "linux", target_os = "android"))]
+            // SAFETY: `mapping` is a live page-aligned anonymous mapping of `length` bytes.
             let excluded =
                 locked && unsafe { libc::madvise(mapping, length, libc::MADV_DONTDUMP) } == 0;
             // Darwin's advice zeroes still-wired pages when the mapping is deleted.
             // Core exclusion comes from the verified process limits, not this advice.
             #[cfg(target_os = "macos")]
+            // SAFETY: `mapping` is a live page-aligned anonymous mapping of `length` bytes.
             let excluded = locked
                 && unsafe { libc::madvise(mapping, length, libc::MADV_ZERO_WIRED_PAGES) } == 0;
             if !excluded {
                 if locked {
+                    // SAFETY: `mapping` was locked for `length` bytes above and is exclusively owned here.
                     unsafe { libc::munlock(mapping, length) };
                 }
+                // SAFETY: `mapping` was mapped for `length` bytes above and is exclusively owned here.
                 unsafe { libc::munmap(mapping, length) };
                 return Err(unavailable());
             }
+            // SAFETY: `mapping` is a freshly allocated writable page with `bytes.len() <= length`,
+            // non-overlapping with `bytes`.
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.cast::<u8>(), bytes.len())
             };
@@ -122,6 +132,7 @@ pub(crate) fn core_dumps_disabled() -> bool {
     if unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) } != 0 {
         return false;
     }
+    // SAFETY: `getrlimit` returned 0 above, initializing `limits`.
     let limits = unsafe { limits.assume_init() };
     limits.rlim_cur == 0 && limits.rlim_max == 0
 }
@@ -144,6 +155,7 @@ mod macos_tests {
             unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) },
             0
         );
+        // SAFETY: `getrlimit` returned 0 above, initializing `limits`.
         unsafe { limits.assume_init() }
     }
 

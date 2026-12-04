@@ -336,16 +336,26 @@ fn a_forked_child_dropping_the_guard_keeps_the_parents_lock() {
     let guard = lock_database(dir.path()).unwrap();
     // A forked child shares the open file description, and with it the flock. Its
     // guard is a copy of the parent's ownership, not a logical owner of its own.
+    // SAFETY: `fork` has no pointer preconditions; the child immediately runs only
+    // async-signal-safe operations (`flock`/`close` in `guard`'s Drop) and `_exit(0)`,
+    // never touching Rust allocator/locking state or unwinding.
     let child = unsafe { libc::fork() };
     assert!(child >= 0, "fork failed");
     if child == 0 {
         // Only async-signal-safe work happens in the child: the guard's Drop is an
         // unlock and a close, followed by _exit without unwinding or atexit handlers.
+        // SAFETY: `&guard` is a valid aligned reference to an initialized `DatabaseLock`
+        // in the child's address space, and the child exits via `_exit(0)` so the
+        // original binding's `Drop` never runs (preventing a double-drop).
         let guard = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&guard) });
         drop(std::mem::ManuallyDrop::into_inner(guard));
+        // SAFETY: `_exit` is async-signal-safe and terminates the child immediately
+        // without running destructors or atexit handlers.
         unsafe { libc::_exit(0) };
     }
     let mut status = 0;
+    // SAFETY: `child` is a valid child PID returned by `fork` and `&mut status` is a
+    // valid writable pointer to a `c_int`.
     assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
     assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     assert!(

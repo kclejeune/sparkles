@@ -675,7 +675,9 @@ fn load_bytes(src: &Source) -> Result<Loaded<'_>> {
             } else if f.metadata()?.len() == 0 {
                 Ok(Loaded::Vec(Vec::new()))
             } else {
-                // SAFETY: read-only mapping of an input file for the duration of the parse.
+                // SAFETY: read-only mapping of an input file for the duration of the parse;
+                // assumes neither this process nor an external process modifies or truncates
+                // the file while mapped.
                 Ok(Loaded::Map(unsafe { Mmap::map(&f)? }))
             }
         }
@@ -704,7 +706,8 @@ fn buffer_stream(src: &Source, codec: Codec, raw: Box<dyn Read + Send>) -> Resul
     drop(head);
     std::io::copy(&mut decoded, &mut spill).map_err(crate::codec::io_error)?;
     spill.flush()?;
-    // SAFETY: the file is unnamed and only this process writes it, before the mapping.
+    // SAFETY: `spill` is an unlinked temporary file written and flushed by this process
+    // before mapping with no further writes while mapped, assuming no external modification.
     Ok(Loaded::Map(unsafe { Mmap::map(&spill)? }))
 }
 

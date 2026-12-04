@@ -338,7 +338,7 @@ pub(crate) mod fast {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
-            // SAFETY: as above.
+            // SAFETY: runtime detection confirmed the CPU supports `avx2` and `fma`.
             return unsafe { x86::l2sq(a, b) };
         }
         portable(a, b, |x, y| (x - y) * (x - y))
@@ -376,7 +376,7 @@ pub(crate) mod fast {
     pub fn dot_f16(a: &[u16], b: &[u16]) -> f32 {
         #[cfg(target_arch = "x86_64")]
         if f16_fast() {
-            // SAFETY: as above.
+            // SAFETY: `f16_fast()` confirmed the CPU supports `avx2`, `fma`, and `f16c`.
             return unsafe { x86::dot_f16(a, b) };
         }
         a.iter().zip(b).map(|(&x, &y)| f32_of(x) * f32_of(y)).sum()
@@ -387,7 +387,7 @@ pub(crate) mod fast {
     pub fn l2sq_f16(a: &[u16], b: &[u16]) -> f32 {
         #[cfg(target_arch = "x86_64")]
         if f16_fast() {
-            // SAFETY: as above.
+            // SAFETY: `f16_fast()` confirmed the CPU supports `avx2`, `fma`, and `f16c`.
             return unsafe { x86::l2sq_f16(a, b) };
         }
         a.iter()
@@ -561,8 +561,9 @@ pub(crate) mod fast {
         ) -> f32 {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
-            // SAFETY: every load reads 8 values below `n`, inside both slices.
             let load = |p: *const u16, o: usize| {
+                // SAFETY: every call satisfies `o + 8 <= n`, so 8 `u16` values (16 bytes)
+                // are in bounds of the slice; `_mm_loadu_si128` permits unaligned loads.
                 _mm256_cvtph_ps(unsafe { _mm_loadu_si128(p.add(o).cast()) })
             };
             let mut acc = [_mm256_setzero_ps(); 4];

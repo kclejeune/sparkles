@@ -71,12 +71,14 @@ impl Loaded {
             .map_err(|e| Error::Snapshot(format!("tokenizer.json: {e}")))?;
         tokenizer.with_padding(None);
 
-        // SAFETY: the files are memory-mapped while the tensors are copied out of them;
-        // a snapshot is not modified while it is in use (the store writes new snapshots
-        // to a staging directory and never rewrites a completed one).
+        // SAFETY: model weight files are staged into a temporary directory and published
+        // once without in-place mutation by Sparkles; this read-only mapping assumes no
+        // external process modifies or truncates the files while mapped.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&cfg.weights, dtype, &device) }
             .map_err(cerr)?;
         let weight_bytes = {
+            // SAFETY: read-only mapping of published model weight files that Sparkles never
+            // mutates in place; assumes no external process modifies or truncates them while mapped.
             let st = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&cfg.weights) }
                 .map_err(cerr)?;
             st.tensors()

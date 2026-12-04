@@ -271,15 +271,19 @@ fn watched() -> bool {
 // `Counting`, so the lock is never taken twice by one thread. Allocations on threads
 // that do not count take no lock. The lock serializes the counted threads' calls, which
 // the audit's fixtures accept.
+// SAFETY: every operation delegates to `System` with the caller's exact layout and pointer,
+// only touching atomics and the internal spin-lock without re-entering the allocator.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if !counted() {
+            // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
             return unsafe { System.alloc(l) };
         }
         // Whether the window is open is read under the lock, so a window that opens or
         // closes while this thread waits for it either counts the whole allocation or
         // none of it.
         locked(|| {
+            // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
             let p = unsafe { System.alloc(l) };
             pause(1);
             if !p.is_null() && OPEN.load(Ordering::Relaxed) {
@@ -290,9 +294,11 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         if !(counted() || watched()) {
+            // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`p` from `System` with `l`).
             return unsafe { System.dealloc(p, l) };
         }
         locked(|| {
+            // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`p` from `System` with `l`).
             unsafe { System.dealloc(p, l) };
             pause(2);
             forget(p as usize);
@@ -300,9 +306,11 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         if !(counted() || watched()) {
+            // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`p` from `System` with `l`).
             return unsafe { System.realloc(p, l, new) };
         }
         locked(|| {
+            // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`p` from `System` with `l`).
             let q = unsafe { System.realloc(p, l, new) };
             pause(3);
             if q.is_null() {

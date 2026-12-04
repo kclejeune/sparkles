@@ -1974,9 +1974,9 @@ const READS_PER_TURN: usize = 16;
 
 #[cfg(unix)]
 fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
-    // SAFETY: `fd` is an open descriptor this process owns, and the calls only read and
-    // set its status flags.
+    // SAFETY: `fd` is an open descriptor this process owns; `F_GETFL` only reads its flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: `fd` is an open descriptor this process owns; `F_SETFL` sets `O_NONBLOCK` on it.
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -2278,9 +2278,10 @@ impl ProcessGroup {
         if self.pid <= 0 {
             return Ok(true);
         }
-        // SAFETY: `info` is a zeroed `siginfo_t` that `waitid` fills, and `WNOWAIT`
-        // leaves the child waitable, so `Child::wait` still reaps it.
+        // SAFETY: `libc::siginfo_t` is a plain C struct valid when zero-initialized.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `&mut info` is valid writable storage for `waitid`, and `WNOWAIT` leaves
+        // the child waitable so `Child::wait` still reaps it.
         let r = unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -3758,6 +3759,7 @@ mod tests {
             .parse()
             .unwrap();
         let gone = (0..100).any(|_| {
+            // SAFETY: signal 0 only probes whether `pid` exists without delivering a signal.
             let dead = unsafe { libc::kill(pid, 0) } != 0;
             if !dead {
                 std::thread::sleep(Duration::from_millis(20));

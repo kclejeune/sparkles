@@ -3495,6 +3495,7 @@ mod dirfd_ops {
         }
 
         pub(super) fn dev_ino(&self) -> GitResult<(u64, u64)> {
+            // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized.
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             // SAFETY: `self.fd` is a valid open directory fd and `st` is valid writable memory.
             let rc = unsafe { libc::fstat(self.fd.as_raw_fd(), &mut st) };
@@ -3789,6 +3790,7 @@ mod dirfd_ops {
         }
 
         pub(super) fn lstat_at(&self, name: &CStr) -> io::Result<libc::stat> {
+            // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized.
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             // SAFETY: `self.fd` is a valid directory fd, `name` is NUL-terminated, `st` is writable.
             let rc = unsafe {
@@ -5058,6 +5060,7 @@ fn install_absent_noclobber(
 #[cfg(windows)]
 fn rename_path_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    // SAFETY: `MoveFileExW` matches the documented Win32 `kernel32` ABI signature.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;

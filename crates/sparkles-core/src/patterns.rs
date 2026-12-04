@@ -744,8 +744,9 @@ impl PatternFile {
         if len < HEADER + FOOTER {
             return Err(corrupt("shorter than its header"));
         }
-        // SAFETY: the file is never written after its generation is published, and a
-        // generation's files are removed only once no reader holds the generation
+        // SAFETY: Sparkles never modifies a generation's pattern file after publishing it
+        // and unlinks it only once no reader holds the generation; this read-only mapping
+        // assumes no external process modifies or truncates the file while mapped.
         let map = unsafe { memmap2::Mmap::map(&f)? };
         if &map[..8] != MAGIC {
             return Err(corrupt("not a pattern file (bad magic)"));

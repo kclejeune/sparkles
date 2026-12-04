@@ -265,6 +265,8 @@ impl Process {
     fn kill_group(&mut self) {
         #[cfg(unix)]
         if self.group > 0 {
+            // SAFETY: `self.group > 0` is our unreaped child's process group id; `kill`
+            // takes no pointers and sends `SIGKILL` to that process group.
             unsafe {
                 libc::kill(-self.group, libc::SIGKILL);
             }
@@ -316,9 +318,10 @@ impl Drop for Process {
 // outside the async state so only a primitive exit observation crosses awaits.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn provider_has_exited(pid: libc::pid_t) -> std::io::Result<bool> {
-    // SAFETY: waitid receives initialized storage for an owned child's status.
-    // WNOWAIT retains the child's identity until its group has been killed.
+    // SAFETY: `libc::siginfo_t` is a plain C struct valid when zero-initialized.
     let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    // SAFETY: `waitid` writes child status into the valid writable `&mut info` storage;
+    // `WNOWAIT` retains the child's identity until its group has been killed.
     let rc = unsafe {
         libc::waitid(
             libc::P_PID,
@@ -956,6 +959,7 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         tokio::time::timeout(Duration::from_secs(3), async {
+            // SAFETY: signal 0 only probes whether `pid` exists without delivering a signal.
             while unsafe { libc::kill(pid, 0) } == 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -996,6 +1000,7 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         });
         drop(runtime);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        // SAFETY: signal 0 only probes whether `pid` exists without delivering a signal.
         while unsafe { libc::kill(pid, 0) } == 0 {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1023,6 +1028,7 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
             fail_reaper_spawn: true,
         };
         drop(process);
+        // SAFETY: signal 0 only probes whether `pid` exists without delivering a signal.
         assert_eq!(
             unsafe { libc::kill(pid, 0) },
             -1,
@@ -1070,6 +1076,7 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         );
         let mut pids = pids.split_whitespace();
         let provider: libc::pid_t = pids.next().unwrap().parse().unwrap();
+        // SAFETY: signal 0 only probes whether `provider` exists without delivering a signal.
         assert_eq!(
             unsafe { libc::kill(provider, 0) },
             -1,

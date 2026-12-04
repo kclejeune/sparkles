@@ -21,8 +21,11 @@ fn record(bytes: usize) {
         OUTSIDE.fetch_max(bytes, Ordering::Relaxed);
     }
 }
+// SAFETY: every operation delegates directly to `System` with the caller's exact layout and
+// pointer, updating only `const`-initialized TLS `Cell`s and atomics without re-entering allocation.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             record(layout.size());
@@ -30,6 +33,7 @@ unsafe impl GlobalAlloc for Allocator {
         pointer
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc_zeroed` layout preconditions.
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             record(layout.size());
@@ -37,9 +41,11 @@ unsafe impl GlobalAlloc for Allocator {
         pointer
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`pointer` from `System` with `layout`).
         unsafe { System.dealloc(pointer, layout) };
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, bytes: usize) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`pointer` from `System` with `layout`).
         let pointer = unsafe { System.realloc(pointer, layout, bytes) };
         if !pointer.is_null() {
             record(bytes);

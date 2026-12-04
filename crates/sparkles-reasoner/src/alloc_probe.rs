@@ -59,8 +59,11 @@ pub(crate) fn without_counting<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+// SAFETY: delegates every operation to `System` with the caller's exact layout and pointer,
+// updating only atomics/const TLS counters without re-entering the allocator.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
         let p = unsafe { System.alloc(l) };
         if !p.is_null() {
             note_size(l.size());
@@ -70,6 +73,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc_zeroed` layout preconditions.
         let p = unsafe { System.alloc_zeroed(l) };
         if !p.is_null() {
             note_size(l.size());
@@ -79,11 +83,13 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`p` from `System` with `l`).
         unsafe { System.dealloc(p, l) };
         add(-(l.size() as isize));
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`p` from `System` with `l`).
         let q = unsafe { System.realloc(p, l, size) };
         if !q.is_null() {
             note_size(size);

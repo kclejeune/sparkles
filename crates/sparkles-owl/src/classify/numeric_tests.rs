@@ -202,6 +202,7 @@ fn reallocated(old: usize, new: usize) {
 // instrumentation is a constant-initialized thread-local Cell and never allocates.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
             allocated(layout.size());
@@ -209,6 +210,7 @@ unsafe impl GlobalAlloc for Counting {
         p
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc_zeroed` layout preconditions.
         let p = unsafe { System.alloc_zeroed(layout) };
         if !p.is_null() {
             allocated(layout.size());
@@ -218,10 +220,12 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         freed(layout.size());
         let address = p.addr();
+        // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`p` from `System` with `layout`).
         unsafe { System.dealloc(p, layout) };
         completed_deallocation(address, layout);
     }
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`p` from `System` with `layout`).
         let out = unsafe { System.realloc(p, layout, size) };
         if !out.is_null() {
             reallocated(layout.size(), size);

@@ -171,7 +171,7 @@ pub fn ensure_open_files(need: u64) -> crate::Result<()> {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    // SAFETY: getrlimit and setrlimit only read and write the struct passed to them
+    // SAFETY: `lim` is an initialized `libc::rlimit` valid for writes by `getrlimit`.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
         return Ok(());
     }
@@ -181,6 +181,7 @@ pub fn ensure_open_files(need: u64) -> crate::Result<()> {
     }
     if hard >= need {
         lim.rlim_cur = need.max(soft) as libc::rlim_t;
+        // SAFETY: `lim` is an initialized `libc::rlimit` valid for reads by `setrlimit`.
         if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) } == 0 {
             return Ok(());
         }
@@ -205,7 +206,8 @@ pub fn raise_open_file_limit() -> Option<u64> {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    // SAFETY: as in ensure_open_files
+    // SAFETY: `lim` and `want` are initialized `libc::rlimit` structs valid for
+    // `getrlimit` writes and `setrlimit` reads.
     unsafe {
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
             return None;
@@ -362,6 +364,7 @@ mod open_file_tests {
             rlim_cur: 0,
             rlim_max: 0,
         };
+        // SAFETY: `lim` is an initialized `libc::rlimit` valid for writes by `getrlimit`.
         assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
         let (soft, hard) = (lim.rlim_cur as u64, lim.rlim_max as u64);
         ensure_open_files(soft).unwrap();

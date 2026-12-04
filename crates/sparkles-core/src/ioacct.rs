@@ -807,8 +807,9 @@ mod profile {
     pub(super) fn faults() -> (u64, u64) {
         #[cfg(unix)]
         {
-            // SAFETY: an all-zero rusage is valid, and getrusage fills it
+            // SAFETY: `libc::rusage` is a plain C struct for which all-zero bytes are valid.
             let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: `&mut ru` points to valid writable `libc::rusage` storage for the call.
             if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 {
                 return (ru.ru_majflt as u64, ru.ru_minflt as u64);
             }

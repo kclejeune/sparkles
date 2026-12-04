@@ -238,6 +238,7 @@ pub(super) mod path_ops {
             volume: u64,
             file_id: [u8; 16],
         }
+        // SAFETY: `GetFileInformationByHandleEx` matches the documented Win32 `kernel32` ABI signature.
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetFileInformationByHandleEx(

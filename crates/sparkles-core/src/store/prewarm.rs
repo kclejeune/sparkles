@@ -313,7 +313,9 @@ fn resident_ranges(path: &Path, budget: &mut u64) -> Result<Vec<[u64; 2]>> {
     if meta.uid() != unsafe { libc::geteuid() } {
         return Ok(Vec::new());
     }
-    // SAFETY: the mapping is only passed to mincore, which reads no file data
+    // SAFETY: the mapping's bytes are never dereferenced (only its base address and
+    // length are passed to `mincore`), and Sparkles never mutates published generation
+    // files in place (assuming no external modification or truncation while mapped).
     let map = unsafe { memmap2::Mmap::map(&f)? };
     let len = map.len();
     if len == 0 {
@@ -374,7 +376,8 @@ fn read_ranges(path: &Path, ranges: &[[u64; 2]], stop: &dyn Fn() -> bool) -> Res
 fn will_need(f: &std::fs::File, off: u64, n: u64) {
     use std::os::fd::AsRawFd;
     // a hint only: a kernel that refuses it reads the ranges as before
-    // SAFETY: posix_fadvise reads no memory of this process
+    // SAFETY: `f` is a valid open file descriptor owned by this process and
+    // `posix_fadvise` accesses no process memory.
     unsafe {
         libc::posix_fadvise(
             f.as_raw_fd(),

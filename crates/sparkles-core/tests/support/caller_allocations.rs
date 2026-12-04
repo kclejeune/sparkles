@@ -107,6 +107,7 @@ fn record_dealloc(bytes: usize) {
 // cells and atomics are touched; no allocation, locking, or tracing occurs inside hooks.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             record_alloc(layout.size());
@@ -115,6 +116,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc_zeroed` layout preconditions.
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             record_alloc(layout.size());
@@ -123,6 +125,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`pointer` from `System` with `layout`).
         unsafe { System.dealloc(pointer, layout) };
         record_dealloc(layout.size());
     }
@@ -132,9 +135,13 @@ unsafe impl GlobalAlloc for Counting {
             let Ok(replacement) = Layout::from_size_align(size, layout.align()) else {
                 return std::ptr::null_mut();
             };
+            // SAFETY: caller guarantees `size > 0` for `GlobalAlloc::realloc`, so `replacement`
+            // is a valid non-zero layout.
             let moved = unsafe { System.alloc(replacement) };
             if !moved.is_null() {
                 record_alloc(size);
+                // SAFETY: `pointer` and `moved` are distinct live allocations of at least
+                // `layout.size().min(size)` bytes; `pointer` was allocated via `System` with `layout`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(pointer, moved, layout.size().min(size));
                     System.dealloc(pointer, layout);
@@ -146,6 +153,7 @@ unsafe impl GlobalAlloc for Counting {
         // Account both old and new blocks live together while `System.realloc` may move bytes.
         let live = GLOBAL_LIVE.fetch_add(size as isize, Ordering::SeqCst) + size as isize;
         GLOBAL_PEAK.fetch_max(live, Ordering::SeqCst);
+        // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`pointer` from `System` with `layout`).
         let q = unsafe { System.realloc(pointer, layout, size) };
         if q.is_null() {
             GLOBAL_LIVE.fetch_sub(size as isize, Ordering::SeqCst);

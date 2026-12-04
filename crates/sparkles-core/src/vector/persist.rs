@@ -78,9 +78,10 @@ impl<T: Pod> std::ops::Deref for Slice<T> {
     fn deref(&self) -> &[T] {
         match self {
             Slice::Owned(v) => v,
-            // SAFETY: `Mapped` slices are made only by `Mapped::slice`, which checks the
-            // bounds and the alignment; the mapping lives as long as `map` and its file
-            // is never changed in place.
+            // SAFETY: `Mapped` slices are constructed only by `Mapped::slice`, which
+            // validates byte bounds, `T` alignment, and little-endian support (`SUPPORTED`);
+            // `T: Pod` admits all bit patterns, and the mapping lives as long as `map`
+            // (under the mapping's assumption against external file mutation).
             Slice::Mapped { map, off, len } => unsafe {
                 std::slice::from_raw_parts(map.as_ptr().add(*off).cast::<T>(), *len)
             },
@@ -277,8 +278,9 @@ impl Mapped {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Problem::Missing),
             Err(e) => return Err(Problem::Unusable(format!("cannot be read: {e}"))),
         };
-        // SAFETY: files are written once (to a temporary name, then renamed) and never
-        // changed in place.
+        // SAFETY: Sparkles writes vector files to a temporary path, renames them into
+        // place, and never mutates them in place afterward; this read-only mapping assumes
+        // no external process modifies or truncates the file while mapped.
         let map = unsafe { memmap2::Mmap::map(&f) }
             .map_err(|e| Problem::Unusable(format!("cannot be mapped: {e}")))?;
         let n = map.len();

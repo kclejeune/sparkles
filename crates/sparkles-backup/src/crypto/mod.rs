@@ -91,6 +91,7 @@ mod worker_tests {
                 unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) },
                 0
             );
+            // SAFETY: `getrlimit` returned 0 above, initializing `limits`.
             unsafe { limits.assume_init() }
         }
         let before = limits();

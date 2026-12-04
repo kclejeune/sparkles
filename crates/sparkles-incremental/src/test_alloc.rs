@@ -81,6 +81,8 @@ impl Drop for FreeWatch {
 
 struct Observer;
 
+// SAFETY: delegates every operation to `System` with the caller's exact layout and pointer,
+// updating only `const`-initialized TLS `Cell`s via `try_with` without re-entering allocation.
 unsafe impl GlobalAlloc for Observer {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let s = layout.size();
@@ -102,6 +104,7 @@ unsafe impl GlobalAlloc for Observer {
                 c.set((on, next, peak));
             }
         });
+        // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
         unsafe { System.alloc(layout) }
     }
 
@@ -118,6 +121,7 @@ unsafe impl GlobalAlloc for Observer {
                 w.set((0, count + 1));
             }
         });
+        // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`ptr` from `System` with `layout`).
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -140,6 +144,7 @@ unsafe impl GlobalAlloc for Observer {
                 c.set((on, next, peak));
             }
         });
+        // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`ptr` from `System` with `layout`).
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }

@@ -41,8 +41,11 @@ const FAILURE_PANIC: jint = 1;
 /// The function table of the JVM's JNI 1.6 interface.
 ///
 /// # Safety
-/// `env` must be the environment the JVM passed to the current native call.
+/// `env` must be the valid, non-null `JNIEnv` pointer the JVM passed to the current native call,
+/// and the returned reference must not outlive that JNI call.
 unsafe fn jni<'a>(env: Env) -> &'a JNINativeInterface__1_6 {
+    // SAFETY: caller guarantees `env` is a valid non-null `JNIEnv` pointer whose function table
+    // remains live for the duration of the native call.
     unsafe { &(**env).v1_6 }
 }
 
@@ -56,6 +59,8 @@ unsafe fn borrow<'a, T>(handle: jlong) -> FfiResult<&'a T> {
     if handle == 0 {
         return Err(FfiError::new(ErrorKind::Invalid, "null native handle"));
     }
+    // SAFETY: `handle` is non-zero and caller guarantees it is a live UniFFI `Arc::into_raw`
+    // handle for `T` kept alive by the Kotlin call counter for `'a`.
     Ok(unsafe { &*(handle as u64 as usize as *const T) })
 }
 
@@ -67,9 +72,12 @@ fn handle<T: HandleAlloc<UniFfiTag>>(value: Arc<T>) -> jlong {
 /// Free an object that a handle owns, as UniFFI's `free` function does.
 ///
 /// # Safety
-/// The handle must be one UniFFI made for a `T`, and must not be used again.
+/// If non-zero, `handle` must be a valid, unconsumed UniFFI handle for `T`, and must not be
+/// used again after this call.
 unsafe fn free<T: HandleAlloc<UniFfiTag>>(handle: jlong) {
     if handle != 0 {
+        // SAFETY: `handle` is non-zero and caller transfers sole ownership of the live UniFFI
+        // handle for `T` so it is consumed and dropped exactly once.
         drop(unsafe { T::consume_handle(Handle::from_raw_unchecked(handle as u64)) });
     }
 }
@@ -78,10 +86,17 @@ unsafe fn free<T: HandleAlloc<UniFfiTag>>(handle: jlong) {
 /// define reading one, and so is a copy that left an exception pending, which then
 /// reaches Java in place of this error. An entry point reads its arrays before it
 /// borrows the object behind a handle.
+///
+/// # Safety
+/// `env` must be the valid `JNIEnv` for the current native call, and if non-null, `array`
+/// must be a valid JNI `jbyteArray` reference for `env`.
 unsafe fn read_bytes(env: Env, array: jbyteArray) -> FfiResult<Vec<u8>> {
     if array.is_null() {
         return Err(FfiError::new(ErrorKind::Malformed, "a null byte array"));
     }
+    // SAFETY: `env` is a valid `JNIEnv` and `array` is a non-null `jbyteArray`; `v` has
+    // capacity `n`, `GetByteArrayRegion` initializes all `n` bytes when no JNI exception is
+    // pending, and `set_len(n)` runs only after verifying `!ExceptionCheck`.
     unsafe {
         let f = jni(env);
         let n = (f.GetArrayLength)(env, array).max(0) as usize;
@@ -120,8 +135,13 @@ fn checked_jni_len_with(len: usize, max: usize) -> FfiResult<jsize> {
 
 /// A new Java `byte[]` with these bytes, or `Ok(null)` with an `OutOfMemoryError` pending
 /// when the JVM allocation fails. Returns an error when `bytes.len()` exceeds `max_bytes`.
+///
+/// # Safety
+/// `env` must be the valid `JNIEnv` for the current native call.
 unsafe fn new_bytes_with_limit(env: Env, bytes: &[u8], max_bytes: usize) -> FfiResult<jbyteArray> {
     let n = checked_jni_len_with(bytes.len(), max_bytes)?;
+    // SAFETY: `env` is a valid `JNIEnv`; `n == bytes.len()` fits in `jsize`, and
+    // `SetByteArrayRegion` reads `n` bytes from `bytes` only when `NewByteArray` succeeds.
     unsafe {
         let f = jni(env);
         let array = (f.NewByteArray)(env, n);
@@ -136,15 +156,24 @@ unsafe fn new_bytes_with_limit(env: Env, bytes: &[u8], max_bytes: usize) -> FfiR
 /// when the JVM allocation fails. Returns an error when `bytes.len() > MAX_JVM_BYTE_ARRAY_LEN`
 /// so the caller throws a Java exception instead of returning a silent `null` or hitting
 /// HotSpot's VM array-size limit.
+///
+/// # Safety
+/// `env` must be the valid `JNIEnv` for the current native call.
 unsafe fn new_bytes(env: Env, bytes: &[u8]) -> FfiResult<jbyteArray> {
+    // SAFETY: caller guarantees `env` is a valid `JNIEnv` for this native call.
     unsafe { new_bytes_with_limit(env, bytes, MAX_JVM_BYTE_ARRAY_LEN) }
 }
 
 /// Validate `out` is a non-null `long[]` of length at least 1 before mutating cursor state.
+///
+/// # Safety
+/// `env` must be the valid `JNIEnv` for the current native call, and if non-null, `out`
+/// must be a valid JNI `jlongArray` reference for `env`.
 unsafe fn check_out(env: Env, out: jlongArray) -> FfiResult<()> {
     if out.is_null() {
         return Err(FfiError::new(ErrorKind::Malformed, "a null output array"));
     }
+    // SAFETY: `env` is a valid `JNIEnv` and `out` is a non-null `jlongArray`.
     unsafe {
         let f = jni(env);
         let len = (f.GetArrayLength)(env, out);
@@ -165,8 +194,15 @@ unsafe fn check_out(env: Env, out: jlongArray) -> FfiResult<()> {
 }
 
 /// Store `value` in `out[0]`, refusing null or empty arrays and surfacing JNI exceptions.
+///
+/// # Safety
+/// `env` must be the valid `JNIEnv` for the current native call, and if non-null, `out`
+/// must be a valid JNI `jlongArray` reference for `env`.
 unsafe fn set_out(env: Env, out: jlongArray, value: jlong) -> FfiResult<()> {
+    // SAFETY: caller guarantees `env` and (if non-null) `out` are valid JNI handles.
     unsafe { check_out(env, out) }?;
+    // SAFETY: `check_out` verified `out` is a non-null `jlongArray` of length >= 1, and
+    // `&value` is a valid pointer to one `jlong`.
     unsafe {
         let f = jni(env);
         (f.SetLongArrayRegion)(env, out, 0, 1, &value);
@@ -199,7 +235,13 @@ fn fallback_throw_payload(kind: jint) -> Vec<u8> {
 }
 
 /// Throw a `SparklesJniFailure` unless an exception is pending already.
+///
+/// # Safety
+/// `env` must be the valid `JNIEnv` for the current native call.
 unsafe fn throw(env: Env, kind: jint, payload: &[u8]) {
+    // SAFETY: caller guarantees `env` is a valid `JNIEnv`; all class/method/signature strings
+    // are NUL-terminated static C literals, every JNI handle is checked non-null before use,
+    // and `args` matches the `(I[B)V` constructor signature for the duration of `NewObjectA`.
     unsafe {
         let f = jni(env);
         if (f.ExceptionCheck)(env) {
@@ -256,11 +298,15 @@ fn call<R>(env: Env, failed: R, f: impl FnOnce() -> FfiResult<R>) -> R {
         Ok(Err(e)) => {
             let mut buf = Vec::new();
             <FfiError as Lower<UniFfiTag>>::write(e, &mut buf);
+            // SAFETY: `call` is invoked only from JNI entry points (or the mock JNI harness)
+            // with the active call's valid `JNIEnv`.
             unsafe { throw(env, FAILURE_ERROR, &buf) };
             failed
         }
         Err(panic) => {
             let message = panic_message(panic.as_ref());
+            // SAFETY: `call` is invoked only from JNI entry points (or the mock JNI harness)
+            // with the active call's valid `JNIEnv`.
             unsafe { throw(env, FAILURE_PANIC, message.as_bytes()) };
             failed
         }
@@ -282,6 +328,7 @@ fn utf8(bytes: Vec<u8>) -> FfiResult<String> {
 // The entry points. Their names follow JNI's mangling of
 // io.github.kclejeune.sparkles.jena.internal.ffi.SparklesJni.
 
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_abiVersion(
     _env: Env,
@@ -290,6 +337,7 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     ABI_VERSION
 }
 
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_beginRead(
     env: Env,
@@ -297,12 +345,15 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     dataset: jlong,
 ) -> jlong {
     call(env, 0, || {
+        // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         Ok(handle(ds.begin_read()))
     })
 }
 
 /// Whether the dataset applies RDFS on read, which the small-query routing checks per query.
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_rdfsEnabledNative(
     env: Env,
@@ -310,11 +361,14 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     dataset: jlong,
 ) -> jboolean {
     call(env, false, || {
+        // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         Ok(ds.rdfs_enabled())
     })
 }
 
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_containsHead(
     env: Env,
@@ -323,12 +377,16 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     pattern: jbyteArray,
 ) -> jboolean {
     call(env, false, || {
+        // SAFETY: `env` and `pattern` (if non-null) are valid JNI handles for this call.
         let pattern = unsafe { read_bytes(env, pattern) }?;
+        // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         ds.contains(pattern)
     })
 }
 
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_containsRead(
     env: Env,
@@ -337,13 +395,17 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     pattern: jbyteArray,
 ) -> jboolean {
     call(env, false, || {
+        // SAFETY: `env` and `pattern` (if non-null) are valid JNI handles for this call.
         let pattern = unsafe { read_bytes(env, pattern) }?;
+        // SAFETY: Kotlin passes a UniFFI `FfiReadTxn` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let t = unsafe { borrow::<FfiReadTxn>(txn) }?;
         t.contains(pattern)
     })
 }
 
 /// The answers of a batch of probes on the head snapshot, one byte per pattern.
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_containsAllHead(
     env: Env,
@@ -352,14 +414,19 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     patterns: jbyteArray,
 ) -> jbyteArray {
     call(env, null_mut(), || {
+        // SAFETY: `env` and `patterns` (if non-null) are valid JNI handles for this call.
         let patterns = unsafe { read_bytes(env, patterns) }?;
+        // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         let found = ds.contains_all(patterns)?;
+        // SAFETY: `env` is the valid `JNIEnv` for this native call.
         unsafe { new_bytes(env, &found) }
     })
 }
 
 /// The answers of a batch of probes in a read transaction, one byte per pattern.
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_containsAllRead(
     env: Env,
@@ -368,29 +435,41 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     patterns: jbyteArray,
 ) -> jbyteArray {
     call(env, null_mut(), || {
+        // SAFETY: `env` and `patterns` (if non-null) are valid JNI handles for this call.
         let patterns = unsafe { read_bytes(env, patterns) }?;
+        // SAFETY: Kotlin passes a UniFFI `FfiReadTxn` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let t = unsafe { borrow::<FfiReadTxn>(txn) }?;
         let found = t.contains_all(patterns)?;
+        // SAFETY: `env` is the valid `JNIEnv` for this native call.
         unsafe { new_bytes(env, &found) }
     })
 }
 
 /// The first batch of a `find`, with the cursor's handle (0 when the batch held every
 /// match) in `out[0]`. Frees the cursor handle if writing `out[0]` fails.
+///
+/// # Safety
+/// `env` must be the valid `JNIEnv` for the current native call, and if non-null, `out`
+/// must be a valid JNI `jlongArray` reference for `env`.
 unsafe fn find_result(env: Env, r: crate::FindResult, out: jlongArray) -> FfiResult<jbyteArray> {
+    // SAFETY: caller guarantees `env` is a valid `JNIEnv` for this native call.
     let array = unsafe { new_bytes(env, &r.batch) }?;
     if array.is_null() {
         // the cursor is dropped here, and the pending OutOfMemoryError reaches Java
         return Ok(null_mut());
     }
     let cursor_handle = r.cursor.map_or(0, handle);
+    // SAFETY: caller guarantees `env` and (if non-null) `out` are valid JNI handles.
     if let Err(err) = unsafe { set_out(env, out, cursor_handle) } {
+        // SAFETY: `cursor_handle` was created above and never exposed to Java because `set_out` failed.
         unsafe { free::<FfiCursor>(cursor_handle) };
         return Err(err);
     }
     Ok(array)
 }
 
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_findHead(
     env: Env,
@@ -401,14 +480,20 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     out: jlongArray,
 ) -> jbyteArray {
     call(env, null_mut(), || {
+        // SAFETY: `env` and `pattern` (if non-null) are valid JNI handles for this call.
         let pattern = unsafe { read_bytes(env, pattern) }?;
+        // SAFETY: `env` and `out` (if non-null) are valid JNI handles for this call.
         unsafe { check_out(env, out) }?;
+        // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         let r = ds.find(pattern, first_rows.max(0) as u32)?;
+        // SAFETY: `env` and `out` are valid JNI handles for this call.
         unsafe { find_result(env, r, out) }
     })
 }
 
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_findRead(
     env: Env,
@@ -419,10 +504,15 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     out: jlongArray,
 ) -> jbyteArray {
     call(env, null_mut(), || {
+        // SAFETY: `env` and `pattern` (if non-null) are valid JNI handles for this call.
         let pattern = unsafe { read_bytes(env, pattern) }?;
+        // SAFETY: `env` and `out` (if non-null) are valid JNI handles for this call.
         unsafe { check_out(env, out) }?;
+        // SAFETY: Kotlin passes a UniFFI `FfiReadTxn` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let t = unsafe { borrow::<FfiReadTxn>(txn) }?;
         let r = t.find(pattern, first_rows.max(0) as u32)?;
+        // SAFETY: `env` and `out` are valid JNI handles for this call.
         unsafe { find_result(env, r, out) }
     })
 }
@@ -435,9 +525,13 @@ fn cursor_next_with_limit(
     max_bytes: usize,
 ) -> jbyteArray {
     call(env, null_mut(), || {
+        // SAFETY: Kotlin passes a UniFFI `FfiCursor` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let c = unsafe { borrow::<FfiCursor>(cursor) }?;
+        // SAFETY: `env` and `out` (if non-null) are valid JNI handles for this call.
         unsafe { check_out(env, out) }?;
         let array = c.next_batch_deliver(max_rows.max(0) as u32, |b| {
+            // SAFETY: `env` is the valid `JNIEnv` for this native call.
             let array = match unsafe { new_bytes_with_limit(env, &b.batch, max_bytes) } {
                 Ok(array) => array,
                 Err(err) => return DeliverResult::Terminal(err),
@@ -446,6 +540,7 @@ fn cursor_next_with_limit(
                 // Pending JVM OutOfMemoryError: keep the encoded batch staged for retry.
                 return DeliverResult::Retryable(None);
             }
+            // SAFETY: `env` and `out` are valid JNI handles for this call.
             if let Err(err) = unsafe { set_out(env, out, b.done as jlong) } {
                 return DeliverResult::Retryable(Some(err));
             }
@@ -460,6 +555,7 @@ fn cursor_next_with_limit(
 /// failures (rejecting incompatible smaller retry row limits before delivery), and
 /// transitions the cursor into a terminal error state releasing its buffer if the encoded
 /// batch permanently exceeds JNI's `byte[]` length limit.
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorNext(
     env: Env,
@@ -471,6 +567,7 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     cursor_next_with_limit(env, cursor, max_rows, out, MAX_JVM_BYTE_ARRAY_LEN)
 }
 
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_prepareHead(
     env: Env,
@@ -480,13 +577,18 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     options: jbyteArray,
 ) -> jlong {
     call(env, 0, || {
+        // SAFETY: `env` and `text` (if non-null) are valid JNI handles for this call.
         let text = utf8(unsafe { read_bytes(env, text) }?)?;
+        // SAFETY: `env` and `options` (if non-null) are valid JNI handles for this call.
         let opts = query_opts(&unsafe { read_bytes(env, options) }?)?;
+        // SAFETY: Kotlin passes a UniFFI `FfiDataset` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
         Ok(handle(ds.prepare_query(text, opts)?))
     })
 }
 
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_prepareRead(
     env: Env,
@@ -496,14 +598,19 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     options: jbyteArray,
 ) -> jlong {
     call(env, 0, || {
+        // SAFETY: `env` and `text` (if non-null) are valid JNI handles for this call.
         let text = utf8(unsafe { read_bytes(env, text) }?)?;
+        // SAFETY: `env` and `options` (if non-null) are valid JNI handles for this call.
         let opts = query_opts(&unsafe { read_bytes(env, options) }?)?;
+        // SAFETY: Kotlin passes a UniFFI `FfiReadTxn` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let t = unsafe { borrow::<FfiReadTxn>(txn) }?;
         Ok(handle(t.prepare_query(text, opts)?))
     })
 }
 
 /// `FfiQuery::execute_with`, its `Execution` in UniFFI's serialization of the record.
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_execute(
     env: Env,
@@ -513,14 +620,18 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     auto: jboolean,
 ) -> jbyteArray {
     call(env, null_mut(), || {
+        // SAFETY: Kotlin passes a UniFFI `FfiQuery` handle (or 0, rejected by `borrow`)
+        // while holding its UniFFI call counter for the duration of this JNI call.
         let q = unsafe { borrow::<FfiQuery>(query) }?;
         let e = q.execute_with(first_rows.max(0) as u32, auto)?;
         let mut buf = Vec::with_capacity(e.batch.len() + 64);
         <Execution as Lower<UniFfiTag>>::write(e, &mut buf);
+        // SAFETY: `env` is the valid `JNIEnv` for this native call.
         unsafe { new_bytes(env, &buf) }
     })
 }
 
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_freeReadTxnNative(
     env: Env,
@@ -528,11 +639,14 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     txn: jlong,
 ) {
     call(env, (), || {
+        // SAFETY: Kotlin transfers ownership of a live UniFFI `FfiReadTxn` handle (or 0)
+        // exactly once when the wrapper's call counter reaches zero.
         unsafe { free::<FfiReadTxn>(txn) };
         Ok(())
     })
 }
 
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_freeQueryNative(
     env: Env,
@@ -540,11 +654,14 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     query: jlong,
 ) {
     call(env, (), || {
+        // SAFETY: Kotlin transfers ownership of a live UniFFI `FfiQuery` handle (or 0)
+        // exactly once when the wrapper's call counter reaches zero.
         unsafe { free::<FfiQuery>(query) };
         Ok(())
     })
 }
 
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_freeCursorNative(
     env: Env,
@@ -552,6 +669,8 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     cursor: jlong,
 ) {
     call(env, (), || {
+        // SAFETY: Kotlin transfers ownership of a live UniFFI `FfiCursor` handle (or 0)
+        // exactly once when the wrapper's call counter reaches zero.
         unsafe { free::<FfiCursor>(cursor) };
         Ok(())
     })
@@ -559,6 +678,7 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
 
 /// A check of the failure paths: `kind` 1 fails with an error, 2 panics, and others
 /// return `kind`.
+// SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_selfTestNative(
     env: Env,
@@ -584,6 +704,7 @@ mod tests {
             let address = Arc::as_ptr(&value) as usize as jlong;
             let h = handle(value);
             assert_eq!(h, address);
+            // SAFETY: `h` is the live UniFFI handle allocated above and is freed once here.
             unsafe { free::<T>(h) };
         }
         let ds = FfiDataset::memory(crate::DatasetOptions {
@@ -666,18 +787,22 @@ mod tests {
             static STATE: RefCell<MockState> = RefCell::new(MockState::default());
         }
 
+        // SAFETY: test mock JNI function matching the JNI table ABI; panics if reached.
         unsafe extern "system" fn unimplemented_jni() {
             panic!("unexpected JNI table call in test");
         }
 
+        // SAFETY: test mock matching JNI `ExceptionCheck` ABI; reads only thread-local `STATE`.
         unsafe extern "system" fn exception_check(_env: Env) -> jboolean {
             STATE.with(|s| s.borrow().pending_exception)
         }
 
+        // SAFETY: test mock matching JNI `FindClass` ABI; returns a non-null sentinel class tag.
         unsafe extern "system" fn find_class(_env: Env, _name: *const c_char) -> jclass {
             1usize as jclass
         }
 
+        // SAFETY: test mock matching JNI `GetMethodID` ABI; returns a non-null sentinel method tag.
         unsafe extern "system" fn get_method_id(
             _env: Env,
             _class: jclass,
@@ -687,6 +812,7 @@ mod tests {
             2usize as jmethodID
         }
 
+        // SAFETY: test mock matching JNI `NewByteArray` ABI; allocates a mock buffer in `STATE`.
         unsafe extern "system" fn new_byte_array(_env: Env, len: jsize) -> jbyteArray {
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
@@ -699,6 +825,8 @@ mod tests {
             })
         }
 
+        // SAFETY: test mock matching JNI `SetByteArrayRegion` ABI; caller passes a valid
+        // readable buffer `buf` of at least `len` bytes and a valid mock array tag `array`.
         unsafe extern "system" fn set_byte_array_region(
             _env: Env,
             array: jbyteArray,
@@ -707,6 +835,7 @@ mod tests {
             buf: *const jbyte,
         ) {
             let idx = (array as usize).checked_sub(1).unwrap();
+            // SAFETY: JNI `SetByteArrayRegion` caller guarantees `buf` is valid for `len` bytes.
             let src = unsafe { std::slice::from_raw_parts(buf as *const u8, len as usize) };
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
@@ -715,6 +844,7 @@ mod tests {
             });
         }
 
+        // SAFETY: test mock matching JNI `GetArrayLength` ABI; inspects thread-local `STATE`.
         unsafe extern "system" fn get_array_length(_env: Env, array: jarray) -> jsize {
             if array as usize == LONG_ARRAY_TAG {
                 return STATE.with(|s| s.borrow().long_array_len);
@@ -723,6 +853,8 @@ mod tests {
             STATE.with(|s| s.borrow().arrays[idx].len() as jsize)
         }
 
+        // SAFETY: test mock matching JNI `GetByteArrayRegion` ABI; caller passes a writable
+        // destination buffer `buf` of at least `len` bytes and a valid mock array tag `array`.
         unsafe extern "system" fn get_byte_array_region(
             _env: Env,
             array: jbyteArray,
@@ -734,12 +866,15 @@ mod tests {
             STATE.with(|s| {
                 let st = s.borrow();
                 let src = &st.arrays[idx][start as usize..start as usize + len as usize];
+                // SAFETY: caller provides a writable, non-overlapping buffer `buf` of `len` bytes.
                 unsafe {
                     std::ptr::copy_nonoverlapping(src.as_ptr(), buf as *mut u8, src.len());
                 }
             });
         }
 
+        // SAFETY: test mock matching JNI `SetLongArrayRegion` ABI; caller passes a valid
+        // readable pointer `buf` to at least one `jlong`.
         unsafe extern "system" fn set_long_array_region(
             _env: Env,
             _array: jlongArray,
@@ -752,18 +887,23 @@ mod tests {
                 if st.fail_set_long {
                     st.pending_exception = true;
                 } else {
+                    // SAFETY: JNI `SetLongArrayRegion` caller guarantees `buf` points to an initialized `jlong`.
                     st.last_long_out = Some(unsafe { *buf });
                 }
             });
         }
 
+        // SAFETY: test mock matching JNI `NewObjectA` ABI for `(I[B)V`; caller passes `args`
+        // pointing to two initialized `jvalue`s (`i: jint`, `l: jbyteArray`).
         unsafe extern "system" fn new_object_a(
             _env: Env,
             _class: jclass,
             _method: jmethodID,
             args: *const jvalue,
         ) -> jobject {
+            // SAFETY: `throw` passes a 2-element `[jvalue; 2]` whose first element holds `.i`.
             let kind = unsafe { (*args).i };
+            // SAFETY: `throw` passes a 2-element `[jvalue; 2]` whose second element holds `.l` (`jbyteArray`).
             let arr = unsafe { (*args.add(1)).l as jbyteArray };
             let idx = (arr as usize).checked_sub(1).unwrap();
             STATE.with(|s| {
@@ -774,6 +914,7 @@ mod tests {
             3usize as jobject
         }
 
+        // SAFETY: test mock matching JNI `Throw` ABI; records pending exception in `STATE`.
         unsafe extern "system" fn throw_obj(_env: Env, _obj: jthrowable) -> jint {
             STATE.with(|s| s.borrow_mut().pending_exception = true);
             0
@@ -792,7 +933,9 @@ mod tests {
                 let words =
                     std::mem::size_of::<JNINativeInterface_>() / std::mem::size_of::<usize>();
                 let mut raw = vec![unimplemented_jni as *const () as usize; words];
-                // SAFETY: JNINativeInterface_ is a C struct of pointer-sized fields.
+                // SAFETY: `JNINativeInterface_` is a C struct of pointer-sized function/data
+                // slots, `raw` has exact size `size_of::<JNINativeInterface_>()`, and copying
+                // non-null function pointers initializes every slot before `assume_init`.
                 let mut table: Box<JNINativeInterface_> = unsafe {
                     let mut boxed = Box::<JNINativeInterface_>::new_uninit();
                     std::ptr::copy_nonoverlapping(
@@ -1054,6 +1197,7 @@ mod tests {
         // 1. Null `out` array: must refuse cleanly and drop the cursor.
         let mut h = mock_jni::Harness::new();
         let (r, weak) = make_find();
+        // SAFETY: `h.env()` is a valid mock `JNIEnv` and `find_result` rejects null `out`.
         let res = call(h.env(), null_mut(), || unsafe {
             find_result(h.env(), r, null_mut())
         });
@@ -1065,6 +1209,7 @@ mod tests {
         // 2. Zero-length `out` array: must refuse cleanly and drop the cursor.
         let out_short = h.set_long_array(0, false);
         let (r, weak) = make_find();
+        // SAFETY: `h.env()` and `out_short` are valid handles from the mock JNI harness.
         let res = call(h.env(), null_mut(), || unsafe {
             find_result(h.env(), r, out_short)
         });
@@ -1077,6 +1222,7 @@ mod tests {
         //    and preserve the pending exception.
         let out_fail = h.set_long_array(1, true);
         let (r, weak) = make_find();
+        // SAFETY: `h.env()` and `out_fail` are valid handles from the mock JNI harness.
         let res = call(h.env(), null_mut(), || unsafe {
             find_result(h.env(), r, out_fail)
         });
@@ -1192,6 +1338,7 @@ mod tests {
         assert!(!arr3.is_null());
         assert_eq!(h.bytes_of(arr3), ref_b3.batch);
         assert_eq!(h.last_long_out(), Some(1));
+        // SAFETY: `c1` is the live UniFFI `FfiCursor` handle allocated above, freed once here.
         unsafe { free::<FfiCursor>(c1) };
 
         // 2. `NewByteArray` OOM stages batch 2; retry delivers the exact staged batch 2 and 3.
@@ -1232,6 +1379,7 @@ mod tests {
         assert!(!arr3.is_null());
         assert_eq!(h.bytes_of(arr3), ref_b3.batch);
         assert_eq!(h.last_long_out(), Some(1));
+        // SAFETY: `c2` is the live UniFFI `FfiCursor` handle allocated above, freed once here.
         unsafe { free::<FfiCursor>(c2) };
 
         // 3. `SetLongArrayRegion` exception stages batch 2; retry delivers exact batch 2 and 3.
@@ -1271,6 +1419,7 @@ mod tests {
         assert!(!arr3.is_null());
         assert_eq!(h.bytes_of(arr3), ref_b3.batch);
         assert_eq!(h.last_long_out(), Some(1));
+        // SAFETY: `c3` is the live UniFFI `FfiCursor` handle allocated above, freed once here.
         unsafe { free::<FfiCursor>(c3) };
     }
 
@@ -1353,6 +1502,7 @@ mod tests {
         assert!(!arr.is_null());
         assert_eq!(h.bytes_of(arr), ref_two.batch);
         assert_eq!(h.last_long_out(), Some(1));
+        // SAFETY: `c` is the live UniFFI `FfiCursor` handle allocated above, freed once here.
         unsafe { free::<FfiCursor>(c) };
     }
 
@@ -1413,6 +1563,7 @@ mod tests {
         assert!(pending && kind == Some(FAILURE_ERROR));
         assert_eq!(err.unwrap().kind(), ErrorKind::Other);
 
+        // SAFETY: `c` is the live UniFFI `FfiCursor` handle allocated above, freed once here.
         unsafe { free::<FfiCursor>(c) };
     }
 }
