@@ -7,13 +7,15 @@
 //! already in reverse topological order), and propagates reachability across the DAG using
 //! cache-friendly striped 64-bit bitsets.
 //!
-//! If the predicate graph exceeds the working memory budget, or if the path is counted
+//! All scratch, CSR, Tarjan, DAG, active-source, and bitset buffers are admitted by
+//! physical capacity before allocation (including reallocation overlap). If the predicate
+//! graph exceeds the working memory budget, or if the path is counted
 //! (`spec.count.is_some()`), single-step (`spec.max_one`), or uses a complex non-simple
 //! edge plan (`spec.simple.is_none() && spec.preds.is_none()`), [`try_eval_var_var`]
-//! leaves `out` unchanged and returns `Ok(false)` so the caller falls back cleanly to
-//! streaming per-node BFS.
+//! rolls back any provisional output storage and returns `Ok(false)` so the caller falls
+//! back cleanly to streaming per-node BFS.
 
-use super::ctx::Ctx;
+use super::ctx::{Charge, Ctx};
 use super::exec::{StartNodes, is_node_in_graph};
 use super::plan::{GraphFilter, PathSpec};
 use super::table::{Table, VarId};
@@ -35,7 +37,7 @@ const TARGET_STRIPE_BYTES: u64 = 16 << 20;
 /// Maximum stripes allowed before falling back to per-node BFS to avoid excessive DAG scans.
 const MAX_STRIPES: usize = 256;
 
-/// Cancellation poll stride in inner loops.
+/// Cancellation poll stride in inner loops (rows, edges, or bitset words).
 const CHECK_STRIDE: usize = 4_096;
 
 #[inline]
@@ -48,40 +50,223 @@ fn is_memory_budget_error(err: &Error) -> bool {
 }
 
 #[inline]
-fn push_pair(
+fn vec_bytes<T>(v: &Vec<T>) -> u64 {
+    (v.capacity() as u64).saturating_mul(std::mem::size_of::<T>() as u64)
+}
+
+/// Reserve room for `more` elements in `vec`, admitting reallocation overlap
+/// (`other_bytes + old_cap + new_cap`) against `budget_cap` and `charge` BEFORE growing.
+///
+/// Returns `Ok(true)` if the reservation succeeded, `Ok(false)` if it would exceed
+/// `budget_cap` or the query/server memory budget (leaving `vec` unchanged), or `Err` for
+/// non-memory errors.
+#[cold]
+fn reserve_budgeted<T>(
+    vec: &mut Vec<T>,
+    more: usize,
+    budget_cap: u64,
+    charge: &Charge<'_>,
+    other_bytes: u64,
+) -> Result<bool> {
+    if vec.capacity() - vec.len() >= more {
+        return Ok(true);
+    }
+    let elem = std::mem::size_of::<T>() as u64;
+    let old_bytes = vec_bytes(vec);
+    let Some(need) = vec.len().checked_add(more) else {
+        return Ok(false);
+    };
+    let target = need.max(vec.capacity().saturating_mul(2)).max(64);
+    let try_grow = |vec: &mut Vec<T>, cap: usize| -> Result<bool> {
+        let new_bytes = (cap as u64).saturating_mul(elem);
+        let peak = other_bytes
+            .saturating_add(old_bytes)
+            .saturating_add(new_bytes);
+        if peak > budget_cap {
+            return Ok(false);
+        }
+        match charge.resize(peak) {
+            Ok(()) => {}
+            Err(e) if is_memory_budget_error(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        if vec.try_reserve_exact(cap - vec.len()).is_err() {
+            let _ = charge.resize(other_bytes.saturating_add(old_bytes));
+            return Ok(false);
+        }
+        let actual = other_bytes.saturating_add(vec_bytes(vec));
+        if actual > budget_cap {
+            let _ = charge.resize(actual);
+            return Ok(false);
+        }
+        match charge.resize(actual) {
+            Ok(()) => Ok(true),
+            Err(e) if is_memory_budget_error(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    if try_grow(vec, target)? {
+        return Ok(true);
+    }
+    if target > need {
+        return try_grow(vec, need);
+    }
+    Ok(false)
+}
+
+/// Allocate an exact-capacity `Vec<T>` of length `len` filled with `fill`, admitting
+/// `other_bytes + len * size_of::<T>()` against `budget_cap` and `charge` beforehand.
+fn alloc_filled_budgeted<T: Clone>(
+    len: usize,
+    fill: T,
+    budget_cap: u64,
+    charge: &Charge<'_>,
+    other_bytes: u64,
+) -> Result<Option<Vec<T>>> {
+    let bytes = (len as u64).saturating_mul(std::mem::size_of::<T>() as u64);
+    let total = other_bytes.saturating_add(bytes);
+    if total > budget_cap {
+        return Ok(None);
+    }
+    match charge.resize(total) {
+        Ok(()) => {}
+        Err(e) if is_memory_budget_error(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut v = Vec::new();
+    if v.try_reserve_exact(len).is_err() {
+        let _ = charge.resize(other_bytes);
+        return Ok(None);
+    }
+    v.resize(len, fill);
+    let actual = other_bytes.saturating_add(vec_bytes(&v));
+    if actual > budget_cap {
+        drop(v);
+        let _ = charge.resize(other_bytes);
+        return Ok(None);
+    }
+    match charge.resize(actual) {
+        Ok(()) => Ok(Some(v)),
+        Err(e) if is_memory_budget_error(&e) => {
+            drop(v);
+            let _ = charge.resize(other_bytes);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Allocate an empty `Vec<T>` with exact capacity `cap`, admitting `other_bytes + bytes`
+/// against `budget_cap` and `charge` beforehand.
+fn alloc_cap_budgeted<T>(
+    cap: usize,
+    budget_cap: u64,
+    charge: &Charge<'_>,
+    other_bytes: u64,
+) -> Result<Option<Vec<T>>> {
+    let bytes = (cap as u64).saturating_mul(std::mem::size_of::<T>() as u64);
+    let total = other_bytes.saturating_add(bytes);
+    if total > budget_cap {
+        return Ok(None);
+    }
+    match charge.resize(total) {
+        Ok(()) => {}
+        Err(e) if is_memory_budget_error(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut v = Vec::new();
+    if v.try_reserve_exact(cap).is_err() {
+        let _ = charge.resize(other_bytes);
+        return Ok(None);
+    }
+    let actual = other_bytes.saturating_add(vec_bytes(&v));
+    if actual > budget_cap {
+        drop(v);
+        let _ = charge.resize(other_bytes);
+        return Ok(None);
+    }
+    match charge.resize(actual) {
+        Ok(()) => Ok(Some(v)),
+        Err(e) if is_memory_budget_error(&e) => {
+            drop(v);
+            let _ = charge.resize(other_bytes);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Output column configuration for emitting `(s, o)` pairs from a property path.
+#[derive(Clone, Copy)]
+struct EmitTarget {
     sv: Option<VarId>,
     ov: Option<VarId>,
     gid: Option<Id>,
-    s: u64,
-    o: u64,
-    out: &mut Table,
-) {
-    if sv.is_some() && sv == ov && s != o {
+}
+
+#[inline]
+fn push_pair(emit: EmitTarget, s: u64, o: u64, out: &mut Table) {
+    if emit.sv.is_some() && emit.sv == emit.ov && s != o {
         return;
     }
     let mut row = [Id::UNDEF; 3];
     let mut len = 0;
-    if sv.is_some() {
+    if emit.sv.is_some() {
         row[len] = Id(s);
         len += 1;
     }
-    if ov.is_some() && ov != sv {
+    if emit.ov.is_some() && emit.ov != emit.sv {
         row[len] = Id(o);
         len += 1;
     }
-    if let Some(g) = gid {
+    if let Some(g) = emit.gid {
         row[len] = g;
         len += 1;
     }
     out.push_row(&row[..len]);
 }
 
-/// Truncate `out` back to `saved_len` if a memory-budget refusal occurs while TC scratch
-/// is held, allowing a clean fallback to low-memory streaming BFS.
+/// Admit output column growth before pushing a row into `out`, so columns never grow
+/// past the memory or row budget before being checked.
+#[inline]
+fn push_pair_admitted(ctx: &Ctx, emit: EmitTarget, s: u64, o: u64, out: &mut Table) -> Result<()> {
+    if emit.sv.is_some() && emit.sv == emit.ov && s != o {
+        return Ok(());
+    }
+    let next_len = out.len().saturating_add(1);
+    let will_grow = out.cols.first().is_some_and(|c| c.len() == c.capacity());
+    if will_grow || next_len.is_multiple_of(CHECK_STRIDE) {
+        let cap_rows = if will_grow {
+            out.cols
+                .first()
+                .map_or(next_len, |c| c.capacity().saturating_mul(2).max(4))
+        } else {
+            next_len
+        };
+        ctx.check_output_rows(next_len)?;
+        ctx.check_output_bytes(cap_rows.max(next_len), out.width())?;
+    }
+    push_pair(emit, s, o, out);
+    Ok(())
+}
+
+/// Roll back `out` to `saved_len` and release any provisional column capacity if a
+/// memory-budget refusal occurs while TC scratch is held, allowing clean fallback to
+/// low-memory streaming BFS.
 #[inline]
 fn rollback_on_mem_err(out: &mut Table, saved_len: usize, err: Error) -> Result<bool> {
     if is_memory_budget_error(&err) {
-        out.truncate(saved_len);
+        if saved_len == 0 {
+            for col in &mut out.cols {
+                *col = Vec::new();
+            }
+            out.len = 0;
+        } else {
+            out.truncate(saved_len);
+            for col in &mut out.cols {
+                col.shrink_to_fit();
+            }
+        }
         Ok(false)
     } else {
         Err(err)
@@ -121,7 +306,6 @@ fn try_eval_var_var_with_stripe_cap(
     stripe_target_bytes: u64,
     out: &mut Table,
 ) -> Result<bool> {
-    let EmitTarget { sv, ov, gid } = emit;
     if spec.count.is_some() || spec.max_one {
         return Ok(false);
     }
@@ -161,9 +345,9 @@ fn try_eval_var_var_with_stripe_cap(
         Err(e) => return Err(e),
     };
 
-    // Step 1: Sweep predicate edges into `raw_edges`, staying within `budget_cap`.
+    // Step 1: Sweep predicate edges into `raw_edges`, admitting capacity (including
+    // reallocation overlap) BEFORE pushing each chunk and using the checked snapshot scan.
     let mut raw_edges: Vec<(u64, u64)> = Vec::new();
-    let mut raw_charged_cap = 0usize;
     let mut scanned = 0usize;
     let mut aborted_budget = false;
 
@@ -174,40 +358,66 @@ fn try_eval_var_var_with_stripe_cap(
         let mask = (1 << 1) | (1 << 2) | (1 << gc);
         let lo = [p, 0, 0, 0];
         let hi = [p, u64::MAX, u64::MAX, u64::MAX];
-        let scan_res = ctx.snap.scan_between_cols(perm, lo, hi, mask, |c| {
-            match c {
-                Chunk::Block(b, s, e) => {
-                    scanned = scanned.saturating_add(e - s);
-                    let (ss, os, gs) = (&b.cols[1][s..e], &b.cols[2][s..e], &b.cols[gc][s..e]);
-                    for i in 0..ss.len() {
-                        if graph.accepts(gs[i]) {
-                            let edge = if dir { (ss[i], os[i]) } else { (os[i], ss[i]) };
+        let scan_res = ctx.snap.scan_between_cols_checked(
+            perm,
+            lo,
+            hi,
+            mask,
+            || ctx.check(),
+            |c| {
+                match c {
+                    Chunk::Block(b, s, e) => {
+                        let (ss, os, gs) = (&b.cols[1][s..e], &b.cols[2][s..e], &b.cols[gc][s..e]);
+                        // Count accepted edges in this slice first so we admit exact
+                        // growth before pushing.
+                        let mut accept_count = 0usize;
+                        for (i, &g) in gs.iter().enumerate() {
+                            if graph.accepts(g) {
+                                accept_count += 1;
+                            }
+                            scanned = scanned.saturating_add(1);
+                            if scanned.is_multiple_of(CHECK_STRIDE) {
+                                ctx.check()?;
+                            }
+                            let _ = i;
+                        }
+                        if accept_count > 0 {
+                            if !reserve_budgeted(
+                                &mut raw_edges,
+                                accept_count,
+                                budget_cap,
+                                &tc_charge,
+                                0,
+                            )? {
+                                aborted_budget = true;
+                                return Ok(false);
+                            }
+                            for i in 0..ss.len() {
+                                if graph.accepts(gs[i]) {
+                                    let edge = if dir { (ss[i], os[i]) } else { (os[i], ss[i]) };
+                                    raw_edges.push(edge);
+                                }
+                            }
+                        }
+                    }
+                    Chunk::Row(k) => {
+                        scanned = scanned.saturating_add(1);
+                        if scanned.is_multiple_of(CHECK_STRIDE) {
+                            ctx.check()?;
+                        }
+                        if graph.accepts(k[gc]) {
+                            if !reserve_budgeted(&mut raw_edges, 1, budget_cap, &tc_charge, 0)? {
+                                aborted_budget = true;
+                                return Ok(false);
+                            }
+                            let edge = if dir { (k[1], k[2]) } else { (k[2], k[1]) };
                             raw_edges.push(edge);
                         }
                     }
                 }
-                Chunk::Row(k) => {
-                    scanned = scanned.saturating_add(1);
-                    if graph.accepts(k[gc]) {
-                        let edge = if dir { (k[1], k[2]) } else { (k[2], k[1]) };
-                        raw_edges.push(edge);
-                    }
-                }
-            }
-            if scanned >= CHECK_STRIDE {
-                scanned = 0;
-                ctx.check()?;
-            }
-            if raw_edges.capacity() > raw_charged_cap {
-                let bytes = (raw_edges.capacity() as u64).saturating_mul(16);
-                if bytes > budget_cap || tc_charge.resize(bytes).is_err() {
-                    aborted_budget = true;
-                    return Ok(false);
-                }
-                raw_charged_cap = raw_edges.capacity();
-            }
-            Ok(true)
-        });
+                Ok(true)
+            },
+        );
         scan_res?;
         if aborted_budget {
             return Ok(false);
@@ -233,19 +443,14 @@ fn try_eval_var_var_with_stripe_cap(
 
     // Step 2: Collect sorted distinct endpoints `nodes: Vec<u64>` and build CSR.
     let m = raw_edges.len();
-    let raw_bytes = (raw_edges.capacity() as u64).saturating_mul(16);
-    let nodes_est_bytes = (m as u64).saturating_mul(16);
-    if raw_bytes.saturating_add(nodes_est_bytes) > budget_cap
-        || tc_charge
-            .resize(raw_bytes.saturating_add(nodes_est_bytes))
-            .is_err()
-    {
-        return Ok(false);
-    }
-    let mut nodes: Vec<u64> = Vec::with_capacity(m.saturating_mul(2).min(1 << 20));
+    let raw_bytes = vec_bytes(&raw_edges);
+    let mut nodes: Vec<u64> = Vec::new();
     for (i, &(u, v)) in raw_edges.iter().enumerate() {
         if i.is_multiple_of(CHECK_STRIDE) {
             ctx.check()?;
+        }
+        if !reserve_budgeted(&mut nodes, 2, budget_cap, &tc_charge, raw_bytes)? {
+            return Ok(false);
         }
         nodes.push(u);
         nodes.push(v);
@@ -258,22 +463,23 @@ fn try_eval_var_var_with_stripe_cap(
     if u32::try_from(n).is_err() || u32::try_from(m).is_err() {
         return Ok(false);
     }
+    let live_rn = raw_bytes.saturating_add(vec_bytes(&nodes));
+    let _ = tc_charge.resize(live_rn);
 
-    let csr_bytes = (n as u64)
-        .saturating_mul(13) // nodes(8) + offsets(4) + self_loop(1)
-        .saturating_add((m as u64).saturating_mul(4))
-        .saturating_add(64);
-    if raw_bytes.saturating_add(csr_bytes) > budget_cap
-        || tc_charge
-            .resize(raw_bytes.saturating_add(csr_bytes))
-            .is_err()
-    {
+    let Some(mut offsets) = alloc_filled_budgeted(n + 1, 0u32, budget_cap, &tc_charge, live_rn)?
+    else {
         return Ok(false);
-    }
-
-    let mut offsets = vec![0u32; n + 1];
-    let mut targets = Vec::with_capacity(m);
-    let mut has_self_loop = vec![false; n];
+    };
+    let live_rno = live_rn.saturating_add(vec_bytes(&offsets));
+    let Some(mut targets) = alloc_cap_budgeted::<u32>(m, budget_cap, &tc_charge, live_rno)? else {
+        return Ok(false);
+    };
+    let live_rnot = live_rno.saturating_add(vec_bytes(&targets));
+    let Some(mut has_self_loop) =
+        alloc_filled_budgeted(n, false, budget_cap, &tc_charge, live_rnot)?
+    else {
+        return Ok(false);
+    };
 
     // `raw_edges` is sorted by `(u, v)` and `nodes` is sorted ascending, so `u` advances
     // monotonically in O(1) amortized while `v` resolves via binary search.
@@ -298,27 +504,27 @@ fn try_eval_var_var_with_stripe_cap(
         offsets[u_idx] = targets.len() as u32;
     }
     drop(raw_edges);
+    let csr_bytes = vec_bytes(&nodes)
+        .saturating_add(vec_bytes(&offsets))
+        .saturating_add(vec_bytes(&targets))
+        .saturating_add(vec_bytes(&has_self_loop));
     let _ = tc_charge.resize(csr_bytes);
 
     // Step 3: Iterative Tarjan's SCC algorithm (O(V + E), zero recursion).
-    let tarjan_scratch_bytes = (n as u64).saturating_mul(32);
-    if csr_bytes.saturating_add(tarjan_scratch_bytes) > budget_cap
-        || tc_charge
-            .resize(csr_bytes.saturating_add(tarjan_scratch_bytes))
-            .is_err()
-    {
+    let Some((scc_of, scc_sizes)) = tarjan_scc(
+        ctx, n, &offsets, &targets, budget_cap, &tc_charge, csr_bytes,
+    )?
+    else {
         return Ok(false);
-    }
-    let (scc_of, scc_sizes) = tarjan_scc(ctx, n, &offsets, &targets)?;
+    };
     let k = scc_sizes.len();
-    let base_after_tarjan = (n as u64)
-        .saturating_mul(17) // nodes(8) + offsets(4) + self_loop(1) + scc_of(4)
-        .saturating_add((m as u64).saturating_mul(4))
-        .saturating_add((k as u64).saturating_mul(4));
+    let base_after_tarjan = csr_bytes
+        .saturating_add(vec_bytes(&scc_of))
+        .saturating_add(vec_bytes(&scc_sizes));
     let _ = tc_charge.resize(base_after_tarjan);
 
     // Step 4: Fast path for same-variable `?x p+ ?x` and `?x p* ?x` — O(V + E), no DP needed!
-    if sv.is_some() && sv == ov {
+    if emit.sv.is_some() && emit.sv == emit.ov {
         if spec.min == 1 {
             match bound_starts {
                 None => {
@@ -326,13 +532,10 @@ fn try_eval_var_var_with_stripe_cap(
                         if u.is_multiple_of(CHECK_STRIDE) {
                             ctx.check()?;
                         }
-                        if scc_sizes[scc_of[u] as usize] >= 2 || has_self_loop[u] {
-                            push_pair(sv, ov, gid, nodes[u], nodes[u], out);
-                            if out.len().is_multiple_of(CHECK_STRIDE)
-                                && let Err(e) = ctx.check_output(out.len(), out.width())
-                            {
-                                return rollback_on_mem_err(out, saved_len, e);
-                            }
+                        if (scc_sizes[scc_of[u] as usize] >= 2 || has_self_loop[u])
+                            && let Err(e) = push_pair_admitted(ctx, emit, nodes[u], nodes[u], out)
+                        {
+                            return rollback_on_mem_err(out, saved_len, e);
                         }
                     }
                 }
@@ -343,13 +546,9 @@ fn try_eval_var_var_with_stripe_cap(
                         }
                         if let Ok(u) = nodes.binary_search(&x)
                             && (scc_sizes[scc_of[u] as usize] >= 2 || has_self_loop[u])
+                            && let Err(e) = push_pair_admitted(ctx, emit, x, x, out)
                         {
-                            push_pair(sv, ov, gid, x, x, out);
-                            if out.len().is_multiple_of(CHECK_STRIDE)
-                                && let Err(e) = ctx.check_output(out.len(), out.width())
-                            {
-                                return rollback_on_mem_err(out, saved_len, e);
-                            }
+                            return rollback_on_mem_err(out, saved_len, e);
                         }
                     }
                 }
@@ -366,17 +565,13 @@ fn try_eval_var_var_with_stripe_cap(
         drop(scc_of);
         drop(scc_sizes);
         drop(tc_charge);
-        // Emit nodes in the predicate subgraph first, then isolated graph nodes.
         match bound_starts {
             None => {
                 for (i, &x) in nodes.iter().enumerate() {
                     if i.is_multiple_of(CHECK_STRIDE) {
                         ctx.check()?;
                     }
-                    push_pair(sv, ov, gid, x, x, out);
-                    if out.len().is_multiple_of(CHECK_STRIDE) {
-                        ctx.check_output(out.len(), out.width())?;
-                    }
+                    push_pair_admitted(ctx, emit, x, x, out)?;
                 }
                 ctx.check_output(out.len(), out.width())?;
                 emit_isolated_zero_length(ctx, spec, graph, None, emit, &nodes, out)?;
@@ -387,10 +582,7 @@ fn try_eval_var_var_with_stripe_cap(
                         ctx.check()?;
                     }
                     if nodes.binary_search(&x).is_ok() || is_node_in_graph(ctx, graph, x)? {
-                        push_pair(sv, ov, gid, x, x, out);
-                        if out.len().is_multiple_of(CHECK_STRIDE) {
-                            ctx.check_output(out.len(), out.width())?;
-                        }
+                        push_pair_admitted(ctx, emit, x, x, out)?;
                     }
                 }
                 ctx.check_output(out.len(), out.width())?;
@@ -399,39 +591,93 @@ fn try_eval_var_var_with_stripe_cap(
         return Ok(true);
     }
 
-    // Step 5: Build `scc_members` CSR and condensed DAG CSR (all DAG edges satisfy child < c).
-    let dag_build_bytes = base_after_tarjan
-        .saturating_add((k as u64).saturating_mul(16))
-        .saturating_add((n as u64).saturating_mul(4))
-        .saturating_add((m as u64).saturating_mul(4));
-    if dag_build_bytes > budget_cap || tc_charge.resize(dag_build_bytes).is_err() {
-        return Ok(false);
-    }
-
-    let (scc_mem_offsets, scc_mem_nodes) = build_scc_members(k, &scc_of, &scc_sizes);
-    let (dag_offsets, dag_targets) = build_condensed_dag(
+    // Step 5: Build `scc_members` CSR and condensed DAG CSR (all DAG edges satisfy child < c),
+    // admitting every transient and retained vector by physical capacity.
+    let Some((scc_mem_offsets, scc_mem_nodes)) = build_scc_members(
         ctx,
         k,
-        &offsets,
-        &targets,
         &scc_of,
-        &scc_mem_offsets,
-        &scc_mem_nodes,
-    )?;
+        &scc_sizes,
+        budget_cap,
+        &tc_charge,
+        base_after_tarjan,
+    )?
+    else {
+        return Ok(false);
+    };
+    let live_with_mem = base_after_tarjan
+        .saturating_add(vec_bytes(&scc_mem_offsets))
+        .saturating_add(vec_bytes(&scc_mem_nodes));
+    let _ = tc_charge.resize(live_with_mem);
+
+    let Some((dag_offsets, dag_targets)) = build_condensed_dag(
+        ctx,
+        DagBuildInput {
+            k,
+            offsets: &offsets,
+            targets: &targets,
+            scc_of: &scc_of,
+            scc_mem_offsets: &scc_mem_offsets,
+            scc_mem_nodes: &scc_mem_nodes,
+        },
+        budget_cap,
+        &tc_charge,
+        live_with_mem,
+    )?
+    else {
+        return Ok(false);
+    };
 
     // Original node-level CSR is no longer needed.
     drop(offsets);
     drop(targets);
 
-    // Optional per-SCC active start-node CSR when `bound_starts` is provided.
-    let active_sources: Option<(Vec<u32>, Vec<u32>)> =
-        bound_starts.map(|(starts, _)| build_active_sources(k, starts, &nodes, &scc_of));
+    let live_before_active = vec_bytes(&nodes)
+        .saturating_add(vec_bytes(&has_self_loop))
+        .saturating_add(vec_bytes(&scc_of))
+        .saturating_add(vec_bytes(&scc_sizes))
+        .saturating_add(vec_bytes(&scc_mem_offsets))
+        .saturating_add(vec_bytes(&scc_mem_nodes))
+        .saturating_add(vec_bytes(&dag_offsets))
+        .saturating_add(vec_bytes(&dag_targets));
+    let _ = tc_charge.resize(live_before_active);
 
-    let base_dp_bytes = (n as u64)
-        .saturating_mul(17) // nodes(8) + self_loop(1) + scc_of(4) + scc_mem_nodes(4)
-        .saturating_add((k as u64).saturating_mul(16))
-        .saturating_add((dag_targets.len() as u64).saturating_mul(4));
-    let _ = tc_charge.resize(base_dp_bytes);
+    // Optional per-SCC active start-node CSR when `bound_starts` is provided, admitted
+    // before allocation including all transient construction buffers.
+    let active_sources: Option<(Vec<u32>, Vec<u32>)> = match bound_starts {
+        None => None,
+        Some((starts, _)) => {
+            let Some(built) = build_active_sources(
+                ctx,
+                k,
+                starts,
+                &nodes,
+                &scc_of,
+                budget_cap,
+                &tc_charge,
+                live_before_active,
+            )?
+            else {
+                return Ok(false);
+            };
+            Some(built)
+        }
+    };
+
+    // Reconcile exact physical capacities of EVERY retained structure before bitset sizing.
+    let base_dp_bytes = live_before_active.saturating_add(
+        active_sources
+            .as_ref()
+            .map_or(0, |(ao, an)| vec_bytes(ao).saturating_add(vec_bytes(an))),
+    );
+    if base_dp_bytes > budget_cap {
+        return Ok(false);
+    }
+    match tc_charge.resize(base_dp_bytes) {
+        Ok(()) => {}
+        Err(e) if is_memory_budget_error(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    }
 
     // Step 6: Striped bitset DAG DP.
     let avail = budget_cap.saturating_sub(base_dp_bytes);
@@ -449,16 +695,14 @@ fn try_eval_var_var_with_stripe_cap(
         return Ok(false);
     }
 
-    let bitset_len = k.saturating_mul(words_per_row);
-    let bitset_bytes = (bitset_len as u64).saturating_mul(8);
-    if base_dp_bytes.saturating_add(bitset_bytes) > budget_cap
-        || tc_charge
-            .resize(base_dp_bytes.saturating_add(bitset_bytes))
-            .is_err()
-    {
+    let Some(bitset_len) = k.checked_mul(words_per_row) else {
         return Ok(false);
-    }
-    let mut bitset = vec![0u64; bitset_len];
+    };
+    let Some(mut bitset) =
+        alloc_filled_budgeted(bitset_len, 0u64, budget_cap, &tc_charge, base_dp_bytes)?
+    else {
+        return Ok(false);
+    };
 
     let mut stripe_lo = 0usize;
     while stripe_lo < k {
@@ -469,8 +713,13 @@ fn try_eval_var_var_with_stripe_cap(
 
         // Reverse-topological DP pass: every DAG edge satisfies `child < c`, so no SCC
         // below `stripe_lo` can reach any target in `[stripe_lo..stripe_hi)`.
+        // Poll cancellation by work units (words OR-ed + edges visited) so a high-degree
+        // hub row observes cancellation promptly.
+        let mut dp_work = 0usize;
         for c in stripe_lo..k {
-            if (c - stripe_lo).is_multiple_of(1_024) {
+            dp_work += 1;
+            if dp_work >= CHECK_STRIDE {
+                dp_work = 0;
                 ctx.check()?;
             }
             let d_lo = dag_offsets[c] as usize;
@@ -483,6 +732,11 @@ fn try_eval_var_var_with_stripe_cap(
                 let child = child_u32 as usize;
                 debug_assert!(child < c, "Tarjan SCC IDs must be in reverse topo order");
                 if child < stripe_lo {
+                    dp_work += 1;
+                    if dp_work >= CHECK_STRIDE {
+                        dp_work = 0;
+                        ctx.check()?;
+                    }
                     continue;
                 }
                 if child < stripe_hi {
@@ -495,6 +749,11 @@ fn try_eval_var_var_with_stripe_cap(
                 let dst = &mut rest[..stripe_words];
                 for (d, &s) in dst.iter_mut().zip(src) {
                     *d |= s;
+                }
+                dp_work = dp_work.saturating_add(stripe_words.max(1));
+                if dp_work >= CHECK_STRIDE {
+                    dp_work = 0;
+                    ctx.check()?;
                 }
             }
         }
@@ -524,18 +783,14 @@ fn try_eval_var_var_with_stripe_cap(
                         let xu = nodes[u as usize];
                         for &v in members {
                             let yv = nodes[v as usize];
-                            if forward {
-                                push_pair(sv, ov, gid, xu, yv, out);
-                            } else {
-                                push_pair(sv, ov, gid, yv, xu, out);
+                            let (a, b) = if forward { (xu, yv) } else { (yv, xu) };
+                            if let Err(e) = push_pair_admitted(ctx, emit, a, b, out) {
+                                return rollback_on_mem_err(out, saved_len, e);
                             }
                             emitted_since_check += 1;
                             if emitted_since_check >= CHECK_STRIDE {
                                 emitted_since_check = 0;
                                 ctx.check()?;
-                                if let Err(e) = ctx.check_output(out.len(), out.width()) {
-                                    return rollback_on_mem_err(out, saved_len, e);
-                                }
                             }
                         }
                     }
@@ -543,14 +798,13 @@ fn try_eval_var_var_with_stripe_cap(
                     for &u in sources {
                         if spec.min == 0 || has_self_loop[u as usize] {
                             let xu = nodes[u as usize];
-                            push_pair(sv, ov, gid, xu, xu, out);
+                            if let Err(e) = push_pair_admitted(ctx, emit, xu, xu, out) {
+                                return rollback_on_mem_err(out, saved_len, e);
+                            }
                             emitted_since_check += 1;
                             if emitted_since_check >= CHECK_STRIDE {
                                 emitted_since_check = 0;
                                 ctx.check()?;
-                                if let Err(e) = ctx.check_output(out.len(), out.width()) {
-                                    return rollback_on_mem_err(out, saved_len, e);
-                                }
                             }
                         }
                     }
@@ -572,18 +826,14 @@ fn try_eval_var_var_with_stripe_cap(
                         let xu = nodes[u as usize];
                         for &v in target_members {
                             let yv = nodes[v as usize];
-                            if forward {
-                                push_pair(sv, ov, gid, xu, yv, out);
-                            } else {
-                                push_pair(sv, ov, gid, yv, xu, out);
+                            let (a, b) = if forward { (xu, yv) } else { (yv, xu) };
+                            if let Err(e) = push_pair_admitted(ctx, emit, a, b, out) {
+                                return rollback_on_mem_err(out, saved_len, e);
                             }
                             emitted_since_check += 1;
                             if emitted_since_check >= CHECK_STRIDE {
                                 emitted_since_check = 0;
                                 ctx.check()?;
-                                if let Err(e) = ctx.check_output(out.len(), out.width()) {
-                                    return rollback_on_mem_err(out, saved_len, e);
-                                }
                             }
                         }
                     }
@@ -614,14 +864,6 @@ fn try_eval_var_var_with_stripe_cap(
     Ok(true)
 }
 
-/// Output column configuration for emitting `(s, o)` pairs from a property path.
-#[derive(Clone, Copy)]
-struct EmitTarget {
-    sv: Option<VarId>,
-    ov: Option<VarId>,
-    gid: Option<Id>,
-}
-
 /// Emit zero-length `(x, x)` solutions for active-graph nodes that have no edges in the
 /// path's predicate subgraph (`p_nodes`, sorted ascending).
 fn emit_isolated_zero_length(
@@ -637,9 +879,12 @@ fn emit_isolated_zero_length(
         None => {
             let mut starts = StartNodes::new(spec);
             while let Some(chunk) = starts.next(ctx, graph)? {
-                for x in chunk {
+                for (i, x) in chunk.into_iter().enumerate() {
+                    if i.is_multiple_of(CHECK_STRIDE) {
+                        ctx.check()?;
+                    }
                     if p_nodes.binary_search(&x).is_err() {
-                        push_pair(emit.sv, emit.ov, emit.gid, x, x, out);
+                        push_pair_admitted(ctx, emit, x, x, out)?;
                     }
                 }
                 ctx.check_output(out.len(), out.width())?;
@@ -651,10 +896,7 @@ fn emit_isolated_zero_length(
                     ctx.check()?;
                 }
                 if p_nodes.binary_search(&x).is_err() && is_node_in_graph(ctx, graph, x)? {
-                    push_pair(emit.sv, emit.ov, emit.gid, x, x, out);
-                    if out.len().is_multiple_of(CHECK_STRIDE) {
-                        ctx.check_output(out.len(), out.width())?;
-                    }
+                    push_pair_admitted(ctx, emit, x, x, out)?;
                 }
             }
             ctx.check_output(out.len(), out.width())?;
@@ -665,21 +907,40 @@ fn emit_isolated_zero_length(
 
 /// Iterative Tarjan's SCC algorithm over CSR `(offsets, targets)` with `n` vertices.
 ///
-/// Returns `(scc_of, scc_sizes)` where SCC IDs `0..k` are guaranteed to be in reverse
-/// topological order (every inter-SCC edge `u -> v` satisfies `scc_of[v] < scc_of[u]`).
+/// Admits all scratch and output buffers against `budget_cap` and `charge` by physical
+/// capacity. Returns `Ok(Some((scc_of, scc_sizes)))` with SCC IDs `0..k` in reverse
+/// topological order (every inter-SCC edge `u -> v` satisfies `scc_of[v] < scc_of[u]`),
+/// or `Ok(None)` if scratch exceeds `budget_cap`.
 fn tarjan_scc(
     ctx: &Ctx,
     n: usize,
     offsets: &[u32],
     targets: &[u32],
-) -> Result<(Vec<u32>, Vec<u32>)> {
+    budget_cap: u64,
+    charge: &Charge<'_>,
+    other_bytes: u64,
+) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
     const UNVISITED: u32 = u32::MAX;
-    let mut disc = vec![UNVISITED; n];
-    let mut low = vec![0u32; n];
-    let mut on_stack = vec![false; n];
-    let mut tarjan_stack: Vec<u32> = Vec::with_capacity(n.min(4_096));
-    let mut call_stack: Vec<(u32, u32)> = Vec::with_capacity(n.min(4_096));
-    let mut scc_of = vec![0u32; n];
+    let Some(mut disc) = alloc_filled_budgeted(n, UNVISITED, budget_cap, charge, other_bytes)?
+    else {
+        return Ok(None);
+    };
+    let live = other_bytes.saturating_add(vec_bytes(&disc));
+    let Some(mut low) = alloc_filled_budgeted(n, 0u32, budget_cap, charge, live)? else {
+        return Ok(None);
+    };
+    let live = live.saturating_add(vec_bytes(&low));
+    let Some(mut on_stack) = alloc_filled_budgeted(n, false, budget_cap, charge, live)? else {
+        return Ok(None);
+    };
+    let live = live.saturating_add(vec_bytes(&on_stack));
+    let Some(mut scc_of) = alloc_filled_budgeted(n, 0u32, budget_cap, charge, live)? else {
+        return Ok(None);
+    };
+    let fixed_bytes = live.saturating_add(vec_bytes(&scc_of));
+
+    let mut tarjan_stack: Vec<u32> = Vec::new();
+    let mut call_stack: Vec<(u32, u32)> = Vec::new();
     let mut scc_sizes: Vec<u32> = Vec::new();
 
     let mut timer = 0u32;
@@ -693,8 +954,20 @@ fn tarjan_scc(
         disc[root as usize] = timer;
         low[root as usize] = timer;
         timer += 1;
+        let dyn_other = fixed_bytes
+            .saturating_add(vec_bytes(&call_stack))
+            .saturating_add(vec_bytes(&scc_sizes));
+        if !reserve_budgeted(&mut tarjan_stack, 1, budget_cap, charge, dyn_other)? {
+            return Ok(None);
+        }
         tarjan_stack.push(root);
         on_stack[root as usize] = true;
+        let dyn_other = fixed_bytes
+            .saturating_add(vec_bytes(&tarjan_stack))
+            .saturating_add(vec_bytes(&scc_sizes));
+        if !reserve_budgeted(&mut call_stack, 1, budget_cap, charge, dyn_other)? {
+            return Ok(None);
+        }
         call_stack.push((root, offsets[root as usize]));
 
         while let Some(&mut (u, ref mut edge_idx)) = call_stack.last_mut() {
@@ -710,8 +983,20 @@ fn tarjan_scc(
                     disc[v as usize] = timer;
                     low[v as usize] = timer;
                     timer += 1;
+                    let dyn_other = fixed_bytes
+                        .saturating_add(vec_bytes(&call_stack))
+                        .saturating_add(vec_bytes(&scc_sizes));
+                    if !reserve_budgeted(&mut tarjan_stack, 1, budget_cap, charge, dyn_other)? {
+                        return Ok(None);
+                    }
                     tarjan_stack.push(v);
                     on_stack[v as usize] = true;
+                    let dyn_other = fixed_bytes
+                        .saturating_add(vec_bytes(&tarjan_stack))
+                        .saturating_add(vec_bytes(&scc_sizes));
+                    if !reserve_budgeted(&mut call_stack, 1, budget_cap, charge, dyn_other)? {
+                        return Ok(None);
+                    }
                     call_stack.push((v, offsets[v as usize]));
                 } else if on_stack[v as usize] {
                     low[u as usize] = low[u as usize].min(disc[v as usize]);
@@ -726,6 +1011,10 @@ fn tarjan_scc(
                     scc_count += 1;
                     let mut size = 0u32;
                     while let Some(w) = tarjan_stack.pop() {
+                        steps += 1;
+                        if steps.is_multiple_of(CHECK_STRIDE) {
+                            ctx.check()?;
+                        }
                         on_stack[w as usize] = false;
                         scc_of[w as usize] = sid;
                         size += 1;
@@ -733,49 +1022,105 @@ fn tarjan_scc(
                             break;
                         }
                     }
+                    let dyn_other = fixed_bytes
+                        .saturating_add(vec_bytes(&tarjan_stack))
+                        .saturating_add(vec_bytes(&call_stack));
+                    if !reserve_budgeted(&mut scc_sizes, 1, budget_cap, charge, dyn_other)? {
+                        return Ok(None);
+                    }
                     scc_sizes.push(size);
                 }
             }
         }
     }
     ctx.check()?;
-    Ok((scc_of, scc_sizes))
+    Ok(Some((scc_of, scc_sizes)))
 }
 
-fn build_scc_members(k: usize, scc_of: &[u32], scc_sizes: &[u32]) -> (Vec<u32>, Vec<u32>) {
-    let mut offsets = Vec::with_capacity(k + 1);
+fn build_scc_members(
+    ctx: &Ctx,
+    k: usize,
+    scc_of: &[u32],
+    scc_sizes: &[u32],
+    budget_cap: u64,
+    charge: &Charge<'_>,
+    other_bytes: u64,
+) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+    let Some(mut offsets) = alloc_cap_budgeted::<u32>(k + 1, budget_cap, charge, other_bytes)?
+    else {
+        return Ok(None);
+    };
     let mut sum = 0u32;
     offsets.push(0);
-    for &sz in scc_sizes {
+    for (i, &sz) in scc_sizes.iter().enumerate() {
+        if i.is_multiple_of(CHECK_STRIDE) {
+            ctx.check()?;
+        }
         sum += sz;
         offsets.push(sum);
     }
-    let mut cursors = offsets[..k].to_vec();
-    let mut nodes = vec![0u32; scc_of.len()];
+    let live = other_bytes.saturating_add(vec_bytes(&offsets));
+    let Some(mut cursors) = alloc_cap_budgeted::<u32>(k, budget_cap, charge, live)? else {
+        return Ok(None);
+    };
+    cursors.extend_from_slice(&offsets[..k]);
+    let live = live.saturating_add(vec_bytes(&cursors));
+    let Some(mut nodes) = alloc_filled_budgeted(scc_of.len(), 0u32, budget_cap, charge, live)?
+    else {
+        return Ok(None);
+    };
     for (u, &c) in scc_of.iter().enumerate() {
+        if u.is_multiple_of(CHECK_STRIDE) {
+            ctx.check()?;
+        }
         let pos = &mut cursors[c as usize];
         nodes[*pos as usize] = u as u32;
         *pos += 1;
     }
-    (offsets, nodes)
+    Ok(Some((offsets, nodes)))
+}
+
+struct DagBuildInput<'a> {
+    k: usize,
+    offsets: &'a [u32],
+    targets: &'a [u32],
+    scc_of: &'a [u32],
+    scc_mem_offsets: &'a [u32],
+    scc_mem_nodes: &'a [u32],
 }
 
 fn build_condensed_dag(
     ctx: &Ctx,
-    k: usize,
-    offsets: &[u32],
-    targets: &[u32],
-    scc_of: &[u32],
-    scc_mem_offsets: &[u32],
-    scc_mem_nodes: &[u32],
-) -> Result<(Vec<u32>, Vec<u32>)> {
-    let mut dag_offsets = Vec::with_capacity(k + 1);
-    let mut dag_targets = Vec::new();
-    let mut seen_stamp = vec![0u32; k];
+    input: DagBuildInput<'_>,
+    budget_cap: u64,
+    charge: &Charge<'_>,
+    other_bytes: u64,
+) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+    let DagBuildInput {
+        k,
+        offsets,
+        targets,
+        scc_of,
+        scc_mem_offsets,
+        scc_mem_nodes,
+    } = input;
+    let Some(mut dag_offsets) = alloc_cap_budgeted::<u32>(k + 1, budget_cap, charge, other_bytes)?
+    else {
+        return Ok(None);
+    };
+    let live = other_bytes.saturating_add(vec_bytes(&dag_offsets));
+    let Some(mut seen_stamp) = alloc_filled_budgeted(k, 0u32, budget_cap, charge, live)? else {
+        return Ok(None);
+    };
+    let fixed_bytes = live.saturating_add(vec_bytes(&seen_stamp));
+    let mut dag_targets: Vec<u32> = Vec::new();
     dag_offsets.push(0);
 
+    let mut work = 0usize;
     for c in 0..k {
-        if c.is_multiple_of(CHECK_STRIDE) {
+        work += 1;
+        if work >= CHECK_STRIDE {
+            work = 0;
             ctx.check()?;
         }
         let stamp = (c as u32) + 1;
@@ -785,48 +1130,91 @@ fn build_condensed_dag(
             let e_lo = offsets[u as usize] as usize;
             let e_hi = offsets[u as usize + 1] as usize;
             for &v in &targets[e_lo..e_hi] {
+                work += 1;
+                if work >= CHECK_STRIDE {
+                    work = 0;
+                    ctx.check()?;
+                }
                 let cv = scc_of[v as usize] as usize;
                 if seen_stamp[cv] != stamp {
                     seen_stamp[cv] = stamp;
+                    if !reserve_budgeted(&mut dag_targets, 1, budget_cap, charge, fixed_bytes)? {
+                        return Ok(None);
+                    }
                     dag_targets.push(cv as u32);
                 }
             }
         }
         dag_offsets.push(dag_targets.len() as u32);
     }
-    Ok((dag_offsets, dag_targets))
+    ctx.check()?;
+    Ok(Some((dag_offsets, dag_targets)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_active_sources(
+    ctx: &Ctx,
     k: usize,
     starts: &[u64],
     nodes: &[u64],
     scc_of: &[u32],
-) -> (Vec<u32>, Vec<u32>) {
-    let mut counts = vec![0u32; k];
+    budget_cap: u64,
+    charge: &Charge<'_>,
+    other_bytes: u64,
+) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+    let Some(mut counts) = alloc_filled_budgeted(k, 0u32, budget_cap, charge, other_bytes)? else {
+        return Ok(None);
+    };
+    let live_counts = other_bytes.saturating_add(vec_bytes(&counts));
     let mut matched: Vec<u32> = Vec::new();
-    for &x in starts {
+    for (i, &x) in starts.iter().enumerate() {
+        if i.is_multiple_of(CHECK_STRIDE) {
+            ctx.check()?;
+        }
         if let Ok(u) = nodes.binary_search(&x) {
+            if !reserve_budgeted(&mut matched, 1, budget_cap, charge, live_counts)? {
+                return Ok(None);
+            }
             counts[scc_of[u] as usize] += 1;
             matched.push(u as u32);
         }
     }
-    let mut offsets = Vec::with_capacity(k + 1);
+    let live = live_counts.saturating_add(vec_bytes(&matched));
+    let Some(mut offsets) = alloc_cap_budgeted::<u32>(k + 1, budget_cap, charge, live)? else {
+        return Ok(None);
+    };
     let mut sum = 0u32;
     offsets.push(0);
-    for &c in &counts {
+    for (i, &c) in counts.iter().enumerate() {
+        if i.is_multiple_of(CHECK_STRIDE) {
+            ctx.check()?;
+        }
         sum += c;
         offsets.push(sum);
     }
-    let mut cursors = offsets[..k].to_vec();
-    let mut active = vec![0u32; matched.len()];
-    for u in matched {
+    drop(counts);
+    let live = other_bytes
+        .saturating_add(vec_bytes(&matched))
+        .saturating_add(vec_bytes(&offsets));
+    let Some(mut cursors) = alloc_cap_budgeted::<u32>(k, budget_cap, charge, live)? else {
+        return Ok(None);
+    };
+    cursors.extend_from_slice(&offsets[..k]);
+    let live = live.saturating_add(vec_bytes(&cursors));
+    let Some(mut active) = alloc_filled_budgeted(matched.len(), 0u32, budget_cap, charge, live)?
+    else {
+        return Ok(None);
+    };
+    for (i, u) in matched.into_iter().enumerate() {
+        if i.is_multiple_of(CHECK_STRIDE) {
+            ctx.check()?;
+        }
         let c = scc_of[u as usize] as usize;
         let pos = &mut cursors[c];
         active[*pos as usize] = u;
         *pos += 1;
     }
-    (offsets, active)
+    Ok(Some((offsets, active)))
 }
 
 #[cfg(test)]
@@ -918,13 +1306,6 @@ mod tests {
 
     #[test]
     fn property_path_cycles_self_loops_disconnected_and_inverse_match_reference() {
-        // Graph with:
-        // - 3-cycle: c1 -> c2 -> c3 -> c1
-        // - tail entering cycle: t0 -> c1, exit from cycle: c2 -> exit1 -> exit2
-        // - self-loop: s0 -> s0, s0 -> s1
-        // - disconnected pair: d1 -> d2
-        // - isolated nodes via another predicate :other: iso1 :other iso2
-        // - second predicate :q for alternatives: d2 :q c1
         let ttl = r#"
             @prefix ex: <http://ex.org/> .
             ex:c1 ex:p ex:c2 .
@@ -955,7 +1336,6 @@ mod tests {
             "c1", "c2", "c3", "t0", "exit1", "exit2", "s0", "s1", "d1", "d2", "iso1", "iso2",
         ];
 
-        // 1. Unbound (Var, Var) for p+, p*, ^p+, ^p*, (p|q)+, (p|^q)*, same-var ?x p+ ?x / ?x p* ?x
         let p_plus_ref = ref_closure(&p_edges, &all_nodes, false);
         let p_star_ref = ref_closure(&p_edges, &all_nodes, true);
 
@@ -1001,7 +1381,6 @@ mod tests {
             &alt_star_ref,
         );
 
-        // Same-variable ?x p+ ?x (only cycle members c1, c2, c3 and self-loop s0!)
         let got_same_plus = run_select(
             &store,
             "PREFIX ex: <http://ex.org/> SELECT ?x WHERE { ?x ex:p+ ?x }",
@@ -1013,7 +1392,6 @@ mod tests {
         exp_same_plus.sort();
         assert_eq!(got_same_plus, exp_same_plus);
 
-        // Same-variable ?x p* ?x (every node in active graph)
         let got_same_star = run_select(
             &store,
             "PREFIX ex: <http://ex.org/> SELECT ?x WHERE { ?x ex:p* ?x }",
@@ -1023,7 +1401,6 @@ mod tests {
         exp_same_star.sort();
         assert_eq!(got_same_star, exp_same_star);
 
-        // 2. (Const, Const) bidirectional BFS exhaustive check over every pair + absent node!
         let test_nodes = [
             "c1", "c2", "c3", "t0", "exit1", "exit2", "s0", "s1", "d1", "d2", "iso1", "absent",
         ];
@@ -1042,7 +1419,6 @@ mod tests {
                 assert_eq!(got_plus, want_plus, "ASK ex:{a} ex:p+ ex:{b}");
                 assert_eq!(got_star, want_star, "ASK ex:{a} ex:p* ex:{b}");
 
-                // Also check eager SELECT (which goes through path_graph rather than PathWalk)
                 let sel_plus = run_select(
                     &store,
                     &format!(
@@ -1060,7 +1436,6 @@ mod tests {
 
     #[test]
     fn property_path_empty_graph_bnodes_literals_and_named_graphs() {
-        // Empty graph
         let empty = Store::in_memory(StoreOptions::default());
         assert!(
             run_select(
@@ -1085,7 +1460,6 @@ mod tests {
             "PREFIX ex: <http://ex.org/> ASK { ex:a ex:p+ ex:a }"
         ));
 
-        // Blank nodes, inline integer literals, and interned string literals + named graphs
         let trig = r#"
             @prefix ex: <http://ex.org/> .
             GRAPH ex:g1 {
@@ -1105,16 +1479,12 @@ mod tests {
             &store,
             "PREFIX ex: <http://ex.org/> SELECT ?g ?x ?y WHERE { GRAPH ?g { ?x ex:p+ ?y } }",
         );
-        // g1: (b1,b2), (b1,42), (b2,42), (k,"hello world") -> 4 pairs
-        // g2: (a,a), (a,b), (b,a), (b,b) -> 4 pairs
         assert_eq!(g_plus.len(), 8);
 
         let g_star = run_select(
             &store,
             "PREFIX ex: <http://ex.org/> SELECT ?g ?x ?y WHERE { GRAPH ?g { ?x ex:p* ?y } }",
         );
-        // g1 nodes: _:b1, _:b2, 42, ex:k, "hello world" (5 self pairs) + 4 non-self = 9
-        // g2 nodes: ex:a, ex:b, ex:alone, 99 -> 4 from cycle + 2 isolated = 6
         assert_eq!(g_star.len(), 15);
 
         assert!(run_ask(
@@ -1129,8 +1499,6 @@ mod tests {
 
     #[test]
     fn property_path_bound_from_left_deep_chain_and_budget_fallback() {
-        // Build a 160-node graph with chains + cycles + 50 seed nodes (above BOUND_TC_MIN_STARTS)
-        // plus some seeds that are in another predicate and some seeds absent from the graph.
         let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
         let mut edges: Vec<(String, String)> = Vec::new();
         let mut all_nodes: FxHashSet<String> = FxHashSet::default();
@@ -1142,14 +1510,12 @@ mod tests {
             all_nodes.insert(a);
             all_nodes.insert(b);
         }
-        // Add a few back-edges creating multi-node SCCs across the chain.
         for &(from, to) in &[(10, 5), (45, 40), (120, 115)] {
             let a = format!("n{from}");
             let b = format!("n{to}");
             ttl.push_str(&format!("ex:{a} ex:p ex:{b} .\n"));
             edges.push((a, b));
         }
-        // Isolated node with another predicate + seeds in a separate graph-queryable type.
         ttl.push_str("ex:iso ex:other ex:iso2 .\n");
         all_nodes.insert("iso".to_string());
         all_nodes.insert("iso2".to_string());
@@ -1167,7 +1533,6 @@ mod tests {
         let ref_plus = ref_closure(&edge_refs, &node_refs, false);
         let ref_star = ref_closure(&edge_refs, &node_refs, true);
 
-        // 1. Bound-from-left forward: ?x ex:seed true . ?x ex:p+ ?y
         let got_fwd_plus = run_select(
             &store,
             "PREFIX ex: <http://ex.org/> SELECT ?x ?y WHERE { ?x ex:seed true . ?x ex:p+ ?y }",
@@ -1185,7 +1550,6 @@ mod tests {
         exp_fwd_plus.sort();
         assert_eq!(got_fwd_plus, exp_fwd_plus);
 
-        // 2. Bound-from-left forward with p* (including isolated seed ex:iso!)
         let got_fwd_star = run_select(
             &store,
             "PREFIX ex: <http://ex.org/> SELECT ?x ?y WHERE { ?x ex:seed true . ?x ex:p* ?y }",
@@ -1198,7 +1562,6 @@ mod tests {
         exp_fwd_star.sort();
         assert_eq!(got_fwd_star, exp_fwd_star);
 
-        // 3. Bound-from-left backward: ?y ex:seed true . ?x ex:p+ ?y
         let got_bwd_plus = run_select(
             &store,
             "PREFIX ex: <http://ex.org/> SELECT ?x ?y WHERE { ?y ex:seed true . ?x ex:p+ ?y }",
@@ -1211,8 +1574,6 @@ mod tests {
         exp_bwd_plus.sort();
         assert_eq!(got_bwd_plus, exp_bwd_plus);
 
-        // 4. Tight memory budget forces clean fallback from SCC+Bitset DP to streaming BFS
-        //    while still producing the exact same answer when the output fits!
         let small_ttl = r#"
             @prefix ex: <http://ex.org/> .
             ex:a ex:p ex:b .
@@ -1225,7 +1586,6 @@ mod tests {
             &small_store,
             "PREFIX ex: <http://ex.org/> SELECT ?x ?y WHERE { ?x ex:p+ ?y }",
         );
-        // Very tight budget (24 KiB -> budget_cap = 12 KiB < 16 KiB floor -> forces fallback).
         let opts = QueryOptions {
             max_memory_bytes: Some(24 * 1024),
             ..QueryOptions::default()
@@ -1238,7 +1598,6 @@ mod tests {
         .unwrap();
         assert_eq!(got_fallback, expected_small);
 
-        // 5. Cancellation must propagate cleanly during path evaluation.
         let cancel = Arc::new(AtomicBool::new(true));
         let cancel_opts = QueryOptions {
             cancel: Some(cancel),
@@ -1255,21 +1614,15 @@ mod tests {
             "expected Cancelled, got {err:?}"
         );
 
-        // 6. Complex non-simple path (ex:p/ex:p)+ falls back cleanly and returns exact pairs.
         let two_step = run_select(
             &small_store,
             "PREFIX ex: <http://ex.org/> SELECT ?x ?y WHERE { ?x (ex:p/ex:p)+ ?y }",
         );
-        // a->b->c->d->b: 2-step edges: a->c, b->d, c->b, d->c; transitive closure of those:
-        // {b,c,d} is a 3-cycle, a reaches {b,c,d}. Total = 3 + 9 = 12 pairs.
         assert_eq!(two_step.len(), 12);
     }
 
     #[test]
     fn property_path_multi_stripe_bitset_dp_matches_reference() {
-        // 220 nodes forming a DAG with cross-edges + 2 small cycles -> >200 SCCs (>3 u64 words).
-        // Run with a tight budget so `words_per_row == 1` (forcing 4 distinct bitset stripes!)
-        // and verify exact parity against reference BFS.
         let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
         let mut edges: Vec<(String, String)> = Vec::new();
         let mut all_nodes: Vec<String> = (0..220).map(|i| format!("v{i}")).collect();
@@ -1283,7 +1636,6 @@ mod tests {
                 ttl.push_str(&format!("ex:v{i} ex:p ex:v{} .\n", i + 23));
             }
         }
-        // Two cycles inside the graph.
         for &(a, b) in &[(3, 0), (150, 148)] {
             edges.push((format!("v{a}"), format!("v{b}")));
             ttl.push_str(&format!("ex:v{a} ex:p ex:v{b} .\n"));
@@ -1297,15 +1649,12 @@ mod tests {
             .collect();
         let node_refs: Vec<&str> = all_nodes.iter().map(String::as_str).collect();
         let expected_plus = ref_closure(&edge_refs, &node_refs, false);
+        let mut expected_pairs: Vec<(String, String)> =
+            expected_plus.iter().map(|(a, b)| (ex(a), ex(b))).collect();
+        expected_pairs.sort();
 
-        // With ~216 SCCs, `base_dp_bytes` is ~8 KiB and `1 word/row` is ~1.7 KiB while
-        // `4 words/row` is ~6.9 KiB. Setting max_memory_bytes so `budget_cap` allows 1–2
-        // words/row forces multiple stripes in `try_eval_var_var`.
-        let p_id = store
-            .snapshot()
-            .lookup_iri("http://ex.org/p")
-            .expect("predicate id")
-            .0;
+        let snap = store.snapshot();
+        let p_id = snap.lookup_iri("http://ex.org/p").expect("predicate id").0;
         let spec = PathSpec {
             subj: crate::sparql::plan::PathEnd::Var(0),
             obj: crate::sparql::plan::PathEnd::Var(1),
@@ -1319,9 +1668,9 @@ mod tests {
             count: None,
             src: None,
         };
-        // Force `target_words = 1` (64 SCCs/stripe -> 4 stripes for ~216 SCCs) to exercise
-        // cross-stripe bitset DP and exact pair emission.
-        let ctx = Ctx::new(store.snapshot());
+        // Force `target_words = 1` (64 SCCs/stripe -> 4 stripes for ~216 SCCs) and verify
+        // EVERY emitted pair and multiplicity from the forced multi-stripe call directly.
+        let ctx = Ctx::new(snap.clone());
         let mut out = Table::new(vec![0, 1]);
         let handled = try_eval_var_var_with_stripe_cap(
             &ctx,
@@ -1341,18 +1690,137 @@ mod tests {
             handled,
             "expected multi-stripe SCC+Bitset DP to handle graph"
         );
-        assert_eq!(out.len(), expected_plus.len());
+        let mut forced_pairs: Vec<(String, String)> = (0..out.len())
+            .map(|i| {
+                let s = snap.term(out.cols[0][i]).expect("subject term").to_string();
+                let o = snap.term(out.cols[1][i]).expect("object term").to_string();
+                (s, o)
+            })
+            .collect();
+        forced_pairs.sort();
+        assert_eq!(
+            forced_pairs, expected_pairs,
+            "forced 1-word/row multi-stripe pairs (with multiplicity) must match reference"
+        );
 
-        // Also verify full query execution matches exact expected pairs.
+        // Also keep full public-query integration coverage.
         let got = run_select(
             &store,
             "PREFIX ex: <http://ex.org/> SELECT ?x ?y WHERE { ?x ex:p+ ?y }",
         );
-        let mut exp: Vec<Vec<String>> = expected_plus
-            .iter()
-            .map(|(a, b)| vec![ex(a), ex(b)])
+        let exp_rows: Vec<Vec<String>> = expected_pairs
+            .into_iter()
+            .map(|(a, b)| vec![a, b])
             .collect();
-        exp.sort();
-        assert_eq!(got, exp);
+        assert_eq!(got, exp_rows);
+    }
+
+    #[test]
+    fn fixed_endpoint_bfs_charges_frontier_before_early_match() {
+        // Regression test for P1: ASK { ex:s ex:p+ ex:zzz_target } where ex:s has a wide
+        // forward fan-out (2,000 neighbors), ex:zzz_target is ordered LAST in PSO, and
+        // ex:zzz_target has >2,000 incoming edges so the first expansion chooses the
+        // forward side. With room for the neighbor buffer (~16 KiB) but too little for
+        // the buffer plus the next frontier + visited set (~64 KiB), BFS must reject with
+        // BudgetExceeded instead of returning true on the last neighbor.
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..2_000usize {
+            ttl.push_str(&format!("ex:s ex:p ex:a_{i:04} .\n"));
+        }
+        // Make ex:zzz_target have 2,500 incoming edges so forward side is smaller and
+        // chosen first, and ex:zzz_target sorts after all ex:a_XXXX in PSO!
+        for i in 0..2_500usize {
+            ttl.push_str(&format!("ex:in_{i:04} ex:p ex:zzz_target .\n"));
+        }
+        ttl.push_str("ex:s ex:p ex:zzz_target .\n");
+        let store = load_trig(&ttl);
+
+        // Verify the query returns true with an adequate budget.
+        assert!(run_ask(
+            &store,
+            "PREFIX ex: <http://ex.org/> ASK { ex:s ex:p+ ex:zzz_target }"
+        ));
+
+        // With 32 KiB memory budget: enough for the neighbor buffer (2,001 * 8 = ~16 KiB
+        // rounded to 32 KiB) or initial expansion, NOT enough for buffer + visited set +
+        // frontier of 2,000 nodes. Must return BudgetExceeded!
+        let tight = QueryOptions {
+            max_memory_bytes: Some(36 * 1024),
+            ..QueryOptions::default()
+        };
+        let err = query(
+            store.snapshot(),
+            "PREFIX ex: <http://ex.org/> ASK { ex:s ex:p+ ex:zzz_target }",
+            &tight,
+        )
+        .err()
+        .expect("expected BudgetExceeded error");
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "expected BudgetExceeded before growing uncharged BFS frontier, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn scc_closure_bound_starts_respects_physical_capacity_budget() {
+        // Regression test for P2: 2,048 disjoint :p edges with 4,096 distinct endpoints
+        // and all 4,096 endpoints bound as starts. Under a tight scratch cap (~208 KiB),
+        // exact physical-capacity accounting for active-source CSR + SCC/DAG structures +
+        // bitset must never exceed the budget (either falling back cleanly to streaming
+        // BFS or fitting strictly within `ctx.mem_limit`).
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..2_048usize {
+            ttl.push_str(&format!("ex:u{i} ex:p ex:v{i} .\n"));
+        }
+        let store = load_trig(&ttl);
+        let snap = store.snapshot();
+        let p_id = snap.lookup_iri("http://ex.org/p").expect("predicate id").0;
+        let mut starts: Vec<u64> = Vec::with_capacity(4_096);
+        for i in 0..2_048usize {
+            starts.push(snap.lookup_iri(&format!("http://ex.org/u{i}")).unwrap().0);
+            starts.push(snap.lookup_iri(&format!("http://ex.org/v{i}")).unwrap().0);
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        let spec = PathSpec {
+            subj: crate::sparql::plan::PathEnd::Var(0),
+            obj: crate::sparql::plan::PathEnd::Var(1),
+            min: 1,
+            max_one: false,
+            simple: Some((p_id, false)),
+            preds: None,
+            graph: GraphFilter::Default,
+            graph_var: None,
+            edge_vars: None,
+            count: None,
+            src: None,
+        };
+        // Set mem_limit = 2 * 208,896 = 417,792 bytes -> budget_cap = 208,896 bytes.
+        let mut ctx = Ctx::new(snap);
+        ctx.mem_limit = 417_792;
+        let mut out = Table::new(vec![0, 1]);
+        let handled = try_eval_var_var(
+            &ctx,
+            &spec,
+            &GraphFilter::Default,
+            None,
+            Some((&starts, true)),
+            (Some(0), Some(1)),
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            ctx.mem_peak() <= ctx.mem_limit,
+            "peak {} exceeded mem_limit {}",
+            ctx.mem_peak(),
+            ctx.mem_limit
+        );
+        if handled {
+            assert_eq!(out.len(), 2_048);
+        } else {
+            // Fallback must leave `out` rolled back with zero provisional capacity.
+            assert_eq!(out.len(), 0);
+            assert!(out.cols.iter().all(|c| c.capacity() == 0));
+        }
     }
 }

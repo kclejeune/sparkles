@@ -16,9 +16,10 @@
 //!   either a low-cardinality parallel chunk dedup or a 2-pass cache-resident parallel
 //!   radix-partitioned dedup followed by in-place parallel MSD radix sort of kept indices.
 //!
-//! All scratch and hash-table memory is admitted against [`Ctx`] via [`Charge`] before
-//! allocation. On a memory-budget refusal with query spill enabled and reorderable input,
-//! execution falls back to the spilling cursor `DISTINCT` operator.
+//! All scratch, hash-table, and live winner-index buffers are admitted against [`Ctx`] via
+//! [`Charge`] by physical capacity before allocation and held until after final output
+//! materialization. On a memory-budget refusal with query spill enabled and reorderable
+//! input, execution falls back to the spilling cursor `DISTINCT` operator.
 
 use super::ctx::{Charge, Ctx};
 use super::exec::{PAR_MIN_LEN, PAR_THRESHOLD, values_leaf};
@@ -68,6 +69,37 @@ fn is_memory_budget_error(err: &Error) -> bool {
 #[inline]
 fn alloc_err() -> Error {
     Error::invalid("a DISTINCT operator could not allocate its state")
+}
+
+#[inline]
+fn vec_bytes<T>(v: &Vec<T>) -> u64 {
+    (v.capacity() as u64).saturating_mul(std::mem::size_of::<T>() as u64)
+}
+
+/// Append row indices `start..end` as `u32` values without casting the exclusive `end`
+/// bound to `u32` (which would wrap `u32::MAX as usize + 1` to `0`).
+#[inline]
+fn extend_u32_range(dst: &mut Vec<u32>, start: usize, end: usize) {
+    dst.extend((start..end).map(|r| r as u32));
+}
+
+/// Append row indices `start..end` in `CHECK_STRIDE` slices, polling cancellation between
+/// slices.
+fn extend_u32_range_checked(
+    ctx: &Ctx,
+    dst: &mut Vec<u32>,
+    mut start: usize,
+    end: usize,
+) -> Result<()> {
+    while start < end {
+        let next = start.saturating_add(CHECK_STRIDE).min(end);
+        extend_u32_range(dst, start, next);
+        start = next;
+        if start < end {
+            ctx.check()?;
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -192,18 +224,30 @@ fn grow_vec<T>(vec: &mut Vec<T>, more: usize, charge: &Charge<'_>, other_bytes: 
     }
 }
 
-/// Result of in-memory deduplication: either every row was unique (enabling zero-copy
-/// return) or the strictly ascending indices of kept rows.
-enum Kept {
-    All,
-    Indices(Vec<u32>),
+/// Outcome of a parallel worker that shares an `abort` flag with siblings.
+///
+/// Sibling workers that stop early because another worker set `abort` return
+/// [`WorkerOutcome::AbortedBySibling`] so the collector always preserves the initiating
+/// worker's actual error (for example a spillable memory refusal).
+enum WorkerOutcome<T> {
+    Ok(T),
+    AbortedBySibling,
+    Err(Error),
 }
 
-impl Kept {
+/// Result of in-memory deduplication: either every row was unique (enabling zero-copy
+/// return) or the strictly ascending indices of kept rows together with their live
+/// physical-capacity memory charge.
+enum Kept<'a> {
+    All,
+    Indices { rows: Vec<u32>, _charge: Charge<'a> },
+}
+
+impl Kept<'_> {
     fn len(&self, total: usize) -> usize {
         match self {
             Self::All => total,
-            Self::Indices(v) => v.len(),
+            Self::Indices { rows, .. } => rows.len(),
         }
     }
 }
@@ -268,11 +312,37 @@ fn distinct_empty(n: &Node, mut t: Table, numbered: bool) -> Result<Table> {
     Ok(t)
 }
 
+fn build_number_column_all(ctx: &Ctx, total: usize) -> Result<Vec<Id>> {
+    let mut column = Vec::with_capacity(total);
+    for i in 0..total {
+        if i.is_multiple_of(CHECK_STRIDE) {
+            ctx.check()?;
+        }
+        column
+            .push(Id::from_i64(i as i64).ok_or_else(|| Error::invalid("too many DISTINCT rows"))?);
+    }
+    ctx.check()?;
+    Ok(column)
+}
+
+fn build_number_column_indices(ctx: &Ctx, idx: &[u32]) -> Result<Vec<Id>> {
+    let mut column = Vec::with_capacity(idx.len());
+    for (pos, &i) in idx.iter().enumerate() {
+        if pos.is_multiple_of(CHECK_STRIDE) {
+            ctx.check()?;
+        }
+        column
+            .push(Id::from_i64(i as i64).ok_or_else(|| Error::invalid("too many DISTINCT rows"))?);
+    }
+    ctx.check()?;
+    Ok(column)
+}
+
 fn materialize_distinct(
     ctx: &Ctx,
     n: &Node,
     mut t: Table,
-    kept: Kept,
+    kept: Kept<'_>,
     numbered: bool,
 ) -> Result<Table> {
     let total = t.len();
@@ -280,37 +350,35 @@ fn materialize_distinct(
     if !numbered {
         return match kept {
             Kept::All => Ok(t),
-            Kept::Indices(idx) => {
+            Kept::Indices { rows: idx, _charge } => {
+                // Keep `_charge` live across `check_output` and `take_rows_u32` so output
+                // admission accounts for the still-live winner index buffer.
                 ctx.check_output(out_len, t.width())?;
                 let sorted = t.sorted.clone();
-                let mut out = take_rows_u32(&t, &idx);
+                let mut out = take_rows_u32(ctx, &t, &idx)?;
+                drop(idx);
+                drop(_charge);
                 out.sorted = sorted;
                 Ok(out)
             }
         };
     }
     let number = *n.vars.last().expect("a numbered DISTINCT's number");
-    ctx.check_output(out_len, t.width() + 1)?;
     match kept {
         Kept::All => {
-            let column: Vec<Id> = (0..total)
-                .map(|i| {
-                    Id::from_i64(i as i64).ok_or_else(|| Error::invalid("too many DISTINCT rows"))
-                })
-                .collect::<Result<_>>()?;
+            ctx.check_output(out_len, t.width() + 1)?;
+            let column = build_number_column_all(ctx, total)?;
             t.sorted.clear();
             t.vars.push(number);
             t.cols.push(column);
             Ok(t)
         }
-        Kept::Indices(idx) => {
-            let column: Vec<Id> = idx
-                .iter()
-                .map(|&i| {
-                    Id::from_i64(i as i64).ok_or_else(|| Error::invalid("too many DISTINCT rows"))
-                })
-                .collect::<Result<_>>()?;
-            let mut out = take_rows_u32(&t, &idx);
+        Kept::Indices { rows: idx, _charge } => {
+            ctx.check_output(out_len, t.width() + 1)?;
+            let column = build_number_column_indices(ctx, &idx)?;
+            let mut out = take_rows_u32(ctx, &t, &idx)?;
+            drop(idx);
+            drop(_charge);
             out.sorted.clear();
             out.vars.push(number);
             out.cols.push(column);
@@ -346,29 +414,78 @@ fn spilled_distinct(
     Ok(out)
 }
 
-fn take_rows_u32(t: &Table, idx: &[u32]) -> Table {
+fn gather_column_checked(
+    ctx: &Ctx,
+    col: &[Id],
+    idx: &[u32],
+    abort: Option<&AtomicBool>,
+) -> WorkerOutcome<Vec<Id>> {
+    let mut out = Vec::with_capacity(idx.len());
+    for (pos, &i) in idx.iter().enumerate() {
+        if pos.is_multiple_of(CHECK_STRIDE) {
+            if let Some(flag) = abort
+                && flag.load(Ordering::Relaxed)
+            {
+                return WorkerOutcome::AbortedBySibling;
+            }
+            if let Err(e) = ctx.check() {
+                if let Some(flag) = abort {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                return WorkerOutcome::Err(e);
+            }
+        }
+        out.push(col[i as usize]);
+    }
+    WorkerOutcome::Ok(out)
+}
+
+fn take_rows_u32(ctx: &Ctx, t: &Table, idx: &[u32]) -> Result<Table> {
     let cols: Vec<Vec<Id>> = if idx.len() >= PAR_MIN_LEN && t.width() > 1 {
-        t.cols
+        let abort = AtomicBool::new(false);
+        let outcomes: Vec<WorkerOutcome<Vec<Id>>> = t
+            .cols
             .par_iter()
-            .map(|c| idx.iter().map(|&i| c[i as usize]).collect())
-            .collect()
+            .map(|c| gather_column_checked(ctx, c, idx, Some(&abort)))
+            .collect();
+        let mut cols = Vec::with_capacity(t.cols.len());
+        let mut first_err: Option<Error> = None;
+        for outcome in outcomes {
+            match outcome {
+                WorkerOutcome::Ok(c) => cols.push(c),
+                WorkerOutcome::AbortedBySibling => {}
+                WorkerOutcome::Err(e) if first_err.is_none() => first_err = Some(e),
+                WorkerOutcome::Err(_) => {}
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        ctx.check()?;
+        cols
     } else {
-        t.cols
-            .iter()
-            .map(|c| idx.iter().map(|&i| c[i as usize]).collect())
-            .collect()
+        let mut cols = Vec::with_capacity(t.cols.len());
+        for c in &t.cols {
+            match gather_column_checked(ctx, c, idx, None) {
+                WorkerOutcome::Ok(col) => cols.push(col),
+                WorkerOutcome::Err(e) => return Err(e),
+                WorkerOutcome::AbortedBySibling => unreachable!("no sibling abort in sequential"),
+            }
+        }
+        ctx.check()?;
+        cols
     };
-    Table {
+    Ok(Table {
         vars: t.vars.clone(),
         cols,
         len: idx.len(),
         sorted: Vec::new(),
-    }
+    })
 }
 
 /// Deduplicate all rows of `t` in memory, returning the strictly ascending first-occurrence
-/// indices (or [`Kept::All`] if all rows are distinct).
-fn distinct_rows_in_memory(ctx: &Ctx, t: &Table) -> Result<Kept> {
+/// indices with their live charge (or [`Kept::All`] if all rows are distinct).
+fn distinct_rows_in_memory<'a>(ctx: &'a Ctx, t: &Table) -> Result<Kept<'a>> {
     let n = t.len();
     if n <= 1 {
         return Ok(Kept::All);
@@ -389,7 +506,7 @@ fn distinct_rows_in_memory(ctx: &Ctx, t: &Table) -> Result<Kept> {
 }
 
 /// Linear-pass deduplication when `t` is sorted on all columns.
-fn dedup_adjacent(ctx: &Ctx, t: &Table) -> Result<Kept> {
+fn dedup_adjacent<'a>(ctx: &'a Ctx, t: &Table) -> Result<Kept<'a>> {
     let n = t.len();
     let charge = ctx.charge(0)?;
     let mut kept: Vec<u32> = Vec::new();
@@ -403,7 +520,7 @@ fn dedup_adjacent(ctx: &Ctx, t: &Table) -> Result<Kept> {
             if !differs {
                 all_kept = false;
                 grow_vec(&mut kept, row, &charge, 0)?;
-                kept.extend(0..row as u32);
+                extend_u32_range_checked(ctx, &mut kept, 0, row)?;
             }
         } else if differs {
             if kept.len() == kept.capacity() {
@@ -416,12 +533,16 @@ fn dedup_adjacent(ctx: &Ctx, t: &Table) -> Result<Kept> {
     if all_kept {
         Ok(Kept::All)
     } else {
-        Ok(Kept::Indices(kept))
+        charge.resize(vec_bytes(&kept))?;
+        Ok(Kept::Indices {
+            rows: kept,
+            _charge: charge,
+        })
     }
 }
 
 /// Deduplicate input ordered on `seg_col` one run at a time.
-fn dedup_segmented(ctx: &Ctx, t: &Table, seg_col: usize) -> Result<Kept> {
+fn dedup_segmented<'a>(ctx: &'a Ctx, t: &Table, seg_col: usize) -> Result<Kept<'a>> {
     let n = t.len();
     let col = &t.cols[seg_col];
     let charge = ctx.charge(0)?;
@@ -433,6 +554,9 @@ fn dedup_segmented(ctx: &Ctx, t: &Table, seg_col: usize) -> Result<Kept> {
         let val = col[start];
         let mut end = start + 1;
         while end < n && col[end] == val {
+            if (end - start).is_multiple_of(CHECK_STRIDE) {
+                ctx.check()?;
+            }
             end += 1;
         }
         let run_len = end - start;
@@ -451,14 +575,17 @@ fn dedup_segmented(ctx: &Ctx, t: &Table, seg_col: usize) -> Result<Kept> {
                         if kept.capacity() - kept.len() < run_len {
                             grow_vec(&mut kept, run_len, &charge, 0)?;
                         }
-                        kept.extend(start as u32..end as u32);
+                        extend_u32_range_checked(ctx, &mut kept, start, end)?;
                     }
                 }
-                Kept::Indices(indices) => {
+                Kept::Indices {
+                    rows: indices,
+                    _charge: run_charge,
+                } => {
                     if all_kept {
                         all_kept = false;
                         grow_vec(&mut kept, start + indices.len(), &charge, 0)?;
-                        kept.extend(0..start as u32);
+                        extend_u32_range_checked(ctx, &mut kept, 0, start)?;
                         kept.extend_from_slice(&indices);
                     } else {
                         if kept.capacity() - kept.len() < indices.len() {
@@ -466,6 +593,8 @@ fn dedup_segmented(ctx: &Ctx, t: &Table, seg_col: usize) -> Result<Kept> {
                         }
                         kept.extend_from_slice(&indices);
                     }
+                    drop(indices);
+                    drop(run_charge);
                 }
             }
         }
@@ -474,13 +603,17 @@ fn dedup_segmented(ctx: &Ctx, t: &Table, seg_col: usize) -> Result<Kept> {
     if all_kept {
         Ok(Kept::All)
     } else {
-        Ok(Kept::Indices(kept))
+        charge.resize(vec_bytes(&kept))?;
+        Ok(Kept::Indices {
+            rows: kept,
+            _charge: charge,
+        })
     }
 }
 
 /// Deduplicate rows `range` of `t`, choosing parallel radix/chunk dedup for large ranges
 /// on multi-threaded pools and sequential flat dedup otherwise.
-fn dedup_range(ctx: &Ctx, t: &Table, range: std::ops::Range<usize>) -> Result<Kept> {
+fn dedup_range<'a>(ctx: &'a Ctx, t: &Table, range: std::ops::Range<usize>) -> Result<Kept<'a>> {
     let len = range.end - range.start;
     if len <= 1 {
         return Ok(Kept::All);
@@ -496,7 +629,11 @@ fn dedup_range(ctx: &Ctx, t: &Table, range: std::ops::Range<usize>) -> Result<Ke
 
 // ------------------------------------------------------------------ sequential --
 
-fn dedup_sequential(ctx: &Ctx, t: &Table, range: std::ops::Range<usize>) -> Result<Kept> {
+fn dedup_sequential<'a>(
+    ctx: &'a Ctx,
+    t: &Table,
+    range: std::ops::Range<usize>,
+) -> Result<Kept<'a>> {
     match t.width() {
         1 => {
             let c0 = &t.cols[0];
@@ -519,12 +656,12 @@ fn dedup_sequential(ctx: &Ctx, t: &Table, range: std::ops::Range<usize>) -> Resu
 }
 
 /// Zero-allocation sequential dedup for fixed-width inline `Copy` keys (`width` 1..=4).
-fn dedup_seq_fixed<K: Copy + Eq>(
-    ctx: &Ctx,
+fn dedup_seq_fixed<'a, K: Copy + Eq>(
+    ctx: &'a Ctx,
     range: std::ops::Range<usize>,
     key_of: impl Fn(usize) -> K,
     hash_of: impl Fn(K) -> u64,
-) -> Result<Kept> {
+) -> Result<Kept<'a>> {
     let charge = ctx.charge(0)?;
     let mut table: HashTable<K> = HashTable::new();
     let mut kept: Vec<u32> = Vec::new();
@@ -542,12 +679,12 @@ fn dedup_seq_fixed<K: Copy + Eq>(
                 let prefix_len = row - start;
                 let table_bytes = table.allocation_size() as u64;
                 grow_vec(&mut kept, prefix_len, &charge, table_bytes)?;
-                kept.extend(start as u32..row as u32);
+                extend_u32_range_checked(ctx, &mut kept, start, row)?;
             }
             continue;
         }
         if table.len() == table.capacity() {
-            let kept_bytes = (kept.capacity() as u64).saturating_mul(4);
+            let kept_bytes = vec_bytes(&kept);
             grow_table(&mut table, &charge, kept_bytes, |&e| hash_of(e))?;
         }
         table.insert_unique(h, k, |&e| hash_of(e));
@@ -560,22 +697,37 @@ fn dedup_seq_fixed<K: Copy + Eq>(
         }
     }
     ctx.check()?;
+    drop(table);
     if all_kept {
         Ok(Kept::All)
     } else {
-        Ok(Kept::Indices(kept))
+        charge.resize(vec_bytes(&kept))?;
+        Ok(Kept::Indices {
+            rows: kept,
+            _charge: charge,
+        })
     }
 }
 
 /// Zero-allocation sequential dedup for wide rows (`width >= 5`) using a flat contiguous
 /// `Vec<Id>` key arena and a `HashTable<u32>` of arena slot indices.
-fn dedup_seq_wide(ctx: &Ctx, cols: &[Vec<Id>], range: std::ops::Range<usize>) -> Result<Kept> {
+fn dedup_seq_wide<'a>(
+    ctx: &'a Ctx,
+    cols: &[Vec<Id>],
+    range: std::ops::Range<usize>,
+) -> Result<Kept<'a>> {
     let width = cols.len();
-    let charge = ctx.charge(0)?;
+    let init_key_bytes = (width as u64).saturating_mul(std::mem::size_of::<Id>() as u64);
+    let charge = ctx.charge(init_key_bytes)?;
+    let mut key_buf: Vec<Id> = Vec::new();
+    key_buf.try_reserve_exact(width).map_err(|_| alloc_err())?;
+    key_buf.resize(width, Id::UNDEF);
+    let key_buf_bytes = vec_bytes(&key_buf);
+    charge.resize(key_buf_bytes)?;
+
     let mut table: HashTable<u32> = HashTable::new();
     let mut arena: Vec<Id> = Vec::new();
     let mut kept: Vec<u32> = Vec::new();
-    let mut key_buf: Vec<Id> = vec![Id::UNDEF; width];
     let mut all_kept = true;
     let start = range.start;
 
@@ -597,21 +749,27 @@ fn dedup_seq_wide(ctx: &Ctx, cols: &[Vec<Id>], range: std::ops::Range<usize>) ->
             if all_kept {
                 all_kept = false;
                 let prefix_len = row - start;
-                let other = table.allocation_size() as u64 + (arena.capacity() as u64) * 8;
+                let other = key_buf_bytes
+                    .saturating_add(table.allocation_size() as u64)
+                    .saturating_add(vec_bytes(&arena));
                 grow_vec(&mut kept, prefix_len, &charge, other)?;
-                kept.extend(start as u32..row as u32);
+                extend_u32_range_checked(ctx, &mut kept, start, row)?;
             }
             continue;
         }
         if table.len() == table.capacity() {
-            let other = (arena.capacity() as u64) * 8 + (kept.capacity() as u64) * 4;
+            let other = key_buf_bytes
+                .saturating_add(vec_bytes(&arena))
+                .saturating_add(vec_bytes(&kept));
             grow_table(&mut table, &charge, other, |&slot| {
                 let off = slot as usize * width;
                 hash_slice(&arena[off..off + width])
             })?;
         }
         if arena.capacity() - arena.len() < width {
-            let other = table.allocation_size() as u64 + (kept.capacity() as u64) * 4;
+            let other = key_buf_bytes
+                .saturating_add(table.allocation_size() as u64)
+                .saturating_add(vec_bytes(&kept));
             grow_vec(&mut arena, width, &charge, other)?;
         }
         let slot = u32::try_from(table.len()).map_err(|_| alloc_err())?;
@@ -622,17 +780,26 @@ fn dedup_seq_wide(ctx: &Ctx, cols: &[Vec<Id>], range: std::ops::Range<usize>) ->
         });
         if !all_kept {
             if kept.len() == kept.capacity() {
-                let other = table.allocation_size() as u64 + (arena.capacity() as u64) * 8;
+                let other = key_buf_bytes
+                    .saturating_add(table.allocation_size() as u64)
+                    .saturating_add(vec_bytes(&arena));
                 grow_vec(&mut kept, 1, &charge, other)?;
             }
             kept.push(row as u32);
         }
     }
     ctx.check()?;
+    drop(table);
+    drop(arena);
+    drop(key_buf);
     if all_kept {
         Ok(Kept::All)
     } else {
-        Ok(Kept::Indices(kept))
+        charge.resize(vec_bytes(&kept))?;
+        Ok(Kept::Indices {
+            rows: kept,
+            _charge: charge,
+        })
     }
 }
 
@@ -683,8 +850,12 @@ fn rows_eq(t: &Table, a: usize, b: usize) -> bool {
 ///
 /// Returns `Ok(None)` if parallel scratch does not fit in the query's remaining memory
 /// room so the caller falls back cleanly to incremental sequential deduplication (which
-/// can still succeed on low-cardinality inputs or trigger spill cleanly).
-fn dedup_parallel(ctx: &Ctx, t: &Table, range: std::ops::Range<usize>) -> Result<Option<Kept>> {
+/// can still succeed on smaller cardinalities or spill cleanly).
+fn dedup_parallel<'a>(
+    ctx: &'a Ctx,
+    t: &Table,
+    range: std::ops::Range<usize>,
+) -> Result<Option<Kept<'a>>> {
     let sample = sample_distinct_count(t, range.clone(), LOW_CARD_SAMPLE_LIMIT);
     if sample <= LOW_CARD_SAMPLE_LIMIT
         && let Some(kept) = dedup_parallel_low_card(ctx, t, range.clone())?
@@ -694,28 +865,28 @@ fn dedup_parallel(ctx: &Ctx, t: &Table, range: std::ops::Range<usize>) -> Result
     dedup_parallel_radix(ctx, t, range)
 }
 
-enum ChunkOutcome {
-    Done(Vec<u32>),
+enum ChunkOutcome<'a> {
+    Done(Vec<u32>, Charge<'a>),
     Overflow,
     Aborted,
     Err(Error),
 }
 
 /// Low-cardinality parallel path: each contiguous chunk deduplicates locally (capped at
-/// `LOW_CARD_CHUNK_CAP` keys), then the small per-chunk winner lists are merged in chunk
-/// order to preserve exact global first-occurrence indices.
-fn dedup_parallel_low_card(
-    ctx: &Ctx,
+/// `LOW_CARD_CHUNK_CAP` keys), keeping its winner buffer charged while siblings run and
+/// while the small per-chunk winner lists are merged in chunk order.
+fn dedup_parallel_low_card<'a>(
+    ctx: &'a Ctx,
     t: &Table,
     range: std::ops::Range<usize>,
-) -> Result<Option<Kept>> {
+) -> Result<Option<Kept<'a>>> {
     let len = range.end - range.start;
     let threads = rayon::current_num_threads().max(1);
     let chunk_size = (len / (threads * 2)).clamp(8_192, PAR_CHUNK_ROWS);
     let num_chunks = len.div_ceil(chunk_size);
     let abort = AtomicBool::new(false);
 
-    let outcomes: Vec<ChunkOutcome> = (0..num_chunks)
+    let outcomes: Vec<ChunkOutcome<'a>> = (0..num_chunks)
         .into_par_iter()
         .map(|c| {
             if abort.load(Ordering::Relaxed) {
@@ -724,7 +895,7 @@ fn dedup_parallel_low_card(
             let c_start = range.start + c * chunk_size;
             let c_end = (c_start + chunk_size).min(range.end);
             match dedup_chunk_capped(ctx, t, c_start..c_end, &abort) {
-                Ok(Some(rows)) => ChunkOutcome::Done(rows),
+                Ok(Some((rows, charge))) => ChunkOutcome::Done(rows, charge),
                 Ok(None) => {
                     abort.store(true, Ordering::Relaxed);
                     ChunkOutcome::Overflow
@@ -739,15 +910,20 @@ fn dedup_parallel_low_card(
 
     let mut overflow = false;
     let mut mem_refused = false;
-    let mut chunk_rows: Vec<Vec<u32>> = Vec::with_capacity(num_chunks);
+    let mut first_fatal: Option<Error> = None;
+    let mut chunk_rows: Vec<(Vec<u32>, Charge<'a>)> = Vec::with_capacity(num_chunks);
     for outcome in outcomes {
         match outcome {
-            ChunkOutcome::Done(v) => chunk_rows.push(v),
+            ChunkOutcome::Done(v, ch) => chunk_rows.push((v, ch)),
             ChunkOutcome::Overflow => overflow = true,
             ChunkOutcome::Aborted => {}
             ChunkOutcome::Err(e) if is_memory_budget_error(&e) => mem_refused = true,
-            ChunkOutcome::Err(e) => return Err(e),
+            ChunkOutcome::Err(e) if first_fatal.is_none() => first_fatal = Some(e),
+            ChunkOutcome::Err(_) => {}
         }
+    }
+    if let Some(e) = first_fatal {
+        return Err(e);
     }
     ctx.check()?;
     if overflow || mem_refused {
@@ -755,44 +931,67 @@ fn dedup_parallel_low_card(
     }
 
     // Merge the small per-chunk distinct lists sequentially in ascending chunk order.
-    let charge = ctx.charge(0)?;
+    // Each chunk's charge remains live until that chunk's winner vector is dropped.
+    let merge_charge = match ctx.charge(0) {
+        Ok(c) => c,
+        Err(ref e) if is_memory_budget_error(e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let mut table: HashTable<u32> = HashTable::new();
     let mut kept: Vec<u32> = Vec::new();
-    for rows in chunk_rows {
-        ctx.check()?;
+    let mut seen = 0usize;
+    for (rows, chunk_charge) in chunk_rows {
         for row in rows {
+            if seen.is_multiple_of(CHECK_STRIDE) {
+                ctx.check()?;
+            }
+            seen += 1;
             let r = row as usize;
             let h = hash_row(t, r);
             if table.find(h, |&e| rows_eq(t, e as usize, r)).is_some() {
                 continue;
             }
             if table.len() == table.capacity() {
-                let kept_bytes = (kept.capacity() as u64).saturating_mul(4);
-                grow_table(&mut table, &charge, kept_bytes, |&e| {
+                let kept_bytes = vec_bytes(&kept);
+                match grow_table(&mut table, &merge_charge, kept_bytes, |&e| {
                     hash_row(t, e as usize)
-                })?;
+                }) {
+                    Ok(()) => {}
+                    Err(ref e) if is_memory_budget_error(e) => return Ok(None),
+                    Err(e) => return Err(e),
+                }
             }
             table.insert_unique(h, row, |&e| hash_row(t, e as usize));
             if kept.len() == kept.capacity() {
                 let tbl_bytes = table.allocation_size() as u64;
-                grow_vec(&mut kept, 1, &charge, tbl_bytes)?;
+                match grow_vec(&mut kept, 1, &merge_charge, tbl_bytes) {
+                    Ok(()) => {}
+                    Err(ref e) if is_memory_budget_error(e) => return Ok(None),
+                    Err(e) => return Err(e),
+                }
             }
             kept.push(row);
         }
+        drop(chunk_charge);
     }
+    drop(table);
     if kept.len() == len {
         Ok(Some(Kept::All))
     } else {
-        Ok(Some(Kept::Indices(kept)))
+        merge_charge.resize(vec_bytes(&kept))?;
+        Ok(Some(Kept::Indices {
+            rows: kept,
+            _charge: merge_charge,
+        }))
     }
 }
 
-fn dedup_chunk_capped(
-    ctx: &Ctx,
+fn dedup_chunk_capped<'a>(
+    ctx: &'a Ctx,
     t: &Table,
     range: std::ops::Range<usize>,
     abort: &AtomicBool,
-) -> Result<Option<Vec<u32>>> {
+) -> Result<Option<(Vec<u32>, Charge<'a>)>> {
     let charge = ctx.charge(0)?;
     let mut table: HashTable<u32> = HashTable::new();
     let mut kept: Vec<u32> = Vec::new();
@@ -812,7 +1011,7 @@ fn dedup_chunk_capped(
             return Ok(None);
         }
         if table.len() == table.capacity() {
-            let kept_bytes = (kept.capacity() as u64).saturating_mul(4);
+            let kept_bytes = vec_bytes(&kept);
             grow_table(&mut table, &charge, kept_bytes, |&e| {
                 hash_row(t, e as usize)
             })?;
@@ -824,7 +1023,9 @@ fn dedup_chunk_capped(
         }
         kept.push(row as u32);
     }
-    Ok(Some(kept))
+    drop(table);
+    charge.resize(vec_bytes(&kept))?;
+    Ok(Some((kept, charge)))
 }
 
 /// Per-chunk radix-scattered row indices.
@@ -839,11 +1040,11 @@ struct ScatteredChunk {
 }
 
 /// 2-pass cache-resident parallel radix-partitioned deduplication.
-fn dedup_parallel_radix(
-    ctx: &Ctx,
+fn dedup_parallel_radix<'a>(
+    ctx: &'a Ctx,
     t: &Table,
     range: std::ops::Range<usize>,
-) -> Result<Option<Kept>> {
+) -> Result<Option<Kept<'a>>> {
     let len = range.end - range.start;
     let num_parts = (len / RADIX_PART_ROWS)
         .next_power_of_two()
@@ -854,28 +1055,25 @@ fn dedup_parallel_radix(
     let chunk_size = len.div_ceil(num_chunks);
     let actual_chunks = len.div_ceil(chunk_size);
 
-    // Estimate the scatter buffer + offset arrays + transient per-worker u16 part buffers.
+    // Quick headroom pre-check before launching parallel scatter so tight-budget queries
+    // go straight to incremental sequential dedup (or spill) without unnecessary work.
     let scatter_bytes = (len as u64)
         .saturating_mul(4)
         .saturating_add((actual_chunks as u64).saturating_mul((num_parts + 1) as u64 * 4));
-    let transient_u16_bytes = (threads as u64).saturating_mul((chunk_size as u64) * 2);
-    // Require enough headroom so parallel scatter + per-partition tables fit comfortably;
-    // otherwise fall back to incremental sequential dedup (which can succeed on smaller
-    // cardinalities or spill cleanly).
-    let needed_headroom = scatter_bytes.saturating_add(transient_u16_bytes);
+    let transient_worker_bytes = (threads as u64).saturating_mul(
+        (chunk_size as u64)
+            .saturating_mul(2)
+            .saturating_add((num_parts as u64).saturating_mul(8)),
+    );
+    let needed_headroom = scatter_bytes.saturating_add(transient_worker_bytes);
     if needed_headroom.saturating_mul(2) > ctx.memory_room() {
         return Ok(None);
     }
-    let scatter_charge = match ctx.charge(scatter_bytes) {
-        Ok(c) => c,
-        Err(ref e) if is_memory_budget_error(e) => return Ok(None),
-        Err(e) => return Err(e),
-    };
 
     // Pass 1 + 2 (parallel per chunk): hash once into a small L2-resident `Vec<u16>`,
     // histogram partition counts, and scatter ascending row indices into chunk's flat `buf`.
     let abort = AtomicBool::new(false);
-    let chunk_results: Vec<Result<ScatteredChunk>> = (0..actual_chunks)
+    let chunk_results: Vec<WorkerOutcome<(ScatteredChunk, Charge<'a>)>> = (0..actual_chunks)
         .into_par_iter()
         .map(|c| {
             let c_start = range.start + c * chunk_size;
@@ -885,54 +1083,73 @@ fn dedup_parallel_radix(
         .collect();
 
     let mut chunks: Vec<ScatteredChunk> = Vec::with_capacity(actual_chunks);
+    let mut chunk_charges: Vec<Charge<'a>> = Vec::with_capacity(actual_chunks);
+    let mut first_fatal: Option<Error> = None;
+    let mut saw_mem_refusal = false;
     for res in chunk_results {
         match res {
-            Ok(ch) => chunks.push(ch),
-            Err(e) if is_memory_budget_error(&e) => return Ok(None),
-            Err(e) => return Err(e),
+            WorkerOutcome::Ok((ch, charge)) => {
+                chunks.push(ch);
+                chunk_charges.push(charge);
+            }
+            WorkerOutcome::AbortedBySibling => {}
+            WorkerOutcome::Err(e) if is_memory_budget_error(&e) => saw_mem_refusal = true,
+            WorkerOutcome::Err(e) if first_fatal.is_none() => first_fatal = Some(e),
+            WorkerOutcome::Err(_) => {}
         }
+    }
+    if let Some(e) = first_fatal {
+        return Err(e);
+    }
+    if saw_mem_refusal {
+        return Ok(None);
     }
     ctx.check()?;
 
-    // Pass 3 (parallel per partition): deduplicate each partition independently in L2 cache.
+    // Pass 3 (parallel per partition): deduplicate each partition independently in L2 cache,
+    // retaining each partition's winner-index charge until after final concatenation.
     let abort_dedup = AtomicBool::new(false);
-    let part_results: Vec<Result<Vec<u32>>> = (0..num_parts)
+    let part_results: Vec<WorkerOutcome<(Vec<u32>, Charge<'a>)>> = (0..num_parts)
         .into_par_iter()
         .map(|p| dedup_partition(ctx, t, &chunks, p, &abort_dedup))
         .collect();
 
-    // Free scatter buffers before assembling and sorting the kept index vector.
+    // Free scatter buffers before releasing their charges.
     drop(chunks);
-    drop(scatter_charge);
+    drop(chunk_charges);
 
-    let mut parts_kept: Vec<Vec<u32>> = Vec::with_capacity(num_parts);
+    let mut parts_kept: Vec<(Vec<u32>, Charge<'a>)> = Vec::with_capacity(num_parts);
     let mut total_kept = 0usize;
-    let mut first_err: Option<Error> = None;
-    let mut mem_refused = false;
+    let mut first_fatal: Option<Error> = None;
+    let mut saw_mem_refusal = false;
     for res in part_results {
         match res {
-            Ok(v) => {
+            WorkerOutcome::Ok((v, ch)) => {
                 total_kept += v.len();
-                parts_kept.push(v);
+                parts_kept.push((v, ch));
             }
-            Err(e) if is_memory_budget_error(&e) => mem_refused = true,
-            Err(e) if first_err.is_none() => first_err = Some(e),
-            Err(_) => {}
+            WorkerOutcome::AbortedBySibling => {}
+            WorkerOutcome::Err(e) if is_memory_budget_error(&e) => saw_mem_refusal = true,
+            WorkerOutcome::Err(e) if first_fatal.is_none() => first_fatal = Some(e),
+            WorkerOutcome::Err(_) => {}
         }
     }
-    if let Some(e) = first_err {
+    if let Some(e) = first_fatal {
         return Err(e);
     }
-    if mem_refused {
+    if saw_mem_refusal {
         return Ok(None);
     }
     ctx.check()?;
 
     if total_kept == len {
+        drop(parts_kept);
         return Ok(Some(Kept::All));
     }
 
-    let kept_charge = match ctx.charge((total_kept as u64).saturating_mul(8)) {
+    // All per-partition winner vectors remain charged via their own `Charge`s while the
+    // final `kept` buffer is admitted and populated.
+    let kept_charge = match ctx.charge((total_kept as u64).saturating_mul(4)) {
         Ok(c) => c,
         Err(ref e) if is_memory_budget_error(e) => return Ok(None),
         Err(e) => return Err(e),
@@ -940,30 +1157,65 @@ fn dedup_parallel_radix(
     let mut kept = Vec::new();
     kept.try_reserve_exact(total_kept)
         .map_err(|_| alloc_err())?;
-    for v in parts_kept {
-        kept.extend_from_slice(&v);
+    if let Err(e) = kept_charge.resize(vec_bytes(&kept)) {
+        if is_memory_budget_error(&e) {
+            return Ok(None);
+        }
+        return Err(e);
     }
-    kept_charge.resize((total_kept as u64).saturating_mul(4))?;
+    let mut copied = 0usize;
+    for (v, v_charge) in parts_kept {
+        kept.extend_from_slice(&v);
+        copied += v.len();
+        drop(v);
+        drop(v_charge);
+        if copied >= CHECK_STRIDE {
+            copied = 0;
+            ctx.check()?;
+        }
+    }
     msd_sort_u32(ctx, &mut kept, (range.end - 1) as u32)?;
-    drop(kept_charge);
-    Ok(Some(Kept::Indices(kept)))
+    Ok(Some(Kept::Indices {
+        rows: kept,
+        _charge: kept_charge,
+    }))
 }
 
-fn scatter_chunk(
-    ctx: &Ctx,
+fn scatter_chunk<'a>(
+    ctx: &'a Ctx,
     t: &Table,
     range: std::ops::Range<usize>,
     num_parts: usize,
     part_mask: usize,
     abort: &AtomicBool,
-) -> Result<ScatteredChunk> {
+) -> WorkerOutcome<(ScatteredChunk, Charge<'a>)> {
+    if abort.load(Ordering::Relaxed) {
+        return WorkerOutcome::AbortedBySibling;
+    }
     let chunk_len = range.end - range.start;
-    let _tmp_charge = ctx.charge((chunk_len as u64).saturating_mul(2))?;
+    // Admit all transient scatter buffers (part_ids + histogram counts + write cursors)
+    // and persistent output buffers (offsets + buf) by physical capacity before allocating.
+    let tmp_est = (chunk_len as u64)
+        .saturating_mul(2)
+        .saturating_add((num_parts as u64).saturating_mul(8));
+    let tmp_charge = match ctx.charge(tmp_est) {
+        Ok(c) => c,
+        Err(e) => {
+            abort.store(true, Ordering::Relaxed);
+            return WorkerOutcome::Err(e);
+        }
+    };
     let mut part_ids: Vec<u16> = Vec::new();
-    part_ids
-        .try_reserve_exact(chunk_len)
-        .map_err(|_| alloc_err())?;
-    let mut counts = vec![0u32; num_parts];
+    if part_ids.try_reserve_exact(chunk_len).is_err() {
+        abort.store(true, Ordering::Relaxed);
+        return WorkerOutcome::Err(alloc_err());
+    }
+    let mut counts: Vec<u32> = Vec::new();
+    if counts.try_reserve_exact(num_parts).is_err() {
+        abort.store(true, Ordering::Relaxed);
+        return WorkerOutcome::Err(alloc_err());
+    }
+    counts.resize(num_parts, 0);
 
     match t.width() {
         1 => {
@@ -971,11 +1223,11 @@ fn scatter_chunk(
             for (i, row) in range.clone().enumerate() {
                 if i.is_multiple_of(CHECK_STRIDE) {
                     if abort.load(Ordering::Relaxed) {
-                        return Err(ctx.check().err().unwrap_or_else(alloc_err));
+                        return WorkerOutcome::AbortedBySibling;
                     }
                     if let Err(e) = ctx.check() {
                         abort.store(true, Ordering::Relaxed);
-                        return Err(e);
+                        return WorkerOutcome::Err(e);
                     }
                 }
                 let p = part_of(hash_1(c0[row]), part_mask);
@@ -988,11 +1240,11 @@ fn scatter_chunk(
             for (i, row) in range.clone().enumerate() {
                 if i.is_multiple_of(CHECK_STRIDE) {
                     if abort.load(Ordering::Relaxed) {
-                        return Err(ctx.check().err().unwrap_or_else(alloc_err));
+                        return WorkerOutcome::AbortedBySibling;
                     }
                     if let Err(e) = ctx.check() {
                         abort.store(true, Ordering::Relaxed);
-                        return Err(e);
+                        return WorkerOutcome::Err(e);
                     }
                 }
                 let p = part_of(hash_2([c0[row], c1[row]]), part_mask);
@@ -1005,11 +1257,11 @@ fn scatter_chunk(
             for (i, row) in range.clone().enumerate() {
                 if i.is_multiple_of(CHECK_STRIDE) {
                     if abort.load(Ordering::Relaxed) {
-                        return Err(ctx.check().err().unwrap_or_else(alloc_err));
+                        return WorkerOutcome::AbortedBySibling;
                     }
                     if let Err(e) = ctx.check() {
                         abort.store(true, Ordering::Relaxed);
-                        return Err(e);
+                        return WorkerOutcome::Err(e);
                     }
                 }
                 let p = part_of(hash_3([c0[row], c1[row], c2[row]]), part_mask);
@@ -1022,11 +1274,11 @@ fn scatter_chunk(
             for (i, row) in range.clone().enumerate() {
                 if i.is_multiple_of(CHECK_STRIDE) {
                     if abort.load(Ordering::Relaxed) {
-                        return Err(ctx.check().err().unwrap_or_else(alloc_err));
+                        return WorkerOutcome::AbortedBySibling;
                     }
                     if let Err(e) = ctx.check() {
                         abort.store(true, Ordering::Relaxed);
-                        return Err(e);
+                        return WorkerOutcome::Err(e);
                     }
                 }
                 let p = part_of(hash_4([c0[row], c1[row], c2[row], c3[row]]), part_mask);
@@ -1038,11 +1290,11 @@ fn scatter_chunk(
             for (i, row) in range.clone().enumerate() {
                 if i.is_multiple_of(CHECK_STRIDE) {
                     if abort.load(Ordering::Relaxed) {
-                        return Err(ctx.check().err().unwrap_or_else(alloc_err));
+                        return WorkerOutcome::AbortedBySibling;
                     }
                     if let Err(e) = ctx.check() {
                         abort.store(true, Ordering::Relaxed);
-                        return Err(e);
+                        return WorkerOutcome::Err(e);
                     }
                 }
                 let p = part_of(hash_wide_row(&t.cols, row), part_mask);
@@ -1052,36 +1304,96 @@ fn scatter_chunk(
         }
     }
 
-    let mut offsets = Vec::with_capacity(num_parts + 1);
+    let out_est = (chunk_len as u64)
+        .saturating_mul(4)
+        .saturating_add(((num_parts + 1) as u64).saturating_mul(4));
+    let out_charge = match ctx.charge(out_est) {
+        Ok(c) => c,
+        Err(e) => {
+            abort.store(true, Ordering::Relaxed);
+            return WorkerOutcome::Err(e);
+        }
+    };
+    let mut offsets: Vec<u32> = Vec::new();
+    if offsets.try_reserve_exact(num_parts + 1).is_err() {
+        abort.store(true, Ordering::Relaxed);
+        return WorkerOutcome::Err(alloc_err());
+    }
     let mut sum = 0u32;
     offsets.push(0);
     for &c in &counts {
         sum += c;
         offsets.push(sum);
     }
-    let mut cursors = offsets[..num_parts].to_vec();
-    let mut buf = vec![0u32; chunk_len];
+    let mut cursors: Vec<u32> = Vec::new();
+    if cursors.try_reserve_exact(num_parts).is_err() {
+        abort.store(true, Ordering::Relaxed);
+        return WorkerOutcome::Err(alloc_err());
+    }
+    cursors.extend_from_slice(&offsets[..num_parts]);
+    if let Err(e) = tmp_charge.resize(
+        vec_bytes(&part_ids)
+            .saturating_add(vec_bytes(&counts))
+            .saturating_add(vec_bytes(&cursors)),
+    ) {
+        abort.store(true, Ordering::Relaxed);
+        return WorkerOutcome::Err(e);
+    }
+
+    let mut buf: Vec<u32> = Vec::new();
+    if buf.try_reserve_exact(chunk_len).is_err() {
+        abort.store(true, Ordering::Relaxed);
+        return WorkerOutcome::Err(alloc_err());
+    }
+    buf.resize(chunk_len, 0);
+    if let Err(e) = out_charge.resize(vec_bytes(&buf).saturating_add(vec_bytes(&offsets))) {
+        abort.store(true, Ordering::Relaxed);
+        return WorkerOutcome::Err(e);
+    }
+
     for (i, &p) in part_ids.iter().enumerate() {
+        if i.is_multiple_of(CHECK_STRIDE) {
+            if abort.load(Ordering::Relaxed) {
+                return WorkerOutcome::AbortedBySibling;
+            }
+            if let Err(e) = ctx.check() {
+                abort.store(true, Ordering::Relaxed);
+                return WorkerOutcome::Err(e);
+            }
+        }
         let cursor = &mut cursors[p as usize];
         buf[*cursor as usize] = (range.start + i) as u32;
         *cursor += 1;
     }
-    Ok(ScatteredChunk { buf, offsets })
+    drop(part_ids);
+    drop(counts);
+    drop(cursors);
+    drop(tmp_charge);
+    WorkerOutcome::Ok((ScatteredChunk { buf, offsets }, out_charge))
 }
 
-fn dedup_partition(
-    ctx: &Ctx,
+fn dedup_partition<'a>(
+    ctx: &'a Ctx,
     t: &Table,
     chunks: &[ScatteredChunk],
     part: usize,
     abort: &AtomicBool,
-) -> Result<Vec<u32>> {
+) -> WorkerOutcome<(Vec<u32>, Charge<'a>)> {
+    if abort.load(Ordering::Relaxed) {
+        return WorkerOutcome::AbortedBySibling;
+    }
     let total_rows: usize = chunks
         .iter()
         .map(|c| (c.offsets[part + 1] - c.offsets[part]) as usize)
         .sum();
     if total_rows == 0 {
-        return Ok(Vec::new());
+        return match ctx.charge(0) {
+            Ok(ch) => WorkerOutcome::Ok((Vec::new(), ch)),
+            Err(e) => {
+                abort.store(true, Ordering::Relaxed);
+                WorkerOutcome::Err(e)
+            }
+        };
     }
     match t.width() {
         1 => {
@@ -1111,15 +1423,21 @@ fn dedup_partition(
     }
 }
 
-fn dedup_part_fixed<K: Copy + Eq>(
-    ctx: &Ctx,
+fn dedup_part_fixed<'a, K: Copy + Eq>(
+    ctx: &'a Ctx,
     chunks: &[ScatteredChunk],
     part: usize,
     abort: &AtomicBool,
     key_of: impl Fn(usize) -> K,
     hash_of: impl Fn(K) -> u64,
-) -> Result<Vec<u32>> {
-    let charge = ctx.charge(0)?;
+) -> WorkerOutcome<(Vec<u32>, Charge<'a>)> {
+    let charge = match ctx.charge(0) {
+        Ok(c) => c,
+        Err(e) => {
+            abort.store(true, Ordering::Relaxed);
+            return WorkerOutcome::Err(e);
+        }
+    };
     let mut table: HashTable<K> = HashTable::new();
     let mut kept: Vec<u32> = Vec::new();
     let mut seen_rows = 0usize;
@@ -1130,11 +1448,11 @@ fn dedup_part_fixed<K: Copy + Eq>(
         for &row_u32 in &chunk.buf[lo..hi] {
             if seen_rows.is_multiple_of(CHECK_STRIDE) {
                 if abort.load(Ordering::Relaxed) {
-                    return Err(ctx.check().err().unwrap_or_else(alloc_err));
+                    return WorkerOutcome::AbortedBySibling;
                 }
                 if let Err(e) = ctx.check() {
                     abort.store(true, Ordering::Relaxed);
-                    return Err(e);
+                    return WorkerOutcome::Err(e);
                 }
             }
             seen_rows += 1;
@@ -1144,10 +1462,10 @@ fn dedup_part_fixed<K: Copy + Eq>(
                 continue;
             }
             if table.len() == table.capacity() {
-                let kept_bytes = (kept.capacity() as u64).saturating_mul(4);
+                let kept_bytes = vec_bytes(&kept);
                 if let Err(e) = grow_table(&mut table, &charge, kept_bytes, |&e| hash_of(e)) {
                     abort.store(true, Ordering::Relaxed);
-                    return Err(e);
+                    return WorkerOutcome::Err(e);
                 }
             }
             table.insert_unique(h, k, |&e| hash_of(e));
@@ -1155,28 +1473,51 @@ fn dedup_part_fixed<K: Copy + Eq>(
                 let tbl_bytes = table.allocation_size() as u64;
                 if let Err(e) = grow_vec(&mut kept, 1, &charge, tbl_bytes) {
                     abort.store(true, Ordering::Relaxed);
-                    return Err(e);
+                    return WorkerOutcome::Err(e);
                 }
             }
             kept.push(row_u32);
         }
     }
-    Ok(kept)
+    drop(table);
+    if let Err(e) = charge.resize(vec_bytes(&kept)) {
+        abort.store(true, Ordering::Relaxed);
+        return WorkerOutcome::Err(e);
+    }
+    WorkerOutcome::Ok((kept, charge))
 }
 
-fn dedup_part_wide(
-    ctx: &Ctx,
+fn dedup_part_wide<'a>(
+    ctx: &'a Ctx,
     cols: &[Vec<Id>],
     chunks: &[ScatteredChunk],
     part: usize,
     abort: &AtomicBool,
-) -> Result<Vec<u32>> {
+) -> WorkerOutcome<(Vec<u32>, Charge<'a>)> {
     let width = cols.len();
-    let charge = ctx.charge(0)?;
+    let init_key_bytes = (width as u64).saturating_mul(std::mem::size_of::<Id>() as u64);
+    let charge = match ctx.charge(init_key_bytes) {
+        Ok(c) => c,
+        Err(e) => {
+            abort.store(true, Ordering::Relaxed);
+            return WorkerOutcome::Err(e);
+        }
+    };
+    let mut key_buf: Vec<Id> = Vec::new();
+    if key_buf.try_reserve_exact(width).is_err() {
+        abort.store(true, Ordering::Relaxed);
+        return WorkerOutcome::Err(alloc_err());
+    }
+    key_buf.resize(width, Id::UNDEF);
+    let key_buf_bytes = vec_bytes(&key_buf);
+    if let Err(e) = charge.resize(key_buf_bytes) {
+        abort.store(true, Ordering::Relaxed);
+        return WorkerOutcome::Err(e);
+    }
+
     let mut table: HashTable<u32> = HashTable::new();
     let mut arena: Vec<Id> = Vec::new();
     let mut kept: Vec<u32> = Vec::new();
-    let mut key_buf: Vec<Id> = vec![Id::UNDEF; width];
     let mut seen_rows = 0usize;
 
     for chunk in chunks {
@@ -1185,11 +1526,11 @@ fn dedup_part_wide(
         for &row_u32 in &chunk.buf[lo..hi] {
             if seen_rows.is_multiple_of(CHECK_STRIDE) {
                 if abort.load(Ordering::Relaxed) {
-                    return Err(ctx.check().err().unwrap_or_else(alloc_err));
+                    return WorkerOutcome::AbortedBySibling;
                 }
                 if let Err(e) = ctx.check() {
                     abort.store(true, Ordering::Relaxed);
-                    return Err(e);
+                    return WorkerOutcome::Err(e);
                 }
             }
             seen_rows += 1;
@@ -1208,39 +1549,58 @@ fn dedup_part_wide(
                 continue;
             }
             if table.len() == table.capacity() {
-                let other = (arena.capacity() as u64) * 8 + (kept.capacity() as u64) * 4;
+                let other = key_buf_bytes
+                    .saturating_add(vec_bytes(&arena))
+                    .saturating_add(vec_bytes(&kept));
                 if let Err(e) = grow_table(&mut table, &charge, other, |&slot| {
                     let off = slot as usize * width;
                     hash_slice(&arena[off..off + width])
                 }) {
                     abort.store(true, Ordering::Relaxed);
-                    return Err(e);
+                    return WorkerOutcome::Err(e);
                 }
             }
             if arena.capacity() - arena.len() < width {
-                let other = table.allocation_size() as u64 + (kept.capacity() as u64) * 4;
+                let other = key_buf_bytes
+                    .saturating_add(table.allocation_size() as u64)
+                    .saturating_add(vec_bytes(&kept));
                 if let Err(e) = grow_vec(&mut arena, width, &charge, other) {
                     abort.store(true, Ordering::Relaxed);
-                    return Err(e);
+                    return WorkerOutcome::Err(e);
                 }
             }
-            let slot = u32::try_from(table.len()).map_err(|_| alloc_err())?;
+            let slot = match u32::try_from(table.len()) {
+                Ok(s) => s,
+                Err(_) => {
+                    abort.store(true, Ordering::Relaxed);
+                    return WorkerOutcome::Err(alloc_err());
+                }
+            };
             arena.extend_from_slice(&key_buf);
             table.insert_unique(h, slot, |&s| {
                 let off = s as usize * width;
                 hash_slice(&arena[off..off + width])
             });
             if kept.len() == kept.capacity() {
-                let other = table.allocation_size() as u64 + (arena.capacity() as u64) * 8;
+                let other = key_buf_bytes
+                    .saturating_add(table.allocation_size() as u64)
+                    .saturating_add(vec_bytes(&arena));
                 if let Err(e) = grow_vec(&mut kept, 1, &charge, other) {
                     abort.store(true, Ordering::Relaxed);
-                    return Err(e);
+                    return WorkerOutcome::Err(e);
                 }
             }
             kept.push(row_u32);
         }
     }
-    Ok(kept)
+    drop(table);
+    drop(arena);
+    drop(key_buf);
+    if let Err(e) = charge.resize(vec_bytes(&kept)) {
+        abort.store(true, Ordering::Relaxed);
+        return WorkerOutcome::Err(e);
+    }
+    WorkerOutcome::Ok((kept, charge))
 }
 
 /// In-place cancellable parallel binary MSD radix sort on unique `u32` row indices.
@@ -1262,7 +1622,7 @@ fn msd_sort_u32(ctx: &Ctx, slice: &mut [u32], max_val: u32) -> Result<()> {
 
 fn msd_sort_u32_rec(ctx: &Ctx, abort: &AtomicBool, slice: &mut [u32], bit: u32) -> Result<()> {
     if abort.load(Ordering::Relaxed) {
-        return Err(ctx.check().err().unwrap_or_else(alloc_err));
+        return Ok(());
     }
     if let Err(e) = ctx.check() {
         abort.store(true, Ordering::Relaxed);
@@ -1279,7 +1639,7 @@ fn msd_sort_u32_rec(ctx: &Ctx, abort: &AtomicBool, slice: &mut [u32], bit: u32) 
     while lo < hi {
         if steps.is_multiple_of(CHECK_STRIDE) {
             if abort.load(Ordering::Relaxed) {
-                return Err(ctx.check().err().unwrap_or_else(alloc_err));
+                return Ok(());
             }
             if let Err(e) = ctx.check() {
                 abort.store(true, Ordering::Relaxed);
@@ -1337,7 +1697,7 @@ mod tests {
 
     fn make_table(width: usize, rows: Vec<Vec<Id>>) -> Table {
         let vars: Vec<VarId> = (0..width as u32).collect();
-        let mut cols = vec![Vec::with_capacity(rows.len()); width];
+        let mut cols: Vec<Vec<Id>> = (0..width).map(|_| Vec::with_capacity(rows.len())).collect();
         for r in &rows {
             for (c, &v) in r.iter().enumerate() {
                 cols[c].push(v);
@@ -1435,7 +1795,7 @@ mod tests {
             (6, 20_000),            // wide flat arena + radix path
             (2, n_rows as u64 * 2), // all-unique zero-copy path
         ] {
-            let mut cols = vec![Vec::with_capacity(n_rows); width];
+            let mut cols: Vec<Vec<Id>> = (0..width).map(|_| Vec::with_capacity(n_rows)).collect();
             let mut state = 0xdead_beef_cafe_babeu64 ^ (width as u64) ^ cardinality;
             for i in 0..n_rows {
                 state = mix64(state);
@@ -1600,5 +1960,146 @@ mod tests {
         let got_set: FxHashSet<Vec<Id>> = (0..got.len()).map(|i| got.row(i)).collect();
         assert_eq!(got.len(), expected_set.len());
         assert_eq!(got_set, expected_set);
+    }
+
+    #[test]
+    fn radix_sibling_abort_during_memory_refusal_never_masks_budget_error() {
+        // Regression test for P1: when one radix partition worker hits a memory refusal
+        // and sets the shared abort flag, sibling workers observing the flag while
+        // `ctx.check()` is still healthy must return `AbortedBySibling`, NOT
+        // `Error::invalid(...)`, so sequential retry and spill fallback remain reachable.
+        let store = Store::in_memory(StoreOptions::default());
+        let n_rows = PAR_DISTINCT_THRESHOLD + 4_096;
+        // Wide rows (width = 24 -> 192 bytes/row in flat arena) keep scatter headroom
+        // small (~900 KiB) while forcing partition dedup to exceed `mem_limit = 1.1 MiB`.
+        let width = 24usize;
+        let mut cols: Vec<Vec<Id>> = (0..width).map(|_| Vec::with_capacity(n_rows)).collect();
+        for i in 0..n_rows as u64 {
+            for (c, col) in cols.iter_mut().enumerate() {
+                col.push(Id(i.wrapping_mul(37).wrapping_add(c as u64 + 1)));
+            }
+        }
+        let t = Table {
+            vars: (0..width as u32).collect(),
+            cols,
+            len: n_rows,
+            sorted: Vec::new(),
+        };
+
+        // Direct check: a sibling observing `abort == true` while `ctx.check()` is healthy
+        // returns `WorkerOutcome::AbortedBySibling`, never `WorkerOutcome::Err`.
+        let healthy_ctx = make_ctx(&store);
+        let pre_aborted = AtomicBool::new(true);
+        let sibling_chunk = ScatteredChunk {
+            buf: (0..CHECK_STRIDE as u32 + 8).collect(),
+            offsets: vec![0, CHECK_STRIDE as u32 + 8],
+        };
+        let direct = dedup_partition(&healthy_ctx, &t, &[sibling_chunk], 0, &pre_aborted);
+        assert!(matches!(direct, WorkerOutcome::AbortedBySibling));
+
+        // Run inside a dedicated 2-thread pool with a tight budget that allows parallel
+        // scatter to complete, then refuses partition table/arena growth while the
+        // sibling worker is active.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let mut ctx = make_ctx(&store);
+        ctx.mem_limit = 1_100 << 10;
+
+        let radix_res = pool.install(|| dedup_parallel_radix(&ctx, &t, 0..t.len()));
+        assert!(
+            matches!(radix_res, Ok(None)),
+            "expected Ok(None) fallback on memory refusal with sibling abort, got {:?}",
+            radix_res.err()
+        );
+
+        // Full `distinct_of` without spill must return BudgetExceeded, never Invalid.
+        let n = distinct_node(t.vars.clone());
+        let mut note = None;
+        let err = pool
+            .install(|| distinct_of(&ctx, &n, t, &mut note))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "expected BudgetExceeded (not Invalid), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn distinct_winner_indices_stay_charged_across_materialization() {
+        // Regression test for P2: an ordered input with one duplicate near the end builds
+        // a winner index vector whose charge must stay live while `materialize_distinct`
+        // checks room for the output table.
+        let store = Store::in_memory(StoreOptions::default());
+        let n_rows = 8_192usize;
+        let mut c0 = Vec::with_capacity(n_rows);
+        let mut c1 = Vec::with_capacity(n_rows);
+        for i in 0..(n_rows - 1) as u64 {
+            c0.push(Id(i + 1));
+            c1.push(Id(i + 10_000));
+        }
+        // Duplicate the last distinct row so `dedup_adjacent` allocates `kept` (~32 KiB).
+        c0.push(Id((n_rows - 1) as u64));
+        c1.push(Id((n_rows - 1) as u64 + 9_999));
+        let t = Table {
+            vars: vec![0, 1],
+            cols: vec![c0, c1],
+            len: n_rows,
+            sorted: vec![0, 1],
+        };
+        let n = distinct_node(vec![0, 1]);
+
+        // Output table (8,191 * 2 * 8 = 131,056 bytes) alone fits in 140 KiB, but the
+        // live winner index vector (8,192 * 4 = 32,768 bytes) pushes peak over 140 KiB.
+        let mut ctx_tight = make_ctx(&store);
+        ctx_tight.mem_limit = 140 * 1024;
+        let mut note = None;
+        let err = distinct_of(&ctx_tight, &n, t.clone(), &mut note).unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "expected BudgetExceeded when output + live winner indices exceed limit, got {err:?}"
+        );
+
+        // With room for both the live index vector and output table, it succeeds cleanly.
+        let mut ctx_ok = make_ctx(&store);
+        ctx_ok.mem_limit = 220 * 1024;
+        let got = distinct_of(&ctx_ok, &n, t, &mut note).unwrap();
+        assert_eq!(got.len(), n_rows - 1);
+    }
+
+    #[test]
+    fn distinct_segmented_run_discovery_polls_cancellation() {
+        // Regression test for P2: a two-column table sorted on col 0 with a single long
+        // leading run must poll cancellation during run discovery, not only after finding
+        // the end of the run.
+        let store = Store::in_memory(StoreOptions::default());
+        let n_rows = CHECK_STRIDE * 4;
+        let t = Table {
+            vars: vec![0, 1],
+            cols: vec![
+                vec![Id(1); n_rows],
+                (0..n_rows as u64).map(|i| Id(i + 1)).collect(),
+            ],
+            len: n_rows,
+            sorted: vec![0],
+        };
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mut ctx = make_ctx(&store);
+        ctx.cancel = cancel;
+        let n = distinct_node(vec![0, 1]);
+        let mut note = None;
+        let err = distinct_of(&ctx, &n, t, &mut note).unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+    }
+
+    #[test]
+    fn extend_u32_range_handles_u32_max_exclusive_end() {
+        // Regression test for P3: exclusive end = u32::MAX as usize + 1 must not wrap.
+        let mut out = Vec::new();
+        let start = u32::MAX as usize - 1;
+        let end = u32::MAX as usize + 1;
+        extend_u32_range(&mut out, start, end);
+        assert_eq!(out, vec![u32::MAX - 1, u32::MAX]);
     }
 }

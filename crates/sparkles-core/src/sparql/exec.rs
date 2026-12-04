@@ -10989,6 +10989,17 @@ impl<'a> Growth<'a> {
         Ok(())
     }
 
+    /// Reconcile any uncharged capacity of `out` immediately so the live charge matches
+    /// the buffer's physical capacity before subsequent allocations run.
+    #[allow(clippy::ptr_arg)]
+    fn sync(&mut self, out: &Vec<u64>) -> Result<()> {
+        if out.capacity() > self.charged {
+            self.held.add((out.capacity() - self.charged) as u64 * 8)?;
+            self.charged = out.capacity();
+        }
+        Ok(())
+    }
+
     /// Count `rows` index rows read, and check the deadline every 65,536.
     fn scan(&mut self, rows: usize) -> Result<()> {
         let before = self.scanned;
@@ -11048,18 +11059,30 @@ impl Graph<'_> {
     fn expand(&self, frontier: &[u64], forward: bool, out: &mut Vec<u64>) -> Result<()> {
         // one charge for the buffer's growth over the whole expansion
         let mut grown = Growth::new(self.ctx, out)?;
+        self.expand_with(frontier, forward, out, &mut grown)
+    }
+
+    /// Like [`Self::expand`], carrying the caller's [`Growth`] charge across the
+    /// expansion boundary so `out`'s allocation remains charged while callers inspect it.
+    fn expand_with(
+        &self,
+        frontier: &[u64],
+        forward: bool,
+        out: &mut Vec<u64>,
+        grown: &mut Growth<'_>,
+    ) -> Result<()> {
         if let Some((p, rev)) = self.spec.simple {
-            return self.expand_pred(p, rev, frontier, forward, out, &mut grown);
+            return self.expand_pred(p, rev, frontier, forward, out, grown);
         }
         if let Some(preds) = &self.spec.preds {
             // each predicate of an alternative as a simple path would expand it, so a
             // wide frontier takes one sweep per predicate rather than a lookup per node
             for &(p, rev) in preds {
-                self.expand_pred(p, rev, frontier, forward, out, &mut grown)?;
+                self.expand_pred(p, rev, frontier, forward, out, grown)?;
             }
             return Ok(());
         }
-        self.expand_each(frontier, forward, out, &mut grown)
+        self.expand_each(frontier, forward, out, grown)
     }
 
     /// [`Graph::expand`] over predicate `p` (`rev`: its inverse) alone.
@@ -11333,17 +11356,48 @@ impl Graph<'_> {
 
     /// Check whether a single direct edge `s -> o` exists in the active graph.
     fn has_direct_edge(&self, s: u64, o: u64) -> Result<bool> {
+        const DIRECT_CHECK_STRIDE: usize = 4_096;
         let check_pred = |p: u64, rev: bool| -> Result<bool> {
             let (sub, obj) = if rev { (o, s) } else { (s, o) };
             let gc = Perm::Pso.col_of(crate::index::G);
+            let (lo, hi) = (pad(&[p, sub, obj], 0), pad(&[p, sub, obj], u64::MAX));
             let mut hit = false;
-            self.ctx.snap.scan(Perm::Pso, &[p, sub, obj], |c| {
-                hit = match c {
-                    Chunk::Block(b, lo, hi) => (lo..hi).any(|i| self.graph.accepts(b.cols[gc][i])),
-                    Chunk::Row(k) => self.graph.accepts(k[gc]),
-                };
-                Ok(!hit)
-            })?;
+            let mut scanned = 0usize;
+            self.ctx.snap.scan_between_cols_checked(
+                Perm::Pso,
+                lo,
+                hi,
+                1 << gc,
+                || self.ctx.check(),
+                |c| {
+                    match c {
+                        Chunk::Block(b, lo, hi) => {
+                            let gs = &b.cols[gc][lo..hi];
+                            for &g in gs {
+                                if self.graph.accepts(g) {
+                                    hit = true;
+                                    break;
+                                }
+                                scanned += 1;
+                                if scanned.is_multiple_of(DIRECT_CHECK_STRIDE) {
+                                    self.ctx.check()?;
+                                }
+                            }
+                        }
+                        Chunk::Row(k) => {
+                            if self.graph.accepts(k[gc]) {
+                                hit = true;
+                            } else {
+                                scanned += 1;
+                                if scanned.is_multiple_of(DIRECT_CHECK_STRIDE) {
+                                    self.ctx.check()?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(!hit)
+                },
+            )?;
             Ok(hit)
         };
         if let Some((p, rev)) = self.spec.simple {
@@ -11351,6 +11405,7 @@ impl Graph<'_> {
         }
         if let Some(preds) = &self.spec.preds {
             for &(p, rev) in preds {
+                self.ctx.check()?;
                 if check_pred(p, rev)? {
                     return Ok(true);
                 }
@@ -11362,21 +11417,30 @@ impl Graph<'_> {
         if fwd_len == 0 || bwd_len == 0 {
             return Ok(false);
         }
-        if fwd_len <= bwd_len {
-            Ok(self
-                .fwd
-                .and_then(|m| m.get(&s))
-                .is_some_and(|v| v.contains(&o)))
+        let (list, target) = if fwd_len <= bwd_len {
+            (self.fwd.and_then(|m| m.get(&s)), o)
         } else {
-            Ok(self
-                .bwd
-                .and_then(|m| m.get(&o))
-                .is_some_and(|v| v.contains(&s)))
+            (self.bwd.and_then(|m| m.get(&o)), s)
+        };
+        if let Some(v) = list {
+            for (i, &x) in v.iter().enumerate() {
+                if i.is_multiple_of(DIRECT_CHECK_STRIDE) {
+                    self.ctx.check()?;
+                }
+                if x == target {
+                    return Ok(true);
+                }
+            }
         }
+        Ok(false)
     }
 
     /// Bidirectional frontier-balanced BFS with immediate early termination for
     /// `(Const(s), Const(o))` non-counted property paths (`p+`, `p*`, `p?`).
+    ///
+    /// Carries the neighbor-buffer charge across every expansion and admits `seen` and
+    /// `frontier` capacity before each growth so an early match cannot allocate uncharged
+    /// state past the query or server memory budget.
     fn reaches(&self, s: u64, o: u64) -> Result<bool> {
         debug_assert!(self.spec.count.is_none());
         if self.spec.min == 0 && s == o {
@@ -11385,15 +11449,107 @@ impl Graph<'_> {
         if self.spec.max_one {
             return self.has_direct_edge(s, o);
         }
+        const BFS_CHECK_STRIDE: usize = 4_096;
+        type Visited = hashbrown::HashSet<u64, rustc_hash::FxBuildHasher>;
+
+        fn set_growth_bound(set: &Visited) -> u64 {
+            let target = set.capacity().saturating_add(1).max(16);
+            let buckets = if target < 4 {
+                4usize
+            } else if target < 8 {
+                8usize
+            } else {
+                (target.saturating_mul(8) / 7).next_power_of_two()
+            };
+            (buckets as u64).saturating_mul(9).saturating_add(32)
+        }
+
+        fn bfs_live_bytes(
+            fwd_seen: &Visited,
+            bwd_seen: &Visited,
+            fwd_frontier: &[u64],
+            fwd_cap: usize,
+            bwd_cap: usize,
+            next_cap: usize,
+        ) -> u64 {
+            let _ = fwd_frontier;
+            (fwd_seen.allocation_size() as u64)
+                .saturating_add(bwd_seen.allocation_size() as u64)
+                .saturating_add((fwd_cap as u64).saturating_mul(8))
+                .saturating_add((bwd_cap as u64).saturating_mul(8))
+                .saturating_add((next_cap as u64).saturating_mul(8))
+        }
+
+        fn insert_seen(
+            seen: &mut Visited,
+            y: u64,
+            held: &super::ctx::Charge<'_>,
+            other_bytes: u64,
+        ) -> Result<bool> {
+            if seen.contains(&y) {
+                return Ok(false);
+            }
+            if seen.len() == seen.capacity() {
+                let old = seen.allocation_size() as u64;
+                let bound = set_growth_bound(seen);
+                held.resize(other_bytes.saturating_add(old).saturating_add(bound))?;
+                seen.try_reserve(1)
+                    .map_err(|_| Error::invalid("property path BFS could not allocate state"))?;
+                held.resize(other_bytes.saturating_add(seen.allocation_size() as u64))?;
+            }
+            Ok(seen.insert(y))
+        }
+
+        fn push_frontier(
+            vec: &mut Vec<u64>,
+            y: u64,
+            held: &super::ctx::Charge<'_>,
+            other_bytes: u64,
+        ) -> Result<()> {
+            if vec.len() == vec.capacity() {
+                let old = (vec.capacity() as u64).saturating_mul(8);
+                let need = vec
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(|| Error::invalid("property path frontier overflow"))?;
+                let target = need.max(vec.capacity().saturating_mul(2)).max(16);
+                let try_grow = |vec: &mut Vec<u64>, cap: usize| -> Result<()> {
+                    let new_bytes = (cap as u64).saturating_mul(8);
+                    held.resize(other_bytes.saturating_add(old).saturating_add(new_bytes))?;
+                    vec.try_reserve_exact(cap - vec.len()).map_err(|_| {
+                        Error::invalid("property path BFS could not allocate frontier")
+                    })?;
+                    held.resize(
+                        other_bytes.saturating_add((vec.capacity() as u64).saturating_mul(8)),
+                    )?;
+                    Ok(())
+                };
+                match try_grow(vec, target) {
+                    Err(Error::BudgetExceeded(b))
+                        if target > need
+                            && matches!(
+                                b.kind,
+                                crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                            ) =>
+                    {
+                        try_grow(vec, need)?;
+                    }
+                    res => res?,
+                }
+            }
+            vec.push(y);
+            Ok(())
+        }
+
         let held = self.ctx.charge(64)?;
-        let mut pending = 0u64;
-        let mut fwd_seen = FxHashSet::default();
-        let mut bwd_seen = FxHashSet::default();
-        let mut fwd_frontier = Vec::new();
-        let mut bwd_frontier = Vec::new();
-        let mut next = Vec::new();
-        let mut found = Vec::new();
-        let mut found_charged = 0usize;
+        let mut fwd_seen = Visited::default();
+        let mut bwd_seen = Visited::default();
+        let mut fwd_frontier: Vec<u64> = Vec::new();
+        let mut bwd_frontier: Vec<u64> = Vec::new();
+        let mut next: Vec<u64> = Vec::new();
+        let mut found: Vec<u64> = Vec::new();
+        // Persistent neighbor-buffer charge carried across every expansion boundary.
+        let mut found_growth = Growth::new(self.ctx, &found)?;
         let mut fwd_whole = false;
         let mut bwd_whole = false;
 
@@ -11403,48 +11559,68 @@ impl Graph<'_> {
             // remain disjoint and any subsequent intersection guarantees length >= 2.
             self.ctx.check()?;
             let init_fwd = self.est_degree(s, true) <= self.est_degree(s, false);
-            self.expand(&[s], init_fwd, &mut found)?;
-            let grown = found.capacity().saturating_sub(found_charged);
-            found_charged = found_charged.max(found.capacity());
-            if init_fwd {
-                for &y in &found {
-                    if y == s {
-                        return Ok(true);
-                    }
-                    if fwd_seen.insert(y) {
-                        fwd_frontier.push(y);
-                    }
-                }
-                if fwd_frontier.is_empty() {
-                    return Ok(false);
-                }
-                bwd_seen.insert(s);
-                bwd_frontier.push(s);
-                pending = pending.saturating_add(fwd_frontier.len() as u64 * 48 + grown as u64 * 8);
+            self.expand_with(&[s], init_fwd, &mut found, &mut found_growth)?;
+            found_growth.sync(&found)?;
+            let (seen, frontier, other_seen, other_frontier) = if init_fwd {
+                (
+                    &mut fwd_seen,
+                    &mut fwd_frontier,
+                    &mut bwd_seen,
+                    &mut bwd_frontier,
+                )
             } else {
-                for &y in &found {
-                    if y == s {
-                        return Ok(true);
-                    }
-                    if bwd_seen.insert(y) {
-                        bwd_frontier.push(y);
-                    }
+                (
+                    &mut bwd_seen,
+                    &mut bwd_frontier,
+                    &mut fwd_seen,
+                    &mut fwd_frontier,
+                )
+            };
+            for (i, &y) in found.iter().enumerate() {
+                if i.is_multiple_of(BFS_CHECK_STRIDE) {
+                    self.ctx.check()?;
                 }
-                if bwd_frontier.is_empty() {
-                    return Ok(false);
+                if y == s {
+                    return Ok(true);
                 }
-                fwd_seen.insert(s);
-                fwd_frontier.push(s);
-                pending = pending.saturating_add(bwd_frontier.len() as u64 * 48 + grown as u64 * 8);
+                let other_for_seen = (other_seen.allocation_size() as u64)
+                    .saturating_add((frontier.capacity() as u64).saturating_mul(8))
+                    .saturating_add((other_frontier.capacity() as u64).saturating_mul(8))
+                    .saturating_add((next.capacity() as u64).saturating_mul(8));
+                if insert_seen(seen, y, &held, other_for_seen)? {
+                    let other_for_vec = (seen.allocation_size() as u64)
+                        .saturating_add(other_seen.allocation_size() as u64)
+                        .saturating_add((other_frontier.capacity() as u64).saturating_mul(8))
+                        .saturating_add((next.capacity() as u64).saturating_mul(8));
+                    push_frontier(frontier, y, &held, other_for_vec)?;
+                }
             }
-            if pending >= WALK_CHARGE_BYTES {
-                held.add(std::mem::take(&mut pending))?;
+            if frontier.is_empty() {
+                return Ok(false);
             }
+            let other_for_seen = (seen.allocation_size() as u64)
+                .saturating_add((frontier.capacity() as u64).saturating_mul(8))
+                .saturating_add((other_frontier.capacity() as u64).saturating_mul(8))
+                .saturating_add((next.capacity() as u64).saturating_mul(8));
+            insert_seen(other_seen, s, &held, other_for_seen)?;
+            let other_for_vec = (seen.allocation_size() as u64)
+                .saturating_add(other_seen.allocation_size() as u64)
+                .saturating_add((frontier.capacity() as u64).saturating_mul(8))
+                .saturating_add((next.capacity() as u64).saturating_mul(8));
+            push_frontier(other_frontier, s, &held, other_for_vec)?;
         } else {
-            fwd_seen.insert(s);
-            fwd_frontier.push(s);
-            bwd_seen.insert(o);
-            bwd_frontier.push(o);
+            insert_seen(&mut fwd_seen, s, &held, 0)?;
+            push_frontier(
+                &mut fwd_frontier,
+                s,
+                &held,
+                fwd_seen.allocation_size() as u64,
+            )?;
+            let other = (fwd_seen.allocation_size() as u64)
+                .saturating_add((fwd_frontier.capacity() as u64).saturating_mul(8));
+            insert_seen(&mut bwd_seen, o, &held, other)?;
+            let other = other.saturating_add(bwd_seen.allocation_size() as u64);
+            push_frontier(&mut bwd_frontier, o, &held, other)?;
         }
 
         while !fwd_frontier.is_empty() && !bwd_frontier.is_empty() {
@@ -11456,10 +11632,22 @@ impl Graph<'_> {
             } else {
                 true
             };
-            let (frontier, seen, other_seen, whole) = if go_forward {
-                (&mut fwd_frontier, &mut fwd_seen, &bwd_seen, &mut fwd_whole)
+            let (frontier, other_frontier_cap, seen, other_seen, whole) = if go_forward {
+                (
+                    &mut fwd_frontier,
+                    bwd_frontier.capacity(),
+                    &mut fwd_seen,
+                    &bwd_seen,
+                    &mut fwd_whole,
+                )
             } else {
-                (&mut bwd_frontier, &mut bwd_seen, &fwd_seen, &mut bwd_whole)
+                (
+                    &mut bwd_frontier,
+                    fwd_frontier.capacity(),
+                    &mut bwd_seen,
+                    &fwd_seen,
+                    &mut bwd_whole,
+                )
             };
             if !*whole {
                 *whole = self.read_walk_whole(go_forward, seen.len());
@@ -11468,23 +11656,38 @@ impl Graph<'_> {
                 frontier.sort_unstable();
             }
             found.clear();
-            self.expand(frontier, go_forward, &mut found)?;
+            self.expand_with(frontier, go_forward, &mut found, &mut found_growth)?;
+            found_growth.sync(&found)?;
             next.clear();
-            for &y in &found {
+            for (i, &y) in found.iter().enumerate() {
+                if i.is_multiple_of(BFS_CHECK_STRIDE) {
+                    self.ctx.check()?;
+                }
                 if other_seen.contains(&y) {
                     return Ok(true);
                 }
-                if seen.insert(y) {
-                    next.push(y);
+                let other_for_seen = (other_seen.allocation_size() as u64)
+                    .saturating_add((frontier.capacity() as u64).saturating_mul(8))
+                    .saturating_add((other_frontier_cap as u64).saturating_mul(8))
+                    .saturating_add((next.capacity() as u64).saturating_mul(8));
+                if insert_seen(seen, y, &held, other_for_seen)? {
+                    let other_for_next = (seen.allocation_size() as u64)
+                        .saturating_add(other_seen.allocation_size() as u64)
+                        .saturating_add((frontier.capacity() as u64).saturating_mul(8))
+                        .saturating_add((other_frontier_cap as u64).saturating_mul(8));
+                    push_frontier(&mut next, y, &held, other_for_next)?;
                 }
             }
-            let grown = found.capacity().saturating_sub(found_charged);
-            found_charged = found_charged.max(found.capacity());
-            pending = pending.saturating_add(next.len() as u64 * 48 + grown as u64 * 8);
-            if pending >= WALK_CHARGE_BYTES {
-                held.add(std::mem::take(&mut pending))?;
-            }
             std::mem::swap(frontier, &mut next);
+            let live = bfs_live_bytes(
+                &fwd_seen,
+                &bwd_seen,
+                &fwd_frontier,
+                fwd_frontier.capacity(),
+                bwd_frontier.capacity(),
+                next.capacity(),
+            );
+            held.resize(live)?;
         }
         Ok(false)
     }
