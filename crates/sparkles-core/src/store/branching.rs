@@ -8786,7 +8786,7 @@ mod source_tests {
         let (teardown_tx, teardown_rx) = mpsc::channel();
         let main_worker = main.clone();
         let target_worker = target.clone();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             TEARDOWN_LOAD.with(|cell| {
                 let mut slot = cell.borrow_mut();
                 slot.main = Some(main_worker);
@@ -8808,13 +8808,14 @@ mod source_tests {
                 )])
                 .unwrap();
             assert_eq!(loaded, 4);
-        })
-        .join()
-        .expect("worker thread must exit cleanly without TLS teardown panic");
+        });
 
         let (teardown_res, teardown_del) = teardown_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("TLS destructor should have run bulk load");
+            .expect("TLS destructor should have run bulk load without deadlocking");
+        worker
+            .join()
+            .expect("worker thread must exit cleanly without TLS teardown panic");
         assert_eq!(
             teardown_res.expect("bulk load during TLS teardown must succeed"),
             4
