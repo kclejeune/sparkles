@@ -1040,7 +1040,125 @@ fn step(
     step_fallback(g, bias, t, cur, row, rng, work)
 }
 
-/// Single-pass class-stratified reservoir fallback when bounded rejection trials are exhausted.
+/// Exact single-draw fallback for bounded-degree rows (`row.len() <= BOUNDED_REJECTION_TRIALS`).
+///
+/// Computes each edge's exact weight normalized against the strongest active edge in the row
+/// (using direct ratios when finite and positive, falling back to log-space under extreme
+/// scale separation), then draws a single 64-bit SplitMix64 value against an exact
+/// `(u128, f64)` split accumulator over non-dominant edges. This eliminates multi-draw
+/// reservoir correlation and floating-point cumulative-sum rounding so every edge or class
+/// with probability `>= 2^-64` is provably reachable while `< 2^-64` mass cannot spuriously
+/// accept on draw `0`.
+fn step_fallback_small(
+    g: super::graph::GraphView<'_>,
+    bias: &Bias,
+    t: u32,
+    cur: u32,
+    row: &[u32],
+    rng: &mut Rng,
+    work: &mut Work<'_>,
+) -> Result<Option<u32>> {
+    let k = row.len();
+    debug_assert!(k <= BOUNDED_REJECTION_TRIALS);
+    let w = g.out.wrow(cur);
+    let max_w = match w {
+        Some(ws) => {
+            let mut m = 0.0f64;
+            for &wi in ws {
+                work.tick("neighbor")?;
+                m = m.max(wi as f64);
+            }
+            if m <= 0.0 {
+                return Ok(None);
+            }
+            m
+        }
+        None => 1.0,
+    };
+
+    let divisors = [bias.return_factor, 1.0, bias.in_out_factor];
+    let mut bases = [0.0f64; BOUNDED_REJECTION_TRIALS];
+    let mut divs = [1.0f64; BOUNDED_REJECTION_TRIALS];
+    let mut log_w = [f64::NEG_INFINITY; BOUNDED_REJECTION_TRIALS];
+    let mut max_log = f64::NEG_INFINITY;
+    let mut i_max = None::<usize>;
+
+    for (i, &x) in row.iter().enumerate() {
+        work.tick("neighbor")?;
+        let base = w.map_or(1.0, |ws| (ws[i] as f64) / max_w);
+        if base <= 0.0 {
+            continue;
+        }
+        let class = if x == t {
+            0
+        } else if bias.q_is_one || g.out.has(t, x) {
+            1
+        } else {
+            2
+        };
+        let div = divisors[class];
+        let lw = base.ln() - div.ln();
+        bases[i] = base;
+        divs[i] = div;
+        log_w[i] = lw;
+        if lw > max_log {
+            max_log = lw;
+            i_max = Some(i);
+        }
+    }
+    let Some(i_max) = i_max else {
+        return Ok(None);
+    };
+    if !max_log.is_finite() {
+        return Ok(None);
+    }
+
+    let base_max = bases[i_max];
+    let div_max = divs[i_max];
+    let mut eff_w = [0.0f64; BOUNDED_REJECTION_TRIALS];
+    let mut total = 1.0f64;
+    eff_w[i_max] = 1.0;
+    for i in 0..k {
+        if i == i_max || bases[i] <= 0.0 {
+            continue;
+        }
+        let ratio = (bases[i] / base_max) * (div_max / divs[i]);
+        let ew = if ratio.is_finite() && ratio > 0.0 {
+            ratio.min(1.0)
+        } else {
+            (log_w[i] - max_log).exp().min(1.0)
+        };
+        eff_w[i] = ew;
+        total += ew;
+    }
+
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+    let u = rng.next_u64() as u128;
+    let mut acc_whole = 0u128;
+    let mut acc_rem = 0.0f64;
+    for i in 0..k {
+        if i == i_max || eff_w[i] <= 0.0 {
+            continue;
+        }
+        let scaled = (eff_w[i] / total) * TWO_POW_64;
+        let whole = scaled as u64 as u128;
+        let rem = scaled - (whole as f64);
+        acc_whole += whole;
+        acc_rem += rem;
+        if acc_rem >= 1.0 {
+            let carry = acc_rem as u64 as u128;
+            acc_whole += carry;
+            acc_rem -= carry as f64;
+        }
+        if u < acc_whole {
+            return Ok(Some(row[i]));
+        }
+    }
+    Ok(Some(row[i_max]))
+}
+
+/// Single-pass class-stratified reservoir fallback when bounded rejection trials are exhausted
+/// (delegates bounded-degree rows `<= BOUNDED_REJECTION_TRIALS` to [`step_fallback_small`]).
 ///
 /// Within each bias class `c in {0: return, 1: common, 2: outward}`, samples a candidate
 /// proportional to normalized base edge weights (`w / max_w`) using [`reservoir_replace`],
@@ -1056,6 +1174,9 @@ fn step_fallback(
     rng: &mut Rng,
     work: &mut Work<'_>,
 ) -> Result<Option<u32>> {
+    if row.len() <= BOUNDED_REJECTION_TRIALS {
+        return step_fallback_small(g, bias, t, cur, row, rng, work);
+    }
     let w = g.out.wrow(cur);
     let max_w = match w {
         Some(ws) => {
@@ -3515,11 +3636,10 @@ mod tests {
 
         // Unweighted multi-edge amplification at `q = 3 * 2^-66`: `1 -> 2` (outward),
         // `1 -> 3, 1 -> 4` (common) has total common probability `2q / (1 + 2q) > 2^-64`.
-        // Inside `step_fallback`, the 2 common edges use draw #1 in `reservoir_replace`,
-        // so draw #2 == 0 selects the common class end-to-end through `step()`.
+        // The single-draw small-row fallback accumulates the fractional common mass across
+        // both edges so draw #1 == 0 selects the common class end-to-end through `step()`.
         let g_r5_unw = digraph(5, &[(0, 1), (0, 3), (0, 4), (1, 2), (1, 3), (1, 4)]);
-        let seed_draw2_zero = invert_splitmix_mixer(0).wrapping_sub(GAMMA.wrapping_mul(2)) ^ GAMMA;
-        let mut r5_unw_rng = Rng::new(seed_draw2_zero);
+        let mut r5_unw_rng = Rng::new(seed_for_first_u64(0));
         let picked_unw = step(
             g_r5_unw.as_view(),
             &bias_r5,
@@ -3580,7 +3700,81 @@ mod tests {
             "round-6 absent-return weighted fixture failed to reach common node 3 through step()"
         );
 
-        // 8. Large star hub (`k > 64`) with `p = 1, q = 3 * 2^-66` still stays on the O(1)
+        // 8. Exact round-7 reviewer fixture: degree-3 weighted all-outward row
+        //    `0 -> 1 (1), 1 -> 2 (7 * 2^-65), 1 -> 3 (1), 1 -> 4 (2)` with `p = 1, q = 2^-140`.
+        //    Node 2 has transition probability `w / (3 + w) > 2^-64`; verify end-to-end `step()`
+        //    reaches node 2 from draw 0, and also when the rare edge is placed after larger edges.
+        let w_r7 = 7.0 * 2.0f32.powi(-65);
+        let bias_r7 = Bias::new(&Params {
+            return_factor: 1.0,
+            in_out_factor: 2.0f64.powi(-140),
+            ..Params::default()
+        });
+        assert!(bias_r7.has_zero_thresh);
+        let g_r7 = Graph::build(
+            super::super::RawEdges {
+                nodes: vec![0, 1, 2, 3, 4],
+                src: vec![0, 1, 1, 1],
+                dst: vec![1, 2, 3, 4],
+                w: Some(vec![1.0f32, w_r7, 1.0, 2.0]),
+                symmetric: false,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &ctl,
+        )
+        .unwrap();
+        let ea_r7 = EdgeAlias::build(g_r7.as_view(), 3, &ctl, &mut work).unwrap();
+        let mut r7_rng = Rng::new(seed_for_first_u64(0));
+        assert_eq!(
+            step(
+                g_r7.as_view(),
+                &bias_r7,
+                Some(&ea_r7),
+                Some(0),
+                1,
+                &mut r7_rng,
+                &mut work
+            )
+            .unwrap(),
+            Some(2),
+            "round-7 degree-3 weighted fixture failed to reach rare outward node 2 from draw 0"
+        );
+        // Also verify when the rare edge appears AFTER the weight-1 and weight-2 edges
+        // (`1 -> 2 (1), 1 -> 3 (2), 1 -> 4 (w_r7)`): exact split accumulator keeps its slot
+        // right after node 2's 1/3 slot without cumulative floating-point loss.
+        let g_r7_last = Graph::build(
+            super::super::RawEdges {
+                nodes: vec![0, 1, 2, 3, 4],
+                src: vec![0, 1, 1, 1],
+                dst: vec![1, 2, 3, 4],
+                w: Some(vec![1.0f32, 1.0, 2.0, w_r7]),
+                symmetric: false,
+            },
+            super::super::Aggregate::None,
+            &Par::single(),
+            &ctl,
+        )
+        .unwrap();
+        let ea_r7_last = EdgeAlias::build(g_r7_last.as_view(), 3, &ctl, &mut work).unwrap();
+        let third_slot = ((0.5f64 / 1.5f64) * 18_446_744_073_709_551_616.0) as u64;
+        let mut r7_last_rng = Rng::new(seed_for_first_u64(third_slot));
+        assert_eq!(
+            step(
+                g_r7_last.as_view(),
+                &bias_r7,
+                Some(&ea_r7_last),
+                Some(0),
+                1,
+                &mut r7_last_rng,
+                &mut work
+            )
+            .unwrap(),
+            Some(4),
+            "round-7 degree-3 weighted fixture (rare edge last) failed to reach node 4"
+        );
+
+        // 9. Large star hub (`k > 64`) with `p = 1, q = 3 * 2^-66` still stays on the O(1)
         //    bounded rejection path (1 neighbor tick instead of scanning 10,000 leaves).
         let star_leaves = 10_000usize;
         let star_q = Graph::build(
