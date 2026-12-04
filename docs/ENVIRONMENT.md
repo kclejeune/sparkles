@@ -28,12 +28,12 @@ and the container health check.
 |---|---|---|---|---|
 | `SPARKLES_SERVER` | Saved `default_server` in `credentials.toml` | HTTP or HTTPS base URL | `crates/sparkles-client`, `crates/sparkles-server`, `crates/sparkles-runtime`, `crates/sparkles-mcp` | Supplies the default server URL for remote CLI commands and `Client::from_env`. |
 | `SPARKLES_TOKEN` | Saved token in `credentials.toml` | Non-empty bearer token string | `crates/sparkles-client`, `crates/sparkles-runtime`, `crates/sparkles-lsp` | Overrides the stored bearer token for remote CLI requests, client builders, and the language server. |
-| `SPARKLES_ALLOW_OPEN_NETWORK` | `false` | `true`, `false`, `t`, `f`, `yes`, `no`, `y`, `n`, `on`, `off`, `1`, or `0` | `crates/sparkles-server`, `crates/sparkles-runtime/src/exposure.rs` | Allows `serve` to bind to a non-loopback address without `--auth-config`. |
-| `SPARKLES_WATCH_CONFIG` | `false` | `true`, `false`, `t`, `f`, `yes`, `no`, `y`, `n`, `on`, `off`, `1`, or `0` | `crates/sparkles-server/src/lib.rs` | Polls configured settings, model, auth, backup, and rate-limit files every two seconds and reloads on change. |
-| `SPARKLES_SECRETS_KEY` | `credential:sparkles-secrets-key`, else `<data>/secrets.key`, or plaintext without `backup` feature | `file:PATH`, `env:VAR`, `credential:NAME`, `command:CMD`, or `none` | `crates/sparkles-server`, `crates/sparkles-runtime/src/settings/secrets.rs` | Supplies the 32-byte key sealing runtime secrets for `serve`, `secrets unseal`, and the current key for `secrets rekey`. Setting `none` keeps plaintext storage. |
+| `SPARKLES_ALLOW_OPEN_NETWORK` | `false` | Case-insensitive `true`, `false`, `t`, `f`, `yes`, `no`, `y`, `n`, `on`, `off`, `1`, or `0` | `crates/sparkles-server`, `crates/sparkles-runtime/src/exposure.rs` | Allows `serve` to bind to a non-loopback address without `--auth-config`. |
+| `SPARKLES_WATCH_CONFIG` | `false` | Case-insensitive `true`, `false`, `t`, `f`, `yes`, `no`, `y`, `n`, `on`, `off`, `1`, or `0` | `crates/sparkles-server/src/lib.rs` | Polls configured settings, model, auth, backup, and rate-limit files every two seconds and reloads on change. |
+| `SPARKLES_SECRETS_KEY` | `credential:sparkles-secrets-key`, else `<data>/secrets.key`, or plaintext without `backup` feature | `file:PATH`, `env:VAR`, `credential:NAME`, `command:CMD`, or `none` | `crates/sparkles-server`, `crates/sparkles-runtime/src/settings/secrets.rs` | Selects the source for the 32-byte sealing key on `serve`, `secrets unseal`, and the current key on `secrets rekey`. Explicit sources other than `none` require the `backup` feature, while `none` keeps plaintext storage. |
 | `SPARKLES_BACKUP_CONFIG` | `$XDG_CONFIG_HOME/sparkles/backup.toml` for CLI, unset for `serve` | Filesystem path | `crates/sparkles-server/src/backup_cmd.rs`, `crates/sparkles-server/src/lib.rs` | Names the TOML backup repository and policy file for `serve` and `sparkles backup`. |
-| `SPARKLES_STREAM_IDLE_TIMEOUT` | `60` | Finite positive seconds forming a representable nonzero duration | `crates/sparkles-server/src/lib.rs` | Limits how long ready streamed HTTP response bytes or EOF may remain unread before closing. |
-| `SPARKLES_STREAM_TRANSFER_TIMEOUT` | Unset, with no absolute cap | Finite positive seconds forming a representable nonzero duration | `crates/sparkles-server/src/lib.rs` | Sets an optional absolute transfer deadline for streamed HTTP responses. |
+| `SPARKLES_STREAM_IDLE_TIMEOUT` | `60` | Finite positive seconds yielding a representable nonzero duration and monotonic deadline | `crates/sparkles-server/src/lib.rs` | Limits how long ready streamed HTTP response bytes or EOF may remain unread before closing. |
+| `SPARKLES_STREAM_TRANSFER_TIMEOUT` | Unset, with no absolute cap | Finite positive seconds yielding a representable nonzero duration and monotonic deadline | `crates/sparkles-server/src/lib.rs` | Sets an optional absolute transfer deadline for streamed HTTP responses. |
 | `SPARKLES_UI_DIR` | Unset, using embedded UI assets | Non-empty directory path | `crates/sparkles-server/src/ui.rs` | Serves web UI static assets from disk instead of the build-time embedded bundle. |
 | `SPARKLES_NO_IN_PLACE` | Unset, enabled on multi-threaded runtimes | Any value disables in-place runs | `crates/sparkles-runtime/src/http/inline.rs` | Routes all blocking HTTP request work to the blocking thread pool instead of running quick requests in place. |
 | `SPARKLES_HEALTHCHECK_PORT` | `3030` | TCP port number | `scripts/docker-healthcheck.sh` | Sets the loopback port probed by the container health check against `/$/ready`. |
@@ -105,8 +105,8 @@ WASM bundle switches, and coding-assistant root directories scanned by `sparkles
 |---|---|---|---|---|
 | `SPARKLES_NODE_NATIVE` | Unset, using bundled local or platform `.node` package | Path to a compiled `.node` addon | `js/engine/src/native.ts` | Overrides the native addon binary loaded by `@sparkles-rdf/engine`. |
 | `SPARKLES_API` | `http://localhost:3030` | HTTP or HTTPS base URL | `ui/vite.config.ts` | Sets the backend Sparkles server proxied by the Vite development and preview servers. |
-| `VITE_FMT_WASM` | Unset, loading the WASM formatter when built | `off` omits the formatter WASM bindings | `ui/src/lib/fmt-wasm.ts` | Leaves the browser formatter WASM module out of Vite builds and dev runs while keeping query-builder pattern parsing when built. |
-| `VITE_PATTERN_WASM` | Unset, loading pattern WASM when built | `off` omits pattern WASM bindings | `ui/src/lib/fmt-wasm.ts` | Leaves the WASM module out of the visual query builder as well, causing local pattern parsing to report unavailable. |
+| `VITE_FMT_WASM` | Unset, loading the WASM formatter when built | `off` disables formatter WASM loading | `ui/src/lib/fmt-wasm.ts` | Disables the browser formatter's use of the WASM module while keeping query-builder pattern loading when built. |
+| `VITE_PATTERN_WASM` | Unset, loading pattern WASM when built | `off` disables pattern WASM loading | `ui/src/lib/fmt-wasm.ts` | Disables the visual query builder's use of the WASM module. Setting both `VITE_FMT_WASM=off` and `VITE_PATTERN_WASM=off` removes both load paths. |
 | `SPARKLES_CLAUDE_MANAGED_DIR` | `/Library/Application Support/ClaudeCode` on macOS, or `/etc/claude-code` elsewhere | Non-empty directory path | `crates/sparkles-memory-import/src/adapters.rs` | Overrides the directory scanned for Claude Code's managed `CLAUDE.md` file. |
 | `CLAUDE_CONFIG_DIR` | `$HOME/.claude` | Non-empty directory path | `crates/sparkles-memory-import/src/adapters.rs` | Overrides the Claude Code configuration directory scanned for transcripts and project memory. |
 | `CODEX_HOME` | `$HOME/.codex` | Non-empty directory path | `crates/sparkles-memory-import/src/adapters.rs` | Overrides the Codex configuration directory scanned during memory import. |
@@ -143,10 +143,11 @@ environment variables where applicable.
 ## Diagnostics, fault injection, and conformance harnesses
 
 These variables enable internal classifier diagnostics, feature-gated fault or test
-probes, repository gate configuration, and external W3C conformance suites. Process-local
-child-process IPC variables used by crash and isolation unit tests, standalone benchmark
-and probe knobs under `examples/` and `scripts/`, and Playwright UI runner variables are
-omitted from this table.
+probes, core gate host and revision selection, and external W3C conformance suites.
+Further resource-threshold gate settings live in `scripts/gate/config.sh` and
+[DEVELOPMENT.md](DEVELOPMENT.md). Process-local child-process IPC variables used by crash
+and isolation unit tests, standalone benchmark and probe knobs under `examples/` and
+`scripts/`, and Playwright UI runner variables are omitted from this table.
 
 | Variable | Default | Valid values | Subsystem | Purpose |
 |---|---|---|---|---|
@@ -159,6 +160,9 @@ omitted from this table.
 | `SPARKLES_BENCH_HOST` | `forge` | SSH host alias | `scripts/gate/config.sh` | Identifies the designated benchmark host excluded from CI, builds, and gate runs. |
 | `SPARKLES_GATE_CONFIG` | `~/.config/sparkles/gate.env` | Filesystem path | `scripts/gate/config.sh` | Locates the shell environment file configuring gate hosts and thresholds. |
 | `GATE_HOSTS` | `wally` | Space-separated SSH host aliases | `scripts/gate/config.sh` | Lists the hosts eligible to run gate jobs, automatically excluding `SPARKLES_BENCH_HOST`. |
+| `GATE_PRIMARY` | First entry of `GATE_HOSTS`, else `wally` | SSH host alias | `scripts/gate/gate.sh`, `scripts/gate/config.sh` | Selects the primary host for `scripts/gate/gate.sh`, overriding `WALLY_HOST` and `GATE_HOSTS`. |
+| `GATE_HELPER` | First non-primary host in `GATE_HOSTS`, else `none` | SSH host alias or `none` | `scripts/gate/gate.sh`, `scripts/gate/config.sh` | Selects the optional helper host used by `scripts/gate/gate.sh` to offload parallel checks. |
+| `GATE_BASE` | `origin/main` | Git revision | `scripts/gate/gate.sh`, `scripts/gate/config.sh` | Sets the base revision used by `scripts/gate/gate.sh` to select checks from the diff. |
 | `SPARKLES_W3C_DIR` | Unset, falling back to sibling Jena checkout or skipping | Path to `rdf-tests-cg/sparql` | `crates/sparkles-core/tests/w3c.rs`, `crates/sparkles/tests/nesting.rs` | Points the W3C SPARQL conformance suite and formatter corpus tests at fetched test files. |
 | `SPARKLES_W3C_FILTER` | Unset, running all tests | Test IRI substring | `crates/sparkles-core/tests/w3c.rs` | Runs only W3C SPARQL conformance tests whose identifier contains the given substring. |
 | `SPARKLES_W3C_VERBOSE` | Unset, off | Any value enables verbose output | `crates/sparkles-core/tests/w3c.rs` | Prints detailed failure output during W3C SPARQL conformance runs. |
