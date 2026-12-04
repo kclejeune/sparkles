@@ -134,16 +134,19 @@ impl Digits {
     /// The integer part's digits (at least `0`) and `frac` digits after the point,
     /// without the sign.
     fn fixed(&self, frac: usize) -> (String, String) {
-        let int: String = if self.point <= 0 {
+        let int = if self.point <= 0 {
             "0".into()
         } else {
-            (0..self.point)
-                .map(|i| char::from(b'0' + self.digit(i)))
-                .collect()
+            let mut s = String::with_capacity(self.point as usize);
+            for i in 0..self.point {
+                s.push(char::from(b'0' + self.digit(i)));
+            }
+            s
         };
-        let f: String = (0..frac as i64)
-            .map(|i| char::from(b'0' + self.digit(self.point + i)))
-            .collect();
+        let mut f = String::with_capacity(frac);
+        for i in 0..frac as i64 {
+            f.push(char::from(b'0' + self.digit(self.point + i)));
+        }
         (int, f)
     }
 }
@@ -154,7 +157,7 @@ fn group(int: &str, sep: char, size: usize) -> String {
         return int.to_string();
     }
     let n = int.len();
-    let mut out = String::with_capacity(n + n / size);
+    let mut out = String::with_capacity(n + (n / size) * sep.len_utf8());
     for (i, c) in int.chars().enumerate() {
         if i > 0 && (n - i).is_multiple_of(size) {
             out.push(sep);
@@ -217,20 +220,19 @@ pub fn sprintf_checked(
     let mut chars = format.char_indices().peekable();
     let mut next = 0usize;
     let mut last: Option<usize> = None;
-    while let Some((_, c)) = chars.next() {
+    while let Some((pct_idx, c)) = chars.next() {
         if c != '%' {
             reserve_out(&mut out, c.len_utf8(), 0, admit)?;
             out.push(c);
             continue;
         }
         // %[index$][flags][width][.precision]conversion
-        let mut spec = String::new();
-        let conv = loop {
-            let (_, d) = chars.next().ok_or(TypeError)?;
+        let spec_start = pct_idx + 1;
+        let (conv_idx, conv) = loop {
+            let (idx, d) = chars.next().ok_or(TypeError)?;
             if d.is_ascii_alphabetic() || d == '%' {
-                break d;
+                break (idx, d);
             }
-            spec.push(d);
         };
         let (conv, tconv) = if conv == 't' || conv == 'T' {
             let (_, t) = chars.next().ok_or(TypeError)?;
@@ -238,7 +240,7 @@ pub fn sprintf_checked(
         } else {
             (conv, None)
         };
-        let mut rest = spec.as_str();
+        let mut rest = &format[spec_start..conv_idx];
         let mut index: Option<usize> = None;
         if let Some(r) = rest.strip_prefix('<') {
             index = Some(last.ok_or(TypeError)?);
@@ -252,8 +254,8 @@ pub fn sprintf_checked(
             rest = &rest[p + 1..];
         }
         let mut flags = Flags::default();
-        let mut iter = rest.chars().peekable();
-        while let Some(&f) = iter.peek() {
+        let mut flag_end = 0usize;
+        for (idx, f) in rest.char_indices() {
             match f {
                 '-' => flags.left = true,
                 '#' => flags.alt = true,
@@ -264,12 +266,12 @@ pub fn sprintf_checked(
                 '(' => flags.paren = true,
                 _ => break,
             }
-            iter.next();
+            flag_end = idx + f.len_utf8();
         }
-        let rest: String = iter.collect();
+        let rest = &rest[flag_end..];
         let (width, precision) = match rest.split_once('.') {
             Some((w, p)) => (w, Some(p.parse::<usize>().map_err(|_| TypeError)?)),
-            None => (rest.as_str(), None),
+            None => (rest, None),
         };
         let width: Option<usize> = if width.is_empty() {
             None
@@ -562,9 +564,10 @@ fn fixed(d: &Digits, p: usize, grouping: bool) -> String {
 fn scientific(d: &Digits, p: usize, upper: bool) -> String {
     let r = d.round_sig(p as i64 + 1);
     let exp = if r.is_zero() { 0 } else { r.point - 1 };
-    let mant: String = (0..=p as i64)
-        .map(|i| char::from(b'0' + r.digit(i)))
-        .collect();
+    let mut mant = String::with_capacity(p + 1);
+    for i in 0..=p as i64 {
+        mant.push(char::from(b'0' + r.digit(i)));
+    }
     let (first, rest) = mant.split_at(1);
     let e = if upper { 'E' } else { 'e' };
     let sign = if exp < 0 { '-' } else { '+' };
@@ -945,11 +948,16 @@ pub fn format_number_checked(
     let p = parse_pattern(picture, admit)?;
     let (dec, sep, minus) = symbols(locale);
     // Admit working digit, grouping, padding, and output buffers before formatting.
-    let int_est = p.min_int.max(320) as u64;
-    let sep_factor = if p.group > 0 {
-        1 + sep.len_utf8() as u64
+    // Engineering notation (`exp.is_some()` with optional integer digits) shifts the
+    // mantissa by multiples of `max_int`, producing up to `max_int + 1` integer digits.
+    let int_est = match p.exp {
+        Some(_) => p.min_int.max(p.max_int).saturating_add(1).max(320) as u64,
+        None => p.min_int.max(320) as u64,
+    };
+    let grouped_int_est = if p.exp.is_none() && p.group > 0 {
+        int_est.saturating_add((int_est / p.group as u64).saturating_mul(sep.len_utf8() as u64))
     } else {
-        1
+        int_est
     };
     let affixes_cap = (p.prefix.capacity() as u64)
         .saturating_add(p.suffix.capacity() as u64)
@@ -965,16 +973,25 @@ pub fn format_number_checked(
                 .as_ref()
                 .map_or(0, |(np, ns)| (np.len() + ns.len()) as u64),
         );
-    let body_est = int_est
-        .saturating_mul(sep_factor)
-        .saturating_add(p.max_frac as u64)
-        .saturating_add(p.min_frac as u64)
-        .saturating_add(p.exp.unwrap_or(0) as u64);
-    let total_est = affixes_cap
-        .saturating_add(affixes.saturating_mul(2))
-        .saturating_add(body_est.saturating_mul(2))
+    let frac_est = p.max_frac.max(p.min_frac) as u64;
+    let exp_est = p.exp.map_or(0, |e| (e as u64).saturating_add(32));
+    let body_len = grouped_int_est
+        .saturating_add(frac_est)
+        .saturating_add(exp_est)
+        .saturating_add(8);
+    // Peak during body construction: `int` + `padded`/`grouped` + `frac` + `frac_out` + `e` + `body`.
+    let peak_build = affixes_cap
+        .saturating_add(int_est)
+        .saturating_add(grouped_int_est)
+        .saturating_add(frac_est.saturating_mul(2))
+        .saturating_add(exp_est.saturating_mul(2))
         .saturating_add(4096);
-    admit(total_est)?;
+    // Peak during final affix assembly: `affixes_cap` + `body` + `out`.
+    let peak_final = affixes_cap
+        .saturating_add(affixes)
+        .saturating_add(body_len.saturating_mul(2))
+        .saturating_add(4096);
+    admit(peak_build.max(peak_final))?;
     let (neg, digits) = match v {
         FormatValue::Integer(n) => {
             let n = n.checked_mul(i128::from(p.multiplier)).ok_or(TypeError)?;
@@ -1009,15 +1026,26 @@ pub fn format_number_checked(
                 padded.push('0');
             }
             padded.push_str(int);
-            let mut frac = frac.trim_end_matches('0').to_string();
-            while frac.len() < p.min_frac {
-                frac.push('0');
+            let trimmed_frac = frac.trim_end_matches('0');
+            let mut frac_out = String::with_capacity(trimmed_frac.len().max(p.min_frac));
+            frac_out.push_str(trimmed_frac);
+            while frac_out.len() < p.min_frac {
+                frac_out.push('0');
             }
-            let int = group(&padded, sep, p.group);
-            if frac.is_empty() {
+            drop(frac);
+            let int = if p.group == 0 {
+                padded
+            } else {
+                group(&padded, sep, p.group)
+            };
+            if frac_out.is_empty() {
                 int
             } else {
-                format!("{int}{dec}{frac}")
+                let mut out = String::with_capacity(int.len() + dec.len_utf8() + frac_out.len());
+                out.push_str(&int);
+                out.push(dec);
+                out.push_str(&frac_out);
+                out
             }
         }
         Some(min_exp) => {
@@ -1060,24 +1088,52 @@ pub fn format_number_checked(
                 padded.push_str(trimmed);
                 padded
             };
-            let mut frac = frac.trim_end_matches('0').to_string();
-            while frac.len() < p.min_frac {
-                frac.push('0');
+            let trimmed_frac = frac.trim_end_matches('0');
+            let mut frac_out = String::with_capacity(trimmed_frac.len().max(p.min_frac));
+            frac_out.push_str(trimmed_frac);
+            while frac_out.len() < p.min_frac {
+                frac_out.push('0');
             }
+            drop(frac);
             let e = format!("{:0w$}", exp.abs(), w = min_exp);
             let e = if exp < 0 { format!("{minus}{e}") } else { e };
-            if frac.is_empty() {
-                format!("{int}E{e}")
-            } else {
-                format!("{int}{dec}{frac}E{e}")
+            let cap = int.len()
+                + if frac_out.is_empty() {
+                    0
+                } else {
+                    dec.len_utf8() + frac_out.len()
+                }
+                + 1
+                + e.len();
+            let mut out = String::with_capacity(cap);
+            out.push_str(&int);
+            if !frac_out.is_empty() {
+                out.push(dec);
+                out.push_str(&frac_out);
             }
+            out.push('E');
+            out.push_str(&e);
+            out
         }
     };
-    Ok(match (neg, &p.neg) {
-        (true, Some((np, ns))) => format!("{np}{body}{ns}"),
-        (true, None) => format!("{minus}{}{body}{}", p.prefix, p.suffix),
-        (false, _) => format!("{}{body}{}", p.prefix, p.suffix),
-    })
+    let (pre, suf, add_minus) = match (neg, &p.neg) {
+        (true, Some((np, ns))) => (np.as_str(), ns.as_str(), false),
+        (true, None) => (p.prefix.as_str(), p.suffix.as_str(), true),
+        (false, _) => (p.prefix.as_str(), p.suffix.as_str(), false),
+    };
+    if pre.is_empty() && suf.is_empty() && !add_minus {
+        return Ok(body);
+    }
+    let mut out = String::with_capacity(
+        (if add_minus { minus.len_utf8() } else { 0 }) + pre.len() + body.len() + suf.len(),
+    );
+    if add_minus {
+        out.push(minus);
+    }
+    out.push_str(pre);
+    out.push_str(&body);
+    out.push_str(suf);
+    Ok(out)
 }
 
 /// Keep the first `keep` digits, rounding half to even.

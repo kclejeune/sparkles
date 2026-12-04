@@ -3618,8 +3618,8 @@ fn extension_charged<'c>(
                     },
                     n => super::fnformat::FormatValue::Double(f64::from(n.to_double())),
                 };
-                let picture = a(1)?;
-                let picture = picture.as_str().ok_or(TypeError)?;
+                let picture_arg = a(1)?;
+                let picture = picture_arg.as_str().ok_or(TypeError)?;
                 let locale_arg = if args.len() == 3 { Some(a(2)?) } else { None };
                 let locale = match &locale_arg {
                     Some(g) => Some(g.as_str().ok_or(TypeError)?),
@@ -3637,9 +3637,9 @@ fn extension_charged<'c>(
                 };
                 let out =
                     super::fnformat::format_number_checked(value, picture, locale, &mut admit)?;
-                let res = finish_charged_string(ctx, None, out, scratch);
                 drop(locale_arg);
-                res
+                drop(picture_arg);
+                finish_charged_string(ctx, None, out, scratch)
             }
             // ARQ's key: the string and the collation, base64-encoded
             "collation-key" => {
@@ -3809,14 +3809,20 @@ fn extension_charged<'c>(
                 }
                 let format_arg = a(0)?;
                 let format = format_arg.lexical()?;
-                let mut arg_guards = Vec::with_capacity(args.len() - 1);
-                for i in 1..args.len() {
-                    arg_guards.push(a(i)?);
-                }
-                let arg_scratch = ctx.charge(0).map_err(|error| {
+                let arg_count = args.len() - 1;
+                let arg_vec_bytes = (arg_count as u64).saturating_mul(
+                    (std::mem::size_of::<ChargedArg<'_, '_>>()
+                        + std::mem::size_of::<super::fnformat::Arg<'_>>())
+                        as u64,
+                );
+                let arg_scratch = ctx.charge(arg_vec_bytes).map_err(|error| {
                     ctx.fail_memory(&error);
                     TypeError
                 })?;
+                let mut arg_guards = Vec::with_capacity(arg_count);
+                for i in 1..args.len() {
+                    arg_guards.push(a(i)?);
+                }
                 let mut values = Vec::with_capacity(arg_guards.len());
                 for g in &arg_guards {
                     values.push(sprintf_arg_charged(g, &arg_scratch, ctx)?);
@@ -3832,12 +3838,12 @@ fn extension_charged<'c>(
                     })
                 };
                 let out = super::fnformat::sprintf_checked(&format, &values, &mut admit)?;
-                let res = finish_charged_string(ctx, None, out, out_scratch);
                 drop(values);
                 drop(arg_scratch);
                 drop(arg_guards);
+                drop(format);
                 drop(format_arg);
-                res
+                finish_charged_string(ctx, None, out, out_scratch)
             }
             "system-timezone" => v(Value::DayTime(DayTimeDuration::new(fnlib::local_offset()))),
             "nowtz" => v(fnlib::adjust(
@@ -4347,8 +4353,49 @@ mod exists_admission_tests {
             "sprintf allocated {largest_sp} bytes before refusing"
         );
 
-        // fn:format-number with a 600 KiB digit picture or 600 KiB quoted prefix must refuse
-        // before allocating; a huge locale must not allocate either.
+        // afn:sprintf with 600,000 '0' flags before `1s` parses borrowed slices with zero
+        // parser heap allocation instead of growing a ~1 MiB spec/remainder buffer.
+        let mut tight_flags = Ctx::new(store.snapshot());
+        tight_flags.mem_limit = 512 << 10;
+        let sp_flags_expr = Expr::Call(
+            Func::Ext(format!("{AFN}sprintf")),
+            vec![
+                Expr::Lit(
+                    Id::UNDEF,
+                    Value::Str(format!("%{}1s", "0".repeat(600_000)).into()),
+                ),
+                Expr::Lit(Id::UNDEF, Value::Str("x".into())),
+            ],
+        );
+        let largest_flags = crate::test_alloc::record_largest(|| {
+            let cv = eval_charged(&sp_flags_expr, &row, &tight_flags).unwrap();
+            assert!(matches!(&cv.val, Val::V(Value::Str(s)) if &**s == "x"));
+        });
+        assert!(
+            largest_flags < (64 << 10),
+            "sprintf flag parser allocated {largest_flags} bytes"
+        );
+
+        // afn:sprintf with many arguments must admit arg/value Vec capacities before allocating.
+        let mut tight_args = Ctx::new(store.snapshot());
+        tight_args.mem_limit = 64 << 10;
+        let mut many_args = Vec::with_capacity(4097);
+        many_args.push(Expr::Lit(Id::UNDEF, Value::Str("%s".into())));
+        for _ in 0..4096 {
+            many_args.push(Expr::Lit(Id::UNDEF, Value::Integer(1.into())));
+        }
+        let sp_many_expr = Expr::Call(Func::Ext(format!("{AFN}sprintf")), many_args);
+        let largest_many = crate::test_alloc::record_largest(|| {
+            assert!(eval_charged(&sp_many_expr, &row, &tight_args).is_err());
+        });
+        assert!(tight_args.has_memory_failure());
+        assert!(
+            largest_many < (64 << 10),
+            "sprintf arg vectors allocated {largest_many} bytes before refusing"
+        );
+
+        // fn:format-number with a 600 KiB digit picture, optional engineering width, or 600 KiB
+        // quoted prefix must refuse before allocating; a huge locale must not allocate either.
         let mut tight_fn = Ctx::new(store.snapshot());
         tight_fn.mem_limit = 512 << 10;
         let fn_expr = Expr::Call(
@@ -4365,6 +4412,29 @@ mod exists_admission_tests {
         assert!(
             largest_fn < (64 << 10),
             "format-number digit picture allocated {largest_fn} bytes before refusing"
+        );
+
+        // Optional engineering width (`###...0E0` with `0.1e0`) shifts mantissa to `max_int`
+        // digits and must be refused before rendering under a 512 KiB budget.
+        let mut tight_fn_eng = Ctx::new(store.snapshot());
+        tight_fn_eng.mem_limit = 512 << 10;
+        let fn_eng_expr = Expr::Call(
+            Func::Ext(format!("{FN}format-number")),
+            vec![
+                Expr::Lit(Id::UNDEF, Value::Double(0.1e0_f64.into())),
+                Expr::Lit(
+                    Id::UNDEF,
+                    Value::Str(format!("{}0E0", "#".repeat(600_000)).into()),
+                ),
+            ],
+        );
+        let largest_fn_eng = crate::test_alloc::record_largest(|| {
+            assert!(eval_charged(&fn_eng_expr, &row, &tight_fn_eng).is_err());
+        });
+        assert!(tight_fn_eng.has_memory_failure());
+        assert!(
+            largest_fn_eng < (64 << 10),
+            "format-number engineering width allocated {largest_fn_eng} bytes before refusing"
         );
 
         let mut tight_fn_pfx = Ctx::new(store.snapshot());
