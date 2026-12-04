@@ -37,10 +37,15 @@ function hasTopLevelDeclaration(source, name) {
         ts.isInterfaceDeclaration(stmt) ||
         ts.isClassDeclaration(stmt) ||
         ts.isEnumDeclaration(stmt) ||
-        ts.isModuleDeclaration(stmt) ||
         ts.isFunctionDeclaration(stmt)) &&
       stmt.name?.text === name
     ) {
+      return true;
+    }
+    if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name) && stmt.name.text === name) {
+      return true;
+    }
+    if (ts.isImportEqualsDeclaration(stmt) && stmt.name.text === name) {
       return true;
     }
     if (ts.isVariableStatement(stmt)) {

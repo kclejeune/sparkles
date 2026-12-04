@@ -19,6 +19,7 @@ function verifyInternEmptyParameters() {
     'type EmptyParameters = unknown;',
     ' */',
     '// type EmptyParameters = unknown;',
+    'declare module "EmptyParameters" {}',
     'export type EmptyParameters$ = Record<string, never>;',
     'export interface paths {',
     '    "/$/ping": {',
@@ -37,12 +38,15 @@ function verifyInternEmptyParameters() {
   assert.match(interned, /^type EmptyParameters = \{/m);
   assert.match(interned, /parameters: EmptyParameters;/);
   assert.match(interned, /EmptyParameters\?: string;/);
+  assert.match(interned, /declare module "EmptyParameters" \{\}/);
   assert.match(interned, /export type EmptyParameters\$ = Record<string, never>;/);
 
   for (const conflict of [
     'export type EmptyParameters = Record<string, never>;\nexport interface paths {}',
     'interface EmptyParameters {}\nexport interface paths {}',
     'declare const EmptyParameters: number;\nexport interface paths {}',
+    'declare namespace EmptyParameters {}\nexport interface paths {}',
+    'import EmptyParameters = require("x");\nexport interface paths {}',
   ]) {
     assert.throws(() => internEmptyParameters(conflict), /already declare a top-level/);
   }

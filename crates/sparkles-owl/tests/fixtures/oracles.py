@@ -34,6 +34,11 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX platforms
     fcntl = None  # type: ignore[assignment]
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX platforms
+    msvcrt = None  # type: ignore[assignment]
+
 ORACLE_SUFFIXES = (".hermit.ofn", ".konclude.ofn")
 MANIFEST_NAME = "oracles.sha256"
 MANIFEST_HEADER = "# sparkles-oracle-store v1"
@@ -139,25 +144,45 @@ def write_bytes_atomic(dest: Path, data: bytes) -> None:
 
 @contextmanager
 def lock_corpus(corpus_dir: Path):
-    """Acquire an exclusive advisory lock on the corpus directory itself.
+    """Acquire an exclusive advisory lock for `corpus_dir`.
 
-    Locking the directory descriptor serializes concurrent writers per corpus from
-    manifest read through cleanup and verification without creating or unlinking any
-    lockfile inside the tracked tree.
+    On POSIX, locks the corpus directory descriptor directly with `fcntl.flock` so no
+    lockfile is created inside the tracked tree. On Windows, locks a persistent temp-dir
+    lockfile keyed by the canonical corpus path with `msvcrt.locking`. Refuses to run
+    unlocked if neither locking primitive is available.
     """
-    if fcntl is None:
-        yield
-        return
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    dir_fd = os.open(corpus_dir, flags)
-    try:
-        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+    if fcntl is not None:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        dir_fd = os.open(corpus_dir, flags)
         try:
-            yield
+            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
         finally:
-            fcntl.flock(dir_fd, fcntl.LOCK_UN)
-    finally:
-        os.close(dir_fd)
+            os.close(dir_fd)
+        return
+
+    if msvcrt is not None:
+        key = sha256_bytes(os.path.realpath(corpus_dir).encode("utf-8"))
+        lock_path = Path(tempfile.gettempdir()) / f"sparkles-owl-oracles-{key}.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+        return
+
+    raise RuntimeError("corpus packing requires fcntl or msvcrt file locking")
 
 
 def pack_corpus(corpus_dir: Path, remove_names: list[str] | None = None) -> None:
@@ -216,34 +241,40 @@ def pack_corpus(corpus_dir: Path, remove_names: list[str] | None = None) -> None
                 f"{corpus_dir}: {overlap[0]} is both present as a loose file and passed to --remove"
             )
 
-        # Compute candidate mapping and validate candidate manifest BEFORE mutating blobs or manifest.
-        loose_payloads: list[tuple[str, str, bytes]] = []
-        candidate_mapping = dict(mapping)
-        for name in loose_names:
-            data = (corpus_dir / name).read_bytes()
-            digest = sha256_bytes(data)
-            loose_payloads.append((name, digest, data))
-            candidate_mapping[name] = digest
-
-        for name in remove_set:
-            del candidate_mapping[name]
-
-        manifest_bytes = format_manifest(candidate_mapping)
-        parse_manifest_bytes(manifest_bytes, f"{manifest_path} (candidate)")
-
         blobs_dir.mkdir(exist_ok=True)
 
-        # Stage all new blobs before touching the manifest or existing files.
-        for _name, digest, data in loose_payloads:
-            blob_path = blobs_dir / f"{digest}.ofn"
-            if blob_path.exists():
-                if blob_path.read_bytes() != data:
-                    raise RuntimeError(f"{blob_path}: hash collision or corrupted blob")
-            else:
-                write_bytes_atomic(blob_path, data)
+        # Stream-read, hash, and stage loose files one at a time under the lock without
+        # holding all payloads in memory at once. Clean up newly created blobs on failure.
+        candidate_mapping = dict(mapping)
+        existing_blobs = {f"{digest}.ofn" for digest in mapping.values()}
+        newly_staged: list[Path] = []
+        try:
+            for name in loose_names:
+                data = (corpus_dir / name).read_bytes()
+                digest = sha256_bytes(data)
+                blob_name = f"{digest}.ofn"
+                blob_path = blobs_dir / blob_name
+                if blob_path.exists():
+                    if blob_path.read_bytes() != data:
+                        raise RuntimeError(f"{blob_path}: hash collision or corrupted blob")
+                else:
+                    write_bytes_atomic(blob_path, data)
+                    if blob_name not in existing_blobs:
+                        newly_staged.append(blob_path)
+                candidate_mapping[name] = digest
 
-        # Publish the replacement manifest atomically before deleting loose files or old blobs.
-        write_bytes_atomic(manifest_path, manifest_bytes)
+            for name in remove_set:
+                del candidate_mapping[name]
+
+            manifest_bytes = format_manifest(candidate_mapping)
+            parse_manifest_bytes(manifest_bytes, f"{manifest_path} (candidate)")
+
+            # Publish the replacement manifest atomically before deleting loose files or old blobs.
+            write_bytes_atomic(manifest_path, manifest_bytes)
+        except BaseException:
+            for path in newly_staged:
+                path.unlink(missing_ok=True)
+            raise
 
         for name in loose_names:
             (corpus_dir / name).unlink()
