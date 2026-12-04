@@ -257,12 +257,30 @@ pub struct PendingBatchEntry {
     pub commit_meta: Option<PendingCommitMeta>,
 }
 
+/// Durable metadata for a `SettingsUpdate` record in an in-flight mixed replicated batch.
+///
+/// `required_seq` names the next `DataCommit` sequence in the same batch that depends on this
+/// settings record (`None` when the settings record trails the last data commit). Recovery
+/// restores its `recordHash` evidence if and only if `required_seq` is `Some(seq)` with
+/// `seq <= head_seq`, preserving settings evidence for recovered data commits without
+/// prematurely advancing past unrecovered data commits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSettingsEntry {
+    pub stream_pos: u64,
+    pub record_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_seq: Option<u64>,
+}
+
 /// Durable in-flight batch intent written before annotations and WAL fsync.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingBatch {
     pub base_seq: u64,
     pub entries: Vec<PendingBatchEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings_entries: Vec<PendingSettingsEntry>,
 }
 
 /// Durable generation-adoption intent written before switching `CURRENT`, so a crash
@@ -523,6 +541,20 @@ pub fn read_replication_file(root: &Path) -> Result<Option<ReplicationFile>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Atomically replace `<root>/replication.json` via temp-file write, fsync, and rename
+/// without syncing the parent directory yet. Callers must call `sync_dir(root)` to make the
+/// rename durable. Returning `Err` means the rename did not occur.
+pub(crate) fn replace_replication_file(root: &Path, file: &ReplicationFile) -> Result<()> {
+    let mut normalized = file.clone();
+    normalized.format = REPLICATION_FORMAT;
+    let bytes = serde_json::to_vec_pretty(&normalized)
+        .map_err(|e| Error::Invalid(format!("serializing {REPLICATION_FILE}: {e}")))?;
+    let path = root.join(REPLICATION_FILE);
+    let tmp = path.with_extension("tmp");
+    crate::fsutil::replace_via(&path, &tmp, &bytes)?;
+    Ok(())
 }
 
 /// Atomically write and fsync `<root>/replication.json`.

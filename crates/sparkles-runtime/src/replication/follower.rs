@@ -1099,12 +1099,16 @@ pub async fn reseed_dataset(
 
     // Stop and drain the active follower so it releases `Arc<Dataset>` before swapping.
     stop_follower_and_drain(st, local_ds).await;
-    // Sample the drained handle's final pause/state under `stopped` so concurrent
+    // Sample the drained handle's final pause/state/divergence under `stopped` so concurrent
     // `pause`/`resume` operations have a single linearized order with reseed cutover.
-    let (was_paused, prev_state) = {
+    let (was_paused, prev_state, prev_diverged) = {
         let mut stopped = fh.stopped.lock();
         *stopped = true;
-        (*fh.paused.lock(), fh.state.read().clone())
+        (
+            *fh.paused.lock(),
+            fh.state.read().clone(),
+            fh.diverged_reason(),
+        )
     };
 
     let st_clone = Arc::clone(st);
@@ -1133,10 +1137,13 @@ pub async fn reseed_dataset(
         Ok(ds) => ds,
         Err(e) => {
             // Restore follower so a failed reseed never leaves the replica permanently dead,
-            // installing the intended state and pause flag before spawning its worker. If
-            // `resume` cleared `paused` before drain while the worker left a stale `Paused`
-            // status, normalize the restored state to `CatchingUp` so the resume is preserved.
-            let restored_state = if was_paused {
+            // installing the intended state, sticky divergence, and pause flag before spawning
+            // its worker. If `resume` cleared `paused` before drain while the worker left a
+            // stale `Paused` status, normalize the restored state to `CatchingUp` so the resume
+            // is preserved.
+            let restored_state = if let Some(reason) = prev_diverged {
+                FollowerState::Diverged(reason)
+            } else if was_paused {
                 FollowerState::Paused
             } else if matches!(prev_state, FollowerState::Paused) {
                 FollowerState::CatchingUp
@@ -1278,6 +1285,14 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         if *fh.stopped.lock() {
             return;
         }
+        if let Some(reason) = fh.diverged_reason() {
+            // Stay diverged until operator reseeds or stops the follower, even if paused.
+            if !fh.state.read().is_diverged() {
+                fh.set_state(FollowerState::Diverged(reason));
+            }
+            fh.wake.notified().await;
+            continue;
+        }
         let is_paused = {
             let paused = fh.paused.lock();
             if *paused {
@@ -1357,12 +1372,6 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             sleep_or_wake(&fh.wake, Duration::from_millis(250)).await;
             continue;
         }
-        if fh.state.read().is_diverged() {
-            // Stay diverged until operator reseeds or stops the follower.
-            fh.wake.notified().await;
-            continue;
-        }
-
         let spec = fh.spec.read().clone();
         let client = match build_client(&spec, Some(&st.outbound)) {
             Ok(c) => c,

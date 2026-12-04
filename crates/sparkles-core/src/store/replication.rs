@@ -13,10 +13,10 @@ use crate::history::{ConfigurationBinding, LeaseKind, ReplicaHold};
 use crate::replication::{
     ADOPT_ROLLBACK_ANNOTATIONS_FILE, ADOPT_ROLLBACK_COMMITS_FILE, EnvelopeVariant, FollowerRecord,
     LineageCheck, LineageEntry, PendingBatch, PendingBatchEntry, PendingCommitMeta,
-    PendingGenerationAdoption, PendingLineageAdoption, PendingPromotion, PrimaryRef,
-    REPLICATION_RECORD_FORMAT, ReplicatedCommit, ReplicationEnvelope, ReplicationFile, Role,
-    SEED_DIR_PREFIX, check_lineage, hex_decode_32, hex_encode, read_replication_file,
-    write_replication_file,
+    PendingGenerationAdoption, PendingLineageAdoption, PendingPromotion, PendingSettingsEntry,
+    PrimaryRef, REPLICATION_RECORD_FORMAT, ReplicatedCommit, ReplicationEnvelope, ReplicationFile,
+    Role, SEED_DIR_PREFIX, check_lineage, hex_decode_32, hex_encode, read_replication_file,
+    replace_replication_file, write_replication_file,
 };
 use crate::sparql::cdt;
 use oxrdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term};
@@ -402,6 +402,13 @@ pub(super) fn reconcile_open_replication(
         // Ensure `commits.bin` is durable on disk BEFORE clearing `pending_batch`, even when
         // `Catalog::open` found all records already present in the OS page cache (P1-3).
         catalog.sync_all()?;
+        // Collect all recovered `(stream_pos, record_hash)` entries across both durable data
+        // commits (`entry.seq <= head_seq`) and preceding settings records whose dependent
+        // data commit survived (`required_seq <= head_seq`). Trailing settings updates
+        // (`required_seq == None`) or settings updates ahead of unrecovered data commits are
+        // intentionally omitted so recovery never advances past missing data.
+        let mut recovered_hashes: Vec<(u64, [u8; 32])> =
+            Vec::with_capacity(pb.entries.len() + pb.settings_entries.len());
         for entry in pb.entries {
             if entry.seq > head_seq {
                 continue;
@@ -420,7 +427,17 @@ pub(super) fn reconcile_open_replication(
                     }
                 }
             }
-            rep.note_record_hash(entry.stream_pos, hash);
+            recovered_hashes.push((entry.stream_pos, hash));
+        }
+        for s_entry in pb.settings_entries {
+            if s_entry.required_seq.is_some_and(|req| req <= head_seq) {
+                let hash = hex_decode_32(&s_entry.record_hash)?;
+                recovered_hashes.push((s_entry.stream_pos, hash));
+            }
+        }
+        recovered_hashes.sort_unstable_by_key(|(pos, _)| *pos);
+        for (pos, hash) in recovered_hashes {
+            rep.note_record_hash(pos, hash);
         }
         dirty = true;
     }
@@ -1437,6 +1454,8 @@ impl Store {
 
         let mut prepared: Vec<PreparedCommit> = Vec::with_capacity(envelopes.len());
         let mut settings_updates: Vec<(u64, [u8; 32])> = Vec::new();
+        let mut unattached_settings: Vec<(u64, [u8; 32])> = Vec::new();
+        let mut pending_settings: Vec<PendingSettingsEntry> = Vec::new();
         let mut total_wal_bytes: usize = 0;
 
         for env in envelopes {
@@ -1515,6 +1534,7 @@ impl Store {
                     working_last_hash = Some(env.record_hash);
                     working_hashes.insert(env.stream_pos, hex_encode(&env.record_hash));
                     settings_updates.push((env.stream_pos, env.record_hash));
+                    unattached_settings.push((env.stream_pos, env.record_hash));
                     continue;
                 }
                 EnvelopeVariant::DataCommit(rc) => {
@@ -1738,6 +1758,13 @@ impl Store {
                     working_stream_pos = env.stream_pos;
                     working_last_hash = Some(env.record_hash);
                     working_hashes.insert(env.stream_pos, hex_encode(&env.record_hash));
+                    for (s_pos, s_hash) in unattached_settings.drain(..) {
+                        pending_settings.push(PendingSettingsEntry {
+                            stream_pos: s_pos,
+                            record_hash: hex_encode(&s_hash),
+                            required_seq: Some(commit_info.seq),
+                        });
+                    }
 
                     prepared.push(PreparedCommit {
                         info: commit_info,
@@ -1757,20 +1784,57 @@ impl Store {
         if prepared.is_empty() {
             if !settings_updates.is_empty() {
                 let mut rep = self.replication.lock();
-                for &(pos, hash) in &settings_updates {
-                    rep.file.note_record_hash(pos, hash);
-                }
                 if let Some(root) = &self.root {
-                    write_replication_file(root, &rep.file)?;
-                    sync_dir(root)?;
+                    // Stage candidate replication metadata before persisting so a failure
+                    // prior to atomic rename never advances in-memory cursor/evidence ahead
+                    // of disk, while an ambiguous post-rename sync failure poisons the writer
+                    // until reopen.
+                    let mut candidate = rep.file.clone();
+                    for &(pos, hash) in &settings_updates {
+                        candidate.note_record_hash(pos, hash);
+                    }
+                    #[cfg(any(test, feature = "failpoints"))]
+                    if take_adopt_crash_point("settings-before-rename") {
+                        return Err(Error::Io(std::io::Error::other(
+                            "injected failpoint: settings-before-rename",
+                        )));
+                    }
+                    replace_replication_file(root, &candidate)?;
+                    #[cfg(any(test, feature = "failpoints"))]
+                    if take_adopt_crash_point("settings-after-rename") {
+                        w.poisoned = true;
+                        return Err(Error::Io(std::io::Error::other(
+                            "injected failpoint: settings-after-rename",
+                        )));
+                    }
+                    if let Err(e) = sync_dir(root) {
+                        w.poisoned = true;
+                        return Err(e);
+                    }
+                    rep.file = candidate;
+                } else {
+                    for &(pos, hash) in &settings_updates {
+                        rep.file.note_record_hash(pos, hash);
+                    }
                 }
             }
             return Ok(w.head.seq);
         }
 
+        // Trailing settings updates after the last data commit have no dependent data commit
+        // (`required_seq: None`) and are not recovered until Step 6 finishes durably.
+        for (s_pos, s_hash) in unattached_settings.drain(..) {
+            pending_settings.push(PendingSettingsEntry {
+                stream_pos: s_pos,
+                record_hash: hex_encode(&s_hash),
+                required_seq: None,
+            });
+        }
+
         // Batched crash-safe durability (P1-3):
         // 1) Persist `pending_batch` intent (seq, streamPos, recordHash, annotation,
-        //    commitMeta) in `replication.json` BEFORE mutating annotations or WAL.
+        //    commitMeta, and ordered settings evidence) in `replication.json` BEFORE
+        //    mutating annotations or WAL.
         // 2) Flush & sync delta vocabulary once for the batch.
         // 3) Append batch annotations BEFORE WAL (so `WAL_FLAG_ANNOTATED` records always
         //    have durable annotations; if we crash before WAL fsync, `Annotations::open`
@@ -1800,12 +1864,15 @@ impl Store {
             let batch_end_seq = working_head.seq;
             {
                 let mut rep = self.replication.lock();
-                rep.file.pending_batch = Some(PendingBatch {
+                let mut candidate = rep.file.clone();
+                candidate.pending_batch = Some(PendingBatch {
                     base_seq: batch_base_seq,
                     entries: pending_entries,
+                    settings_entries: pending_settings,
                 });
-                write_replication_file(root, &rep.file)?;
+                write_replication_file(root, &candidate)?;
                 sync_dir(root)?;
+                rep.file = candidate;
             }
             #[cfg(any(test, feature = "failpoints"))]
             run_replication_apply_hook("after-pending-batch", batch_base_seq, batch_end_seq);
@@ -1859,15 +1926,19 @@ impl Store {
             #[cfg(any(test, feature = "failpoints"))]
             run_replication_apply_hook("after-wal-sync", batch_base_seq, batch_end_seq);
 
-            // 5. Record canonical hashes in memory, publish each commit in order, and fsync
-            //    `commits.bin` BEFORE clearing `pending_batch` on disk (P1-4).
+            // 5. Record canonical hashes in memory in stream order, publish each commit in
+            //    order, and fsync `commits.bin` BEFORE clearing `pending_batch` on disk (P1-4).
             {
                 let mut rep = self.replication.lock();
-                for &(pos, hash) in &settings_updates {
-                    rep.file.note_record_hash(pos, hash);
-                }
+                let mut ordered_hashes: Vec<(u64, [u8; 32])> =
+                    Vec::with_capacity(settings_updates.len() + prepared.len());
+                ordered_hashes.extend_from_slice(&settings_updates);
                 for p in &prepared {
-                    rep.file.note_record_hash(p.stream_pos, p.record_hash);
+                    ordered_hashes.push((p.stream_pos, p.record_hash));
+                }
+                ordered_hashes.sort_unstable_by_key(|(pos, _)| *pos);
+                for (pos, hash) in ordered_hashes {
+                    rep.file.note_record_hash(pos, hash);
                 }
             }
             w.head = working_head;
@@ -1914,12 +1985,16 @@ impl Store {
             }
             {
                 let mut rep = self.replication.lock();
-                for &(pos, hash) in &settings_updates {
-                    rep.file.note_record_hash(pos, hash);
-                }
+                let mut ordered_hashes: Vec<(u64, [u8; 32])> =
+                    Vec::with_capacity(settings_updates.len() + prepared.len());
+                ordered_hashes.extend_from_slice(&settings_updates);
                 for p in &prepared {
-                    rep.file.note_record_hash(p.stream_pos, p.record_hash);
+                    ordered_hashes.push((p.stream_pos, p.record_hash));
                     rep.mem_commit_bnodes.insert(p.info.seq, p.next_bnode);
+                }
+                ordered_hashes.sort_unstable_by_key(|(pos, _)| *pos);
+                for (pos, hash) in ordered_hashes {
+                    rep.file.note_record_hash(pos, hash);
                 }
             }
             w.head = working_head;
@@ -2779,13 +2854,27 @@ impl Store {
             rep.history_epoch = rep.history_epoch.wrapping_add(1);
         }
 
-        // 6. All fallible disk writes succeeded; expose new identity, lineage, and Primary role.
+        // 6. All fallible disk writes succeeded; expose new identity, lineage, snapshot
+        //    identity, quota registration, and Primary role.
         self.dataset_id.store(Arc::new(new_id));
         self.lineage.write().push(entry);
-        self.quota.invalidate();
+        self.republish_reidentified_snapshot();
+        self.quota.rekey_store(old_id, new_id);
         *self.role.write() = Role::Primary;
 
         Ok((new_id, entry))
+    }
+
+    /// Republish `self.current` after a dataset UUID transition (`promote` or
+    /// `adopt_lineage`) so `Store::holds_state(&store.snapshot())` and all subsequent
+    /// `SnapshotBuilder::after` commits reflect the new dataset identity.
+    fn republish_reidentified_snapshot(&self) {
+        let mut next_snap = (**self.current.load()).clone();
+        next_snap.dataset_id = self.owner_dataset_id();
+        next_snap.branch_id = self.branch_id();
+        next_snap.origin_branch_id = self.branch_id();
+        next_snap.version = next_snap.version.saturating_add(1);
+        self.current.store(Arc::new(next_snap));
     }
 
     /// Adopt a promoted primary's new dataset identity and lineage when this replica's
@@ -2817,21 +2906,11 @@ impl Store {
         }
 
         let old_id = self.dataset_id();
+        let old_lineage = self.lineage.read().clone();
         let head_seq = w.head.seq;
-        match check_lineage(new_id, new_lineage, old_id, head_seq) {
-            LineageCheck::Current => return Ok(()),
-            LineageCheck::AncestorCovered(_) => {}
-            LineageCheck::AncestorLost(entry) => {
-                return Err(Error::Diverged(format!(
-                    "replica head {head_seq} is past fork commit {} of lineage {old_id}",
-                    entry.end
-                )));
-            }
-            LineageCheck::Mismatch => {
-                return Err(Error::Diverged(format!(
-                    "primary dataset {new_id} does not include replica lineage {old_id}"
-                )));
-            }
+        validate_lineage_adoption(new_id, new_lineage, old_id, &old_lineage, head_seq)?;
+        if new_id == old_id {
+            return Ok(());
         }
 
         if let Some(root) = &self.root {
@@ -2908,11 +2987,12 @@ impl Store {
 
         self.dataset_id.store(Arc::new(new_id));
         *self.lineage.write() = new_lineage.to_vec();
+        self.republish_reidentified_snapshot();
         {
             let mut rep = self.replication.lock();
             rep.history_epoch = rep.history_epoch.wrapping_add(1);
         }
-        self.quota.invalidate();
+        self.quota.rekey_store(old_id, new_id);
         Ok(())
     }
 
@@ -2920,6 +3000,94 @@ impl Store {
     pub fn set_primary_ref(&self, primary: PrimaryRef) -> Result<()> {
         self.set_role_with_transition(Role::Replica { primary }, Some("follow"))
     }
+}
+
+/// Validate a proposed `(new_id, new_lineage)` transition against a replica's current
+/// `(old_id, old_lineage, head_seq)` before persisting or adopting it.
+///
+/// Enforces:
+/// 1. `new_id` does not appear inside `new_lineage`.
+/// 2. All identities in `new_lineage` are unique.
+/// 3. `end` sequences in `new_lineage` are nondecreasing (equal ends are valid for
+///    consecutive promotions at the same head).
+/// 4. Existing `old_lineage` entries are preserved verbatim as a prefix `(id, end)` so
+///    origin-UUID lookup for earlier commits never shifts silently.
+/// 5. When `new_id != old_id`, `new_lineage[old_lineage.len()]` names `old_id` with
+///    `head_seq <= entry.end`.
+fn validate_lineage_adoption(
+    new_id: uuid::Uuid,
+    new_lineage: &[LineageEntry],
+    old_id: uuid::Uuid,
+    old_lineage: &[LineageEntry],
+    head_seq: u64,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut prev_end: Option<u64> = None;
+    for entry in new_lineage {
+        if entry.id == new_id {
+            return Err(Error::Diverged(format!(
+                "lineage for dataset {new_id} contains current dataset id"
+            )));
+        }
+        if !seen.insert(entry.id) {
+            return Err(Error::Diverged(format!(
+                "lineage for dataset {new_id} contains duplicate identity {}",
+                entry.id
+            )));
+        }
+        if let Some(prev) = prev_end
+            && entry.end < prev
+        {
+            return Err(Error::Diverged(format!(
+                "lineage for dataset {new_id} has decreasing end sequence ({} < {prev})",
+                entry.end
+            )));
+        }
+        prev_end = Some(entry.end);
+    }
+
+    if new_id == old_id {
+        let same_prefix = new_lineage.len() == old_lineage.len()
+            && new_lineage
+                .iter()
+                .zip(old_lineage.iter())
+                .all(|(a, b)| a.id == b.id && a.end == b.end);
+        if !same_prefix {
+            return Err(Error::Diverged(format!(
+                "primary dataset {new_id} lineage disagrees with replica lineage for the same id"
+            )));
+        }
+        return Ok(());
+    }
+
+    match check_lineage(new_id, new_lineage, old_id, head_seq) {
+        LineageCheck::Current => return Ok(()),
+        LineageCheck::AncestorCovered(_) => {}
+        LineageCheck::AncestorLost(entry) => {
+            return Err(Error::Diverged(format!(
+                "replica head {head_seq} is past fork commit {} of lineage {old_id}",
+                entry.end
+            )));
+        }
+        LineageCheck::Mismatch => {
+            return Err(Error::Diverged(format!(
+                "primary dataset {new_id} does not include replica lineage {old_id}"
+            )));
+        }
+    }
+
+    if new_lineage.len() <= old_lineage.len()
+        || !old_lineage
+            .iter()
+            .zip(new_lineage.iter())
+            .all(|(old_e, new_e)| old_e.id == new_e.id && old_e.end == new_e.end)
+        || new_lineage[old_lineage.len()].id != old_id
+    {
+        return Err(Error::Diverged(format!(
+            "primary dataset {new_id} lineage does not preserve replica lineage prefix before {old_id}"
+        )));
+    }
+    Ok(())
 }
 
 fn wal_decode_quad(rec: &[u8; WAL_REC]) -> [Id; 4] {
@@ -3574,6 +3742,7 @@ mod tests {
                     .and_then(|a| a.digest.as_ref().map(|d| hex_encode(d))),
                 commit_meta: Some(PendingCommitMeta::from(&p_c1)),
             }],
+            settings_entries: Vec::new(),
         });
         write_replication_file(&r_dir, &rep).unwrap();
         sync_dir(&r_dir).unwrap();

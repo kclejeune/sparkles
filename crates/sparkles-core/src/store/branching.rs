@@ -4622,25 +4622,30 @@ impl Store {
         drop(holds);
         drop(publishing);
         self.failpoint("branch-delete-committed");
-        let already_locked_id = writer.as_ref().map(|_| e.id);
         if retire {
-            // Its store stays for the branches created from it, read-only. Wait for any
-            // concurrent open to install into `set.stores`, then serialize with any
-            // in-flight writer and drain active group commits without holding table,
-            // hold, or publish locks.
-            let retired_store = {
-                let _opening = set.opening.lock();
-                set.stores.lock().get(&e.id).cloned()
-            };
-            if let Some(s) = retired_store {
-                if already_locked_id != Some(e.id) {
+            // Its store stays for the branches created from it, read-only. When `checked`
+            // already locked this branch's writer, finalize directly without acquiring
+            // `set.opening` under `writer` (preserving the `opening -> writer` lock order).
+            // Otherwise release any held writer first, wait for any concurrent open to
+            // install into `set.stores`, then lock the writer and drain active group commits
+            // without holding table, hold, or publish locks.
+            if let Some((s, _)) = &checked {
+                if let Some(w) = writer.as_mut() {
+                    w.tap = None;
+                }
+                let _fence = s.branching.sidecar_fence.write();
+                s.branching.retired.store(true, Ordering::Release);
+                s.branching.protected.store(true, Ordering::Release);
+            } else {
+                drop(writer.take());
+                let retired_store = {
+                    let _opening = set.opening.lock();
+                    set.stores.lock().get(&e.id).cloned()
+                };
+                if let Some(s) = retired_store {
                     let mut w = s.writer.lock();
                     let _ = s.drain_group(&mut w, None);
                     w.tap = None;
-                    let _fence = s.branching.sidecar_fence.write();
-                    s.branching.retired.store(true, Ordering::Release);
-                    s.branching.protected.store(true, Ordering::Release);
-                } else {
                     let _fence = s.branching.sidecar_fence.write();
                     s.branching.retired.store(true, Ordering::Release);
                     s.branching.protected.store(true, Ordering::Release);

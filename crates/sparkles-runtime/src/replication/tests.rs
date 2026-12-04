@@ -9191,3 +9191,110 @@ async fn reseed_cutover_failure_preserves_acknowledged_resume_despite_stale_paus
 
     proxy_jh.abort();
 }
+
+/// Model-check counterexample regression: pausing a diverged follower must preserve the
+/// sticky divergence latch so `resume` still returns 409 and a failed `reseed` restores
+/// both divergence and pause, while a subsequent successful `reseed` clears divergence
+/// and preserves the acknowledged pause.
+#[tokio::test]
+async fn paused_diverged_follower_preserves_sticky_divergence_across_resume_and_failed_reseed() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/div/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // Latch divergence on the follower handle.
+    let fh = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower active");
+    fh.set_state(FollowerState::Diverged("model-check divergence".into()));
+
+    // Pause while diverged: pause intent is recorded, but state stays diverged.
+    let pause_resp = client
+        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), 200);
+    assert!(*fh.paused.lock());
+    assert!(fh.is_diverged());
+
+    // Resume MUST still be refused with 409 Conflict ("diverged")!
+    let resume_resp = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), 409);
+    assert!(fh.is_diverged());
+
+    // Failed reseed while paused+diverged MUST preserve BOTH divergence AND pause.
+    let blocker = replica
+        .st
+        .reserve_restore("ds", "test-sticky-div-reseed-fail")
+        .unwrap();
+    let failed_reseed = client
+        .post(format!("{}/$/replication/ds/reseed", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed_reseed.status(), 500);
+    drop(blocker);
+
+    let after_fail = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower restored after failed reseed");
+    assert!(after_fail.is_diverged());
+    assert!(*after_fail.paused.lock());
+    let resume_after_fail = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_after_fail.status(), 409);
+
+    // Successful reseed clears divergence while preserving the acknowledged pause.
+    let ok_reseed = client
+        .post(format!("{}/$/replication/ds/reseed", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_reseed.status(), 200);
+    let after_ok = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower active after reseed");
+    assert!(!after_ok.is_diverged());
+    assert!(*after_ok.paused.lock());
+    assert_eq!(*after_ok.state.read(), FollowerState::Paused);
+}

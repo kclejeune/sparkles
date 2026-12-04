@@ -541,12 +541,20 @@ impl Coordinator {
         let synced = if injected {
             Err(std::io::Error::from_raw_os_error(5).into())
         } else {
-            store.write_prefix(
-                &batch,
-                &mut self.vocab.lock(),
-                solo_sync,
-                solo_fences.liveness.is_some(),
-            )
+            // Grouped commits do not hold `publish_fence` while queued (which could cycle
+            // through `s.publishing -> CommitGuard::committed -> holds.state`). Acquire the
+            // per-branch publish fence BEFORE `self.vocab` so grouped and solo fences obey
+            // one uniform `publish_fence -> group.vocab` lock order while still linearizing
+            // deletion/retirement atomically with durable WAL/vocab/annotation writes.
+            let group_liveness = if solo_fences.liveness.is_none() {
+                store.lock_branch_publish_fence()
+            } else {
+                Ok(None)
+            };
+            match group_liveness {
+                Ok(_liveness) => store.write_prefix(&batch, &mut self.vocab.lock(), solo_sync),
+                Err(e) => Err(e),
+            }
         };
         if grouped {
             store
@@ -743,19 +751,8 @@ impl Store {
         batch: &[Pending],
         worker: &mut crate::vocab::LazySync,
         mut solo_sync: Option<&mut Option<(SyncPath, Duration)>>,
-        already_fenced: bool,
     ) -> Result<bool> {
         let (first, last) = (&batch[0], batch.last().expect("nonempty sealed prefix"));
-        // Grouped commits do not hold `publish_fence` while queued (which could cycle
-        // through `s.publishing -> CommitGuard::committed -> holds.state`). Acquire the
-        // per-branch publish fence once here around the durable WAL/vocab/annotation
-        // write so deletion/retirement linearizes atomically with durability, while solo
-        // commits already carry their fence in `drive_sealed`.
-        let _liveness = if !already_fenced {
-            self.lock_branch_publish_fence()?
-        } else {
-            None
-        };
         // the annotation records of the prefix's commits, in commit order
         let anns: Vec<&crate::annotations::Queued> =
             batch.iter().filter_map(|p| p.ann.as_ref()).collect();

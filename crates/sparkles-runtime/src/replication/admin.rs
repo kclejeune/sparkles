@@ -327,7 +327,7 @@ pub async fn pause(
             "no active replication follower for /{ds}"
         )));
     };
-    {
+    let state = {
         let stopped = fh.stopped.lock();
         if *stopped {
             return Err(ApiError::not_found(&format!(
@@ -335,14 +335,20 @@ pub async fn pause(
             )));
         }
         *fh.paused.lock() = true;
-        fh.set_state(FollowerState::Paused);
-    }
+        if let Some(reason) = fh.diverged_reason() {
+            fh.set_state(FollowerState::Diverged(reason));
+            "diverged"
+        } else {
+            fh.set_state(FollowerState::Paused);
+            "paused"
+        }
+    };
     fh.wake.notify_one();
     // Wait for any in-flight blocking apply to finish so pause is immediately quiescent.
     let _work = fh.work_lock.lock().await;
     Ok((
         StatusCode::OK,
-        Json(json!({ "dataset": ds, "state": "paused" })),
+        Json(json!({ "dataset": ds, "state": state })),
     )
         .into_response())
 }
@@ -364,7 +370,7 @@ pub async fn resume(
                 "no active replication follower for /{ds}"
             )));
         }
-        if fh.state.read().is_diverged() {
+        if fh.is_diverged() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 json!({
