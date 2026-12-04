@@ -1,9 +1,12 @@
 <script lang="ts">
   import {
-    keptAvailability,
+    keptCapabilitiesOf,
+    keptCoverageSummary,
+    keptSupportsKind,
     readKeptClassification,
     validateKeptSelection,
     type KeptClassification,
+    type KeptEntityKind,
   } from '$lib/classification-read';
   import type { InferredPins } from '$lib/inferred-read';
 
@@ -13,6 +16,7 @@
     imports,
     mode = 'lenient',
     commit,
+    kind,
     pins,
     revision,
   }: {
@@ -21,11 +25,27 @@
     imports: boolean;
     mode?: 'lenient' | 'strict';
     commit: number | null;
+    kind?: KeptEntityKind;
     pins?: InferredPins;
     revision: number;
   } = $props();
   let reply = $state<KeptClassification | null>(null);
   let failed = $state(false);
+
+  const caps = $derived(reply?.status === 'available' ? keptCapabilitiesOf(reply.result) : null);
+  const kindCovered = $derived(
+    reply?.status === 'available' && kind ? keptSupportsKind(reply.result, kind) : false,
+  );
+  const scopeLabels = $derived.by(() => {
+    if (!caps || (!caps.objectProperties && !caps.dataProperties && !caps.namedIndividuals))
+      return [] as string[];
+    const list: string[] = [];
+    if (caps.namedClasses) list.push('Classes');
+    if (caps.objectProperties) list.push('Object properties');
+    if (caps.dataProperties) list.push('Data properties');
+    if (caps.namedIndividuals) list.push('Individuals');
+    return list;
+  });
 
   $effect(() => {
     const view = {
@@ -58,14 +78,50 @@
 </script>
 
 {#if reply}
-  <p class="faint">
-    {reply.status === 'available'
-      ? 'The kept classification covers named classes only.'
-      : keptAvailability(reply)}
-    This view uses a matching fresh RDFS or OWL RL materialization when available.
-  </p>
+  <div class="kept-coverage">
+    <p class="faint">
+      {keptCoverageSummary(reply)}
+      {#if !kindCovered}
+        This view uses a matching fresh RDFS or OWL RL materialization when available.
+      {/if}
+    </p>
+    {#if scopeLabels.length}
+      <div class="coverage-badges" aria-label="Kept classification scopes">
+        {#each scopeLabels as scopeLabel (scopeLabel)}
+          <span class="scope-badge">{scopeLabel}</span>
+        {/each}
+        {#if caps && caps.justifications !== 'unavailable'}
+          <span class="scope-badge">
+            {caps.justifications === 'available' ? 'Justifications' : 'Partial justifications'}
+          </span>
+        {/if}
+      </div>
+    {/if}
+  </div>
 {:else if failed}
   <p class="faint">
     Could not read kept classification availability. Materialized reads use their own source.
   </p>
 {/if}
+
+<style>
+  .kept-coverage {
+    display: grid;
+    gap: 4px;
+  }
+  .kept-coverage p {
+    margin: 0;
+  }
+  .coverage-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .scope-badge {
+    font-size: var(--fs-xs, 0.72rem);
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--surface-2, var(--hover));
+    color: var(--text-2);
+  }
+</style>

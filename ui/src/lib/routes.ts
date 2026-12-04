@@ -77,6 +77,8 @@ export const routes = {
   /** The Workbench's Thesaurus editor. */
   thesaurus: (ds: string, params: Params = {}) => workbenchPath(base, 'thesaurus', ds, params),
   shapes: (ds: string, params: Params = {}) => workbenchPath(base, 'shapes', ds, params),
+  changeRequests: (ds: string, params: Params = {}) =>
+    `${base}/workbench/change-requests${q({ ds, ...params })}`,
   workbench: (editor: Editor, ds: string, params: Params = {}) =>
     workbenchPath(base, editor, ds, params),
 };

@@ -4,6 +4,7 @@
   // state, and for the open one its history, approvals and the actions the caller's roles
   // allow. The server decides every action; a refusal shows as a toast.
   import { page } from '$app/state';
+  import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
   import { fmtRelative } from '$lib/format';
   import {
@@ -16,18 +17,24 @@
     type StateFilter,
   } from '$lib/change-requests';
   import { ChangeRequestsPageState } from '$lib/change-requests-page.svelte';
+  import ChangeRequestDiff from '$components/ChangeRequestDiff.svelte';
 
   const ds = $derived(page.url.searchParams.get('ds'));
   const me = $derived(identityOf(auth.who ?? null));
+  const prefixes = $derived(ds ? app.prefixes(ds) : {});
 
   const ctrl = new ChangeRequestsPageState();
   let filter = $state<StateFilter>('open');
 
   const can = $derived(ctrl.open ? actions(ctrl.open, me) : null);
   const editable = $derived(ctrl.editable);
+  const openVocabulary = $derived(
+    ctrl.open ? (ctrl.vocabularies.find((v) => v.id === ctrl.open?.vocabulary) ?? null) : null,
+  );
 
   $effect(() => {
     void ctrl.setContext(ds, filter);
+    if (ds) void app.loadPrefixes(ds);
   });
 
   function onSubmit(e: SubmitEvent) {
@@ -156,6 +163,7 @@
         {#if ctrl.open.sourceGone}<p class="error">The source branch no longer exists.</p>{/if}
         {#if ctrl.open.merging}<p class="muted">A merge of this request is running.</p>{/if}
         {#if ctrl.open.description}<p class="description">{ctrl.open.description}</p>{/if}
+        <ChangeRequestDiff {ds} request={ctrl.open} vocabulary={openVocabulary} {prefixes} />
         <ol class="events" aria-label="History">
           {#each ctrl.open.events ?? [] as e, i (i)}
             <li>

@@ -9,6 +9,7 @@
   import { branchParam, MAIN, onBranch } from '$lib/branches';
   import { fmtCount, fmtInt } from '$lib/format';
   import { EditSession, startSessionBranch } from '$lib/edit-session.svelte';
+  import { useCommands, usePageSearch } from '$lib/launcher.svelte';
   import { type Op, type Selection } from '$lib/ontology';
   import { displayTerm, iri, WELL_KNOWN } from '$lib/rdf';
   import { routes } from '$lib/routes';
@@ -63,6 +64,8 @@
   let selectedRow = $state<string | null>(null);
   let open = $state(new Set<string>());
   let filter = $state('');
+  let filterInput: HTMLInputElement | undefined = $state();
+  let shapeTreeRef: ReturnType<typeof OntoTree> | undefined = $state();
   let graphInput = $state('');
   let pending = $state(new Set<string>());
   let resetForm = $state(0);
@@ -451,6 +454,98 @@
     );
   }
 
+  usePageSearch(() => {
+    if (!filterInput) return false;
+    filterInput.focus();
+    filterInput.select();
+  });
+
+  function onFilterKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && filter) {
+      e.preventDefault();
+      filter = '';
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      shapeTreeRef?.focus();
+    }
+  }
+
+  useCommands(() => [
+    {
+      id: 'shapes.new.node',
+      label: 'New node shape…',
+      icon: 'plus',
+      keywords: ['shacl', 'create', 'node shape'],
+      active: () => !!source && !readonly && !loading,
+      run: () => newShape('node'),
+    },
+    {
+      id: 'shapes.new.property',
+      label: 'New property shape…',
+      icon: 'plus',
+      keywords: ['shacl', 'create', 'property shape'],
+      active: () => !!source && !readonly && !loading,
+      run: () => newShape('property', subject),
+    },
+    {
+      id: 'shapes.undoDraft',
+      label: 'Undo shape draft',
+      icon: 'stepBack',
+      keywords: ['undo', 'draft', 'shacl'],
+      active: () => !!source && !readonly && pending.size === 0 && source.draft.cursor > 0,
+      run: () => localUndo(),
+    },
+    {
+      id: 'shapes.redoDraft',
+      label: 'Redo shape draft',
+      icon: 'stepForward',
+      keywords: ['redo', 'draft', 'shacl'],
+      active: () =>
+        !!source &&
+        !readonly &&
+        pending.size === 0 &&
+        source.draft.cursor < source.draft.states.length - 1,
+      run: () => localUndo(true),
+    },
+    {
+      id: 'shapes.preview',
+      label: 'Preview shape commit',
+      icon: 'check',
+      keywords: ['commit', 'save', 'preview', 'shacl'],
+      active: () => !!source && canSubmit && source.draft.dirty && blockingProblems.length === 0,
+      run: preview,
+    },
+    {
+      id: 'shapes.turtle',
+      label: textOpen ? 'Hide Turtle source' : 'View Turtle source',
+      icon: 'code',
+      keywords: ['turtle', 'ttl', 'source', 'shacl'],
+      active: () => !!source,
+      run: () => {
+        textOpen = !textOpen;
+      },
+    },
+    {
+      id: 'shapes.validate',
+      label: 'Validate sample nodes',
+      icon: 'check',
+      keywords: ['validate', 'sample', 'shacl'],
+      active: () =>
+        !!source && ready && pending.size === 0 && (sampleMode !== 'nodes' || !!samples.trim()),
+      run: () => {
+        validationTick++;
+      },
+    },
+    {
+      id: 'shapes.ontology',
+      label: 'Open Ontology editor',
+      icon: 'tree',
+      keywords: ['ontology', 'workbench', 'classes'],
+      active: () => !!name,
+      run: () => void goto(routes.ontology(name, { branch })),
+    },
+  ]);
+
   let samples = $state('');
   let sampleMode = $state('nodes');
   let dataGraph = $state('default');
@@ -662,11 +757,15 @@
           <div class="panel-head"><h2>Shapes <span class="faint">{shapes.length}</span></h2></div>
           <input
             class="input filter"
+            type="search"
             aria-label="Filter shapes"
             placeholder="Filter shapes"
+            bind:this={filterInput}
             bind:value={filter}
+            onkeydown={onFilterKeyDown}
           />
           {#if shapes.length}<OntoTree
+              bind:this={shapeTreeRef}
               {roots}
               {children}
               name={nameOf}

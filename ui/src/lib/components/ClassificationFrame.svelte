@@ -3,6 +3,7 @@
   import { ClassificationFrame } from '$lib/classification-frame.svelte';
   import {
     CLASSIFICATION_DISPLAY_CAP,
+    justificationAvailabilityText,
     keptAvailability,
     type ClassificationName,
     type ClassificationFramePart as ClassificationPart,
@@ -14,6 +15,8 @@
   import { consistencyInfo, OWL_THING, type AxiomItem, type ClassifyOptions } from '$lib/ontology';
   import { ClassifyOptionsState } from '$lib/explicit-classification.svelte';
   import type { InferredPins } from '$lib/inferred-read';
+  import type { PrefixMap } from '$lib/rdf';
+  import JustificationPanel from './JustificationPanel.svelte';
   import MaterializedFrame from './MaterializedFrame.svelte';
 
   let {
@@ -24,6 +27,7 @@
     iri,
     commit,
     items,
+    prefixes = {},
     onopen,
     href,
     pins,
@@ -36,6 +40,7 @@
     iri: string;
     commit: number | null;
     items: AxiomItem[];
+    prefixes?: PrefixMap;
     onopen?: (iri: string) => void;
     href?: (iri: string) => string | null;
     pins?: InferredPins;
@@ -46,6 +51,7 @@
     (result) => pins?.acceptClassification(result.resultId) ?? true,
   );
   let materialized = $state(false);
+  let explainUnsat = $state(false);
   const opts = new ClassifyOptionsState(
     untrack(() => target),
     untrack(() => graph),
@@ -76,6 +82,7 @@
             languages: [...iriForm.languages],
           };
     materialized = false;
+    explainUnsat = false;
     untrack(() => void model.reset(view));
   });
   $effect(() => () => model.drop());
@@ -205,6 +212,7 @@
         {iri}
         {commit}
         {items}
+        {prefixes}
         {pins}
         {onopen}
         {href}
@@ -252,9 +260,33 @@
         The ontology is inconsistent. Normal superclass and equivalence clauses are not displayed.
       </p>
     {:else}
-      {#if model.reply?.entity?.unsatisfiable}<p class="note error">
-          This class is unsatisfiable.
-        </p>{/if}
+      {#if model.reply?.entity?.unsatisfiable}
+        <div class="unsat-row">
+          <p class="note error">This class is unsatisfiable.</p>
+          <button
+            type="button"
+            class="btn sm ghost"
+            aria-expanded={explainUnsat}
+            onclick={() => (explainUnsat = !explainUnsat)}
+            >{explainUnsat ? 'Hide justification' : 'Explain unsatisfiability'}</button
+          >
+        </div>
+        {#if explainUnsat}
+          <div
+            class="unsat-justification"
+            role="region"
+            aria-label="Unsatisfiability justification"
+          >
+            <JustificationPanel
+              ds={target}
+              classIri={iri}
+              commit={result.classifiedCommit}
+              {prefixes}
+              {onopen}
+            />
+          </div>
+        {/if}
+      {/if}
       {#if outcome.consistency === 'unknown'}<p class="note warn" role="status">
           {outcome.partial
             ? 'Consistency is unknown because the classification stopped before deciding it.'
@@ -288,7 +320,8 @@
                       title={row.iri}
                       onclick={() => onopen?.(row.iri)}>{display(row)}</button
                     >{:else}<span title={row.iri}>{display(row)}</span>{/if}
-                  <span class="badge">Inferred</span>
+                  <span class="badge inferred">Inferred</span>
+                  {#if row.asserted}<span class="badge asserted">Asserted</span>{/if}
                   {#if (row.equivalenceCount ?? 0) > 1}<span class="note"
                       >parent group of {row.equivalenceCount} equivalent classes</span
                     >{/if}
@@ -379,8 +412,9 @@
     <details>
       <summary>Classification source and coverage</summary>
       <p class="note">
-        Direct named-class parents, equivalences and unsatisfiability only. Classification
-        justifications are unavailable.
+        Direct named-class parents, equivalences and unsatisfiability only. {justificationAvailabilityText(
+          result.justifications,
+        )}
       </p>
       <dl class="source">
         <dt>Input fingerprint</dt>
@@ -543,9 +577,38 @@
     box-shadow: var(--focus);
   }
   .badge {
+    display: inline-block;
     color: var(--text-2);
     font-size: 0.7rem;
+    font-weight: 500;
+    padding: 0 6px;
+    border-radius: 999px;
     margin-left: 0.4rem;
+    vertical-align: middle;
+  }
+  .badge.inferred {
+    color: var(--spark-ink, var(--text-2));
+    background: var(--spark-soft, var(--hover));
+  }
+  .badge.asserted {
+    color: var(--text-2);
+    border: 1px solid var(--border);
+    background: transparent;
+  }
+  .unsat-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0.35rem 0;
+  }
+  .unsat-row > p {
+    margin: 0;
+  }
+  .unsat-justification {
+    margin: 0.4rem 0 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm, 6px);
   }
   .source {
     display: grid;

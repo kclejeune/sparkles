@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { InferredTree, type InferredKind } from '$lib/inferred-tree.svelte';
+  import { justificationAvailabilityText } from '$lib/classification-read';
   import type { InferredPins } from '$lib/inferred-read';
   import { isGroup, groupIri } from '$lib/individual-tree.svelte';
   import { iriForm } from '$lib/iri-form.svelte';
@@ -143,6 +144,7 @@
         {graph}
         {imports}
         {commit}
+        {kind}
         {pins}
         revision={revision + refresh}
       />
@@ -198,7 +200,12 @@
         <summary>Classification source</summary>
         <p class="mono small">{model.reply.result.resultId}</p>
       </details>
-      <p class="faint">Equivalent names share one group. Explanations are unavailable.</p>
+      <p class="faint">
+        Equivalent names share one group. {model.reply.result.justifications &&
+        model.reply.result.justifications !== 'unavailable'
+          ? justificationAvailabilityText(model.reply.result.justifications)
+          : 'Explanations are unavailable.'}
+      </p>
     {:else if model.source}
       <MaterializationNotice source={model.source} />
       <p class="faint">

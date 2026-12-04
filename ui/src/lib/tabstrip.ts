@@ -35,6 +35,24 @@ function attach(el: HTMLElement, resize: ResizeObserver, sel: MutationObserver) 
   edges(el);
 }
 
+/** WAI-ARIA horizontal tablist keyboard navigation: Left/Right wrap, Home/End jump. */
+export function tabListKeyMove(count: number, current: number, key: string): number | null {
+  if (count <= 0) return null;
+  const idx = Math.min(Math.max(current, 0), count - 1);
+  switch (key) {
+    case 'ArrowRight':
+      return (idx + 1) % count;
+    case 'ArrowLeft':
+      return (idx - 1 + count) % count;
+    case 'Home':
+      return 0;
+    case 'End':
+      return count - 1;
+    default:
+      return null;
+  }
+}
+
 /** Watch `root` for tab strips; returns the function that stops. */
 export function watchTabStrips(root: HTMLElement = document.body): () => void {
   const resize = new ResizeObserver((es) => {
