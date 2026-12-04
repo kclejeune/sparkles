@@ -2542,11 +2542,15 @@ fn create_retains_exclusive_writer_against_competing_open() {
 fn abandoned_partial_init_recovers_on_retry_while_preserving_sentinels_and_live_locks() {
     let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
 
-    // 1. Simulated abrupt exit leaving only init-owned files and an unlocked `.entity.init.lock`
+    // 1. Simulated abrupt exit leaving only init-owned files and a nonempty unlocked `.entity.init.lock`
     let abandoned = TempDir::new("abandoned-init");
     std::fs::write(abandoned.path().join("meta.json"), b"{}").unwrap();
     std::fs::write(abandoned.path().join(".entity.meta.staged"), b"partial").unwrap();
-    std::fs::write(abandoned.path().join(".entity.init.lock"), b"").unwrap();
+    std::fs::write(
+        abandoned.path().join(".entity.init.lock"),
+        b"abandoned-nonce:1",
+    )
+    .unwrap();
 
     assert!(EntityIndex::open(abandoned.path()).is_err());
     {
@@ -2572,7 +2576,11 @@ fn abandoned_partial_init_recovers_on_retry_while_preserving_sentinels_and_live_
     let with_sentinel = TempDir::new("abandoned-with-sentinel");
     std::fs::write(with_sentinel.path().join("meta.json"), b"{}").unwrap();
     std::fs::write(with_sentinel.path().join(".entity.meta.staged"), b"partial").unwrap();
-    std::fs::write(with_sentinel.path().join(".entity.init.lock"), b"").unwrap();
+    std::fs::write(
+        with_sentinel.path().join(".entity.init.lock"),
+        b"abandoned-nonce:2",
+    )
+    .unwrap();
     std::fs::write(with_sentinel.path().join("sentinel.txt"), b"keep me").unwrap();
 
     assert!(
@@ -2588,13 +2596,19 @@ fn abandoned_partial_init_recovers_on_retry_while_preserving_sentinels_and_live_
     let live_locked = TempDir::new("live-init-lock");
     std::fs::write(live_locked.path().join("meta.json"), b"{}").unwrap();
     std::fs::write(live_locked.path().join(".entity.meta.staged"), b"in-flight").unwrap();
-    let lock_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(live_locked.path().join(".entity.init.lock"))
-        .unwrap();
+    let mut lock_file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0);
+        }
+        opts.open(live_locked.path().join(".entity.init.lock"))
+            .unwrap()
+    };
     lock_file.try_lock().unwrap();
+    std::io::Write::write_all(&mut lock_file, b"live-nonce:3").unwrap();
 
     assert!(EntityIndex::create_with_budget(live_locked.path(), cfg, test_budget()).is_err());
     assert!(live_locked.path().join("meta.json").exists());

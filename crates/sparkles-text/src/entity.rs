@@ -1524,9 +1524,10 @@ mod index_impl {
     #[cfg(windows)]
     fn same_lock_file(locked: &std::fs::File, lock_path: &Path) -> Result<bool> {
         use std::os::windows::fs::MetadataExt;
-        // On Windows `recover_abandoned_init` opens `lock_path` with `share_mode(0)`,
-        // preventing any other handle from unlinking or replacing `lock_path` while
-        // `locked` is open; compare handle and path metadata without reading locked bytes.
+        // On Windows `recover_abandoned_init` opens `lock_path` with `FILE_SHARE_DELETE`
+        // only (no read/write sharing), so no concurrent creator or recoverer can open
+        // `lock_path` while `locked` is held; compare handle and path metadata without
+        // reading locked bytes through a second handle.
         let fd_meta = locked.metadata()?;
         let path_meta = match std::fs::symlink_metadata(lock_path) {
             Ok(m) => m,
@@ -1540,6 +1541,9 @@ mod index_impl {
 
     #[cfg(not(any(unix, windows)))]
     fn same_lock_file(locked: &std::fs::File, lock_path: &Path) -> Result<bool> {
+        // Fallback for non-Unix, non-Windows targets without `(dev, ino)` or Windows
+        // sharing-mode primitives: verify path presence and length via metadata only so
+        // locked bytes are never read through a second handle.
         let fd_meta = locked.metadata()?;
         let path_meta = match std::fs::symlink_metadata(lock_path) {
             Ok(m) => m,
@@ -1585,13 +1589,15 @@ mod index_impl {
         #[cfg(windows)]
         let lock_file = {
             use std::os::windows::fs::OpenOptionsExt;
-            // Disallow read/write/delete sharing so a live creator rejects this open with
-            // ERROR_SHARING_VIOLATION and nobody can unlink or replace `lock_path` while
-            // recovery holds the handle.
+            const FILE_SHARE_DELETE: u32 = 0x4;
+            // Open with `FILE_SHARE_DELETE` only (no read/write sharing): any live creator
+            // (which holds `share_mode(0)`) or competing recoverer rejects this open with
+            // ERROR_SHARING_VIOLATION, while `remove_file(&lock_path)` below can mark this
+            // exact open file object delete-on-close BEFORE `lock_file` is dropped.
             match OpenOptions::new()
                 .read(true)
                 .write(true)
-                .share_mode(0)
+                .share_mode(FILE_SHARE_DELETE)
                 .open(&lock_path)
             {
                 Ok(f) => f,
@@ -1637,16 +1643,11 @@ mod index_impl {
                 let _ = std::fs::remove_file(dir.join(name));
             }
         }
-        #[cfg(windows)]
-        {
-            drop(lock_file);
-            let _ = std::fs::remove_file(&lock_path);
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = std::fs::remove_file(&lock_path);
-            drop(lock_file);
-        }
+        // Unlink `lock_path` while still holding the exclusive handle so on both Unix and
+        // Windows (`FILE_SHARE_DELETE`) deletion targets this exact file object and can
+        // never delete a replacement created after release.
+        let _ = std::fs::remove_file(&lock_path);
+        drop(lock_file);
         Ok(true)
     }
 
@@ -1780,15 +1781,17 @@ mod index_impl {
         dir: PathBuf,
         remove_dir_on_rollback: bool,
         files: Vec<PathBuf>,
+        init_lock_file: Option<std::fs::File>,
         active: bool,
     }
 
     impl PublishedRollbackGuard {
-        fn new(dir: PathBuf, remove_dir_on_rollback: bool) -> Self {
+        fn new(dir: PathBuf, remove_dir_on_rollback: bool, init_lock_file: std::fs::File) -> Self {
             Self {
                 dir,
                 remove_dir_on_rollback,
                 files: Vec::new(),
+                init_lock_file: Some(init_lock_file),
                 active: false,
             }
         }
@@ -1811,8 +1814,24 @@ mod index_impl {
             self.files.push(path);
         }
 
-        fn disarm(&mut self) {
+        /// Disarms rollback after `entity.meta` has been published, then removes
+        /// `.entity.init.lock` and releases the init lock handle.
+        fn finish_and_remove_lock(mut self) {
             self.active = false;
+            let lock_path = self.dir.join(INIT_LOCK_FILE_NAME);
+            #[cfg(windows)]
+            {
+                // On Windows the live creator opened `.entity.init.lock` with
+                // `share_mode(0)`; close our handle before unlinking it (at this point
+                // `entity.meta` is already published so recovery will never touch it).
+                drop(self.init_lock_file.take());
+                let _ = std::fs::remove_file(&lock_path);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::fs::remove_file(&lock_path);
+                drop(self.init_lock_file.take());
+            }
         }
     }
 
@@ -1821,8 +1840,28 @@ mod index_impl {
             if !self.active {
                 return;
             }
+            let lock_path = self.dir.join(INIT_LOCK_FILE_NAME);
             for path in self.files.iter().rev() {
-                let _ = std::fs::remove_file(path);
+                if path != &lock_path {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            let remove_lock = self.files.iter().any(|p| p == &lock_path);
+            #[cfg(windows)]
+            {
+                drop(self.init_lock_file.take());
+                if remove_lock {
+                    // Any replacement live creator opens its lock with `share_mode(0)`,
+                    // so `remove_file` here cannot mark a live replacement for deletion.
+                    let _ = std::fs::remove_file(&lock_path);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if remove_lock {
+                    let _ = std::fs::remove_file(&lock_path);
+                }
+                drop(self.init_lock_file.take());
             }
             if self.remove_dir_on_rollback {
                 let _ = std::fs::remove_dir(&self.dir);
@@ -2239,12 +2278,15 @@ mod index_impl {
 
         /// Creates a new persistent multi-field entity index at `dir` (format version 3).
         ///
-        /// Initializes inside an isolated sibling staging directory and atomically publishes
-        /// it into `dir` (which must not exist or must be empty) via directory rename, or
-        /// via no-clobber hard links when `dir` resolves to the current working directory so
-        /// the working directory inode is preserved. Never deletes unrelated entries inside
-        /// `dir`. An abrupt exit between publication and the final `entity.meta` rename may
-        /// leave init-owned files including `.entity.init.lock`, which a subsequent `create`
+        /// Stages the initial Tantivy metadata and `.entity.meta.staged` inside an isolated
+        /// sibling directory, then moves them into `dir` (which must not exist or must be
+        /// empty): ordinary targets use an atomic directory rename, while a `dir` resolving
+        /// to the current working directory hard-links the staged files one by one so the
+        /// working directory inode is preserved. After opening the published index and
+        /// acquiring exclusive writer ownership, the final `entity.meta` rename makes the
+        /// index visible to Sparkles readers. Never deletes unrelated entries inside `dir`.
+        /// An abrupt exit between publication and that final `entity.meta` rename may leave
+        /// init-owned files including `.entity.init.lock`, which a subsequent `create`
         /// safely recovers once the OS releases the lock.
         pub fn create(dir: impl AsRef<Path>, config: EntityConfig) -> Result<Self> {
             Self::create_with_budget(dir, config, EntityMemoryBudget::default())
@@ -2283,6 +2325,19 @@ mod index_impl {
             //   - if a process crashes (SIGKILL) in the post-publish window, the OS releases
             //     the lock so the next `create()` can safely recover and retry.
             let mut stage = StageDirGuard::create_sibling(&resolved_dir)?;
+            #[cfg(windows)]
+            let mut init_lock_file = {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Disallow read/write/delete sharing so no stale retry can open or mark
+                // a live creator's `.entity.init.lock` for deletion.
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(0)
+                    .open(stage.path().join(INIT_LOCK_FILE_NAME))?
+            };
+            #[cfg(not(windows))]
             let mut init_lock_file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -2312,13 +2367,13 @@ mod index_impl {
                 write_staged_meta(stage.path(), ENTITY_FORMAT_VERSION, &config, &dictionaries)?;
             }
 
-            // Declared AFTER `init_lock_file` and BEFORE `index`/`writer`/`reader` so on
-            // any post-publish error the Tantivy handles drop first, rollback unlinks only
-            // our init-owned files while `.entity.init.lock` is still held, and the OS lock
-            // drops last.
+            // Declared BEFORE `index`/`writer`/`reader` and owning `init_lock_file` so on
+            // any post-publish error the Tantivy handles drop first, rollback unlinks our
+            // init-owned files safely, and the OS lock releases cleanly.
             let mut rollback = PublishedRollbackGuard::new(
                 resolved_dir.clone(),
                 !is_cwd && !target.existed_as_empty_dir,
+                init_lock_file,
             );
 
             if is_cwd {
@@ -2413,9 +2468,7 @@ mod index_impl {
                 resolved_dir.join(STAGED_META_FILE_NAME),
                 resolved_dir.join(META_FILE_NAME),
             )?;
-            let _ = std::fs::remove_file(resolved_dir.join(INIT_LOCK_FILE_NAME));
-            rollback.disarm();
-            drop(init_lock_file);
+            rollback.finish_and_remove_lock();
 
             Ok(Self {
                 dir: Some(resolved_dir),
@@ -4155,10 +4208,10 @@ mod tests {
         assert!(status.success(), "cwd retry child failed with {status}");
     }
 
-    /// R5 P2: If retry A opens an abandoned `.entity.init.lock` and pauses while retry B
-    /// recovers the directory and holds a replacement lock inode, retry A must detect the
-    /// lock-identity mismatch after `try_lock()` and abort without deleting B's live files.
-    #[cfg(feature = "text")]
+    /// R5 P2 (Unix): If retry A opens an abandoned `.entity.init.lock` and pauses while
+    /// retry B unlinks and replaces it with a new lock inode, retry A must detect the
+    /// `(dev, ino)` mismatch after `try_lock()` and abort without deleting B's live files.
+    #[cfg(all(feature = "text", unix))]
     #[test]
     fn recovery_aborts_when_lock_inode_is_replaced_by_another_creator() {
         use std::io::Write;
@@ -4238,5 +4291,81 @@ mod tests {
 
         drop(lock_b);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R7 P2/P3 (Windows): Verifies recovery of a nonempty abandoned `.entity.init.lock`,
+    /// exclusion against a live `share_mode(0)` creator lock, and protection of a live
+    /// `share_mode(0)` replacement marker against stale deletion attempts.
+    #[cfg(all(feature = "text", windows))]
+    #[test]
+    fn windows_recovery_handles_nonempty_marker_live_lock_and_replacement() {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let pid = std::process::id();
+        let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
+        let budget = EntityMemoryBudget {
+            writer_heap_bytes: MIN_WRITER_HEAP_BYTES,
+            ..EntityMemoryBudget::default()
+        };
+
+        // 1. Nonempty abandoned marker is cleanly recovered (unlinked before handle close)
+        let abandoned = std::env::temp_dir().join(format!("sparkles-text-win-abandoned-{pid}"));
+        let _ = std::fs::remove_dir_all(&abandoned);
+        std::fs::create_dir_all(&abandoned).unwrap();
+        std::fs::write(abandoned.join("meta.json"), b"abandoned-meta").unwrap();
+        std::fs::write(abandoned.join(".entity.meta.staged"), b"abandoned-staged").unwrap();
+        std::fs::write(abandoned.join(".entity.init.lock"), b"abandoned-nonce-123").unwrap();
+        {
+            let mut idx = EntityIndex::create_with_budget(&abandoned, cfg.clone(), budget).unwrap();
+            idx.upsert_entity(
+                EntityDocument::new(EntityId::new("ex:win")).with_field("title", "recovered"),
+            )
+            .unwrap();
+            idx.commit().unwrap();
+        }
+        assert_eq!(
+            EntityIndex::open_read_only(&abandoned)
+                .unwrap()
+                .num_entities()
+                .unwrap(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&abandoned);
+
+        // 2. Live `share_mode(0)` creator marker blocks concurrent recovery AND cannot be
+        //    marked for deletion by a stale `remove_file` call.
+        let live = std::env::temp_dir().join(format!("sparkles-text-win-live-{pid}"));
+        let _ = std::fs::remove_dir_all(&live);
+        std::fs::create_dir_all(&live).unwrap();
+        let lock_path = live.join(".entity.init.lock");
+        let mut live_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&lock_path)
+            .unwrap();
+        live_lock.try_lock().unwrap();
+        live_lock.write_all(b"live-b-nonce-456").unwrap();
+        std::fs::write(live.join("meta.json"), b"live-b-meta").unwrap();
+        std::fs::write(live.join(".entity.meta.staged"), b"live-b-staged").unwrap();
+
+        assert!(EntityIndex::create_with_budget(&live, cfg, budget).is_err());
+        assert!(
+            std::fs::remove_file(&lock_path).is_err(),
+            "stale remove_file must not mark a live share_mode(0) lock for deletion"
+        );
+        assert_eq!(
+            std::fs::read(live.join("meta.json")).unwrap(),
+            b"live-b-meta"
+        );
+        assert_eq!(
+            std::fs::read(live.join(".entity.meta.staged")).unwrap(),
+            b"live-b-staged"
+        );
+        drop(live_lock);
+        assert!(lock_path.exists());
+        let _ = std::fs::remove_dir_all(&live);
     }
 }
