@@ -272,6 +272,19 @@ pub trait ReasoningProvider: Send + Sync {
             .rewrite(query, bound, req)?
             .map(GuardedRewritten::unguarded))
     }
+    /// Like [`rewrite_guarded`](Self::rewrite_guarded), also supplying the query's
+    /// registered extension registry so rewriters keep registered property function IRIs
+    /// as constant predicates rather than hiding them behind `VALUES`-bound variables.
+    fn rewrite_guarded_with_extensions(
+        &self,
+        query: &spargebra::Query,
+        bound: &[(String, Term)],
+        req: &SessionRequest,
+        extensions: Option<&super::extensions::ExtensionRegistry>,
+    ) -> Result<Option<GuardedRewritten>> {
+        let _ = extensions;
+        self.rewrite_guarded(query, bound, req)
+    }
 }
 
 /// The derivations of one query.
@@ -838,7 +851,7 @@ pub(crate) fn rewrite(
         .iter()
         .map(|(name, t)| (name.trim_start_matches(['?', '$']).to_string(), t.clone()))
         .collect();
-    provider.rewrite_guarded(query, &bound, &req)
+    provider.rewrite_guarded_with_extensions(query, &bound, &req, ctx.extensions.as_deref())
 }
 
 #[allow(clippy::too_many_arguments)]
