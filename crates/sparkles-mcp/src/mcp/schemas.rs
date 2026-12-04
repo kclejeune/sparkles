@@ -52,6 +52,7 @@ pub(super) trait SchemaExt: Sized {
     fn items_len(self, lo: u64, hi: u64) -> Self {
         self.min_items(lo).max_items(hi)
     }
+    #[cfg(feature = "ontology")]
     fn items(self, v: impl Into<Value>) -> Self {
         self.set("items", v)
     }
@@ -137,14 +138,14 @@ impl From<Obj> for Value {
     fn from(o: Obj) -> Value {
         let mut m = Map::new();
         m.insert("type".into(), o.ty);
-        if let Some(d) = o.description {
-            m.insert("description".into(), d.into());
-        }
         if let Some(a) = o.additional {
             m.insert("additionalProperties".into(), a);
         }
         if !o.required.is_empty() || o.emit_empty_required {
             m.insert("required".into(), json!(o.required));
+        }
+        if let Some(d) = o.description {
+            m.insert("description".into(), d.into());
         }
         m.insert("properties".into(), Value::Object(o.props));
         Value::Object(m)

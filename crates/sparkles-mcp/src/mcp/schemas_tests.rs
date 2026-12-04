@@ -1,7 +1,9 @@
 use super::McpConfig;
+use super::branches::WRITE_TOOLS;
 use super::schemas::{self, ToolDef};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 fn canonical_tool_json(def: &ToolDef) -> Value {
     json!({
@@ -289,24 +291,73 @@ const READ_ONLY_OVERRIDES: &[(&str, &str)] = &[
     ),
 ];
 
-fn expected_digest(name: &str, read_only_cfg: bool) -> &'static str {
-    if read_only_cfg && let Some((_, d)) = READ_ONLY_OVERRIDES.iter().find(|(n, _)| *n == name) {
-        return d;
-    }
-    READ_WRITE_TOOL_DIGESTS
+fn feature_enabled(name: &str) -> bool {
+    const GATED: &[(&str, bool)] = &[
+        ("search_text", cfg!(feature = "text")),
+        ("explain_inference", cfg!(feature = "reasoning")),
+        ("entailment_diff", cfg!(feature = "reasoning")),
+        ("validate_shacl", cfg!(feature = "shacl")),
+        ("validate_shex", cfg!(feature = "shex")),
+        ("format", cfg!(feature = "fmt")),
+        ("lint", cfg!(feature = "fmt")),
+        ("graphql_query", cfg!(feature = "graphql")),
+        ("ontology_axioms", cfg!(feature = "ontology")),
+        ("ontology_entities", cfg!(feature = "ontology")),
+        ("ontology_entity", cfg!(feature = "ontology")),
+        ("ontology_classify", cfg!(feature = "ontology")),
+        ("ontology_dl_query", cfg!(feature = "ontology")),
+        ("ontology_parse", cfg!(feature = "ontology")),
+    ];
+    GATED
         .iter()
         .find(|(n, _)| *n == name)
-        .unwrap_or_else(|| panic!("unexpected tool {name}"))
-        .1
+        .is_none_or(|(_, on)| *on)
+}
+
+fn expected_tools(read_only_cfg: bool) -> Vec<(&'static str, &'static str)> {
+    READ_WRITE_TOOL_DIGESTS
+        .iter()
+        .copied()
+        .filter(|(name, _)| feature_enabled(name))
+        .filter(|(name, _)| !read_only_cfg || !WRITE_TOOLS.contains(name))
+        .map(|(name, digest)| {
+            let digest = if read_only_cfg
+                && let Some((_, d)) = READ_ONLY_OVERRIDES.iter().find(|(n, _)| *n == name)
+            {
+                *d
+            } else {
+                digest
+            };
+            (name, digest)
+        })
+        .collect()
 }
 
 #[test]
 fn all_tool_schemas_match_canonical_baseline() {
+    assert_eq!(READ_WRITE_TOOL_DIGESTS.len(), 61);
+    let unique_baseline: BTreeSet<&str> = READ_WRITE_TOOL_DIGESTS.iter().map(|(n, _)| *n).collect();
+    assert_eq!(unique_baseline.len(), READ_WRITE_TOOL_DIGESTS.len());
+
     assert_eq!(
         sha256_hex(&schemas::why_empty_output()),
         WHY_EMPTY_OUTPUT_SHA256,
         "why_empty_output() changed"
     );
+
+    #[cfg(all(
+        feature = "text",
+        feature = "reasoning",
+        feature = "shacl",
+        feature = "shex",
+        feature = "fmt",
+        feature = "graphql",
+        feature = "ontology"
+    ))]
+    {
+        assert_eq!(expected_tools(true).len(), 47);
+        assert_eq!(expected_tools(false).len(), 61);
+    }
 
     for (label, cfg, read_only_cfg) in [
         ("default (read-only)", McpConfig::default(), true),
@@ -321,12 +372,18 @@ fn all_tool_schemas_match_canonical_baseline() {
         ),
     ] {
         let defs = schemas::tools(&cfg);
-        assert!(!defs.is_empty(), "{label}: no tools returned");
-        for def in &defs {
+        let expected = expected_tools(read_only_cfg);
+        let actual_names: Vec<&str> = defs.iter().map(|d| d.name).collect();
+        let expected_names: Vec<&str> = expected.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            actual_names, expected_names,
+            "{label}: tool count, order, or membership changed"
+        );
+        for (def, (name, digest)) in defs.iter().zip(expected) {
+            assert_eq!(def.name, name);
             let actual = sha256_hex(&canonical_tool_json(def));
-            let expected = expected_digest(def.name, read_only_cfg);
             assert_eq!(
-                actual, expected,
+                actual, digest,
                 "{label}: schema changed for tool `{}`",
                 def.name
             );
