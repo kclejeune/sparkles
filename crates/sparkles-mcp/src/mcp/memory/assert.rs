@@ -26,7 +26,7 @@ use super::{
     DEFAULT_GRAPH, PROV, RDF_REIFIES, RDF_TYPE, Reader, SKOS_ALT, SPK, exists_term, iri, iri_arg,
     local_name,
 };
-use crate::auth::{Endpoint, Level};
+use crate::auth::Endpoint;
 use crate::mcp::Outcome;
 use crate::mcp::errors::{ErrorContext, ToolError};
 use crate::mcp::render::{Prefixes, Terms};
@@ -35,6 +35,10 @@ use crate::mcp::schemas::{
     str_list, strings,
 };
 use crate::mcp::tools::{Tools, dataset_prefixes, parse, parse_iri};
+use crate::mcp::update::{
+    MAX_CHANGES, check_if_head, dry_run_options, elapsed_ms, preview_json, require_write_access,
+    restricted_validation_failed, validate_dry_run_changes, validation_json,
+};
 use crate::mcp::{McpConfig, number};
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use serde::Deserialize;
@@ -61,8 +65,6 @@ const MAX_LOOKUPS: usize = 2000;
 const MAX_SUGGESTED: usize = 20;
 /// Old values one call reads for `mode: "replace"`.
 const MAX_OLD_VALUES: usize = 10_000;
-/// The most changed quads a dry run lists.
-const MAX_CHANGES: usize = 100;
 /// Candidates per new entity in the duplicate check.
 const DUPLICATE_K: usize = 5;
 
@@ -545,16 +547,7 @@ impl Tools<'_> {
                 )));
             }
         };
-        let dry_run = a.dry_run.unwrap_or(false);
-        let changes = a.changes.unwrap_or(0);
-        if changes > MAX_CHANGES {
-            return Err(ToolError::bad_argument(format!(
-                "changes must be at most {MAX_CHANGES}"
-            )));
-        }
-        if changes > 0 && !dry_run {
-            return Err(ToolError::bad_argument("changes needs dryRun"));
-        }
+        let (dry_run, changes) = validate_dry_run_changes(a.dry_run, false, a.changes)?;
         if let Some(k) = &a.idempotency_key
             && (k.is_empty() || k.chars().count() > MAX_KEY_CHARS)
         {
@@ -572,17 +565,7 @@ impl Tools<'_> {
             self.dataset(a.dataset.as_deref())?
         };
         let p = &self.call.principal;
-        if !p.can(&ds.name, Level::Write) || !p.can_at(&ds.name, Endpoint::Update, Level::Write) {
-            return Err(ToolError::new(
-                "forbidden",
-                403,
-                format!(
-                    "write access to the update endpoint of dataset {} required",
-                    ds.name
-                ),
-            )
-            .hint("this caller may only read the dataset"));
-        }
+        require_write_access(p, &ds.name, Endpoint::Update)?;
         let message = self.commit_message(a.message.as_deref())?;
         let prefix_map = dataset_prefixes(&ds);
         let pv: Vec<(String, String)> = prefix_map
@@ -1130,48 +1113,34 @@ impl Tools<'_> {
         let key = a.idempotency_key.is_some();
         let (act, g, ifh) = (activity.clone(), graph.clone(), a.if_head);
         opts.write = sparkles::guard::WriteOptions {
-            bypass_validation: false,
             deadline: Some(deadline),
             cancel: Some(self.call.cancel.clone()),
-            cancellation: None,
-            report_limit: None,
             message: message.clone(),
             author: crate::http::author(p),
             precondition: Some(Precondition::new(move |head: &Snapshot| {
                 if key && applied(head, &act, &g) {
                     return Err(Error::PreconditionFailed(ALREADY_APPLIED.into()));
                 }
-                match ifh {
-                    Some(e) if head.commit != e => Err(Error::PreconditionFailed(format!(
-                        "ifHead: the head of the dataset is commit {}, not {e}",
-                        head.commit
-                    ))),
-                    _ => Ok(()),
+                if let Some(e) = ifh {
+                    check_if_head(head, e)?;
                 }
+                Ok(())
             })),
-            no_wait: false,
-            preview_as_new_branch: false,
             before_publish: queue_binding.map(super::policy::QueueBinding::publish_hook),
             graphs: opts.graphs.clone(),
-            dry_run: dry_run.then_some(sparkles::preview::DryRun {
-                changes,
-                all_changes: false,
-                max_changes: 0,
-                retain_states: false,
-                state_max_memory: None,
-            }),
+            dry_run: dry_run_options(dry_run, changes),
+            ..Default::default()
         };
-        let elapsed = || (t0.elapsed().as_secs_f64() * 1e6).round() / 1000.0;
         let mut out = result_json(&ds.name, &plan, &mut terms, &warnings);
         match sparkles::sparql::update::update_as(&ds.store, &text, &opts, CommitKind::Update) {
             Err(Error::DryRun(pv)) => {
-                let preview = crate::mcp::update::preview_json(
+                let preview = preview_json(
                     &ds.name,
                     &pv,
                     &prefixes,
                     restricted,
                     changes,
-                    elapsed(),
+                    elapsed_ms(t0),
                 );
                 out["committed"] = false.into();
                 out["wouldCommit"] = preview["wouldCommit"].clone();
@@ -1194,12 +1163,9 @@ impl Tools<'_> {
                 )));
             }
             Err(Error::Rejected(_)) if restricted => {
-                return Err(ToolError::new(
-                    "validation-failed",
-                    422,
-                    "the facts do not conform to the dataset's validation guard; nothing was written",
-                )
-                .hint("change the facts so the data conforms to the dataset's shapes; dryRun shows the guard's outcome before a write"));
+                return Err(restricted_validation_failed("the facts do").hint(
+                    "change the facts so the data conforms to the dataset's shapes; dryRun shows the guard's outcome before a write",
+                ));
             }
             Err(e) => return Err(ctx.engine(e)),
             Ok(stats) => {
@@ -1211,17 +1177,12 @@ impl Tools<'_> {
                 out["head"] = receipt.commit.seq.into();
                 out["inserted"] = stats.inserted.into();
                 out["deleted"] = stats.deleted.into();
-                if let Some(v) = receipt
-                    .validation
-                    .as_deref()
-                    .filter(|_| !restricted)
-                    .and_then(|v| serde_json::to_value(v).ok())
-                {
+                if let Some(v) = validation_json(receipt.validation.as_deref(), restricted) {
                     out["validation"] = v;
                 }
             }
         }
-        out["elapsedMs"] = number(elapsed());
+        out["elapsedMs"] = number(elapsed_ms(t0));
         out["prefixes"] = json!(terms.used());
         Ok(Outcome::Structured(out))
     }

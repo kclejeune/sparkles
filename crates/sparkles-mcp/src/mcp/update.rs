@@ -14,7 +14,7 @@ use super::Outcome;
 use super::errors::ToolError;
 use super::render::{Prefixes, Terms};
 use super::tools::{Tools, dataset_prefixes, parse};
-use crate::auth::{Endpoint, Level};
+use crate::auth::{Endpoint, Level, Principal};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use spargebra::{GraphUpdateOperation, SparqlParser};
@@ -28,7 +28,80 @@ use std::time::Instant;
 const MAX_UPDATE_CHARS: usize = 1 << 20;
 
 /// The most changed quads a dry run lists.
-const MAX_CHANGES: usize = 100;
+pub(super) const MAX_CHANGES: usize = 100;
+
+/// Validate `dryRun` and `changes` preview arguments against [`MAX_CHANGES`].
+pub(super) fn validate_dry_run_changes(
+    dry_run: Option<bool>,
+    default_dry_run: bool,
+    changes: Option<usize>,
+) -> Result<(bool, usize), ToolError> {
+    let dry_run = dry_run.unwrap_or(default_dry_run);
+    let changes = changes.unwrap_or(0);
+    if changes > MAX_CHANGES {
+        return Err(ToolError::bad_argument(format!(
+            "changes must be at most {MAX_CHANGES}"
+        )));
+    }
+    if changes > 0 && !dry_run {
+        return Err(ToolError::bad_argument("changes needs dryRun"));
+    }
+    Ok((dry_run, changes))
+}
+
+/// Build dry-run preview options when `dry_run` is enabled.
+pub(super) fn dry_run_options(dry_run: bool, changes: usize) -> Option<sparkles::preview::DryRun> {
+    dry_run.then_some(sparkles::preview::DryRun {
+        changes,
+        ..Default::default()
+    })
+}
+
+/// Require write access on both `dataset` and `endpoint`.
+pub(super) fn require_write_access(
+    p: &Principal,
+    dataset: &str,
+    endpoint: Endpoint,
+) -> Result<(), ToolError> {
+    if !p.can(dataset, Level::Write) || !p.can_at(dataset, endpoint, Level::Write) {
+        return Err(ToolError::new(
+            "forbidden",
+            403,
+            format!(
+                "write access to the {} endpoint of dataset {dataset} required",
+                endpoint.as_str(),
+            ),
+        )
+        .hint("this caller may only read the dataset"));
+    }
+    Ok(())
+}
+
+/// Error returned when a write guard rejects a write for a caller with a restricted
+/// graph view (which must not learn the guard's full-dataset findings).
+pub(super) fn restricted_validation_failed(subject: &str) -> ToolError {
+    ToolError::new(
+        "validation-failed",
+        422,
+        format!("{subject} not conform to the dataset's validation guard; nothing was written"),
+    )
+}
+
+/// Serialize the write guard's validation summary unless the caller is restricted to a
+/// subset of graphs (the summary covers the whole dataset).
+pub(super) fn validation_json(
+    validation: Option<&sparkles::guard::ValidationSummary>,
+    restricted: bool,
+) -> Option<Value> {
+    validation
+        .filter(|_| !restricted)
+        .and_then(|v| serde_json::to_value(v).ok())
+}
+
+/// Elapsed wall time since `t0` in milliseconds, rounded to microseconds.
+pub(super) fn elapsed_ms(t0: Instant) -> f64 {
+    (t0.elapsed().as_secs_f64() * 1e6).round() / 1000.0
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -43,20 +116,23 @@ struct UpdateArgs {
     patch: Option<String>,
 }
 
+/// Check that `head` is still commit `expected`, returning `PreconditionFailed` otherwise.
+pub(super) fn check_if_head(head: &Snapshot, expected: u64) -> sparkles::Result<()> {
+    if head.commit == expected {
+        Ok(())
+    } else {
+        Err(sparkles::Error::PreconditionFailed(format!(
+            "ifHead: the head of the dataset is commit {}, not {expected}",
+            head.commit
+        )))
+    }
+}
+
 /// `ifHead`: the write goes ahead only while commit `expected` is the dataset's head.
 /// The store checks it with the writer lock held, so that no other commit can come
 /// between the check and the write, as for an HTTP `If-Match`.
 pub(super) fn if_head(expected: u64) -> Precondition {
-    Precondition::new(move |head: &Snapshot| {
-        if head.commit == expected {
-            Ok(())
-        } else {
-            Err(sparkles::Error::PreconditionFailed(format!(
-                "ifHead: the head of the dataset is commit {}, not {expected}",
-                head.commit
-            )))
-        }
-    })
+    Precondition::new(move |head: &Snapshot| check_if_head(head, expected))
 }
 
 /// What the update parses to, as far as this tool cares.
@@ -127,16 +203,7 @@ impl Tools<'_> {
             )));
         }
         let timeout = self.timeout(a.timeout_seconds)?;
-        let dry_run = a.dry_run.unwrap_or(false);
-        let changes = a.changes.unwrap_or(0);
-        if changes > MAX_CHANGES {
-            return Err(ToolError::bad_argument(format!(
-                "changes must be at most {MAX_CHANGES}"
-            )));
-        }
-        if changes > 0 && !dry_run {
-            return Err(ToolError::bad_argument("changes needs dryRun"));
-        }
+        let (dry_run, changes) = validate_dry_run_changes(a.dry_run, false, a.changes)?;
         let main_ds = self.dataset(a.dataset.as_deref())?;
         let plan = super::memory::policy::plan_update_redirect(self.server, &main_ds, self.call)?;
         let effective_call = plan
@@ -153,18 +220,7 @@ impl Tools<'_> {
         } else {
             Endpoint::Update
         };
-        if !p.can(&main_ds.name, Level::Write) || !p.can_at(&main_ds.name, endpoint, Level::Write) {
-            return Err(ToolError::new(
-                "forbidden",
-                403,
-                format!(
-                    "write access to the {} endpoint of dataset {} required",
-                    endpoint.as_str(),
-                    main_ds.name
-                ),
-            )
-            .hint("this caller may only read the dataset"));
-        }
+        require_write_access(p, &main_ds.name, endpoint)?;
         let message = self.commit_message(a.message.as_deref())?;
         let prefix_map = dataset_prefixes(&main_ds);
         let prefixes = Prefixes::new(&prefix_map);
@@ -315,42 +371,36 @@ impl Tools<'_> {
             main_ds.clone()
         };
         opts.write = sparkles::guard::WriteOptions {
-            bypass_validation: false,
             deadline: Some(deadline),
             cancel: Some(self.call.cancel.clone()),
-            cancellation: None,
-            report_limit: None,
             message: message.clone(),
             author: crate::http::author(&auth_call.principal),
             precondition: a.if_head.map(if_head),
-            no_wait: false,
             preview_as_new_branch: dry_run && plan.is_some() && !branch_existed,
             before_publish: queue_binding
                 .as_ref()
                 .map(super::memory::policy::QueueBinding::publish_hook),
             graphs: opts.graphs.clone(),
-            dry_run: dry_run.then_some(sparkles::preview::DryRun {
-                changes,
-                all_changes: false,
-                max_changes: 0,
-                retain_states: false,
-                state_max_memory: None,
-            }),
+            dry_run: dry_run_options(dry_run, changes),
+            ..Default::default()
         };
         // a caller limited to some graphs learns that the guard refused, not its results
         let restricted = opts.graphs.is_some();
         let refused = |e: sparkles::Error| match e {
-            sparkles::Error::Rejected(_) if restricted => ToolError::new(
-                "validation-failed",
-                422,
-                format!(
-                    "the {what} does not conform to the dataset's validation guard; nothing was written"
-                ),
-            ),
+            sparkles::Error::Rejected(_) if restricted => {
+                restricted_validation_failed(&format!("the {what} does"))
+            }
             e => ctx.engine(e),
         };
-        let elapsed = || (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
-        let attach_dry_plan = |mut doc: Value| {
+        let preview_outcome = |p: &sparkles::preview::Preview| {
+            let mut doc = preview_json(
+                &target_ds.name,
+                p,
+                &prefixes,
+                restricted,
+                changes,
+                elapsed_ms(t0),
+            );
             if let Some(plan) = &plan {
                 doc["notice"] = json!(plan.notice_dry_run);
                 doc["reviewRequired"] = json!(true);
@@ -359,7 +409,7 @@ impl Tools<'_> {
                     doc["branch"] = json!(plan.branch);
                 }
             }
-            doc
+            Outcome::Structured(doc)
         };
         // (receipt, inserted, deleted, the patch's own counts)
         let (receipt, inserted, deleted, patch) = if is_patch {
@@ -368,16 +418,7 @@ impl Tools<'_> {
                 binary: false,
             };
             match target_ds.store.apply_patch(text.as_bytes(), &po) {
-                Err(sparkles::Error::DryRun(p)) => {
-                    return Ok(Outcome::Structured(attach_dry_plan(preview_json(
-                        &target_ds.name,
-                        &p,
-                        &prefixes,
-                        restricted,
-                        changes,
-                        elapsed(),
-                    ))));
-                }
+                Err(sparkles::Error::DryRun(p)) => return Ok(preview_outcome(&p)),
                 Err(e) => return Err(refused(e)),
                 Ok(o) => {
                     let counts = json!({
@@ -397,16 +438,7 @@ impl Tools<'_> {
                 &opts,
                 CommitKind::Update,
             ) {
-                Err(sparkles::Error::DryRun(p)) => {
-                    return Ok(Outcome::Structured(attach_dry_plan(preview_json(
-                        &target_ds.name,
-                        &p,
-                        &prefixes,
-                        restricted,
-                        changes,
-                        elapsed(),
-                    ))));
-                }
+                Err(sparkles::Error::DryRun(p)) => return Ok(preview_outcome(&p)),
                 Err(e) => return Err(refused(e)),
                 Ok(stats) => {
                     let Some(receipt) = stats.commit else {
@@ -426,7 +458,7 @@ impl Tools<'_> {
             deleted,
             message.as_deref(),
             restricted,
-            elapsed(),
+            elapsed_ms(t0),
         );
         if let Some(counts) = patch {
             out["patch"] = counts;
@@ -478,12 +510,7 @@ pub(super) fn write_outcome(
     if let Some(m) = message {
         out["message"] = json!(m);
     }
-    if let Some(v) = receipt
-        .validation
-        .as_deref()
-        .filter(|_| !restricted)
-        .and_then(|v| serde_json::to_value(v).ok())
-    {
+    if let Some(v) = validation_json(receipt.validation.as_deref(), restricted) {
         out["validation"] = v;
     }
     out
@@ -560,12 +587,7 @@ pub(super) fn preview_json(
             "quads": rows,
         });
     }
-    if let Some(v) = p
-        .validation
-        .as_deref()
-        .filter(|_| !restricted)
-        .and_then(|v| serde_json::to_value(v).ok())
-    {
+    if let Some(v) = validation_json(p.validation.as_deref(), restricted) {
         out["validation"] = v;
     }
     match p.outcome() {

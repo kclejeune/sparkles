@@ -407,165 +407,71 @@ pub fn install_watch_query_config_hooks(
     WatchQueryConfigHooksGuard { key }
 }
 
-fn cancelled_or_expired(deadline: Instant, cancel: &Arc<AtomicBool>) -> bool {
-    cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
+const WATCH_MAX_COMMITS: usize = 64;
+const WATCH_MAX_QUADS: u64 = 100_000;
+
+/// Deadline and cancellation controls threaded through one bounded watch poll.
+#[derive(Clone, Copy)]
+struct WatchControl<'a> {
+    deadline: Instant,
+    cancel: &'a Arc<AtomicBool>,
 }
 
-fn head_commit_bounded(
-    store: &sparkles::store::Store,
-    deadline: Instant,
-    cancel: &Arc<AtomicBool>,
-) -> Option<u64> {
-    if cancelled_or_expired(deadline, cancel) {
+impl WatchControl<'_> {
+    fn cancelled_or_expired(self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+    }
+
+    fn history_options(self) -> HistoryOptions {
+        HistoryOptions {
+            cancel: Some(self.cancel.clone()),
+            deadline: Some(self.deadline),
+        }
+    }
+}
+
+/// Scope of a bounded caller-visible change check between two commits.
+#[derive(Clone, Copy)]
+enum VisibilityScope<'a> {
+    Dataset,
+    Graph(&'a oxrdf::GraphName),
+    Entity(&'a oxrdf::NamedNode),
+}
+
+/// Target of a scoped data-change resource (graph or entity) that supports both
+/// bounded commit-range diffing and pinned streaming fingerprinting.
+#[derive(Clone, Copy)]
+enum ScopedTarget<'a> {
+    Graph(&'a oxrdf::GraphName),
+    Entity(&'a oxrdf::NamedNode),
+}
+
+impl<'a> ScopedTarget<'a> {
+    fn visibility(self) -> VisibilityScope<'a> {
+        match self {
+            Self::Graph(target) => VisibilityScope::Graph(target),
+            Self::Entity(entity) => VisibilityScope::Entity(entity),
+        }
+    }
+
+    fn fingerprint(self, view: &sparkles::access::PreparedView) -> Option<u64> {
+        match self {
+            Self::Graph(target) => view.fingerprint_graph(target).ok(),
+            Self::Entity(entity) => view.fingerprint_entity(entity).ok(),
+        }
+    }
+}
+
+fn head_commit_bounded(store: &sparkles::store::Store, ctrl: WatchControl<'_>) -> Option<u64> {
+    if ctrl.cancelled_or_expired() {
         return None;
     }
     let wo = sparkles::guard::WriteOptions {
-        cancel: Some(cancel.clone()),
-        deadline: Some(deadline),
+        cancel: Some(ctrl.cancel.clone()),
+        deadline: Some(ctrl.deadline),
         ..Default::default()
     };
     store.head_commit_until(&wo).ok().map(|c| c.seq)
-}
-
-/// Check whether ANY caller-visible quad on `ds` changed between commits `from` and `to`.
-fn caller_visible_dataset_changed(
-    server: &McpServer,
-    ds: &crate::state::Dataset,
-    p: &Principal,
-    from: u64,
-    to: u64,
-    deadline: Instant,
-    cancel: &Arc<AtomicBool>,
-) -> VisibilityDiff {
-    if cancelled_or_expired(deadline, cancel) {
-        return VisibilityDiff::Failed;
-    }
-    let graphs = p.view(&ds.name, Endpoint::Query);
-    let c_opts = ChangesOptions {
-        max_commits: 64,
-        max_quads: 100_000,
-        graphs: graphs.clone(),
-        deadline: Some(deadline),
-        cancel: Some(cancel.clone()),
-    };
-    match ds.store.changes(from, &c_opts) {
-        Ok(page)
-            if page.commits.last().map_or(from, |cc| cc.commit.seq) == to
-                && page.commits.iter().all(|cc| cc.complete()) =>
-        {
-            return if page.commits.iter().any(|cc| cc.added > 0 || cc.removed > 0) {
-                VisibilityDiff::Changed
-            } else {
-                VisibilityDiff::Unchanged
-            };
-        }
-        Err(sparkles::Error::Cancelled | sparkles::Error::Timeout) => {
-            return VisibilityDiff::Failed;
-        }
-        _ => {}
-    }
-    if cancelled_or_expired(deadline, cancel) {
-        return VisibilityDiff::Failed;
-    }
-    let Some(prep) = server.prepare_watch_control(p, deadline, cancel) else {
-        return VisibilityDiff::Failed;
-    };
-    // Exact caller-visible diff fallback under controlled mask preparation (handles
-    // evidence visibility and state-dependent triple protections where `changes()` is refused).
-    let d_opts = DiffOptions {
-        graph: None,
-        max_quads: 1,
-        cancel: Some(cancel.clone()),
-        cancellation: None,
-        deadline: Some(deadline),
-        graphs,
-        terms: None,
-    };
-    match ds
-        .store
-        .diff_controlled(&At::Commit(from), &At::Commit(to), &d_opts, &prep)
-    {
-        Ok(d) if d.added > 0 || d.removed > 0 => VisibilityDiff::Changed,
-        Ok(_) => VisibilityDiff::Unchanged,
-        Err(sparkles::Error::HistoryGone(_) | sparkles::Error::BudgetExceeded(_)) => {
-            VisibilityDiff::HistoryUnavailable
-        }
-        Err(_) => VisibilityDiff::Failed,
-    }
-}
-
-/// Check whether `target` graph had any caller-visible change between commits `range.0` and `range.1`.
-fn caller_visible_graph_changed(
-    server: &McpServer,
-    ds: &crate::state::Dataset,
-    p: &Principal,
-    target: &oxrdf::GraphName,
-    range: (u64, u64),
-    deadline: Instant,
-    cancel: &Arc<AtomicBool>,
-) -> VisibilityDiff {
-    let (from, to) = range;
-    if cancelled_or_expired(deadline, cancel) {
-        return VisibilityDiff::Failed;
-    }
-    let graphs = p.view(&ds.name, Endpoint::Query);
-    let c_opts = ChangesOptions {
-        max_commits: 64,
-        max_quads: 100_000,
-        graphs: graphs.clone(),
-        deadline: Some(deadline),
-        cancel: Some(cancel.clone()),
-    };
-    match ds.store.changes(from, &c_opts) {
-        Ok(page)
-            if page.commits.last().map_or(from, |cc| cc.commit.seq) == to
-                && page.commits.iter().all(|cc| cc.complete()) =>
-        {
-            return if page
-                .commits
-                .iter()
-                .any(|cc| cc.iter().any(|(_, q)| q.graph_name == *target))
-            {
-                VisibilityDiff::Changed
-            } else {
-                VisibilityDiff::Unchanged
-            };
-        }
-        Err(sparkles::Error::Cancelled | sparkles::Error::Timeout) => {
-            return VisibilityDiff::Failed;
-        }
-        _ => {}
-    }
-    if cancelled_or_expired(deadline, cancel) {
-        return VisibilityDiff::Failed;
-    }
-    let Some(prep) = server.prepare_watch_control(p, deadline, cancel) else {
-        return VisibilityDiff::Failed;
-    };
-    // Exact bounded caller-visible diff for `target` under controlled mask preparation.
-    // A sort-buffer `BudgetExceeded` on cross-generation state comparison is inconclusive
-    // (two unchanged visible quads can hit `max_quads: 1`), so fall through to pinned
-    // streaming fingerprint comparison before notifying (r3 P2.6).
-    let d_opts = DiffOptions {
-        graph: Some(target.clone()),
-        max_quads: 1,
-        cancel: Some(cancel.clone()),
-        cancellation: None,
-        deadline: Some(deadline),
-        graphs,
-        terms: None,
-    };
-    match ds
-        .store
-        .diff_controlled(&At::Commit(from), &At::Commit(to), &d_opts, &prep)
-    {
-        Ok(d) if d.added > 0 || d.removed > 0 => VisibilityDiff::Changed,
-        Ok(_) => VisibilityDiff::Unchanged,
-        Err(sparkles::Error::HistoryGone(_) | sparkles::Error::BudgetExceeded(_)) => {
-            VisibilityDiff::HistoryUnavailable
-        }
-        Err(_) => VisibilityDiff::Failed,
-    }
 }
 
 fn quad_mentions_entity(q: &oxrdf::Quad, entity: &oxrdf::NamedNode) -> bool {
@@ -574,39 +480,48 @@ fn quad_mentions_entity(q: &oxrdf::Quad, entity: &oxrdf::NamedNode) -> bool {
         || matches!(&q.object, oxrdf::Term::NamedNode(n) if n == entity)
 }
 
-/// Check whether `entity` (in subject, predicate, or object position) had any
-/// caller-visible change between commits `range.0` and `range.1`.
-fn caller_visible_entity_changed(
+/// Check whether any caller-visible quad in `scope` changed between commits `range.0`
+/// and `range.1`, using the bounded change log first and falling back to controlled diff
+/// (which enforces evidence visibility and state-dependent triple protections).
+fn caller_visible_changed(
     server: &McpServer,
     ds: &crate::state::Dataset,
     p: &Principal,
-    entity: &oxrdf::NamedNode,
+    scope: VisibilityScope<'_>,
     range: (u64, u64),
-    deadline: Instant,
-    cancel: &Arc<AtomicBool>,
+    ctrl: WatchControl<'_>,
 ) -> VisibilityDiff {
     let (from, to) = range;
-    if cancelled_or_expired(deadline, cancel) {
+    if ctrl.cancelled_or_expired() {
         return VisibilityDiff::Failed;
     }
     let graphs = p.view(&ds.name, Endpoint::Query);
     let c_opts = ChangesOptions {
-        max_commits: 64,
-        max_quads: 100_000,
+        max_commits: WATCH_MAX_COMMITS,
+        max_quads: WATCH_MAX_QUADS,
         graphs: graphs.clone(),
-        deadline: Some(deadline),
-        cancel: Some(cancel.clone()),
+        deadline: Some(ctrl.deadline),
+        cancel: Some(ctrl.cancel.clone()),
     };
     match ds.store.changes(from, &c_opts) {
         Ok(page)
             if page.commits.last().map_or(from, |cc| cc.commit.seq) == to
                 && page.commits.iter().all(|cc| cc.complete()) =>
         {
-            return if page
-                .commits
-                .iter()
-                .any(|cc| cc.iter().any(|(_, q)| quad_mentions_entity(&q, entity)))
-            {
+            let changed = match scope {
+                VisibilityScope::Dataset => {
+                    page.commits.iter().any(|cc| cc.added > 0 || cc.removed > 0)
+                }
+                VisibilityScope::Graph(target) => page
+                    .commits
+                    .iter()
+                    .any(|cc| cc.iter().any(|(_, q)| q.graph_name == *target)),
+                VisibilityScope::Entity(entity) => page
+                    .commits
+                    .iter()
+                    .any(|cc| cc.iter().any(|(_, q)| quad_mentions_entity(&q, entity))),
+            };
+            return if changed {
                 VisibilityDiff::Changed
             } else {
                 VisibilityDiff::Unchanged
@@ -617,21 +532,29 @@ fn caller_visible_entity_changed(
         }
         _ => {}
     }
-    if cancelled_or_expired(deadline, cancel) {
+    if ctrl.cancelled_or_expired() {
         return VisibilityDiff::Failed;
     }
-    let Some(prep) = server.prepare_watch_control(p, deadline, cancel) else {
+    let Some(prep) = server.prepare_watch_control(p, ctrl) else {
         return VisibilityDiff::Failed;
     };
-    // Exact bounded caller-visible diff across all graphs under controlled mask
-    // preparation (handles evidence visibility and state-dependent triple protections,
-    // including predicate matches).
+    // Exact bounded caller-visible diff fallback under controlled mask preparation
+    // (handles evidence visibility and state-dependent triple protections where
+    // `changes()` is refused). A sort-buffer `BudgetExceeded` on cross-generation state
+    // comparison is inconclusive (two unchanged visible quads can hit `max_quads: 1`),
+    // so map it to `HistoryUnavailable` to fall through to pinned streaming fingerprint
+    // comparison before notifying (r3 P2.6).
+    let (graph, max_quads) = match scope {
+        VisibilityScope::Dataset => (None, 1),
+        VisibilityScope::Graph(target) => (Some(target.clone()), 1),
+        VisibilityScope::Entity(_) => (None, WATCH_MAX_QUADS),
+    };
     let d_opts = DiffOptions {
-        graph: None,
-        max_quads: 100_000,
-        cancel: Some(cancel.clone()),
+        graph,
+        max_quads,
+        cancel: Some(ctrl.cancel.clone()),
         cancellation: None,
-        deadline: Some(deadline),
+        deadline: Some(ctrl.deadline),
         graphs,
         terms: None,
     };
@@ -639,8 +562,21 @@ fn caller_visible_entity_changed(
         .store
         .diff_controlled(&At::Commit(from), &At::Commit(to), &d_opts, &prep)
     {
-        Ok(d) if d.iter().any(|(_, q)| quad_mentions_entity(&q, entity)) => VisibilityDiff::Changed,
-        Ok(_) => VisibilityDiff::Unchanged,
+        Ok(d) => {
+            let changed = match scope {
+                VisibilityScope::Dataset | VisibilityScope::Graph(_) => {
+                    d.added > 0 || d.removed > 0
+                }
+                VisibilityScope::Entity(entity) => {
+                    d.iter().any(|(_, q)| quad_mentions_entity(&q, entity))
+                }
+            };
+            if changed {
+                VisibilityDiff::Changed
+            } else {
+                VisibilityDiff::Unchanged
+            }
+        }
         Err(sparkles::Error::HistoryGone(_) | sparkles::Error::BudgetExceeded(_)) => {
             VisibilityDiff::HistoryUnavailable
         }
@@ -648,25 +584,63 @@ fn caller_visible_entity_changed(
     }
 }
 
+fn watch_call(p: &Principal, request_id: &'static str, ctrl: WatchControl<'_>) -> Call {
+    Call {
+        arrived: Instant::now(),
+        cancel: ctrl.cancel.clone(),
+        request_id: request_id.into(),
+        principal: p.clone(),
+        headers: None,
+        held: None,
+        grant: None,
+        preparation: None,
+        stored_writes: None,
+    }
+}
+
+#[derive(Default)]
+struct MultisetHash {
+    count: u64,
+    xor_acc: u64,
+    sum_acc: u64,
+}
+
+impl MultisetHash {
+    fn push(&mut self, item_hash: u64) {
+        self.count = self.count.wrapping_add(1);
+        self.xor_acc ^= item_hash;
+        self.sum_acc = self
+            .sum_acc
+            .wrapping_add(item_hash.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+}
+
+fn hash_row_values(h: &mut DefaultHasher, values: &[Option<oxrdf::Term>]) {
+    for val in values {
+        match val {
+            Some(t) => {
+                1u8.hash(h);
+                t.to_string().hash(h);
+            }
+            None => 0u8.hash(h),
+        }
+    }
+}
+
 impl McpServer {
     /// The tools `p` may call, with the versions of the stored queries behind them,
     /// honoring cancellation and deadline controls.
-    fn tools_state(
-        &self,
-        p: &Principal,
-        deadline: Instant,
-        cancel: &Arc<AtomicBool>,
-    ) -> Option<u64> {
-        if cancelled_or_expired(deadline, cancel) {
+    fn tools_state(&self, p: &Principal, ctrl: WatchControl<'_>) -> Option<u64> {
+        if ctrl.cancelled_or_expired() {
             return None;
         }
         let fixed: Vec<&str> = self.tools_for(p).iter().map(|t| t.name).collect();
-        if cancelled_or_expired(deadline, cancel) {
+        if ctrl.cancelled_or_expired() {
             return None;
         }
         let mut stored = Vec::new();
         for t in self.stored_tools(p) {
-            if cancelled_or_expired(deadline, cancel) {
+            if ctrl.cancelled_or_expired() {
                 return None;
             }
             stored.push((t.name, t.stored.version.version));
@@ -675,18 +649,13 @@ impl McpServer {
     }
 
     /// The resources `p` may read, honoring cancellation and deadline controls.
-    fn resources_state(
-        &self,
-        p: &Principal,
-        deadline: Instant,
-        cancel: &Arc<AtomicBool>,
-    ) -> Option<u64> {
-        if cancelled_or_expired(deadline, cancel) {
+    fn resources_state(&self, p: &Principal, ctrl: WatchControl<'_>) -> Option<u64> {
+        if ctrl.cancelled_or_expired() {
             return None;
         }
         let mut names = Vec::new();
         for d in self.visible(p) {
-            if cancelled_or_expired(deadline, cancel) {
+            if ctrl.cancelled_or_expired() {
                 return None;
             }
             names.push(d.name.clone());
@@ -699,30 +668,19 @@ impl McpServer {
     fn prepare_watch_control(
         &self,
         p: &Principal,
-        deadline: Instant,
-        cancel: &Arc<AtomicBool>,
+        ctrl: WatchControl<'_>,
     ) -> Option<sparkles::access::Preparation> {
-        if cancelled_or_expired(deadline, cancel) {
+        if ctrl.cancelled_or_expired() {
             return None;
         }
-        let mut call = Call {
-            arrived: Instant::now(),
-            cancel: cancel.clone(),
-            request_id: "watch-view".into(),
-            principal: p.clone(),
-            headers: None,
-            held: None,
-            grant: None,
-            preparation: None,
-            stored_writes: None,
-        };
+        let mut call = watch_call(p, "watch-view", ctrl);
         self.prepare_call(&mut call).ok()?;
         let prep = call.preparation.as_ref()?;
         let opts = sparkles::sparql::QueryOptions {
             max_memory_bytes: self.cfg().query_memory_bytes,
             pool: self.state.catalog.pool().cloned(),
-            cancel: Some(cancel.clone()),
-            deadline: Some(deadline),
+            cancel: Some(ctrl.cancel.clone()),
+            deadline: Some(ctrl.deadline),
             ..Default::default()
         };
         prep.checked_for_query(&opts).ok()
@@ -735,18 +693,16 @@ impl McpServer {
         ds: &crate::state::Dataset,
         p: &Principal,
         commit: u64,
-        deadline: Instant,
-        cancel: &Arc<AtomicBool>,
+        ctrl: WatchControl<'_>,
     ) -> Option<sparkles::access::PreparedView> {
-        if cancelled_or_expired(deadline, cancel) {
+        if ctrl.cancelled_or_expired() {
             return None;
         }
-        let hopts = HistoryOptions {
-            cancel: Some(cancel.clone()),
-            deadline: Some(deadline),
-        };
-        let (snap, _) = ds.store.snapshot_at(&At::Commit(commit), &hopts).ok()?;
-        let controlled = self.prepare_watch_control(p, deadline, cancel)?;
+        let (snap, _) = ds
+            .store
+            .snapshot_at(&At::Commit(commit), &ctrl.history_options())
+            .ok()?;
+        let controlled = self.prepare_watch_control(p, ctrl)?;
         let all = sparkles::access::GraphAccess::all();
         let policy = p.view(&ds.name, Endpoint::Query);
         let access = policy.as_deref().unwrap_or(&all);
@@ -767,8 +723,7 @@ impl McpServer {
             tool,
             commit,
             config,
-            deadline,
-            cancel,
+            ctrl,
         } = query;
         #[cfg(test)]
         if FAIL_NEXT_WATCH_QUERY
@@ -777,25 +732,14 @@ impl McpServer {
         {
             return None;
         }
-        if cancelled_or_expired(deadline, cancel) {
+        if ctrl.cancelled_or_expired() {
             return None;
         }
-        let hopts = HistoryOptions {
-            cancel: Some(cancel.clone()),
-            deadline: Some(deadline),
-        };
-        let (snap, _) = ds.store.snapshot_at(&At::Commit(commit), &hopts).ok()?;
-        let mut call = Call {
-            arrived: Instant::now(),
-            cancel: cancel.clone(),
-            request_id: "watch-stored-query".into(),
-            principal: p.clone(),
-            headers: None,
-            held: None,
-            grant: None,
-            preparation: None,
-            stored_writes: None,
-        };
+        let (snap, _) = ds
+            .store
+            .snapshot_at(&At::Commit(commit), &ctrl.history_options())
+            .ok()?;
+        let mut call = watch_call(p, "watch-stored-query", ctrl);
         self.prepare_call(&mut call).ok()?;
         let tools = super::tools::Tools {
             server: self,
@@ -843,7 +787,13 @@ impl McpServer {
             config.aggregate_errors,
         );
         let mut opts = tools
-            .query_options_with_defaults(&ds.name, Endpoint::Query, defaults, deadline, prefix_map)
+            .query_options_with_defaults(
+                &ds.name,
+                Endpoint::Query,
+                defaults,
+                ctrl.deadline,
+                prefix_map,
+            )
             .ok()?;
         tools.apply_demand(ds, mode, None, None, &mut opts).ok()?;
         opts.initial_bindings = bindings.initial;
@@ -895,77 +845,148 @@ impl McpServer {
                     len.hash(&mut h);
                     let mut start = 0usize;
                     while start < len {
-                        if cancelled_or_expired(deadline, cancel) {
+                        if ctrl.cancelled_or_expired() {
                             return None;
                         }
                         let end = (start + CHUNK).min(len);
-                        let rows = res.rows_range(start..end).ok()?;
-                        for r in rows {
-                            for val in r.values() {
-                                match val {
-                                    Some(t) => {
-                                        1u8.hash(&mut h);
-                                        t.to_string().hash(&mut h);
-                                    }
-                                    None => 0u8.hash(&mut h),
-                                }
-                            }
+                        for r in res.rows_range(start..end).ok()? {
+                            hash_row_values(&mut h, r.values());
                         }
                         start = end;
                     }
                     Some(h.finish())
                 } else {
-                    let mut count: u64 = 0;
-                    let mut xor_acc: u64 = 0;
-                    let mut sum_acc: u64 = 0;
+                    let mut mh = MultisetHash::default();
                     let mut start = 0usize;
                     while start < len {
-                        if cancelled_or_expired(deadline, cancel) {
+                        if ctrl.cancelled_or_expired() {
                             return None;
                         }
                         let end = (start + CHUNK).min(len);
-                        let rows = res.rows_range(start..end).ok()?;
-                        for r in rows {
+                        for r in res.rows_range(start..end).ok()? {
                             let mut h = DefaultHasher::new();
-                            for val in r.values() {
-                                match val {
-                                    Some(t) => {
-                                        1u8.hash(&mut h);
-                                        t.to_string().hash(&mut h);
-                                    }
-                                    None => 0u8.hash(&mut h),
-                                }
-                            }
-                            let rh = h.finish();
-                            count = count.wrapping_add(1);
-                            xor_acc ^= rh;
-                            sum_acc = sum_acc.wrapping_add(rh.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                            hash_row_values(&mut h, r.values());
+                            mh.push(h.finish());
                         }
                         start = end;
                     }
-                    Some(hash(&("select-unordered", vars, count, xor_acc, sum_acc)))
+                    Some(hash(&(
+                        "select-unordered",
+                        vars,
+                        mh.count,
+                        mh.xor_acc,
+                        mh.sum_acc,
+                    )))
                 }
             }
             sparkles::sparql::QueryKind::Construct | sparkles::sparql::QueryKind::Describe => {
-                let mut count: u64 = 0;
-                let mut xor_acc: u64 = 0;
-                let mut sum_acc: u64 = 0;
+                let mut mh = MultisetHash::default();
                 for (i, triple) in res.triples().iter().enumerate() {
-                    if i.is_multiple_of(256) && cancelled_or_expired(deadline, cancel) {
+                    if i.is_multiple_of(256) && ctrl.cancelled_or_expired() {
                         return None;
                     }
                     let mut h = DefaultHasher::new();
                     triple.subject.to_string().hash(&mut h);
                     triple.predicate.as_str().hash(&mut h);
                     triple.object.to_string().hash(&mut h);
-                    let rh = h.finish();
-                    count = count.wrapping_add(1);
-                    xor_acc ^= rh;
-                    sum_acc = sum_acc.wrapping_add(rh.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                    mh.push(h.finish());
                 }
-                Some(hash(&("graph", count, xor_acc, sum_acc)))
+                Some(hash(&("graph", mh.count, mh.xor_acc, mh.sum_acc)))
             }
         }
+    }
+
+    /// Poll a graph or entity data-change resource with O(1) idle cursor reuse, bounded
+    /// caller-visible change diffing, and pinned streaming fingerprint fallback on history
+    /// loss or diff budget exhaustion.
+    fn poll_scoped_data_resource(
+        &self,
+        ds: &Arc<crate::state::Dataset>,
+        p: &Principal,
+        uri: &str,
+        target: ScopedTarget<'_>,
+        cursor: &mut Option<DataCursor>,
+        ctrl: WatchControl<'_>,
+    ) -> ResourcePoll {
+        let instance = Arc::as_ptr(ds) as usize;
+        let Some(head) = head_commit_bounded(&ds.store, ctrl) else {
+            return ResourcePoll::TransientError;
+        };
+        #[cfg(test)]
+        {
+            let hook = AFTER_WATCH_HEAD_CAPTURE
+                .lock()
+                .get(&(ds.store.owner_dataset_id(), uri.to_string()))
+                .cloned();
+            if let Some(hook) = hook {
+                hook(uri, head);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = uri;
+        if let Some(c) = *cursor
+            && c.instance == instance
+            && c.commit == head
+        {
+            return ResourcePoll::State(c.state);
+        }
+        let fingerprint_at_head = || {
+            self.prepare_watch_view_at(ds, p, head, ctrl)
+                .and_then(|v| target.fingerprint(&v))
+        };
+        let (next_fp, next_rev) = match *cursor {
+            Some(c) if c.instance == instance && head > c.commit => {
+                match caller_visible_changed(
+                    self,
+                    ds,
+                    p,
+                    target.visibility(),
+                    (c.commit, head),
+                    ctrl,
+                ) {
+                    VisibilityDiff::Changed => {
+                        // Pin fingerprint strictly to `head` (r2 P2.4); on transient
+                        // failure, keep old cursor/state and retry next poll rather
+                        // than advancing commit with a stale or zero baseline.
+                        let Some(fp) = fingerprint_at_head() else {
+                            return ResourcePoll::TransientError;
+                        };
+                        (Some(fp), c.revision.wrapping_add(1))
+                    }
+                    VisibilityDiff::Unchanged => (c.extra, c.revision),
+                    VisibilityDiff::Failed => return ResourcePoll::TransientError,
+                    // History unretained: compare pinned streaming multiset hash at
+                    // `head` against the cursor's pinned baseline at `c.commit`.
+                    VisibilityDiff::HistoryUnavailable => {
+                        let Some(fp) = fingerprint_at_head() else {
+                            return ResourcePoll::TransientError;
+                        };
+                        let rev = if c.extra == Some(fp) {
+                            c.revision
+                        } else {
+                            c.revision.wrapping_add(1)
+                        };
+                        (Some(fp), rev)
+                    }
+                }
+            }
+            _ => {
+                let Some(fp) = fingerprint_at_head() else {
+                    return ResourcePoll::TransientError;
+                };
+                (Some(fp), 0)
+            }
+        };
+        let state = hash(&(instance, next_rev));
+        *cursor = Some(DataCursor {
+            instance,
+            commit: head,
+            extra: next_fp,
+            config: None,
+            revision: next_rev,
+            state,
+        });
+        ResourcePoll::State(state)
     }
 
     /// Evaluate the state of resource `uri` for `p`, updating `cursor` for data-change
@@ -977,10 +998,9 @@ impl McpServer {
         p: &Principal,
         uri: &str,
         cursor: &mut Option<DataCursor>,
-        deadline: Instant,
-        cancel: &Arc<AtomicBool>,
+        ctrl: WatchControl<'_>,
     ) -> ResourcePoll {
-        if cancelled_or_expired(deadline, cancel) {
+        if ctrl.cancelled_or_expired() {
             return ResourcePoll::TransientError;
         }
         let Some((name, kind, key)) = parse_uri(uri) else {
@@ -1008,7 +1028,7 @@ impl McpServer {
         let instance = Arc::as_ptr(&ds) as usize;
         match kind {
             Kind::Schema => {
-                let Some(head) = head_commit_bounded(&ds.store, deadline, cancel) else {
+                let Some(head) = head_commit_bounded(&ds.store, ctrl) else {
                     return ResourcePoll::TransientError;
                 };
                 ResourcePoll::State(hash(&(instance, head)))
@@ -1026,8 +1046,8 @@ impl McpServer {
                     &ds,
                     p,
                     default,
-                    deadline,
-                    cancel,
+                    ctrl.deadline,
+                    ctrl.cancel,
                 ) {
                     Some(state) => ResourcePoll::State(hash(&(instance, state))),
                     None => ResourcePoll::TransientError,
@@ -1040,7 +1060,7 @@ impl McpServer {
                 let Some(query) = key else {
                     return ResourcePoll::Unavailable;
                 };
-                if cancelled_or_expired(deadline, cancel) {
+                if ctrl.cancelled_or_expired() {
                     return ResourcePoll::TransientError;
                 }
                 // the definition the caller may read as this resource, as `read_resource`
@@ -1061,176 +1081,35 @@ impl McpServer {
                     *cursor = None;
                     return ResourcePoll::Unavailable;
                 }
-                let Some(head) = head_commit_bounded(&ds.store, deadline, cancel) else {
-                    return ResourcePoll::TransientError;
-                };
-                #[cfg(test)]
-                {
-                    let hook = AFTER_WATCH_HEAD_CAPTURE
-                        .lock()
-                        .get(&(ds.store.owner_dataset_id(), uri.to_string()))
-                        .cloned();
-                    if let Some(hook) = hook {
-                        hook(uri, head);
-                    }
-                }
-                if let Some(c) = *cursor
-                    && c.instance == instance
-                    && c.commit == head
-                {
-                    return ResourcePoll::State(c.state);
-                }
-                let (next_fp, next_rev) = match *cursor {
-                    Some(c) if c.instance == instance && head > c.commit => {
-                        match caller_visible_graph_changed(
-                            self,
-                            &ds,
-                            p,
-                            &target,
-                            (c.commit, head),
-                            deadline,
-                            cancel,
-                        ) {
-                            VisibilityDiff::Changed => {
-                                // Pin fingerprint strictly to `head` (r2 P2.4); on transient
-                                // failure, keep old cursor/state and retry next poll rather
-                                // than advancing commit with a stale or zero baseline.
-                                let Some(fp) = self
-                                    .prepare_watch_view_at(&ds, p, head, deadline, cancel)
-                                    .and_then(|v| v.fingerprint_graph(&target).ok())
-                                else {
-                                    return ResourcePoll::TransientError;
-                                };
-                                (Some(fp), c.revision.wrapping_add(1))
-                            }
-                            VisibilityDiff::Unchanged => (c.extra, c.revision),
-                            VisibilityDiff::Failed => return ResourcePoll::TransientError,
-                            // History unretained: compare pinned streaming multiset hash at
-                            // `head` against the cursor's pinned baseline at `c.commit`.
-                            VisibilityDiff::HistoryUnavailable => {
-                                let Some(fp) = self
-                                    .prepare_watch_view_at(&ds, p, head, deadline, cancel)
-                                    .and_then(|v| v.fingerprint_graph(&target).ok())
-                                else {
-                                    return ResourcePoll::TransientError;
-                                };
-                                if c.extra == Some(fp) {
-                                    (Some(fp), c.revision)
-                                } else {
-                                    (Some(fp), c.revision.wrapping_add(1))
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        let Some(fp) = self
-                            .prepare_watch_view_at(&ds, p, head, deadline, cancel)
-                            .and_then(|v| v.fingerprint_graph(&target).ok())
-                        else {
-                            return ResourcePoll::TransientError;
-                        };
-                        (Some(fp), 0)
-                    }
-                };
-                let state = hash(&(instance, next_rev));
-                *cursor = Some(DataCursor {
-                    instance,
-                    commit: head,
-                    extra: next_fp,
-                    config: None,
-                    revision: next_rev,
-                    state,
-                });
-                ResourcePoll::State(state)
+                self.poll_scoped_data_resource(
+                    &ds,
+                    p,
+                    uri,
+                    ScopedTarget::Graph(&target),
+                    cursor,
+                    ctrl,
+                )
             }
             Kind::Entity => {
                 let Some(entity) = key.and_then(parse_entity_target) else {
                     *cursor = None;
                     return ResourcePoll::Unavailable;
                 };
-                let Some(head) = head_commit_bounded(&ds.store, deadline, cancel) else {
-                    return ResourcePoll::TransientError;
-                };
-                #[cfg(test)]
-                {
-                    let hook = AFTER_WATCH_HEAD_CAPTURE
-                        .lock()
-                        .get(&(ds.store.owner_dataset_id(), uri.to_string()))
-                        .cloned();
-                    if let Some(hook) = hook {
-                        hook(uri, head);
-                    }
-                }
-                if let Some(c) = *cursor
-                    && c.instance == instance
-                    && c.commit == head
-                {
-                    return ResourcePoll::State(c.state);
-                }
-                let (next_fp, next_rev) = match *cursor {
-                    Some(c) if c.instance == instance && head > c.commit => {
-                        match caller_visible_entity_changed(
-                            self,
-                            &ds,
-                            p,
-                            &entity,
-                            (c.commit, head),
-                            deadline,
-                            cancel,
-                        ) {
-                            VisibilityDiff::Changed => {
-                                let Some(fp) = self
-                                    .prepare_watch_view_at(&ds, p, head, deadline, cancel)
-                                    .and_then(|v| v.fingerprint_entity(&entity).ok())
-                                else {
-                                    return ResourcePoll::TransientError;
-                                };
-                                (Some(fp), c.revision.wrapping_add(1))
-                            }
-                            VisibilityDiff::Unchanged => (c.extra, c.revision),
-                            VisibilityDiff::Failed => return ResourcePoll::TransientError,
-                            VisibilityDiff::HistoryUnavailable => {
-                                let Some(fp) = self
-                                    .prepare_watch_view_at(&ds, p, head, deadline, cancel)
-                                    .and_then(|v| v.fingerprint_entity(&entity).ok())
-                                else {
-                                    return ResourcePoll::TransientError;
-                                };
-                                if c.extra == Some(fp) {
-                                    (Some(fp), c.revision)
-                                } else {
-                                    (Some(fp), c.revision.wrapping_add(1))
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        let Some(fp) = self
-                            .prepare_watch_view_at(&ds, p, head, deadline, cancel)
-                            .and_then(|v| v.fingerprint_entity(&entity).ok())
-                        else {
-                            return ResourcePoll::TransientError;
-                        };
-                        (Some(fp), 0)
-                    }
-                };
-                let state = hash(&(instance, next_rev));
-                *cursor = Some(DataCursor {
-                    instance,
-                    commit: head,
-                    extra: next_fp,
-                    config: None,
-                    revision: next_rev,
-                    state,
-                });
-                ResourcePoll::State(state)
+                self.poll_scoped_data_resource(
+                    &ds,
+                    p,
+                    uri,
+                    ScopedTarget::Entity(&entity),
+                    cursor,
+                    ctrl,
+                )
             }
             Kind::QueryResults => {
                 let Some(query) = key else {
                     *cursor = None;
                     return ResourcePoll::Unavailable;
                 };
-                if cancelled_or_expired(deadline, cancel) {
+                if ctrl.cancelled_or_expired() {
                     return ResourcePoll::TransientError;
                 }
                 let Some(tool) = self.stored_tools(p).into_iter().find(|t| {
@@ -1239,7 +1118,7 @@ impl McpServer {
                     *cursor = None;
                     return ResourcePoll::Unavailable;
                 };
-                let Some(head) = head_commit_bounded(&ds.store, deadline, cancel) else {
+                let Some(head) = head_commit_bounded(&ds.store, ctrl) else {
                     return ResourcePoll::TransientError;
                 };
                 let ver = tool.stored.version.version;
@@ -1274,8 +1153,13 @@ impl McpServer {
                     && config.rdfs.is_none()
                     && config.mode.demand().is_none()
                 {
-                    match caller_visible_dataset_changed(
-                        self, &ds, p, c.commit, head, deadline, cancel,
+                    match caller_visible_changed(
+                        self,
+                        &ds,
+                        p,
+                        VisibilityScope::Dataset,
+                        (c.commit, head),
+                        ctrl,
                     ) {
                         VisibilityDiff::Unchanged => {
                             *cursor = Some(DataCursor { commit: head, ..c });
@@ -1291,8 +1175,7 @@ impl McpServer {
                     tool: &tool,
                     commit: head,
                     config: &config,
-                    deadline,
-                    cancel,
+                    ctrl,
                 }) else {
                     return ResourcePoll::TransientError;
                 };
@@ -1310,32 +1193,55 @@ impl McpServer {
         }
     }
 
+    /// Run a blocking watch task under an already-acquired MCP concurrency permit with
+    /// default timeout and drop-driven cancellation.
+    async fn spawn_bounded_watch<T, F>(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        f: F,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(McpServer, WatchControl<'_>) -> T + Send + 'static,
+    {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _drop_cancel = CancelOnDrop(cancel.clone());
+        let server = self.clone();
+        let deadline = Instant::now() + self.cfg().default_timeout();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let ctrl = WatchControl {
+                deadline,
+                cancel: &cancel,
+            };
+            f(server, ctrl)
+        })
+        .await
+        .ok()
+    }
+
     /// Blocking watcher constructor (used by in-process tests). Sanitizes and deduplicates
     /// URIs and runs with the configured default timeout.
     #[cfg(test)]
     pub fn watcher(&self, p: Principal, w: &Watch) -> Watcher {
         let cancel = Arc::new(AtomicBool::new(false));
-        let deadline = Instant::now() + self.cfg().default_timeout();
-        self.watcher_blocking(p, w, deadline, &cancel)
+        let ctrl = WatchControl {
+            deadline: Instant::now() + self.cfg().default_timeout(),
+            cancel: &cancel,
+        };
+        self.watcher_blocking(p, w, ctrl)
     }
 
-    fn watcher_blocking(
-        &self,
-        p: Principal,
-        w: &Watch,
-        deadline: Instant,
-        cancel: &Arc<AtomicBool>,
-    ) -> Watcher {
+    fn watcher_blocking(&self, p: Principal, w: &Watch, ctrl: WatchControl<'_>) -> Watcher {
         let uris = sanitize_watch_uris(&w.uris);
         let states = uris
             .into_iter()
             .map(|u| {
                 let mut cursor = None;
-                let state =
-                    match self.resource_state_with_cursor(&p, &u, &mut cursor, deadline, cancel) {
-                        ResourcePoll::State(s) => Some(s),
-                        ResourcePoll::Unavailable | ResourcePoll::TransientError => None,
-                    };
+                let state = match self.resource_state_with_cursor(&p, &u, &mut cursor, ctrl) {
+                    ResourcePoll::State(s) => Some(s),
+                    ResourcePoll::Unavailable | ResourcePoll::TransientError => None,
+                };
                 (u, state, cursor)
             })
             .collect();
@@ -1343,12 +1249,12 @@ impl McpServer {
             watch_tools: w.tools,
             watch_resources: w.resources,
             tools: if w.tools {
-                self.tools_state(&p, deadline, cancel)
+                self.tools_state(&p, ctrl)
             } else {
                 None
             },
             resources: if w.resources {
-                self.resources_state(&p, deadline, cancel)
+                self.resources_state(&p, ctrl)
             } else {
                 None
             },
@@ -1364,16 +1270,10 @@ impl McpServer {
     /// cancels cleanly if dropped.
     pub async fn watcher_async(&self, p: Principal, w: Watch) -> Option<Watcher> {
         let permit = self.shared.slots.clone().acquire_owned().await.ok()?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let _drop_cancel = CancelOnDrop(cancel.clone());
-        let server = self.clone();
-        let deadline = Instant::now() + self.cfg().default_timeout();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            server.watcher_blocking(p, &w, deadline, &cancel)
+        self.spawn_bounded_watch(permit, move |server, ctrl| {
+            server.watcher_blocking(p, &w, ctrl)
         })
         .await
-        .ok()
     }
 }
 
@@ -1404,19 +1304,15 @@ impl Watcher {
                 std::future::pending::<()>().await;
                 unreachable!()
             };
-            let cancel = Arc::new(AtomicBool::new(false));
-            let _drop_cancel = CancelOnDrop(cancel.clone());
-            let server = self.server.clone();
             let p = self.p.clone();
             let watch_tools = self.watch_tools;
             let watch_resources = self.watch_resources;
             let tools = self.tools;
             let resources = self.resources;
             let states = self.states.clone();
-            let deadline = Instant::now() + self.server.cfg().default_timeout();
-            if let Ok((next_tools, next_resources, next_states, found)) =
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
+            if let Some((next_tools, next_resources, next_states, found)) = self
+                .server
+                .spawn_bounded_watch(permit, move |server, ctrl| {
                     look_blocking(LookBlockingParams {
                         s: &server,
                         p: &p,
@@ -1425,8 +1321,7 @@ impl Watcher {
                         tools,
                         resources,
                         states,
-                        deadline,
-                        cancel: &cancel,
+                        ctrl,
                     })
                 })
                 .await
@@ -1453,8 +1348,7 @@ struct FingerprintQuery<'a> {
     tool: &'a super::stored::StoredTool,
     commit: u64,
     config: &'a QueryConfigSample,
-    deadline: Instant,
-    cancel: &'a Arc<AtomicBool>,
+    ctrl: WatchControl<'a>,
 }
 
 struct LookBlockingParams<'a> {
@@ -1465,8 +1359,7 @@ struct LookBlockingParams<'a> {
     tools: Option<u64>,
     resources: Option<u64>,
     states: Vec<(String, Option<u64>, Option<DataCursor>)>,
-    deadline: Instant,
-    cancel: &'a Arc<AtomicBool>,
+    ctrl: WatchControl<'a>,
 }
 
 fn look_blocking(params: LookBlockingParams<'_>) -> WatchSnap {
@@ -1478,13 +1371,12 @@ fn look_blocking(params: LookBlockingParams<'_>) -> WatchSnap {
         mut tools,
         mut resources,
         mut states,
-        deadline,
-        cancel,
+        ctrl,
     } = params;
     let mut found = Vec::new();
     if watch_tools
-        && !cancelled_or_expired(deadline, cancel)
-        && let Some(now) = s.tools_state(p, deadline, cancel)
+        && !ctrl.cancelled_or_expired()
+        && let Some(now) = s.tools_state(p, ctrl)
     {
         if tools.is_some_and(|last| now != last) {
             found.push(Change::Tools);
@@ -1492,8 +1384,8 @@ fn look_blocking(params: LookBlockingParams<'_>) -> WatchSnap {
         tools = Some(now);
     }
     if watch_resources
-        && !cancelled_or_expired(deadline, cancel)
-        && let Some(now) = s.resources_state(p, deadline, cancel)
+        && !ctrl.cancelled_or_expired()
+        && let Some(now) = s.resources_state(p, ctrl)
     {
         if resources.is_some_and(|last| now != last) {
             found.push(Change::Resources);
@@ -1501,10 +1393,10 @@ fn look_blocking(params: LookBlockingParams<'_>) -> WatchSnap {
         resources = Some(now);
     }
     for (uri, last, cursor) in &mut states {
-        if cancelled_or_expired(deadline, cancel) {
+        if ctrl.cancelled_or_expired() {
             break;
         }
-        match s.resource_state_with_cursor(p, uri, cursor, deadline, cancel) {
+        match s.resource_state_with_cursor(p, uri, cursor, ctrl) {
             ResourcePoll::State(now) => {
                 if Some(now) != *last {
                     found.push(Change::Updated(uri.clone()));
