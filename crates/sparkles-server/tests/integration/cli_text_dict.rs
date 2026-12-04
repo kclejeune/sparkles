@@ -1,9 +1,8 @@
 //! `sparkles text-dict`: install a dictionary from a local source, list it, and index and
 //! search a database with its analyzer, run as the real binary.
 
-use std::process::{Command, Output};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
+use crate::common;
+use std::process::Output;
 
 const FIXTURE: &str = r#"
 @prefix ex: <http://example.org/> .
@@ -14,19 +13,11 @@ ex:b rdfs:label "研究生"@zh .
 
 #[track_caller]
 fn expect(args: &[&str], dicts: &str, code: i32) -> Output {
-    let o = Command::new(BIN)
-        .args(args)
-        .env("SPARKLES_TEXT_DICTS", dicts)
-        .output()
-        .unwrap();
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
-    o
+    common::expect_exit(
+        common::cli().args(args).env("SPARKLES_TEXT_DICTS", dicts),
+        code,
+        args,
+    )
 }
 
 #[test]

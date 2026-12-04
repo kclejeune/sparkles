@@ -117,6 +117,9 @@ pub mod views;
 pub use views::start as start_views;
 pub mod schema;
 pub use schema::constraints::ShapesRequest;
+#[cfg(all(any(test, feature = "test-support"), feature = "auth"))]
+#[doc(hidden)]
+pub mod auth_test_support;
 #[cfg(test)]
 mod router_tests;
 pub mod sd;

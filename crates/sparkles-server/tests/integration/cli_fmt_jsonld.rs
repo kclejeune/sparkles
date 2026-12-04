@@ -3,11 +3,7 @@
 //! and the errors JSON-LD has beyond syntax (duplicate keys, comments) with their
 //! positions.
 
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
+use crate::common::{expect_fmt as expect, stderr, stdout, write_file as write};
 
 const DOC: &str = r#"{"name":"Alice","@id":"http://example.org/alice","@context":{"name":"http://schema.org/name","age":"http://schema.org/age"},"age":42}"#;
 
@@ -32,52 +28,6 @@ const SORTED: &str = r#"{
   "name": "Alice"
 }
 "#;
-
-/// `sparkles fmt ARGS` in `dir` with stdin, and the home and config directories inside it.
-fn fmt_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
-    let mut child = Command::new(BIN)
-        .arg("fmt")
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", dir)
-        .env("XDG_CONFIG_HOME", dir.join(".config"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    input.write_all(stdin.unwrap_or("").as_bytes()).unwrap();
-    drop(input);
-    child.wait_with_output().unwrap()
-}
-
-fn stdout(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
-#[track_caller]
-fn expect(dir: &Path, args: &[&str], stdin: Option<&str>, code: i32) -> Output {
-    let o = fmt_in(dir, args, stdin);
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        stdout(&o),
-        stderr(&o)
-    );
-    o
-}
-
-fn write(dir: &Path, rel: &str, text: &str) {
-    let p = dir.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, text).unwrap();
-}
 
 #[test]
 fn walks_check_and_sort() {

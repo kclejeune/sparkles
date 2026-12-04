@@ -2,33 +2,15 @@
 //! `serve --fuseki-config` as the real binary
 //! (spec G08), on Apache Jena's example configurations in `testsuite/fuseki/jena`.
 
-use crate::common;
+use crate::common::{self, BIN, run_in as run, stderr as err, stdout as out};
 
 use std::io::{Read as _, Write as _};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::PathBuf;
+use std::process::Command;
 use std::time::{Duration, Instant};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 
 fn jena() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testsuite/fuseki/jena")
-}
-
-fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap()
-}
-
-fn out(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
 fn example(name: &str) -> String {

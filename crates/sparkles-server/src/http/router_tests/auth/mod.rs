@@ -1,95 +1,26 @@
 //! Authentication and dataset-level authorization through the router.
 
 use super::*;
+#[allow(unused_imports)]
 use crate::auth::{Auth, Peer, token_hash};
+#[allow(unused_imports)]
 use axum::extract::ConnectInfo;
 use axum::http::HeaderMap;
-use base64::Engine;
+#[allow(unused_imports)]
+use sparkles_http::auth_test_support::{
+    self, ASK, AuthServer, Buf, Fixture, INSERT, R, audit_records, b, basic, bearer, call,
+    call_from, call_json_auth, call_json_user, capture_audit, config_text, csrf_of, default_peer,
+    delete_as, get_as, graphs_fixture as graphs, head, metric, mock_models, names,
+    password_session, patch_json_user, post_json_user, put_json_user, pw_hash,
+    raw_hash_password_with as hash_password_with, replace_declared_settings, sparql_csv_rows,
+    sparql_post_json, t_etl, t_old, t_prom, tok, update_as, user_pw,
+};
 use std::io::{Read as _, Write as _};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod audit;
 mod evidence;
 mod graphrag;
-pub(super) mod graphs {
-    use super::user_pw;
-
-    pub(crate) const DATA: &str = r#"@prefix ex: <http://ex/> .
-ex:d ex:p "default fox" .
-<http://ex/a/1> { ex:a1 ex:p "alpha fox" . ex:a1 ex:q ex:d . }
-<http://ex/a/2> { ex:a2 ex:p "alpha two" . }
-<http://ex/b/1> { ex:b1 ex:p "secret fox" . ex:b1 ex:q ex:a1 . ex:a1 ex:q ex:b1 . }
-"#;
-
-    pub(crate) fn users() -> String {
-        format!(
-            r#"
-[[users]]
-name = "gfull"
-password = "{gfull}"
-datasets = {{ graphs = "write" }}
-
-[[users]]
-name = "gra"
-password = "{gra}"
-[[users.grants]]
-dataset = "graphs"
-level = "read"
-graphs = ["http://ex/a/*"]
-
-[[users]]
-name = "grad"
-password = "{grad}"
-[[users.grants]]
-dataset = "graphs"
-level = "read"
-graphs = ["urn:x-arq:DefaultGraph", "http://ex/a/*"]
-[[users.grants]]
-dataset = "graphs"
-level = "write"
-graphs = ["http://ex/a/1"]
-
-[[users]]
-name = "gep"
-password = "{gep}"
-[[users.grants]]
-dataset = "graphs"
-level = "read"
-endpoints = ["gsp-r"]
-
-[[users]]
-name = "gupd"
-password = "{gupd}"
-[[users.grants]]
-dataset = "graphs"
-level = "write"
-endpoints = ["update"]
-
-[[users]]
-name = "gmix"
-password = "{gmix}"
-[[users.grants]]
-dataset = "graphs"
-level = "read"
-endpoints = ["query"]
-[[users.grants]]
-dataset = "graphs"
-level = "read"
-graphs = ["http://ex/a/1"]
-endpoints = ["gsp-r", "info"]
-"#,
-            gfull = user_pw("gfull"),
-            gra = user_pw("gra"),
-            grad = user_pw("grad"),
-            gep = user_pw("gep"),
-            gupd = user_pw("gupd"),
-            gmix = user_pw("gmix"),
-        )
-    }
-}
-mod helpers;
-use helpers::*;
 #[cfg(feature = "mcp")]
 mod mcp_oauth;
 #[cfg(feature = "mcp")]
@@ -214,257 +145,41 @@ mod tokens {
     }
 }
 
-/// Fast argon2id hash for in-process test fixtures (avoids exposing weak-cost hashing
-/// from `sparkles-runtime` outside `#[cfg(test)]`).
-pub(super) fn hash_password_with(password: &str, m: u32, t: u32, p: u32) -> anyhow::Result<String> {
-    use argon2::password_hash::PasswordHasher;
-    let params = argon2::Params::new(m, t, p, None).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    Ok(a.hash_password(password.as_bytes())
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .to_string())
-}
-
-pub(super) fn tok(c: char) -> String {
-    format!("spk_{}", c.to_string().repeat(43))
-}
-
-fn t_etl() -> String {
-    tok('A')
-}
-fn t_prom() -> String {
-    tok('B')
-}
-fn t_old() -> String {
-    tok('C')
-}
-
-/// Fixture options.
-#[derive(Clone)]
-pub(super) struct Fixture {
-    pub enabled: bool,
-    pub read_only: bool,
-    /// bob's `wiki = "write"` grant
-    pub bob_wiki: bool,
-    /// bob's `"team-*" = "read"` grant
-    pub bob_team: bool,
-    pub public_url: &'static str,
-    /// more TOML (`[oidc]`, `[proxy]`, …)
-    pub extra: String,
-    /// the values of `--gsp-direct-naming`
-    pub gsp_direct_naming: Vec<String>,
-    /// `serve --mcp` with these more MCP flags; `None`: no MCP endpoint
-    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
-    pub mcp: Option<Vec<&'static str>>,
-    /// `--rate-limit` values (`query@ds=1/min`); empty: no rate limiter
-    pub rate_limits: Vec<&'static str>,
-}
-
-impl Default for Fixture {
-    fn default() -> Self {
-        Fixture {
-            enabled: true,
-            read_only: false,
-            bob_wiki: true,
-            bob_team: true,
-            public_url: "http://localhost:3030",
-            extra: String::new(),
-            gsp_direct_naming: Vec::new(),
-            mcp: None,
-            rate_limits: Vec::new(),
-        }
-    }
-}
-
-/// The fixture policy: anonymous reads `public`; alice is server-admin; bob writes
-/// `wiki` and reads `team-*`; carol administers `wiki` and `wiki-*`; static tokens
-/// `etl` (writes wiki), `prometheus` (metrics) and `old` (expired); OIDC and proxy
-/// identities in group `sparkles` are admitted, and `kg-editors` write `wiki`.
-pub(super) fn config_text(f: &Fixture) -> String {
-    let mut bob = Vec::new();
-    if f.bob_wiki {
-        bob.push(r#"wiki = "write""#);
-    }
-    if f.bob_team {
-        bob.push(r#""team-*" = "read""#);
-    }
-    format!(
-        r#"
-version = 1
-
-[server]
-public_url = "{public_url}"
-
-[anonymous]
-datasets = {{ public = "read" }}
-
-[roles.wiki-editors]
-datasets = {{ wiki = "write" }}
-
-[[users]]
-name = "alice"
-password = "{alice}"
-server = ["server-admin"]
-
-[[users]]
-name = "bob"
-password = "{bob_pw}"
-datasets = {{ {bob} }}
-
-[[users]]
-name = "carol"
-password = "{carol}"
-datasets = {{ wiki = "admin", "wiki-*" = "admin" }}
-
-[[tokens]]
-name = "etl"
-hash = "{etl}"
-datasets = {{ wiki = "write" }}
-
-[[tokens]]
-name = "prometheus"
-hash = "{prom}"
-server = ["metrics"]
-
-[[tokens]]
-name = "old"
-hash = "{old}"
-datasets = {{ wiki = "read" }}
-expires = "2020-01-01T00:00:00Z"
-
-[external]
-allowed_groups = ["sparkles"]
-[external.group_roles]
-"kg-editors" = ["wiki-editors"]
-
-[cors]
-origins = ["https://yasgui.example"]
-{extra}
-"#,
-        public_url = f.public_url,
-        alice = user_pw("alice"),
-        bob_pw = user_pw("bob"),
-        bob = bob.join(", "),
-        carol = user_pw("carol"),
-        etl = token_hash(&t_etl()),
-        prom = token_hash(&t_prom()),
-        old = token_hash(&t_old()),
-        extra = f.extra,
-    )
-}
-
-pub(super) struct AuthServer {
-    pub dir: tempfile::TempDir,
-    pub config: PathBuf,
-    pub state: Arc<AppState>,
-    pub app: Router,
-    pub fixture: Fixture,
-}
-
-impl AuthServer {
-    pub fn auth(&self) -> Arc<Auth> {
-        self.state.auth.clone().unwrap()
-    }
-
-    /// Rewrite the configuration file.
-    pub fn write_config(&self, f: &Fixture) {
-        std::fs::write(&self.config, config_text(f)).unwrap();
-    }
-
-    /// A new server state from the same data directory and configuration (a restart).
-    #[allow(dead_code)]
-    pub fn restart(self) -> AuthServer {
-        let AuthServer {
-            dir,
-            config,
-            state,
-            fixture,
-            app,
-        } = self;
-        crate::auth::flush(&state);
-        drop(app);
-        drop(state);
-        let (state, app) = open_state(dir.path(), &config, &fixture);
-        AuthServer {
-            dir,
-            config,
-            state,
-            app,
-            fixture,
-        }
-    }
-}
-
 fn open_state(
     dir: &std::path::Path,
     config: &std::path::Path,
     f: &Fixture,
 ) -> (Arc<AppState>, Router) {
-    let mut st = AppState::new(dir, StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    st.read_only = f.read_only;
-    st.gsp_direct_naming = crate::state::GspDirectNaming::parse(&f.gsp_direct_naming).unwrap();
-    // SERVICE and LOAD tests call a listener on 127.0.0.1
-    st.outbound.allow_private = true;
-    if f.enabled {
-        st.auth = Some(Arc::new(Auth::open(config, dir).unwrap().0));
-    }
-    if !f.rate_limits.is_empty() {
-        let sources = crate::ratelimit::Sources {
-            flags: f.rate_limits.iter().map(|s| s.to_string()).collect(),
-            auth: f.enabled,
-            ..Default::default()
-        };
-        st.rate_limit = sources.load().unwrap().map(|cfg| {
-            Arc::new(
-                crate::ratelimit::RateLimiter::new(&cfg)
-                    .unwrap()
-                    .with_keyer(Arc::new(crate::auth::PrincipalKeyer)),
-            )
-        });
-    }
-    #[cfg(feature = "mcp")]
-    if let Some(flags) = &f.mcp {
-        #[derive(clap::Parser)]
-        struct Flags {
-            #[command(flatten)]
-            mcp: crate::mcp::http::ServeArgs,
-        }
-        use clap::Parser;
-        let args = ["serve", "--mcp"].into_iter().chain(flags.iter().copied());
-        crate::mcp::http::set_conf(
-            &st,
-            Some(Arc::new(
-                Flags::parse_from(args).mcp.conf(&st).unwrap().unwrap(),
-            )),
-        )
-        .unwrap();
-    }
-    let st = Arc::new(st);
-    for name in ["wiki", "team-a", "secret", "public"] {
-        let ds = st.attach(name, DbType::Mem, None).unwrap();
-        load_rdf(
-            &ds.store,
-            &format!("<http://ex.org/{name}> <http://ex.org/p> \"1\" ."),
-            oxrdfio::RdfFormat::NTriples,
-        );
-    }
-    st.set_phase(crate::obs::Phase::Ready);
-    let app = router(st.clone());
-    (st, app)
+    auth_test_support::open_state_with(
+        dir,
+        config,
+        f,
+        |d| auth_test_support::default_app_state(d, StoreOptions::default()),
+        |_st, _f| {
+            #[cfg(feature = "mcp")]
+            if let Some(flags) = &_f.mcp {
+                #[derive(clap::Parser)]
+                struct Flags {
+                    #[command(flatten)]
+                    mcp: crate::mcp::http::ServeArgs,
+                }
+                use clap::Parser;
+                let args = ["serve", "--mcp"].into_iter().chain(flags.iter().copied());
+                crate::mcp::http::set_conf(
+                    _st,
+                    Some(Arc::new(
+                        Flags::parse_from(args).mcp.conf(_st).unwrap().unwrap(),
+                    )),
+                )
+                .unwrap();
+            }
+        },
+        router,
+    )
 }
 
 pub(super) fn build(f: Fixture) -> AuthServer {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("auth.toml");
-    std::fs::write(&config, config_text(&f)).unwrap();
-    let (state, app) = open_state(dir.path(), &config, &f);
-    AuthServer {
-        dir,
-        config,
-        state,
-        app,
-        fixture: f,
-    }
+    AuthServer::build(f, open_state)
 }
 
 fn auth_server_with(enabled: bool, read_only: bool) -> AuthServer {
@@ -479,191 +194,44 @@ pub(super) fn auth_server() -> AuthServer {
     auth_server_with(true, false)
 }
 
-pub(super) fn basic(user: &str, pw: &str) -> String {
-    format!(
-        "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}"))
-    )
-}
-
-pub(super) fn b(user: &str) -> String {
-    basic(user, &format!("{user}-pw"))
-}
-
-pub(super) fn bearer(t: &str) -> String {
-    format!("Bearer {t}")
-}
-
-pub(super) struct R {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    pub body: Vec<u8>,
-}
-
-impl R {
-    pub fn json(&self) -> J {
-        serde_json::from_slice(&self.body)
-            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&self.body)))
-    }
-    pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
-    }
-    /// The JSON error body without its `requestId` (which differs per request).
-    pub fn err(&self) -> J {
-        let mut j = self.json();
-        assert!(j["requestId"].is_string(), "no requestId in {j}");
-        j.as_object_mut().unwrap().remove("requestId");
-        j
-    }
-    pub fn all(&self, name: &str) -> Vec<String> {
-        self.headers
-            .get_all(name)
-            .iter()
-            .map(|v| v.to_str().unwrap().to_string())
-            .collect()
-    }
-    pub fn header(&self, name: &str) -> String {
-        self.all(name).into_iter().next().unwrap_or_default()
-    }
-    /// The `name=value` of the `Set-Cookie` for cookie `name` or `__Host-name`
-    /// (without attributes).
-    pub fn cookie(&self, name: &str) -> Option<String> {
-        self.set_cookie(name)
-            .map(|c| c.split(';').next().unwrap().to_string())
-    }
-    /// The whole `Set-Cookie` value for cookie `name` or `__Host-name`.
-    pub fn set_cookie(&self, name: &str) -> Option<String> {
-        self.all("set-cookie").into_iter().find(|c| {
-            c.starts_with(&format!("{name}=")) || c.starts_with(&format!("__Host-{name}="))
-        })
-    }
-}
-
-/// The peer of test requests unless stated: not a trusted proxy.
-pub(super) fn default_peer() -> Peer {
-    Peer::Tcp("127.0.0.2:1".parse().unwrap())
-}
-
-pub(super) async fn call_from(
-    app: &Router,
-    peer: Peer,
-    method: &str,
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: &str,
-) -> R {
-    let mut req = Request::builder()
-        .method(method)
-        .uri(uri)
-        .extension(ConnectInfo(peer));
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let res = app
-        .clone()
-        .oneshot(req.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap();
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
-        .await
-        .unwrap()
-        .to_vec();
-    R {
-        status,
-        headers,
-        body,
-    }
-}
-
-pub(super) async fn call(
-    app: &Router,
-    method: &str,
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: &str,
-) -> R {
-    call_from(app, default_peer(), method, uri, headers, body).await
-}
-
-pub(super) async fn get_as(app: &Router, uri: &str, auth: Option<&str>) -> R {
-    match auth {
-        Some(a) => call(app, "GET", uri, &[("authorization", a)], "").await,
-        None => call(app, "GET", uri, &[], "").await,
-    }
-}
-
-pub(super) async fn update_as(app: &Router, ds: &str, auth: &str, update: &str) -> R {
-    call(
-        app,
-        "POST",
-        &format!("/{ds}/update"),
-        &[
-            ("authorization", auth),
-            ("content-type", "application/sparql-update"),
-        ],
-        update,
-    )
-    .await
-}
-
-pub(super) const ASK: &str = "/sparql?query=ASK%7B%7D";
-pub(super) const INSERT: &str = "INSERT DATA { <a:a> <a:b> <a:c> }";
-
-pub(super) fn head(st: &AppState, ds: &str) -> u64 {
-    st.get(ds).unwrap().store.head_commit().seq
-}
-
-pub(super) fn names(v: &J) -> Vec<String> {
-    let mut n: Vec<String> = v["datasets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d["name"].as_str().unwrap().to_string())
-        .collect();
-    n.sort();
-    n
-}
-
-/// A UI session: `Cookie` value and CSRF token, from a password login as `user`.
-pub(super) async fn password_session(s: &AuthServer, user: &str) -> (String, String) {
-    let r = call(
-        &s.app,
-        "POST",
-        "/$/auth/login",
-        &[
-            ("content-type", "application/json"),
-            ("origin", s.fixture.public_url),
-        ],
-        &format!(r#"{{"user":"{user}","password":"{user}-pw"}}"#),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
-    let cookie = r.cookie("sparkles_session").unwrap();
-    let csrf = csrf_of(&s.app, &cookie).await;
-    (cookie, csrf)
-}
-
-/// The whoami `csrfToken` of a session cookie.
-pub(super) async fn csrf_of(app: &Router, cookie: &str) -> String {
-    let who = call(app, "GET", "/$/whoami", &[("cookie", cookie)], "")
-        .await
-        .json();
-    who["csrfToken"].as_str().unwrap().to_string()
-}
-
-/// The value of an `sparkles_auth_*` or other metric line.
 #[allow(dead_code)]
-pub(super) async fn metric(app: &Router, line_prefix: &str) -> u64 {
-    let m = get_as(app, "/$/metrics", Some(&bearer(&t_prom())))
-        .await
-        .text();
-    m.lines()
-        .find(|l| l.starts_with(line_prefix))
-        .and_then(|l| l.rsplit(' ').next())
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| panic!("no metric {line_prefix} in\n{m}"))
+pub(super) fn build_extra(extra: impl Into<String>) -> AuthServer {
+    auth_test_support::build_extra_with(extra, open_state)
+}
+
+#[allow(dead_code)]
+pub(super) fn build_with_dataset(
+    extra: impl Into<String>,
+    ds_name: &str,
+    kind: DbType,
+    data: &str,
+    format: oxrdfio::RdfFormat,
+) -> AuthServer {
+    auth_test_support::build_with_dataset_and(extra, ds_name, kind, data, format, open_state)
+}
+
+#[allow(dead_code)]
+pub(super) fn build_custom_auth(
+    extra: impl Into<String>,
+    opts: StoreOptions,
+    ds_name: &str,
+    data: &str,
+    format: oxrdfio::RdfFormat,
+) -> (tempfile::TempDir, Arc<AppState>, Router) {
+    auth_test_support::build_custom_auth_with(
+        extra,
+        opts,
+        ds_name,
+        data,
+        format,
+        |dir, opts| {
+            let builder = crate::state::AppStateBuilder::new(dir, opts, Duration::from_secs(30));
+            #[cfg(feature = "mcp")]
+            let builder = sparkles_assist::configure_builder(builder);
+            builder.build().unwrap()
+        },
+        router,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1620,27 +1188,6 @@ async fn task_messages_show_paths_to_server_admins_only() {
     assert_eq!(t["message"], "backup written to …/wiki.nq.zst (1 KiB)");
     let alice = get_as(&s.app, &format!("/$/tasks/{id}"), Some(&b("alice"))).await;
     assert_eq!(alice.json()["message"], msg.as_str());
-}
-
-/// Collects everything the subscriber writes.
-#[derive(Clone, Default)]
-struct Buf(Arc<parking_lot::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Buf {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
-    type Writer = Buf;
-    fn make_writer(&'a self) -> Buf {
-        self.clone()
-    }
 }
 
 #[test]

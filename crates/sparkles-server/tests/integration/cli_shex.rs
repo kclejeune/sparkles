@@ -2,11 +2,11 @@
 //! 2 usage, parse and schema errors), report formats, imports relative to the schema
 //! file, and `parse` (ShExC and ShExJ out, and back).
 
+use crate::common::{self, BIN, stderr as err, stdout as out};
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 
 const DATA: &str = r#"@prefix ex: <http://ex.org/> .
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .
@@ -23,20 +23,7 @@ ex:Person { foaf:name xsd:string ; foaf:knows @ex:Person * }
 ";
 
 fn shex(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .arg("shex")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap()
-}
-
-fn out(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
+    common::cli_in(dir).arg("shex").args(args).output().unwrap()
 }
 
 fn setup() -> tempfile::TempDir {

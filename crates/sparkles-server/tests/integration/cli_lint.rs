@@ -2,39 +2,13 @@
 //! `--fix` on files and stdin, `--rule` and the config file's `[lint]` table, directory
 //! walks and `--list-rules`.
 
-use std::io::Write as _;
+use crate::common::{self, run_in as run, stderr as err, stdout as out};
+
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
-
-fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap()
-}
+use std::process::Output;
 
 fn run_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
-    let mut c = Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-    c.wait_with_output().unwrap()
-}
-
-fn out(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
+    common::run_stdin_in(dir, args, input.as_bytes())
 }
 
 const QUERY: &str = "PREFIX ex: <http://example.org/>\nPREFIX unused: <http://u/>\nSELECT ?s ?name { ?s ex:name ?n FILTER(?n = \"x\"@en-us) }\n";

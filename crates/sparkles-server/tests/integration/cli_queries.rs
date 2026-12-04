@@ -2,10 +2,10 @@
 //! stored query, a run that follows the database's DESCRIBE setting and RDFS on read as
 //! the server does, and a `queries.json` that cannot be read.
 
-use std::path::Path;
-use std::process::{Command, Output};
+use crate::common::{self, run_in as sparkles, stdout as out};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
+use std::path::Path;
+use std::process::Output;
 
 const DATA: &str = r#"@prefix ex: <http://ex.org/> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -14,29 +14,12 @@ ex:al a ex:Student ; ex:age 41 .
 ex:bo ex:knows ex:al .
 "#;
 
-fn sparkles(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap()
-}
-
 /// Run and check the exit code; the output.
+#[track_caller]
 fn expect(dir: &Path, args: &[&str], code: i32) -> Output {
     let o = sparkles(dir, args);
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "sparkles {args:?}\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
+    common::assert_exit_code(&o, code, args);
     o
-}
-
-fn out(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
 fn setup() -> tempfile::TempDir {

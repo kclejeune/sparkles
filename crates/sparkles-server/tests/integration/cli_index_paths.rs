@@ -1,14 +1,13 @@
 //! The explicit index paths share the legacy CLI's reports, statuses, and store changes.
 
+use crate::common;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
-
 fn cli(args: &[&str]) -> Command {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = common::cli();
     cmd.args(args)
         .env_remove("SPARKLES_SERVER")
         .env_remove("SPARKLES_TOKEN")
@@ -22,15 +21,7 @@ fn cli(args: &[&str]) -> Command {
 
 #[track_caller]
 fn expect(args: &[&str], code: i32) -> Output {
-    let out = cli(args).output().unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    out
+    common::expect_exit(&mut cli(args), code, args)
 }
 
 #[track_caller]

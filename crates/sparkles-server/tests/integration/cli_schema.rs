@@ -1,10 +1,7 @@
 //! `sparkles schema` run as the real binary: subject classes per predicate and the
 //! SHACL constraints layer, from a shapes graph and from the write-time validation.
 
-use std::path::Path;
-use std::process::{Command, Output};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
+use crate::common::{run_in as sparkles, stderr as err, stdout as out};
 
 const DATA: &str = r#"@prefix ex: <http://ex.org/> .
 @prefix sh: <http://www.w3.org/ns/shacl#> .
@@ -17,22 +14,6 @@ ex:shapes {
     sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:datatype xsd:string ] .
 }
 "#;
-
-fn sparkles(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap()
-}
-
-fn out(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
 
 #[test]
 fn subject_classes_and_constraints() {

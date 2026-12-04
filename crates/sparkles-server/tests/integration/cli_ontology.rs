@@ -2,10 +2,10 @@
 //! profile checks of a database, and the check of a file, whose exit status says
 //! whether the ontology is in the profiles asked for.
 
+use crate::common::{BIN, run_local as sparkles, stderr as err, stdout as out};
+
 use std::path::Path;
 use std::process::{Command, Output};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 
 const DATA: &str = r#"@prefix : <http://ex.org/> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
@@ -15,23 +15,6 @@ const DATA: &str = r#"@prefix : <http://ex.org/> .
 :teaches a owl:ObjectProperty .
 :Professor rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :teaches ; owl:someValuesFrom :Course ] .
 "#;
-
-fn sparkles(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .env_remove("SPARKLES_SERVER")
-        .output()
-        .unwrap()
-}
-
-fn out(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
 
 #[test]
 fn summary_axioms_edit_and_check_a_database() {

@@ -2,10 +2,9 @@
 //! file.shaclc`, `sparkles validation --shapes file.shaclc` (stored as Turtle) and
 //! `sparkles schema --draft-shapes --format shaclc`.
 
+use crate::common::{self, BIN, combined_output as text};
 use std::path::Path;
 use std::process::{Command, Output};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 
 const DATA: &str = r#"@prefix ex: <http://ex.org/> . @prefix foaf: <http://xmlns.com/foaf/0.1/> .
 ex:alice a ex:Person ; foaf:name "Alice" ; foaf:age 30 .
@@ -22,21 +21,12 @@ shape ex:PersonShape -> ex:Person {
 ";
 
 fn sparkles(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
+    common::cli_in(dir)
         .args(args)
-        .current_dir(dir)
         .env_remove("RUST_BACKTRACE")
         .env_remove("RUST_LIB_BACKTRACE")
         .output()
         .unwrap()
-}
-
-fn text(o: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    )
 }
 
 #[test]

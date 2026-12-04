@@ -1,17 +1,209 @@
 //! Launch a CLI test server and learn the port from this child's own startup log.
 
 use regex::Regex;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+#[allow(dead_code)]
+pub const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
+
+/// Start a `Command` targeting the compiled `sparkles` binary.
+#[allow(dead_code)]
+pub fn cli() -> Command {
+    Command::new(BIN)
+}
+
+/// Start a `Command` targeting `sparkles` with its working directory set to `dir`.
+#[allow(dead_code)]
+pub fn cli_in(dir: &Path) -> Command {
+    let mut cmd = cli();
+    cmd.current_dir(dir);
+    cmd
+}
+
+/// Start a `Command` targeting `sparkles` in `dir`, with `HOME` and `XDG_CONFIG_HOME` isolated
+/// inside `dir`.
+#[allow(dead_code)]
+pub fn cli_isolated_in(dir: &Path) -> Command {
+    let mut cmd = cli_in(dir);
+    cmd.env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"));
+    cmd
+}
+
+/// Run `sparkles` in `dir` with `args` and return its captured output.
+#[allow(dead_code)]
+pub fn run_in(dir: &Path, args: &[&str]) -> Output {
+    cli_in(dir).args(args).output().unwrap()
+}
+
+/// Run `sparkles` in `dir` with `args` and `SPARKLES_SERVER` cleared from the environment.
+#[allow(dead_code)]
+pub fn run_local(dir: &Path, args: &[&str]) -> Output {
+    cli_in(dir)
+        .args(args)
+        .env_remove("SPARKLES_SERVER")
+        .output()
+        .unwrap()
+}
+
+/// Spawn `cmd` with piped stdin/stdout/stderr, write `stdin` bytes, and collect its [`Output`].
+#[allow(dead_code)]
+pub fn run_with_stdin(cmd: &mut Command, stdin: &[u8]) -> Output {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    // A run that does not read stdin may close it early.
+    let _ = input.write_all(stdin);
+    drop(input);
+    child.wait_with_output().unwrap()
+}
+
+/// Run `sparkles` in `dir` with `args` and `stdin` bytes piped to standard input.
+#[allow(dead_code)]
+pub fn run_stdin_in(dir: &Path, args: &[&str], stdin: &[u8]) -> Output {
+    let mut cmd = cli_in(dir);
+    cmd.args(args);
+    run_with_stdin(&mut cmd, stdin)
+}
+
+/// Run `sparkles fmt <args>` in `dir` with isolated `HOME`/`XDG_CONFIG_HOME`, optional `stdin`,
+/// and extra environment variables `env`.
+#[allow(dead_code)]
+pub fn run_fmt_env<V: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    env: &[(&str, V)],
+) -> Output {
+    let mut cmd = cli_isolated_in(dir);
+    cmd.arg("fmt").args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    run_with_stdin(&mut cmd, stdin.unwrap_or("").as_bytes())
+}
+
+/// Run `sparkles fmt <args>` in `dir` with isolated `HOME`/`XDG_CONFIG_HOME` and optional `stdin`.
+#[allow(dead_code)]
+pub fn run_fmt(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+    run_fmt_env::<&str>(dir, args, stdin, &[])
+}
+
+/// Decode `o.stdout` as lossy UTF-8.
+#[allow(dead_code)]
+pub fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// Decode `o.stderr` as lossy UTF-8.
+#[allow(dead_code)]
+pub fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// Concatenate lossy UTF-8 stdout and stderr for diagnostics assertions.
+#[allow(dead_code)]
+pub fn combined_output(o: &Output) -> String {
+    format!("{}{}", stdout(o), stderr(o))
+}
+
+/// Assert that `o` exited with status `code`, reporting `context`, stdout, and stderr on failure.
+#[allow(dead_code)]
+#[track_caller]
+pub fn assert_exit_code(o: &Output, code: i32, context: &[&str]) {
+    assert_eq!(
+        o.status.code(),
+        Some(code),
+        "{context:?}\nstdout: {}\nstderr: {}",
+        stdout(o),
+        stderr(o)
+    );
+}
+
+/// Assert that `o` exited successfully, reporting `context`, stdout, and stderr on failure.
+#[allow(dead_code)]
+#[track_caller]
+pub fn assert_success(o: &Output, context: &[&str]) {
+    assert!(
+        o.status.success(),
+        "{context:?}\nstdout: {}\nstderr: {}",
+        stdout(o),
+        stderr(o)
+    );
+}
+
+/// Execute `cmd`, assert exit status `code`, and return its [`Output`].
+#[allow(dead_code)]
+#[track_caller]
+pub fn expect_exit(cmd: &mut Command, code: i32, context: &[&str]) -> Output {
+    let o = cmd.output().unwrap();
+    assert_exit_code(&o, code, context);
+    o
+}
+
+/// Execute `cmd`, assert exit success, and return its [`Output`].
+#[allow(dead_code)]
+#[track_caller]
+pub fn expect_ok(cmd: &mut Command, context: &[&str]) -> Output {
+    let o = cmd.output().unwrap();
+    assert_success(&o, context);
+    o
+}
+
+/// Run `sparkles fmt <args>` with `env`, assert exit status `code`, and return its [`Output`].
+#[allow(dead_code)]
+#[track_caller]
+pub fn expect_fmt_env<V: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    env: &[(&str, V)],
+    code: i32,
+) -> Output {
+    let o = run_fmt_env(dir, args, stdin, env);
+    assert_exit_code(&o, code, args);
+    o
+}
+
+/// Run `sparkles fmt <args>`, assert exit status `code`, and return its [`Output`].
+#[allow(dead_code)]
+#[track_caller]
+pub fn expect_fmt(dir: &Path, args: &[&str], stdin: Option<&str>, code: i32) -> Output {
+    let o = run_fmt(dir, args, stdin);
+    assert_exit_code(&o, code, args);
+    o
+}
+
+/// Write `text` to `dir.join(rel)`, creating parent directories as needed.
+#[allow(dead_code)]
+pub fn write_file(dir: &Path, rel: &str, text: &str) {
+    let p = dir.join(rel);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(p, text).unwrap();
+}
+
+/// Read `dir.join(rel)` as a UTF-8 string.
+#[allow(dead_code)]
+pub fn read_file(dir: &Path, rel: &str) -> String {
+    std::fs::read_to_string(dir.join(rel)).unwrap()
+}
+
 pub fn serve() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sparkles"));
+    let mut command = cli();
     command
         .args(["serve", "--host", "127.0.0.1", "--port", "0"])
         .env(

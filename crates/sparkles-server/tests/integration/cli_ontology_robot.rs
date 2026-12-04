@@ -2,11 +2,10 @@
 //! chains: the outputs, the chain against the same commands run through files, ROBOT's
 //! errors and the exit statuses.
 
+use crate::common::{run_local as sparkles, stderr as err, stdout as out};
+
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::{Command, Output};
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 
 const ONTO: &str = r#"Prefix(:=<http://ex.org/>)
 Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
@@ -38,23 +37,6 @@ DisjointClasses(:B :C)
 SubClassOf(:X :B)
 )
 "#;
-
-fn sparkles(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .env_remove("SPARKLES_SERVER")
-        .output()
-        .unwrap()
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
-fn out(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
 
 /// The axiom lines of a functional-style document.
 fn axioms(path: &Path) -> BTreeSet<String> {

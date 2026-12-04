@@ -1,19 +1,18 @@
 //! Offline branch relinking through the actual CLI and fresh database opens.
 
+use crate::common::{self, stderr};
+
 use serde_json::Value;
 use sparkles::history::At;
 use sparkles::store::{Snapshot, Store};
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
-
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
+    common::cli_in(dir)
         .args(args)
-        .current_dir(dir)
         .env_remove("SPARKLES_SERVER")
         .env_remove("SPARKLES_BACKUP_CONFIG")
         .env("XDG_CONFIG_HOME", dir.join("config"))
@@ -22,13 +21,10 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
+#[track_caller]
 fn ok(dir: &Path, args: &[&str]) -> Output {
     let output = run(dir, args);
-    assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+    common::assert_success(&output, args);
     output
 }
 

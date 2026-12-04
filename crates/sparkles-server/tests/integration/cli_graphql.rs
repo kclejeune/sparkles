@@ -1,11 +1,10 @@
 //! `sparkles graphql` run as the real binary: a draft from the data, installing it,
 //! running documents, versions and exit statuses.
 
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use crate::common::{self, run_in as sparkles, stderr as err, stdout as out};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
+use std::path::Path;
+use std::process::Output;
 
 const DATA: &str = r#"@prefix ex: <http://example.org/> .
 ex:a a ex:Person ; ex:name "Ann" ; ex:age 31 ; ex:knows ex:b, ex:c .
@@ -13,33 +12,8 @@ ex:b a ex:Person ; ex:name "Bob" ; ex:age 25 .
 ex:c a ex:Person ; ex:name "Cy" ; ex:age 40 .
 "#;
 
-fn sparkles(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap()
-}
-
 fn with_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
-    let mut c = Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-    c.wait_with_output().unwrap()
-}
-
-fn out(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
+    common::run_stdin_in(dir, args, input.as_bytes())
 }
 
 #[test]

@@ -1,31 +1,22 @@
 //! `sparkles vector`: create, list, status, rebuild and drop vector indexes, run as the
 //! real binary against a local database and against a server.
 
-#[cfg(feature = "auth")]
-use crate::common;
+use crate::common::{self, BIN};
 
 use serde_json::Value as J;
 use std::path::Path;
 use std::process::{Command, Output};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
-
 #[track_caller]
 fn expect(args: &[&str], code: i32) -> Output {
-    let o = Command::new(BIN)
-        .args(args)
-        .env_remove("SPARKLES_SERVER")
-        .env_remove("SPARKLES_TOKEN")
-        .output()
-        .unwrap();
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
-    o
+    common::expect_exit(
+        common::cli()
+            .args(args)
+            .env_remove("SPARKLES_SERVER")
+            .env_remove("SPARKLES_TOKEN"),
+        code,
+        args,
+    )
 }
 
 fn fixture(n: usize) -> String {

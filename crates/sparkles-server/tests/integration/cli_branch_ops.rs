@@ -2,31 +2,15 @@
 //! --squash`, `sparkles revert`, `sparkles cherry-pick`, renames, deletions that
 //! re-parent, and exempt predicates.
 
+use crate::common::{self, run_local as run, stderr as err, stdout as out};
+
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
-
-fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .env_remove("SPARKLES_SERVER")
-        .output()
-        .unwrap()
-}
-
-fn out(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
+#[track_caller]
 fn ok(dir: &Path, args: &[&str]) -> Output {
     let o = run(dir, args);
-    assert!(o.status.success(), "{args:?}: {}{}", out(&o), err(&o));
+    common::assert_success(&o, args);
     o
 }
 

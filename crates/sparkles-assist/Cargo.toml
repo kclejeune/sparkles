@@ -50,8 +50,8 @@ tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
 sparkles = { workspace = true, features = ["failpoints"] }
 sparkles-runtime = { workspace = true, features = ["failpoints"] }
+sparkles-http = { workspace = true, features = ["test-support"] }
 sparkles-mcp = { workspace = true, features = ["failpoints"] }
-argon2 = "0.6"
 tower.workspace = true
 tempfile.workspace = true
 base64.workspace = true

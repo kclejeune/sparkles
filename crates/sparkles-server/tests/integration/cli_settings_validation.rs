@@ -1,14 +1,12 @@
 //! Compare the two CLI spellings against real local stores.
 
+use crate::common;
 use std::path::Path;
 use std::process::{Command, Output};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
-
 fn command(dir: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(BIN);
-    cmd.current_dir(dir)
-        .args(args)
+    let mut cmd = common::cli_in(dir);
+    cmd.args(args)
         .env_remove("SPARKLES_SERVER")
         .env_remove("RUST_LOG")
         .env_remove("RUST_BACKTRACE")
@@ -20,14 +18,9 @@ fn run(dir: &Path, args: &[&str]) -> Output {
     command(dir, args).output().unwrap()
 }
 
+#[track_caller]
 fn assert_code(output: &Output, code: i32) {
-    assert_eq!(
-        output.status.code(),
-        Some(code),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    common::assert_exit_code(output, code, &[]);
 }
 
 #[cfg(any(feature = "shacl", feature = "shex"))]

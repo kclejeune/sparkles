@@ -3,14 +3,14 @@
 //! nearest `.sparklesfmt.toml`, stdin by name or by content, and output the safety checks
 //! refuse (never written; `POST /$/format` answers 422).
 
-use crate::common;
+use crate::common::{
+    self, expect_fmt as expect, read_file as read, run_fmt_env as fmt_in, stderr, stdout,
+    write_file as write,
+};
 
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
 use std::time::Duration;
-
-const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 
 const TURTLE: &str = "@prefix ex: <http://example.org/> .\nex:s ex:p 'o' ; a ex:C .\n";
 const TURTLE_OUT: &str =
@@ -26,59 +26,6 @@ const T1: &str = include_str!("../../../sparkles-fmt/tests/golden/turtle/t1.in.t
 const T1_GROUPS: &str = include_str!("../../../sparkles-fmt/tests/golden/turtle/t1.groups.out.ttl");
 const T1_GROUPS_TOML: &str =
     include_str!("../../../sparkles-fmt/tests/golden/turtle/t1.groups.toml");
-
-/// `sparkles fmt ARGS` in `dir`, with stdin and extra environment variables.
-fn fmt_in(dir: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, &str)]) -> Output {
-    let mut c = Command::new(BIN);
-    c.arg("fmt")
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", dir)
-        .env("XDG_CONFIG_HOME", dir.join(".config"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in env {
-        c.env(k, v);
-    }
-    let mut child = c.spawn().unwrap();
-    let mut input = child.stdin.take().unwrap();
-    input.write_all(stdin.unwrap_or("").as_bytes()).unwrap();
-    drop(input);
-    child.wait_with_output().unwrap()
-}
-
-fn stdout(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
-/// Run and expect exit status `code`.
-#[track_caller]
-fn expect(dir: &Path, args: &[&str], stdin: Option<&str>, code: i32) -> Output {
-    let o = fmt_in(dir, args, stdin, &[]);
-    assert_eq!(
-        o.status.code(),
-        Some(code),
-        "{args:?}\nstdout: {}\nstderr: {}",
-        stdout(&o),
-        stderr(&o)
-    );
-    o
-}
-
-fn write(dir: &Path, rel: &str, text: &str) {
-    let p = dir.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, text).unwrap();
-}
-
-fn read(dir: &Path, rel: &str) -> String {
-    std::fs::read_to_string(dir.join(rel)).unwrap()
-}
 
 fn tempdir() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
