@@ -14,6 +14,7 @@ use super::bounded::{
 use super::dijkstra::{
     BidiWeightedSearch, dijkstra_core, dijkstra_pair_all_core, dijkstra_pair_core,
 };
+use super::jobs::YenPrefixTrie;
 use super::{
     Algorithm, Bans, BoundedTreeOutcome, Budget, ChargedTree, Cost, DegreeCount, Edge, Found,
     HUB_BYTES, HbMap, Lane, NODE_BYTES, Neighbours, NoopCharge, PathSearchSpec, PatternEdges,
@@ -33,77 +34,6 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::rc::Rc;
-
-/// Prefix trie over accepted Yen paths for `O(branch_degree)` banned-edge lookup
-/// without scanning all accepted paths or re-comparing shared prefixes.
-#[derive(Default)]
-struct EagerYenPrefixTrie {
-    /// Node 0 is the empty prefix `[]`. `first_edge[u]` holds the first accepted outgoing
-    /// edge from prefix node `u`, avoiding per-node heap allocations on non-branching tails.
-    first_edge: Vec<Option<Edge>>,
-    /// Additional outgoing accepted edges when prefix node `u` has degree >= 2.
-    extra_edges: FxHashMap<usize, Vec<Edge>>,
-    /// Transition map `(parent_node, edge) -> child_node`.
-    children: FxHashMap<(usize, Edge), usize>,
-}
-
-impl EagerYenPrefixTrie {
-    fn insert_from(
-        &mut self,
-        ctx: &Ctx,
-        charge: &Charge<'_>,
-        start_node: usize,
-        edges: &[Edge],
-    ) -> Result<()> {
-        if self.first_edge.is_empty() {
-            charge.add(64)?;
-            self.first_edge.push(None);
-        }
-        let mut u = start_node;
-        for (idx, &edge) in edges.iter().enumerate() {
-            if idx.is_multiple_of(4096) {
-                ctx.check()?;
-            }
-            if let Some(&next) = self.children.get(&(u, edge)) {
-                u = next;
-                continue;
-            }
-            let next = self.first_edge.len();
-            // Charge node slot (`Option<Edge>`) + flat `children` hash entry.
-            charge.add(128)?;
-            self.first_edge.push(None);
-            self.children.insert((u, edge), next);
-            if self.first_edge[u].is_none() {
-                self.first_edge[u] = Some(edge);
-            } else {
-                let extra_add = if self.extra_edges.contains_key(&u) {
-                    32
-                } else {
-                    96
-                };
-                charge.add(extra_add)?;
-                self.extra_edges.entry(u).or_default().push(edge);
-            }
-            u = next;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn child(&self, node: usize, edge: Edge) -> Option<usize> {
-        self.children.get(&(node, edge)).copied()
-    }
-
-    fn fill_banned_edges(&self, node: usize, out: &mut FxHashSet<Edge>) {
-        out.clear();
-        if let Some(edge) = self.first_edge.get(node).copied().flatten() {
-            out.insert(edge);
-        }
-        if let Some(extra) = self.extra_edges.get(&node) {
-            out.extend(extra.iter().copied());
-        }
-    }
-}
 
 /// The state of one eager call: index access, caches, budgets and counters.
 pub(super) struct Engine<'a> {
@@ -1037,8 +967,10 @@ impl<'a> Engine<'a> {
         let first_cost = self.exact_cost(&first, real)?;
         let mut seen: FxHashSet<Vec<Edge>> = FxHashSet::default();
         seen.insert(first.clone());
-        let mut prefix_trie = EagerYenPrefixTrie::default();
-        prefix_trie.insert_from(self.ctx, &self.charge, 0, &first)?;
+        let mut trie_charge = self.ctx.charge(0)?;
+        let mut prefix_trie = YenPrefixTrie::default();
+        let mut trie_bytes = prefix_trie.insert_from(self.ctx, 0, &first, &mut trie_charge, 0)?;
+        trie_charge.resize(trie_bytes)?;
         let mut cur = first;
         let mut cost = first_cost;
         let mut dev_idx = 0usize;
@@ -1049,17 +981,33 @@ impl<'a> Engine<'a> {
         let mut banned_nodes: FxHashSet<u64> = FxHashSet::default();
         let mut banned_edges: FxHashSet<Edge> = FxHashSet::default();
         loop {
-            let real_edges: Vec<Edge> = cur.iter().map(|e| e.map(real)).collect();
+            let mut real_edges = Vec::with_capacity(cur.len());
+            for (idx, e) in cur.iter().enumerate() {
+                if idx.is_multiple_of(4096) {
+                    self.ctx.check()?;
+                }
+                real_edges.push(e.map(real));
+            }
             if !accept(&real_edges, cost)? {
                 return Ok(());
             }
             if budget.is_none_or(|m| (dev_idx as u32) < m) && dev_idx < cur.len() {
-                let nodes: Vec<u64> = std::iter::once(s).chain(cur.iter().map(|e| e.to)).collect();
+                let mut nodes = Vec::with_capacity(cur.len().saturating_add(1));
+                nodes.push(s);
+                for (idx, e) in cur.iter().enumerate() {
+                    if idx.is_multiple_of(4096) {
+                        self.ctx.check()?;
+                    }
+                    nodes.push(e.to);
+                }
                 let track_prefix = self.spec.weighted() && budget.is_some();
                 let mut prefix_cost = Cost::ZERO;
                 let (mut prefix_wmin, mut prefix_wmax) = (f64::INFINITY, 0.0f64);
                 if track_prefix {
-                    for edge in &cur[..dev_idx] {
+                    for (idx, edge) in cur[..dev_idx].iter().enumerate() {
+                        if idx.is_multiple_of(4096) {
+                            self.ctx.check()?;
+                        }
                         let w = self.weight(&edge.map(real))?;
                         if w > 0.0 {
                             prefix_wmin = prefix_wmin.min(w);
@@ -1069,7 +1017,12 @@ impl<'a> Engine<'a> {
                     }
                 }
                 banned_nodes.clear();
-                banned_nodes.extend(nodes[..dev_idx].iter().copied());
+                for (idx, &nd) in nodes[..dev_idx].iter().enumerate() {
+                    if idx.is_multiple_of(4096) {
+                        self.ctx.check()?;
+                    }
+                    banned_nodes.insert(nd);
+                }
                 let mut trie_node = dev_node;
                 for i in dev_idx..cur.len() {
                     self.ctx.check()?;
@@ -1086,7 +1039,7 @@ impl<'a> Engine<'a> {
                         }
                         prefix_cost = prefix_cost.add(Cost::of(w));
                     }
-                    prefix_trie.fill_banned_edges(trie_node, &mut banned_edges);
+                    prefix_trie.fill_banned_edges_fx(self.ctx, trie_node, &mut banned_edges)?;
                     let prefix = PrefixCost {
                         cost: prefix_cost,
                         wmin: prefix_wmin,
@@ -1126,12 +1079,14 @@ impl<'a> Engine<'a> {
                 return Ok(());
             };
             let (next_edges, next_cost, next_dev_idx, next_dev_node) = cands.remove(&id).unwrap();
-            prefix_trie.insert_from(
+            trie_bytes = prefix_trie.insert_from(
                 self.ctx,
-                &self.charge,
                 next_dev_node,
                 &next_edges[next_dev_idx..],
+                &mut trie_charge,
+                trie_bytes,
             )?;
+            trie_charge.resize(trie_bytes)?;
             cur = next_edges;
             cost = next_cost;
             dev_idx = next_dev_idx;
@@ -2699,5 +2654,184 @@ mod yen_lawler_tests {
             }
         }
         assert!(hit_budget, "tight memory cap must trigger BudgetExceeded");
+    }
+
+    #[test]
+    fn eager_yen_trie_pre_admits_map_and_high_degree_branch_growth() {
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+
+        // 1. Map and node-vector growth: charge matches retained_bytes exactly across
+        //    hundreds of distinct nodes and captures transient reallocation peaks.
+        let ctx = Ctx::new(snap.clone());
+        let baseline = ctx.live_bytes();
+        let mut trie_charge = ctx.charge(0).unwrap();
+        let mut trie = YenPrefixTrie::default();
+        let mut trie_bytes = 0u64;
+        let chain: Vec<Edge> = (0..512u64)
+            .map(|i| Edge {
+                from: i + 1,
+                to: i + 2,
+                p: 1,
+                rev: false,
+            })
+            .collect();
+        trie_bytes = trie
+            .insert_from(&ctx, 0, &chain, &mut trie_charge, trie_bytes)
+            .unwrap();
+        trie_charge.resize(trie_bytes).unwrap();
+        assert_eq!(trie_bytes, trie.retained_bytes());
+        assert_eq!(ctx.live_bytes(), baseline + trie.retained_bytes());
+        assert!(
+            ctx.mem_peak() > ctx.live_bytes(),
+            "capacity-aware pre-admission must admit old + new buffers during growth (peak={}, live={})",
+            ctx.mem_peak(),
+            ctx.live_bytes()
+        );
+
+        // 2. High-degree branch-vector growth at node 0: exercises `extra_edges` map
+        //    first allocation, branch `Vec<Edge>` first allocation, and repeated doublings.
+        let mut prev_bytes = trie_bytes;
+        for i in 0..512u64 {
+            let branch = [Edge {
+                from: 1,
+                to: 10_000 + i,
+                p: 2 + i,
+                rev: false,
+            }];
+            trie_bytes = trie
+                .insert_from(&ctx, 0, &branch, &mut trie_charge, trie_bytes)
+                .unwrap();
+            trie_charge.resize(trie_bytes).unwrap();
+            assert_eq!(trie_bytes, trie.retained_bytes());
+            assert_eq!(ctx.live_bytes(), baseline + trie_bytes);
+        }
+        assert!(
+            trie_bytes > prev_bytes,
+            "high-degree branch vector growth must increase admitted bytes"
+        );
+        prev_bytes = trie_bytes;
+        drop(trie_charge);
+        assert_eq!(ctx.live_bytes(), baseline);
+
+        // 3. Tight memory limit refuses BEFORE a map or branch-vector growth allocates,
+        //    leaving the trie cleanly bounded.
+        let mut tight = Ctx::new(snap);
+        tight.mem_limit = tight.live_bytes() + (prev_bytes / 3).max(4096);
+        let mut tight_charge = tight.charge(0).unwrap();
+        let mut tight_trie = YenPrefixTrie::default();
+        let mut tight_bytes = 0u64;
+        let mut refused = false;
+        for i in 0..512u64 {
+            let branch = [Edge {
+                from: 1,
+                to: 20_000 + i,
+                p: 3 + i,
+                rev: false,
+            }];
+            match tight_trie.insert_from(&tight, 0, &branch, &mut tight_charge, tight_bytes) {
+                Ok(next) => {
+                    tight_bytes = next;
+                    tight_charge.resize(tight_bytes).unwrap();
+                    assert!(tight.live_bytes() <= tight.mem_limit);
+                }
+                Err(Error::BudgetExceeded(_)) => {
+                    refused = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error during tight trie growth: {other}"),
+            }
+        }
+        assert!(
+            refused,
+            "tight memory cap must refuse eager trie growth before exceeding mem_limit"
+        );
+    }
+
+    #[test]
+    fn eager_yen_trie_insert_and_fill_banned_edges_poll_cancellation() {
+        use std::sync::atomic::Ordering;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+
+        // 1. Long path insertion polls across chunks and aborts immediately when cancelled.
+        let ctx = Ctx::new(snap.clone());
+        let mut charge = ctx.charge(0).unwrap();
+        let mut trie = YenPrefixTrie::default();
+        let long_path: Vec<Edge> = (0..10_000u64)
+            .map(|i| Edge {
+                from: i + 1,
+                to: i + 2,
+                p: 1,
+                rev: false,
+            })
+            .collect();
+        let c0 = super::super::super::ctx::CHECKS.with(Cell::get);
+        let bytes = trie
+            .insert_from(&ctx, 0, &long_path, &mut charge, 0)
+            .unwrap();
+        let insert_polls = super::super::super::ctx::CHECKS.with(Cell::get) - c0;
+        assert!(
+            insert_polls >= 3,
+            "inserting 10,000-edge path into trie must poll >= 3 times, got {insert_polls}"
+        );
+        charge.resize(bytes).unwrap();
+
+        let cancel_ctx = Ctx::new(snap.clone());
+        cancel_ctx.cancel.store(true, Ordering::Relaxed);
+        let mut cancel_charge = cancel_ctx.charge(0).unwrap();
+        let mut cancel_trie = YenPrefixTrie::default();
+        let c1 = super::super::super::ctx::CHECKS.with(Cell::get);
+        assert!(matches!(
+            cancel_trie.insert_from(&cancel_ctx, 0, &long_path, &mut cancel_charge, 0),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(
+            super::super::super::ctx::CHECKS.with(Cell::get) - c1,
+            1,
+            "cancelled trie insertion must abort on the first poll"
+        );
+
+        // 2. High-degree branch node `fill_banned_edges_fx` polls across chunks and aborts
+        //    immediately when cancelled.
+        let bctx = Ctx::new(snap);
+        let mut bcharge = bctx.charge(0).unwrap();
+        let mut btrie = YenPrefixTrie::default();
+        let mut bbytes = 0u64;
+        for i in 0..9_000u64 {
+            let edge = [Edge {
+                from: 1,
+                to: 100 + i,
+                p: 1,
+                rev: false,
+            }];
+            bbytes = btrie
+                .insert_from(&bctx, 0, &edge, &mut bcharge, bbytes)
+                .unwrap();
+        }
+        bcharge.resize(bbytes).unwrap();
+
+        let mut banned = FxHashSet::default();
+        let c2 = super::super::super::ctx::CHECKS.with(Cell::get);
+        btrie.fill_banned_edges_fx(&bctx, 0, &mut banned).unwrap();
+        let fill_polls = super::super::super::ctx::CHECKS.with(Cell::get) - c2;
+        assert_eq!(banned.len(), 9_000);
+        assert!(
+            fill_polls >= 3,
+            "filling 9,000 banned edges must poll >= 3 times, got {fill_polls}"
+        );
+
+        bctx.cancel.store(true, Ordering::Relaxed);
+        let c3 = super::super::super::ctx::CHECKS.with(Cell::get);
+        assert!(matches!(
+            btrie.fill_banned_edges_fx(&bctx, 0, &mut banned),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(
+            super::super::super::ctx::CHECKS.with(Cell::get) - c3,
+            1,
+            "cancelled fill_banned_edges_fx must abort on the first poll"
+        );
     }
 }

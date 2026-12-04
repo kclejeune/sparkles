@@ -22,7 +22,7 @@
 use super::ctx::{Charge, Ctx, OutputCredit, OwnedCharge, PlanWarning, RetainedCharge, TermKind};
 use super::plan::GraphFilter;
 use super::table::Table;
-use crate::error::{Error, Result};
+use crate::error::{BudgetKind, Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::Perm;
 use crate::store::Chunk;
@@ -706,6 +706,11 @@ struct SubjectReifiers<'a> {
     _charge: DescriptionCharge<'a>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static HOIST_PAIR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> Describer<'a> {
     fn reserve(&mut self, bytes: u64) -> Result<()> {
         self.bytes = self.bytes.saturating_add(bytes);
@@ -799,9 +804,9 @@ impl<'a> Describer<'a> {
                 Dir::In => Perm::Osp,
             };
             let quads = self.quads(perm, &[it.node.0])?;
-            let hoist_rdf11 = it.dir == Dir::Out
+            let mut hoist_rdf11 = it.dir == Dir::Out
                 && self.statement.is_some()
-                && self.has_multiple_uncached_triples(&quads, it.src);
+                && self.has_multiple_uncached_triples(&quads, it.src)?;
             let mut hoisted_rdf11: Option<SubjectReifiers<'a>> = None;
             for &[s, p, o, g] in quads.iter() {
                 let srcs: Vec<Source> = match it.src {
@@ -831,7 +836,28 @@ impl<'a> Describer<'a> {
                             && !self.reifiers.contains_key(&(s, p, o))
                             && !self.at_triple_limit()
                         {
-                            hoisted_rdf11 = Some(self.index_subject_statements(s, &quads)?);
+                            let (hoist_res, mem_refused) = self
+                                .ctx
+                                .optional_eval(|| self.index_subject_statements(s, &quads));
+                            match hoist_res {
+                                Ok(idx) if !mem_refused => hoisted_rdf11 = Some(idx),
+                                Ok(_) => {
+                                    hoist_rdf11 = false;
+                                }
+                                Err(Error::BudgetExceeded(b))
+                                    if matches!(
+                                        b.kind,
+                                        BudgetKind::Rows
+                                            | BudgetKind::Memory
+                                            | BudgetKind::ServerMemory
+                                    ) =>
+                                {
+                                    // Optional hoisting exceeded row or memory budget;
+                                    // fall back cleanly to exact per-pair probes.
+                                    hoist_rdf11 = false;
+                                }
+                                Err(err) => return Err(err),
+                            }
                         }
                         for r in self.reifiers_of(s, p, o, src, hoisted_rdf11.as_ref())? {
                             self.push(r, Some(src), Dir::Out, next)?;
@@ -916,9 +942,16 @@ impl<'a> Describer<'a> {
         Ok(())
     }
 
-    fn has_multiple_uncached_triples(&self, quads: &[[Id; 4]], item_src: Option<Source>) -> bool {
+    fn has_multiple_uncached_triples(
+        &self,
+        quads: &[[Id; 4]],
+        item_src: Option<Source>,
+    ) -> Result<bool> {
         let mut first_po: Option<(Id, Id)> = None;
-        for &[s, p, o, g] in quads {
+        for (idx, &[s, p, o, g]) in quads.iter().enumerate() {
+            if idx.is_multiple_of(4096) {
+                self.ctx.check()?;
+            }
             let visible = match item_src {
                 Some(src) => self.accepts(src, g.0),
                 None => self.sources(g.0).next().is_some(),
@@ -928,11 +961,11 @@ impl<'a> Describer<'a> {
             }
             match first_po {
                 None => first_po = Some((p, o)),
-                Some(prev) if prev != (p, o) => return true,
+                Some(prev) if prev != (p, o) => return Ok(true),
                 _ => {}
             }
         }
-        false
+        Ok(false)
     }
 
     fn at_triple_limit(&self) -> bool {
@@ -973,6 +1006,10 @@ impl<'a> Describer<'a> {
             let mut r_charge = DescriptionCharge::new(self.ctx, r_bytes)?;
             let mut graphs: Vec<u64> = Vec::new();
             while idx < stmt_quads.len() && stmt_quads[idx][0] == r {
+                steps = steps.wrapping_add(1);
+                if steps.is_multiple_of(4096) {
+                    self.ctx.check()?;
+                }
                 let g = stmt_quads[idx][3].0;
                 idx += 1;
                 if self.sources(g).next().is_some() {
@@ -1008,27 +1045,81 @@ impl<'a> Describer<'a> {
                 continue;
             }
             let obj_quads = self.quads(Perm::Spo, &[r.0, ro.0])?;
+            r_bytes = r_bytes.saturating_add((graphs.len() as u64).saturating_mul(64));
+            r_charge.resize(r_bytes)?;
+            let mut objs_by_g: Vec<Vec<Id>> = vec![Vec::new(); graphs.len()];
             for &[_, _, o, g] in obj_quads.iter() {
                 steps = steps.wrapping_add(1);
                 if steps.is_multiple_of(4096) {
                     self.ctx.check()?;
                 }
-                let Ok(gi) = graphs.binary_search(&g.0) else {
+                if let Ok(gi) = graphs.binary_search(&g.0)
+                    && !preds_by_g[gi].is_empty()
+                {
+                    r_bytes = r_bytes.saturating_add(16);
+                    r_charge.resize(r_bytes)?;
+                    objs_by_g[gi].push(o);
+                }
+            }
+            drop(obj_quads);
+            for (gi, &g) in graphs.iter().enumerate() {
+                let preds = &preds_by_g[gi];
+                let objs = &objs_by_g[gi];
+                if preds.is_empty() || objs.is_empty() {
                     continue;
-                };
-                for &p in &preds_by_g[gi] {
-                    steps = steps.wrapping_add(1);
-                    if steps.is_multiple_of(4096) {
-                        self.ctx.check()?;
+                }
+                let cartesian = preds.len().saturating_mul(objs.len());
+                if cartesian <= quads.len() {
+                    for &o in objs {
+                        for &p in preds {
+                            steps = steps.wrapping_add(1);
+                            if steps.is_multiple_of(4096) {
+                                self.ctx.check()?;
+                            }
+                            #[cfg(test)]
+                            HOIST_PAIR_CHECKS.with(|c| c.set(c.get() + 1));
+                            if quads
+                                .binary_search_by_key(&(p.0, o.0), |q| (q[1].0, q[2].0))
+                                .is_ok()
+                            {
+                                let add = if by_po.contains_key(&(p, o)) { 32 } else { 256 };
+                                map_bytes = map_bytes.saturating_add(add);
+                                map_charge.resize(map_bytes)?;
+                                by_po.entry((p, o)).or_default().push((r, g));
+                            }
+                        }
                     }
-                    if quads
-                        .binary_search_by_key(&(p.0, o.0), |q| (q[1].0, q[2].0))
-                        .is_ok()
-                    {
-                        let add = if by_po.contains_key(&(p, o)) { 32 } else { 256 };
-                        map_bytes = map_bytes.saturating_add(add);
-                        map_charge.resize(map_bytes)?;
-                        by_po.entry((p, o)).or_default().push((r, g.0));
+                } else {
+                    // Sparse multi-valued reifier: iterate `s`'s outgoing `(p, o)` pairs
+                    // once instead of the `preds x objs` Cartesian product. Both `preds`
+                    // and `objs` are strictly sorted from `Perm::Spo`.
+                    let mut last_po: Option<(Id, Id)> = None;
+                    let mut last_p: Option<(Id, bool)> = None;
+                    for &[_, p, o, _] in quads {
+                        steps = steps.wrapping_add(1);
+                        if steps.is_multiple_of(4096) {
+                            self.ctx.check()?;
+                        }
+                        if last_po == Some((p, o)) {
+                            continue;
+                        }
+                        last_po = Some((p, o));
+                        #[cfg(test)]
+                        HOIST_PAIR_CHECKS.with(|c| c.set(c.get() + 1));
+                        let p_match = match last_p {
+                            Some((prev_p, matched)) if prev_p == p => matched,
+                            _ => {
+                                let matched = preds.binary_search_by_key(&p.0, |x| x.0).is_ok();
+                                last_p = Some((p, matched));
+                                matched
+                            }
+                        };
+                        if p_match && objs.binary_search_by_key(&o.0, |x| x.0).is_ok() {
+                            let add = if by_po.contains_key(&(p, o)) { 32 } else { 256 };
+                            map_bytes = map_bytes.saturating_add(add);
+                            map_charge.resize(map_bytes)?;
+                            by_po.entry((p, o)).or_default().push((r, g));
+                        }
                     }
                 }
             }
@@ -1694,6 +1785,280 @@ mod reification_hoisting_tests {
         assert!(matches!(
             d_tight.index_subject_statements(s_id, &quads_vec),
             Err(Error::BudgetExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn hoisting_falls_back_to_exact_probes_on_row_and_memory_budget() {
+        // Fixture from review: ex:s has 2 outgoing triples (o1, o2), while ex:r has
+        // rdf:subject ex:s, rdf:predicate ex:p, and 9 rdf:object values. Under
+        // max_rows = Some(8) and max_depth = Some(1), the broad rdf:object scan in
+        // hoisting exceeds max_rows, so DESCRIBE must fall back cleanly to exact
+        // per-pair probes and succeed on both triples.
+        let mut trig = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:p ex:o1, ex:o2 .\n\
+             ex:r rdf:subject ex:s ; rdf:predicate ex:p ; rdf:object ex:o1"
+        );
+        for i in 1..=8 {
+            trig.push_str(&format!(", ex:other{i}"));
+        }
+        trig.push_str(" .\n");
+        let store = load_trig(&trig);
+        let q = format!("PREFIX ex: <{EX}> DESCRIBE ex:s");
+
+        let baseline_opts = QueryOptions {
+            no_cache: true,
+            describe: DescribeOptions {
+                max_depth: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let want = eager_describe(&store, &q, &baseline_opts);
+        assert_eq!(want.len(), 2);
+
+        let row_capped_opts = QueryOptions {
+            max_rows: Some(8),
+            ..baseline_opts.clone()
+        };
+        let got_eager = eager_describe(&store, &q, &row_capped_opts);
+        let got_streamed = streamed_describe(&store, &q, &row_capped_opts);
+        assert_eq!(got_eager, want);
+        assert_eq!(got_streamed, want);
+
+        // Memory-budget fallback: a broad rdf:object scan with 200 values exceeds a tight
+        // memory budget that exact per-pair probes satisfy.
+        let mut mem_trig = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:p ex:o1, ex:o2 .\n\
+             ex:r rdf:subject ex:s ; rdf:predicate ex:p ; rdf:object ex:o1"
+        );
+        for i in 0..200 {
+            mem_trig.push_str(&format!(", ex:filler{i}"));
+        }
+        mem_trig.push_str(" .\n");
+        let mem_store = load_trig(&mem_trig);
+        let snap = mem_store.snapshot();
+        let s_id = snap.lookup_iri(&format!("{EX}s")).unwrap();
+
+        // Measure the exact memory needed by hoisting vs exact probes.
+        let desc_opts = DescribeOptions {
+            max_depth: Some(1),
+            ..Default::default()
+        };
+        let mut tight_ctx = Ctx::new(snap.clone());
+        // 200 obj_quads * 128 bytes = 25.6 KiB > 20 KiB, whereas exact probes need ~12 KiB.
+        tight_ctx.mem_limit = 20 * 1024;
+        let setup_val = setup(&tight_ctx, &desc_opts, false).unwrap();
+        let mut d = Describer {
+            ctx: &tight_ctx,
+            opts: &desc_opts,
+            default: setup_val.default,
+            named: setup_val.named,
+            inferred: setup_val.inferred,
+            reifies: setup_val.reifies,
+            statement: setup_val.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&tight_ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+        };
+        d.describe_all(vec![s_id], true).unwrap();
+        assert_eq!(
+            d.out.len(),
+            2,
+            "both triples of ex:s must succeed via fallback"
+        );
+        assert!(
+            !tight_ctx.has_memory_failure(),
+            "optional hoisting memory refusal must not latch ctx memory failure"
+        );
+    }
+
+    #[test]
+    fn sparse_multi_valued_reifier_uses_linear_pair_checks() {
+        // Subject with D = 200 distinct (p_i, o_i) pairs and one sparse multi-valued
+        // reifier carrying all 200 predicates and all 200 objects (Cartesian product
+        // = 40,000, outgoing pairs = 200).
+        const D: usize = 200;
+        let mut trig = format!("@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n");
+        for i in 0..D {
+            trig.push_str(&format!("ex:sparse ex:p{i} ex:o{i} .\n"));
+        }
+        trig.push_str("ex:rSparse rdf:subject ex:sparse ; ex:tag \"sparse-mv\"");
+        for i in 0..D {
+            trig.push_str(&format!(" ; rdf:predicate ex:p{i} ; rdf:object ex:o{i}"));
+        }
+        trig.push_str(" .\n");
+
+        let store = load_trig(&trig);
+        let snap = store.snapshot();
+        let s_id = snap.lookup_iri(&format!("{EX}sparse")).unwrap();
+        let desc_opts = DescribeOptions::default();
+        let ctx = Ctx::new(snap);
+        let st = setup(&ctx, &desc_opts, false).unwrap();
+        let d = Describer {
+            ctx: &ctx,
+            opts: &desc_opts,
+            default: st.default,
+            named: st.named,
+            inferred: st.inferred,
+            reifies: st.reifies,
+            statement: st.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+        };
+        let quads = d.quads(Perm::Spo, &[s_id.0]).unwrap();
+        assert_eq!(quads.len(), D);
+        HOIST_PAIR_CHECKS.with(|c| c.set(0));
+        let indexed = d.index_subject_statements(s_id, &quads).unwrap();
+        let checks = HOIST_PAIR_CHECKS.with(|c| c.get());
+        assert_eq!(indexed.by_po.len(), D);
+        assert_eq!(
+            checks,
+            D,
+            "sparse multi-valued reifier must inspect outgoing pairs linearly ({D}), not Cartesian ({})",
+            D * D
+        );
+
+        let opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        assert_hoisted_matches_direct_oracle(&store, &format!("{EX}sparse"), &opts, false);
+        let q = format!("PREFIX ex: <{EX}> DESCRIBE ex:sparse");
+        let eager = eager_describe(&store, &q, &opts);
+        let streamed = streamed_describe(&store, &q, &opts);
+        assert_eq!(eager, streamed);
+        assert!(eager.iter().any(|t| t.contains("sparse-mv")));
+    }
+
+    #[test]
+    fn describe_hoisting_eligibility_and_graph_grouping_poll_cancellation() {
+        use std::sync::atomic::Ordering;
+
+        // 1. `has_multiple_uncached_triples` polls periodically and cancels immediately.
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let desc_opts = DescribeOptions::default();
+        let d = Describer {
+            ctx: &ctx,
+            opts: &desc_opts,
+            default: Some(GraphFilter::Default),
+            named: None,
+            inferred: None,
+            reifies: None,
+            statement: None,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&ctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+        };
+        // 10,000 quads in an invisible named graph force the eligibility scan through all items.
+        let invisible_quads: Vec<[Id; 4]> = (0..10_000u64)
+            .map(|i| [Id(1), Id(10 + i), Id(100_000 + i), Id(999)])
+            .collect();
+        let c0 = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        assert!(
+            !d.has_multiple_uncached_triples(&invisible_quads, None)
+                .unwrap()
+        );
+        let polls = super::super::ctx::CHECKS.with(std::cell::Cell::get) - c0;
+        assert!(
+            polls >= 3,
+            "eligibility pass over 10,000 quads must poll >= 3 times, got {polls}"
+        );
+        ctx.cancel.store(true, Ordering::Relaxed);
+        let c1 = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        assert!(matches!(
+            d.has_multiple_uncached_triples(&invisible_quads, None),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(
+            super::super::ctx::CHECKS.with(std::cell::Cell::get) - c1,
+            1,
+            "cancelled eligibility pass must abort on its first poll"
+        );
+
+        // 2. Same-reifier graph grouping loop in `index_subject_statements` polls periodically
+        //    and cancels when a single reifier appears across > 4096 graphs.
+        let mut trig = format!(
+            "@prefix ex: <{EX}> .\n@prefix rdf: <{RDF}> .\n\
+             ex:s ex:p1 ex:o1 ; ex:p2 ex:o2 .\n"
+        );
+        for g in 0..4_500 {
+            trig.push_str(&format!("GRAPH ex:g{g} {{ ex:r rdf:subject ex:s . }}\n"));
+        }
+        trig.push_str("ex:dummy rdf:predicate ex:p1 ; rdf:object ex:o1 .\n");
+        let gstore = load_trig(&trig);
+        let gsnap = gstore.snapshot();
+        let s_id = gsnap.lookup_iri(&format!("{EX}s")).unwrap();
+        let gctx = Ctx::new(gsnap);
+        let gst = setup(&gctx, &desc_opts, false).unwrap();
+        let gd = Describer {
+            ctx: &gctx,
+            opts: &desc_opts,
+            default: Some(GraphFilter::Default),
+            named: None,
+            inferred: gst.inferred,
+            reifies: gst.reifies,
+            statement: gst.statement,
+            out: Vec::new(),
+            seen: FxHashSet::default(),
+            visited: FxHashMap::default(),
+            reifiers: FxHashMap::default(),
+            linked: FxHashSet::default(),
+            queue: Vec::new(),
+            truncated: false,
+            charge: DescriptionCharge::new(&gctx, 4096).unwrap(),
+            bytes: 4096,
+            emitted: 0,
+            transient: 0,
+            out_charge: None,
+            out_bytes: 0,
+        };
+        let quads = gd.quads(Perm::Spo, &[s_id.0]).unwrap();
+        let before = super::super::ctx::CHECKS.with(std::cell::Cell::get);
+        let _ = gd.index_subject_statements(s_id, &quads).unwrap();
+        let gpolls = super::super::ctx::CHECKS.with(std::cell::Cell::get) - before;
+        assert!(
+            gpolls >= 2,
+            "same-reifier graph grouping over 4,500 graphs must poll >= 2 times, got {gpolls}"
+        );
+        gctx.cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            gd.index_subject_statements(s_id, &quads),
+            Err(Error::Cancelled)
         ));
     }
 }

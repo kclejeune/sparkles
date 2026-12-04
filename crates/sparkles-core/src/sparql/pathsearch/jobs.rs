@@ -3,8 +3,8 @@
 #[cfg(any(test, feature = "failpoints"))]
 use super::test_hooks;
 use super::{
-    Algorithm, BoundedTreeOutcome, ChargedTree, Cost, Edge, Found, HbMap, HbSet, Parent,
-    PathSearchSpec, PrefixCost, ReverseAlternatives, ReverseAncestry, ReverseHopTree,
+    Algorithm, BoundedTreeOutcome, ByteCharge, ChargedTree, Cost, Edge, Found, HbMap, HbSet,
+    Parent, PathSearchSpec, PrefixCost, ReverseAlternatives, ReverseAncestry, ReverseHopTree,
     SearchContext, Step, TreePathIter, VIRT, insert_hb_map, insert_hb_set, map_bytes,
     push_hb_map_vec, push_heap, push_vec, reconstruct_bounded, set_bytes, sort_checked_by_key,
     sort_dedup_u64_checked, vec_bytes,
@@ -725,9 +725,10 @@ pub(super) fn ban_yen_prefix_edges(
     Ok(loop_base)
 }
 
-/// Charged prefix trie over accepted Yen paths for `O(branch_degree)` banned-edge lookup.
+/// Capacity-aware charged prefix trie over accepted Yen paths for `O(branch_degree)`
+/// banned-edge lookup, shared by resumable (`YenJob`) and eager (`Engine::yen`).
 #[derive(Default)]
-struct YenPrefixTrie {
+pub(super) struct YenPrefixTrie {
     /// Node 0 is the empty prefix `[]`. `first_edge[u]` holds the first accepted outgoing
     /// edge from prefix node `u`, avoiding per-node heap allocations on non-branching tails.
     first_edge: Vec<Option<Edge>>,
@@ -740,19 +741,19 @@ struct YenPrefixTrie {
 }
 
 impl YenPrefixTrie {
-    fn retained_bytes(&self) -> u64 {
+    pub(super) fn retained_bytes(&self) -> u64 {
         vec_bytes::<Option<Edge>>(self.first_edge.capacity())
             .saturating_add(map_bytes(&self.extra_edges))
             .saturating_add(self.extra_edge_bytes)
             .saturating_add(map_bytes(&self.children))
     }
 
-    fn insert_from(
+    pub(super) fn insert_from<C: ByteCharge>(
         &mut self,
         ctx: &Ctx,
         start_node: usize,
         edges: &[Edge],
-        charge: &mut super::super::ctx::OwnedCharge,
+        charge: &mut C,
         mut base: u64,
     ) -> Result<u64> {
         if self.first_edge.is_empty() {
@@ -788,16 +789,16 @@ impl YenPrefixTrie {
     }
 
     #[inline]
-    fn child(&self, node: usize, edge: Edge) -> Option<usize> {
+    pub(super) fn child(&self, node: usize, edge: Edge) -> Option<usize> {
         self.children.get(&(node, edge)).copied()
     }
 
-    fn fill_banned_edges(
+    pub(super) fn fill_banned_edges<C: ByteCharge>(
         &self,
         ctx: &Ctx,
         node: usize,
         banned_edges: &mut HbSet<Edge>,
-        charge: &mut super::super::ctx::OwnedCharge,
+        charge: &mut C,
         mut base: u64,
     ) -> Result<u64> {
         banned_edges.clear();
@@ -813,6 +814,27 @@ impl YenPrefixTrie {
             }
         }
         Ok(base)
+    }
+
+    pub(super) fn fill_banned_edges_fx(
+        &self,
+        ctx: &Ctx,
+        node: usize,
+        out: &mut rustc_hash::FxHashSet<Edge>,
+    ) -> Result<()> {
+        out.clear();
+        if let Some(edge) = self.first_edge.get(node).copied().flatten() {
+            out.insert(edge);
+        }
+        if let Some(extra) = self.extra_edges.get(&node) {
+            for (idx, &edge) in extra.iter().enumerate() {
+                if idx.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                out.insert(edge);
+            }
+        }
+        Ok(())
     }
 }
 
