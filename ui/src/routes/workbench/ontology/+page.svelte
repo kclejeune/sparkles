@@ -7,11 +7,9 @@
   // naming the commit the page shows. The session's undo stack undoes the editor's commits
   // by reverting them, which restores exactly the triples each commit changed, and the
   // change feed refreshes the views when a commit lands.
-  import PageActions from '$components/PageActions.svelte';
   import { useAskContext, useAskTarget } from '$lib/ask-thread.svelte';
   import { shortLabel } from '$lib/graph';
   import { goto } from '$app/navigation';
-  import { resolve } from '$app/paths';
   import { page } from '$app/state';
   import { onMount, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
@@ -92,10 +90,14 @@
     type Selection,
   } from '$lib/ontology';
   import Icon from '$components/Icon.svelte';
-  import FollowState from '$components/FollowState.svelte';
   import ManchesterEditor from '$components/ManchesterEditor.svelte';
   import type { NameOption } from '$lib/manchester-complete';
   import Modal from '$components/Modal.svelte';
+  import RenameIriModal from '$components/RenameIriModal.svelte';
+  import WorkbenchContextBar from '$components/WorkbenchContextBar.svelte';
+  import WorkbenchSessionActions from '$components/WorkbenchSessionActions.svelte';
+  import WorkbenchStatusBanners from '$components/WorkbenchStatusBanners.svelte';
+  import { validateRenameIri } from '$lib/workbench';
   import OntoFrame from '$components/OntoFrame.svelte';
   import OntoHeader from '$components/OntoHeader.svelte';
   import OntoPreview from '$components/OntoPreview.svelte';
@@ -1368,17 +1370,11 @@
     renameOpen = true;
   }
   async function submitRename() {
-    const to = renameTo.trim();
-    if (!validIri(to)) return void (renameProblem = 'The new IRI is not an absolute IRI.');
-    if (to === renameFrom) return void (renameProblem = 'The new IRI is the same as the old one.');
-    try {
-      const used = await api.query(target, usedQuery(to, sel.graph), { nocache: true });
-      if (used.boolean) return void (renameProblem = 'The graph already uses the new IRI.');
-    } catch (e) {
-      return void (renameProblem = api.errorMessage(e));
-    }
+    const res = await validateRenameIri(target, sel.graph, renameFrom, renameTo);
+    if (!res.ok) return void (renameProblem = res.error);
     renameOpen = false;
     const from = renameFrom;
+    const to = res.to;
     edit(
       {
         kind: 'update',
@@ -1690,113 +1686,52 @@
         {/if}
       </p>
     </div>
-    <PageActions>
-      <FollowState live={session.live} onretry={() => followRun++} />
-      {#if canWrite}
-        <button
-          class="btn ghost"
-          disabled={!session.done.length || readonly}
-          onclick={() => session.undoLast()}
-          title={session.done.at(-1) ? `Undo: ${session.done.at(-1)?.label}` : 'Nothing to undo'}
-          >Undo{session.done.length ? ` (${session.done.length})` : ''}</button
-        >
-        <button
-          class="btn ghost"
-          disabled={!session.undone.length || readonly}
-          onclick={() => session.redoLast()}
-          title={session.undone.at(-1)
-            ? `Redo: ${session.undone.at(-1)?.label}`
-            : 'Nothing to redo'}>Redo</button
-        >
-      {/if}
-      {#if canWrite && !branch}
-        <button
-          class="btn"
-          data-primary
-          onclick={startSession}
-          title="Edit on a branch of your own, then merge it"
-          ><Icon name="branch" size={14} /> Start session</button
-        >
-      {/if}
-      {#if branch}
-        <a
-          class="btn"
-          data-primary
-          href="{resolve('/datasets/[name]/merge', { name })}?source={encodeURIComponent(
-            branch,
-          )}&target={encodeURIComponent(currentBranch?.upstream ?? MAIN)}"
-          ><Icon name="merge" size={14} /> Merge</a
-        >
-      {/if}
-    </PageActions>
+    <WorkbenchSessionActions
+      {name}
+      {branch}
+      {currentBranch}
+      {canWrite}
+      {readonly}
+      {session}
+      onretryFollow={() => followRun++}
+      onstartSession={startSession}
+    />
   </header>
   {#if name}
-    <div class="page-context">
-      <label class="form-row">
-        Graph
-        <select
-          class="select"
-          value={graph ?? ''}
-          onchange={(e) => nav({ graph: e.currentTarget.value || null, iri: null })}
-        >
-          <option value="">default graph</option>
-          {#each graphs as g (g)}<option value={g}>{iriName(g, prefixes)}</option>{/each}
-          {#if graph && !graphs.includes(graph)}<option value={graph}>{graph}</option>{/if}
-        </select>
-      </label>
-      <label class="form-row check" title="Include or exclude the axioms of the imported graphs">
-        <input
-          type="checkbox"
-          checked={withImports}
-          onchange={(e) => nav({ imports: e.currentTarget.checked ? null : '0' })}
-        />
-        Imported axioms
-      </label>
-      {#if branchList.length}
-        <label class="form-row">
-          Branch
-          <select
-            class="select"
-            value={branch ?? MAIN}
-            onchange={(e) =>
-              nav({ branch: e.currentTarget.value === MAIN ? null : e.currentTarget.value })}
-          >
-            {#each branchList as b (b.name)}<option value={b.name}
-                >{b.name}{b.protected ? ' (protected)' : ''}</option
-              >{/each}
-          </select>
+    <WorkbenchContextBar
+      {graph}
+      {graphs}
+      {branch}
+      branches={branchList}
+      {prefixes}
+      ongraph={(g) => nav({ graph: g, iri: null })}
+      onbranch={(b) => nav({ branch: b })}
+    >
+      {#snippet afterGraph()}
+        <label class="form-row check" title="Include or exclude the axioms of the imported graphs">
+          <input
+            type="checkbox"
+            checked={withImports}
+            onchange={(e) => nav({ imports: e.currentTarget.checked ? null : '0' })}
+          />
+          Imported axioms
         </label>
-      {/if}
-    </div>
+      {/snippet}
+    </WorkbenchContextBar>
   {/if}
 
-  {#if sessionError}<p class="error-box" role="alert">{sessionError}</p>{/if}
-  {#if session.notice}
-    <p class="notice" role="status">
-      {session.notice}. The views show the new state.
-      <button class="btn ghost sm" onclick={() => (session.notice = null)} aria-label="Dismiss"
-        ><Icon name="x" size={12} /></button
-      >
-    </p>
-  {/if}
-  {#if protectedBranch}
-    <p class="notice" role="status">
-      {branch ?? MAIN} is protected and takes changes through merges only. Start a session branch to edit.
-    </p>
-  {:else if !canWrite && name}
-    <p class="notice" role="status">
-      <span
-        ><strong>Read-only.</strong> You can read {name} but not edit it, so the editing controls are
-        hidden. The tree, DL Query, the header and the history still read.</span
-      >
-    </p>
-  {/if}
-  {#if loadError}
-    <div class="error-box" role="alert">
-      <strong>The ontology could not be read.</strong>
-      {api.errorMessage(loadError)}
-    </div>
-  {/if}
+  <WorkbenchStatusBanners
+    {name}
+    {branch}
+    {canWrite}
+    {protectedBranch}
+    {sessionError}
+    sessionNotice={session.notice}
+    ondismissNotice={() => (session.notice = null)}
+    readonlyViews="The tree, DL Query, the header and the history still read."
+    loadError={loadError ? api.errorMessage(loadError) : null}
+    loadErrorTitle="The ontology could not be read."
+  />
   {#if name && (summary || (tab === 'tree' && !loadError))}
     <div class="tabs onto-tabs" role="tablist" aria-label="Ontology views" bind:this={tabStripRef}>
       {#each TAB_LABEL as [t, l], idx (t)}
@@ -2550,31 +2485,14 @@
   {/snippet}
 </Modal>
 
-<Modal bind:open={renameOpen} title="Rename {nameOf(renameFrom)}" width={560}>
-  <form
-    id="rename-form"
-    class="dialog-form"
-    onsubmit={(e) => {
-      e.preventDefault();
-      void submitRename();
-    }}
-  >
-    <p class="muted">
-      The rename replaces the IRI in every triple of the graph, as subject, predicate or object, in
-      one commit. It renames nothing when the graph already uses the new IRI.
-    </p>
-    <label class="f">
-      <span>New IRI</span>
-      <!-- svelte-ignore a11y_autofocus -->
-      <input class="input mono" bind:value={renameTo} autofocus />
-    </label>
-    {#if renameProblem}<p class="problem" role="alert">{renameProblem}</p>{/if}
-  </form>
-  {#snippet actions()}
-    <button class="btn" onclick={() => (renameOpen = false)}>Cancel</button>
-    <button class="btn primary" type="submit" form="rename-form">Preview</button>
-  {/snippet}
-</Modal>
+<RenameIriModal
+  bind:open={renameOpen}
+  title="Rename {nameOf(renameFrom)}"
+  formId="rename-form"
+  bind:value={renameTo}
+  problem={renameProblem}
+  onsubmit={submitRename}
+/>
 
 <Modal bind:open={policyOpen} title="IRIs of new entities" width={520}>
   <form
@@ -2791,15 +2709,6 @@
 {/snippet}
 
 <style>
-  .notice {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
-    border-radius: var(--r);
-    background: var(--spark-soft);
-    font-size: var(--fs-sm);
-  }
   /* the trees take two fifths: the inferred tree sits beside the asserted one */
   .panes {
     grid-template-columns: minmax(260px, 2fr) minmax(0, 3fr);

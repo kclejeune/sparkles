@@ -330,6 +330,24 @@ export function valueText(v: unknown, max = 80): string {
 /** The overrides of a kind: none for a server that predates them. */
 export const overridesOf = (k: SettingsKind | null | undefined) => k?.overrides ?? [];
 
+export type RemovedEntry = { name: string; path: string };
+
+/** Declared entries under `section` removed at runtime: overrides whose runtime value is `null`. */
+export function removedEntries(k: SettingsKind | null, section: string): RemovedEntry[] {
+  return (k?.overrides ?? [])
+    .filter((o) => o.runtime === null)
+    .map((o) => ({ path: o.path, p: parsePath(o.path) }))
+    .filter(({ p }) => p.length === 2 && p[0] === section)
+    .map(({ path, p }) => ({ name: p[1], path }));
+}
+
+/** Whether the operator locked an entry or any field beneath it, which keeps it. */
+export function entryLocked(k: SettingsKind | null, section: string, name: string): boolean {
+  if (!k) return false;
+  const f = fieldInfo(k, pathString([section, name]));
+  return f.locked || f.partlyLocked;
+}
+
 /** "2 fields override the server config". */
 export function overridesSummary(n: number): string {
   return n === 1 ? '1 field overrides the server config' : `${n} fields override the server config`;

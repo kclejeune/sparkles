@@ -5,19 +5,18 @@
   // axioms and assertions mentioning the entity that it added and removed, and a caller who
   // may write reverts it through the editor's preview.
   import { onDestroy } from 'svelte';
-  import { resolve } from '$app/paths';
   import * as api from '$lib/api';
-  import { commitKindLabel, fmtCommitTime } from '$lib/commits';
-  import { diffGraphHref } from '$lib/diff-graph';
+  import { commitKindLabel } from '$lib/commits';
   import {
     appendEntityPage,
     readEntityHistory,
     type EntityCommit,
     type EntityHistoryPage,
   } from '$lib/entity-history';
-  import { fmtInt, fmtRelative } from '$lib/format';
+  import { fmtInt } from '$lib/format';
   import { entityCommitDiff, type EntityDiff, type Selection } from '$lib/ontology';
   import { LatestRun } from '$lib/supersede';
+  import CommitHistoryList from './CommitHistoryList.svelte';
   import Icon from './Icon.svelte';
 
   let {
@@ -131,10 +130,6 @@
   }
 
   const title = (c: EntityCommit) => c.message || commitKindLabel(c.kind);
-  const fullDiff = (c: EntityCommit) =>
-    diffGraphHref(resolve('/explore'), name, String(c.seq), String(Math.max(c.seq - 1, 0)), {
-      branch,
-    });
   const range = (u: { from: number; to: number }) =>
     u.from === u.to ? `Commit ${u.from}` : `Commits ${u.from} to ${u.to}`;
   const REASONS: Record<string, string> = {
@@ -144,158 +139,97 @@
   };
 </script>
 
-<div class="entity-history">
-  {#if error}<p class="error-box" role="alert">{api.errorMessage(error)}</p>{/if}
-  {#if !commits.length && !loading && !error}
-    <p class="empty">No recorded commit changed this entity in this graph.</p>
-  {/if}
-  <ol class="commits" aria-label="Commits that changed the entity">
-    {#each commits as c (c.seq)}
-      {@const d = diffs[c.seq]}
-      <li class:open={open === c.seq}>
-        <button class="row" aria-expanded={open === c.seq} onclick={() => toggle(c)}>
-          <Icon name="chevron" size={12} />
-          <span class="msg">{title(c)}</span>
-          <span class="mono faint small">#{c.seq}</span>
-          <span
-            class="faint small mono"
-            title={c.partial ? 'This commit changed more triples than one page reads.' : undefined}
-            >+{fmtInt(c.added)} −{fmtInt(c.removed)}{c.partial ? '+' : ''}</span
-          >
-          {#if c.author}<span class="faint small author">{c.author}</span>{/if}
-          <span class="faint small" title={fmtCommitTime(c.timestamp)}
-            >{fmtRelative(c.timestamp, now)}</span
-          >
-        </button>
-        {#if open === c.seq}
-          <div class="body">
-            {#if !d}<p class="faint small"><span class="spinner"></span> Reading the axioms…</p>
-            {:else if d instanceof Error}<p class="error-box" role="alert">
-                {api.errorMessage(d)}
-              </p>
-            {:else}
-              {#if !d.addedCount && !d.removedCount}
-                <p class="faint small">
-                  No axiom that mentions the entity changed. The commit changed only triples that no
-                  axiom of this graph reads.
-                </p>
-              {/if}
-              <ul class="axioms" aria-label="Axioms commit {c.seq} changed">
-                {#each d.removed as a, i (`-${i}`)}
-                  <li class="removed">
-                    <span class="sign">−</span><span class="mono">{a.ofn}</span>
-                  </li>
-                {/each}
-                {#each d.added as a, i (`+${i}`)}
-                  <li class="added">
-                    <span class="sign">+</span><span class="mono">{a.ofn}</span>
-                  </li>
-                {/each}
-              </ul>
-              {#if d.truncated}
-                <p class="faint small">
-                  Showing {fmtInt(d.added.length + d.removed.length)} of {fmtInt(
-                    d.addedCount + d.removedCount,
-                  )} axioms. The full diff lists every changed triple.
-                </p>
-              {/if}
-            {/if}
-            <div class="actions">
-              <a class="btn ghost sm" href={fullDiff(c)}
-                ><Icon name="external" size={13} /> Full diff of commit {c.seq}</a
-              >
-              {#if !readonly && onrevert}
-                <button
-                  class="btn sm"
-                  title="Preview a commit that takes back everything commit {c.seq} changed on this branch"
-                  onclick={() => onrevert(c.seq, `Revert commit ${c.seq}: ${title(c)}`)}
-                  ><Icon name="cycle" size={13} /> Revert commit {c.seq}</button
-                >
-              {/if}
-            </div>
-          </div>
-        {/if}
-      </li>
-    {/each}
-  </ol>
-  {#if next != null}
-    <button class="btn ghost sm" disabled={loading} onclick={() => load(next!, false)}
-      >{#if loading}<span class="spinner"></span>{/if} Older commits</button
+<CommitHistoryList
+  {name}
+  {branch}
+  {commits}
+  {open}
+  {loading}
+  {error}
+  hasMore={next != null}
+  {now}
+  className="entity-history"
+  listLabel="Commits that changed the entity"
+  emptyText="No recorded commit changed this entity in this graph."
+  loadingText="Reading the history…"
+  ontoggle={toggle}
+  onmore={() => load(next!, false)}
+>
+  {#snippet meta(c)}
+    <span
+      class="faint small mono"
+      title={c.partial ? 'This commit changed more triples than one page reads.' : undefined}
+      >+{fmtInt(c.added)} −{fmtInt(c.removed)}{c.partial ? '+' : ''}</span
     >
-  {:else if loading}<p class="faint small"><span class="spinner"></span> Reading the history…</p>
-  {:else if unrecorded.length}
-    <ul class="unrecorded faint small" aria-label="Unrecorded commits">
-      {#each unrecorded as u (`${u.from}-${u.to}`)}
-        <li>
-          {range(u)}
-          {u.from === u.to ? 'is' : 'are'}
-          {REASONS[u.reason] ?? u.reason}, so this list cannot say whether {u.from === u.to
-            ? 'it'
-            : 'they'} changed the entity.
-        </li>
-      {/each}
-    </ul>
-  {/if}
-</div>
+    {#if c.author}<span class="faint small author">{c.author}</span>{/if}
+  {/snippet}
+  {#snippet body(c)}
+    {@const d = diffs[c.seq]}
+    {#if !d}<p class="faint small"><span class="spinner"></span> Reading the axioms…</p>
+    {:else if d instanceof Error}<p class="error-box" role="alert">
+        {api.errorMessage(d)}
+      </p>
+    {:else}
+      {#if !d.addedCount && !d.removedCount}
+        <p class="faint small">
+          No axiom that mentions the entity changed. The commit changed only triples that no axiom
+          of this graph reads.
+        </p>
+      {/if}
+      <ul class="axioms" aria-label="Axioms commit {c.seq} changed">
+        {#each d.removed as a, i (`-${i}`)}
+          <li class="removed">
+            <span class="sign">−</span><span class="mono">{a.ofn}</span>
+          </li>
+        {/each}
+        {#each d.added as a, i (`+${i}`)}
+          <li class="added">
+            <span class="sign">+</span><span class="mono">{a.ofn}</span>
+          </li>
+        {/each}
+      </ul>
+      {#if d.truncated}
+        <p class="faint small">
+          Showing {fmtInt(d.added.length + d.removed.length)} of {fmtInt(
+            d.addedCount + d.removedCount,
+          )} axioms. The full diff lists every changed triple.
+        </p>
+      {/if}
+    {/if}
+  {/snippet}
+  {#snippet commitActions(c)}
+    {#if !readonly && onrevert}
+      <button
+        class="btn sm"
+        title="Preview a commit that takes back everything commit {c.seq} changed on this branch"
+        onclick={() => onrevert(c.seq, `Revert commit ${c.seq}: ${title(c)}`)}
+        ><Icon name="cycle" size={13} /> Revert commit {c.seq}</button
+      >
+    {/if}
+  {/snippet}
+  {#snippet footer()}
+    {#if unrecorded.length}
+      <ul class="unrecorded faint small" aria-label="Unrecorded commits">
+        {#each unrecorded as u (`${u.from}-${u.to}`)}
+          <li>
+            {range(u)}
+            {u.from === u.to ? 'is' : 'are'}
+            {REASONS[u.reason] ?? u.reason}, so this list cannot say whether {u.from === u.to
+              ? 'it'
+              : 'they'} changed the entity.
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  {/snippet}
+</CommitHistoryList>
 
 <style>
-  .entity-history {
-    display: grid;
-    gap: var(--sp-2);
-    align-content: start;
-  }
-  .commits {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    display: grid;
-  }
-  .commits > li {
-    border-bottom: 1px solid var(--border);
-  }
-  .row {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    width: 100%;
-    min-height: var(--ctl-h);
-    padding: 4px var(--sp-2);
-    border: 0;
-    background: none;
-    color: var(--text);
-    text-align: left;
-    cursor: pointer;
-  }
-  .row:hover {
-    background: var(--hover);
-  }
-  .row:focus-visible {
-    box-shadow: var(--focus);
-  }
-  .row :global(.icon) {
-    flex: none;
-    color: var(--text-3);
-  }
-  li.open .row :global(.icon) {
-    transform: rotate(90deg);
-  }
-  .msg {
-    flex: 1 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
   .author {
     max-width: 14ch;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .body {
-    display: grid;
-    gap: var(--sp-2);
-    padding: 0 var(--sp-2) var(--sp-3) calc(var(--sp-2) + 20px);
   }
   .axioms {
     margin: 0;
@@ -322,28 +256,11 @@
   .removed .sign {
     color: var(--danger);
   }
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-2);
-  }
   .unrecorded {
     margin: 0;
     padding-left: var(--sp-4);
   }
   .small {
     font-size: var(--fs-sm);
-  }
-  @media (max-width: 760px) {
-    .row {
-      flex-wrap: wrap;
-    }
-    .msg {
-      flex-basis: calc(100% - 24px);
-    }
-    .body {
-      padding-left: 0;
-      padding-right: 0;
-    }
   }
 </style>

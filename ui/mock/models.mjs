@@ -8,6 +8,21 @@
 // clears the runtime layer, which the tests use to start from the declared state.
 
 import { channelSecretUsers } from './notifications.mjs';
+import {
+  Refused,
+  at,
+  buildSettingsKind,
+  clone,
+  covers,
+  effectiveLayer,
+  keepRemovedDeclared,
+  merge,
+  parse,
+  pathOf,
+  prune,
+  readBody,
+  removeAt,
+} from './settings-layer.mjs';
 
 const DECLARED = {
   providers: {
@@ -52,88 +67,17 @@ let version = 1;
 /** Stored keys by secret name. */
 const stored = new Set(['gateway', 'hook-signing']);
 
-const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const clone = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
-const esc = (k) => k.replace(/\\/g, '\\\\').replace(/\./g, '\\.');
-const pathOf = (p) => p.map(esc).join('.');
-const parse = (s) => {
-  const out = [];
-  let cur = '';
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === '\\' && i + 1 < s.length) cur += s[++i];
-    else if (s[i] === '.') (out.push(cur), (cur = ''));
-    else cur += s[i];
-  }
-  out.push(cur);
-  return out;
-};
-
-function merge(target, patch) {
-  if (!isObj(patch)) return clone(patch);
-  const out = isObj(target) ? { ...target } : {};
-  for (const [k, v] of Object.entries(patch)) {
-    if (v === null) delete out[k];
-    else out[k] = merge(out[k], v);
-  }
-  return out;
-}
-
-function prune(v) {
-  if (!isObj(v)) return v;
-  const out = {};
-  for (const [k, x] of Object.entries(v)) {
-    const p = prune(x);
-    if (!(isObj(p) && Object.keys(p).length === 0)) out[k] = p;
-  }
-  return out;
-}
-
-const at = (v, p) => p.reduce((c, k) => (isObj(c) ? c[k] : undefined), v);
-function setAt(v, p, x) {
-  let c = v;
-  p.forEach((k, i) => {
-    if (i === p.length - 1) c[k] = x;
-    else c = c[k] = isObj(c[k]) ? c[k] : {};
-  });
-}
-function removeAt(v, p) {
-  const parent = at(v, p.slice(0, -1));
-  if (isObj(parent)) delete parent[p[p.length - 1]];
-}
-const covers = (layer, p) => {
-  let c = layer;
-  for (const k of p) {
-    if (!isObj(c)) return c !== undefined;
-    if (!(k in c)) return false;
-    c = c[k];
-  }
-  return true;
-};
-
 /** The effective configuration of a runtime layer: declared, then runtime, then the locks. */
-function effectiveOf(rt) {
-  const eff = merge({ providers: {}, roles: {}, ...clone(DECLARED) }, rt);
-  for (const l of LOCKED) {
-    const p = parse(l);
-    const v = at(DECLARED, p);
-    if (v !== undefined) setAt(eff, p, clone(v));
-  }
-  return eff;
-}
+const effectiveOf = (rt) =>
+  effectiveLayer({
+    base: { providers: {}, roles: {}, ...clone(DECLARED) },
+    declared: DECLARED,
+    locked: LOCKED,
+    runtime: rt,
+  });
 
-function leaves(v, base = []) {
-  if (!isObj(v) || Object.keys(v).length === 0) return [base];
-  // a role list is one field
-  if (base.length === 2 && base[0] === 'roles') return [base];
-  return Object.entries(v).flatMap(([k, x]) => leaves(x, [...base, k]));
-}
-
-class Refused extends Error {
-  constructor(field, message) {
-    super(message);
-    this.field = field;
-  }
-}
+// a role list is one field
+const isRoleLeaf = (_v, base) => base.length === 2 && base[0] === 'roles';
 
 /** The checks of the server's model configuration that a form can trip. */
 function check(cfg) {
@@ -208,53 +152,20 @@ function check(cfg) {
 }
 
 /** `GET /$/server/settings/models`. */
-function modelsKind() {
-  const effective = effectiveOf(runtime);
-  const sources = {};
-  for (const p of leaves(effective)) {
-    const key = pathOf(p);
-    sources[key] = LOCKED.some((l) => key === l || key.startsWith(`${l}.`))
-      ? 'locked'
-      : covers(runtime, p)
-        ? 'runtime'
-        : 'declared';
-  }
-  const overrides = [];
-  for (const p of leaves(runtime)) {
-    const key = pathOf(p);
-    if (LOCKED.includes(key)) continue;
-    const d = at(DECLARED, p);
-    const r = at(runtime, p);
-    if (d !== undefined && JSON.stringify(d) !== JSON.stringify(r))
-      overrides.push({ path: key, declared: d, runtime: r });
-  }
-  for (const [name, v] of Object.entries(runtime.providers ?? {}))
-    if (v === null)
-      overrides.push({
-        path: pathOf(['providers', name]),
-        declared: DECLARED.providers[name],
-        runtime: null,
-      });
-  let status = { valid: true };
-  try {
-    check(effective);
-  } catch (e) {
-    status = { valid: false, error: e.message };
-  }
-  return {
-    scope: 'server',
+const modelsKind = () =>
+  buildSettingsKind({
     kind: 'models',
-    effective,
-    declared: clone(DECLARED),
-    runtime: clone(runtime),
-    sources,
+    effective: effectiveOf(runtime),
+    declared: DECLARED,
+    runtime,
     locked: LOCKED,
-    overridden: [],
-    overrides,
-    status,
-    etag: `"mock-models-${version}"`,
-  };
-}
+    version,
+    check,
+    isLeaf: isRoleLeaf,
+    fallbackSource: 'declared',
+    removedSection: 'providers',
+    skipLockedOverrides: true,
+  });
 
 /** `GET /$/models`. */
 function status() {
@@ -315,14 +226,6 @@ function secrets() {
   };
 }
 
-function readBody(req) {
-  return new Promise((resolve) => {
-    let b = '';
-    req.on('data', (c) => (b += c));
-    req.on('end', () => resolve(b));
-  });
-}
-
 /** Handles the routes above; false when the request is not one of them. */
 export function handleModels(req, res, seg, ctx) {
   const { send, fail } = ctx;
@@ -380,8 +283,7 @@ export function handleModels(req, res, seg, ctx) {
     }
     let next = merge(runtime, patch);
     // `null` for a declared provider removes it: the layer keeps the null
-    for (const [name, v] of Object.entries(patch.providers ?? {}))
-      if (v === null && DECLARED.providers[name]) setAt(next, ['providers', name], null);
+    keepRemovedDeclared(next, patch, DECLARED, 'providers');
     next = prune(next);
     for (const l of LOCKED) {
       const p = parse(l);

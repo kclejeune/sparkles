@@ -10,6 +10,24 @@
 // joins the recent deliveries. `DELETE /$/server/settings/notifications` clears the
 // runtime layer and the deliveries of tests, which the tests use to start again.
 
+import {
+  Refused,
+  at,
+  buildSettingsKind,
+  clone,
+  diff,
+  effectiveLayer,
+  isObj,
+  keepRemovedDeclared,
+  merge,
+  parse,
+  pathOf,
+  prune,
+  readBody,
+  removeAt,
+  setAt,
+} from './settings-layer.mjs';
+
 const DEFAULTS = {
   enabled: false,
   repeatEvery: '1d',
@@ -92,86 +110,12 @@ let testSeq = 100;
 /** The helpers of the mock server, from the last request. */
 let ctx0;
 
-const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const clone = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
-const esc = (k) => k.replace(/\\/g, '\\\\').replace(/\./g, '\\.');
-const pathOf = (p) => p.map(esc).join('.');
-const parse = (s) => {
-  const out = [];
-  let cur = '';
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === '\\' && i + 1 < s.length) cur += s[++i];
-    else if (s[i] === '.') (out.push(cur), (cur = ''));
-    else cur += s[i];
-  }
-  out.push(cur);
-  return out;
-};
-
-function merge(target, patch) {
-  if (!isObj(patch)) return clone(patch);
-  const out = isObj(target) ? { ...target } : {};
-  for (const [k, v] of Object.entries(patch)) {
-    if (v === null) delete out[k];
-    else out[k] = merge(out[k], v);
-  }
-  return out;
-}
-
-function prune(v) {
-  if (!isObj(v)) return v;
-  const out = {};
-  for (const [k, x] of Object.entries(v)) {
-    const p = prune(x);
-    if (!(isObj(p) && Object.keys(p).length === 0)) out[k] = p;
-  }
-  return out;
-}
-
-const at = (v, p) => p.reduce((c, k) => (isObj(c) ? c[k] : undefined), v);
-function setAt(v, p, x) {
-  let c = v;
-  p.forEach((k, i) => {
-    if (i === p.length - 1) c[k] = x;
-    else c = c[k] = isObj(c[k]) ? c[k] : {};
-  });
-}
-function removeAt(v, p) {
-  const parent = at(v, p.slice(0, -1));
-  if (isObj(parent)) delete parent[p[p.length - 1]];
-}
-const covers = (layer, p) => {
-  let c = layer;
-  for (const k of p) {
-    if (!isObj(c)) return c !== undefined;
-    if (!(k in c)) return false;
-    c = c[k];
-  }
-  return true;
-};
+/** The declared layer over the defaults, which a `PUT` is compared with. */
+const base = () => merge(clone(DEFAULTS), DECLARED);
 
 /** The effective object of a runtime layer: defaults, declared, runtime, then the locks. */
-function effectiveOf(rt) {
-  const eff = merge(merge(clone(DEFAULTS), DECLARED), rt);
-  for (const l of LOCKED) {
-    const p = parse(l);
-    const v = at(DECLARED, p);
-    if (v !== undefined) setAt(eff, p, clone(v));
-  }
-  return eff;
-}
-
-function leaves(v, base = []) {
-  if (!isObj(v) || Object.keys(v).length === 0) return [base];
-  return Object.entries(v).flatMap(([k, x]) => leaves(x, [...base, k]));
-}
-
-class Refused extends Error {
-  constructor(field, message) {
-    super(message);
-    this.field = field;
-  }
-}
+const effectiveOf = (rt) =>
+  effectiveLayer({ base: base(), declared: DECLARED, locked: LOCKED, runtime: rt });
 
 const URL_OK = /^https?:\/\/[^/@?#]+[^?#]*$/i;
 const MAIL = /^[^\s<>,"();:\\[\]@]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$/;
@@ -227,56 +171,18 @@ function check(cfg) {
 }
 
 /** `GET /$/server/settings/notifications`. */
-function kind() {
-  const effective = effectiveOf(runtime);
-  const sources = {};
-  for (const p of leaves(effective)) {
-    const key = pathOf(p);
-    sources[key] = LOCKED.some((l) => key === l || key.startsWith(`${l}.`))
-      ? 'locked'
-      : covers(runtime, p)
-        ? 'runtime'
-        : at(DECLARED, p) !== undefined
-          ? 'declared'
-          : 'default';
-  }
-  const overrides = [];
-  for (const p of leaves(runtime)) {
-    const key = pathOf(p);
-    const d = at(DECLARED, p);
-    const r = at(runtime, p);
-    // a removed channel is listed once, below
-    if (r === null) continue;
-    if (d !== undefined && JSON.stringify(d) !== JSON.stringify(r))
-      overrides.push({ path: key, declared: d, runtime: r });
-  }
-  for (const [name, v] of Object.entries(runtime.channels ?? {}))
-    if (v === null)
-      overrides.push({
-        path: pathOf(['channels', name]),
-        declared: DECLARED.channels[name],
-        runtime: null,
-      });
-  let status = { valid: true };
-  try {
-    check(effective);
-  } catch (e) {
-    status = { valid: false, error: e.message };
-  }
-  return {
-    scope: 'server',
+const kind = () =>
+  buildSettingsKind({
     kind: 'notifications',
-    effective,
-    declared: clone(DECLARED),
-    runtime: clone(runtime),
-    sources,
+    effective: effectiveOf(runtime),
+    declared: DECLARED,
+    runtime,
     locked: LOCKED,
-    overridden: [],
-    overrides,
-    status,
-    etag: `"mock-notifications-${version}"`,
-  };
-}
+    version,
+    check,
+    fallbackSource: 'default',
+    removedSection: 'channels',
+  });
 
 const secretsOf = (c) =>
   SECRET_MEMBERS.map((m) => c[m]?.secret).filter((s) => typeof s === 'string');
@@ -339,14 +245,6 @@ export function channelSecretUsers() {
   for (const [name, c] of Object.entries(effectiveOf(runtime).channels))
     for (const s of secretsOf(c)) out.set(s, [...(out.get(s) ?? []), name]);
   return out;
-}
-
-function readBody(req) {
-  return new Promise((resolve) => {
-    let b = '';
-    req.on('data', (c) => (b += c));
-    req.on('end', () => resolve(b));
-  });
 }
 
 /** Handles the routes above; false when the request is not one of them. */
@@ -441,32 +339,11 @@ export function handleNotifications(req, res, seg, ctx) {
     } else {
       next = merge(runtime, body);
       // `null` for a declared channel removes it: the layer keeps the null
-      for (const [name, v] of Object.entries(body.channels ?? {}))
-        if (v === null && DECLARED.channels[name]) setAt(next, ['channels', name], null);
+      keepRemovedDeclared(next, body, DECLARED, 'channels');
     }
     commit(res, next);
   });
   return true;
-}
-
-/** The declared layer over the defaults, which a `PUT` is compared with. */
-const base = () => merge(clone(DEFAULTS), DECLARED);
-
-/** The merge patch that turns `from` into `to`, as the server's `diff`, or undefined. */
-function diff(from, to) {
-  if (isObj(from) && isObj(to)) {
-    const out = {};
-    for (const [k, v] of Object.entries(to)) {
-      if (!(k in from)) out[k] = clone(v);
-      else {
-        const d = diff(from[k], v);
-        if (d !== undefined) out[k] = d;
-      }
-    }
-    for (const k of Object.keys(from)) if (!(k in to)) out[k] = null;
-    return Object.keys(out).length ? out : undefined;
-  }
-  return JSON.stringify(from) === JSON.stringify(to) ? undefined : clone(to);
 }
 
 /**

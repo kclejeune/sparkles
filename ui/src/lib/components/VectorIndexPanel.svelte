@@ -39,6 +39,9 @@
     type RememberedRecall,
   } from '$lib/vectors';
   import Icon from './Icon.svelte';
+  import IndexFacts from './IndexFacts.svelte';
+  import IndexPanelCard from './IndexPanelCard.svelte';
+  import IndexStatusBadge from './IndexStatusBadge.svelte';
   import Modal from './Modal.svelte';
 
   let {
@@ -134,7 +137,7 @@
     };
   });
 
-  const stateClass = (s: api.VectorIndexState) =>
+  const stateTone = (s: api.VectorIndexState): 'ok' | 'warn' | 'danger' =>
     s === 'ready' ? 'ok' : s === 'building' ? 'warn' : 'danger';
   const actionsOff = $derived(readOnly || !canAdmin);
   const offTitle = $derived(readOnly ? 'The server is read-only' : undefined);
@@ -341,11 +344,20 @@
   }
 </script>
 
-<section class="panel" aria-labelledby="vector-indexes" bind:this={panel}>
-  <div class="panel-head">
-    <h2 id="vector-indexes">Vector indexes</h2>
+<IndexPanelCard
+  bind:panel
+  title="Vector indexes"
+  headingId="vector-indexes"
+  gap="lg"
+  loaded={loaded != null}
+  {error}
+  errorTitle="Could not load the vector indexes."
+  unsupported={loaded?.kind === 'unsupported'}
+>
+  {#snippet headMeta()}
     {#if status}<span class="faint">{indexes.length}</span>{/if}
-    <span class="spacer"></span>
+  {/snippet}
+  {#snippet headEnd()}
     {#if status && canAdmin}
       <button
         class="btn sm"
@@ -355,345 +367,329 @@
         ><Icon name="plus" size={13} /> New index…</button
       >
     {/if}
-  </div>
-  <div class="panel-body vec">
-    {#if error && !loaded}
-      <div class="error-box">
-        <strong>Could not load the vector indexes.</strong>
-        <span class="muted">{error}</span>
+  {/snippet}
+  {#snippet unsupportedBody()}
+    <p class="faint">This server has no vector indexes.</p>
+  {/snippet}
+  {#if status}
+    <div class="mem" title="Packed vectors and graphs of every dataset against the server's budget">
+      <div class="bar">
+        <span
+          style:width="{Math.min(100, (status.usedBytes / Math.max(1, status.budgetBytes)) * 100)}%"
+        ></span>
       </div>
-    {:else if !loaded}
-      <div class="row faint"><span class="spinner"></span> Loading…</div>
-    {:else if loaded.kind === 'unsupported'}
-      <p class="faint">This server has no vector indexes.</p>
-    {:else if status}
-      <div
-        class="mem"
-        title="Packed vectors and graphs of every dataset against the server's budget"
+      <span class="faint small"
+        >{fmtBytes(status.usedBytes)} of the {fmtBytes(status.budgetBytes)} vector budget · generation
+        <span class="mono">{status.generation}</span></span
       >
-        <div class="bar">
-          <span
-            style:width="{Math.min(
-              100,
-              (status.usedBytes / Math.max(1, status.budgetBytes)) * 100,
-            )}%"
-          ></span>
-        </div>
-        <span class="faint small"
-          >{fmtBytes(status.usedBytes)} of the {fmtBytes(status.budgetBytes)} vector budget · generation
-          <span class="mono">{status.generation}</span></span
-        >
-      </div>
-      {#if !indexes.length}
-        <p class="faint">
-          No vector indexes. Searches with <span class="mono">spk:vectorSearch</span> scan the vectors
-          exactly. An index builds an HNSW graph over one predicate's vectors, which makes searches over
-          large sets fast.
-        </p>
-      {/if}
-      <div class="cards">
-        {#each indexes as ix (ix.name)}
-          {@const recall = recalls[ix.name]}
-          {@const share = overlayShare(ix)}
-          {@const skipped = (
-            [
-              ['malformed', ix.skipped.malformed],
-              ['of another dimension', ix.skipped.wrongDimension],
-              ['zero vectors (no cosine)', ix.skipped.zeroNorm],
-            ] as const
-          ).filter(([, n]) => n > 0)}
-          <article class="vcard" aria-label="Vector index {ix.name}">
-            <header class="vhead">
-              <h3 class="mono">{ix.name}</h3>
-              <span class="badge {stateClass(ix.state)}" title={ix.message ?? undefined}>
-                <Icon name={ix.state === 'ready' ? 'check' : 'alert'} size={12} />
-                {ix.state}{ix.state === 'building' && ix.progress != null
-                  ? ` ${Math.round(ix.progress * 100)}%`
-                  : ''}
+    </div>
+    {#if !indexes.length}
+      <p class="faint">
+        No vector indexes. Searches with <span class="mono">spk:vectorSearch</span> scan the vectors exactly.
+        An index builds an HNSW graph over one predicate's vectors, which makes searches over large sets
+        fast.
+      </p>
+    {/if}
+    <div class="cards">
+      {#each indexes as ix (ix.name)}
+        {@const recall = recalls[ix.name]}
+        {@const share = overlayShare(ix)}
+        {@const skipped = (
+          [
+            ['malformed', ix.skipped.malformed],
+            ['of another dimension', ix.skipped.wrongDimension],
+            ['zero vectors (no cosine)', ix.skipped.zeroNorm],
+          ] as const
+        ).filter(([, n]) => n > 0)}
+        <article class="vcard" aria-label="Vector index {ix.name}">
+          <header class="vhead">
+            <h3 class="mono">{ix.name}</h3>
+            <IndexStatusBadge
+              tone={stateTone(ix.state)}
+              icon={ix.state === 'ready' ? 'check' : 'alert'}
+              label={`${ix.state}${ix.state === 'building' && ix.progress != null ? ` ${Math.round(ix.progress * 100)}%` : ''}`}
+              title={ix.message ?? undefined}
+            />
+          </header>
+          <div class="pred t-iri mono" title={ix.predicate}>
+            {displayIri(ix.predicate, prefixes)}
+          </div>
+          <div class="chips">
+            <span class="chip">{fmtInt(ix.dimension)} dimensions</span>
+            <span
+              class="chip"
+              title="{metricInfo(ix.metric).label}: {metricInfo(ix.metric).better} is closer"
+              >{ix.metric}</span
+            >
+            {#if ix.model}<span class="chip model" title="Embedding model">{ix.model}</span>{/if}
+            {#if ix.embedding}<span
+                class="chip model"
+                title="The vectors are computed by {ix.embedding.endpoint}"
+                >embeds with {ix.embedding.model}</span
+              >{/if}
+          </div>
+          {#if ix.state === 'building'}
+            <div
+              class="progress"
+              role="progressbar"
+              aria-label="Build progress"
+              aria-valuenow={Math.round((ix.progress ?? 0) * 100)}
+            >
+              <span style:width="{(ix.progress ?? 0) * 100}%"></span>
+            </div>
+          {/if}
+          {#if ix.message && ix.state !== 'ready'}<p class="small msg">{ix.message}</p>{/if}
+          <IndexFacts
+            columns={3}
+            items={[
+              { label: 'Rows', value: fmtInt(ix.rows) },
+              {
+                label: 'Memory',
+                value: fmtBytes(ix.memory.segmentBytes + ix.memory.hnswBytes),
+                title: "Packed vectors and the graph's links",
+              },
+              {
+                label: 'Exact below',
+                value: fmtInt(ix.exactThreshold),
+                title: 'Searches over at most this many rows are exact',
+              },
+            ]}
+          />
+          <div class="kv">
+            <span class="faint">HNSW</span>
+            <span>
+              {#if ix.hnsw}
+                M {ix.hnsw.m} · efConstruction {ix.hnsw.efConstruction} · efSearch {ix.hnsw
+                  .efSearch}
+                {#if ix.state === 'ready'}<span class="faint"
+                    >· {fmtInt(ix.hnsw.nodes)} nodes, {ix.hnsw.layers}
+                    {ix.hnsw.layers === 1 ? 'layer' : 'layers'}</span
+                  >{/if}
+              {:else}
+                <span class="faint">no graph, searched exactly</span>
+              {/if}
+            </span>
+            <span class="faint">Size</span>
+            <span>
+              vectors {fmtBytes(ix.memory.segmentBytes)}
+              {ix.hnsw ? `· graph ${fmtBytes(ix.memory.hnswBytes)}` : ''}
+              <span class="faint"
+                >· {ix.memory.residency === 'mmap' ? 'mapped from the file' : 'in memory'}</span
+              >
+              {#if ix.files}<span class="faint">· file {fmtBytes(ix.files.bytes)}</span>{/if}
+            </span>
+            {#if ix.overlay.inserts || ix.overlay.deletes}
+              <span class="faint">Since the build</span>
+              <span>
+                +{fmtInt(ix.overlay.inserts)} −{fmtInt(ix.overlay.deletes)}
+                {#if ix.overlay.indexed}
+                  <span class="faint"
+                    >· {fmtInt(ix.overlay.indexed)} added to the graph{ix.overlay.pending
+                      ? `, ${fmtInt(ix.overlay.pending)} pending${ix.overlay.overBudget ? ' at the memory budget' : ''}`
+                      : ''}</span
+                  >
+                {:else}
+                  <span class="faint">searched exactly</span>
+                {/if}
+                {#if share > 0.1}<span class="warn small"
+                    >· compacting the dataset folds them into the index</span
+                  >{/if}
               </span>
-            </header>
-            <div class="pred t-iri mono" title={ix.predicate}>
-              {displayIri(ix.predicate, prefixes)}
-            </div>
-            <div class="chips">
-              <span class="chip">{fmtInt(ix.dimension)} dimensions</span>
-              <span
-                class="chip"
-                title="{metricInfo(ix.metric).label}: {metricInfo(ix.metric).better} is closer"
-                >{ix.metric}</span
-              >
-              {#if ix.model}<span class="chip model" title="Embedding model">{ix.model}</span>{/if}
-              {#if ix.embedding}<span
-                  class="chip model"
-                  title="The vectors are computed by {ix.embedding.endpoint}"
-                  >embeds with {ix.embedding.model}</span
-                >{/if}
-            </div>
-            {#if ix.state === 'building'}
-              <div
-                class="progress"
-                role="progressbar"
-                aria-label="Build progress"
-                aria-valuenow={Math.round((ix.progress ?? 0) * 100)}
-              >
-                <span style:width="{(ix.progress ?? 0) * 100}%"></span>
-              </div>
             {/if}
-            {#if ix.message && ix.state !== 'ready'}<p class="small msg">{ix.message}</p>{/if}
-            <dl class="facts">
-              <div>
-                <dt>Rows</dt>
-                <dd>{fmtInt(ix.rows)}</dd>
-              </div>
-              <div>
-                <dt title="Packed vectors and the graph's links">Memory</dt>
-                <dd>{fmtBytes(ix.memory.segmentBytes + ix.memory.hnswBytes)}</dd>
-              </div>
-              <div>
-                <dt title="Searches over at most this many rows are exact">Exact below</dt>
-                <dd>{fmtInt(ix.exactThreshold)}</dd>
-              </div>
-            </dl>
-            <div class="kv">
-              <span class="faint">HNSW</span>
-              <span>
-                {#if ix.hnsw}
-                  M {ix.hnsw.m} · efConstruction {ix.hnsw.efConstruction} · efSearch {ix.hnsw
-                    .efSearch}
-                  {#if ix.state === 'ready'}<span class="faint"
-                      >· {fmtInt(ix.hnsw.nodes)} nodes, {ix.hnsw.layers}
-                      {ix.hnsw.layers === 1 ? 'layer' : 'layers'}</span
-                    >{/if}
-                {:else}
-                  <span class="faint">no graph, searched exactly</span>
-                {/if}
-              </span>
-              <span class="faint">Size</span>
-              <span>
-                vectors {fmtBytes(ix.memory.segmentBytes)}
-                {ix.hnsw ? `· graph ${fmtBytes(ix.memory.hnswBytes)}` : ''}
+            {#if skipped.length}
+              <span class="faint">Skipped</span>
+              <span
+                >{#each skipped as [what, n] (what)}<span class="chip warn">{fmtInt(n)} {what}</span
+                  >{/each}</span
+              >
+            {/if}
+            <span class="faint">Last build</span>
+            <span>
+              {#if ix.lastBuild}
+                <span title={fmtTime(ix.lastBuild.at)}>{fmtRelative(ix.lastBuild.at, now)}</span>
                 <span class="faint"
-                  >· {ix.memory.residency === 'mmap' ? 'mapped from the file' : 'in memory'}</span
+                  >· {fmtInt(ix.lastBuild.rows)} rows in {fmtMs(ix.lastBuild.ms)}{ix.lastBuild
+                    .carried
+                    ? ', graph carried over from the previous generation'
+                    : ''}</span
                 >
-                {#if ix.files}<span class="faint">· file {fmtBytes(ix.files.bytes)}</span>{/if}
-              </span>
-              {#if ix.overlay.inserts || ix.overlay.deletes}
-                <span class="faint">Since the build</span>
-                <span>
-                  +{fmtInt(ix.overlay.inserts)} −{fmtInt(ix.overlay.deletes)}
-                  {#if ix.overlay.indexed}
-                    <span class="faint"
-                      >· {fmtInt(ix.overlay.indexed)} added to the graph{ix.overlay.pending
-                        ? `, ${fmtInt(ix.overlay.pending)} pending${ix.overlay.overBudget ? ' at the memory budget' : ''}`
-                        : ''}</span
-                    >
-                  {:else}
-                    <span class="faint">searched exactly</span>
-                  {/if}
-                  {#if share > 0.1}<span class="warn small"
-                      >· compacting the dataset folds them into the index</span
-                    >{/if}
-                </span>
+              {:else if ix.files?.opened}
+                <span class="faint">loaded from disk, not built since the server started</span>
+              {:else}
+                <span class="faint">—</span>
               {/if}
-              {#if skipped.length}
-                <span class="faint">Skipped</span>
-                <span
-                  >{#each skipped as [what, n] (what)}<span class="chip warn"
-                      >{fmtInt(n)} {what}</span
-                    >{/each}</span
+            </span>
+            {#if ix.embedding}
+              {@const em = ix.embedding}
+              <span class="faint">Embeddings</span>
+              <span class="embedding">
+                <span class="badge {embeddingStateClass(em.state)}">{em.state}</span>
+                <span class="mono small" title="The provider's endpoint">{em.endpoint}</span>
+                {#if em.local}
+                  <span class="badge {localModelClass(em.local)}" title={localModelTitle(em.local)}
+                    >{em.local.state}</span
+                  >
+                {/if}
+                <span class="faint">· {embeddingProgress(em)}</span>
+                {#if em.scan}
+                  <span
+                    class="progress"
+                    role="progressbar"
+                    aria-label="Embedding pass"
+                    aria-valuenow={Math.round((em.scan.done / Math.max(1, em.scan.total)) * 100)}
+                    ><span style:width="{(em.scan.done / Math.max(1, em.scan.total)) * 100}%"
+                    ></span></span
+                  >
+                {/if}
+                <span class="faint"
+                  >{fmtInt(em.embedded)} vectors written, {fmtInt(em.requests)} requests{em.failed
+                    ? `, ${fmtInt(em.failed)} inputs failed`
+                    : ''}{em.lastBatch
+                    ? ` · last batch of ${fmtInt(em.lastBatch.inputs)} in ${fmtMs(em.lastBatch.ms)}`
+                    : ''}</span
                 >
-              {/if}
-              <span class="faint">Last build</span>
-              <span>
-                {#if ix.lastBuild}
-                  <span title={fmtTime(ix.lastBuild.at)}>{fmtRelative(ix.lastBuild.at, now)}</span>
-                  <span class="faint"
-                    >· {fmtInt(ix.lastBuild.rows)} rows in {fmtMs(ix.lastBuild.ms)}{ix.lastBuild
-                      .carried
-                      ? ', graph carried over from the previous generation'
+                {#if em.retryAt}<span class="warn small"
+                    >Retrying {fmtRelative(em.retryAt, now)}</span
+                  >{/if}
+                {#if em.state === 'paused'}<span class="faint small"
+                    >No embedding worker runs on this server. It is read-only or was opened without
+                    one.</span
+                  >{/if}
+                {#if em.lastError}<span class="error-text small" title={fmtTime(em.lastError.at)}
+                    >{em.lastError.message}{em.lastError.subject
+                      ? ` (${em.lastError.subject})`
                       : ''}</span
-                  >
-                {:else if ix.files?.opened}
-                  <span class="faint">loaded from disk, not built since the server started</span>
-                {:else}
-                  <span class="faint">—</span>
-                {/if}
+                  >{/if}
               </span>
-              {#if ix.embedding}
-                {@const em = ix.embedding}
-                <span class="faint">Embeddings</span>
-                <span class="embedding">
-                  <span class="badge {embeddingStateClass(em.state)}">{em.state}</span>
-                  <span class="mono small" title="The provider's endpoint">{em.endpoint}</span>
-                  {#if em.local}
-                    <span
-                      class="badge {localModelClass(em.local)}"
-                      title={localModelTitle(em.local)}>{em.local.state}</span
-                    >
-                  {/if}
-                  <span class="faint">· {embeddingProgress(em)}</span>
-                  {#if em.scan}
-                    <span
-                      class="progress"
-                      role="progressbar"
-                      aria-label="Embedding pass"
-                      aria-valuenow={Math.round((em.scan.done / Math.max(1, em.scan.total)) * 100)}
-                      ><span style:width="{(em.scan.done / Math.max(1, em.scan.total)) * 100}%"
-                      ></span></span
-                    >
-                  {/if}
-                  <span class="faint"
-                    >{fmtInt(em.embedded)} vectors written, {fmtInt(em.requests)} requests{em.failed
-                      ? `, ${fmtInt(em.failed)} inputs failed`
-                      : ''}{em.lastBatch
-                      ? ` · last batch of ${fmtInt(em.lastBatch.inputs)} in ${fmtMs(em.lastBatch.ms)}`
-                      : ''}</span
-                  >
-                  {#if em.retryAt}<span class="warn small"
-                      >Retrying {fmtRelative(em.retryAt, now)}</span
-                    >{/if}
-                  {#if em.state === 'paused'}<span class="faint small"
-                      >No embedding worker runs on this server. It is read-only or was opened
-                      without one.</span
-                    >{/if}
-                  {#if em.lastError}<span class="error-text small" title={fmtTime(em.lastError.at)}
-                      >{em.lastError.message}{em.lastError.subject
-                        ? ` (${em.lastError.subject})`
-                        : ''}</span
-                    >{/if}
-                </span>
+            {/if}
+            <span class="faint">Recall</span>
+            <span class="recall">
+              {#if recall}
+                <strong>{fmtRecall(recall.recall)}</strong>
+                <span class="faint"
+                  >recall@{recall.k}{recall.ef
+                    ? ` at ef ${recall.ef}`
+                    : ', exact search because of the exact threshold'}, {fmtInt(recall.samples)} samples
+                  · graph {fmtMs(recall.hnswMs)}, exact {fmtMs(recall.exactMs)} per search ·
+                  <span title={fmtTime(recall.at)}>{fmtRelative(recall.at, now)}</span></span
+                >
+              {:else}
+                <span class="faint">not measured</span>
               {/if}
-              <span class="faint">Recall</span>
-              <span class="recall">
-                {#if recall}
-                  <strong>{fmtRecall(recall.recall)}</strong>
-                  <span class="faint"
-                    >recall@{recall.k}{recall.ef
-                      ? ` at ef ${recall.ef}`
-                      : ', exact search because of the exact threshold'}, {fmtInt(recall.samples)} samples
-                    · graph {fmtMs(recall.hnswMs)}, exact {fmtMs(recall.exactMs)} per search ·
-                    <span title={fmtTime(recall.at)}>{fmtRelative(recall.at, now)}</span></span
-                  >
-                {:else}
-                  <span class="faint">not measured</span>
-                {/if}
-              </span>
+            </span>
+          </div>
+          {#if ix.hnsw}
+            <div class="measure">
+              <label class="ctl">
+                <span class="faint">k</span>
+                <select
+                  class="select sm"
+                  value={recallK[ix.name] ?? 10}
+                  onchange={(e) => (recallK[ix.name] = Number(e.currentTarget.value))}
+                  aria-label="Recall k"
+                >
+                  {#each RECALL_KS as k (k)}<option value={k}>{k}</option>{/each}
+                </select>
+              </label>
+              <label class="ctl">
+                <span class="faint">ef</span>
+                <input
+                  class="input sm"
+                  inputmode="numeric"
+                  placeholder={String(ix.hnsw.efSearch)}
+                  bind:value={recallEf[ix.name]}
+                  aria-label="Recall ef"
+                />
+              </label>
+              <button
+                class="btn sm"
+                onclick={() => measure(ix)}
+                disabled={measuring[ix.name] || ix.state !== 'ready'}
+                title="Search with stored vectors through the graph and exactly, and compare"
+              >
+                {#if measuring[ix.name]}<span class="spinner"></span>{:else}<Icon
+                    name="target"
+                    size={13}
+                  />{/if}
+                Measure recall
+              </button>
             </div>
-            {#if ix.hnsw}
-              <div class="measure">
-                <label class="ctl">
-                  <span class="faint">k</span>
-                  <select
-                    class="select sm"
-                    value={recallK[ix.name] ?? 10}
-                    onchange={(e) => (recallK[ix.name] = Number(e.currentTarget.value))}
-                    aria-label="Recall k"
-                  >
-                    {#each RECALL_KS as k (k)}<option value={k}>{k}</option>{/each}
-                  </select>
-                </label>
-                <label class="ctl">
-                  <span class="faint">ef</span>
-                  <input
-                    class="input sm"
-                    inputmode="numeric"
-                    placeholder={String(ix.hnsw.efSearch)}
-                    bind:value={recallEf[ix.name]}
-                    aria-label="Recall ef"
-                  />
-                </label>
+            {#if recallError[ix.name]}<div class="error-box small">
+                {recallError[ix.name]}
+              </div>{/if}
+          {/if}
+          <div class="row actions">
+            <a class="btn sm" href={searchHref(ix.name)}><Icon name="search" size={13} /> Search</a>
+            <a class="btn sm" href={mapHref(ix.name)}>Embedding map</a>
+            <span class="spacer"></span>
+            {#if canAdmin}
+              <button
+                class="btn sm"
+                onclick={() => ((dropTarget = ix), (dropOpen = true))}
+                disabled={actionsOff}
+                title={offTitle ?? 'Drop the index and its files'}
+                ><Icon name="trash" size={13} /> Drop</button
+              >
+              <button
+                class="btn sm"
+                onclick={() => openEdit(ix)}
+                disabled={actionsOff || busy}
+                title={offTitle}><Icon name="filter" size={13} /> Edit…</button
+              >
+              <button
+                class="btn sm"
+                onclick={() => rebuild(ix)}
+                disabled={actionsOff || busy || ix.state === 'building'}
+                title={offTitle ?? 'Build the index again from the data'}
+                ><Icon name="refresh" size={13} /> Rebuild</button
+              >
+              {#if ix.embedding}
                 <button
                   class="btn sm"
-                  onclick={() => measure(ix)}
-                  disabled={measuring[ix.name] || ix.state !== 'ready'}
-                  title="Search with stored vectors through the graph and exactly, and compare"
+                  onclick={() => reembed(ix)}
+                  disabled={actionsOff || reembedding[ix.name]}
+                  title={offTitle ??
+                    'Send every selected text to the provider again, as after a model change'}
+                  ><Icon name="refresh" size={13} /> Re-embed</button
                 >
-                  {#if measuring[ix.name]}<span class="spinner"></span>{:else}<Icon
-                      name="target"
-                      size={13}
-                    />{/if}
-                  Measure recall
-                </button>
-              </div>
-              {#if recallError[ix.name]}<div class="error-box small">
-                  {recallError[ix.name]}
-                </div>{/if}
+              {/if}
             {/if}
-            <div class="row actions">
-              <a class="btn sm" href={searchHref(ix.name)}
-                ><Icon name="search" size={13} /> Search</a
+          </div>
+        </article>
+      {/each}
+    </div>
+    {#if status.predicates.length}
+      <div class="packed">
+        <h3 class="sub">Packed without an index</h3>
+        <p class="faint small">
+          These predicates have been searched, so their vectors are packed for exact scans.
+        </p>
+        <ul>
+          {#each status.predicates as p (p.predicate)}
+            <li>
+              <span class="t-iri mono pname" title={p.predicate}
+                >{displayIri(p.predicate, prefixes)}</span
               >
-              <a class="btn sm" href={mapHref(ix.name)}>Embedding map</a>
-              <span class="spacer"></span>
+              <span class="faint small"
+                >{p.dimensions.map((d) => `${fmtInt(d.vectors)} × ${d.dimension}`).join(', ')} · {fmtBytes(
+                  p.bytes,
+                )}{p.malformed ? ` · ${fmtInt(p.malformed)} malformed` : ''}</span
+              >
               {#if canAdmin}
                 <button
-                  class="btn sm"
-                  onclick={() => ((dropTarget = ix), (dropOpen = true))}
-                  disabled={actionsOff}
-                  title={offTitle ?? 'Drop the index and its files'}
-                  ><Icon name="trash" size={13} /> Drop</button
+                  class="btn sm ghost"
+                  onclick={() => openCreate(p.predicate, p.dimensions[0]?.dimension)}
+                  disabled={readOnly}
+                  title={offTitle}><Icon name="plus" size={13} /> Index…</button
                 >
-                <button
-                  class="btn sm"
-                  onclick={() => openEdit(ix)}
-                  disabled={actionsOff || busy}
-                  title={offTitle}><Icon name="filter" size={13} /> Edit…</button
-                >
-                <button
-                  class="btn sm"
-                  onclick={() => rebuild(ix)}
-                  disabled={actionsOff || busy || ix.state === 'building'}
-                  title={offTitle ?? 'Build the index again from the data'}
-                  ><Icon name="refresh" size={13} /> Rebuild</button
-                >
-                {#if ix.embedding}
-                  <button
-                    class="btn sm"
-                    onclick={() => reembed(ix)}
-                    disabled={actionsOff || reembedding[ix.name]}
-                    title={offTitle ??
-                      'Send every selected text to the provider again, as after a model change'}
-                    ><Icon name="refresh" size={13} /> Re-embed</button
-                  >
-                {/if}
               {/if}
-            </div>
-          </article>
-        {/each}
+            </li>
+          {/each}
+        </ul>
       </div>
-      {#if status.predicates.length}
-        <div class="packed">
-          <h3 class="sub">Packed without an index</h3>
-          <p class="faint small">
-            These predicates have been searched, so their vectors are packed for exact scans.
-          </p>
-          <ul>
-            {#each status.predicates as p (p.predicate)}
-              <li>
-                <span class="t-iri mono pname" title={p.predicate}
-                  >{displayIri(p.predicate, prefixes)}</span
-                >
-                <span class="faint small"
-                  >{p.dimensions.map((d) => `${fmtInt(d.vectors)} × ${d.dimension}`).join(', ')} · {fmtBytes(
-                    p.bytes,
-                  )}{p.malformed ? ` · ${fmtInt(p.malformed)} malformed` : ''}</span
-                >
-                {#if canAdmin}
-                  <button
-                    class="btn sm ghost"
-                    onclick={() => openCreate(p.predicate, p.dimensions[0]?.dimension)}
-                    disabled={readOnly}
-                    title={offTitle}><Icon name="plus" size={13} /> Index…</button
-                  >
-                {/if}
-              </li>
-            {/each}
-          </ul>
-        </div>
-      {/if}
     {/if}
-  </div>
-</section>
+  {/if}
+</IndexPanelCard>
 
 <Modal
   bind:open={formOpen}
@@ -878,15 +874,6 @@
 </Modal>
 
 <style>
-  .vec {
-    display: grid;
-    gap: 12px;
-    font-size: var(--fs-sm);
-    min-width: 0;
-  }
-  .vec > p {
-    margin: 0;
-  }
   .mem {
     display: grid;
     gap: 4px;
@@ -975,22 +962,6 @@
   .msg {
     margin: 0;
     color: var(--text-2);
-  }
-  .facts {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-    margin: 0;
-  }
-  .facts dt {
-    color: var(--text-2);
-    font-size: var(--fs-xs);
-  }
-  .facts dd {
-    margin: 2px 0 0;
-    font-size: var(--fs-md);
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
   }
   .kv {
     display: grid;

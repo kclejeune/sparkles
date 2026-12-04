@@ -11,6 +11,7 @@ import {
   getAt,
   parsePath,
   pathString,
+  removedEntries,
   type FieldDef,
   type FormValues,
   type JsonObject,
@@ -273,13 +274,7 @@ export function alternativesBody(effective: JsonObject, form: FormValues): JsonO
 export const distinct = <T>(xs: readonly T[]) => [...new Set(xs)];
 
 /** Declared channels removed at runtime: overrides whose runtime value is `null`. */
-export function removedChannels(k: SettingsKind | null): { name: string; path: string }[] {
-  return (k?.overrides ?? [])
-    .filter((o) => o.runtime === null)
-    .map((o) => ({ path: o.path, p: parsePath(o.path) }))
-    .filter(({ p }) => p.length === 2 && p[0] === 'channels')
-    .map(({ path, p }) => ({ name: p[1], path }));
-}
+export const removedChannels = (k: SettingsKind | null) => removedEntries(k, 'channels');
 
 /** Whether the declared configuration defines a route, which then cannot be removed. */
 export const routeDeclared = (k: SettingsKind | null, key: string) =>
