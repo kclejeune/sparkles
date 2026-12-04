@@ -752,15 +752,6 @@ pub(crate) enum SetRef {
     Member(Arc<super::lifecycle::WeakLink<BranchSet>>),
 }
 
-thread_local! {
-    static ACTIVE_PUBLISH_TAILS: std::cell::RefCell<Vec<uuid::Uuid>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-pub(crate) fn owns_publish_tail_id(id: uuid::Uuid) -> bool {
-    ACTIVE_PUBLISH_TAILS.with(|active| active.borrow().contains(&id))
-}
-
 /// Shared atomic handoff state for writer-mutex cleanup after branch deletion,
 /// retirement, or compaction tap abandonment.
 #[derive(Default)]
@@ -770,56 +761,83 @@ pub(crate) struct WriterCleanup {
     pub retired: AtomicBool,
 }
 
+/// Returns a process-unique token identifying the current OS thread.
+/// Uses a `const`-initialized non-drop TLS cell so it registers no TLS destructor
+/// and remains callable during thread-local teardown (unlike `std::thread::current().id()`).
+fn current_thread_token() -> u64 {
+    static NEXT_THREAD_TOKEN: AtomicU64 = AtomicU64::new(1);
+    const _: () = assert!(!std::mem::needs_drop::<std::cell::Cell<u64>>());
+    thread_local! {
+        static TOKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    TOKEN.with(|cell| {
+        let id = cell.get();
+        if id != 0 {
+            id
+        } else {
+            let fresh = NEXT_THREAD_TOKEN.fetch_add(1, Ordering::Relaxed);
+            cell.set(fresh);
+            fresh
+        }
+    })
+}
+
 /// Tracks direct (non-grouped) publications that have crossed `publish_fence` and are
 /// finishing their post-commit tail (`CommitGuard::committed`, snapshot installation,
-/// vector/history maintenance).
+/// vector/history maintenance). Stores per-thread tokens inside its mutex so reentrancy
+/// checks are scoped to the exact store instance and stay usable during TLS teardown.
 #[derive(Default)]
 pub(crate) struct PublishTails {
-    count: Mutex<usize>,
+    owners: Mutex<Vec<u64>>,
     zero: parking_lot::Condvar,
 }
 
 /// RAII guard for one admitted direct publication tail.
 pub(crate) struct PublishTailGuard<'a> {
     tails: &'a PublishTails,
-    id: uuid::Uuid,
+    thread: u64,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl PublishTails {
-    /// Register an admitted publication tail for branch/dataset `id`. Call while still
+    /// Register an admitted publication tail on the current thread. Call while still
     /// holding `publish_fence` so any subsequent branch deletion or retirement is
     /// guaranteed to wait for it (or refuse reentrant deletion on the same thread).
-    pub(crate) fn enter(&self, id: uuid::Uuid) -> PublishTailGuard<'_> {
-        *self.count.lock() += 1;
-        ACTIVE_PUBLISH_TAILS.with(|active| active.borrow_mut().push(id));
+    pub(crate) fn enter(&self) -> PublishTailGuard<'_> {
+        let thread = current_thread_token();
+        self.owners.lock().push(thread);
         PublishTailGuard {
             tails: self,
-            id,
+            thread,
             _thread: std::marker::PhantomData,
         }
     }
 
+    /// Whether the current thread owns an active direct publication tail on this store.
+    pub(crate) fn owns_current_thread(&self) -> bool {
+        let owners = self.owners.lock();
+        if owners.is_empty() {
+            return false;
+        }
+        owners.contains(&current_thread_token())
+    }
+
     /// Wait until every admitted direct publication tail has finished.
     pub(crate) fn drain(&self) {
-        let mut count = self.count.lock();
-        while *count > 0 {
-            self.zero.wait(&mut count);
+        let mut owners = self.owners.lock();
+        while !owners.is_empty() {
+            self.zero.wait(&mut owners);
         }
     }
 }
 
 impl Drop for PublishTailGuard<'_> {
     fn drop(&mut self) {
-        ACTIVE_PUBLISH_TAILS.with(|active| {
-            let mut active = active.borrow_mut();
-            if let Some(pos) = active.iter().rposition(|id| *id == self.id) {
-                active.remove(pos);
-            }
-        });
-        let mut count = self.tails.count.lock();
-        *count -= 1;
-        if *count == 0 {
+        let mut owners = self.tails.owners.lock();
+        if let Some(pos) = owners.iter().rposition(|t| *t == self.thread) {
+            owners.remove(pos);
+        }
+        if owners.is_empty() {
             self.tails.zero.notify_all();
         }
     }
@@ -2814,16 +2832,17 @@ impl Store {
     /// compaction, or admitted direct publication tail. Other threads retain the
     /// ordinary writer-mutex / drain serialization.
     fn check_branch_writer(&self, set: &BranchSet, id: uuid::Uuid) -> Result<()> {
-        let held = owns_publish_tail_id(id)
-            || if id == self.dataset_id() {
-                crate::sparql::extensions::owns_writer(self)
-                    || super::compaction::owns_compaction(self)
-            } else {
-                set.stores.lock().get(&id).is_some_and(|store| {
-                    crate::sparql::extensions::owns_writer(store)
-                        || super::compaction::owns_compaction(store)
-                })
-            };
+        let held = if id == self.dataset_id() {
+            self.branching.publish_tails.owns_current_thread()
+                || crate::sparql::extensions::owns_writer(self)
+                || super::compaction::owns_compaction(self)
+        } else {
+            set.stores.lock().get(&id).is_some_and(|store| {
+                store.branching.publish_tails.owns_current_thread()
+                    || crate::sparql::extensions::owns_writer(store)
+                    || super::compaction::owns_compaction(store)
+            })
+        };
         if held {
             return Err(Error::Conflict(
                 "branch operation would wait for this thread's open write transaction".into(),
@@ -2838,18 +2857,19 @@ impl Store {
         id: uuid::Uuid,
         o: &crate::guard::WriteOptions,
     ) -> Result<()> {
-        let held = owns_publish_tail_id(id)
-            || if id == self.dataset_id() {
-                crate::sparql::extensions::owns_writer(self)
-                    || super::compaction::owns_compaction(self)
-            } else {
-                crate::budgeted::Control::lock(o, &set.stores)?
-                    .get(&id)
-                    .is_some_and(|store| {
-                        crate::sparql::extensions::owns_writer(store)
-                            || super::compaction::owns_compaction(store)
-                    })
-            };
+        let held = if id == self.dataset_id() {
+            self.branching.publish_tails.owns_current_thread()
+                || crate::sparql::extensions::owns_writer(self)
+                || super::compaction::owns_compaction(self)
+        } else {
+            crate::budgeted::Control::lock(o, &set.stores)?
+                .get(&id)
+                .is_some_and(|store| {
+                    store.branching.publish_tails.owns_current_thread()
+                        || crate::sparql::extensions::owns_writer(store)
+                        || super::compaction::owns_compaction(store)
+                })
+        };
         if held {
             return Err(Error::Conflict(
                 "branch operation would wait for this thread's open write transaction".into(),
@@ -8516,8 +8536,10 @@ mod source_tests {
             });
             target.set_guard(Some(guard.clone()));
 
-            let loaded = target
-                .load(&[crate::io::Source::from_bytes(
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let target_load = target.clone();
+            let worker = std::thread::spawn(move || {
+                let res = target_load.load(&[crate::io::Source::from_bytes(
                     concat!(
                         "<urn:reentrant:1> <urn:p> \"bulk-1\" .\n",
                         "<urn:reentrant:2> <urn:p> \"bulk-2\" .\n",
@@ -8528,8 +8550,18 @@ mod source_tests {
                     .to_vec(),
                     oxrdfio::RdfFormat::NTriples,
                     None,
-                )])
+                )]);
+                let _ = done_tx.send(res);
+            });
+            let loaded = done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "reparent={reparent}: bulk load with same-thread self-delete callback must not hang: {e}"
+                    )
+                })
                 .expect("admitted bulk commit must complete cleanly");
+            worker.join().unwrap();
             assert_eq!(loaded, 4);
             assert_eq!(target.snapshot().commit, seq_before + 1);
 
@@ -8550,6 +8582,267 @@ mod source_tests {
             assert_eq!(still_listed.id, info.id);
             target.set_guard(None);
         }
+    }
+
+    #[test]
+    fn bulk_committed_callback_allows_deleting_same_uuid_branch_in_copied_opening() {
+        use crate::guard::{
+            Candidate, CommitGuard, GuardMode, GuardStatus, Severity, ValidationSummary,
+        };
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct DeleteCopiedOpeningGuard {
+            copy_main: Arc<Store>,
+            outcome: Mutex<Option<Result<()>>>,
+        }
+        impl CommitGuard for DeleteCopiedOpeningGuard {
+            fn check(&self, _: &Candidate<'_>) -> Result<ValidationSummary> {
+                Ok(ValidationSummary::empty(
+                    GuardStatus::Passed,
+                    GuardMode::Reject,
+                    Severity::Violation,
+                ))
+            }
+            fn committed(&self, _: u64) {
+                let res = self
+                    .copy_main
+                    .set_branch_note("target", Some("independent".into()))
+                    .and_then(|_| self.copy_main.delete_branch("target", true));
+                *self.outcome.lock() = Some(res);
+            }
+            fn describe(&self) -> String {
+                "delete same-UUID branch in copied opening inside CommitGuard::committed".into()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let orig_root = dir.path().join("orig");
+        let copy_root = dir.path().join("copy");
+        let opts = StoreOptions {
+            bulk_threshold: 0,
+            ..StoreOptions::default()
+        };
+        let main_a = Arc::new(Store::open(&orig_root, opts.clone()).unwrap());
+        crate::sparql::update::update(
+            &main_a,
+            "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+            &Default::default(),
+        )
+        .unwrap();
+        let info_a = main_a
+            .create_branch("target", &BranchOptions::default())
+            .unwrap();
+        super::super::compaction_tests::copy_dir(&orig_root, &copy_root);
+        let main_b = Arc::new(Store::open(&copy_root, opts).unwrap());
+        let info_b = main_b.branch_info("target").unwrap();
+        assert_eq!(main_a.dataset_id(), main_b.dataset_id());
+        assert_eq!(info_a.id, info_b.id);
+
+        // Open both branches so opening B's `set.stores` contains the matching branch UUID.
+        let target_a = main_a.branch("target").unwrap().shared().unwrap();
+        let _target_b = main_b.branch("target").unwrap().shared().unwrap();
+        let guard = Arc::new(DeleteCopiedOpeningGuard {
+            copy_main: main_b.clone(),
+            outcome: Mutex::new(None),
+        });
+        target_a.set_guard(Some(guard.clone()));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let target_load = target_a.clone();
+        let worker = std::thread::spawn(move || {
+            let res = target_load.load(&[crate::io::Source::from_bytes(
+                concat!(
+                    "<urn:copied:1> <urn:p> \"bulk-1\" .\n",
+                    "<urn:copied:2> <urn:p> \"bulk-2\" .\n",
+                    "<urn:copied:3> <urn:p> \"bulk-3\" .\n",
+                    "<urn:copied:4> <urn:p> \"bulk-4\" .\n",
+                )
+                .as_bytes()
+                .to_vec(),
+                oxrdfio::RdfFormat::NTriples,
+                None,
+            )]);
+            let _ = done_tx.send(res);
+        });
+        let loaded = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("bulk load deleting independent copied opening must not hang")
+            .expect("bulk load in opening A must succeed");
+        worker.join().unwrap();
+        assert_eq!(loaded, 4);
+
+        guard
+            .outcome
+            .lock()
+            .take()
+            .expect("CommitGuard::committed must have executed")
+            .expect("forced deletion in independent copied opening B must not false-conflict");
+        assert!(
+            main_b.branch_info("target").is_err(),
+            "branch must be deleted in copied opening B"
+        );
+        assert_eq!(
+            main_a.branch_info("target").unwrap().id,
+            info_a.id,
+            "branch must remain intact in opening A"
+        );
+        target_a.set_guard(None);
+    }
+
+    #[test]
+    fn direct_bulk_publish_tail_works_during_tls_teardown() {
+        use crate::guard::{
+            Candidate, CommitGuard, GuardMode, GuardStatus, Severity, ValidationSummary,
+        };
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct TeardownSelfDeleteGuard {
+            main: Arc<Store>,
+            outcome: Mutex<Option<Result<()>>>,
+        }
+        impl CommitGuard for TeardownSelfDeleteGuard {
+            fn check(&self, _: &Candidate<'_>) -> Result<ValidationSummary> {
+                Ok(ValidationSummary::empty(
+                    GuardStatus::Passed,
+                    GuardMode::Reject,
+                    Severity::Violation,
+                ))
+            }
+            fn committed(&self, _: u64) {
+                let res = self.main.delete_branch("target", true);
+                *self.outcome.lock() = Some(res);
+            }
+            fn describe(&self) -> String {
+                "self-delete during TLS teardown bulk CommitGuard::committed".into()
+            }
+        }
+
+        type TeardownOutcome = (Result<u64>, Option<Result<()>>);
+
+        struct BulkOnTlsDrop {
+            main: Option<Arc<Store>>,
+            store: Option<Arc<Store>>,
+            tx: Option<mpsc::Sender<TeardownOutcome>>,
+        }
+        impl Drop for BulkOnTlsDrop {
+            fn drop(&mut self) {
+                if let (Some(main), Some(store), Some(tx)) =
+                    (self.main.take(), self.store.take(), self.tx.take())
+                {
+                    let guard = Arc::new(TeardownSelfDeleteGuard {
+                        main,
+                        outcome: Mutex::new(None),
+                    });
+                    store.set_guard(Some(guard.clone()));
+                    let res = store.load(&[crate::io::Source::from_bytes(
+                        concat!(
+                            "<urn:tls:1> <urn:p> \"teardown-1\" .\n",
+                            "<urn:tls:2> <urn:p> \"teardown-2\" .\n",
+                            "<urn:tls:3> <urn:p> \"teardown-3\" .\n",
+                            "<urn:tls:4> <urn:p> \"teardown-4\" .\n",
+                        )
+                        .as_bytes()
+                        .to_vec(),
+                        oxrdfio::RdfFormat::NTriples,
+                        None,
+                    )]);
+                    store.set_guard(None);
+                    let del_outcome = guard.outcome.lock().take();
+                    let _ = tx.send((res, del_outcome));
+                }
+            }
+        }
+        thread_local! {
+            static TEARDOWN_LOAD: std::cell::RefCell<BulkOnTlsDrop> =
+                const { std::cell::RefCell::new(BulkOnTlsDrop { main: None, store: None, tx: None }) };
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let main = Arc::new(
+            Store::open(
+                &root,
+                StoreOptions {
+                    bulk_threshold: 0,
+                    change_log: false,
+                    ..StoreOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        crate::sparql::update::update(
+            &main,
+            "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+            &Default::default(),
+        )
+        .unwrap();
+        main.create_branch("target", &BranchOptions::default())
+            .unwrap();
+        let target = main.branch("target").unwrap().shared().unwrap();
+        let seq_before = target.snapshot().commit;
+
+        let (teardown_tx, teardown_rx) = mpsc::channel();
+        let main_worker = main.clone();
+        let target_worker = target.clone();
+        std::thread::spawn(move || {
+            TEARDOWN_LOAD.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                slot.main = Some(main_worker);
+                slot.store = Some(target_worker.clone());
+                slot.tx = Some(teardown_tx);
+            });
+            let loaded = target_worker
+                .load(&[crate::io::Source::from_bytes(
+                    concat!(
+                        "<urn:first:1> <urn:p> \"v1\" .\n",
+                        "<urn:first:2> <urn:p> \"v2\" .\n",
+                        "<urn:first:3> <urn:p> \"v3\" .\n",
+                        "<urn:first:4> <urn:p> \"v4\" .\n",
+                    )
+                    .as_bytes()
+                    .to_vec(),
+                    oxrdfio::RdfFormat::NTriples,
+                    None,
+                )])
+                .unwrap();
+            assert_eq!(loaded, 4);
+        })
+        .join()
+        .expect("worker thread must exit cleanly without TLS teardown panic");
+
+        let (teardown_res, teardown_del) = teardown_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("TLS destructor should have run bulk load");
+        assert_eq!(
+            teardown_res.expect("bulk load during TLS teardown must succeed"),
+            4
+        );
+        let del_err = teardown_del
+            .expect("CommitGuard::committed must run during TLS teardown")
+            .expect_err("reentrant self-delete during TLS teardown must still refuse");
+        assert!(
+            matches!(del_err, Error::Conflict(_)),
+            "expected Conflict during TLS teardown, got {del_err:?}"
+        );
+        assert_eq!(
+            target.snapshot().commit,
+            seq_before + 2,
+            "snapshot must reflect both bulk commits including the TLS-teardown commit"
+        );
+
+        // Forced deletion must drain immediately with no leaked tail count.
+        let (del_tx, del_rx) = mpsc::channel();
+        let main_del = main.clone();
+        let del_thread = std::thread::spawn(move || {
+            let _ = del_tx.send(main_del.delete_branch("target", true));
+        });
+        del_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("forced deletion must not hang on a leaked publish_tails count")
+            .expect("forced deletion must succeed");
+        del_thread.join().unwrap();
     }
 
     #[test]

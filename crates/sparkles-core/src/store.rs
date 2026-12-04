@@ -9202,7 +9202,7 @@ impl Store {
         // Register the admitted direct publication tail BEFORE `publish_committed` drops
         // `fences` so branch deletion/retirement waits for `CommitGuard::committed`,
         // snapshot installation, vector rebuild scheduling, and history collection.
-        let _publish_tail = self.branching.publish_tails.enter(self.dataset_id());
+        let _publish_tail = self.branching.publish_tails.enter();
         self.publish_committed(Publication::Commit(Committed {
             info: head,
             snapshot: published_snap.clone(),
@@ -11290,11 +11290,7 @@ impl WriteTxn<'_> {
         // Register the admitted direct publication tail BEFORE `publish_committed` drops
         // `fences` so branch deletion/retirement waits for `CommitGuard::committed`,
         // snapshot installation, and control-state publication.
-        let _publish_tail = self
-            .store
-            .branching
-            .publish_tails
-            .enter(self.store.dataset_id());
+        let _publish_tail = self.store.branching.publish_tails.enter();
         self.store.publish_committed(Publication::Commit(Committed {
             info: c,
             snapshot: snap.clone(),

@@ -26,7 +26,7 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
         };
         File::open(dir)?.sync_all()?;
         #[cfg(test)]
-        DIR_SYNCS.with(|s| {
+        let _ = DIR_SYNCS.try_with(|s| {
             let names = std::fs::read_dir(dir)
                 .map(|rd| {
                     rd.flatten()
