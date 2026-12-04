@@ -24,7 +24,8 @@ async function newBranch(request: APIRequestContext, name: string) {
   expect(made.status()).toBe(201);
 }
 
-const openBulk = (page: Page, branch: string) => openBulkTab(page, { ds: 'uni', branch });
+const openBulk = (page: Page, branch: string) =>
+  openBulkTab(page, { ds: 'uni', branch, tab: 'bulk' });
 
 /** The functional-style text of the branch's axioms of `type`. */
 async function axioms(request: APIRequestContext, branch: string, type: string) {

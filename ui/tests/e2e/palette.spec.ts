@@ -25,7 +25,7 @@ test.describe('at 1440 pixels', () => {
 
   test('formats and runs the query, and the focus goes back to the editor', async ({ page }) => {
     await visit(page, '/ui/query');
-    await setEditorText(page, 'select ?s where { ?s ?p ?o } limit 2');
+    await setEditorText(page, 'select ?s where { ?s ?p ?o } limit 2', { clear: true });
     await palette(page, '>form');
     await expect(titles(page)).toHaveText(['Format query', 'Open dataset settings']);
     await page.keyboard.press('Enter');

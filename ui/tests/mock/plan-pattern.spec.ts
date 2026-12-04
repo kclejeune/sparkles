@@ -13,8 +13,11 @@ import {
   ranPatternPane as ran,
   resultsRegion as results,
   runQuery,
-  setEditorText as setText,
+  setEditorText,
 } from '../helpers/query';
+
+const setText = (page: Page, text: string) =>
+  setEditorText(page, text, { select: 'phone', clear: true });
 
 const edgeText = async (c: Locator, label: string) =>
   (await overlayOf(c))?.edges.find((e) => e[0] === label)?.[1] ?? null;
@@ -29,7 +32,7 @@ LIMIT 20`;
 async function runAndOpenPattern(page: Page, text = Q) {
   await page.goto('/ui/query');
   await expect(editor(page)).toContainText('SELECT', { timeout: 30_000 });
-  await runQuery(page, text);
+  await runQuery(page, text, { select: 'phone', clear: true });
   await results(page).getByRole('tab', { name: /Plan/ }).click();
   await results(page).getByRole('checkbox', { name: 'Plan on pattern' }).check();
   await results(page)

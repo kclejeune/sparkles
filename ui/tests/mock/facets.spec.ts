@@ -9,7 +9,7 @@
 import { devices, expect as baseExpect, test, type Locator, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
 import { facetPanel, facetSection } from '../helpers/explore';
-import { editor, editorText, openAndRunQuery, resultsRegion, runQuery } from '../helpers/query';
+import { editor, editorLineText, openAndRunQuery, resultsRegion, runQuery } from '../helpers/query';
 
 test.describe.configure({ timeout: 90_000 });
 test.use({ actionTimeout: 15_000 });
@@ -177,7 +177,7 @@ test('A5 on the query page: the facets of a variable, Apply to query, and the co
     'FILTER(?worksFor IN (<http://example.org/world/meridian>))',
   );
   // the rest of the text is as it was
-  const now = await editorText(page);
+  const now = await editorLineText(page);
   expect(now.startsWith(`${PREFIXES}SELECT ?person ?city WHERE {`)).toBe(true);
   expect(now.trimEnd().endsWith('ORDER BY ?person')).toBe(true);
   // the selection stays when the Graph tab opens, and the graph dims what it does not hold

@@ -19,7 +19,7 @@ async function runWithPlan(page: Page, text: string, ds = PATTERN_DATASET) {
   // `at` makes the page take its dataset from the address
   await page.goto(`/ui/query?ds=${ds}&at=`);
   await expect(page.getByRole('button', { name: new RegExp(ds) })).toBeVisible();
-  await runQuery(page, text);
+  await runQuery(page, text, { clear: true });
   await results(page)
     .getByRole('tab', { name: /Pattern/ })
     .click();

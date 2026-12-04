@@ -5,16 +5,20 @@
 // (`mise run ui:wasm`), which the mock UI loads for the builder even though it formats
 // through the mock's endpoint.
 
-import { expect, test, type Locator } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
 import {
   editor,
   editorText as textOf,
-  openPatternPane as openPane,
+  openPatternPane,
   patternCanvas as canvas,
   patternPane as pane,
-  setEditorText as setText,
+  setEditorText,
 } from '../helpers/query';
+
+const setText = (page: Page, text: string) =>
+  setEditorText(page, text, { select: 'phone', clear: true });
+const openPane = (page: Page, text: string) => openPatternPane(page, text, { select: 'phone' });
 
 type Graph = {
   nodes: string[][];

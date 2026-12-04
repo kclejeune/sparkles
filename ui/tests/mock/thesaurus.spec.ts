@@ -22,7 +22,7 @@ import {
 test.describe.configure({ mode: 'serial', timeout: 90_000 });
 
 const TH = 'http://example.org/thesaurus/';
-const expand = (page: Page, name: string) => expandTreeItem(tree(page), name);
+const expand = (page: Page, name: string) => expandTreeItem(tree(page), name, { first: true });
 
 async function open(page: Page, query = '') {
   await page.goto(`/ui/workbench/thesaurus?ds=thes${query}`);

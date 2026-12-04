@@ -10,7 +10,7 @@ import { expectNoSidewaysScroll } from '../phone';
 import {
   classesTree,
   commitPreview,
-  expandTreeItem as expand,
+  expandTreeItem,
   previewDialog as preview,
 } from '../helpers/workbench';
 
@@ -26,6 +26,7 @@ const node = (page: Page, name: string) =>
     .first();
 const pick = async (page: Page, tree: string, name: string) =>
   classesTree(page, tree).getByRole('button', { name, exact: true }).first().click();
+const expand = (page: Page, name: string) => expandTreeItem(page, name, { first: true });
 
 test('the trees, the frame, the usage and the header', async ({ page }) => {
   await page.goto('/ui/workbench/ontology?ds=uni');

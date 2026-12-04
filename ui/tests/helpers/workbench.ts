@@ -4,7 +4,7 @@
 
 import { expect, type Locator, type Page } from '@playwright/test';
 
-type QueryParamMap = Record<string, string | null | undefined>;
+export type QueryParamMap = Record<string, string | null | undefined>;
 
 function buildQuery(params: QueryParamMap): string {
   const search = new URLSearchParams();
@@ -14,7 +14,7 @@ function buildQuery(params: QueryParamMap): string {
   return search.toString();
 }
 
-/** Builds an ontology workbench URL from non-empty query parameters. */
+/** Builds an ontology workbench URL preserving parameter insertion order. */
 export const ontologyUrl = (params: QueryParamMap) =>
   `/ui/workbench/ontology?${buildQuery(params)}`;
 
@@ -22,11 +22,18 @@ export const ontologyUrl = (params: QueryParamMap) =>
 export const previewDialog = (page: Page) => page.getByRole('dialog');
 
 /** Waits for the preview dialog's dry run to succeed, commits it, and waits for it to close. */
-export async function commitPreview(page: Page, options?: { timeout?: number }) {
+export async function commitPreview(
+  page: Page,
+  options: { timeout?: number; exact?: boolean } = {},
+) {
+  const { timeout, exact } = options;
+  const wait = timeout !== undefined ? { timeout } : undefined;
   const d = previewDialog(page);
-  await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit', options);
-  await d.getByRole('button', { name: 'Commit', exact: true }).click();
-  await expect(d).toBeHidden(options);
+  await expect(d.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit', wait);
+  await d
+    .getByRole('button', { name: 'Commit', ...(exact !== undefined ? { exact } : {}) })
+    .click();
+  await expect(d).toBeHidden(wait);
 }
 
 /** Locates an ontology tree by its accessible name (default: asserted classes). */
@@ -34,18 +41,22 @@ export const classesTree = (page: Page, name = 'Classes (asserted)') =>
   page.getByRole('tree', { name });
 
 /** Clicks the Expand button for `name` within `scope` (a page or tree locator). */
-export const expandTreeItem = (scope: Page | Locator, name: string) =>
-  scope
-    .getByRole('button', { name: `Expand ${name}` })
-    .first()
-    .click();
+export const expandTreeItem = (
+  scope: Page | Locator,
+  name: string,
+  options: { exact?: boolean; first?: boolean } = {},
+) => {
+  const button = scope.getByRole('button', {
+    name: `Expand ${name}`,
+    ...(options.exact !== undefined ? { exact: options.exact } : {}),
+  });
+  return (options.first ? button.first() : button).click();
+};
 
 /** Opens the ontology workbench Bulk edit tab and waits for its controls to render. */
-export async function openBulkTab(
-  page: Page,
-  params: { ds: string; branch?: string | null; graph?: string },
-) {
-  await page.goto(ontologyUrl({ ...params, tab: 'bulk' }));
+export async function openBulkTab(page: Page, params: QueryParamMap) {
+  const withTab = 'tab' in params ? params : { ...params, tab: 'bulk' };
+  await page.goto(ontologyUrl(withTab));
   await expect(page.getByRole('group', { name: 'Bulk edit' })).toBeVisible({ timeout: 30_000 });
 }
 
@@ -58,11 +69,9 @@ export async function pasteBulkEntities(page: Page, text: string) {
 }
 
 /** Opens the entity frame's Discussion view and waits for its toggle to be pressed. */
-export async function openDiscussionView(
-  page: Page,
-  params: { ds: string; iri: string; branch?: string | null; graph?: string },
-) {
-  await page.goto(ontologyUrl({ ...params, view: 'discussion' }));
+export async function openDiscussionView(page: Page, params: QueryParamMap) {
+  const withView = 'view' in params ? params : { ...params, view: 'discussion' };
+  await page.goto(ontologyUrl(withView));
   await expect(page.getByRole('button', { name: 'Discussion', exact: true })).toHaveAttribute(
     'aria-pressed',
     'true',
@@ -75,15 +84,17 @@ export const entityThreads = (page: Page) =>
 
 export const dlQueryEditor = (page: Page) =>
   page.getByRole('textbox', { name: 'Class expression' });
-export const dlQueryAnswers = (page: Page) =>
-  page.getByRole('region', { name: 'DL query answers' });
+
+/** Locates the DL query answers container by role (default) or accessible label. */
+export const dlQueryAnswers = (page: Page, by: 'role' | 'label' = 'role') =>
+  by === 'label'
+    ? page.getByLabel('DL query answers')
+    : page.getByRole('region', { name: 'DL query answers' });
 
 /** Opens the entity frame's History view and waits for its toggle to be pressed. */
-export async function openEntityHistory(
-  page: Page,
-  params: { ds: string; iri: string; branch?: string | null; graph?: string },
-) {
-  await page.goto(ontologyUrl({ ...params, view: 'history' }));
+export async function openEntityHistory(page: Page, params: QueryParamMap) {
+  const withView = 'view' in params ? params : { ...params, view: 'history' };
+  await page.goto(ontologyUrl(withView));
   await expect(page.getByRole('button', { name: 'History', exact: true })).toHaveAttribute(
     'aria-pressed',
     'true',
@@ -95,11 +106,9 @@ export const entityHistoryList = (page: Page) =>
   page.getByRole('list', { name: 'Commits that changed the entity' });
 
 /** Opens the ontology workbench Imports tab and waits for its region to render. */
-export async function openImportsTab(
-  page: Page,
-  params: { ds: string; branch?: string | null; graph?: string } & QueryParamMap,
-) {
-  await page.goto(ontologyUrl({ ...params, tab: 'imports' }));
+export async function openImportsTab(page: Page, params: QueryParamMap) {
+  const withTab = 'tab' in params ? params : { ...params, tab: 'imports' };
+  await page.goto(ontologyUrl(withTab));
   await expect(page.getByRole('region', { name: 'Imports' })).toBeVisible({ timeout: 30_000 });
 }
 
@@ -133,9 +142,9 @@ export const editModeBar = (page: Page) => page.getByRole('toolbar', { name: 'Ed
 
 export const shapesTree = (page: Page) => page.getByRole('tree', { name: 'SHACL shapes' });
 
-/** Opens the SHACL shape editor on `ds` and `graph` and waits for its tree and controls. */
-export async function openShapeEditor(page: Page, ds: string, graph: string, branch?: string) {
-  await page.goto(`/ui/workbench/shapes?${buildQuery({ ds, graph, branch })}`);
+/** Opens the SHACL shape editor with `params` (preserving key order) and waits for its controls. */
+export async function openShapeEditor(page: Page, params: QueryParamMap) {
+  await page.goto(`/ui/workbench/shapes?${buildQuery(params)}`);
   await expect(shapesTree(page)).toBeVisible();
   await expect(page.getByRole('button', { name: 'New node shape', exact: true })).toBeEnabled();
 }

@@ -52,7 +52,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 const openEdit = async (page: Page, who: string) => {
-  const form = await openEntityForm(page, DS, W + who);
+  const form = await openEntityForm(page, DS, W + who, { encode: 'component' });
   await expect(form.getByRole('group', { name: 'Identity' })).toBeVisible({ timeout: 30_000 });
   return form;
 };

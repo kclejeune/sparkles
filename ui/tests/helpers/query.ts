@@ -5,6 +5,15 @@ import { expect, type Locator, type Page } from '@playwright/test';
 import { encodeHandoff, type Handoff } from '../../src/lib/handoff';
 import { selectAll } from '../phone';
 
+export type EditorSelectMode = 'ControlOrMeta+a' | 'ControlOrMeta+A' | 'phone';
+export type SetEditorTextOptions = {
+  select?: EditorSelectMode;
+  clear?: boolean;
+};
+export type RunQueryOptions = SetEditorTextOptions & {
+  button?: RegExp;
+};
+
 /** Sets the shell's active dataset in localStorage before navigation. */
 export async function selectDataset(page: Page, dataset: string) {
   await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), dataset);
@@ -40,10 +49,15 @@ export async function seedQueryTab(
 export const editor = (page: Page) => page.locator('.cm-content');
 
 /** Replaces the CodeMirror editor's text in one insertion so brackets are not auto-closed. */
-export async function setEditorText(page: Page, text: string) {
+export async function setEditorText(page: Page, text: string, options: SetEditorTextOptions = {}) {
+  const { select = 'ControlOrMeta+a', clear = false } = options;
   await editor(page).click();
-  await selectAll(page);
-  await page.keyboard.press('Delete');
+  if (select === 'phone') {
+    await selectAll(page);
+  } else {
+    await page.keyboard.press(select);
+  }
+  if (clear) await page.keyboard.press('Delete');
   await page.keyboard.insertText(text);
 }
 
@@ -54,22 +68,36 @@ export async function editorText(page: Page): Promise<string> {
     .join('\n');
 }
 
+/** Reads the CodeMirror editor's lines by joining each DOM line's `textContent`. */
+export async function editorLineText(page: Page): Promise<string> {
+  return page.evaluate(() =>
+    [...document.querySelectorAll('.cm-content .cm-line')].map((l) => l.textContent).join('\n'),
+  );
+}
+
 export const resultsRegion = (page: Page) => page.getByRole('region', { name: 'Results' });
 export const resultsGrid = (page: Page) => page.getByRole('grid');
-export const tableTab = (page: Page) => page.getByRole('tab', { name: /Table/ });
-export const runQueryButton = (page: Page) => page.getByRole('button', { name: /^Run\b/ });
+export const tableTab = (scope: Page | Locator) => scope.getByRole('tab', { name: /Table/ });
+export const runQueryButton = (page: Page, name: RegExp = /^Run\b/) =>
+  page.getByRole('button', { name });
 
 /** Clicks the query page's Run button, optionally replacing the editor's text first. */
-export async function runQuery(page: Page, query?: string) {
-  if (query !== undefined) await setEditorText(page, query);
-  await runQueryButton(page).click();
+export async function runQuery(page: Page, query?: string, options: RunQueryOptions = {}) {
+  const { button = /^Run\b/, select, clear } = options;
+  if (query !== undefined) await setEditorText(page, query, { select, clear });
+  await runQueryButton(page, button).click();
 }
 
 /** Opens `/ui/query` on `dataset`, inserts `query`, and runs it. */
-export async function openAndRunQuery(page: Page, dataset: string, query: string) {
+export async function openAndRunQuery(
+  page: Page,
+  dataset: string,
+  query: string,
+  options: RunQueryOptions = {},
+) {
   await selectDataset(page, dataset);
   await page.goto('/ui/query');
-  await runQuery(page, query);
+  await runQuery(page, query, options);
 }
 
 export const patternPane = (page: Page) =>
@@ -91,7 +119,12 @@ export async function planOverlayOf(canvas: Locator): Promise<PatternOverlay | n
 }
 
 /** Opens `/ui/query`, loads `text` into the editor, opens the Pattern pane, and waits for it. */
-export async function openPatternPane(page: Page, text: string, dataset?: string) {
+export async function openPatternPane(
+  page: Page,
+  text: string,
+  options: { dataset?: string; select?: EditorSelectMode } = {},
+) {
+  const { dataset, select = 'ControlOrMeta+a' } = options;
   if (dataset) {
     // `at` makes the page take its dataset from the address
     await page.goto(`/ui/query?ds=${dataset}&at=`);
@@ -99,7 +132,7 @@ export async function openPatternPane(page: Page, text: string, dataset?: string
   } else {
     await page.goto('/ui/query');
   }
-  await setEditorText(page, text);
+  await setEditorText(page, text, { select, clear: true });
   await page.getByRole('button', { name: 'Pattern', exact: true }).click();
   await expect(patternPane(page)).toHaveAttribute('data-state', 'ok');
 }

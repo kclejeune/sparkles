@@ -10,7 +10,7 @@ import { expect, open } from './fixtures';
 import { facetPanel, facetSection } from '../helpers/explore';
 import {
   editor,
-  editorText,
+  editorLineText,
   openAndRunQuery,
   resultsRegion,
   runQuery,
@@ -116,7 +116,7 @@ open(
     await panel.getByRole('button', { name: 'Apply to query' }).click();
     await expect(editor(page)).toContainText('?person ex:age ?age .');
     await expect(editor(page)).toContainText('FILTER(?country IN ("FR", "DE"))');
-    const now = await editorText(page);
+    const now = await editorLineText(page);
     // the text before and after the edits is byte-identical
     expect(
       now.startsWith(
@@ -130,6 +130,6 @@ open(
       await count(request, `PREFIX ex: <${EX}>\nSELECT (COUNT(DISTINCT ?person) AS ?n) ${where}`),
     ).toBe(matching);
     await runQuery(page);
-    await expect(tableTab(page)).toContainText(String(matching));
+    await expect(tableTab(results)).toContainText(String(matching));
   },
 );

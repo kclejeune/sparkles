@@ -1,11 +1,6 @@
 import type { APIRequestContext, Page } from '@playwright/test';
 import { expect, open } from './fixtures';
-import {
-  commitPreview as commit,
-  expandTreeItem,
-  openShapeEditor,
-  shapesTree,
-} from '../helpers/workbench';
+import { commitPreview, expandTreeItem, openShapeEditor, shapesTree } from '../helpers/workbench';
 
 open.describe.configure({ timeout: 120_000 });
 const SH = 'http://www.w3.org/ns/shacl#';
@@ -60,10 +55,12 @@ async function rows(request: APIRequestContext, target: string, pattern: string)
   return (await r.json()).results.bindings as Record<string, { type: string; value: string }>[];
 }
 const exact = (r: unknown[]) => r.map((row) => JSON.stringify(row)).sort();
-const show = (page: Page, ds: string) => openShapeEditor(page, ds, GRAPH, 'shape-edits');
+const show = (page: Page, ds: string) =>
+  openShapeEditor(page, { ds, branch: 'shape-edits', graph: GRAPH });
+const commit = (page: Page) => commitPreview(page, { exact: true });
 async function chooseName(page: Page) {
   const tree = shapesTree(page);
-  await expandTreeItem(tree, 'Person');
+  await expandTreeItem(tree, 'Person', { exact: true });
   await tree.getByRole('button', { name: 'Name', exact: true }).first().click();
   await expect(page.getByRole('textbox', { name: 'minCount value 1', exact: true })).toHaveValue(
     '1',

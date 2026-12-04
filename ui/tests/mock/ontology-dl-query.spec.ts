@@ -46,13 +46,15 @@ test('the view strip wraps at phone width instead of hiding tabs', async ({ page
   await expectWholeTabs(page);
 });
 
+const answers = (page: Page) => dlQueryAnswers(page, 'label');
+
 test('a DL query lists its answers with the reasoning that found them', async ({ page }) => {
   await open(page, '/ui/workbench/ontology?ds=uni&tab=dlquery');
   await editor(page).click();
   await page.keyboard.type('Person and (teaches some Course)');
   await page.keyboard.press('Escape');
   await page.keyboard.press('Enter');
-  const result = dlQueryAnswers(page);
+  const result = answers(page);
   await expect(result.getByRole('status')).toContainText('OWL 2 EL classifier');
   await expect(result.getByRole('status')).toContainText('Complete');
   await expect(result.getByRole('region', { name: 'Equivalent classes' })).toContainText('Teacher');
@@ -74,7 +76,7 @@ test('a DL query lists its answers with the reasoning that found them', async ({
 
 test('a link to the tab runs its query', async ({ page }) => {
   await open(page, `/ui/workbench/ontology?ds=uni&tab=dlquery&dl=${encodeURIComponent('Student')}`);
-  const result = dlQueryAnswers(page);
+  const result = answers(page);
   await expect(result.getByRole('region', { name: 'Direct subclasses' })).toContainText(
     'Graduate student',
   );
@@ -89,7 +91,7 @@ test('a query that does not parse is underlined where the reader stopped', async
   await page.keyboard.press('Enter');
   await expect(page.getByRole('alert')).toContainText('no class is named Robot');
   await expect(page.locator('.cm-lint-error')).toHaveText('Robot');
-  await expect(dlQueryAnswers(page)).toHaveCount(0);
+  await expect(answers(page)).toHaveCount(0);
 });
 
 test('names complete as the expression is typed, quoted where they need it', async ({ page }) => {

@@ -19,7 +19,8 @@ SELECT ?person ?org WHERE {
   ?org a ex:Org ; ex:locatedIn ex:lyon .
 }`;
 
-const openPane = (page: Page, text: string) => openPatternPane(page, text, PATTERN_DATASET);
+const openPane = (page: Page, text: string) =>
+  openPatternPane(page, text, { dataset: PATTERN_DATASET });
 
 /** The predicate picker's options for an edge from `from`, as their text. */
 async function predicateOptions(page: Page, from: string) {

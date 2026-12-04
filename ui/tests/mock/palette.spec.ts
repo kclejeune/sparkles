@@ -5,7 +5,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
 import { selectDataset as onDataset } from '../helpers/query';
 import {
-  openPalette as palette,
+  openPalette,
   paletteChip as chip,
   paletteGroup as group,
   paletteList as list,
@@ -20,6 +20,7 @@ const { LARGE, MEDIUM, PHONE } = VIEWPORTS;
 
 // the first visit of a page compiles it in the dev server
 const visit = (page: Page, url: string) => visitPage(page, url, { timeout: 15_000 });
+const palette = (page: Page, text = '') => openPalette(page, text, 'Control+k');
 
 test.describe('at 1440 pixels', () => {
   test.use({ viewport: LARGE });

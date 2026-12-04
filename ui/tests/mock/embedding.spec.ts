@@ -8,7 +8,7 @@
 import { devices, expect as baseExpect, test, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
 import { openEmbeddingMap as openMap } from '../helpers/explore';
-import { editorText } from '../helpers/query';
+import { editorLineText as editorText } from '../helpers/query';
 
 test.describe.configure({ timeout: 90_000 });
 test.use({ actionTimeout: 15_000 });

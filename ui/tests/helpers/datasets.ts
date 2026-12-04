@@ -3,10 +3,17 @@
 
 import { expect, type Page } from '@playwright/test';
 
-/** Locates a `section.panel` on a dataset page by its exact heading text. */
-export const datasetPanel = (page: Page, heading: string) =>
+/** Locates a `section.panel` on a dataset page by its heading text. */
+export const datasetPanel = (
+  page: Page,
+  heading: string,
+  options: { exact?: boolean } = { exact: true },
+) =>
   page.locator('section.panel', {
-    has: page.getByRole('heading', { name: heading, exact: true }),
+    has: page.getByRole('heading', {
+      name: heading,
+      ...(options.exact !== undefined ? { exact: options.exact } : {}),
+    }),
   });
 
 export const branchesPanel = (page: Page) => page.getByRole('region', { name: 'Branches' });
@@ -18,7 +25,8 @@ export const branchRow = (page: Page, name: string) =>
     .filter({ has: page.getByRole('cell').first().getByText(name, { exact: true }) });
 
 export const historyPanel = (page: Page) => datasetPanel(page, 'History');
-export const spatialIndexPanel = (page: Page) => datasetPanel(page, 'Spatial index');
+export const spatialIndexPanel = (page: Page) =>
+  datasetPanel(page, 'Spatial index', { exact: false });
 export const writeValidationPanel = (page: Page) => datasetPanel(page, 'Write-time validation');
 export const validationResultsTable = (page: Page) =>
   page.getByRole('table', { name: 'Validation results' });
@@ -74,17 +82,30 @@ export function notificationsLocators(page: Page) {
   };
 }
 
+export type OpenEntityFormOptions = {
+  branch?: string;
+  heading?: RegExp;
+  encode?: 'params' | 'component';
+};
+
 /** Opens the shape-driven edit form for `iri` on `dataset` and returns the form region. */
 export async function openEntityForm(
   page: Page,
   dataset: string,
   iri: string,
-  options: { branch?: string; heading?: RegExp } = {},
+  options: OpenEntityFormOptions = {},
 ) {
-  const q = new URLSearchParams({ iri });
-  if (options.branch) q.set('branch', options.branch);
-  await page.goto(`/ui/datasets/${dataset}/edit?${q}`);
-  return page.getByRole('region', { name: options.heading ?? /^Edit / });
+  const { branch, heading = /^Edit /, encode = 'params' } = options;
+  const query =
+    encode === 'component'
+      ? `iri=${encodeURIComponent(iri)}${branch ? `&branch=${encodeURIComponent(branch)}` : ''}`
+      : (() => {
+          const q = new URLSearchParams({ iri });
+          if (branch) q.set('branch', branch);
+          return q.toString();
+        })();
+  await page.goto(`/ui/datasets/${dataset}/edit?${query}`);
+  return page.getByRole('region', { name: heading });
 }
 
 /** Opens the form and waits until the first field row (`.ff`) is visible. */
@@ -92,7 +113,7 @@ export async function openEntityFormReady(
   page: Page,
   dataset: string,
   iri: string,
-  options: { branch?: string; heading?: RegExp; timeout?: number } = {},
+  options: OpenEntityFormOptions & { timeout?: number } = {},
 ) {
   const form = await openEntityForm(page, dataset, iri, options);
   await expect(form.locator('.ff').first()).toBeVisible({ timeout: options.timeout ?? 30_000 });

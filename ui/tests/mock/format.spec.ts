@@ -2,8 +2,11 @@
 // formatter (mock/server.mjs: it collapses runs of spaces, trims line ends, and reports an
 // unclosed bracket as a syntax error).
 
-import { expect, test } from '@playwright/test';
-import { editorText as textOf, setEditorText as setText } from '../helpers/query';
+import { expect, test, type Page } from '@playwright/test';
+import { editorText as textOf, setEditorText } from '../helpers/query';
+
+const setText = (page: Page, text: string) =>
+  setEditorText(page, text, { select: 'ControlOrMeta+A', clear: true });
 
 test('Shift+Alt+F formats the query, and one undo restores it', async ({ page }) => {
   await page.goto('/ui/query');

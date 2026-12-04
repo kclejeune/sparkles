@@ -105,7 +105,7 @@ open(
     const wrong = (p.points as P[]).filter((q) => nearest(q) !== q.class);
     expect(wrong).toHaveLength(0);
 
-    const map = await openEmbeddingMap(page, NAME, 'vec', { timeout: 30_000 });
+    const map = await openEmbeddingMap(page, NAME, 'vec', { waitForReady: false });
     await expect(map).toHaveAttribute('data-points', '10000', { timeout: 30_000 });
     await expect(page.getByTestId('facts')).toContainText('10,000 entities');
     const legend = page.getByRole('complementary', { name: 'Legend' });

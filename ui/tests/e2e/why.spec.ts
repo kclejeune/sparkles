@@ -5,14 +5,12 @@
 // asks the same as a caller who cannot read ex:ontology, and A10 opens the tree from the
 // dashed edge in Explore and draws its premises.
 
-import type { APIRequestContext } from '@playwright/test';
+import type { APIRequestContext, Page } from '@playwright/test';
 import { anonymous, expect, open, server } from './fixtures';
-import {
-  cyEdgeMidpoint as edgeOn,
-  drawnGraph as drawn,
-  openExplore,
-  whyPanel,
-} from '../helpers/explore';
+import { cyEdgeMidpoint, drawnGraph as drawn, openExplore, whyPanel } from '../helpers/explore';
+
+const edgeOn = (page: Page, from: string, to: string) =>
+  cyEdgeMidpoint(page, from, to, { matchPrefixed: true });
 
 const EX = 'http://example.org/';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';

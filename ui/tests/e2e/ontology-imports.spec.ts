@@ -31,7 +31,7 @@ const LIBRARY = `<${LIB}> a <${OWL}Ontology> ; <${OWL}imports> <${GRAPH}> .
 <http://example.org/Lib> a <${OWL}Class> .`;
 
 const openImports = (page: Page, ds: string, branch: string | null) =>
-  openImportsTab(page, { ds, branch, graph: GRAPH });
+  openImportsTab(page, { ds, graph: GRAPH, tab: 'imports', branch });
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });

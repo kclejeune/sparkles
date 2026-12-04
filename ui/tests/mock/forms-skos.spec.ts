@@ -56,7 +56,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 const openEdit = (page: Page, local: string, heading: RegExp) =>
-  openEntityFormReady(page, DS, EX + local, { heading });
+  openEntityFormReady(page, DS, EX + local, { heading, encode: 'component' });
 
 test('a SKOS-XL label is a nested form, edited and added in one save', async ({
   page,

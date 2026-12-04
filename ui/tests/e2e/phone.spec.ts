@@ -14,7 +14,7 @@ test.describe.configure({ timeout: 90_000 });
 
 test('the query page and its result views', async ({ page }) => {
   await page.goto('/ui/query');
-  await runQuery(page, `SELECT * WHERE { ?s ?p ?o }`);
+  await runQuery(page, `SELECT * WHERE { ?s ?p ?o }`, { select: 'phone' });
   const results = resultsRegion(page);
   await expect(results.getByRole('grid')).toBeVisible();
   await expectNoSidewaysScroll(page, 'the query page');

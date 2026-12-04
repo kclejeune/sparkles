@@ -41,9 +41,13 @@ export const paletteOption = (page: Page, name: string | RegExp) =>
     name: typeof name === 'string' ? new RegExp(`^${name}`) : name,
   });
 
-/** Opens the command palette with Ctrl/Meta+K and optionally types `text`. */
-export async function openPalette(page: Page, text = '') {
-  await page.keyboard.press('ControlOrMeta+k');
+/** Opens the command palette with `shortcut` and optionally types `text`. */
+export async function openPalette(
+  page: Page,
+  text = '',
+  shortcut: 'ControlOrMeta+k' | 'Control+k' = 'ControlOrMeta+k',
+) {
+  await page.keyboard.press(shortcut);
   await expect(paletteSearch(page)).toBeFocused();
   if (text) await page.keyboard.type(text);
 }

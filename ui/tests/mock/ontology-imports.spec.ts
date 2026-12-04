@@ -48,7 +48,7 @@ async function seed(request: APIRequestContext, branch: string, tag: string) {
 }
 
 const openImports = (page: Page, branch: string, extra: Record<string, string> = {}) =>
-  openImportsTab(page, { ds: 'uni', branch, ...extra });
+  openImportsTab(page, { ds: 'uni', branch, tab: 'imports', ...extra });
 
 const whoami = (name: string, level: string) => ({
   authEnabled: true,

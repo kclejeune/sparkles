@@ -39,7 +39,7 @@ async function expectSheet(page: Page, where: string) {
 }
 
 async function run(page: Page, ds: string, query: string) {
-  await openAndRunQuery(page, ds, query);
+  await openAndRunQuery(page, ds, query, { select: 'phone' });
   const results = resultsRegion(page);
   await expect(results.getByRole('tab', { name: /Table/ })).toBeVisible();
   await expectNoSidewaysScroll(page, 'the query page');

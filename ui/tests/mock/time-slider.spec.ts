@@ -52,7 +52,7 @@ test.beforeEach(async ({ page }) => {
   await seedQueryTab(page, 'chrono', QUERY);
 });
 
-const run = (page: Page) => runQuery(page);
+const run = (page: Page) => runQuery(page, undefined, { button: /^Run/ });
 const openSlider = (page: Page) => openHistorySlider(page, '/carol');
 
 test('A1: stepping back with the keyboard reads the earlier commits', async ({ page }) => {

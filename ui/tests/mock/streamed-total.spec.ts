@@ -79,7 +79,7 @@ test.afterEach(async ({ page }) => {
   await page.unrouteAll({ behavior: 'wait' });
 });
 
-const run = (page: Page) => runQuery(page);
+const run = (page: Page) => runQuery(page, undefined, { button: /^Run/ });
 
 test('a streamed answer cut at the row limit has an unknown total', async ({ page }) => {
   const query = `${PREFIXES}\nSELECT ?s ?v WHERE { ?s ex:v ?v }`;

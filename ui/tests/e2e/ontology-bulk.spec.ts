@@ -66,7 +66,7 @@ async function count(
 const inGraph = (p: string) => `GRAPH <${GRAPH}> { ${p} }`;
 
 const openBulk = (page: Page, ds: string, branch: string | null) =>
-  openBulkTab(page, { ds, branch, graph: GRAPH });
+  openBulkTab(page, { ds, graph: GRAPH, tab: 'bulk', branch });
 const commitPreview = (page: Page) => commitPreviewDialog(page, { timeout: 30_000 });
 
 async function findReplace(page: Page, find: string, replace: string) {

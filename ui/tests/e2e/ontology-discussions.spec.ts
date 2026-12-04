@@ -50,7 +50,13 @@ async function count(
 }
 
 const openDiscussion = (page: Page, ds: string, branch: string | null) =>
-  openDiscussionView(page, { ds, branch, graph: GRAPH, iri: `${UNI}Professor` });
+  openDiscussionView(page, {
+    ds,
+    graph: GRAPH,
+    iri: `${UNI}Professor`,
+    view: 'discussion',
+    branch,
+  });
 
 async function comment(page: Page, text: string) {
   const compose = page.getByRole('form', { name: 'New thread' });

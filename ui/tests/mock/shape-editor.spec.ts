@@ -1,7 +1,7 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
 import {
-  commitPreview as commit,
+  commitPreview,
   expandTreeItem,
   openShapeEditor,
   shapesTree as tree,
@@ -39,7 +39,9 @@ async function update(request: APIRequestContext, ds: string, text: string) {
   });
   expect(r.ok(), await r.text()).toBe(true);
 }
-const open = (page: Page, ds: string, branch?: string) => openShapeEditor(page, ds, GRAPH, branch);
+const open = (page: Page, ds: string, branch?: string) =>
+  openShapeEditor(page, { ds, graph: GRAPH, branch });
+const commit = (page: Page) => commitPreview(page, { exact: true });
 async function reportHeaders(request: APIRequestContext, ds: string) {
   const response = await request.get(`/$/branches/${ds}`);
   expect(response.ok()).toBe(true);
@@ -49,7 +51,7 @@ async function reportHeaders(request: APIRequestContext, ds: string) {
 }
 async function pick(page: Page, name: string) {
   if ((await tree(page).getByRole('button', { name, exact: true }).count()) === 0)
-    await expandTreeItem(tree(page), 'Person');
+    await expandTreeItem(tree(page), 'Person', { exact: true });
   await tree(page).getByRole('button', { name, exact: true }).first().click();
   await expect(page.locator('.definition h2')).toBeVisible();
 }

@@ -1,7 +1,10 @@
 // The query page's Format action against the real formatter (POST /$/format).
 
+import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures';
-import { editorText as textOf, setEditorText as setText } from '../helpers/query';
+import { editorText as textOf, setEditorText } from '../helpers/query';
+
+const setText = (page: Page, text: string) => setEditorText(page, text, { clear: true });
 
 test('Shift+Alt+F formats with the server, one undo restores, a syntax error is shown', async ({
   page,

@@ -74,13 +74,22 @@ export async function choosePathEnd(
 
 export const whyPanel = (page: Page) => page.getByTestId('why-panel');
 
-/** Returns the viewport coordinates of the midpoint of the Cytoscape edge from `from` to `to`. */
-export async function cyEdgeMidpoint(page: Page, from: string, to: string) {
+/**
+ * Returns the viewport coordinates of the midpoint of the Cytoscape edge from `from` to `to`.
+ * Matches labels strictly by default; set `matchPrefixed: true` to also accept `:${want}`.
+ */
+export async function cyEdgeMidpoint(
+  page: Page,
+  from: string,
+  to: string,
+  options: { matchPrefixed?: boolean } = {},
+) {
+  const { matchPrefixed = false } = options;
   return page
     .locator('.wrap canvas')
     .first()
     .evaluate(
-      (canvas, [src, dst]) => {
+      (canvas, [src, dst, allowSuffix]) => {
         type Node = { data(k: string): unknown };
         type Edge = {
           source(): Node;
@@ -92,7 +101,7 @@ export async function cyEdgeMidpoint(page: Page, from: string, to: string) {
         const cy = (el as unknown as { _cyreg: { cy: { edges(): Edge[] } } })._cyreg.cy;
         const matches = (n: Node, want: string) => {
           const v = String(n.data('label'));
-          return v === want || v.endsWith(`:${want}`);
+          return v === want || (allowSuffix && v.endsWith(`:${want}`));
         };
         const e = [...cy.edges()].find(
           (x) => matches(x.source(), src) && matches(x.target(), dst),
@@ -101,7 +110,7 @@ export async function cyEdgeMidpoint(page: Page, from: string, to: string) {
         const box = el!.getBoundingClientRect();
         return { x: box.left + p.x, y: box.top + p.y };
       },
-      [from, to] as const,
+      [from, to, matchPrefixed] as const,
     );
 }
 
@@ -120,16 +129,20 @@ export const facetPanel = (page: Page) => page.getByTestId('facet-panel');
 export const facetSection = (panel: Locator, propertyIri: string) =>
   panel.locator(`[data-testid="facet"][data-property="${propertyIri}"]`);
 
-/** Opens the embedding map for `dataset` and `index` and waits for it to be ready. */
+/** Opens the embedding map for `dataset` and `index`, optionally waiting for map and facts. */
 export async function openEmbeddingMap(
   page: Page,
   dataset: string,
   index: string,
-  options?: { timeout?: number },
+  options: { waitForReady?: boolean; timeout?: number } = {},
 ) {
+  const { waitForReady = true, timeout } = options;
   await page.goto(`/ui/similar/map?ds=${dataset}&index=${index}`);
   const map = page.locator('.emap[data-ready="true"]');
-  await expect(map).toBeVisible(options);
-  await expect(page.getByTestId('facts')).toBeVisible(options);
+  if (waitForReady) {
+    const wait = timeout !== undefined ? { timeout } : undefined;
+    await expect(map).toBeVisible(wait);
+    await expect(page.getByTestId('facts')).toBeVisible(wait);
+  }
   return map;
 }

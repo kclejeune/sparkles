@@ -41,7 +41,7 @@ async function newBranch(request: APIRequestContext, name: string) {
 }
 
 const openDiscussion = (page: Page, branch: string, iri = `${UNI}Professor`) =>
-  openDiscussionView(page, { ds: 'uni', branch, iri });
+  openDiscussionView(page, { ds: 'uni', branch, iri, view: 'discussion' });
 
 /** The commit messages of the branch, newest first. */
 async function messages(request: APIRequestContext, branch: string): Promise<string[]> {
