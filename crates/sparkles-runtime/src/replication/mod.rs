@@ -142,6 +142,9 @@ pub struct FollowerHandle {
     pub lag_since_boottime_ms: Mutex<Option<u64>>,
     pub last_contact_boottime_ms: Mutex<Option<u64>>,
     pub last_error: Mutex<Option<String>>,
+    /// Sticky divergence reason preserved independently of the operator's `paused` flag
+    /// until the follower handle is replaced by a successful reseed or role transition.
+    pub diverged: Mutex<Option<String>>,
     pub paused: Mutex<bool>,
     pub stopped: Arc<Mutex<bool>>,
     pub wake: Arc<Notify>,
@@ -161,6 +164,10 @@ pub struct FollowerHandle {
 impl FollowerHandle {
     pub fn new(dataset: String, spec: ReplicaSpec, initial_state: FollowerState) -> Arc<Self> {
         let paused = matches!(initial_state, FollowerState::Paused);
+        let diverged = match &initial_state {
+            FollowerState::Diverged(msg) => Some(msg.clone()),
+            _ => None,
+        };
         Arc::new(Self {
             dataset,
             spec: RwLock::new(spec),
@@ -170,6 +177,7 @@ impl FollowerHandle {
             lag_since_boottime_ms: Mutex::new(None),
             last_contact_boottime_ms: Mutex::new(None),
             last_error: Mutex::new(None),
+            diverged: Mutex::new(diverged),
             paused: Mutex::new(paused),
             stopped: Arc::new(Mutex::new(false)),
             wake: Arc::new(Notify::new()),
@@ -190,7 +198,24 @@ impl FollowerHandle {
     }
 
     pub fn set_state(&self, st: FollowerState) {
+        if let FollowerState::Diverged(ref msg) = st {
+            *self.diverged.lock() = Some(msg.clone());
+        }
         *self.state.write() = st;
+    }
+
+    pub fn diverged_reason(&self) -> Option<String> {
+        self.diverged
+            .lock()
+            .clone()
+            .or_else(|| match &*self.state.read() {
+                FollowerState::Diverged(m) => Some(m.clone()),
+                _ => None,
+            })
+    }
+
+    pub fn is_diverged(&self) -> bool {
+        self.diverged_reason().is_some()
     }
 
     /// Clear cached primary head, contact time, and lag timer when the replica adopts a
@@ -234,6 +259,30 @@ impl FollowerHandle {
             *lag_since = None;
         }
         effective
+    }
+
+    /// Record verified primary contact and publish `CatchingUp`/`Following` atomically under
+    /// the `stopped -> paused` control locks (matching `admin::pause` / `admin::resume`), so a
+    /// concurrent pause or stop acknowledgement can never be overwritten. Returns `false` if the
+    /// follower is already stopped, paused, or diverged.
+    pub fn record_contact_and_state(
+        &self,
+        dataset_id: uuid::Uuid,
+        applied: u64,
+        primary_head: u64,
+    ) -> bool {
+        let stopped = self.stopped.lock();
+        let paused = self.paused.lock();
+        if *stopped || *paused || self.is_diverged() {
+            return false;
+        }
+        let effective = self.note_contact(dataset_id, applied, primary_head);
+        if effective > applied {
+            self.set_state(FollowerState::CatchingUp);
+        } else {
+            self.set_state(FollowerState::Following);
+        }
+        true
     }
 
     /// Record a validated same-lineage status observation while paused.
@@ -308,7 +357,10 @@ impl FollowerHandle {
     ) -> FollowerSnapshot {
         let spec = self.spec.read().clone();
         let now_boot = boottime_ms();
-        let mut state = self.state.read().clone();
+        let mut state = self
+            .diverged_reason()
+            .map(FollowerState::Diverged)
+            .unwrap_or_else(|| self.state.read().clone());
         // Acquire all four observation locks in canonical order so readers never see a
         // torn mix of prior- and replacement-lineage evidence, and scope observations to
         // the store's current dataset UUID (P2-2).

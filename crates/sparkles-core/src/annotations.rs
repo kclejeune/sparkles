@@ -279,6 +279,11 @@ impl Annotations {
         Ok(())
     }
 
+    /// Unused preallocated tail bytes currently credited in `annotations.bin`.
+    pub(crate) fn preallocated(&self) -> u64 {
+        self.tail.as_ref().map_or(0, |t| t.preallocated())
+    }
+
     /// Snapshot all in-memory annotations (for pre-switch rollback on same-head adoption).
     pub(crate) fn snapshot_map(&self) -> BTreeMap<u64, Annotation> {
         self.map.clone()
@@ -637,6 +642,11 @@ impl Tail {
                 reported: 0,
             }),
         })
+    }
+
+    fn preallocated(&self) -> u64 {
+        let io = self.io.lock();
+        io.alloc.saturating_sub(io.end)
     }
 
     fn end(&self) -> u64 {

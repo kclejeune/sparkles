@@ -9191,3 +9191,886 @@ async fn reseed_cutover_failure_preserves_acknowledged_resume_despite_stale_paus
 
     proxy_jh.abort();
 }
+
+/// Model-check counterexample regression: pausing a diverged follower must preserve the
+/// sticky divergence latch so `resume` still returns 409 and a failed `reseed` restores
+/// both divergence and pause, while a subsequent successful `reseed` clears divergence
+/// and preserves the acknowledged pause.
+#[tokio::test]
+async fn paused_diverged_follower_preserves_sticky_divergence_across_resume_and_failed_reseed() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/div/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // Latch divergence on the follower handle.
+    let fh = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower active");
+    fh.set_state(FollowerState::Diverged("model-check divergence".into()));
+
+    // Pause while diverged: pause intent is recorded, but state stays diverged.
+    let pause_resp = client
+        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), 200);
+    assert!(*fh.paused.lock());
+    assert!(fh.is_diverged());
+
+    // Resume MUST still be refused with 409 Conflict ("diverged")!
+    let resume_resp = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), 409);
+    assert!(fh.is_diverged());
+
+    // Failed reseed while paused+diverged MUST preserve BOTH divergence AND pause.
+    let blocker = replica
+        .st
+        .reserve_restore("ds", "test-sticky-div-reseed-fail")
+        .unwrap();
+    let failed_reseed = client
+        .post(format!("{}/$/replication/ds/reseed", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed_reseed.status(), 500);
+    drop(blocker);
+
+    let after_fail = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower restored after failed reseed");
+    assert!(after_fail.is_diverged());
+    assert!(*after_fail.paused.lock());
+    let resume_after_fail = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_after_fail.status(), 409);
+
+    // Successful reseed clears divergence while preserving the acknowledged pause.
+    let ok_reseed = client
+        .post(format!("{}/$/replication/ds/reseed", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_reseed.status(), 200);
+    let after_ok = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower active after reseed");
+    assert!(!after_ok.is_diverged());
+    assert!(*after_ok.paused.lock());
+    assert_eq!(*after_ok.state.read(), FollowerState::Paused);
+}
+
+/// P2-5 regression: an already-admitted `apply-batch` that fails with `Diverged` AFTER
+/// `admin::pause` has set `paused = true` and while `pause` is draining `work_lock` must
+/// latch sticky divergence BEFORE releasing `work_lock`, so `pause` sees `"diverged"` and
+/// an immediate external `POST /resume` is refused with `409 Conflict ("diverged")`.
+#[tokio::test]
+async fn in_flight_apply_divergence_during_pause_drain_latches_and_blocks_resume() {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::Method;
+    use axum::response::Response;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/p25/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+
+    let primary_ds_id = match primary.st.lookup("ds") {
+        crate::state::Lookup::Open(d) => d.store.dataset_id(),
+        _ => panic!("expected open primary dataset"),
+    };
+
+    // Start a forwarding proxy that re-signs commit-2's envelope with a mismatched
+    // `parent_record_hash` (while keeping a valid self `record_hash`) so wire decoding passes
+    // and `apply_replicated_envelopes` returns `Error::Diverged` inside `apply-batch`.
+    let tamper_armed = Arc::new(AtomicBool::new(false));
+    let tamper_armed_c = Arc::clone(&tamper_armed);
+    let upstream_url = primary.url.clone();
+    let forward_client = http_client();
+    let proxy_app = Router::new().fallback(move |req: Request| {
+        let upstream = upstream_url.clone();
+        let fwd = forward_client.clone();
+        let armed = Arc::clone(&tamper_armed_c);
+        async move {
+            let method = req.method().clone();
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            let headers = req.headers().clone();
+            let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let mut rb = fwd.request(method.clone(), format!("{upstream}{path_and_query}"));
+            for (k, v) in &headers {
+                if k != axum::http::header::HOST && k != axum::http::header::CONTENT_LENGTH {
+                    rb = rb.header(k, v);
+                }
+            }
+            if !body_bytes.is_empty() {
+                rb = rb.body(body_bytes);
+            }
+            let resp = rb.send().await.expect("proxy upstream request failed");
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+            let mut resp_bytes = resp.bytes().await.expect("proxy upstream body failed");
+
+            if method == Method::GET
+                && path_and_query.starts_with("/$/replication/ds/commits")
+                && status.is_success()
+                && !resp_bytes.is_empty()
+                && armed.load(Ordering::SeqCst)
+            {
+                let is_binary = resp_headers
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("binary"));
+                let envs = sparkles::replication::read_envelopes(
+                    &resp_bytes[..],
+                    is_binary,
+                    primary_ds_id,
+                )
+                .expect("upstream commit stream should decode cleanly");
+                if !envs.is_empty() {
+                    let mut out = Vec::new();
+                    for env in envs {
+                        let rewritten = match env.variant {
+                            sparkles::replication::EnvelopeVariant::DataCommit(rc) => {
+                                sparkles::replication::ReplicationEnvelope::data_commit(
+                                    env.dataset_id,
+                                    env.stream_pos,
+                                    [0xAA; 32],
+                                    rc,
+                                )
+                            }
+                            _ => env,
+                        };
+                        let mut pw = sparkles::patch::PatchWriter::new(&mut out, is_binary);
+                        sparkles::replication::write_envelope(&mut pw, &rewritten).unwrap();
+                    }
+                    resp_bytes = out.into();
+                }
+            }
+
+            let mut builder = Response::builder().status(status);
+            for (k, v) in &resp_headers {
+                if k != axum::http::header::TRANSFER_ENCODING
+                    && k != axum::http::header::CONTENT_LENGTH
+                {
+                    builder = builder.header(k, v);
+                }
+            }
+            builder.body(Body::from(resp_bytes)).unwrap()
+        }
+    });
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+    let _proxy_guard = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(listener, proxy_app).await;
+    }));
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &proxy_url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // Park the follower inside `spawn_blocking` at `apply-batch` (holding `work_lock`),
+    // and arm the proxy so commit 2 arrives with a broken `parent_record_hash`.
+    // `TestBarrier` guarantees that any assertion failure or timeout clears the hook and
+    // unblocks the parked blocking task on unwind before Tokio shuts down.
+    let fh = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower active");
+    let fh_cleanup = Arc::clone(&fh);
+    let mut barrier = TestBarrier::new(move || {
+        *fh_cleanup.blocking_hook.lock() = None;
+    });
+    let hook_state = barrier.hook_state();
+    *fh.blocking_hook.lock() = Some(Arc::new(move |phase| {
+        if phase == "apply-batch" {
+            TestBarrier::park_once(&hook_state);
+        }
+    }));
+    tamper_armed.store(true, Ordering::SeqCst);
+
+    // Commit 2 on primary: follower decodes the parent-hash-broken envelope and parks in
+    // `apply-batch` BEFORE calling `apply_replicated_envelopes`.
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/p25/c2> <http://example.org/p> \"2\" }",
+    )
+    .await;
+    barrier
+        .expect_arrived(
+            Duration::from_secs(10),
+            "follower did not reach apply-batch",
+        )
+        .await;
+
+    // Initiate `POST /pause`: it sets `paused = true` and `state = Paused` immediately,
+    // then blocks on `fh.work_lock.lock().await` waiting for the parked apply!
+    let pause_client = client.clone();
+    let pause_url = format!("{}/$/replication/ds/pause", replica.url);
+    let pause_task = tokio::spawn(async move { pause_client.post(pause_url).send().await });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !*fh.paused.lock() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pause did not set paused=true while apply-batch was parked"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !pause_task.is_finished(),
+        "pause must wait for in-flight apply-batch work_lock before returning"
+    );
+
+    // Release the diverging apply-batch! It must latch `Diverged` BEFORE releasing `work_lock`.
+    barrier.release();
+
+    let pause_resp = tokio::time::timeout(Duration::from_secs(10), pause_task)
+        .await
+        .expect("pause task timed out")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pause_resp.status(), 200);
+    let pause_body = resp_json(pause_resp).await;
+    assert_eq!(
+        pause_body["state"], "diverged",
+        "pause completing after in-flight divergence must report diverged: {pause_body}"
+    );
+    assert!(*fh.paused.lock());
+    assert!(fh.is_diverged());
+
+    // Immediate external `POST /resume` MUST be refused with 409 Conflict ("diverged")!
+    let resume_resp = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), 409);
+    let resume_body = resp_json(resume_resp).await;
+    assert_eq!(resume_body["code"], "diverged");
+
+    // Status endpoint also reports diverged (never masked as paused or catching-up).
+    let status_resp = client
+        .get(format!("{}/$/replication/ds", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), 200);
+    let status_body = resp_json(status_resp).await;
+    assert_eq!(status_body["state"], "diverged");
+}
+
+/// Sol Review r2 P2 regression: with `apply_batch = 1` and two data envelopes delivered in
+/// a single primary `/commits` response, `POST /pause` arriving while chunk 1 holds
+/// `work_lock` must acknowledge `"paused"` once chunk 1 finishes AND chunk 2 must recheck
+/// `paused` under its `work_lock` permit so it does NOT apply while paused, leaving commit 3
+/// for the next poll after `POST /resume`.
+#[tokio::test]
+async fn pause_during_two_envelope_apply_batch_one_stops_before_second_chunk_and_resumes_cleanly() {
+    use crate::replication::FollowerHandle;
+    use axum::body::Body;
+    use axum::http::{Method, Request, Response};
+    use std::sync::atomic::Ordering;
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let p_dir = tempfile::tempdir().unwrap();
+    let r_dir = tempfile::tempdir().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/p2chunk/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+    let primary_ds_id = match primary.st.lookup("ds") {
+        crate::state::Lookup::Open(d) => d.store.dataset_id(),
+        _ => panic!("expected open primary dataset"),
+    };
+
+    // Transparent proxy that counts how many `/commits` responses carried >= 2 envelopes in
+    // one HTTP body, proving commits 2 and 3 arrive in the same decoded response.
+    let multi_env_responses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream_url = primary.url.clone();
+    let multi_count = Arc::clone(&multi_env_responses);
+    let fwd_client = http_client();
+    let proxy_app = axum::Router::new().fallback(move |req: Request<Body>| {
+        let upstream = upstream_url.clone();
+        let fwd = fwd_client.clone();
+        let multi = Arc::clone(&multi_count);
+        async move {
+            let method = req.method().clone();
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            let headers = req.headers().clone();
+            let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let mut rb = fwd.request(method.clone(), format!("{upstream}{path_and_query}"));
+            for (k, v) in &headers {
+                if k != axum::http::header::HOST && k != axum::http::header::CONTENT_LENGTH {
+                    rb = rb.header(k, v);
+                }
+            }
+            if !body_bytes.is_empty() {
+                rb = rb.body(body_bytes);
+            }
+            let resp = rb.send().await.expect("proxy upstream request failed");
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+            let resp_bytes = resp.bytes().await.expect("proxy upstream body failed");
+
+            if method == Method::GET
+                && path_and_query.starts_with("/$/replication/ds/commits")
+                && status.is_success()
+                && !resp_bytes.is_empty()
+            {
+                let is_binary = resp_headers
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("binary"));
+                let envs = sparkles::replication::read_envelopes(
+                    &resp_bytes[..],
+                    is_binary,
+                    primary_ds_id,
+                )
+                .expect("upstream commit stream should decode cleanly");
+                if envs.len() >= 2 {
+                    multi.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            let mut builder = Response::builder().status(status);
+            for (k, v) in &resp_headers {
+                if k != axum::http::header::TRANSFER_ENCODING
+                    && k != axum::http::header::CONTENT_LENGTH
+                {
+                    builder = builder.header(k, v);
+                }
+            }
+            builder.body(Body::from(resp_bytes)).unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+    let _proxy_guard = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(listener, proxy_app).await;
+    }));
+
+    let mut spec = replica_spec("ds", &proxy_url);
+    spec.apply_batch = 1;
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(spec);
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // Pause cleanly at seq 1 so commits 2 and 3 accumulate and are returned together in one
+    // `/commits` response on resume.
+    let p0 = client
+        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p0.status(), 200);
+
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/p2chunk/c2> <http://example.org/p> \"2\" }",
+    )
+    .await;
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/p2chunk/c3> <http://example.org/p> \"3\" }",
+    )
+    .await;
+
+    struct ClearHookOnDrop(Arc<FollowerHandle>);
+    impl Drop for ClearHookOnDrop {
+        fn drop(&mut self) {
+            *self.0.blocking_hook.lock() = None;
+        }
+    }
+
+    let fh = replica
+        .st
+        .replication
+        .follower("ds")
+        .expect("follower active");
+    let apply_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _clear_hook = ClearHookOnDrop(Arc::clone(&fh));
+    let mut barrier = TestBarrier::new(|| {});
+    let hook_state = barrier.hook_state();
+    let calls_hook = Arc::clone(&apply_calls);
+    *fh.blocking_hook.lock() = Some(Arc::new(move |phase| {
+        if phase == "apply-batch" {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            TestBarrier::park_once(&hook_state);
+        }
+    }));
+
+    // Resume: follower fetches commits 2 and 3 in a single HTTP response and parks on chunk 1.
+    let r0 = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), 200);
+    barrier
+        .expect_arrived(
+            Duration::from_secs(10),
+            "follower did not enter apply-batch for chunk 1",
+        )
+        .await;
+    assert!(
+        multi_env_responses.load(Ordering::SeqCst) >= 1,
+        "expected a single /commits response containing both commits 2 and 3"
+    );
+
+    // Queue `POST /pause` on `work_lock` while chunk 1 is parked.
+    let pause_client = client.clone();
+    let pause_url = format!("{}/$/replication/ds/pause", replica.url);
+    let pause_task = tokio::spawn(async move { pause_client.post(pause_url).send().await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !*fh.paused.lock() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pause did not set paused=true while chunk 1 was parked"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !pause_task.is_finished(),
+        "pause must wait for chunk 1 work_lock permit before returning"
+    );
+
+    // Release chunk 1 (keeping the apply-batch counter hook clear only after barrier.release).
+    barrier.release();
+    let pause_resp = tokio::time::timeout(Duration::from_secs(10), pause_task)
+        .await
+        .expect("pause task timed out")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pause_resp.status(), 200);
+    let pause_body = resp_json(pause_resp).await;
+    assert_eq!(pause_body["state"], "paused");
+
+    // Give the follower loop time to try admitting chunk 2 if the per-chunk pause check were
+    // missing: it MUST NOT apply commit 3 while paused.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let replica_ds = match replica.st.lookup("ds") {
+        crate::state::Lookup::Open(d) => d,
+        _ => panic!("expected open replica dataset"),
+    };
+    assert_eq!(
+        replica_ds.store.head_commit().seq,
+        2,
+        "chunk 2 from the same 2-envelope response must not apply after pause acknowledged"
+    );
+    assert_eq!(
+        apply_calls.load(Ordering::SeqCst),
+        1,
+        "chunk 2 must not enter apply-batch while paused"
+    );
+    let status_resp = client
+        .get(format!("{}/$/replication/ds", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), 200);
+    assert_eq!(resp_json(status_resp).await["state"], "paused");
+
+    // Resume again: the unapplied commit 3 must be fetched on the next poll and applied cleanly.
+    let r1 = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    wait_for_replica_seq(&client, &replica.url, "ds", 3).await;
+    assert_eq!(replica_ds.store.head_commit().seq, 3);
+}
+
+/// Sol Review r3 P2 regression: during a 410 Gone online catch-up, generation adoption drops
+/// its `work_lock` permit before `fetch_and_apply_settings` fetches `/$/replication/{ds}/settings`.
+/// If `POST /pause` runs and acknowledges `"paused"` while that settings GET is parked in flight,
+/// releasing the GET must NOT mutate live prefixes or settings while paused; once `POST /resume`
+/// runs, the next poll syncs and installs the new settings cleanly.
+#[tokio::test]
+async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_until_resume() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, Response, StatusCode};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_waiters();
+        }
+    }
+
+    let p_dir = tempfile::tempdir().unwrap();
+    let r_dir = tempfile::tempdir().unwrap();
+    let client = http_client();
+
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/p410/c1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+    let primary_ds = match primary.st.lookup("ds") {
+        crate::state::Lookup::Open(d) => d,
+        _ => panic!("expected open primary dataset"),
+    };
+
+    // Transparent proxy that:
+    // 1. Parks the first post-bootstrap `/commits?after=1...` request (proving bootstrap and its
+    //    own settings GET have already finished), waits for the test to stage commit 2 + prefix
+    //    `after410`, arms `park_settings`, and returns `410 Gone`.
+    // 2. Parks the 410 catch-up's `/settings` GET so the single `POST /pause` can drain and
+    //    acknowledge before the GET completes.
+    // 3. Signals once the follower issues its first paused status probe (`GET /$/replication/ds`),
+    //    which can only occur AFTER the 410 catch-up continuation finishes processing the response.
+    let park_first_commits = Arc::new(AtomicBool::new(true));
+    let park_settings = Arc::new(AtomicBool::new(false));
+    let arm_paused_probe = Arc::new(AtomicBool::new(false));
+    let (commits_arrived_tx, commits_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let commits_arrived_tx = Arc::new(parking_lot::Mutex::new(Some(commits_arrived_tx)));
+    let commits_release = Arc::new(tokio::sync::Notify::new());
+    let _release_commits_on_drop = NotifyOnDrop(Arc::clone(&commits_release));
+    let (settings_arrived_tx, settings_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let settings_arrived_tx = Arc::new(parking_lot::Mutex::new(Some(settings_arrived_tx)));
+    let (paused_probe_tx, paused_probe_rx) = tokio::sync::oneshot::channel::<()>();
+    let paused_probe_tx = Arc::new(parking_lot::Mutex::new(Some(paused_probe_tx)));
+    let settings_release = Arc::new(tokio::sync::Notify::new());
+    let _release_settings_on_drop = NotifyOnDrop(Arc::clone(&settings_release));
+
+    let upstream_url = primary.url.clone();
+    let park_commits_c = Arc::clone(&park_first_commits);
+    let park_settings_c = Arc::clone(&park_settings);
+    let arm_probe_c = Arc::clone(&arm_paused_probe);
+    let commits_arrived_c = Arc::clone(&commits_arrived_tx);
+    let commits_release_c = Arc::clone(&commits_release);
+    let arrived_c = Arc::clone(&settings_arrived_tx);
+    let probe_tx_c = Arc::clone(&paused_probe_tx);
+    let release_c = Arc::clone(&settings_release);
+    let fwd_client = http_client();
+    let proxy_app = axum::Router::new().fallback(move |req: Request<Body>| {
+        let upstream = upstream_url.clone();
+        let fwd = fwd_client.clone();
+        let park_commits = Arc::clone(&park_commits_c);
+        let park = Arc::clone(&park_settings_c);
+        let arm_probe = Arc::clone(&arm_probe_c);
+        let commits_arrived = Arc::clone(&commits_arrived_c);
+        let commits_release = Arc::clone(&commits_release_c);
+        let arrived = Arc::clone(&arrived_c);
+        let probe_tx = Arc::clone(&probe_tx_c);
+        let release = Arc::clone(&release_c);
+        async move {
+            let method = req.method().clone();
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            let headers = req.headers().clone();
+            let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024)
+                .await
+                .unwrap_or_default();
+
+            if method == Method::GET
+                && path_and_query == "/$/replication/ds"
+                && arm_probe.swap(false, Ordering::SeqCst)
+                && let Some(tx) = probe_tx.lock().take()
+            {
+                let _ = tx.send(());
+            }
+
+            if method == Method::GET
+                && path_and_query.starts_with("/$/replication/ds/commits?")
+                && path_and_query.contains("after=1")
+                && park_commits.swap(false, Ordering::SeqCst)
+            {
+                if let Some(tx) = commits_arrived.lock().take() {
+                    let _ = tx.send(());
+                }
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(10), commits_release.notified()).await;
+                // Arm `park_settings` only when injecting the 410 so the bootstrap settings GET
+                // can never consume it.
+                park.store(true, Ordering::SeqCst);
+                return Response::builder()
+                    .status(StatusCode::GONE)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"code":"history-gone"}"#))
+                    .unwrap();
+            }
+
+            if method == Method::GET
+                && path_and_query.starts_with("/$/replication/ds/settings")
+                && park.swap(false, Ordering::SeqCst)
+            {
+                if let Some(tx) = arrived.lock().take() {
+                    let _ = tx.send(());
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(10), release.notified()).await;
+            }
+
+            let mut rb = fwd.request(method, format!("{upstream}{path_and_query}"));
+            for (k, v) in &headers {
+                if k != axum::http::header::HOST && k != axum::http::header::CONTENT_LENGTH {
+                    rb = rb.header(k, v);
+                }
+            }
+            if !body_bytes.is_empty() {
+                rb = rb.body(body_bytes);
+            }
+            let resp = rb.send().await.expect("proxy upstream request failed");
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+            let resp_bytes = resp.bytes().await.expect("proxy upstream body failed");
+
+            let mut builder = Response::builder().status(status);
+            for (k, v) in &resp_headers {
+                if k != axum::http::header::TRANSFER_ENCODING
+                    && k != axum::http::header::CONTENT_LENGTH
+                {
+                    builder = builder.header(k, v);
+                }
+            }
+            builder.body(Body::from(resp_bytes)).unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+    let _proxy_guard = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(listener, proxy_app).await;
+    }));
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &proxy_url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+
+    // Wait for the first post-bootstrap `/commits?after=1` request to park at the proxy:
+    // bootstrap and its initial settings GET have both completed before this poll fires.
+    tokio::time::timeout(Duration::from_secs(10), commits_arrived_rx)
+        .await
+        .expect("follower did not reach first post-bootstrap /commits?after=1 poll")
+        .unwrap();
+
+    let replica_ds = match replica.st.lookup("ds") {
+        crate::state::Lookup::Open(d) => d,
+        _ => panic!("expected open replica dataset"),
+    };
+    assert_eq!(replica_ds.store.head_commit().seq, 1);
+    assert!(
+        !replica_ds.store.prefixes().contains_key("after410"),
+        "prefix after410 must not exist initially"
+    );
+
+    // Stage commit 2 + a new followed prefix on the primary while `/commits?after=1` is parked,
+    // then release it so the proxy arms `park_settings` and injects `410 Gone`.
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/p410/c2> <http://example.org/p> \"2\" }",
+    )
+    .await;
+    primary_ds
+        .store
+        .set_prefix("after410", "http://example.org/after410/")
+        .unwrap();
+    commits_release.notify_waiters();
+
+    // Follower hits 410 Gone, completes `catch_up_via_capture` (seq 2, dropping its `work_lock`
+    // permit), and parks inside the 410 catch-up's GET `/settings`.
+    tokio::time::timeout(Duration::from_secs(10), settings_arrived_rx)
+        .await
+        .expect("410 catch-up did not reach GET /settings")
+        .unwrap();
+
+    // Pause now: generation adoption already released `work_lock`, so `POST /pause` drains
+    // immediately and acknowledges `"paused"` while GET `/settings` is still in flight!
+    let pause_resp = client
+        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), 200);
+    assert_eq!(resp_json(pause_resp).await["state"], "paused");
+
+    // Arm the paused-status-probe signal, release GET `/settings`, and wait deterministically
+    // for the follower to finish processing the settings response and enter its next paused
+    // status probe (`GET /$/replication/ds`) before checking live prefixes.
+    arm_paused_probe.store(true, Ordering::SeqCst);
+    settings_release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(10), paused_probe_rx)
+        .await
+        .expect("follower did not reach next paused status probe after 410 settings GET")
+        .unwrap();
+
+    assert_eq!(replica_ds.store.head_commit().seq, 2);
+    assert!(
+        !replica_ds.store.prefixes().contains_key("after410"),
+        "410 catch-up settings GET completing after pause ack must not mutate live prefixes"
+    );
+    let status_resp = client
+        .get(format!("{}/$/replication/ds", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), 200);
+    assert_eq!(resp_json(status_resp).await["state"], "paused");
+
+    // Resume: the next poll observes the updated settings tag and installs prefix `after410`.
+    let r1 = client
+        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if replica_ds
+            .store
+            .prefixes()
+            .get("after410")
+            .map(String::as_str)
+            == Some("http://example.org/after410/")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prefix after410 was not synced after resume"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

@@ -1099,6 +1099,7 @@ fn pending_batch_crash_recovery_reconciles_cursor_annotations_and_digests() {
                 commit_meta: None,
             },
         ],
+        settings_entries: Vec::new(),
     });
     write_replication_file(&r_dir, &rep).unwrap();
 

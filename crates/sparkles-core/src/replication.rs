@@ -21,8 +21,14 @@ use std::sync::Arc;
 /// Persistent state file inside a dataset root. Excluded from backups and clones.
 pub const REPLICATION_FILE: &str = "replication.json";
 
-/// Current on-disk format version of `replication.json`.
+/// Baseline on-disk format version of `replication.json`.
 pub const REPLICATION_FORMAT: u32 = 1;
+
+/// Highest `replication.json` format version this build reads and writes.
+/// Format 2 adds settings-bearing `pendingBatch.settingsEntries` so older format-1-only
+/// binaries cleanly refuse an in-flight mixed-batch intent instead of silently dropping
+/// its settings evidence. Steady-state files without settings-bearing intents stay format 1.
+pub const REPLICATION_FORMAT_MIXED_INTENT: u32 = 2;
 
 /// Current wire/storage format version of `replication-record` envelopes (spec F10 §13.2).
 pub const REPLICATION_RECORD_FORMAT: u32 = 1;
@@ -257,12 +263,30 @@ pub struct PendingBatchEntry {
     pub commit_meta: Option<PendingCommitMeta>,
 }
 
+/// Durable metadata for a `SettingsUpdate` record in an in-flight mixed replicated batch.
+///
+/// `required_seq` names the next `DataCommit` sequence in the same batch that depends on this
+/// settings record (`None` when the settings record trails the last data commit). Recovery
+/// restores its `recordHash` evidence if and only if `required_seq` is `Some(seq)` with
+/// `seq <= head_seq`, preserving settings evidence for recovered data commits without
+/// prematurely advancing past unrecovered data commits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSettingsEntry {
+    pub stream_pos: u64,
+    pub record_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_seq: Option<u64>,
+}
+
 /// Durable in-flight batch intent written before annotations and WAL fsync.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingBatch {
     pub base_seq: u64,
     pub entries: Vec<PendingBatchEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings_entries: Vec<PendingSettingsEntry>,
 }
 
 /// Durable generation-adoption intent written before switching `CURRENT`, so a crash
@@ -472,9 +496,11 @@ pub fn parse_replication_file(bytes: &[u8]) -> Result<ReplicationFile> {
             )));
         }
     };
-    if format != u64::from(REPLICATION_FORMAT) {
+    if format != u64::from(REPLICATION_FORMAT)
+        && format != u64::from(REPLICATION_FORMAT_MIXED_INTENT)
+    {
         return Err(Error::Unsupported(format!(
-            "{REPLICATION_FILE} has format {format}; Sparkles {} reads format {REPLICATION_FORMAT}",
+            "{REPLICATION_FILE} has format {format}; Sparkles {} reads formats {REPLICATION_FORMAT}..={REPLICATION_FORMAT_MIXED_INTENT}",
             crate::formats::SPARKLES_VERSION
         )));
     }
@@ -489,11 +515,19 @@ pub fn parse_replication_file(bytes: &[u8]) -> Result<ReplicationFile> {
         let _ = hex_decode_32(h)?;
     }
     if let Some(pb) = &parsed.pending_batch {
+        if format < u64::from(REPLICATION_FORMAT_MIXED_INTENT) && !pb.settings_entries.is_empty() {
+            return Err(Error::Corrupt(format!(
+                "{REPLICATION_FILE}: format {format} cannot contain pendingBatch.settingsEntries"
+            )));
+        }
         for e in &pb.entries {
             let _ = hex_decode_32(&e.record_hash)?;
             if let Some(d) = &e.digest {
                 let _ = hex_decode_32(d)?;
             }
+        }
+        for s in &pb.settings_entries {
+            let _ = hex_decode_32(&s.record_hash)?;
         }
     }
     if let Some(pa) = &parsed.pending_adoption {
@@ -525,10 +559,38 @@ pub fn read_replication_file(root: &Path) -> Result<Option<ReplicationFile>> {
     }
 }
 
+/// Return the required on-disk format version for `file`: format 2 when an in-flight
+/// `pendingBatch` carries `settingsEntries`, otherwise baseline format 1.
+pub(crate) fn required_replication_format(file: &ReplicationFile) -> u32 {
+    if file
+        .pending_batch
+        .as_ref()
+        .is_some_and(|pb| !pb.settings_entries.is_empty())
+    {
+        REPLICATION_FORMAT_MIXED_INTENT
+    } else {
+        REPLICATION_FORMAT
+    }
+}
+
+/// Atomically replace `<root>/replication.json` via temp-file write, fsync, and rename
+/// without syncing the parent directory yet. Callers must call `sync_dir(root)` to make the
+/// rename durable. Returning `Err` means the rename did not occur.
+pub(crate) fn replace_replication_file(root: &Path, file: &ReplicationFile) -> Result<()> {
+    let mut normalized = file.clone();
+    normalized.format = required_replication_format(&normalized);
+    let bytes = serde_json::to_vec_pretty(&normalized)
+        .map_err(|e| Error::Invalid(format!("serializing {REPLICATION_FILE}: {e}")))?;
+    let path = root.join(REPLICATION_FILE);
+    let tmp = path.with_extension("tmp");
+    crate::fsutil::replace_via(&path, &tmp, &bytes)?;
+    Ok(())
+}
+
 /// Atomically write and fsync `<root>/replication.json`.
 pub fn write_replication_file(root: &Path, file: &ReplicationFile) -> Result<()> {
     let mut normalized = file.clone();
-    normalized.format = REPLICATION_FORMAT;
+    normalized.format = required_replication_format(&normalized);
     let bytes = serde_json::to_vec_pretty(&normalized)
         .map_err(|e| Error::Invalid(format!("serializing {REPLICATION_FILE}: {e}")))?;
     crate::store::write_atomic(&root.join(REPLICATION_FILE), &bytes)

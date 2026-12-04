@@ -4725,30 +4725,45 @@ impl Store {
         drop(holds);
         drop(publishing);
         self.failpoint("branch-delete-committed");
-        let already_locked_id = writer.as_ref().map(|_| e.id);
         if retire {
-            // Its store stays for the branches created from it, read-only. Wait for any
-            // concurrent open to install into `set.stores`, mark retired/protected, close
-            // and drain group commits and admitted direct publish tails without blocking
-            // on an active writer lock (whose pre-publish callback may wait for forced
-            // deletion), fence derived sidecar publication, and hand off writer cleanup.
-            let retired_store = {
-                let _opening = set.opening.lock();
-                set.stores.lock().get(&e.id).cloned()
-            };
-            if let Some(s) = retired_store {
+            // Its store stays for the branches created from it, read-only. When `checked`
+            // already locked this branch's writer, finalize directly without acquiring
+            // `set.opening` under `writer` (preserving the `opening -> writer` lock order).
+            // Otherwise release any held writer first, wait for any concurrent open to
+            // install into `set.stores`, mark retired/protected, close and drain group
+            // commits and admitted direct publish tails without blocking on an active
+            // writer lock (whose pre-publish callback may wait for forced deletion),
+            // fence derived sidecar publication, and hand off writer cleanup.
+            if let Some((s, _)) = &checked {
                 s.branching.retired.store(true, Ordering::Release);
                 s.branching.protected.store(true, Ordering::Release);
                 if let Some(group) = &s.group {
-                    let _ = group.close_and_drain(&s);
+                    let _ = group.close_and_drain(s);
                 }
                 s.branching.publish_tails.drain();
                 {
                     let _fence = s.branching.sidecar_fence.write();
                 }
-                if let Some(w) = writer.as_mut().filter(|_| already_locked_id == Some(e.id)) {
+                if let Some(w) = writer.as_mut() {
                     s.apply_branch_writer_cleanup(w);
-                } else {
+                }
+                drop(writer.take());
+            } else {
+                drop(writer.take());
+                let retired_store = {
+                    let _opening = set.opening.lock();
+                    set.stores.lock().get(&e.id).cloned()
+                };
+                if let Some(s) = retired_store {
+                    s.branching.retired.store(true, Ordering::Release);
+                    s.branching.protected.store(true, Ordering::Release);
+                    if let Some(group) = &s.group {
+                        let _ = group.close_and_drain(&s);
+                    }
+                    s.branching.publish_tails.drain();
+                    {
+                        let _fence = s.branching.sidecar_fence.write();
+                    }
                     s.request_writer_cleanup();
                 }
             }
@@ -9060,6 +9075,259 @@ mod source_tests {
                 "rejected pin must reconcile speculative w.head to durable commit"
             );
         }
+    }
+
+    /// Direct white-box lock-ordering regression for `delete_branch` retirement (`branching.rs:4625-4667`).
+    ///
+    /// 1. Checked non-force retirement (`force: false, reparent: true`) holds `dev.writer` across
+    ///    `branch-delete-committed` and MUST finalize and drop `dev.writer` BEFORE waiting on
+    ///    `set.opening` — distinguishing the reverted `writer -> opening` acquisition which keeps
+    ///    `dev.writer` locked while blocked on `set.opening`.
+    /// 2. Forced retirement (`force: true, reparent: true`) MUST NOT hold `dev.writer` while
+    ///    waiting on `set.opening`.
+    #[test]
+    fn checked_and_forced_branch_retirement_do_not_acquire_opening_under_writer() {
+        use crate::branch::DeleteOptions;
+        use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
+        use std::sync::{Condvar, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        let make_quad = |s: &str, p: &str, o: &str| {
+            Quad::new(
+                NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(format!(
+                    "http://example.org/{s}"
+                ))),
+                NamedNode::new_unchecked(format!("http://example.org/{p}")),
+                Term::Literal(Literal::new_simple_literal(o)),
+                GraphName::DefaultGraph,
+            )
+        };
+
+        struct BoundedGate {
+            state: Mutex<(bool, bool)>,
+            cv: Condvar,
+        }
+        impl BoundedGate {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    state: Mutex::new((false, false)),
+                    cv: Condvar::new(),
+                })
+            }
+            fn enter_and_wait(&self, timeout: Duration) {
+                let deadline = Instant::now() + timeout;
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.0 = true;
+                self.cv.notify_all();
+                while !g.1 {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (next, res) = self
+                        .cv
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+            fn wait_entered(&self, timeout: Duration) -> bool {
+                let deadline = Instant::now() + timeout;
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while !g.0 {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return false;
+                    };
+                    let (next, res) = self
+                        .cv
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = next;
+                    if res.timed_out() && !g.0 {
+                        return false;
+                    }
+                }
+                true
+            }
+            fn release(&self) {
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.1 = true;
+                self.cv.notify_all();
+            }
+        }
+        struct ReleaseOnDrop(Arc<BoundedGate>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = Arc::new(Store::open(dir.path(), StoreOptions::default()).unwrap());
+        {
+            let mut w = main.write();
+            let q = w
+                .encode_quad(&make_quad("root", "p", "0"), &mut Default::default())
+                .unwrap();
+            w.insert(q).unwrap();
+            w.commit().unwrap();
+        }
+        let set = main.owned_set().unwrap().clone();
+
+        // --- Part A: Checked non-force retirement (`force: false, reparent: true`) ---
+        main.create_branch("retire-checked-order", &BranchOptions::default())
+            .unwrap();
+        let dev = main.branch("retire-checked-order").unwrap();
+        {
+            let mut w = dev.write();
+            let q = w
+                .encode_quad(&make_quad("rc", "p", "1"), &mut Default::default())
+                .unwrap();
+            w.insert(q).unwrap();
+            w.commit().unwrap();
+        }
+        main.create_branch(
+            "retire-checked-child",
+            &BranchOptions {
+                from: "retire-checked-order".into(),
+                ..BranchOptions::default()
+            },
+        )
+        .unwrap();
+
+        let gate_a = BoundedGate::new();
+        let gate_a_fp = Arc::clone(&gate_a);
+        main.set_failpoint(
+            "branch-delete-committed",
+            Some(Arc::new(move |_| {
+                gate_a_fp.enter_and_wait(Duration::from_secs(10));
+            })),
+        );
+
+        std::thread::scope(|s| {
+            let _release = ReleaseOnDrop(Arc::clone(&gate_a));
+            let m = Arc::clone(&main);
+            let (tx, rx) = mpsc::channel();
+            let td = s.spawn(move || {
+                let res = m.delete_branch_with(
+                    "retire-checked-order",
+                    &DeleteOptions {
+                        force: false,
+                        reparent: true,
+                        release_holds: false,
+                    },
+                );
+                let _ = tx.send(res);
+            });
+
+            assert!(
+                gate_a.wait_entered(Duration::from_secs(5)),
+                "checked retirement did not reach branch-delete-committed"
+            );
+            assert!(
+                dev.writer.try_lock().is_none(),
+                "checked retirement must hold dev.writer at branch-delete-committed"
+            );
+
+            // Hold `set.opening` while releasing `branch-delete-committed`: checked retirement
+            // must finalize its retired state and DROP `dev.writer` BEFORE reaching the cleanup
+            // `set.opening.lock()` at line 4664. Under the reverted `writer -> opening` order,
+            // it blocks on `set.opening` while still holding `dev.writer` so `try_lock()` stays `None`.
+            let opening_guard = set.opening.lock();
+            gate_a.release();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut writer_released_before_opening = false;
+            while Instant::now() < deadline {
+                if dev.writer.try_lock().is_some() {
+                    writer_released_before_opening = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(opening_guard);
+            assert!(
+                writer_released_before_opening,
+                "checked retirement kept holding dev.writer while waiting on set.opening"
+            );
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("checked retirement did not finish after releasing set.opening")
+                .expect("checked retirement should succeed");
+            td.join().unwrap();
+        });
+        main.set_failpoint("branch-delete-committed", None);
+
+        // --- Part B: Forced retirement (`force: true, reparent: true`) ---
+        main.create_branch("retire-forced-order", &BranchOptions::default())
+            .unwrap();
+        let dev2 = main.branch("retire-forced-order").unwrap();
+        {
+            let mut w = dev2.write();
+            let q = w
+                .encode_quad(&make_quad("rf", "p", "1"), &mut Default::default())
+                .unwrap();
+            w.insert(q).unwrap();
+            w.commit().unwrap();
+        }
+        main.create_branch(
+            "retire-forced-child",
+            &BranchOptions {
+                from: "retire-forced-order".into(),
+                ..BranchOptions::default()
+            },
+        )
+        .unwrap();
+
+        let gate_b = BoundedGate::new();
+        let gate_b_fp = Arc::clone(&gate_b);
+        main.set_failpoint(
+            "branch-delete-committed",
+            Some(Arc::new(move |_| {
+                gate_b_fp.enter_and_wait(Duration::from_secs(10));
+            })),
+        );
+
+        std::thread::scope(|s| {
+            let _release = ReleaseOnDrop(Arc::clone(&gate_b));
+            let m = Arc::clone(&main);
+            let (tx, rx) = mpsc::channel();
+            let td = s.spawn(move || {
+                let res = m.delete_branch_with(
+                    "retire-forced-order",
+                    &DeleteOptions {
+                        force: true,
+                        reparent: true,
+                        release_holds: false,
+                    },
+                );
+                let _ = tx.send(res);
+            });
+
+            assert!(
+                gate_b.wait_entered(Duration::from_secs(5)),
+                "forced retirement did not reach branch-delete-committed"
+            );
+
+            // Hold `set.opening` and release `branch-delete-committed`: forced retirement waits
+            // on `set.opening`, and `dev2.writer` MUST remain unlocked while it waits!
+            let opening_guard = set.opening.lock();
+            gate_b.release();
+            assert!(
+                rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "forced retirement must serialize with set.opening before draining"
+            );
+            assert!(
+                dev2.writer.try_lock().is_some(),
+                "forced retirement must not hold dev2.writer while waiting on set.opening"
+            );
+            drop(opening_guard);
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("forced retirement did not finish after releasing set.opening")
+                .expect("forced retirement should succeed");
+            td.join().unwrap();
+        });
+        main.set_failpoint("branch-delete-committed", None);
     }
 }
 
