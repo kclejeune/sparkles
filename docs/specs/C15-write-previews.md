@@ -619,7 +619,8 @@ writes one WAL insert record, and its receipt says `inserted: 1, deleted: 0`.
   `crates/sparkles-core/src/{store.rs,guard.rs,vocab.rs,commit.rs,patch.rs,error.rs}`,
   `crates/sparkles-core/src/store/{quota.rs,diff.rs}`, `crates/sparkles-core/src/sparql/update.rs`,
   `crates/sparkles-shacl/src/guard.rs`, `crates/sparkles-shex/src/guard.rs`,
-  `crates/sparkles-runtime/src/{http.rs,http/validation.rs,http/conditional.rs,http/diff.rs}`
+  `crates/sparkles-runtime/src/{http.rs,http/conditional.rs}`,
+  `crates/sparkles-http/src/{lib.rs,validation.rs,diff.rs}`
   and `crates/sparkles-mcp/src/mcp/update.rs`.
 * W3C SPARQL 1.1 Graph Store HTTP Protocol, https://www.w3.org/TR/sparql11-http-rdf-update/
   (§5.3 PUT, §5.5 POST, §5.7 PATCH), fetched.

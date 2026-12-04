@@ -271,14 +271,14 @@ fn max_opt_counters(
     }
 }
 
-#[cfg(all(test, feature = "otel"))]
+#[cfg(all(any(test, feature = "failpoints"), feature = "otel"))]
 type GaugesHook = Box<dyn FnOnce() + Send>;
 
-#[cfg(all(test, feature = "otel"))]
+#[cfg(all(any(test, feature = "failpoints"), feature = "otel"))]
 static GAUGES_AFTER_DATASETS_HOOKS: std::sync::LazyLock<Mutex<BTreeMap<usize, GaugesHook>>> =
     std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-#[cfg(all(test, feature = "otel"))]
+#[cfg(all(any(test, feature = "failpoints"), feature = "otel"))]
 pub fn set_gauges_after_datasets_hook(st: &AppState, f: impl FnOnce() + Send + 'static) {
     let key = std::ptr::from_ref(st) as usize;
     GAUGES_AFTER_DATASETS_HOOKS.lock().insert(key, Box::new(f));
@@ -1125,7 +1125,7 @@ impl Metrics {
     }
 
     /// Number of currently allocated named dataset slots (excluding `$none` and `$other`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn named_dataset_count(&self) -> usize {
         self.datasets
             .read()
@@ -1314,7 +1314,11 @@ impl Metrics {
         }
     }
 
-    #[cfg(all(test, feature = "otel", feature = "backup"))]
+    #[cfg(all(
+        any(test, feature = "failpoints"),
+        feature = "otel",
+        feature = "backup"
+    ))]
     pub fn other_ledger_store_ids(&self) -> Vec<u64> {
         self.other_store.lock().stores.keys().copied().collect()
     }
@@ -1327,7 +1331,7 @@ impl Metrics {
         self.datasets.read().contains_key(OTHER)
     }
 
-    #[cfg(all(test, feature = "otel"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "otel"))]
     pub fn record_test_work(&self, dataset: &str, rows_produced: u64, mem_peak_bytes: u64) {
         let (_, ds) = self.series(Some(dataset));
         ds.rows_produced.fetch_add(rows_produced, Ordering::Relaxed);
@@ -1732,7 +1736,7 @@ fn gauges(st: &AppState) -> BTreeMap<String, DsGauges> {
             }
         })
         .collect();
-    #[cfg(all(test, feature = "otel"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "otel"))]
     {
         let key = std::ptr::from_ref(st) as usize;
         let hook = GAUGES_AFTER_DATASETS_HOOKS.lock().remove(&key);
@@ -2713,7 +2717,7 @@ pub fn render_prometheus(st: &AppState) -> String {
     crate::projection::metrics(st, &mut o);
     crate::http::history::metrics(st, &mut o);
     crate::http::branches::metrics(st, &mut o);
-    crate::http::algo_view_metrics(&mut o);
+    render_algo_view_metrics(&mut o);
     crate::assistant::metrics(st, &mut o);
     crate::notify::metrics(st, &mut o);
     st.replication.render_metrics(st, &mut o);
@@ -2732,6 +2736,50 @@ pub fn render_prometheus(st: &AppState) -> String {
         let _ = writeln!(o, "process_resident_memory_bytes {rss}");
     }
     o
+}
+
+static ALGO_VIEW_METRICS: std::sync::OnceLock<fn(&mut String)> = std::sync::OnceLock::new();
+
+/// Register the view-only algorithm cache metric renderer from `sparkles-http`.
+pub fn register_algo_view_metrics(f: fn(&mut String)) {
+    let _ = ALGO_VIEW_METRICS.set(f);
+}
+
+fn render_algo_view_metrics(out: &mut String) {
+    if let Some(f) = ALGO_VIEW_METRICS.get() {
+        f(out);
+        return;
+    }
+    let mut emit = |name: &str, kind: &str, help: &str| {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} 0");
+    };
+    emit(
+        "sparkles_algo_view_cache_entries",
+        "gauge",
+        "View-only algorithm results kept for reuse.",
+    );
+    emit(
+        "sparkles_algo_view_cache_bytes",
+        "gauge",
+        "Estimated bytes of the kept view-only algorithm results.",
+    );
+    emit(
+        "sparkles_algo_view_cache_hits_total",
+        "counter",
+        "View-only algorithm requests answered from a kept result.",
+    );
+    emit(
+        "sparkles_algo_view_cache_misses_total",
+        "counter",
+        "View-only algorithm requests that ran the algorithm.",
+    );
+    emit(
+        "sparkles_algo_view_cache_joins_total",
+        "counter",
+        "Background view-only requests that joined a run already in progress.",
+    );
 }
 
 /// What the read path asked of the kernel and decoded since the process started, as

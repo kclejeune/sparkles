@@ -510,7 +510,7 @@ direct naming per dataset.** The item's third part, JVM metrics, belongs to
 [P04](P04-jvm-bindings/README.md).
 
 * **What is missing today: assembler bodies.** `POST /$/datasets` with a Fuseki service
-  description is read by `crates/sparkles-runtime/src/http/fuseki/assembler.rs`, not by the
+  description is read by `crates/sparkles-http/src/fuseki/assembler.rs`, not by the
   converter. Its module comment lists what it refuses with a `400` that names the
   element: dataset types other than TDB1, TDB2 and the in-memory ones (so text indexes,
   inference models and GeoSPARQL datasets), `ja:data`, access control, contexts, custom

@@ -414,7 +414,7 @@ pub fn start(
             )
             .with_context(|| format!("--fuseki-config: loading {} into /{name}", path.display()))?;
         tracing::info!(target: "sparkles::fuseki_config", "fuseki-config: loaded {} into /{name}", path.display());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         crate::startup::step_hook(name);
     }
     #[cfg(feature = "reasoning")]

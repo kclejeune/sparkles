@@ -40,7 +40,7 @@ pub fn replace_in_place(
     let r = st
         .reserve_restore(name, task)
         .map_err(|e| BackupError::new(Code::DatasetBusy, e.to_string()))?;
-    #[cfg(all(test, feature = "otel"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "otel"))]
     st.lifecycle_hooks
         .run(crate::state::tests::HookPoint::SwapReserved, name);
     crate::compaction::cancel(st, name);
@@ -90,7 +90,7 @@ pub fn replace_in_place(
     let mut swapping = st.begin_swap(name);
     #[cfg(feature = "mcp")]
     st.graphrag.detach_circuit(name);
-    #[cfg(all(test, feature = "otel"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "otel"))]
     st.lifecycle_hooks
         .run(crate::state::tests::HookPoint::SwapPending, name);
     let mut old_dataset_id = None;
@@ -129,9 +129,9 @@ pub fn replace_in_place(
                 let _ = st.governance.clear_pending_forget(old_id);
             }
         } else {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             let skip = st.governance.skip_forget_after_swap();
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "failpoints")))]
             let skip = false;
             if !skip && let Err(e) = st.governance.forget(old_id) {
                 tracing::warn!(

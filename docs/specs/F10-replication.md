@@ -1563,7 +1563,7 @@ each and asks before Phase 3 is designed in full.
   * `crates/sparkles-core/src/guard.rs`, `WriteOptions`;
   * `crates/sparkles-core/src/commit.rs`, the commit kinds, `reidentify`, `ForkedFrom`, the
     WAL flags;
-  * `crates/sparkles-runtime/src/http/changes.rs`, the change feed;
+  * `crates/sparkles-http/src/changes.rs`, the change feed;
   * `docs/API.md`, the change feed, blank nodes, permissions, graph-level access control,
     tokens, readiness and write previews;
   * `nix/module.nix`, the options of the backup configuration;

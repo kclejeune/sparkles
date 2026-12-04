@@ -1,5 +1,6 @@
 //! Shared fixtures, authenticated request helpers, model wiring, and audit capture for
 //! `http::router_tests::auth`.
+#![allow(dead_code)]
 
 use super::{AuthServer, Buf, Fixture, R, b, build, call, config_text, hash_password_with};
 use crate::auth::Auth;

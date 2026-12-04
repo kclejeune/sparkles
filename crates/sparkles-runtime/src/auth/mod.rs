@@ -69,7 +69,7 @@ pub use handlers::MAX_AUTH_BODY;
 pub use handlers::SESSION_COOKIE;
 #[cfg(feature = "auth")]
 pub use policy::Auth;
-#[cfg(all(test, feature = "auth"))]
+#[cfg(all(any(test, feature = "failpoints"), feature = "auth"))]
 pub use policy::{AUTH_ATTEMPTS, TestHook, hash_password_with};
 #[cfg(feature = "auth")]
 pub use policy::{hash_password, new_token, token_hash};

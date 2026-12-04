@@ -17,12 +17,6 @@
 //! not parse, is refused and never rewritten: the routes answer `503
 //! governance-unavailable`, and the release branches keep refusing merges.
 
-pub mod http;
-#[cfg(all(test, feature = "auth"))]
-mod tests;
-#[cfg(test)]
-mod tests_open;
-
 use crate::auth::{Kind, Principal};
 use crate::watches::Owner;
 use parking_lot::Mutex;
@@ -91,7 +85,7 @@ impl Stamp {
     }
 }
 
-fn now() -> String {
+pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
@@ -206,7 +200,7 @@ pub struct Event {
 }
 
 impl Event {
-    fn new(kind: EventKind, by: &str) -> Event {
+    pub fn new(kind: EventKind, by: &str) -> Event {
         Event {
             kind,
             by: by.to_string(),
@@ -492,7 +486,7 @@ struct CachedBody {
     body: Arc<Body>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 type AfterWriteHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
 /// The governance store of a server (`AppState::governance`).
@@ -506,9 +500,9 @@ pub struct Governance {
     /// the requests whose merge runs in this process, mapped to `(dataset_id, target_id)`
     /// so at most one merge runs per release branch at a time
     live: Mutex<HashMap<String, (uuid::Uuid, uuid::Uuid)>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     after_write_hook: Mutex<Option<AfterWriteHook>>,
-    #[cfg(all(test, feature = "backup"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "backup"))]
     skip_forget_after_swap: std::sync::atomic::AtomicBool,
 }
 
@@ -531,14 +525,14 @@ impl Governance {
             mem: Mutex::new(initial),
             requirement: Mutex::new(()),
             live: Mutex::new(HashMap::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             after_write_hook: Mutex::new(None),
-            #[cfg(all(test, feature = "backup"))]
+            #[cfg(all(any(test, feature = "failpoints"), feature = "backup"))]
             skip_forget_after_swap: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn set_after_write_hook(&self, hook: Option<AfterWriteHook>) {
         *self.after_write_hook.lock() = hook;
     }
@@ -546,13 +540,13 @@ impl Governance {
     /// Test helper scoped to this server's governance store: simulate a shutdown right
     /// after catalog publication and before the replaced identity's governance records
     /// are forgotten.
-    #[cfg(all(test, feature = "backup"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "backup"))]
     pub fn set_skip_forget_after_swap(&self, on: bool) {
         self.skip_forget_after_swap
             .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
-    #[cfg(all(test, feature = "backup"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "backup"))]
     pub fn skip_forget_after_swap(&self) -> bool {
         self.skip_forget_after_swap
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -783,7 +777,7 @@ impl Governance {
                 // stale in-memory bytes.
                 *mem = None;
                 write_private(path, &bytes).map_err(|e| Refusal::Save(e.to_string()))?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "failpoints"))]
                 if let Some(hook) = self.after_write_hook.lock().as_ref() {
                     hook(path);
                 }
@@ -826,7 +820,10 @@ impl Governance {
 
     /// Durably record that `dataset` (`dataset_id`) is being replaced so cleanup replays
     /// on startup if the process stops between catalog publication and [`forget`].
-    #[cfg(any(feature = "backup", all(test, feature = "auth")))]
+    #[cfg(any(
+        feature = "backup",
+        all(any(test, feature = "failpoints"), feature = "auth")
+    ))]
     pub fn record_pending_forget(
         &self,
         dataset: &str,
@@ -1292,6 +1289,25 @@ pub fn push_event(r: &mut ChangeRequest, e: Event) -> Result<(), Refusal> {
     r.updated = e.at.clone();
     r.events.push(e);
     Ok(())
+}
+
+impl From<Refusal> for crate::http::ApiError {
+    fn from(r: Refusal) -> crate::http::ApiError {
+        use axum::http::StatusCode;
+        match r {
+            Refusal::Unavailable(m) => crate::http::err_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "governance-unavailable",
+                format!("the governance file is refused: {m}"),
+            ),
+            Refusal::Limit(m) => crate::http::err_code(StatusCode::CONFLICT, "governance-limit", m),
+            Refusal::Save(m) => crate::http::err_code(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "governance-not-saved",
+                format!("the governance file could not be saved: {m}"),
+            ),
+        }
+    }
 }
 
 #[cfg(test)]

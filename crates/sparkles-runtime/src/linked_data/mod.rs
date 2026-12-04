@@ -22,8 +22,6 @@ mod ols;
 mod publication;
 pub mod recipes;
 mod search;
-#[cfg(test)]
-mod tests;
 
 use crate::auth::{Endpoint, Level, Principal};
 use crate::http::caller::CallerContext;
@@ -747,7 +745,8 @@ fn term_bytes(term: &Term) -> u64 {
     }
 }
 
-fn triple_bytes(t: &Triple) -> u64 {
+#[doc(hidden)]
+pub fn triple_bytes(t: &Triple) -> u64 {
     let s = match &t.subject {
         NamedOrBlankNode::NamedNode(n) => 24 + n.as_str().len() as u64,
         NamedOrBlankNode::BlankNode(b) => 24 + b.as_str().len() as u64,
@@ -915,7 +914,7 @@ impl Deadline {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     fn expire_now(&mut self) {
         self.at = Some(Instant::now());
     }
@@ -932,7 +931,7 @@ impl Deadline {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 #[derive(Clone, Copy, Default)]
 pub struct TestHooks {
     /// Expire the request deadline immediately before querying dataset index `idx`.
@@ -1175,7 +1174,7 @@ fn probe_one_dataset(
     charge: &mut MemoryCharge,
     deadline: &Deadline,
     publication: Option<(&CatalogFile, &ResolvedTarget<'_>)>,
-    #[cfg(test)] hooks: TestHooks,
+    #[cfg(any(test, feature = "failpoints"))] hooks: TestHooks,
 ) -> ApiResult<ProbeResult> {
     let mut opts = CallerContext::for_caller(st, &plan.ds, principal).read_options();
     opts.grant = grant.clone();
@@ -1229,7 +1228,7 @@ fn probe_one_dataset(
                 return Ok(ProbeResult::ReplayFailed(e));
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         let held = if hooks.exhaust_budget_after_settle {
             if let Ok(Some(rem)) = charge.engine_budget() {
                 let _ = charge.charge(rem);
@@ -1314,7 +1313,7 @@ fn live_is_readable(
             charge,
             deadline,
             None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             TestHooks::default(),
         ),
         Ok(ProbeResult::Readable(_))
@@ -1333,7 +1332,7 @@ fn probe_any_readable(
     deadline: &Deadline,
     hide_replay_errors: bool,
     publication: Option<(&CatalogFile, &ResolvedTarget<'_>)>,
-    #[cfg(test)] hooks: TestHooks,
+    #[cfg(any(test, feature = "failpoints"))] hooks: TestHooks,
 ) -> ApiResult<ProbeResult> {
     let mut saw_gone = false;
     let mut readable = false;
@@ -1348,7 +1347,7 @@ fn probe_any_readable(
             charge,
             deadline,
             publication,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             hooks,
         )? {
             ProbeResult::Readable(warning) => {
@@ -1477,12 +1476,12 @@ pub fn resolve_and_describe(
         describe_params,
         grant,
         redirect_slash,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         TestHooks::default(),
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_and_describe_with_hooks(
     st: &AppState,
@@ -1521,7 +1520,7 @@ fn resolve_and_describe_inner(
     describe_params: &Params,
     grant: Option<Arc<PoolGrant>>,
     redirect_slash: bool,
-    #[cfg(test)] hooks: TestHooks,
+    #[cfg(any(test, feature = "failpoints"))] hooks: TestHooks,
 ) -> ApiResult<LookupOutcome> {
     let iri = match target {
         LookupTarget::Iri(iri) => {
@@ -1601,7 +1600,7 @@ fn resolve_and_describe_inner(
             &deadline,
             true,
             None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             hooks,
         )? {
             ProbeResult::Readable(_) => {
@@ -1638,7 +1637,7 @@ fn resolve_and_describe_inner(
                     &deadline,
                     true,
                     None,
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "failpoints"))]
                     hooks,
                 )? {
                     ProbeResult::Readable(_) => {
@@ -1679,7 +1678,7 @@ fn resolve_and_describe_inner(
             &deadline,
             false,
             Some((catalog, &resolved_target)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             hooks,
         )? {
             ProbeResult::Readable(license_warning) => Ok(LookupOutcome::Redirect {
@@ -1722,7 +1721,7 @@ fn resolve_and_describe_inner(
     }
 
     for (idx, plan) in plans.iter().enumerate() {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         if hooks.expire_deadline_before_dataset == Some(idx) {
             deadline.expire_now();
         }
@@ -1860,7 +1859,7 @@ fn resolve_and_describe_inner(
                     continue;
                 }
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             let held = if hooks.exhaust_budget_after_settle {
                 if let Ok(Some(rem)) = charge.engine_budget() {
                     let _ = charge.charge(rem);
@@ -2193,22 +2192,22 @@ impl<'a> ChargedLimitedWriter<'a> {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn capacity(&self) -> usize {
         self.buf.capacity()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn len(&self) -> usize {
         self.buf.len()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn take_budget_err(&mut self) -> Option<sparkles::Error> {
         self.budget_err.take()
     }

@@ -16,8 +16,6 @@
 pub mod deliver;
 pub mod follow;
 pub mod http;
-#[cfg(all(test, feature = "auth"))]
-mod tests;
 
 #[cfg(feature = "auth")]
 use crate::auth::EmailClaim;
@@ -54,7 +52,8 @@ const VOUCH_SAVE: Duration = Duration::from_secs(3600);
 /// recorded on their watches, and the ones of identities without watches, are
 /// forgotten.
 #[cfg(feature = "auth")]
-const VOUCHED_MAX: usize = 10_000;
+#[doc(hidden)]
+pub const VOUCHED_MAX: usize = 10_000;
 
 /// What a watch covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,32 +294,36 @@ struct Body {
 pub type Snapshot = (Vec<Watch>, BTreeMap<uuid::Uuid, u64>, u64);
 
 /// What a provider or proxy last vouched for about one owner.
-struct Vouch {
-    owner: Owner,
+#[doc(hidden)]
+pub struct Vouch {
+    pub owner: Owner,
     /// when it was last recorded on the owner's watches
     #[cfg(feature = "auth")]
-    written: Option<Instant>,
+    pub written: Option<Instant>,
     /// it changed since, or recording it failed
     #[cfg(feature = "auth")]
-    pending: bool,
+    #[doc(hidden)]
+    pub pending: bool,
 }
 
 /// The watches of the server (`AppState::watches`).
 #[derive(Default)]
 pub struct Watches {
-    inner: Mutex<Inner>,
+    #[doc(hidden)]
+    pub inner: Mutex<Inner>,
     /// what providers and proxies last vouched for each OIDC or proxy identity, by
     /// owner key, and when it was last written to the owner's watches; the lock is
     /// taken before `inner`, never after
-    vouched: Mutex<std::collections::HashMap<String, Vouch>>,
+    #[doc(hidden)]
+    pub vouched: Mutex<std::collections::HashMap<String, Vouch>>,
     /// the matches that wait to be mailed to their owners
     pub batches: deliver::Batches,
     /// runs in `create` after the owner's vouched word is read (tests)
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     #[allow(clippy::type_complexity)]
     pub before_create: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// runs in [`follow::locate`] after its first checks (tests)
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     #[allow(clippy::type_complexity)]
     pub before_scan: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// wakes the follower when the watches change
@@ -330,7 +333,8 @@ pub struct Watches {
 }
 
 #[derive(Default)]
-struct Inner {
+#[doc(hidden)]
+pub struct Inner {
     /// `None` until first read; `Err` for a file that is refused
     body: Option<Result<Body, String>>,
     /// a cursor moved since the last save
@@ -603,7 +607,7 @@ impl Watches {
         // lock is held until the watch is saved, so a vouching cannot come between
         let m = self.vouched.lock();
         let vouched = m.get(&owner.key()).map(|v| v.owner.clone());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         if let Some(f) = self.before_create.lock().as_mut() {
             f();
         }

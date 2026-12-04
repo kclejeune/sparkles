@@ -34,7 +34,7 @@ impl DeferredReport {
         self.complete();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn snapshot_outcome(&self) -> Option<(Option<Outcome>, Option<sparkles::BudgetKind>)> {
         self.0.lock().report.as_ref().map(|r| (r.outcome, r.budget))
     }

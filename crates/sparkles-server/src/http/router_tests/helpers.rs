@@ -1,4 +1,5 @@
 //! Shared server, request, fixture, and task helpers for `http::router_tests`.
+#![allow(dead_code)]
 
 use super::{Resp, Server, router, send, send_h};
 use crate::state::{AppState, DbType};

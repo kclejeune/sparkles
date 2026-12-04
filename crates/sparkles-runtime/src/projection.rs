@@ -755,7 +755,3 @@ fn points_binary(
     }
     ([(header::CONTENT_TYPE, POINTS_TYPE)], out).into_response()
 }
-
-#[cfg(test)]
-#[path = "projection_tests.rs"]
-mod tests;

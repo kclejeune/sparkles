@@ -22,7 +22,8 @@
 //! (`crate::settings::server`).
 
 pub mod admission;
-mod client;
+#[doc(hidden)]
+pub mod client;
 mod config;
 pub mod http;
 #[cfg(any(test, feature = "failpoints"))]
@@ -340,7 +341,8 @@ pub(super) struct Slots {
     cv: Condvar,
 }
 
-pub(super) struct SlotGuard(Arc<Slots>);
+#[doc(hidden)]
+pub struct SlotGuard(Arc<Slots>);
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
@@ -1415,6 +1417,3 @@ impl Models {
         out
     }
 }
-
-#[cfg(test)]
-mod tests;

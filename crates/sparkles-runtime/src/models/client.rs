@@ -750,7 +750,8 @@ pub type AbandonedUsageFn = Arc<dyn Fn(Usage, u64) + Send + Sync>;
 
 #[cfg(any(test, feature = "failpoints"))]
 #[allow(dead_code)]
-pub(super) mod test_hooks {
+#[doc(hidden)]
+pub mod test_hooks {
     use parking_lot::Mutex;
     use std::collections::BTreeMap;
     use std::sync::{Arc, OnceLock};

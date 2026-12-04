@@ -22,8 +22,6 @@ pub mod mint;
 pub mod rdf;
 pub mod recipe;
 pub mod report;
-#[cfg(test)]
-mod tests;
 
 use license::Class;
 use parking_lot::Mutex;
@@ -930,7 +928,8 @@ impl Resources {
         self.load(&mem)
     }
 
-    pub(super) fn read_for_export(&self) -> Result<Arc<CatalogFile>> {
+    #[doc(hidden)]
+    pub fn read_for_export(&self) -> Result<Arc<CatalogFile>> {
         static EMPTY: LazyLock<Arc<CatalogFile>> = LazyLock::new(Arc::default);
         let Some(path) = &self.path else {
             let mem = self.mem.lock();

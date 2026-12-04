@@ -79,7 +79,8 @@ fn classify_routes(r: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
     r
 }
 
-fn caller(st: &AppState, name: &str, p: &Principal) -> Caller {
+#[doc(hidden)]
+pub fn caller(st: &AppState, name: &str, p: &Principal) -> Caller {
     let _ = st;
     Caller {
         principal: crate::evidence::principal_iri(p),
@@ -529,7 +530,8 @@ async fn publish(
 
 /// Order revocation and policy reload against the commit, without holding the
 /// registry while waiting for the dataset writer.
-fn publication_authority(
+#[doc(hidden)]
+pub fn publication_authority(
     st: &AppState,
     name: &str,
     p: &Principal,
@@ -859,7 +861,8 @@ pub fn durable_principal(st: &AppState, id: &str) -> Option<Principal> {
     (id == "urn:x-sparkles:principal:local").then(Principal::local)
 }
 
-fn delivery_read_access(p: &Principal, name: &str) -> DeliveryReadAccess {
+#[doc(hidden)]
+pub fn delivery_read_access(p: &Principal, name: &str) -> DeliveryReadAccess {
     if !p.can_at(name, Endpoint::Query, Level::Read) {
         return DeliveryReadAccess::Denied;
     }
@@ -874,7 +877,8 @@ fn delivery_write_access(p: &Principal, name: &str, graphs: &[String]) -> bool {
             .is_none_or(|view| !view.hides_triples() && graphs.iter().all(|g| view.writable_iri(g)))
 }
 
-pub(super) fn delivery_outcome(
+#[doc(hidden)]
+pub fn delivery_outcome(
     st: &Arc<AppState>,
     name: &str,
     event: &sparkles::jobs::DeliveryEvent,
@@ -902,7 +906,8 @@ pub(super) fn delivery_outcome(
     }
 }
 
-pub(super) fn dispatch_delivery(
+#[doc(hidden)]
+pub fn dispatch_delivery(
     st: &Arc<AppState>,
     name: &str,
     jobs: &sparkles::jobs::Jobs,
@@ -1053,6 +1058,3 @@ pub fn spawn(st: &Arc<AppState>) {
 
 #[cfg(feature = "ontology")]
 pub mod classify;
-
-#[cfg(test)]
-mod tests;

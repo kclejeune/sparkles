@@ -17,12 +17,6 @@
 //!   retention must keep).
 
 pub mod config;
-#[cfg(all(
-    test,
-    feature = "backup-encryption",
-    any(target_os = "linux", target_os = "android")
-))]
-mod encryption_tests;
 pub mod http;
 pub mod metrics;
 pub mod ops;
@@ -31,8 +25,6 @@ pub mod recover;
 pub mod registry;
 pub mod scheduler;
 pub mod swap;
-#[cfg(test)]
-mod tests;
 
 use crate::state::{AppState, TaskHandle, task_state};
 use anyhow::Context;
@@ -779,7 +771,7 @@ impl Slots {
     }
 
     /// Slots held now.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn in_use(&self) -> usize {
         *self.used.lock()
     }
@@ -846,7 +838,8 @@ impl Drop for Slot<'_> {
 
 /// Check every repository of a config file (the checks of an API registration) and
 /// every policy's repository.
-fn validate_file(f: &config::ConfigFile, data_dir: &Path) -> anyhow::Result<()> {
+#[doc(hidden)]
+pub fn validate_file(f: &config::ConfigFile, data_dir: &Path) -> anyhow::Result<()> {
     #[cfg(not(feature = "backup-encryption"))]
     if let Some((name, _)) = f.repositories.iter().find(|(_, r)| r.encryption.is_some()) {
         anyhow::bail!(

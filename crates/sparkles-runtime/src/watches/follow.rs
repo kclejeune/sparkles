@@ -75,7 +75,7 @@ pub struct Followers {
 
 impl Followers {
     /// The names every follower keeps (tests).
-    #[cfg(all(test, feature = "auth"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "auth"))]
     pub fn names(&self) -> usize {
         self.by_branch.values().map(Follower::names).sum()
     }
@@ -178,7 +178,7 @@ pub fn locate(st: &AppState, dataset: &str, bid: uuid::Uuid) -> Place {
         || st.phase() == crate::obs::Phase::Starting
         || !st.unavailable_datasets().is_empty()
         || !st.catalog.closed().is_empty();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     if let Some(f) = st.watches.before_scan.lock().as_mut() {
         f();
     }
@@ -316,7 +316,11 @@ struct Binding {
 /// The most ids [`Binding::unknown`] keeps before it starts again.
 const UNKNOWN: usize = 1 << 20;
 /// The names a follower keeps beyond four times those it uses before it starts again.
-const NAMES_FLOOR: usize = if cfg!(test) { 64 } else { 1 << 16 };
+const NAMES_FLOOR: usize = if cfg!(any(test, feature = "failpoints")) {
+    64
+} else {
+    1 << 16
+};
 
 pub struct Follower {
     cursor: u64,
@@ -362,7 +366,7 @@ impl Follower {
     }
 
     /// The names the follower keeps (tests).
-    #[cfg(all(test, feature = "auth"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "auth"))]
     pub fn names(&self) -> usize {
         self.names.iris.len()
     }

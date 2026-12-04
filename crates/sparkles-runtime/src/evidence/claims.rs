@@ -1033,7 +1033,7 @@ pub(super) fn propose_now(
     options.author = crate::http::author(&p);
     options.write = opts.graphs.clone();
     let drift = crate::settings::evidence::DriftFence::capture(&st, &main)?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     main.store.failpoint("evidence-admitted");
     let fence = Arc::new(CallerFence {
         st: st.clone(),

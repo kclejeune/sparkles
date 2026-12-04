@@ -1438,7 +1438,7 @@ If day 2 slips, `explain_query` warnings beyond `unknown-term` move to Phase 2.
   - `crates/sparkles-core/src/{error.rs,store.rs,commit.rs,index.rs,vector/mod.rs}`: `Error`,
     `Budget`, `Snapshot::commit`, the lock, generation unlinking, `CommitInfo`, `Perm`,
     vector constants;
-  - `crates/sparkles-runtime/src/{http.rs,http/schema.rs,state.rs}`, `crates/sparkles-server/src/main.rs` and
+  - `crates/sparkles-runtime/src/{http.rs,state.rs}`, `crates/sparkles-http/src/{lib.rs,schema.rs}`, `crates/sparkles-server/src/main.rs` and
     `Cargo.toml`: routes, error mapping, `query_options`, commits handlers, schema
     cache and cursor, CLI, `AppState`/`Dataset`, features;
   - `docs/API.md` and `README.md` (the auth note);

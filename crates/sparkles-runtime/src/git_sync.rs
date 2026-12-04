@@ -726,11 +726,13 @@ struct GitImportJobPayload {
     expected_sha: Option<String>,
 }
 
-fn submitter() -> Caller {
+#[doc(hidden)]
+pub fn submitter() -> Caller {
     Caller::admin(NamedNode::new_unchecked(GIT_IMPORT_SUBMITTER))
 }
 
-fn worker() -> Caller {
+#[doc(hidden)]
+pub fn worker() -> Caller {
     Caller::admin(NamedNode::new_unchecked(GIT_IMPORT_WORKER))
 }
 
@@ -783,7 +785,8 @@ fn receipt(
 }
 
 /// A job idempotency key from `parts`, collision-resistant and within the key limit.
-fn derived_key(kind: &str, parts: &[&[u8]]) -> String {
+#[doc(hidden)]
+pub fn derived_key(kind: &str, parts: &[&[u8]]) -> String {
     let mut h = Sha256::new();
     for part in parts {
         h.update((part.len() as u64).to_be_bytes());
@@ -995,7 +998,8 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
 
 /// What a verified delivery's signature covers, from which its job key is derived.
 #[derive(Debug, PartialEq, Eq)]
-enum Signed {
+#[doc(hidden)]
+pub enum Signed {
     /// A GitHub delivery: the body alone is signed, so the key comes from the body.
     Body,
     /// A Standard Webhooks delivery: its signed `webhook-id`.
@@ -1064,7 +1068,8 @@ fn verify_standard_signature(
     Err("webhook signature verification failed")
 }
 
-fn verify_webhook_signature(
+#[doc(hidden)]
+pub fn verify_webhook_signature(
     wh: &GitWebhookConfig,
     secret: &str,
     headers: &HeaderMap,
@@ -1548,7 +1553,8 @@ fn run_job(
 /// The import hook of a run's lease: [`GitImportStage::Publish`] checks the lease without
 /// writing, since that stage runs inside a commit and with target `main` under the
 /// writer that a renewal needs, and every other stage renews it.
-fn lease_hook(
+#[doc(hidden)]
+pub fn lease_hook(
     jobs: sparkles::jobs::Jobs,
     run: Uuid,
     token: String,
@@ -1573,7 +1579,3 @@ fn lease_hook(
 fn truncate_diagnostic(s: &str) -> String {
     s.chars().take(500).collect()
 }
-
-#[cfg(test)]
-#[path = "git_sync_tests.rs"]
-mod tests;

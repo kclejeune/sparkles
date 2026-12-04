@@ -5890,6 +5890,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkles-http"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "clap",
+ "flate2",
+ "form_urlencoded",
+ "futures-util",
+ "http-body-util",
+ "httpdate",
+ "jsonwebtoken",
+ "libc",
+ "object_store",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "oxilangtag",
+ "oxrdf",
+ "oxrdfio",
+ "parking_lot",
+ "percent-encoding",
+ "quick-xml 0.37.5",
+ "regex",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sparesults",
+ "spargebra",
+ "sparkles",
+ "sparkles-backup",
+ "sparkles-client",
+ "sparkles-fmt",
+ "sparkles-graphql",
+ "sparkles-openapi",
+ "sparkles-reasoner",
+ "sparkles-runtime",
+ "sparkles-shacl",
+ "sparkles-shex",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "sparkles-incremental"
 version = "0.1.0"
 dependencies = [
@@ -6005,6 +6061,7 @@ dependencies = [
  "sparkles",
  "sparkles-fmt",
  "sparkles-graphql",
+ "sparkles-http",
  "sparkles-lsp",
  "sparkles-memory-import",
  "sparkles-office",
@@ -6276,6 +6333,7 @@ dependencies = [
  "sparkles-embed",
  "sparkles-fmt",
  "sparkles-graphql",
+ "sparkles-http",
  "sparkles-lsp",
  "sparkles-mcp",
  "sparkles-modelstore",

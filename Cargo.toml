@@ -37,6 +37,7 @@ sparkles-office = { path = "crates/sparkles-office" }
 sparkles-openapi = { path = "crates/sparkles-openapi" }
 sparkles-lsp = { path = "crates/sparkles-lsp", default-features = false }
 sparkles-runtime = { path = "crates/sparkles-runtime", default-features = false }
+sparkles-http = { path = "crates/sparkles-http", default-features = false }
 sparkles-mcp = { path = "crates/sparkles-mcp", default-features = false }
 sparkles-alloc = { path = "crates/sparkles-alloc" }
 oxrdf = { version = "0.3.5", features = ["rdfc-10", "rdf-12"] }
@@ -193,8 +194,8 @@ debug = false
 # execute with basic optimization while keeping debug assertions and overflow checks. Cargo's
 # per-package override applies to all targets of these crates, including their test harnesses;
 # mbx caches their `.rlib` artifacts across builds, while every other workspace crate —
-# including the split server stack (`sparkles-server`, `sparkles-runtime`, `sparkles-mcp`,
-# `sparkles-openapi`, `sparkles-lsp`) and their test binaries — stays at `[profile.dev]`
+# including the split server stack (`sparkles-server`, `sparkles-runtime`, `sparkles-http`,
+# `sparkles-mcp`, `sparkles-openapi`, `sparkles-lsp`) and their test binaries — stays at `[profile.dev]`
 # (`opt-level = 0`).
 [profile.dev.package.sparkles-core]
 opt-level = 1

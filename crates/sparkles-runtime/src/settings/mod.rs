@@ -18,22 +18,14 @@
 
 pub mod connections;
 pub mod evidence;
-#[cfg(test)]
-mod evidence_tests;
 pub mod forms;
 pub mod http;
 pub mod index;
 pub mod merge;
 pub mod paths;
-#[cfg(test)]
-mod prefix_tests;
 pub mod prefixes;
 pub mod secrets;
 pub mod server;
-#[cfg(test)]
-mod server_tests;
-#[cfg(test)]
-mod tests;
 
 pub use evidence::EVIDENCE;
 pub use prefixes::PREFIXES;
@@ -93,7 +85,8 @@ pub struct Kind {
     shared: bool,
     defaults: fn() -> Value,
     /// the object read as the kind's type and written back, when it reads
-    normalize: fn(&Value) -> Result<Value, String>,
+    #[doc(hidden)]
+    pub normalize: fn(&Value) -> Result<Value, String>,
     check: fn(&Value, Providers) -> Result<(), String>,
 }
 
@@ -339,7 +332,8 @@ pub struct Declared {
     datasets: BTreeMap<String, Entry>,
     /// `server.locked`: the locked fields of server-wide kinds, such as
     /// `models.providers.claude.endpoint` or `secrets.anthropic`, as (root, field)
-    server_locked: Vec<(String, Vec<String>)>,
+    #[doc(hidden)]
+    pub server_locked: Vec<(String, Vec<String>)>,
     /// the declared layers of the server-wide kinds that the settings file holds
     /// (`server.notifications`), by kind
     server_values: BTreeMap<&'static str, Value>,
@@ -809,7 +803,8 @@ pub struct Override {
 /// leaf itself, or at a field above it that they set to something other than an object,
 /// which the runtime object replaces. A locked field is left out, since its runtime
 /// value is ignored (`overridden`).
-fn overrides_of(decl: &Value, runtime: &Value, locked: &[Vec<String>]) -> Vec<Override> {
+#[doc(hidden)]
+pub fn overrides_of(decl: &Value, runtime: &Value, locked: &[Vec<String>]) -> Vec<Override> {
     let mut out: Vec<Override> = Vec::new();
     for p in leaves(runtime) {
         if locked.iter().any(|l| starts_with(&p, l)) {
@@ -1049,7 +1044,7 @@ impl Settings {
     /// Read the settings file again. A file that does not read or check is logged and
     /// the previous one kept.
     /// (SIGHUP reads it with [`server::reload`], which also reads the models.)
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn reload(&self, models: Option<&Models>) -> Result<(), String> {
         let Some(path) = &self.file else {
             return Ok(());

@@ -49,7 +49,7 @@ add_unique() {
 # when the set includes `mcp` or a feature that implies `mcp`.
 build_selection() {
   local set_spec=$1
-  selected_pkgs=(-p sparkles-openapi -p sparkles-lsp -p sparkles-runtime -p sparkles-server)
+  selected_pkgs=(-p sparkles-openapi -p sparkles-lsp -p sparkles-runtime -p sparkles-http -p sparkles-server)
   qualified_features=()
   local has_mcp=0
 
@@ -78,13 +78,17 @@ build_selection() {
     case "$f" in
       mapping-sqlite | mapping-parquet | reasoning | ontology | shacl | shex | text | text-cjk-dict | geo | geo-epsg | auth | tls | embed-local | backup | backup-encryption | fmt | graphql | mimalloc | otel | mcp)
         add_unique qualified_features "sparkles-runtime/$f"
+        add_unique qualified_features "sparkles-http/$f"
         ;;
       memory)
         add_unique qualified_features "sparkles-runtime/mcp"
         add_unique qualified_features "sparkles-runtime/auth"
+        add_unique qualified_features "sparkles-http/mcp"
+        add_unique qualified_features "sparkles-http/auth"
         ;;
       pdf | pdf-ocr | office)
         add_unique qualified_features "sparkles-runtime/mcp"
+        add_unique qualified_features "sparkles-http/mcp"
         ;;
     esac
     case "$f" in

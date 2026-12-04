@@ -104,7 +104,7 @@ impl GspDirectNaming {
     }
 
     /// No dataset serves direct naming.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub const OFF: GspDirectNaming = GspDirectNaming {
         all: None,
         datasets: BTreeMap::new(),
@@ -506,7 +506,7 @@ pub struct AppState {
     /// take a handle that would make the delete or rename fail.
     leaving: Mutex<LeavingNames>,
     leaving_changed: Condvar,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub lifecycle_hooks: tests::LifecycleHooks,
     /// Counts the starts and ends of deletions, renames and store swaps, so a reader of
     /// the catalog can tell that one came while it read.
@@ -556,7 +556,7 @@ pub struct AppState {
     pub limits: Limits,
     /// Optional test-only override for ontology pattern evaluation limits and response
     /// byte ceiling (`(Limits, max_response_bytes)`).
-    #[cfg(all(test, feature = "ontology"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "ontology"))]
     pub pattern_test_limits: Mutex<Option<(sparkles::owl::patterns::Limits, usize)>>,
     /// Emit one `sparkles::access` event per request.
     pub access_log: bool,
@@ -652,7 +652,7 @@ pub struct AppState {
     pub governance: crate::governance::Governance,
     /// active Ontology Workbench co-editing presence rooms and live SSE streams (spec U12, item 629)
     #[cfg(feature = "ontology")]
-    pub coedit: Arc<crate::http::ontology::coedit::CoeditHub>,
+    pub coedit: Arc<crate::http::coedit::CoeditHub>,
     /// private type-safe per-`TypeId` extension map (e.g. `sparkles_mcp::ingest::Runtime`)
     #[cfg(feature = "mcp")]
     extensions: parking_lot::RwLock<
@@ -1064,7 +1064,7 @@ impl AppState {
             routing: Mutex::new(BTreeMap::new()),
             leaving: Mutex::default(),
             leaving_changed: Condvar::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             lifecycle_hooks: Default::default(),
             lifecycle: AtomicU64::new(0),
             swapping: Default::default(),
@@ -1131,10 +1131,10 @@ impl AppState {
             git_sync: Default::default(),
             watches: Default::default(),
             #[cfg(feature = "ontology")]
-            coedit: Arc::new(crate::http::ontology::coedit::CoeditHub::default()),
+            coedit: Arc::new(crate::http::coedit::CoeditHub::default()),
             #[cfg(feature = "mcp")]
             extensions: parking_lot::RwLock::new(std::collections::HashMap::new()),
-            #[cfg(all(test, feature = "ontology"))]
+            #[cfg(all(any(test, feature = "failpoints"), feature = "ontology"))]
             pattern_test_limits: Mutex::new(None),
             restore_admission: Mutex::new(()),
         }
@@ -1158,7 +1158,7 @@ impl AppState {
             routing: Mutex::new(BTreeMap::new()),
             leaving: Mutex::default(),
             leaving_changed: Condvar::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             lifecycle_hooks: Default::default(),
             lifecycle: AtomicU64::new(0),
             swapping: Default::default(),
@@ -1216,7 +1216,7 @@ impl AppState {
             git_sync: Default::default(),
             watches: Default::default(),
             #[cfg(feature = "ontology")]
-            coedit: Arc::new(crate::http::ontology::coedit::CoeditHub::default()),
+            coedit: Arc::new(crate::http::coedit::CoeditHub::default()),
             #[cfg(feature = "mcp")]
             extensions: parking_lot::RwLock::new(std::collections::HashMap::new()),
             restore_admission: Mutex::new(()),
@@ -1229,7 +1229,7 @@ impl AppState {
             gsp_direct_naming: GspDirectNaming::default(),
             allow_unvalidated_writes: false,
             http_compression: Default::default(),
-            #[cfg(all(test, feature = "ontology"))]
+            #[cfg(all(any(test, feature = "failpoints"), feature = "ontology"))]
             pattern_test_limits: Mutex::new(None),
         }
     }
@@ -1426,7 +1426,7 @@ impl AppState {
         if let Some(ds) = self.get(name) {
             return Lookup::Open(ds);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         crate::startup::lookup_hook(name);
         if let Some(u) = self.unavailable(name) {
             return Lookup::Unavailable(u);
@@ -1541,7 +1541,10 @@ impl AppState {
         ds
     }
 
-    #[cfg(all(test, feature = "backup"))]
+    #[cfg(all(
+        any(test, feature = "failpoints"),
+        any(feature = "backup", feature = "otel")
+    ))]
     pub fn forget_routing(&self, name: &str) {
         self.routing.lock().remove(name);
     }
@@ -1702,14 +1705,14 @@ impl AppState {
     }
 
     /// Hold `name` as leaving, as a deletion that is draining does (tests).
-    #[cfg(all(test, feature = "auth"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "auth"))]
     pub fn leave_for_tests(&self, name: &str) -> impl Drop + '_ {
         self.leave(name).unwrap()
     }
 
     /// Mark `name` as leaving until the guard drops. A second delete or rename of the
     /// same dataset is refused meanwhile.
-    #[cfg(all(test, feature = "auth"))]
+    #[cfg(all(any(test, feature = "failpoints"), feature = "auth"))]
     fn leave(&self, name: &str) -> Result<Leaving<'_>> {
         let mut l = self.leaving.lock();
         if !l.sources.insert(name.to_string()) {
@@ -1796,7 +1799,7 @@ impl AppState {
             // A rename can already expose its destination while server state is still
             // being moved. Wait before sampling or mutating that alias.
             drop(routing);
-            #[cfg(all(test, feature = "otel"))]
+            #[cfg(all(any(test, feature = "failpoints"), feature = "otel"))]
             self.lifecycle_hooks
                 .run(tests::HookPoint::WaitingForRename, name);
             self.leaving_changed.wait(&mut leaving);
@@ -1889,7 +1892,7 @@ impl AppState {
                 );
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         self.lifecycle_hooks
             .run(tests::HookPoint::BeforeMutation, name);
         let deleted = self.catalog.delete_observed(name, |id, store| {
@@ -2013,7 +2016,7 @@ impl AppState {
                 );
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         self.lifecycle_hooks
             .run(tests::HookPoint::BeforeMutation, from);
         use sparkles::catalog::RenameEvent;
@@ -2046,12 +2049,12 @@ impl AppState {
             return result.map(drop).map_err(Into::into);
         };
         drop(role_guards);
-        #[cfg(all(test, feature = "otel"))]
+        #[cfg(all(any(test, feature = "failpoints"), feature = "otel"))]
         self.lifecycle_hooks
             .run(tests::HookPoint::RenamePublished, from);
         self.metrics.finish_rename(leaving.open_id, open_id);
         leaving.disarm_metrics();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "failpoints"))]
         self.lifecycle_hooks
             .run(tests::HookPoint::RenameCleanup, from);
         #[cfg(feature = "mcp")]
@@ -2226,7 +2229,7 @@ impl AppState {
             let kind = kind.to_string();
             move |waited: bool| {
                 std::thread::spawn(move || {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "failpoints"))]
                     tests::task_start_hook(&kind);
                     let handle = TaskHandle {
                         state: state.clone(),
@@ -2264,7 +2267,7 @@ impl AppState {
                     }
                     drop(state);
                     finish(&tasks, &id, r);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "failpoints"))]
                     tests::task_retirement_hook(&kind);
                 });
             }
@@ -2709,9 +2712,9 @@ pub mod test_hooks {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 #[path = "state_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;
 
 /// `--schema-statistics-above`: a number of quads, or `off`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

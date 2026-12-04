@@ -335,7 +335,8 @@ pub fn check_submission(
 /// Whether a claim of the built-in worker could take a run of `ds` at `now_ms`: a run is
 /// queued, a retry is due or past its horizon, or a lease that this process granted
 /// expired, for an enabled built-in definition of the run's revision.
-fn waiting(ds: &Dataset, now_ms: i64) -> bool {
+#[doc(hidden)]
+pub fn waiting(ds: &Dataset, now_ms: i64) -> bool {
     ds.dataset.jobs().builtin_waiting(now_ms).unwrap_or(false)
 }
 
@@ -427,7 +428,8 @@ pub struct Pending {
     /// when the current stale period, or the last automatic run, started
     since: Instant,
     /// the run the worker submitted, and the head it was submitted at
-    run: Option<(uuid::Uuid, u64)>,
+    #[doc(hidden)]
+    pub run: Option<(uuid::Uuid, u64)>,
     /// a head that a run classified, or at which a run failed
     done: Option<u64>,
     /// the digest of the setting's definition and payload that `done` and `run` follow
@@ -778,7 +780,3 @@ pub fn spawn(st: &Arc<AppState>) {
         }
     });
 }
-
-#[cfg(test)]
-#[path = "classify_tests.rs"]
-mod tests;

@@ -18,33 +18,10 @@ use tower::ServiceExt;
 
 #[cfg(feature = "auth")]
 mod auth;
-#[cfg(feature = "backup")]
-mod backup;
-mod clone;
-mod cost;
-mod embeddings;
-#[cfg(feature = "fmt")]
-mod format;
-mod fuseki;
-#[cfg(feature = "geo")]
-mod geo;
-#[cfg(feature = "geo")]
-mod geo_convert;
-mod group_commit;
 mod helpers;
-mod loads;
 use helpers::*;
-mod mappings;
 mod nesting_tests;
 mod open;
-mod query_defaults;
-#[cfg(feature = "reasoning")]
-mod reasoning;
-mod rename;
-mod sd;
-mod tabular;
-mod tasks;
-mod views;
 
 const DATA: &str = r#"
 @prefix ex: <http://example.org/> .

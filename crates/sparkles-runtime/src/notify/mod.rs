@@ -18,9 +18,8 @@ pub mod config;
 pub mod events;
 pub mod http;
 pub mod sign;
-mod smtp;
-#[cfg(test)]
-pub(crate) mod tests;
+#[doc(hidden)]
+pub mod smtp;
 
 use crate::state::AppState;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -50,7 +49,8 @@ const IDLE: Duration = Duration::from_millis(500);
 const LINGER: Duration = Duration::from_secs(30);
 /// The most channel queues, and so delivery threads, at once: the channels of the
 /// settings and those that were removed or renamed while their deliveries wait.
-const MAX_LANES: usize = 2 * config::MAX_CHANNELS;
+#[doc(hidden)]
+pub const MAX_LANES: usize = 2 * config::MAX_CHANNELS;
 
 /// How serious an event is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,16 +117,20 @@ pub enum Raised {
 /// The notifier's state (`AppState::notifier`).
 #[derive(Default)]
 pub struct Notifier {
-    shared: Arc<Shared>,
+    #[doc(hidden)]
+    pub shared: Arc<Shared>,
 }
 
 #[derive(Default)]
-struct Shared {
-    inner: Mutex<Inner>,
+#[doc(hidden)]
+pub struct Shared {
+    #[doc(hidden)]
+    pub inner: Mutex<Inner>,
 }
 
 /// The queue of one channel and the state of its worker thread.
-struct Lane {
+#[doc(hidden)]
+pub struct Lane {
     queue: Vec<Job>,
     /// the deliveries the queue holds, the one in flight included
     capacity: usize,
@@ -173,7 +177,8 @@ struct Job {
 /// A lasting condition that was notified (§6.3).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Active {
+#[doc(hidden)]
+pub struct Active {
     event: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dataset: Option<String>,
@@ -192,7 +197,8 @@ impl Active {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct StateFile {
+#[doc(hidden)]
+pub struct StateFile {
     #[serde(default)]
     active: BTreeMap<String, Active>,
 }
@@ -206,9 +212,11 @@ struct ChannelStatus {
 }
 
 #[derive(Default)]
-struct Inner {
+#[doc(hidden)]
+pub struct Inner {
     /// the channels' queues, by channel name
-    lanes: BTreeMap<String, Lane>,
+    #[doc(hidden)]
+    pub lanes: BTreeMap<String, Lane>,
     /// the keys of lasting conditions, read from the state file at the first use
     active: Option<BTreeMap<String, Active>>,
     channels: BTreeMap<String, ChannelStatus>,
@@ -229,7 +237,8 @@ fn state_path(st: &AppState) -> Option<PathBuf> {
 
 /// The conditions of the state file's bytes. A file that a newer release wrote is
 /// refused, like one that does not parse.
-fn parse_state(bytes: &[u8]) -> sparkles::error::Result<BTreeMap<String, Active>> {
+#[doc(hidden)]
+pub fn parse_state(bytes: &[u8]) -> sparkles::error::Result<BTreeMap<String, Active>> {
     sparkles::formats::settings_from_slice::<StateFile>(STATE_FILE, bytes).map(|s| s.active)
 }
 
@@ -610,13 +619,13 @@ pub fn clear_where(st: &AppState, cleared: impl Fn(&str) -> bool) {
 }
 
 /// Whether the condition `key` is active.
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub fn is_active(st: &AppState, key: &str) -> bool {
     st.notifier.shared.inner.lock().active(st).contains_key(key)
 }
 
 /// The keys of the active conditions.
-#[cfg(test)]
+#[cfg(any(test, feature = "failpoints"))]
 pub fn active_keys(st: &AppState) -> Vec<String> {
     st.notifier
         .shared
@@ -631,7 +640,7 @@ pub fn active_keys(st: &AppState) -> Vec<String> {
 /// Turn notifications on for the tests of other modules: a settings file in `dir`
 /// routes every event to a webhook on loopback, which the outbound policy refuses, so
 /// an event is raised and recorded without any network traffic.
-#[cfg(all(test, feature = "backup"))]
+#[cfg(all(any(test, feature = "failpoints"), feature = "backup"))]
 pub fn enable_for_tests(st: &mut AppState, dir: &std::path::Path) {
     st.outbound.allow_private = false;
     let f = dir.join("notify-settings.json");

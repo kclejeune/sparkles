@@ -259,7 +259,8 @@ pub fn classify(
 
 /// What a request of a route costs in requests of its class: one, or the number of times
 /// the route runs its query.
-fn weight(route: &str) -> u32 {
+#[doc(hidden)]
+pub fn weight(route: &str) -> u32 {
     match route {
         // `POST /{ds}/sparql/diff` reads two states and then one of them again
         "/{ds}/sparql/diff" => 2,
@@ -463,7 +464,8 @@ impl Config {
         Ok(c)
     }
 
-    fn validate(&self) -> anyhow::Result<()> {
+    #[doc(hidden)]
+    pub fn validate(&self) -> anyhow::Result<()> {
         let check = |m: &BTreeMap<String, Limit>, per_dataset: bool| -> anyhow::Result<()> {
             for (c, l) in m {
                 match Class::parse(c) {
@@ -789,7 +791,7 @@ pub fn peer_addr(req: &Request) -> Option<PeerAddr> {
 #[derive(Clone)]
 pub enum Clock {
     System(Instant),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     Manual(Arc<AtomicU64>),
 }
 
@@ -803,7 +805,7 @@ impl Clock {
                 Clock::System(base) => {
                     u64::try_from(base.elapsed().as_nanos()).unwrap_or(u64::MAX >> 2)
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "failpoints"))]
                 Clock::Manual(t) => t.load(Ordering::Relaxed),
             }
     }
@@ -813,7 +815,8 @@ impl Clock {
 
 /// One policy: a class, optionally on one dataset, or a named limit.
 #[derive(Clone)]
-struct Policy {
+#[doc(hidden)]
+pub struct Policy {
     class: Class,
     /// `query`, `query@ds`, `preauth` or a named limit's name, for the headers; a reload
     /// keeps the state of a policy whose name stays
@@ -821,7 +824,8 @@ struct Policy {
     /// what a named limit counts, for its error message (`tokens minted`)
     what: Option<&'static str>,
     /// the key of its client state ([`Registry`])
-    id: u32,
+    #[doc(hidden)]
+    pub id: u32,
     /// nanoseconds between requests at the sustained rate, and the burst
     gcra: Option<(u64, u32)>,
     rate: Option<Rate>,
@@ -833,7 +837,13 @@ struct Policy {
 }
 
 impl Policy {
-    fn new(class: Class, name: String, (id, inflight): (u32, Arc<AtomicU32>), l: &Limit) -> Policy {
+    #[doc(hidden)]
+    pub fn new(
+        class: Class,
+        name: String,
+        (id, inflight): (u32, Arc<AtomicU32>),
+        l: &Limit,
+    ) -> Policy {
         let gcra = l.rate.map(|r| {
             let t = u64::try_from(r.period.as_nanos()).unwrap_or(u64::MAX) / u64::from(r.count);
             (t.max(1), l.burst.unwrap_or(r.count))
@@ -859,7 +869,8 @@ impl Policy {
 
 /// A client's state under one policy.
 #[derive(Default)]
-struct Slot {
+#[doc(hidden)]
+pub struct Slot {
     /// theoretical arrival time of the next request (GCRA), in clock nanoseconds
     tat: AtomicU64,
     inflight: AtomicU32,
@@ -906,7 +917,7 @@ impl Slot {
         }
     }
 
-    #[cfg(any(feature = "auth", test))]
+    #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
     /// Whether `cost` more requests would be admitted now; `Err(wait)` when not (nothing
     /// is charged either way).
     fn check(&self, now: u64, (t, burst): (u64, u32), cost: u32) -> Result<(), u64> {
@@ -957,9 +968,10 @@ impl Slot {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct SlotKey {
-    policy: u32,
-    client: ClientKey,
+#[doc(hidden)]
+pub struct SlotKey {
+    pub policy: u32,
+    pub client: ClientKey,
 }
 
 /// Debts of evicted clients: the TAT they left behind.
@@ -968,8 +980,10 @@ type Penalties = quick_cache::sync::Cache<SlotKey, u64>;
 /// Clients with requests in flight are never evicted; an evicted client that still owes
 /// time leaves its TAT in the penalty cache, where its next request finds it.
 #[derive(Clone)]
-struct Evict {
-    clock: Clock,
+#[doc(hidden)]
+pub struct Evict {
+    #[doc(hidden)]
+    pub clock: Clock,
     penalties: Arc<Penalties>,
     evictions: Arc<AtomicU64>,
 }
@@ -988,7 +1002,8 @@ impl quick_cache::Lifecycle<SlotKey, Arc<Slot>> for Evict {
     }
 }
 
-type Slots = quick_cache::sync::Cache<
+#[doc(hidden)]
+pub type Slots = quick_cache::sync::Cache<
     SlotKey,
     Arc<Slot>,
     quick_cache::UnitWeighter,
@@ -998,15 +1013,22 @@ type Slots = quick_cache::sync::Cache<
 
 /// The client state of a limiter's policies: slots in a bounded cache, and the debts of
 /// evicted clients in a cache an eighth of its size.
-struct Buckets {
-    slots: Slots,
+#[doc(hidden)]
+pub struct Buckets {
+    #[doc(hidden)]
+    pub slots: Slots,
     penalties: Arc<Penalties>,
     evictions: Arc<AtomicU64>,
     max_keys: usize,
 }
 
 impl Buckets {
-    fn new(max_keys: usize, clock: &Clock, evictions: Arc<AtomicU64>) -> Result<Buckets, String> {
+    #[doc(hidden)]
+    pub fn new(
+        max_keys: usize,
+        clock: &Clock,
+        evictions: Arc<AtomicU64>,
+    ) -> Result<Buckets, String> {
         let penalties = Arc::new(Penalties::new((max_keys / 8).max(16)));
         let slots = Slots::with_options(
             quick_cache::OptionsBuilder::new()
@@ -1030,7 +1052,7 @@ impl Buckets {
         })
     }
 
-    #[cfg(any(feature = "auth", test))]
+    #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
     /// A client's state when it has any (tracked, or a debt left at eviction); nothing is
     /// stored for a client that has none.
     fn get(&self, key: &SlotKey) -> Option<Arc<Slot>> {
@@ -1090,16 +1112,19 @@ impl Registry {
 /// One configuration's compiled policies (replaced on reload; the client state and the
 /// in-flight counters carry over).
 #[derive(Clone)]
-struct Inner {
-    policies: Vec<Policy>,
+#[doc(hidden)]
+pub struct Inner {
+    #[doc(hidden)]
+    pub policies: Vec<Policy>,
     by_class: [Option<u32>; Class::COUNT],
     by_dataset: BTreeMap<String, [Option<u32>; Class::COUNT]>,
-    #[cfg(any(feature = "auth", test))]
+    #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
     named: HashMap<&'static str, u32>,
     /// the `preauth` limit of an IPv6 /48 ([`AGGREGATE_FACTOR`])
     preauth_aggregate: Option<u32>,
     trusted: TrustedProxies,
-    buckets: Arc<Buckets>,
+    #[doc(hidden)]
+    pub buckets: Arc<Buckets>,
 }
 
 pub const DEFAULT_MAX_KEYS: usize = 100_000;
@@ -1141,7 +1166,7 @@ impl Inner {
             by_dataset.insert(ds.clone(), per);
         }
         // named limits are charged by the auth layer only
-        #[cfg(any(feature = "auth", test))]
+        #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
         let named = {
             let mut named = HashMap::new();
             for (name, (l, _)) in &cfg.named {
@@ -1166,7 +1191,7 @@ impl Inner {
             policies,
             by_class,
             by_dataset,
-            #[cfg(any(feature = "auth", test))]
+            #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
             named,
             preauth_aggregate,
             trusted: cfg.trusted()?,
@@ -1180,7 +1205,7 @@ impl Inner {
             .map_or(self.by_class[class.index()], |p| p[class.index()])
     }
 
-    #[cfg(any(feature = "auth", test))]
+    #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
     /// A named limit with a rate.
     fn named(&self, name: &str) -> Option<(&Policy, (u64, u32))> {
         let p = &self.policies[*self.named.get(name)? as usize];
@@ -1192,14 +1217,17 @@ impl Inner {
 
 /// Rate and concurrency limits of a server; shared by every request.
 pub struct RateLimiter {
-    inner: ArcSwap<Inner>,
+    #[doc(hidden)]
+    pub inner: ArcSwap<Inner>,
     registry: Registry,
     evictions: Arc<AtomicU64>,
-    clock: Clock,
+    #[doc(hidden)]
+    pub clock: Clock,
     keyer: Arc<dyn ClientKeyer>,
     /// requests with a forwarding header from a peer that is not a trusted proxy
     untrusted_forwarded: AtomicU64,
-    forwarded_warned: AtomicBool,
+    #[doc(hidden)]
+    pub forwarded_warned: AtomicBool,
 }
 
 /// The size of a limiter's client state (the `sparkles_rate_limit_*` metrics).
@@ -1233,7 +1261,7 @@ impl RateLimiter {
     }
 
     /// Replace the clock (tests); the client state starts afresh.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn with_clock(mut self, clock: Clock) -> RateLimiter {
         let mut inner = Inner::clone(&self.inner.load());
         if let Ok(b) = Buckets::new(inner.buckets.max_keys, &clock, self.evictions.clone()) {
@@ -1274,7 +1302,7 @@ impl RateLimiter {
     }
 
     /// Clients currently tracked (over all policies).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     pub fn tracked(&self) -> usize {
         self.inner.load().buckets.slots.len()
     }
@@ -1320,7 +1348,7 @@ impl RateLimiter {
         }
     }
 
-    #[cfg(any(feature = "auth", test))]
+    #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
     /// Charge `cost` to `client` under the named limit `name` (nothing to do when it is
     /// not configured); over the limit, nothing is charged and the `429` to answer is
     /// returned.
@@ -1351,7 +1379,7 @@ impl RateLimiter {
         }
     }
 
-    #[cfg(any(feature = "auth", test))]
+    #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
     /// Whether the named limit admits one more for `client`, without charging it.
     #[allow(clippy::result_large_err)]
     pub fn check(&self, name: &'static str, client: &ClientKey) -> Result<(), Response> {
@@ -1379,7 +1407,7 @@ impl RateLimiter {
         }
     }
 
-    #[cfg(any(feature = "auth", test))]
+    #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
     /// Charge `cost` to `client` under the named limit without a check (a failure found
     /// after the fact; [`RateLimiter::check`] refuses the next request).
     pub fn charge(&self, name: &'static str, client: ClientKey, cost: u32) {
@@ -1735,7 +1763,7 @@ fn aggregate_limit(l: &Limit) -> Limit {
 }
 
 impl ClientKey {
-    #[cfg(any(feature = "auth", test))]
+    #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
     /// The network a client belongs to: the /48 of an IPv6 address; an IPv4 address and
     /// any other key are their own.
     pub fn network(&self) -> ClientKey {
@@ -1766,12 +1794,14 @@ struct AdmissionState {
     inner: Arc<Inner>,
     /// the client's policy and key, then its /48's (IPv6 only)
     slots: Vec<(u32, ClientKey)>,
-    clock: Clock,
+    #[doc(hidden)]
+    pub clock: Clock,
     reserved: AtomicU32,
 }
 
 impl Admission {
-    fn new(inner: Arc<Inner>, client: ClientKey, clock: Clock) -> Option<Admission> {
+    #[doc(hidden)]
+    pub fn new(inner: Arc<Inner>, client: ClientKey, clock: Clock) -> Option<Admission> {
         let p = inner.by_class[Class::PreAuth.index()]?;
         let mut slots = vec![(p, client.clone())];
         if let (Some(a), Some(net)) = (inner.preauth_aggregate, client.ipv6_network()) {
@@ -1802,7 +1832,7 @@ impl Admission {
         self.0.inner.policies[self.0.slots[0].0 as usize].failure_cost
     }
 
-    #[cfg(any(feature = "auth", test))]
+    #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
     /// Charge a failure now, before an expensive credential check; it is given back when
     /// the request does not fail. `false`: the address (or its network) has no failures
     /// left (answer [`Admission::refusal`]).
@@ -1844,7 +1874,7 @@ impl Admission {
         })
     }
 
-    #[cfg(any(feature = "auth", test))]
+    #[cfg(any(feature = "auth", any(test, feature = "failpoints")))]
     /// The `429` of a request whose reservation failed, or of an exhausted address.
     pub fn refusal(&self) -> Response {
         let (now, cost) = (self.0.clock.now(), self.cost());
@@ -2054,6 +2084,3 @@ where
     }
     resp
 }
-
-#[cfg(test)]
-mod tests;

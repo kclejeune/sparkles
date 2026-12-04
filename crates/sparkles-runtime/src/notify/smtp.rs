@@ -336,7 +336,8 @@ fn connect(
 /// `s` with each of `secrets` replaced, whatever their length. The longest go first,
 /// so that a secret inside another, such as the password inside the AUTH token, does
 /// not break up the longer one and leave part of it readable.
-pub(super) fn scrub(mut s: String, secrets: &[&str]) -> String {
+#[doc(hidden)]
+pub fn scrub(mut s: String, secrets: &[&str]) -> String {
     let mut sorted: Vec<&str> = secrets.iter().copied().filter(|k| !k.is_empty()).collect();
     sorted.sort_by_key(|k| std::cmp::Reverse(k.len()));
     for k in sorted {
@@ -445,7 +446,8 @@ pub(super) fn send(
 
 /// The message of `env` (RFC 5322), dot-stuffed and ended for DATA: the title as the
 /// subject, and a plain-text body of the summary, the link and the data.
-pub(super) fn message(e: &Email, env: &Value) -> Vec<u8> {
+#[doc(hidden)]
+pub fn message(e: &Email, env: &Value) -> Vec<u8> {
     let s = |k: &str| env[k].as_str().unwrap_or("").to_string();
     let time = chrono::DateTime::parse_from_rfc3339(&s("time"))
         .map(|t| t.to_rfc2822())
@@ -511,7 +513,8 @@ pub(super) fn message(e: &Email, env: &Value) -> Vec<u8> {
 /// A `Subject` value that is printable ASCII as is, and otherwise encoded words of RFC
 /// 2047 in Base64, one per line, so that no line of the field, `Subject: ` included,
 /// passes 76 characters.
-pub(super) fn subject(t: &str) -> String {
+#[doc(hidden)]
+pub fn subject(t: &str) -> String {
     let t: String = t
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -546,7 +549,8 @@ pub(super) fn subject(t: &str) -> String {
 
 /// `text` in quoted-printable (RFC 2045 §6.7), with CRLF line ends and soft breaks
 /// before 76 characters.
-pub(super) fn quoted_printable(text: &str) -> String {
+#[doc(hidden)]
+pub fn quoted_printable(text: &str) -> String {
     let mut out = String::new();
     for line in text.split('\n') {
         let mut col = 0;

@@ -1,0 +1,203 @@
+//! In-process HTTP router tests exercising `sparkles-runtime` internal test hooks.
+
+use super::router;
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use serde_json::Value as J;
+#[cfg(feature = "shacl")]
+use serde_json::json;
+use sparkles::io::Source;
+use sparkles::store::StoreOptions;
+use sparkles_runtime::state::{AppState, DbType};
+use std::sync::Arc;
+use std::time::Duration;
+use tower::ServiceExt;
+
+mod algo;
+#[cfg(feature = "auth")]
+mod auth;
+#[cfg(feature = "backup")]
+mod backup;
+mod branch_ops;
+mod branches;
+mod clone;
+mod cost;
+mod embeddings;
+#[cfg(feature = "fmt")]
+mod format;
+mod fuseki;
+#[cfg(feature = "geo")]
+mod geo;
+#[cfg(feature = "geo")]
+mod geo_convert;
+mod group_commit;
+mod handoff;
+mod helpers;
+use helpers::*;
+mod inline;
+mod loads;
+mod mappings;
+mod query_defaults;
+#[cfg(feature = "reasoning")]
+mod reasoning;
+mod rename;
+mod sd;
+mod startup;
+mod tabular;
+mod tasks;
+mod views;
+
+const DATA: &str = r#"
+@prefix ex: <http://example.org/> .
+@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+ex:Student rdfs:subClassOf ex:Person .
+ex:worksFor rdfs:domain ex:Employee .
+ex:alice a ex:Student ; foaf:name "Alice" ; foaf:age 30 .
+ex:bob a ex:Person ; foaf:name "Bob" ; foaf:age 200 .
+ex:carol ex:worksFor ex:acme .
+
+GRAPH ex:g1 {
+  ex:dave a ex:Person ; foaf:age "unknown" .
+}
+"#;
+
+struct Server {
+    _dir: tempfile::TempDir,
+    #[allow(dead_code)]
+    state: Arc<AppState>,
+    app: Router,
+}
+
+fn server() -> Server {
+    server_with_type(DbType::Mem)
+}
+
+fn server_with_type(kind: DbType) -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = StoreOptions {
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap());
+    let ds = state.attach("ds", kind, None).unwrap();
+    ds.store
+        .load(&[Source::from_bytes(
+            DATA.as_bytes().to_vec(),
+            oxrdfio::RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+    let app = router(state.clone());
+    Server {
+        _dir: dir,
+        state,
+        app,
+    }
+}
+
+struct Resp {
+    status: StatusCode,
+    #[allow(dead_code)]
+    content_type: String,
+    body: Vec<u8>,
+}
+
+impl Resp {
+    fn json(&self) -> J {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&self.body)))
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+async fn send(app: &Router, req: Request<Body>) -> Resp {
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let content_type = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    Resp {
+        status,
+        content_type,
+        body,
+    }
+}
+
+async fn select_rows(app: &Router, query: &str) -> usize {
+    let r = send(
+        app,
+        Request::post("/ds/sparql")
+            .header(header::CONTENT_TYPE, "application/sparql-query")
+            .header(header::ACCEPT, "application/sparql-results+json")
+            .body(Body::from(query.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r.json()["results"]["bindings"].as_array().unwrap().len()
+}
+
+async fn send_h(app: &Router, req: Request<Body>) -> (Resp, axum::http::HeaderMap) {
+    let res = app.clone().oneshot(req).await.unwrap();
+    let headers = res.headers().clone();
+    let status = res.status();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    (
+        Resp {
+            status,
+            content_type,
+            body,
+        },
+        headers,
+    )
+}
+
+fn commit_header(h: &axum::http::HeaderMap) -> u64 {
+    h.get("sparkles-commit")
+        .expect("Sparkles-Commit header")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+async fn sparql_update(
+    app: &Router,
+    text: &str,
+    accept: Option<&str>,
+) -> (Resp, axum::http::HeaderMap) {
+    let mut req =
+        Request::post("/ds/update").header(header::CONTENT_TYPE, "application/sparql-update");
+    if let Some(a) = accept {
+        req = req.header(header::ACCEPT, a);
+    }
+    send_h(app, req.body(Body::from(text.to_string())).unwrap()).await
+}
+
+async fn get_uri(app: &Router, uri: &str) -> Resp {
+    send(app, empty_req("GET", uri)).await
+}
+
+async fn get_json(app: &Router, uri: &str) -> J {
+    let r = get_uri(app, uri).await;
+    assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
+    r.json()
+}
