@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(test)]
 use std::time::Duration;
 
 type Hook = Box<dyn FnOnce() + Send>;
