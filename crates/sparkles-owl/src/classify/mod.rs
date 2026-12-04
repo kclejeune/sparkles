@@ -114,6 +114,8 @@ mod numeric;
 /// The test allocator's thread-local measurement, shared with the Manchester parser tests.
 #[cfg(test)]
 pub(crate) use numeric::tests::measure as measure_allocations;
+#[cfg(test)]
+mod incremental_maint_tests;
 mod partial;
 mod polled;
 #[cfg(test)]
