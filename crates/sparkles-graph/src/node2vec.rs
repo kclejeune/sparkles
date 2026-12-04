@@ -1079,6 +1079,7 @@ fn step_fallback_small(
     let divisors = [bias.return_factor, 1.0, bias.in_out_factor];
     let mut bases = [0.0f64; BOUNDED_REJECTION_TRIALS];
     let mut divs = [1.0f64; BOUNDED_REJECTION_TRIALS];
+    let mut classes = [0u8; BOUNDED_REJECTION_TRIALS];
     let mut log_w = [f64::NEG_INFINITY; BOUNDED_REJECTION_TRIALS];
     let mut max_log = f64::NEG_INFINITY;
     let mut i_max = None::<usize>;
@@ -1100,6 +1101,7 @@ fn step_fallback_small(
         let lw = base.ln() - div.ln();
         bases[i] = base;
         divs[i] = div;
+        classes[i] = class as u8;
         log_w[i] = lw;
         if lw > max_log {
             max_log = lw;
@@ -1135,23 +1137,28 @@ fn step_fallback_small(
     const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
     let u = rng.next_u64() as u128;
     let mut acc_whole = 0u128;
-    let mut acc_rem = 0.0f64;
-    for i in 0..k {
-        if i == i_max || eff_w[i] <= 0.0 {
-            continue;
-        }
-        let scaled = (eff_w[i] / total) * TWO_POW_64;
-        let whole = scaled as u64 as u128;
-        let rem = scaled - (whole as f64);
-        acc_whole += whole;
-        acc_rem += rem;
-        if acc_rem >= 1.0 {
-            let carry = acc_rem as u64 as u128;
-            acc_whole += carry;
-            acc_rem -= carry as f64;
-        }
-        if u < acc_whole {
-            return Ok(Some(row[i]));
+    for class in 0u8..3 {
+        // Group accumulation by bias class and reset fractional carry at each class boundary
+        // so below-floor classes cannot absorb carry from an earlier class or steal slots
+        // from an above-floor class.
+        let mut acc_rem = 0.0f64;
+        for i in 0..k {
+            if i == i_max || eff_w[i] <= 0.0 || classes[i] != class {
+                continue;
+            }
+            let scaled = (eff_w[i] / total) * TWO_POW_64;
+            let whole = scaled as u64 as u128;
+            let rem = scaled - (whole as f64);
+            acc_whole += whole;
+            acc_rem += rem;
+            if acc_rem >= 1.0 {
+                let carry = acc_rem as u64 as u128;
+                acc_whole += carry;
+                acc_rem -= carry as f64;
+            }
+            if u < acc_whole {
+                return Ok(Some(row[i]));
+            }
         }
     }
     Ok(Some(row[i_max]))
@@ -3774,8 +3781,53 @@ mod tests {
             "round-7 degree-3 weighted fixture (rare edge last) failed to reach node 4"
         );
 
-        // 9. Large star hub (`k > 64`) with `p = 1, q = 3 * 2^-66` still stays on the O(1)
-        //    bounded rejection path (1 neighbor tick instead of scanning 10,000 leaves).
+        // 9. Exact round-8 reviewer fixture: unweighted interleaved bias classes
+        //    `2 -> {0, 1, 3}`, `0 -> {1, 2, 3, 4}`, stepping `prev = 2, cur = 0` with
+        //    `p = 1, q = 5 * 2^-67`. Sorted CSR row is `[1 (common), 2 (return), 3 (common),
+        //    4 (outward)]`. Return has `0.625` slots (`< 1`) while common has `1.25` slots
+        //    (`>= 1`). Class-grouped accumulation prevents fractional carry from letting
+        //    return steal common's slot: draw `0` selects `{1, 3}` and draw `1` selects `4`.
+        let g_r8 = digraph(5, &[(2, 0), (2, 1), (2, 3), (0, 1), (0, 2), (0, 3), (0, 4)]);
+        let bias_r8 = Bias::new(&Params {
+            return_factor: 1.0,
+            in_out_factor: 5.0 * 2.0f64.powi(-67),
+            ..Params::default()
+        });
+        assert!(bias_r8.has_zero_thresh);
+        let mut r8_rng0 = Rng::new(seed_for_first_u64(0));
+        let r8_pick0 = step(
+            g_r8.as_view(),
+            &bias_r8,
+            None,
+            Some(2),
+            0,
+            &mut r8_rng0,
+            &mut work,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            r8_pick0 == 1 || r8_pick0 == 3,
+            "round-8 interleaved fixture: expected common class {{1, 3}} on draw 0, got {r8_pick0}"
+        );
+        let mut r8_rng1 = Rng::new(seed_for_first_u64(1));
+        assert_eq!(
+            step(
+                g_r8.as_view(),
+                &bias_r8,
+                None,
+                Some(2),
+                0,
+                &mut r8_rng1,
+                &mut work
+            )
+            .unwrap(),
+            Some(4),
+            "round-8 interleaved fixture: expected outward node 4 on draw 1 (return must get 0 slots)"
+        );
+
+        // 10. Large star hub (`k > 64`) with `p = 1, q = 3 * 2^-66` still stays on the O(1)
+        //     bounded rejection path (1 neighbor tick instead of scanning 10,000 leaves).
         let star_leaves = 10_000usize;
         let star_q = Graph::build(
             super::super::RawEdges {
