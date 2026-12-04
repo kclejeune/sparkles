@@ -518,39 +518,28 @@ impl<T> std::ops::DerefMut for Buffer<'_, T> {
     }
 }
 
-/// Exact Bernoulli(`p`) coin flip over the full `f64` probability range `[0.0, 1.0]`.
+/// Bernoulli(`p`) coin flip using a single 64-bit SplitMix64 draw, quantized to the
+/// 64-bit uniform grid `floor(p * 2^64) / 2^64`.
 ///
-/// Uses a single 53-bit draw for ordinary probabilities and an exact dyadic refinement
-/// for very small positive probabilities (`p < 2^-40`) so rare positive edges (e.g.
-/// weight ratio `2^-35` or `2^-100`) are never rounded down to zero.
+/// Supported positive probability range is `[2^-64, 1.0]`: every `p >= 2^-64` maps to a
+/// non-zero `u64` threshold (`>= 1`) and is reachable under [`Rng`], while off-grid
+/// values round down to the nearest multiple of `2^-64` and positive probabilities below
+/// `2^-64` round to `0`.
 #[inline]
-fn flip_prob(rng: &mut Rng, mut p: f64) -> bool {
+fn flip_prob(rng: &mut Rng, p: f64) -> bool {
     if p >= 1.0 {
         return true;
     }
     if p <= 0.0 || p.is_nan() {
         return false;
     }
-    const DYADIC_CUTOFF: f64 = 1.0 / ((1u64 << 40) as f64);
-    if p >= DYADIC_CUTOFF {
-        return rng.next_f64() < p;
+    // `2^64` is exact in `f64`, so `p * 2^64` shifts only the exponent with no mantissa rounding.
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+    let scaled = p * TWO_POW_64;
+    if scaled >= TWO_POW_64 {
+        return true;
     }
-    const SCALE: f64 = (1u64 << 53) as f64;
-    loop {
-        let u = (rng.next_u64() >> 11) as f64;
-        let scaled = p * SCALE;
-        let hi = scaled.floor();
-        if u < hi {
-            return true;
-        }
-        if u > hi {
-            return false;
-        }
-        p = scaled - hi;
-        if p <= 0.0 || p.is_nan() {
-            return false;
-        }
-    }
+    rng.next_u64() < (scaled as u64)
 }
 
 /// Transform raw non-negative weights in `prob[..k]` (with sum `total > 0`) in place into
@@ -765,6 +754,8 @@ impl<'a> EdgeAlias<'a> {
 /// for arbitrarily small finite `return_factor` (`p`) or `in_out_factor` (`q`).
 #[derive(Clone, Copy)]
 struct Bias {
+    return_factor: f64,
+    in_out_factor: f64,
     /// `min(1, p, q) / p` in `[0.0, 1.0]`
     norm_return: f64,
     /// `min(1, p, q)` in `(0.0, 1.0]`
@@ -773,6 +764,9 @@ struct Bias {
     norm_out: f64,
     min_non_return: f64,
     max_non_return: f64,
+    /// True when any normalized factor falls into the subnormal/underflow regime where
+    /// global normalization against an absent class would distort active class ratios.
+    subnormal_risk: bool,
     unbiased: bool,
     q_is_one: bool,
 }
@@ -783,12 +777,18 @@ impl Bias {
         let norm_return = (m / p.return_factor).clamp(0.0, 1.0);
         let norm_common = m.clamp(0.0, 1.0);
         let norm_out = (m / p.in_out_factor).clamp(0.0, 1.0);
+        let min_safe = 1e-290;
+        let subnormal_risk =
+            norm_return < min_safe || norm_common < min_safe || norm_out < min_safe;
         Self {
+            return_factor: p.return_factor,
+            in_out_factor: p.in_out_factor,
             norm_return,
             norm_common,
             norm_out,
             min_non_return: norm_common.min(norm_out),
             max_non_return: norm_common.max(norm_out),
+            subnormal_risk,
             unbiased: p.return_factor == 1.0 && p.in_out_factor == 1.0,
             q_is_one: p.in_out_factor == 1.0,
         }
@@ -799,8 +799,9 @@ impl Bias {
 ///
 /// Uses O(1) acceptance-rejection sampling with normalized acceptance probabilities in
 /// `[0, 1]` and uniform proposals (unweighted) or Vose alias proposals (weighted),
-/// falling back after `deg(cur).min(64)` rejections to an exact single-pass weighted
-/// reservoir scan so extreme `p`/`q` cannot stall or overflow.
+/// falling back after `deg(cur).min(64)` rejections (or directly when subnormal scaling
+/// would distort absent/active bias classes) to a single-pass class-stratified reservoir
+/// scan normalized strictly over active classes with positive outgoing mass.
 fn step(
     g: super::graph::GraphView<'_>,
     bias: &Bias,
@@ -850,35 +851,40 @@ fn step(
         };
         return Ok(Some(row[j]));
     }
-    let max_trials = k.min(64);
-    for _ in 0..max_trials {
-        work.tick("neighbor")?;
-        let j = match edge_alias {
-            Some(ea) => ea.sample_nonempty(range.start, k, rng),
-            None => rng.below(k),
-        };
-        let x = row[j];
-        let r = rng.next_f64();
-        if x == t {
-            if r < bias.norm_return {
-                return Ok(Some(x));
-            }
-        } else if r < bias.min_non_return {
-            return Ok(Some(x));
-        } else if r < bias.max_non_return {
-            let alpha = if g.out.has(t, x) {
-                bias.norm_common
-            } else {
-                bias.norm_out
+    if !bias.subnormal_risk {
+        let max_trials = k.min(64);
+        for _ in 0..max_trials {
+            work.tick("neighbor")?;
+            let j = match edge_alias {
+                Some(ea) => ea.sample_nonempty(range.start, k, rng),
+                None => rng.below(k),
             };
-            if r < alpha {
+            let x = row[j];
+            let r = rng.next_f64();
+            if x == t {
+                if r < bias.norm_return {
+                    return Ok(Some(x));
+                }
+            } else if r < bias.min_non_return {
                 return Ok(Some(x));
+            } else if r < bias.max_non_return {
+                let alpha = if g.out.has(t, x) {
+                    bias.norm_common
+                } else {
+                    bias.norm_out
+                };
+                if r < alpha {
+                    return Ok(Some(x));
+                }
             }
         }
     }
-    // Exact single-pass weighted reservoir fallback when rejection rate is extreme.
-    // Normalize base weights by row max so `base_norm * alpha` is always in `[0.0, 1.0]`
-    // and never overflows `f64` even with `f32::MAX` weights.
+    // Single-pass class-stratified reservoir fallback when rejection rate is extreme or
+    // global normalization would lose precision to subnormals.
+    // Within each bias class `c in {0: return, 1: common, 2: outward}`, sample a candidate
+    // proportional to normalized base edge weights (`w / max_w`), then pick among active
+    // classes (`class_sum[c] > 0`) in log-space `ln(class_sum[c]) - ln(divisor[c])` so
+    // absent classes never distort the relative weights of present classes.
     let w = g.out.wrow(cur);
     let max_w = match w {
         Some(ws) => {
@@ -894,40 +900,55 @@ fn step(
         }
         None => 1.0,
     };
-    let mut total = 0.0f64;
-    let mut chosen = None;
+    let mut class_sum = [0.0f64; 3];
+    let mut class_chosen = [None::<u32>; 3];
     for (i, &x) in row.iter().enumerate() {
         work.tick("neighbor")?;
         let base = w.map_or(1.0, |ws| (ws[i] as f64) / max_w);
         if base <= 0.0 {
             continue;
         }
-        let alpha = if x == t {
-            bias.norm_return
+        let class = if x == t {
+            0
         } else if bias.q_is_one || g.out.has(t, x) {
-            bias.norm_common
+            1
         } else {
-            bias.norm_out
+            2
         };
-        let a = base * alpha;
-        if a > 0.0 {
-            total += a;
-            if chosen.is_none() || flip_prob(rng, a / total) {
-                chosen = Some(x);
+        class_sum[class] += base;
+        if class_chosen[class].is_none() || flip_prob(rng, base / class_sum[class]) {
+            class_chosen[class] = Some(x);
+        }
+    }
+    let divisors = [bias.return_factor, 1.0, bias.in_out_factor];
+    let mut log_w = [f64::NEG_INFINITY; 3];
+    let mut max_log = f64::NEG_INFINITY;
+    for c in 0..3 {
+        if class_sum[c] > 0.0 {
+            let lw = class_sum[c].ln() - divisors[c].ln();
+            log_w[c] = lw;
+            if lw > max_log {
+                max_log = lw;
             }
         }
     }
-    if chosen.is_some() {
-        return Ok(chosen);
+    if !max_log.is_finite() {
+        return Ok(None);
     }
-    // At most one bias class can underflow `m / factor` to 0.0; if `chosen` is still
-    // `None`, every positive-weight edge in this row belongs to that single class and
-    // shares the same bias factor, so sampling proportionally to base edge weight is exact.
-    let j = match edge_alias {
-        Some(ea) => ea.sample_nonempty(range.start, k, rng),
-        None => rng.below(k),
-    };
-    Ok(Some(row[j]))
+    let mut rel_total = 0.0f64;
+    let mut selected = None;
+    for c in 0..3 {
+        if class_sum[c] > 0.0 {
+            let rw = (log_w[c] - max_log).exp();
+            if rw > 0.0 {
+                rel_total += rw;
+                if selected.is_none() || flip_prob(rng, rw / rel_total) {
+                    selected = class_chosen[c];
+                }
+            }
+        }
+    }
+    Ok(selected)
 }
 
 /// Cache-line padded spinlock used for striped per-row mutual exclusion in parallel SGD.
@@ -957,12 +978,24 @@ impl PaddedLock {
     fn lock_contended(&self, work: &mut Work<'_>) -> Result<LockGuard<'_>> {
         let mut spins = 0u32;
         loop {
+            // Charge every failed acquisition attempt in the outer retry loop so repeated
+            // CAS losses across lock handoffs still poll cancellation, timeout, and stop.
+            work.tick("lock-wait")?;
+            if spins >= 64 {
+                work.check()?;
+            }
             if self
                 .0
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
                 return Ok(LockGuard(self));
+            }
+            if spins < 64 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
             }
             while self.0.load(Ordering::Relaxed) {
                 work.tick("lock-wait")?;
@@ -2635,20 +2668,54 @@ mod tests {
             ((m0 as f64 / 4_000.0) - 0.5).abs() < 0.04,
             "f32::MAX weights skewed: m0={m0} m2={m2}"
         );
-    }
 
-    #[test]
-    fn edge_alias_preserves_tiny_positive_edge_probabilities() {
-        let ctl = Control::unlimited();
-        let mut work = Work::new(&ctl).unwrap();
-        // Exact reviewer reproduction: 0 -> 1 (w = 1.0) and 0 -> 2 (w = 2^-35).
-        let tiny = 2.0f32.powi(-35);
-        let g = Graph::build(
+        // Exact round-2 reviewer reproduction: directed edges `0 -> 1, 0 -> 2, 1 -> 2, 1 -> 3`,
+        // step from prev=0, cur=1 with `p = f64::from_bits(1)` and `q = 0.75`. The return class
+        // is absent, so active classes are common (vertex 2, weight 1) and outward (vertex 3,
+        // weight 4/3), giving exact probability 3/7 for vertex 2.
+        let g_absent_ret = digraph(4, &[(0, 1), (0, 2), (1, 2), (1, 3)]);
+        let bias_sub = Bias::new(&Params {
+            return_factor: f64::from_bits(1),
+            in_out_factor: 0.75,
+            ..Params::default()
+        });
+        let mut rng_sub = Rng::new(42);
+        let mut v2 = 0usize;
+        let mut v3 = 0usize;
+        let trials = 20_000usize;
+        for _ in 0..trials {
+            match step(
+                g_absent_ret.as_view(),
+                &bias_sub,
+                None,
+                Some(0),
+                1,
+                &mut rng_sub,
+                &mut work,
+            )
+            .unwrap()
+            .unwrap()
+            {
+                2 => v2 += 1,
+                3 => v3 += 1,
+                other => panic!("unexpected target {other}"),
+            }
+        }
+        let emp2 = v2 as f64 / trials as f64;
+        let want2 = 3.0 / 7.0;
+        assert!(
+            (emp2 - want2).abs() < 0.02,
+            "absent return class skewed common/outward ratio: emp={emp2:.4} expected={want2:.4} (v2={v2} v3={v3})"
+        );
+
+        // Weighted variant with absent return class and `p = f64::from_bits(1), q = 0.5`:
+        // common weight 1.0 * 1 = 1.0, outward weight 2.0 * 2 = 4.0 -> expected 0.20 vs 0.80.
+        let g_absent_w = Graph::build(
             super::super::RawEdges {
-                nodes: vec![0, 1, 2],
-                src: vec![0, 0],
-                dst: vec![1, 2],
-                w: Some(vec![1.0f32, tiny]),
+                nodes: vec![0, 1, 2, 3],
+                src: vec![0, 0, 1, 1],
+                dst: vec![1, 2, 2, 3],
+                w: Some(vec![1.0, 1.0, 1.0, 2.0]),
                 symmetric: false,
             },
             super::super::Aggregate::None,
@@ -2656,29 +2723,132 @@ mod tests {
             &ctl,
         )
         .unwrap();
-        let ea = EdgeAlias::build(g.as_view(), 2, &ctl, &mut work).unwrap();
-        // Effective probability of edge 1 (vertex 2) in the Vose table:
-        // sum over columns j of (prob[j] if j==1) + ((1 - prob[j]) if alias[j]==1), divided by 2.
-        let mut p_edge1 = 0.0f64;
-        for j in 0..2 {
-            if j == 1 {
-                p_edge1 += ea.prob[j];
-            }
-            if ea.alias[j] == 1 {
-                p_edge1 += 1.0 - ea.prob[j];
+        let ea_w = EdgeAlias::build(g_absent_w.as_view(), 2, &ctl, &mut work).unwrap();
+        let bias_sub_w = Bias::new(&Params {
+            return_factor: f64::from_bits(1),
+            in_out_factor: 0.5,
+            ..Params::default()
+        });
+        let mut w2 = 0usize;
+        for _ in 0..trials {
+            if step(
+                g_absent_w.as_view(),
+                &bias_sub_w,
+                Some(&ea_w),
+                Some(0),
+                1,
+                &mut rng_sub,
+                &mut work,
+            )
+            .unwrap()
+            .unwrap()
+                == 2
+            {
+                w2 += 1;
             }
         }
-        p_edge1 /= 2.0;
-        let expected = (tiny as f64) / (1.0 + tiny as f64);
+        let emp_w2 = w2 as f64 / trials as f64;
         assert!(
-            p_edge1 > 0.0 && ((p_edge1 - expected).abs() / expected) < 1e-12,
-            "lost rare edge probability: got {p_edge1:e}, expected {expected:e}"
+            (emp_w2 - 0.2).abs() < 0.02,
+            "weighted absent return class skewed: emp={emp_w2:.4} expected=0.2000"
         );
-        // Verify dyadic coin handles `p = 0.0`, `p = 1.0`, and `p < 2^-40` without panic.
-        let mut rng = Rng::new(7);
-        assert!(!flip_prob(&mut rng, 0.0));
-        assert!(flip_prob(&mut rng, 1.0));
-        let _ = flip_prob(&mut rng, 2.0f64.powi(-100));
+    }
+
+    /// Invert the SplitMix64 output mixer so tests can construct exact states for rare
+    /// coin thresholds at the supported lower bound `2^-64`.
+    fn invert_splitmix_mixer(mut x: u64) -> u64 {
+        // Inverse of `x ^= x >> 31`
+        x ^= x >> 31;
+        x ^= x >> 62;
+        // Inverse of `wrapping_mul(0x94D0_49BB_1331_11EB)` mod 2^64
+        x = x.wrapping_mul(0x3196_42B2_D24D_8EC3);
+        // Inverse of `x ^= x >> 27`
+        x ^= x >> 27;
+        x ^= x >> 54;
+        // Inverse of `wrapping_mul(0xBF58_476D_1CE4_E5B9)` mod 2^64
+        x = x.wrapping_mul(0x96DE_1B17_3F11_9089);
+        // Inverse of `x ^= x >> 30`
+        x ^= x >> 30;
+        x ^= x >> 60;
+        x
+    }
+
+    #[test]
+    fn edge_alias_preserves_tiny_positive_edge_probabilities() {
+        const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+        let ctl = Control::unlimited();
+        let mut work = Work::new(&ctl).unwrap();
+        // Exact reviewer reproduction: 0 -> 1 (w = 1.0) and 0 -> 2 (w = 2^-35), plus `2^-63`
+        // at the supported 64-bit lower end (`prob[1] = 2^-62`, threshold = 4).
+        for exp in [-35i32, -63i32] {
+            let tiny = 2.0f32.powi(exp);
+            let g = Graph::build(
+                super::super::RawEdges {
+                    nodes: vec![0, 1, 2],
+                    src: vec![0, 0],
+                    dst: vec![1, 2],
+                    w: Some(vec![1.0f32, tiny]),
+                    symmetric: false,
+                },
+                super::super::Aggregate::None,
+                &Par::single(),
+                &ctl,
+            )
+            .unwrap();
+            let ea = EdgeAlias::build(g.as_view(), 2, &ctl, &mut work).unwrap();
+            let mut p_edge1 = 0.0f64;
+            for j in 0..2 {
+                if j == 1 {
+                    p_edge1 += ea.prob[j];
+                }
+                if ea.alias[j] == 1 {
+                    p_edge1 += 1.0 - ea.prob[j];
+                }
+            }
+            p_edge1 /= 2.0;
+            let expected = (tiny as f64) / (1.0 + tiny as f64);
+            assert!(
+                p_edge1 > 0.0 && ((p_edge1 - expected).abs() / expected) < 1e-12,
+                "exp={exp}: lost rare edge probability: got {p_edge1:e}, expected {expected:e}"
+            );
+
+            // Prove actual reachability of vertex 2 on the first hop through `step()` under
+            // the real SplitMix64 `Rng`: find a concrete pre-state whose first draw picks
+            // column 1 (`below(2) == 1`) and whose second draw falls below `ea.prob[1] * 2^64`.
+            let thresh = (ea.prob[1] * 18_446_744_073_709_551_616.0) as u64;
+            assert!(thresh >= 1, "exp={exp}: threshold vanished");
+            let mut witness_seed = None;
+            for target_out in 0..thresh.min(64) {
+                let s2 = invert_splitmix_mixer(target_out);
+                let s0 = s2.wrapping_sub(GAMMA.wrapping_mul(2));
+                let seed = s0 ^ GAMMA;
+                let mut probe_rng = Rng::new(seed);
+                if probe_rng.below(2) == 1 {
+                    assert_eq!(probe_rng.next_u64(), target_out);
+                    witness_seed = Some(seed);
+                    break;
+                }
+            }
+            let seed = witness_seed.expect("expected reachable SplitMix64 state for rare column");
+            let mut rng = Rng::new(seed);
+            let bias = Bias::new(&Params::default());
+            assert_eq!(
+                step(g.as_view(), &bias, Some(&ea), None, 0, &mut rng, &mut work).unwrap(),
+                Some(2),
+                "exp={exp}: rare edge to vertex 2 was not reached"
+            );
+        }
+
+        // Verify `flip_prob` boundary behavior at `0.0`, `1.0`, and the supported lower bound
+        // `2^-64`: exact state producing `next_u64() == 0` flips true; non-zero flips false.
+        let zero_seed = 0u64.wrapping_sub(GAMMA) ^ GAMMA;
+        let mut rng_zero = Rng::new(zero_seed);
+        assert!(flip_prob(&mut rng_zero, 2.0f64.powi(-64)));
+        let mut rng_nonzero = Rng::new(7);
+        assert!(!flip_prob(&mut rng_nonzero, 2.0f64.powi(-64)));
+        assert!(!flip_prob(&mut rng_nonzero, 0.0));
+        assert!(flip_prob(&mut rng_nonzero, 1.0));
+        assert!(!flip_prob(&mut rng_nonzero, f64::NAN));
     }
 
     #[test]
@@ -2686,6 +2856,7 @@ mod tests {
         use std::sync::{Arc, mpsc};
         use std::time::{Duration, Instant};
 
+        // Part 1: continuously held stripe — bounded deadline prevents hanging if broken.
         for mode in ["cancel", "timeout", "peer-stop"] {
             let lock = Arc::new(PaddedLock::new());
             let holder_ctl = Control::unlimited();
@@ -2697,13 +2868,15 @@ mod tests {
             let deadline = (mode == "timeout").then(|| Instant::now() + Duration::from_millis(40));
             let waiter_ctl = Control::new(flag.clone(), deadline, u64::MAX);
             let (entered_tx, entered_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
             let lock_w = lock.clone();
             let stop_w = stop.clone();
 
             let waiter = std::thread::spawn(move || {
                 let mut wwork = Work::with_stop(&waiter_ctl, &stop_w).unwrap();
                 entered_tx.send(()).unwrap();
-                lock_w.lock(&mut wwork).map(drop)
+                let res = lock_w.lock(&mut wwork).map(drop);
+                let _ = done_tx.send(res);
             });
 
             entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -2714,9 +2887,14 @@ mod tests {
                 "timeout" => {}
                 _ => unreachable!(),
             }
-            // Waiter must exit promptly WHILE `held` is STILL held by this thread.
-            let res = waiter.join().unwrap();
+            // Bounded wait WHILE `held` is STILL held; drop `held` before asserting on timeout
+            // so a failure cannot deadlock the test harness.
+            let recv = done_rx.recv_timeout(Duration::from_secs(2));
             drop(held);
+            waiter.join().unwrap();
+            let res = recv.unwrap_or_else(|_| {
+                panic!("waiter did not observe {mode} within 2s while stripe remained held")
+            });
             match mode {
                 "timeout" => assert!(matches!(res, Err(crate::Error::Timeout)), "{mode}: {res:?}"),
                 _ => assert!(
@@ -2725,5 +2903,32 @@ mod tests {
                 ),
             }
         }
+
+        // Part 2: lock-handoff contention — even when `self.0.load` sees `false` at a handoff
+        // boundary (no continuous hold), the outer retry loop charges `work.tick("lock-wait")`
+        // and observes cancellation before retrying CAS.
+        let lock = PaddedLock::new();
+        let flag2 = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let ctl2 = Control::new(flag2.clone(), None, u64::MAX);
+        let mut wwork2 = Work::with_stop(&ctl2, &stop2).unwrap();
+        wwork2.left = 1;
+        flag2.store(true, Ordering::Relaxed);
+        let contended_res = lock.lock_contended(&mut wwork2).map(drop);
+        assert!(
+            matches!(contended_res, Err(crate::Error::Cancelled)),
+            "lock_contended missed cancellation on unheld handoff retry: {contended_res:?}"
+        );
+        // Also verify peer-stop on the outer retry loop at a handoff boundary.
+        let ctl3 = Control::unlimited();
+        let stop3 = Arc::new(AtomicBool::new(false));
+        let mut wwork3 = Work::with_stop(&ctl3, &stop3).unwrap();
+        wwork3.left = 1;
+        stop3.store(true, Ordering::Release);
+        let contended_stop = lock.lock_contended(&mut wwork3).map(drop);
+        assert!(
+            matches!(contended_stop, Err(crate::Error::Cancelled)),
+            "lock_contended missed peer-stop on handoff retry: {contended_stop:?}"
+        );
     }
 }

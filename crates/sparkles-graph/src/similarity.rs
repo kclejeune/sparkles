@@ -996,6 +996,149 @@ pub fn run_view(
     run_view_impl(g, p, par, ctl, false)
 }
 
+fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+    while parent[x as usize] != x {
+        let gp = parent[parent[x as usize] as usize];
+        parent[x as usize] = gp;
+        x = gp;
+    }
+    x
+}
+
+fn uf_union(parent: &mut [u32], comp_size: &mut [u32], a: u32, b: u32) {
+    let mut ra = uf_find(parent, a);
+    let mut rb = uf_find(parent, b);
+    if ra == rb {
+        return;
+    }
+    if comp_size[ra as usize] < comp_size[rb as usize] {
+        std::mem::swap(&mut ra, &mut rb);
+    }
+    parent[rb as usize] = ra;
+    comp_size[ra as usize] += comp_size[rb as usize];
+}
+
+/// Prove whether the documented raw ordered nonself candidate count `C_raw` is within
+/// `p.max_pairs` without expanding quadratic hubs, while returning `(within_upper, raw_paths)`.
+///
+/// Pass 1 caps each source's candidates by `nonempty_out - 1` (since vertices with out-degree 0
+/// never appear in any `inn.row(x)`). If `l_total <= max_pairs < u_total`, Pass 2 tightens each
+/// source's cap to its bipartite connected component's active-source count `comp_sources - 1`.
+fn check_raw_pair_bound(
+    out: &Csr,
+    inn: &Csr,
+    p: &Params,
+    ctl: &Control,
+    force_prefix: bool,
+) -> Result<(bool, u64)> {
+    let n = out.n();
+    let d_cut = p.degree_cutoff.max(1);
+    let min_work = (out.nnz() as u64).saturating_mul(4).max(256);
+    let mut plan_work = Work::new(ctl)?;
+    let mut nonempty_out = 0u64;
+    for u in 0..n as u32 {
+        plan_work.tick("similarity-plan")?;
+        if out.deg(u) > 0 {
+            nonempty_out += 1;
+        }
+    }
+    let max_partners = nonempty_out.saturating_sub(1);
+    let mut l_total = 0u64;
+    let mut u_total = 0u64;
+    let mut raw_paths = 0u64;
+    let mut within_upper = true;
+    let mut can_tighten = true;
+    for u in 0..n as u32 {
+        plan_work.tick("similarity-plan")?;
+        let du = out.deg(u);
+        if du < d_cut {
+            continue;
+        }
+        let mut max_deg_minus_one = 0u64;
+        let mut sum_deg_minus_one = 0u64;
+        for &x in out.row(u) {
+            plan_work.tick("similarity-plan")?;
+            let others = inn.deg(x).saturating_sub(1) as u64;
+            if others > max_deg_minus_one {
+                max_deg_minus_one = others;
+            }
+            sum_deg_minus_one = sum_deg_minus_one.saturating_add(others);
+        }
+        l_total = l_total.saturating_add(max_deg_minus_one);
+        if l_total > p.max_pairs {
+            within_upper = false;
+            can_tighten = false;
+            break;
+        }
+        raw_paths = raw_paths.saturating_add(sum_deg_minus_one);
+        if within_upper {
+            let node_upper = sum_deg_minus_one.min(max_partners);
+            match u_total.checked_add(node_upper) {
+                Some(next) if next <= p.max_pairs => u_total = next,
+                _ => within_upper = false,
+            }
+        }
+        if p.max_pairs == u64::MAX && (force_prefix || raw_paths >= min_work) {
+            break;
+        }
+    }
+    if within_upper || !can_tighten || (!force_prefix && raw_paths < min_work) {
+        return Ok((within_upper, raw_paths));
+    }
+    // Pass 2: tighten per-source cap to its bipartite connected component's active sources
+    // (`comp_size[root(u)] - 1`), skipping gracefully if the optional scratch does not fit.
+    let uf_bytes = memory::sum(&[memory::bytes::<u32>(n)?, memory::bytes::<u32>(n)?])?;
+    if ctl.require(uf_bytes).is_err() {
+        return Ok((false, raw_paths));
+    }
+    let mut parent = Buffer::new("similarity-plan-parent", n, ctl)?;
+    let mut comp_size = Buffer::new("similarity-plan-comp", n, ctl)?;
+    for u in 0..n as u32 {
+        plan_work.tick("similarity-plan")?;
+        parent.push(u)?;
+        comp_size.push(u32::from(out.deg(u) > 0))?;
+    }
+    for x in 0..n as u32 {
+        plan_work.tick("similarity-plan")?;
+        let row = inn.row(x);
+        if row.len() >= 2 {
+            let r0 = row[0];
+            for &v in &row[1..] {
+                plan_work.tick("similarity-plan")?;
+                uf_union(&mut parent, &mut comp_size, r0, v);
+            }
+        }
+    }
+    let mut tight_upper = 0u64;
+    let mut tight_ok = true;
+    for u in 0..n as u32 {
+        plan_work.tick("similarity-plan")?;
+        let du = out.deg(u);
+        if du < d_cut {
+            continue;
+        }
+        let mut sum_deg_minus_one = 0u64;
+        for &x in out.row(u) {
+            plan_work.tick("similarity-plan")?;
+            sum_deg_minus_one =
+                sum_deg_minus_one.saturating_add(inn.deg(x).saturating_sub(1) as u64);
+        }
+        let root = uf_find(&mut parent, u) as usize;
+        let comp_cap = (comp_size[root] as u64).saturating_sub(1);
+        let node_upper = sum_deg_minus_one.min(comp_cap);
+        match tight_upper.checked_add(node_upper) {
+            Some(next) if next <= p.max_pairs => tight_upper = next,
+            _ => {
+                tight_ok = false;
+                break;
+            }
+        }
+    }
+    drop(comp_size);
+    drop(parent);
+    Ok((tight_ok, raw_paths))
+}
+
 fn run_view_impl(
     g: super::graph::GraphView<'_>,
     p: &Params,
@@ -1027,43 +1170,8 @@ fn run_view_impl(
         &shared
     };
     let prefix_index = if p.similarity_cutoff > 0.0 && n > 1 {
-        let mut plan_work = Work::new(ctl)?;
-        let d_cut = p.degree_cutoff.max(1);
-        let max_partners = (n - 1) as u64;
         let min_work = (out.nnz() as u64).saturating_mul(4).max(256);
-        // Compute an exact union upper bound `u_total >= C_raw` on the documented raw
-        // ordered nonself candidate count while polling `Work` on every node and edge.
-        // Only engage the prefix-filtered path (or `cutoff > 1.0` empty fast return)
-        // when `u_total <= p.max_pairs`, guaranteeing identical `maxPairs` enforcement
-        // on every input; otherwise fall back to the direct path which counts exact `C_raw`.
-        let mut u_total = 0u64;
-        let mut raw_paths = 0u64;
-        let mut within_upper = true;
-        for u in 0..n as u32 {
-            plan_work.tick("similarity-plan")?;
-            let du = out.deg(u);
-            if du < d_cut {
-                continue;
-            }
-            let mut sum_deg_minus_one = 0u64;
-            for &x in out.row(u) {
-                plan_work.tick("similarity-plan")?;
-                let others = inn.deg(x).saturating_sub(1) as u64;
-                sum_deg_minus_one = sum_deg_minus_one.saturating_add(others);
-            }
-            raw_paths = raw_paths.saturating_add(sum_deg_minus_one);
-            let node_upper = sum_deg_minus_one.min(max_partners);
-            match u_total.checked_add(node_upper) {
-                Some(next) if next <= p.max_pairs => u_total = next,
-                _ => {
-                    within_upper = false;
-                    break;
-                }
-            }
-            if p.max_pairs == u64::MAX && (force_prefix || raw_paths >= min_work) {
-                break;
-            }
-        }
+        let (within_upper, raw_paths) = check_raw_pair_bound(out, inn, p, ctl, force_prefix)?;
         if within_upper && (force_prefix || raw_paths >= min_work) {
             if p.similarity_cutoff > 1.0 {
                 ctl.check()?;
@@ -1384,7 +1492,9 @@ mod probe {
                         | "similarity-distinct-adjacency"
                         | "similarity-prefix-edges"
                         | "similarity-prefix-row"
-                        | "similarity-inv-edges" => super::super::memory::bytes::<u32>(capacity),
+                        | "similarity-inv-edges"
+                        | "similarity-plan-parent"
+                        | "similarity-plan-comp" => super::super::memory::bytes::<u32>(capacity),
                         "similarity-heap" => super::super::memory::bytes::<Candidate>(capacity),
                         "similarity-worker-output"
                         | "similarity-empty-output"
@@ -2852,6 +2962,120 @@ mod prefix_tests {
             after.load(Ordering::Relaxed)
         );
         assert_eq!(ctl.remaining(), 1 << 24);
+    }
+
+    #[test]
+    fn shared_hubs_plus_private_sinks_stay_on_prefix_path_with_zero_hub_intersections() {
+        use std::sync::atomic::AtomicUsize;
+        // Scaled-down version of the exact round-2 reviewer workload:
+        // 300 sources each point to 128 shared sinks and 1 private sink (n = 728).
+        // Exact ordered nonself candidate pairs = 300 * 299 = 89,700.
+        // With `max_pairs = 100_000`, the naive `n - 1` cap (300 * 727 = 218,100) exceeded
+        // `max_pairs` and fell back to direct expansion (300 * 128 * 299 = 11.48M visits).
+        // With `nonempty_out - 1 = 299`, Pass 1 proves `U_total = 89,700 <= 100,000` and
+        // selects the 1-edge private-sink prefix with 0 intersection visits!
+        let num_sources = 300u32;
+        let num_shared = 128u32;
+        let shared_base = num_sources;
+        let private_base = shared_base + num_shared;
+        let mut edges = Vec::with_capacity(num_sources as usize * (num_shared as usize + 1));
+        for u in 0..num_sources {
+            for s in 0..num_shared {
+                edges.push((u, shared_base + s));
+            }
+            edges.push((u, private_base + u));
+        }
+        let g = digraph(private_base + num_sources, &edges);
+        let p = Params {
+            metric: Metric::Jaccard,
+            top_k: 1,
+            similarity_cutoff: 1.0,
+            degree_cutoff: 1,
+            max_pairs: 100_000,
+        };
+        let intersections = Arc::new(AtomicUsize::new(0));
+        let observed = intersections.clone();
+        let ctl = Control::unlimited();
+        let _hook = memory::probe::install(
+            move |point| {
+                if let memory::probe::Point::Work("similarity-intersections", units) = point {
+                    observed.fetch_add(units, Ordering::Relaxed);
+                }
+            },
+            None,
+        );
+        let got = run(&g, &p, &Par::single(), &ctl).unwrap();
+        assert!(got.is_empty());
+        // Each private sink's posting list has length 1 (`[u]` itself), so prefix path
+        // performs at most `num_sources` (300) ticks instead of ~11.48M direct hub visits.
+        assert_eq!(
+            intersections.load(Ordering::Relaxed),
+            num_sources as usize,
+            "fell back to quadratic hub expansion instead of 1-edge private-sink prefix"
+        );
+        // One below exact 89,700 must still enforce the documented raw `maxPairs` error.
+        assert!(
+            run(
+                &g,
+                &Params {
+                    max_pairs: 89_699,
+                    ..p
+                },
+                &Par::single(),
+                &Control::unlimited()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("candidate pairs")
+        );
+
+        // Two-component variant where Pass 1's `nonempty_out - 1` (299) exceeds `max_pairs`
+        // (200 * 299 = 59,800 > 50,000), so Pass 2's bipartite component cap tightens it to
+        // `200 * 199 + 100 * 99 = 49,700 <= 50,000` and keeps the prefix path active!
+        let a_sources = 200u32;
+        let b_sources = 100u32;
+        let a_shared = 64u32;
+        let a_shared_base = a_sources + b_sources;
+        let a_priv_base = a_shared_base + a_shared;
+        let b_sink = a_priv_base + a_sources;
+        let mut edges2 = Vec::new();
+        for u in 0..a_sources {
+            for s in 0..a_shared {
+                edges2.push((u, a_shared_base + s));
+            }
+            edges2.push((u, a_priv_base + u));
+        }
+        for u in a_sources..(a_sources + b_sources) {
+            edges2.push((u, b_sink));
+        }
+        let g2 = digraph(b_sink + 1, &edges2);
+        let p2 = Params {
+            metric: Metric::Jaccard,
+            top_k: 1,
+            similarity_cutoff: 1.0,
+            degree_cutoff: 1,
+            max_pairs: 50_000,
+        };
+        let inter2 = Arc::new(AtomicUsize::new(0));
+        let obs2 = inter2.clone();
+        let ctl2 = Control::unlimited();
+        let _hook2 = memory::probe::install(
+            move |point| {
+                if let memory::probe::Point::Work("similarity-intersections", units) = point {
+                    obs2.fetch_add(units, Ordering::Relaxed);
+                }
+            },
+            None,
+        );
+        let got2 = run(&g2, &p2, &Par::single(), &ctl2).unwrap();
+        assert_eq!(bits(&got2), bits(&oracle(&g2, &p2)));
+        // Direct expansion would do > 2.5M intersection ticks on Component A alone;
+        // prefix + O(k) degree-1 path does ~400 ticks total (1 per A-source + <=2 per B-source).
+        assert!(
+            inter2.load(Ordering::Relaxed) <= 450,
+            "Pass 2 component tightening missed prefix path: {} intersection ops",
+            inter2.load(Ordering::Relaxed)
+        );
     }
 
     #[test]
