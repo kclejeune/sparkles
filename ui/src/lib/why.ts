@@ -254,6 +254,61 @@ export function sameRead(a: ReadContext, b: ReadContext): boolean {
   return a.commit === b.commit && a.source === b.source && !!a.readAtHead === !!b.readAtHead;
 }
 
+/** Revision identity of a materialized frame whose rows are being explained. */
+export type MaterializationPin = {
+  /** Displayed branch commit of the pinned materialized frame. */
+  commit: number;
+  /** Commit at which the pinned materialization was produced. */
+  producerCommit: number;
+  /** Reasoning profile of the pinned materialization. */
+  profile: 'rdfs' | 'owl-rl';
+};
+
+/**
+ * Verify that an explanation returned by `POST /$/reason/{ds}/explain` came from the
+ * exact pinned materialization and that the branch head has not moved since `pin.commit`.
+ */
+export function matchesPinnedMaterialization(
+  explanation: Explanation,
+  pin: MaterializationPin,
+): { ok: true } | { ok: false; message: string } {
+  if (explanation.source !== 'materialized') {
+    return {
+      ok: false,
+      message:
+        'The server did not explain this triple from a materialized closure, so it cannot verify the pinned frame.',
+    };
+  }
+  if (explanation.readAtHead) {
+    return {
+      ok: false,
+      message:
+        'The pinned materialization commit is no longer in history, so this derivation cannot be verified against the displayed frame.',
+    };
+  }
+  if (explanation.commit !== pin.producerCommit) {
+    return {
+      ok: false,
+      message: `The active materialization moved to commit ${explanation.commit} (displayed frame uses commit ${pin.producerCommit}). Read the frame again to inspect current derivations.`,
+    };
+  }
+  if (explanation.stale) {
+    return {
+      ok: false,
+      message:
+        'The branch moved and invalidated the materialization since this frame was loaded. Read the frame again.',
+    };
+  }
+  const expectedSince = pin.commit - pin.producerCommit;
+  if (explanation.commitsSince == null || explanation.commitsSince !== expectedSince) {
+    return {
+      ok: false,
+      message: `The branch head moved beyond displayed commit ${pin.commit}, so this derivation cannot be verified against the pinned frame. Read the frame again.`,
+    };
+  }
+  return { ok: true };
+}
+
 /** The panel's footer: which derivation of how many, its depth and its commit. */
 export function footer(e: Explanation, index: number): string {
   const n = e.trees.length;

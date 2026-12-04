@@ -8,6 +8,8 @@ import {
   extractChangedEntities,
   filterDiffQuads,
   isMetaVocabularyIri,
+  isNamedGraphIri,
+  normalizeDiffGraph,
   parseNtIri,
   summarizeDiffGraphs,
 } from './change-requests-diff';
@@ -46,13 +48,27 @@ const quad = (
 ): DiffQuad => ({ op, subject, predicate, object, graph });
 
 describe('change-requests-diff helpers', () => {
-  it('parses N-Triples IRIs and skips blank nodes and literals', () => {
+  it('parses N-Triples IRIs and rejects blank nodes, literals and RDF 1.2 triple terms', () => {
     expect(parseNtIri('<http://example.org/A>')).toBe('http://example.org/A');
     expect(parseNtIri('  <urn:test>  ')).toBe('urn:test');
     expect(parseNtIri('_:b0')).toBeNull();
     expect(parseNtIri('<_:b0>')).toBeNull();
     expect(parseNtIri('"hello"@en')).toBeNull();
     expect(parseNtIri('<>')).toBeNull();
+    expect(parseNtIri('<<( <urn:a> <urn:p> <urn:b> )>>')).toBeNull();
+    expect(parseNtIri('<< <urn:a> <urn:p> <urn:b> >>')).toBeNull();
+    expect(parseNtIri('<urn:has space>')).toBeNull();
+  });
+
+  it('normalizes angle-bracketed named graphs while preserving default and blank-node graphs', () => {
+    expect(normalizeDiffGraph(null)).toBeNull();
+    expect(normalizeDiffGraph('<urn:vocabulary>')).toBe('urn:vocabulary');
+    expect(normalizeDiffGraph('urn:vocabulary')).toBe('urn:vocabulary');
+    expect(normalizeDiffGraph('_:g0')).toBe('_:g0');
+    expect(normalizeDiffGraph('<_:g0>')).toBe('_:g0');
+    expect(isNamedGraphIri('urn:vocabulary')).toBe(true);
+    expect(isNamedGraphIri(null)).toBe(false);
+    expect(isNamedGraphIri('_:g0')).toBe(false);
   });
 
   it('recognizes standard meta-vocabulary namespaces', () => {
@@ -61,7 +77,7 @@ describe('change-requests-diff helpers', () => {
     expect(isMetaVocabularyIri('http://example.org/uni#Researcher')).toBe(false);
   });
 
-  it('builds branch and merged-commit diff queries and rejects unreadable or gone branches', () => {
+  it('builds branch and merged-commit diff queries and never falls through for merged records without mergedCommit', () => {
     expect(diffQueryForRequest(baseReq())).toEqual({
       mode: 'branch',
       editorBranch: 'onto.alice.2026-12-04',
@@ -86,26 +102,36 @@ describe('change-requests-diff helpers', () => {
       quads: true,
       limit: CHANGE_REQUEST_DIFF_LIMIT,
     });
+    expect(
+      diffQueryForRequest(
+        baseReq({ status: 'merged', state: 'merged', sourceGone: false, mergedCommit: null }),
+      ),
+    ).toBeNull();
+    expect(
+      diffQueryForRequest(
+        baseReq({ status: 'merged', state: 'merged', sourceGone: false, mergedCommit: undefined }),
+      ),
+    ).toBeNull();
     expect(diffQueryForRequest(baseReq({ sourceGone: true }))).toBeNull();
     expect(diffQueryForRequest(baseReq({ unreadable: true }))).toBeNull();
     expect(diffQueryForRequest(baseReq({ target: null }))).toBeNull();
   });
 
-  it('extracts changed entities with counts, omits meta-types and sorts by activity then IRI', () => {
+  it('extracts changed entities from server <urn:...> graph rows and skips RDF 1.2 triple terms', () => {
     const quads = [
       quad(
         '+',
         '<http://ex.org/Researcher>',
         '<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>',
         '<http://www.w3.org/2002/07/owl#Class>',
-        'http://ex.org/g1',
+        '<http://ex.org/g1>',
       ),
       quad(
         '+',
         '<http://ex.org/Researcher>',
         '<http://www.w3.org/2000/01/rdf-schema#subClassOf>',
         '<http://ex.org/Person>',
-        'http://ex.org/g1',
+        '<http://ex.org/g1>',
       ),
       quad(
         '-',
@@ -119,7 +145,14 @@ describe('change-requests-diff helpers', () => {
         '<http://ex.org/Student>',
         '<http://www.w3.org/2000/01/rdf-schema#label>',
         '"Student"',
-        null,
+        '_:bgraph',
+      ),
+      quad(
+        '+',
+        '<http://ex.org/Annotation>',
+        '<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>',
+        '<<( <urn:a> <urn:p> <urn:b> )>>',
+        '<http://ex.org/g1>',
       ),
     ];
 
@@ -132,6 +165,12 @@ describe('change-requests-diff helpers', () => {
         graphs: [null, 'http://ex.org/g1'],
       },
       {
+        iri: 'http://ex.org/Annotation',
+        added: 1,
+        removed: 0,
+        graphs: ['http://ex.org/g1'],
+      },
+      {
         iri: 'http://ex.org/Person',
         added: 1,
         removed: 0,
@@ -141,24 +180,29 @@ describe('change-requests-diff helpers', () => {
         iri: 'http://ex.org/Student',
         added: 1,
         removed: 0,
-        graphs: [null],
+        graphs: ['_:bgraph'],
       },
     ]);
+    expect(entities.some((e) => e.iri.includes('urn:a') || e.iri.includes('('))).toBe(false);
   });
 
-  it('filters quads by graph, vocabulary graphs and search query, and summarizes graphs', () => {
+  it('filters <urn:...> diff rows against bare vocabulary graph IRIs and summarizes normalized graphs', () => {
     const quads = [
       quad('+', '<http://ex.org/A>', '<http://ex.org/p>', '"alpha"', null),
-      quad('-', '<http://ex.org/B>', '<http://ex.org/p>', '"beta"', 'http://ex.org/g1'),
-      quad('+', '<http://ex.org/C>', '<http://ex.org/p>', '"gamma"', 'http://ex.org/g2'),
+      quad('-', '<http://ex.org/B>', '<http://ex.org/p>', '"beta"', '<urn:vocabulary>'),
+      quad('+', '<http://ex.org/C>', '<http://ex.org/p>', '"gamma"', '<urn:other>'),
+      quad('+', '<http://ex.org/D>', '<http://ex.org/p>', '"delta"', '_:bgraph'),
     ];
     expect(summarizeDiffGraphs(quads)).toEqual([
       { graph: null, added: 1, removed: 0 },
-      { graph: 'http://ex.org/g1', added: 0, removed: 1 },
-      { graph: 'http://ex.org/g2', added: 1, removed: 0 },
+      { graph: '_:bgraph', added: 1, removed: 0 },
+      { graph: 'urn:other', added: 1, removed: 0 },
+      { graph: 'urn:vocabulary', added: 0, removed: 1 },
     ]);
-    expect(filterDiffQuads(quads, { graph: null })).toHaveLength(1);
-    expect(filterDiffQuads(quads, { graphs: ['http://ex.org/g1'] })).toHaveLength(1);
+    expect(filterDiffQuads(quads, { graph: null })).toEqual([quads[0]]);
+    expect(filterDiffQuads(quads, { graph: 'urn:vocabulary' })).toEqual([quads[1]]);
+    expect(filterDiffQuads(quads, { graphs: ['urn:vocabulary'] })).toEqual([quads[1]]);
+    expect(filterDiffQuads(quads, { graph: '_:bgraph' })).toEqual([quads[3]]);
     expect(filterDiffQuads(quads, { query: 'BETA' })).toEqual([quads[1]]);
   });
 });
@@ -175,14 +219,28 @@ describe('ChangeRequestDiff rendering', () => {
     expect(body).toContain('The source branch no longer exists, so its diff cannot be read.');
   });
 
-  it('links to the full branch diff for an open readable request', () => {
+  it('renders an explicit historical-unavailable notice for a merged request without mergedCommit', () => {
+    const body = render(ChangeRequestDiff, {
+      props: {
+        ds: 'uni',
+        request: baseReq({ status: 'merged', state: 'merged', mergedCommit: null }),
+      },
+    }).body;
+    expect(body).toContain(
+      'The merged commit was not recorded for this request, so its historical diff is unavailable.',
+    );
+    expect(body).not.toContain('Open merge preview');
+  });
+
+  it('links to the merge preview for an open readable request', () => {
     const body = render(ChangeRequestDiff, {
       props: {
         ds: 'uni',
         request: baseReq(),
       },
     }).body;
-    expect(body).toContain('Open full branch diff');
+    expect(body).toContain('Open merge preview');
+    expect(body).not.toContain('Open full branch diff');
     expect(body).toContain('source=onto.alice.2026-12-04');
     expect(body).toContain('target=main');
   });

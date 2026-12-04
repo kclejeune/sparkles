@@ -1562,9 +1562,9 @@
     },
     {
       id: 'ontology.inferred',
-      label: inferredOn ? 'Hide inferred hierarchy' : 'Show inferred hierarchy',
+      label: 'Toggle inferred hierarchy',
       icon: 'layers',
-      keywords: ['inferred', 'reasoner', 'classification', 'entailment'],
+      keywords: ['inferred', 'reasoner', 'classification', 'entailment', 'show', 'hide'],
       active: () => !!name && !!inferredKind,
       run: () => void nav({ inferred: inferredOn ? null : '1' }),
     },

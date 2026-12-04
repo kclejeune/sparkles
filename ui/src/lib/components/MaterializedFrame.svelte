@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { MaterializedFrame } from '$lib/materialized-frame.svelte';
   import { INFERRED_GRAPH, type InferredPins } from '$lib/inferred-read';
   import { iriForm } from '$lib/iri-form.svelte';
@@ -44,6 +44,7 @@
   let revision = $state(0);
   let hideAsserted = $state(false);
   let explaining = $state<{ key: string; ofn: string; triple: WhyTriple } | null>(null);
+  let explainTrigger: HTMLElement | null = null;
   $effect(() => {
     const view =
       commit == null
@@ -58,6 +59,7 @@
           };
     const capturedPins = pins;
     explaining = null;
+    explainTrigger = null;
     untrack(() => model.reset(view, capturedPins));
   });
   $effect(() => () => model.drop());
@@ -94,12 +96,23 @@
   const visibleListed = $derived(
     visibleClauses.reduce((n, c) => n + c.rows.length, 0) + visibleOther.length,
   );
-  function toggleExplain(rowKey: string, row: MaterializedRow) {
+  function closeExplain(restoreFocus = false) {
+    const trigger = explainTrigger;
+    explaining = null;
+    explainTrigger = null;
+    if (restoreFocus && trigger?.isConnected) {
+      void tick().then(() => {
+        if (trigger.isConnected) trigger.focus();
+      });
+    }
+  }
+  function toggleExplain(rowKey: string, row: MaterializedRow, trigger: HTMLElement | null = null) {
     if (!row.whyTriple) return;
     if (explaining?.key === rowKey) {
-      explaining = null;
+      closeExplain(true);
       return;
     }
+    explainTrigger = trigger;
     explaining = { key: rowKey, ofn: row.ofn, triple: row.whyTriple };
   }
 </script>
@@ -181,7 +194,7 @@
                   class="explain-btn"
                   aria-expanded={explaining?.key === rowKey}
                   aria-label="Explain derivation for {row.ofn}"
-                  onclick={() => toggleExplain(rowKey, row)}
+                  onclick={(e) => toggleExplain(rowKey, row, e.currentTarget)}
                   >{explaining?.key === rowKey ? 'Hide explanation' : 'Explain'}</button
                 >{/if}
             </li>
@@ -205,7 +218,7 @@
                   class="explain-btn"
                   aria-expanded={explaining?.key === rowKey}
                   aria-label="Explain derivation for {row.ofn}"
-                  onclick={() => toggleExplain(rowKey, row)}
+                  onclick={(e) => toggleExplain(rowKey, row, e.currentTarget)}
                   >{explaining?.key === rowKey ? 'Hide explanation' : 'Explain'}</button
                 >{/if}
             </li>
@@ -219,8 +232,13 @@
           ds={target}
           triple={explaining.triple}
           {prefixes}
+          pinnedMaterialization={{
+            commit: model.page.inferenceSource.commit,
+            producerCommit: model.page.inferenceSource.producerCommit,
+            profile: model.page.inferenceSource.profile,
+          }}
           {onopen}
-          onclose={() => (explaining = null)}
+          onclose={() => closeExplain(true)}
         />
       </div>
     {/if}

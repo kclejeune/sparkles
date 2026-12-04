@@ -11,6 +11,8 @@
     diffQueryForRequest,
     extractChangedEntities,
     filterDiffQuads,
+    isNamedGraphIri,
+    normalizeDiffGraph,
     summarizeDiffGraphs,
   } from '$lib/change-requests-diff';
   import { MAIN, ntShort } from '$lib/branches';
@@ -99,7 +101,13 @@
   const truncated = $derived(diff != null && totalChanges > allQuads.length);
 
   function entityGraph(graphs: (string | null)[]): string | null {
-    return graphs.find((g) => g != null) ?? null;
+    return graphs.find((g) => isNamedGraphIri(g)) ?? null;
+  }
+
+  function formatGraphLabel(graph: string | null): string {
+    const norm = normalizeDiffGraph(graph);
+    if (!norm) return 'default graph';
+    return isNamedGraphIri(norm) ? displayIri(norm, prefixes) : norm;
   }
 
   function branchParamForLink(branch: string | null): string | null {
@@ -122,7 +130,7 @@
           request.source,
         )}&target={encodeURIComponent(request.target)}"
       >
-        Open full branch diff
+        Open merge preview
       </a>
     {/if}
   </div>
@@ -131,6 +139,8 @@
     <p class="muted">
       {#if request.unreadable}
         The branch diff is unavailable because one of the branches cannot be read.
+      {:else if request.status === 'merged'}
+        The merged commit was not recorded for this request, so its historical diff is unavailable.
       {:else if request.sourceGone}
         The source branch no longer exists, so its diff cannot be read.
       {:else}
@@ -186,7 +196,7 @@
               <option value="all">All graphs ({graphSummaries.length})</option>
               {#each graphSummaries as g (g.graph ?? 'default')}
                 <option value={g.graph ?? 'default'}>
-                  {g.graph ? displayIri(g.graph, prefixes) : 'default graph'} (+{g.added} / −{g.removed})
+                  {formatGraphLabel(g.graph)} (+{g.added} / −{g.removed})
                 </option>
               {/each}
             </select>
@@ -252,7 +262,10 @@
                   {ntShort(q.object, prefixes)}
                 </code>
                 {#if q.graph}
-                  <span class="graph-tag" title={q.graph}>in {displayIri(q.graph, prefixes)}</span>
+                  {@const normGraph = normalizeDiffGraph(q.graph)}
+                  <span class="graph-tag" title={normGraph ?? q.graph}
+                    >in {formatGraphLabel(q.graph)}</span
+                  >
                 {/if}
               </li>
             {/each}

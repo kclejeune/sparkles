@@ -263,15 +263,17 @@
       {#if model.reply?.entity?.unsatisfiable}
         <div class="unsat-row">
           <p class="note error">This class is unsatisfiable.</p>
-          <button
-            type="button"
-            class="btn sm ghost"
-            aria-expanded={explainUnsat}
-            onclick={() => (explainUnsat = !explainUnsat)}
-            >{explainUnsat ? 'Hide justification' : 'Explain unsatisfiability'}</button
-          >
+          {#if result.justifications === 'available'}
+            <button
+              type="button"
+              class="btn sm ghost"
+              aria-expanded={explainUnsat}
+              onclick={() => (explainUnsat = !explainUnsat)}
+              >{explainUnsat ? 'Hide justification' : 'Explain unsatisfiability'}</button
+            >
+          {/if}
         </div>
-        {#if explainUnsat}
+        {#if explainUnsat && result.justifications === 'available'}
           <div
             class="unsat-justification"
             role="region"

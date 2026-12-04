@@ -2,7 +2,6 @@
   import {
     keptCapabilitiesOf,
     keptCoverageSummary,
-    keptSupportsKind,
     readKeptClassification,
     validateKeptSelection,
     type KeptClassification,
@@ -33,9 +32,6 @@
   let failed = $state(false);
 
   const caps = $derived(reply?.status === 'available' ? keptCapabilitiesOf(reply.result) : null);
-  const kindCovered = $derived(
-    reply?.status === 'available' && kind ? keptSupportsKind(reply.result, kind) : false,
-  );
   const scopeLabels = $derived.by(() => {
     if (!caps || (!caps.objectProperties && !caps.dataProperties && !caps.namedIndividuals))
       return [] as string[];
@@ -81,9 +77,11 @@
   <div class="kept-coverage">
     <p class="faint">
       {keptCoverageSummary(reply)}
-      {#if !kindCovered}
-        This view uses a matching fresh RDFS or OWL RL materialization when available.
+      {#if kind === 'NamedIndividual' && reply.status === 'available'}
+        Kept individual entailments require an assertion-inclusive classification slot, not this
+        terminology-only slot.
       {/if}
+      This view uses a matching fresh RDFS or OWL RL materialization when available.
     </p>
     {#if scopeLabels.length}
       <div class="coverage-badges" aria-label="Kept classification scopes">

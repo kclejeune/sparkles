@@ -517,9 +517,9 @@
     },
     {
       id: 'shapes.turtle',
-      label: textOpen ? 'Hide Turtle source' : 'View Turtle source',
+      label: 'Toggle Turtle source',
       icon: 'code',
-      keywords: ['turtle', 'ttl', 'source', 'shacl'],
+      keywords: ['turtle', 'ttl', 'source', 'shacl', 'show', 'hide', 'view'],
       active: () => !!source,
       run: () => {
         textOpen = !textOpen;

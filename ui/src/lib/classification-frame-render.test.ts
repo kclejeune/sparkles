@@ -326,7 +326,26 @@ describe('ClassificationFrame partial classification rendering', () => {
     expect(inconsistentBody).not.toContain('Consistency unknown');
   });
 
-  it('offers an unsatisfiability justification toggle and adapts justification availability text', () => {
+  it('hides unsatisfiability justification controls when justifications are unavailable', () => {
+    fixture.reply = availableReply(
+      {
+        tier: 'el',
+        partial: false,
+        complete: true,
+        consistency: 'consistent',
+        excludedCount: 0,
+        incompleteCount: 0,
+        unmappedCount: 0,
+      },
+      { iri: 'urn:OpenClass', present: true, unsatisfiable: true, incomplete: false },
+    );
+    const body = renderFrame();
+    expect(body).toContain('This class is unsatisfiable.');
+    expect(body).not.toContain('Explain unsatisfiability');
+    expect(body).toContain('Classification justifications are unavailable.');
+  });
+
+  it('offers an unsatisfiability justification toggle when justifications are available', () => {
     fixture.reply = {
       ...availableReply(
         {
