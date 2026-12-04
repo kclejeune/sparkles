@@ -249,14 +249,25 @@ impl ProjectionIndex {
     }
 
     fn insert(&mut self, row: &[Id], row_id: u32) {
+        let init_cap = vec_grown(0, 0, 2, std::mem::size_of::<u32>());
+        self.insert_with_init_cap(row, row_id, init_cap);
+    }
+
+    /// Restore `row` during rollback, promoting a downgraded `PostingList::One` with exact
+    /// capacity 2 (8 bytes) so rollback never exceeds the `>= 8` bytes freed by downgrading
+    /// a `PostingList::Many` (which may have held exact `cap == 2` from `Clone` or compaction).
+    fn insert_for_rollback(&mut self, row: &[Id], row_id: u32) {
+        self.insert_with_init_cap(row, row_id, 2);
+    }
+
+    fn insert_with_init_cap(&mut self, row: &[Id], row_id: u32, many_init_cap: usize) {
         debug_assert_eq!(self.positions.len(), row_id as usize);
         let (key, mask) = self.key_and_mask(row);
         let pos = if let Some(slot) = self.postings.get_mut(&key) {
             match slot {
                 PostingList::One(first) => {
                     let first = *first;
-                    let init_cap = vec_grown(0, 0, 2, std::mem::size_of::<u32>());
-                    let mut v = Vec::with_capacity(init_cap);
+                    let mut v = Vec::with_capacity(many_init_cap);
                     v.push(first);
                     v.push(row_id);
                     self.posting_cap_total += v.capacity();
@@ -1379,7 +1390,7 @@ impl ExistsOp {
                         proj.rebuild_in_place(&self.entries);
                         break;
                     }
-                    proj.insert(&self.entries[id].row, id as u32);
+                    proj.insert_for_rollback(&self.entries[id].row, id as u32);
                 }
             }
         }

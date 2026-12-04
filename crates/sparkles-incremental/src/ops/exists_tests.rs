@@ -2007,6 +2007,301 @@ fn exists_indexed_clone_preserves_tombstoned_phys_cap() {
     cloned.assert_invariants();
 }
 
+/// Regression test (Round 3 P1): cloning compacts a 2-row `PostingList::Many` to exact
+/// `cap == 2` (8 bytes) and a 3-row posting to `cap == 3` (12 bytes). Cancelling a
+/// delete-only pass mid-Phase-2a after downgrading those postings to `One` must restore
+/// them within their exact reserved footprint (no `debug_assert!` panic, no over-allocation).
+#[test]
+fn exists_indexed_rollback_restores_exact_cap2_posting_without_exceeding_budget() {
+    use crate::pass::BuildChecks;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let q = "SELECT ?p ?v WHERE { ?p :v ?v FILTER EXISTS { ?p :gate ?g FILTER(?g > ?v) } }";
+    let store = Store::in_memory(StoreOptions::default());
+    upd(
+        &store,
+        "INSERT DATA {
+            :p2 :v 1, 2 .
+            :p3 :v 1, 2, 3 .
+            :p2 :gate 10 .
+        }",
+    );
+    let mut c = build_circuit(&store, q);
+    let snap = store.snapshot();
+    let ex = find_exists_mut(&mut c.root).expect("ExistsOp");
+    let p_col = if c.vars[ex.inner.schema[0] as usize] == "p" {
+        0
+    } else {
+        1
+    };
+    let v_col = 1 - p_col;
+    let p2_id = snap
+        .lookup_term(&Term::NamedNode(
+            oxrdf::NamedNode::new("http://ex/p2").unwrap(),
+        ))
+        .unwrap();
+    let p3_id = snap
+        .lookup_term(&Term::NamedNode(
+            oxrdf::NamedNode::new("http://ex/p3").unwrap(),
+        ))
+        .unwrap();
+
+    // Add 1,300 extra single-row keys so a 1,200-delete delete-only pass crosses the
+    // 1,024-tick boundary mid-Phase-2a (physical deletion loop).
+    for i in 0..1300i64 {
+        let mut r = vec![Id::UNDEF; 2];
+        r[p_col] = Id::from_i64(50_000 + i).unwrap();
+        r[v_col] = Id::from_i64(i).unwrap();
+        ex.insert_row(r.into_boxed_slice(), 1, false);
+    }
+    ex.assert_invariants();
+
+    let p2_key = ex.projections[0]
+        .key_and_mask(&{
+            let mut r = [Id::UNDEF; 2];
+            r[p_col] = p2_id;
+            r
+        })
+        .0;
+    let p3_key = ex.projections[0]
+        .key_and_mask(&{
+            let mut r = [Id::UNDEF; 2];
+            r[p_col] = p3_id;
+            r
+        })
+        .0;
+
+    // Clone compacts :p2 from cap 4 -> exact cap 2 (8 B) and :p3 from cap 4 -> exact cap 3 (12 B).
+    let mut cloned = ex.clone();
+    cloned.assert_invariants();
+    match cloned.projections[0].postings.get(&p2_key) {
+        Some(PostingList::Many(v)) => {
+            assert_eq!(v.len(), 2);
+            assert_eq!(v.capacity(), 2);
+        }
+        other => panic!("expected cloned :p2 Many(len=2, cap=2), got {other:?}"),
+    }
+    match cloned.projections[0].postings.get(&p3_key) {
+        Some(PostingList::Many(v)) => {
+            assert_eq!(v.len(), 3);
+            assert_eq!(v.capacity(), 3);
+        }
+        other => panic!("expected cloned :p3 Many(len=3, cap=3), got {other:?}"),
+    }
+
+    let before_entries: Vec<(Row, i64, bool)> = {
+        let mut v: Vec<_> = cloned
+            .entries
+            .iter()
+            .map(|e| (e.row.clone(), e.weight, e.held))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    };
+    let p2_row = cloned
+        .entries
+        .iter()
+        .find(|e| e.row[p_col] == p2_id)
+        .unwrap()
+        .row
+        .clone();
+    let p3_rows: Vec<Row> = cloned
+        .entries
+        .iter()
+        .filter(|e| e.row[p_col] == p3_id)
+        .take(2)
+        .map(|e| e.row.clone())
+        .collect();
+    let filler_rows: Vec<Row> = cloned
+        .entries
+        .iter()
+        .filter(|e| e.row[p_col] != p2_id && e.row[p_col] != p3_id)
+        .take(1199)
+        .map(|e| e.row.clone())
+        .collect();
+
+    // Case 1: delete-only pass downgrading ONLY :p2 (cap=2 -> One, freeing 8 B) plus 1,199
+    // single-row deletes; cancels at 4th control check (tick 4096 -> del_idx 495 in Phase 2a).
+    // Directly exercises `insert_for_rollback`'s exact `Vec::with_capacity(2)`.
+    {
+        let mut dl: Changes = Vec::with_capacity(1200);
+        dl.push((p2_row.clone(), -1));
+        for r in &filler_rows {
+            dl.push((r.clone(), -1));
+        }
+
+        let pool = QueryPool::new(16 << 20);
+        let before_bytes = cloned.bytes();
+        let budget = ViewBudget::new(None, Some(pool.work_parent()));
+        budget.try_set_state(before_bytes).unwrap();
+        let calls = AtomicUsize::new(0);
+        let check_fn = || -> Result<()> {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= 4 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        let vis = Vis::new(None, &snap);
+        let mut terms = Terms::default();
+        let ctl = Control::none();
+        let mut pass = Pass::new(
+            snap.clone(),
+            Some(snap.clone()),
+            &[],
+            &[],
+            &mut terms,
+            &vis,
+            None,
+            &ctl,
+            &c.vars,
+        );
+        let cancellation = sparkles_core::task::Cancellation::from_flags([]);
+        pass.budget = Some(budget.handle());
+        pass.pool = Some(pool.clone());
+        pass.build_checks = Some(BuildChecks {
+            check: &check_fn,
+            cancellation: &cancellation,
+        });
+        let dl_g = Guarded::new(dl, pass.scratch_lease());
+        let aff_g = Guarded::new(Vec::new(), pass.scratch_lease());
+        let err = cloned
+            .apply_core(&mut pass, dl_g, aff_g, None)
+            .err()
+            .expect("expected Cancelled mid-Phase-2a after downgrading cap=2 posting");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        drop(pass);
+
+        assert_eq!(
+            cloned.bytes(),
+            before_bytes,
+            "restored cap=2 posting must stay within exact 8-byte reserved footprint"
+        );
+        assert!(
+            budget.live_credit() >= cloned.bytes(),
+            "admitted credit ({}) must cover restored state ({})",
+            budget.live_credit(),
+            cloned.bytes()
+        );
+        budget.abort_pass(cloned.bytes());
+        assert_eq!(budget.live_credit(), cloned.bytes());
+        drop(budget.drain_retired());
+        drop(budget);
+        assert_eq!(pool.granted(), 0);
+
+        match cloned.projections[0].postings.get(&p2_key) {
+            Some(PostingList::Many(v)) => {
+                assert_eq!(v.len(), 2);
+                assert_eq!(v.capacity(), 2);
+            }
+            other => panic!("expected restored :p2 Many(len=2, cap=2), got {other:?}"),
+        }
+        cloned.assert_invariants();
+        let mut after: Vec<_> = cloned
+            .entries
+            .iter()
+            .map(|e| (e.row.clone(), e.weight, e.held))
+            .collect();
+        after.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(after, before_entries);
+    }
+
+    // Case 2: delete-only pass downgrading BOTH :p2 (cap=2 -> One) and :p3 (cap=3 -> One,
+    // deleting 2 of 3 rows) plus 1,197 single-row deletes; exercises `insert_for_rollback`
+    // followed by `rebuild_in_place` restoring exact cap=3 without exceeding admitted bytes.
+    {
+        let mut dl: Changes = Vec::with_capacity(1200);
+        dl.push((p2_row, -1));
+        for r in &p3_rows {
+            dl.push((r.clone(), -1));
+        }
+        for r in filler_rows.iter().take(1197) {
+            dl.push((r.clone(), -1));
+        }
+
+        let pool = QueryPool::new(16 << 20);
+        let before_bytes = cloned.bytes();
+        let budget = ViewBudget::new(None, Some(pool.work_parent()));
+        budget.try_set_state(before_bytes).unwrap();
+        let calls = AtomicUsize::new(0);
+        let check_fn = || -> Result<()> {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= 4 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        let vis = Vis::new(None, &snap);
+        let mut terms = Terms::default();
+        let ctl = Control::none();
+        let mut pass = Pass::new(
+            snap.clone(),
+            Some(snap.clone()),
+            &[],
+            &[],
+            &mut terms,
+            &vis,
+            None,
+            &ctl,
+            &c.vars,
+        );
+        let cancellation = sparkles_core::task::Cancellation::from_flags([]);
+        pass.budget = Some(budget.handle());
+        pass.pool = Some(pool.clone());
+        pass.build_checks = Some(BuildChecks {
+            check: &check_fn,
+            cancellation: &cancellation,
+        });
+        let dl_g = Guarded::new(dl, pass.scratch_lease());
+        let aff_g = Guarded::new(Vec::new(), pass.scratch_lease());
+        let err = cloned
+            .apply_core(&mut pass, dl_g, aff_g, None)
+            .err()
+            .expect("expected Cancelled mid-Phase-2a after downgrading cap=2 and cap=3 postings");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        drop(pass);
+
+        assert!(
+            cloned.bytes() <= before_bytes,
+            "restored cap=2 & cap=3 postings ({}) must not exceed pre-pass bytes ({before_bytes})",
+            cloned.bytes()
+        );
+        assert!(budget.live_credit() >= cloned.bytes());
+        budget.abort_pass(cloned.bytes());
+        assert_eq!(budget.live_credit(), cloned.bytes());
+        drop(budget.drain_retired());
+        drop(budget);
+        assert_eq!(pool.granted(), 0);
+
+        match cloned.projections[0].postings.get(&p2_key) {
+            Some(PostingList::Many(v)) => {
+                assert_eq!(v.len(), 2);
+                assert_eq!(v.capacity(), 2);
+            }
+            other => panic!("expected restored :p2 Many(len=2, cap=2), got {other:?}"),
+        }
+        match cloned.projections[0].postings.get(&p3_key) {
+            Some(PostingList::Many(v)) => {
+                assert_eq!(v.len(), 3);
+                assert_eq!(v.capacity(), 3);
+            }
+            other => panic!("expected restored :p3 Many(len=3, cap=3), got {other:?}"),
+        }
+        cloned.assert_invariants();
+        let mut after: Vec<_> = cloned
+            .entries
+            .iter()
+            .map(|e| (e.row.clone(), e.weight, e.held))
+            .collect();
+        after.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(after, before_entries);
+    }
+}
+
 /// Randomized differential history mixing left/right inserts and deletes with partially
 /// unbound `OPTIONAL` rows and multiple correlated `EXISTS` probes.
 #[test]
