@@ -2768,3 +2768,148 @@ async fn no_mcp_tool_reaches_the_ledger() {
         .unwrap();
     assert_eq!(d["quads"], snap.len(), "{d}");
 }
+
+/// Regression (Sol Review r2 P2): an existing `McpServer` and `Adapter` created while
+/// `AssistHooks` are empty/partial must dynamically advertise and dispatch `community_reports`
+/// and report `ask` (both in `tools/list` and `list_datasets`) once `install_assist_hooks`
+/// fills those handlers later on the same `AppState`.
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_server_and_adapter_reflect_late_assist_hooks() {
+    use crate::models::{Models, ModelsConfig};
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    fn dummy_explain_notes(
+        _: &McpServer,
+        _: &Call,
+        _: &super::tools::ExplainArgs,
+        _: super::tools::ExplainCore,
+        _: Instant,
+    ) -> Result<Outcome, super::errors::ToolError> {
+        Ok(Outcome::Structured(json!({"notes": []})))
+    }
+    fn dummy_ask(
+        _: &McpServer,
+        _: &Call,
+        _: serde_json::Map<String, Value>,
+    ) -> Result<Outcome, super::errors::ToolError> {
+        Ok(Outcome::Structured(json!({"outcome": "answered"})))
+    }
+    fn dummy_community_reports(
+        _: &McpServer,
+        _: &Call,
+        _: serde_json::Map<String, Value>,
+    ) -> Result<Outcome, super::errors::ToolError> {
+        Ok(Outcome::Structured(json!({"reports": [{"title": "ok"}]})))
+    }
+
+    // Start with a partial AssistHooks table (`ask` and `community_reports` unset).
+    let pair = json!({ "provider": "p", "model": "m" });
+    let model_cfg = json!({
+        "providers": {
+            "p": {
+                "kind": "openai",
+                "endpoint": "http://127.0.0.1:9",
+                "allowedModels": ["m"]
+            }
+        },
+        "roles": { "draft": [pair] }
+    });
+    let st =
+        crate::state::AppStateBuilder::standalone(StoreOptions::default(), Duration::from_secs(30))
+            .with_mcp_hooks(crate::hooks())
+            .with_extension(Arc::new(crate::AssistHooks {
+                explain_notes: Some(dummy_explain_notes),
+                ..Default::default()
+            }))
+            .build_standalone();
+    st.models.store(Some(Arc::new(Models::new(
+        ModelsConfig::parse(&model_cfg.to_string()).unwrap(),
+        Default::default(),
+        Default::default(),
+    ))));
+    let st = Arc::new(st);
+    let ds = st.attach("t", DbType::Mem, None).unwrap();
+    load(&ds, FIXTURE);
+
+    // Enable assistant on dataset `t` so only the missing AssistHooks gate `ask`.
+    let app = crate::router(st.clone());
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/$/settings/t/assistant")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"enabled": true}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Build ONE McpServer and ONE Adapter/Client before filling `ask` / `community_reports`.
+    let server = McpServer::new(st.clone(), McpConfig::default());
+    let mut c = Client::start(server.clone());
+
+    let list_names = |r: &Value| -> Vec<String> {
+        r["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Before `install_assist_hooks`: both tools are hidden and rejected, and `list_datasets`
+    // omits the `ask` dataset capability.
+    assert!(!server.offers("community_reports"));
+    assert!(!server.offers("ask"));
+    assert!(!server.known(&Principal::local(), "community_reports"));
+    assert!(!server.known(&Principal::local(), "ask"));
+    let before_list = c.request(1, "tools/list", json!({"_meta": m()})).await;
+    let before_names = list_names(&before_list);
+    assert!(!before_names.contains(&"community_reports".to_string()));
+    assert!(!before_names.contains(&"ask".to_string()));
+    let before_call = c
+        .request(
+            2,
+            "tools/call",
+            json!({"name": "community_reports", "arguments": {"dataset": "t"}, "_meta": m()}),
+        )
+        .await;
+    assert!(
+        before_call.get("error").is_some(),
+        "expected unknown-tool JSON-RPC error before hooks: {before_call}"
+    );
+    let before_ds = c.structured("list_datasets", json!({})).await;
+    assert!(before_ds["datasets"][0].get("ask").is_none(), "{before_ds}");
+
+    // Fill the missing AssistHooks on the SAME AppState without rebuilding server or adapter.
+    crate::install_assist_hooks(
+        &st,
+        crate::AssistHooks {
+            ask: Some(dummy_ask),
+            community_reports: Some(dummy_community_reports),
+            ..Default::default()
+        },
+    );
+
+    // After `install_assist_hooks`: the SAME server and adapter now advertise and dispatch
+    // `community_reports`, advertise `ask`, and report the `ask` dataset capability.
+    assert!(server.offers("community_reports"));
+    assert!(server.offers("ask"));
+    assert!(server.known(&Principal::local(), "community_reports"));
+    assert!(server.known(&Principal::local(), "ask"));
+    let after_list = c.request(3, "tools/list", json!({"_meta": m()})).await;
+    let after_names = list_names(&after_list);
+    assert!(after_names.contains(&"community_reports".to_string()));
+    assert!(after_names.contains(&"ask".to_string()));
+    let dispatched = c
+        .structured("community_reports", json!({"dataset": "t"}))
+        .await;
+    assert_eq!(dispatched, json!({"reports": [{"title": "ok"}]}));
+    let after_ds = c.structured("list_datasets", json!({})).await;
+    assert_eq!(after_ds["datasets"][0]["ask"], json!(true), "{after_ds}");
+}
