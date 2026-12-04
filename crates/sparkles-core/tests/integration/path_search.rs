@@ -2,6 +2,7 @@
 //! on random graphs checked against paths enumerated here by brute force and against
 //! the property paths of the same reachability.
 
+use crate::common::rdf::store_of;
 use sparkles_core::access::{Caller, GraphAccess, Graphs, Limits, Protection, Rule, TripleRules};
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::{QueryOptions, query};
@@ -12,60 +13,16 @@ use std::time::{Duration, Instant};
 
 const PREFIXES: &str = "PREFIX ex: <http://ex/> PREFIX path: <urn:x-sparkles:path#> ";
 
-fn store_of(ttl: &str) -> Store {
-    let s = Store::in_memory(StoreOptions::default());
-    s.load(&[Source::from_bytes(
-        format!("@prefix ex: <http://ex/> .\n{ttl}").into_bytes(),
-        RdfFormat::Turtle,
-        None,
-    )])
-    .unwrap();
-    s
-}
-
-/// The local name of an `ex:` IRI, or the term as text.
-fn short(t: &Option<oxrdf::Term>) -> String {
-    match t {
-        None => "-".into(),
-        Some(oxrdf::Term::NamedNode(n)) => n
-            .as_str()
-            .strip_prefix("http://ex/")
-            .unwrap_or(n.as_str())
-            .to_string(),
-        Some(oxrdf::Term::Literal(l)) => l.value().to_string(),
-        Some(t) => t.to_string(),
-    }
-}
-
 fn rows_with(s: &Store, q: &str, opts: &QueryOptions) -> Vec<BTreeMap<String, String>> {
-    let r =
-        query(s.snapshot(), &format!("{PREFIXES}{q}"), opts).unwrap_or_else(|e| panic!("{q}: {e}"));
-    r.rows()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            r.variables()
-                .iter()
-                .zip(row.values())
-                .map(|(v, t)| (v.clone(), short(t)))
-                .collect()
-        })
-        .collect()
+    crate::common::rdf::rows_with(s, PREFIXES, q, opts)
 }
 
 fn rows(s: &Store, q: &str) -> Vec<BTreeMap<String, String>> {
-    rows_with(s, q, &QueryOptions::default())
+    crate::common::rdf::rows(s, PREFIXES, q)
 }
 
 fn error(s: &Store, q: &str) -> String {
-    match query(
-        s.snapshot(),
-        &format!("{PREFIXES}{q}"),
-        &QueryOptions::default(),
-    ) {
-        Ok(_) => panic!("{q}: expected an error"),
-        Err(e) => e.to_string(),
-    }
+    crate::common::rdf::error(s, PREFIXES, q)
 }
 
 /// Paths of a per-edge result as node sequences, by path index: rows with `?path`,

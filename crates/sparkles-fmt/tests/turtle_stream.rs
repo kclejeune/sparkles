@@ -8,61 +8,19 @@
 //! and the statement size limit stop it; memory stays bounded on a large input (measured
 //! by a counting allocator in a process of its own).
 
+mod common;
 mod corpus;
 
+use common::{Counting, FailingReader, FailingWriter};
 use corpus::rdf;
 use proptest::prelude::*;
 use sparkles_fmt::turtle::stream::{StreamConfig, can_stream, format_stream, reads_twice};
 use sparkles_fmt::{
     DirectiveStyle, FormatError, Language, Options, QuoteStyle, TurtleLayout, format,
 };
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-
-// ------------------------------------------------------------- the allocator ------
-
-/// The system allocator, counting the bytes in use and their peak.
-struct Counting;
-
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn grew(by: usize) {
-    let now = CURRENT.fetch_add(by, Ordering::Relaxed) + by;
-    PEAK.fetch_max(now, Ordering::Relaxed);
-}
-
-// SAFETY: delegates every operation to `System` with the caller's exact layout and pointer,
-// updating only atomic counters without re-entering the allocator.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: caller upholds `GlobalAlloc::alloc` layout preconditions.
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            grew(layout.size());
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions (`ptr` from `System` with `layout`).
-        unsafe { System.dealloc(ptr, layout) };
-        CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions (`ptr` from `System` with `layout`).
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
-        if !p.is_null() {
-            CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
-            grew(new_size);
-        }
-        p
-    }
-}
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
@@ -599,28 +557,6 @@ fn warnings_point_into_the_input() {
     }
 }
 
-/// A reader failing after `ok` bytes.
-struct Failing {
-    data: Vec<u8>,
-    at: usize,
-    ok: usize,
-}
-
-impl Read for Failing {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.at >= self.ok {
-            return Err(io::Error::other("disk on fire"));
-        }
-        let n = out
-            .len()
-            .min(self.ok - self.at)
-            .min(self.data.len() - self.at);
-        out[..n].copy_from_slice(&self.data[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
-    }
-}
-
 #[test]
 fn failures_stop_the_stream() {
     let text: String = (0..2000)
@@ -629,11 +565,11 @@ fn failures_stop_the_stream() {
     // the reader
     let e = format_stream(
         || {
-            Ok(BufReader::new(Failing {
-                data: text.clone().into_bytes(),
-                at: 0,
-                ok: 5000,
-            }))
+            Ok(BufReader::new(FailingReader::new(
+                text.as_bytes(),
+                5000,
+                "disk on fire",
+            )))
         },
         io::sink(),
         Language::Turtle,
@@ -643,18 +579,9 @@ fn failures_stop_the_stream() {
     .unwrap_err();
     assert!(e.to_string().contains("disk on fire"), "{e}");
     // the writer
-    struct Full;
-    impl Write for Full {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("no space left"))
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     let e = format_stream(
         || Ok(text.as_bytes()),
-        Full,
+        FailingWriter::other("no space left"),
         Language::Turtle,
         &Options::default(),
         &cfg(512, 512),
@@ -805,26 +732,21 @@ fn memory_child() {
     }
     // the formatter takes about 2 s per MB unoptimized: a few MB in windows of 16 KiB
     const N: u64 = 120_000;
-    let mut input = 0usize;
-    let mut g = Generated::new(N, false);
-    let mut chunk = [0u8; 1 << 16];
-    while let Ok(n @ 1..) = g.read(&mut chunk) {
-        input += n;
-    }
+    let input = common::read_len(Generated::new(N, false));
     let measure = |trig: bool, opts: &Options| {
-        let base = CURRENT.load(Ordering::Relaxed);
-        PEAK.store(base, Ordering::Relaxed);
-        let stats = format_stream(
-            || Ok(BufReader::new(Generated::new(N, trig))),
-            io::sink(),
-            lang(trig),
-            opts,
-            &cfg(16 << 10, 64 << 10),
-        )
-        .unwrap();
+        let (stats, peak) = common::measure_peak(|| {
+            format_stream(
+                || Ok(BufReader::new(Generated::new(N, trig))),
+                io::sink(),
+                lang(trig),
+                opts,
+                &cfg(16 << 10, 64 << 10),
+            )
+            .unwrap()
+        });
         assert_eq!(stats.statements, N);
         assert!(stats.changed);
-        PEAK.load(Ordering::Relaxed) - base
+        peak
     };
     let pruned = measure(
         false,
@@ -849,26 +771,5 @@ fn memory_child() {
 
 #[test]
 fn memory_stays_bounded() {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "memory_child",
-            "--exact",
-            "--include-ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(MEMORY_CHILD, "1")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{stdout}\n{stderr}");
-    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
-    eprintln!(
-        "{}",
-        stderr
-            .lines()
-            .find(|l| l.starts_with("input"))
-            .unwrap_or("")
-    );
+    common::run_memory_child(MEMORY_CHILD);
 }
