@@ -1,23 +1,24 @@
 //! BM25F (field-weighted BM25) queries, weights, and streaming scorers for Tantivy.
 //!
-//! Both single-term ([`Bm25fTermQuery`]) and multi-token phrase ([`Bm25fPhraseQuery`])
-//! queries combine length-normalized, field-weighted term frequencies into a single
-//! pseudo-frequency before applying `k1` saturation and a single document-level IDF:
+//! Both single-term ([`Bm25fTermQuery`]) and phrase ([`Bm25fPhraseQuery`]) queries combine
+//! length-normalized, field-weighted term frequencies into a single pseudo-frequency
+//! before applying `k1` saturation and a single document-level IDF:
 //!
 //! ```text
 //! pseudo_tf(q, d) = sum_{f in F} (w_f * tf_{q,d,f}) / ((1 - b_f) + b_f * dl_{d,f} / avgdl_f)
 //! score(q, d)     = IDF(q) * (k1 + 1) / (1 + k1 / pseudo_tf)
 //! ```
 //!
-//! * **Exact distinct-entity DF:** Multi-field IDF uses the exact number of distinct
-//!   documents matching in at least one searched field, computed via a zero-allocation
-//!   k-way merge over `Basic` postings (with an O(1) fast path when a single field/term
-//!   matches), avoiding independence-assumption rarity inversions on correlated corpora.
-//! * **Numerical stability:** All intermediate calculations use `f64` and the
-//!   `(k1 + 1) / (1 + k1 / pseudo_tf)` form so extreme finite weights or `k1` values can
-//!   never overflow into `Infinity / Infinity = NaN`.
-//! * **Performance:** Per-field length normalization factors are precomputed into a
-//!   256-entry `f64` lookup table indexed by Tantivy's `fieldnorm_id`.
+//! * **Live exact distinct-entity DF:** Multi-field IDF uses the exact number of live
+//!   distinct documents matching in at least one searched field, checking each segment's
+//!   `alive_bitset` whenever a segment has deletes while keeping O(1) frequency shortcuts
+//!   for delete-free segments.
+//! * **Unified mixed-analyzer phrases:** [`Bm25fPhraseQuery`] accepts both single-token
+//!   and multi-token per-field specs (e.g. when one field's analyzer drops a stop word in
+//!   `"the quick"`), combining all field contributions under a single `k1` saturation.
+//! * **Per-segment prefix bounds:** Phrase-prefix queries (`"quick bro"*`) expand up to
+//!   50 completions per segment independently (matching Tantivy's per-segment bound).
+//! * **Numerical stability:** All intermediates use `f64` and `(k1 + 1) / (1 + k1 / pseudo_tf)`.
 
 use std::sync::Arc;
 use tantivy::fieldnorm::FieldNormReader;
@@ -28,9 +29,9 @@ use tantivy::query::{
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED, Term};
 
-/// Maximum prefix term expansions per field in a [`Bm25fPhraseQuery`] prefix slot,
-/// matching Tantivy's `PhrasePrefixQuery` default bound.
-const MAX_PREFIX_EXPANSIONS: usize = 50;
+/// Maximum prefix term expansions per segment per field in a [`Bm25fPhraseQuery`] prefix
+/// slot, matching Tantivy's `PhrasePrefixQuery` per-segment bound.
+const MAX_PREFIX_EXPANSIONS_PER_SEGMENT: usize = 50;
 
 /// Per-field specification inside a [`Bm25fTermQuery`].
 #[derive(Clone, Debug)]
@@ -51,9 +52,8 @@ pub struct Bm25fFieldSpec {
 pub struct Bm25fTermQuery {
     fields: Vec<Bm25fFieldSpec>,
     k1: f32,
-    /// Optional marker term whose document frequency gives the entity collection size `N`
-    /// (e.g. `_doc_kind = "entity"` when entity documents share an index with per-quad
-    /// documents). When `None`, `total_num_docs()` is used.
+    /// Optional marker term whose live document frequency gives the entity collection size
+    /// `N` (e.g. `_doc_kind = "entity"`). When `None`, `searcher.num_docs()` is used.
     doc_count_term: Option<Term>,
 }
 
@@ -128,68 +128,154 @@ fn bm25f_score(idf: f64, boost: f64, k1: f64, pseudo_tf: f64) -> Score {
     }
 }
 
-/// Computes the exact number of distinct documents containing at least one of `terms`
-/// across all segments of `searcher`, using O(`terms.len()`) memory and zero bitsets.
-fn exact_union_doc_freq(
+/// Returns `(live_total_docs, physical_total_docs)` for the entity collection.
+///
+/// Uses O(1) per-segment shortcuts when a segment has no deletes or when every document in
+/// the segment carries `doc_count_term`, falling back to a `Basic` postings scan with
+/// `alive_bitset` only for mixed segments with outstanding deletes.
+fn collection_doc_counts(
     searcher: &Searcher,
     stats: &dyn Bm25StatisticsProvider,
-    terms: &[&Term],
-    total_docs: u64,
-) -> tantivy::Result<u64> {
-    if terms.is_empty() || total_docs == 0 {
+    doc_count_term: Option<&Term>,
+) -> tantivy::Result<(u64, u64)> {
+    let Some(marker) = doc_count_term else {
+        let live = searcher.num_docs();
+        let physical = stats.total_num_docs()?;
+        return Ok((live, physical));
+    };
+
+    let mut live = 0u64;
+    let mut physical = 0u64;
+    for seg in searcher.segment_readers() {
+        let inv = seg.inverted_index(marker.field())?;
+        let df = inv.doc_freq(marker)?;
+        physical = physical.saturating_add(u64::from(df));
+        if df == 0 {
+            continue;
+        }
+        let Some(alive) = seg.alive_bitset() else {
+            live = live.saturating_add(u64::from(df));
+            continue;
+        };
+        if df == seg.max_doc() {
+            // Every physical doc in this segment carries the entity marker.
+            live = live.saturating_add(u64::from(seg.num_docs()));
+            continue;
+        }
+        if let Some(mut p) = inv.read_postings(marker, IndexRecordOption::Basic)? {
+            let mut d = p.doc();
+            while d != TERMINATED {
+                if alive.is_alive(d) {
+                    live = live.saturating_add(1);
+                }
+                d = p.advance();
+            }
+        }
+    }
+    Ok((live, physical))
+}
+
+/// Counts live distinct documents containing at least one of `terms` within a single
+/// segment, using an O(1) frequency shortcut for delete-free single-term segments.
+fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Result<u64> {
+    if terms.is_empty() {
         return Ok(0);
     }
-    if terms.len() == 1 {
-        return Ok(stats.doc_freq(terms[0])?.min(total_docs));
-    }
-
-    let mut total = 0u64;
-    let mut postings: Vec<SegmentPostings> = Vec::with_capacity(terms.len());
-    for seg in searcher.segment_readers() {
-        postings.clear();
+    let alive = seg.alive_bitset();
+    if alive.is_none() {
         let mut single_df: Option<u64> = None;
-        let mut active_in_seg = 0usize;
+        let mut active = 0usize;
         for term in terms {
-            let inv = seg.inverted_index(term.field())?;
-            let df = inv.doc_freq(term)?;
+            let df = seg.inverted_index(term.field())?.doc_freq(term)?;
             if df > 0 {
-                active_in_seg += 1;
-                if active_in_seg == 1 {
+                active += 1;
+                if active == 1 {
                     single_df = Some(u64::from(df));
                 } else {
                     single_df = None;
                 }
             }
         }
-        if active_in_seg == 0 {
-            continue;
+        if active == 0 {
+            return Ok(0);
         }
         if let Some(df) = single_df {
-            total = total.saturating_add(df);
-            continue;
-        }
-        for term in terms {
-            let inv = seg.inverted_index(term.field())?;
-            if let Some(p) = inv.read_postings(term, IndexRecordOption::Basic)?
-                && p.doc() != TERMINATED
-            {
-                postings.push(p);
-            }
-        }
-        let mut cur = postings.iter().map(DocSet::doc).min().unwrap_or(TERMINATED);
-        while cur != TERMINATED {
-            total = total.saturating_add(1);
-            let mut next_min = TERMINATED;
-            for p in &mut postings {
-                let d = if p.doc() == cur { p.advance() } else { p.doc() };
-                if d < next_min {
-                    next_min = d;
-                }
-            }
-            cur = next_min;
+            return Ok(df);
         }
     }
-    Ok(total.min(total_docs))
+
+    let mut postings: Vec<SegmentPostings> = Vec::with_capacity(terms.len());
+    for term in terms {
+        let inv = seg.inverted_index(term.field())?;
+        if let Some(p) = inv.read_postings(term, IndexRecordOption::Basic)?
+            && p.doc() != TERMINATED
+        {
+            postings.push(p);
+        }
+    }
+    if postings.is_empty() {
+        return Ok(0);
+    }
+
+    let mut count = 0u64;
+    let mut cur = postings.iter().map(DocSet::doc).min().unwrap_or(TERMINATED);
+    while cur != TERMINATED {
+        if alive.is_none_or(|a| a.is_alive(cur)) {
+            count = count.saturating_add(1);
+        }
+        let mut next_min = TERMINATED;
+        for p in &mut postings {
+            let d = if p.doc() == cur { p.advance() } else { p.doc() };
+            if d < next_min {
+                next_min = d;
+            }
+        }
+        cur = next_min;
+    }
+    Ok(count)
+}
+
+/// Computes the exact number of live distinct documents containing at least one of `terms`
+/// across all segments of `searcher`, using O(`terms.len()`) memory and zero bitsets.
+fn exact_live_union_doc_freq(
+    searcher: &Searcher,
+    terms: &[&Term],
+    live_total_docs: u64,
+) -> tantivy::Result<u64> {
+    if terms.is_empty() || live_total_docs == 0 {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for seg in searcher.segment_readers() {
+        total = total.saturating_add(segment_live_union_df(seg, terms)?);
+    }
+    Ok(total.min(live_total_docs))
+}
+
+/// Expands up to [`MAX_PREFIX_EXPANSIONS_PER_SEGMENT`] terms starting with `prefix` in
+/// `field` within a single segment `seg`.
+fn expand_segment_prefix_terms(
+    seg: &SegmentReader,
+    field: Field,
+    prefix: &str,
+) -> tantivy::Result<Vec<Term>> {
+    let inv = seg.inverted_index(field)?;
+    let prefix_bytes = prefix.as_bytes();
+    let mut stream = inv.terms().range().ge(prefix_bytes).into_stream()?;
+    let mut out = Vec::new();
+    while stream.advance() {
+        let key = stream.key();
+        if !key.starts_with(prefix_bytes) {
+            break;
+        }
+        if let Ok(word) = std::str::from_utf8(key) {
+            out.push(Term::from_field_text(field, word));
+            if out.len() >= MAX_PREFIX_EXPANSIONS_PER_SEGMENT {
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ BM25F term --
@@ -260,18 +346,16 @@ impl Bm25fTermQuery {
         searcher: &Searcher,
         stats: &dyn Bm25StatisticsProvider,
     ) -> tantivy::Result<Box<dyn Weight>> {
-        let total_docs = match &self.doc_count_term {
-            Some(marker) => stats.doc_freq(marker)?,
-            None => stats.total_num_docs()?,
-        };
-        if total_docs == 0 {
+        let (live_docs, physical_docs) =
+            collection_doc_counts(searcher, stats, self.doc_count_term.as_ref())?;
+        if live_docs == 0 || physical_docs == 0 {
             return Ok(Box::new(Bm25fTermWeight {
                 fields: Vec::new(),
                 scoring: None,
             }));
         }
 
-        let n_f64 = total_docs as f64;
+        let phys_f64 = physical_docs as f64;
         let mut prepared = Vec::with_capacity(self.fields.len());
 
         for spec in &self.fields {
@@ -282,7 +366,7 @@ impl Bm25fTermQuery {
             let avgdl = if total_tokens == 0 {
                 1.0
             } else {
-                total_tokens as f64 / n_f64
+                total_tokens as f64 / phys_f64
             };
             let mut active_terms = Vec::with_capacity(spec.terms.len());
             for term in &spec.terms {
@@ -310,21 +394,21 @@ impl Bm25fTermQuery {
         }
 
         let all_terms: Vec<&Term> = prepared.iter().flat_map(|f| f.terms.iter()).collect();
-        let doc_freq = exact_union_doc_freq(searcher, stats, &all_terms, total_docs)?;
+        let doc_freq = exact_live_union_doc_freq(searcher, &all_terms, live_docs)?;
         if doc_freq == 0 {
             return Ok(Box::new(Bm25fTermWeight {
                 fields: Vec::new(),
                 scoring: None,
             }));
         }
-        let idf = bm25_idf(doc_freq, total_docs);
+        let idf = bm25_idf(doc_freq, live_docs);
 
         Ok(Box::new(Bm25fTermWeight {
             fields: prepared,
             scoring: Some(Bm25fScoring {
                 idf,
                 k1: f64::from(self.k1),
-                total_docs,
+                total_docs: live_docs,
                 doc_freq,
             }),
         }))
@@ -548,23 +632,27 @@ pub enum Bm25fPhraseMode {
     Exact,
     /// Lucene sloppy phrase (`"a b"~n`): words in any order within a window of width `n`.
     Sloppy(u32),
-    /// Phrase prefix (`"quick bro"*`): final term matches any token sharing its prefix.
+    /// Phrase prefix (`"quick bro"*`): final term matches up to 50 tokens per segment
+    /// sharing its prefix.
     Prefix,
 }
 
 /// Per-field specification inside a [`Bm25fPhraseQuery`].
+///
+/// Accepts `terms.len() >= 1` so mixed-analyzer queries where one field drops stop words
+/// (producing 1 token) while another preserves 2+ tokens share a single BM25F saturation.
 #[derive(Clone, Debug)]
 pub struct Bm25fPhraseFieldSpec {
     pub field: Field,
-    /// `(relative_offset, term)` pairs (at least 2 terms).
+    /// `(relative_offset, term)` pairs (at least 1 term).
     pub terms: Vec<(usize, Term)>,
     pub weight: f32,
     pub b: f32,
 }
 
 /// A BM25F phrase query across one or more fields honoring configured `k1`, per-field
-/// `w_f` and `b_f`, and single cross-field saturation for exact, sloppy, and prefix
-/// multi-token phrases.
+/// `w_f` and `b_f`, per-segment prefix expansion (up to 50 completions per segment), and
+/// single cross-field saturation even across mixed-analyzer token counts.
 #[derive(Clone, Debug)]
 pub struct Bm25fPhraseQuery {
     fields: Vec<Bm25fPhraseFieldSpec>,
@@ -574,8 +662,8 @@ pub struct Bm25fPhraseQuery {
 }
 
 impl Bm25fPhraseQuery {
-    /// Creates a multi-field BM25F phrase query. Validates that sloppy phrases do not
-    /// repeat a word within the same field.
+    /// Creates a multi-field BM25F phrase query. Validates that sloppy phrases with 2+
+    /// terms do not repeat a word within the same field.
     pub fn new(
         fields: Vec<Bm25fPhraseFieldSpec>,
         mode: Bm25fPhraseMode,
@@ -584,6 +672,9 @@ impl Bm25fPhraseQuery {
     ) -> Result<Self, String> {
         if let Bm25fPhraseMode::Sloppy(_) = mode {
             for spec in &fields {
+                if spec.terms.len() < 2 {
+                    continue;
+                }
                 let mut distinct: Vec<&Term> = spec.terms.iter().map(|(_, t)| t).collect();
                 distinct.sort();
                 distinct.dedup();
@@ -604,10 +695,11 @@ impl Bm25fPhraseQuery {
 #[derive(Clone)]
 struct PreparedPhraseField {
     field: Field,
-    /// Exact terms for `Exact` / `Sloppy`, or the first `n - 1` terms for `Prefix`.
+    /// Exact terms for `Exact` / `Sloppy` (len >= 1), or head terms `0..n-1` for `Prefix`
+    /// (may be empty if the field analyzed to a single prefix token).
     exact_terms: Vec<(i64, Term)>,
-    /// For `Prefix`: `(offset, expanded_terms)` of the trailing prefix slot.
-    prefix_slot: Option<(i64, Vec<Term>)>,
+    /// For `Prefix`: `(offset, prefix_str)` expanded per segment up to 50 completions.
+    prefix_slot: Option<(i64, String)>,
     weight: f32,
     b: f32,
     avgdl: f64,
@@ -620,41 +712,6 @@ struct Bm25fPhraseWeight {
     scoring: Option<Bm25fScoring>,
 }
 
-/// Expands up to [`MAX_PREFIX_EXPANSIONS`] terms starting with `prefix` in `field` across
-/// all segments of `searcher`.
-fn expand_prefix_terms(
-    searcher: &Searcher,
-    field: Field,
-    prefix: &str,
-) -> tantivy::Result<Vec<Term>> {
-    let mut found: Vec<String> = Vec::new();
-    let prefix_bytes = prefix.as_bytes();
-    for seg in searcher.segment_readers() {
-        let inv = seg.inverted_index(field)?;
-        let mut stream = inv.terms().range().ge(prefix_bytes).into_stream()?;
-        while stream.advance() {
-            let key = stream.key();
-            if !key.starts_with(prefix_bytes) {
-                break;
-            }
-            let Ok(word) = std::str::from_utf8(key) else {
-                continue;
-            };
-            if let Err(pos) = found.binary_search_by(|s| s.as_str().cmp(word)) {
-                if found.len() < MAX_PREFIX_EXPANSIONS {
-                    found.insert(pos, word.to_owned());
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-    Ok(found
-        .into_iter()
-        .map(|w| Term::from_field_text(field, &w))
-        .collect())
-}
-
 impl Query for Bm25fPhraseQuery {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         match scoring {
@@ -662,38 +719,16 @@ impl Query for Bm25fPhraseQuery {
                 searcher,
                 statistics_provider,
             } => self.build_weighted(searcher, statistics_provider),
-            EnableScoring::Disabled { searcher_opt, .. } => {
+            EnableScoring::Disabled { .. } => {
                 let mut prepared = Vec::with_capacity(self.fields.len());
                 for spec in &self.fields {
-                    if spec.terms.len() < 2 {
+                    if spec.terms.is_empty() {
                         continue;
                     }
-                    let (exact_terms, prefix_slot) = match self.mode {
-                        Bm25fPhraseMode::Prefix => {
-                            let (last_off, last_term) = spec.terms.last().unwrap();
-                            let last_val = last_term.value();
-                            let prefix_str = last_val.as_str().unwrap_or_default();
-                            let expanded = match searcher_opt {
-                                Some(s) => expand_prefix_terms(s, spec.field, prefix_str)?,
-                                None => vec![last_term.clone()],
-                            };
-                            if expanded.is_empty() {
-                                continue;
-                            }
-                            let head = spec.terms[..spec.terms.len() - 1]
-                                .iter()
-                                .map(|(o, t)| (*o as i64, t.clone()))
-                                .collect();
-                            (head, Some((*last_off as i64, expanded)))
-                        }
-                        _ => (
-                            spec.terms
-                                .iter()
-                                .map(|(o, t)| (*o as i64, t.clone()))
-                                .collect(),
-                            None,
-                        ),
-                    };
+                    let SplitPhraseSpec {
+                        exact_terms,
+                        prefix_slot,
+                    } = split_phrase_spec(spec, self.mode);
                     prepared.push(PreparedPhraseField {
                         field: spec.field,
                         exact_terms,
@@ -722,17 +757,46 @@ impl Query for Bm25fPhraseQuery {
     }
 }
 
+struct SplitPhraseSpec {
+    exact_terms: Vec<(i64, Term)>,
+    prefix_slot: Option<(i64, String)>,
+}
+
+fn split_phrase_spec(spec: &Bm25fPhraseFieldSpec, mode: Bm25fPhraseMode) -> SplitPhraseSpec {
+    match mode {
+        Bm25fPhraseMode::Prefix => {
+            let (last_off, last_term) = spec.terms.last().unwrap();
+            let last_val = last_term.value();
+            let prefix_str = last_val.as_str().unwrap_or_default().to_owned();
+            let head = spec.terms[..spec.terms.len() - 1]
+                .iter()
+                .map(|(o, t)| (*o as i64, t.clone()))
+                .collect();
+            SplitPhraseSpec {
+                exact_terms: head,
+                prefix_slot: Some((*last_off as i64, prefix_str)),
+            }
+        }
+        _ => SplitPhraseSpec {
+            exact_terms: spec
+                .terms
+                .iter()
+                .map(|(o, t)| (*o as i64, t.clone()))
+                .collect(),
+            prefix_slot: None,
+        },
+    }
+}
+
 impl Bm25fPhraseQuery {
     fn build_weighted(
         &self,
         searcher: &Searcher,
         stats: &dyn Bm25StatisticsProvider,
     ) -> tantivy::Result<Box<dyn Weight>> {
-        let total_docs = match &self.doc_count_term {
-            Some(marker) => stats.doc_freq(marker)?,
-            None => stats.total_num_docs()?,
-        };
-        if total_docs == 0 {
+        let (live_docs, physical_docs) =
+            collection_doc_counts(searcher, stats, self.doc_count_term.as_ref())?;
+        if live_docs == 0 || physical_docs == 0 {
             return Ok(Box::new(Bm25fPhraseWeight {
                 fields: Vec::new(),
                 mode: self.mode,
@@ -740,64 +804,33 @@ impl Bm25fPhraseQuery {
             }));
         }
 
-        let n_f64 = total_docs as f64;
+        let phys_f64 = physical_docs as f64;
         let mut prepared = Vec::with_capacity(self.fields.len());
 
         for spec in &self.fields {
-            if spec.terms.len() < 2 {
+            if spec.terms.is_empty() {
                 continue;
             }
-            let (exact_terms, prefix_slot) = match self.mode {
-                Bm25fPhraseMode::Prefix => {
-                    let head = &spec.terms[..spec.terms.len() - 1];
-                    let mut all_present = true;
-                    for (_, t) in head {
-                        if stats.doc_freq(t)? == 0 {
-                            all_present = false;
-                            break;
-                        }
-                    }
-                    if !all_present {
-                        continue;
-                    }
-                    let (last_off, last_term) = spec.terms.last().unwrap();
-                    let last_val = last_term.value();
-                    let prefix_str = last_val.as_str().unwrap_or_default();
-                    let expanded = expand_prefix_terms(searcher, spec.field, prefix_str)?;
-                    if expanded.is_empty() {
-                        continue;
-                    }
-                    (
-                        head.iter().map(|(o, t)| (*o as i64, t.clone())).collect(),
-                        Some((*last_off as i64, expanded)),
-                    )
+            let SplitPhraseSpec {
+                exact_terms,
+                prefix_slot,
+            } = split_phrase_spec(spec, self.mode);
+            let mut all_exact_present = true;
+            for (_, t) in &exact_terms {
+                if stats.doc_freq(t)? == 0 {
+                    all_exact_present = false;
+                    break;
                 }
-                _ => {
-                    let mut all_present = true;
-                    for (_, t) in &spec.terms {
-                        if stats.doc_freq(t)? == 0 {
-                            all_present = false;
-                            break;
-                        }
-                    }
-                    if !all_present {
-                        continue;
-                    }
-                    (
-                        spec.terms
-                            .iter()
-                            .map(|(o, t)| (*o as i64, t.clone()))
-                            .collect(),
-                        None,
-                    )
-                }
-            };
+            }
+            if !all_exact_present {
+                continue;
+            }
 
             let total_tokens = stats.total_num_tokens(spec.field)?;
             let avgdl = if total_tokens == 0 {
                 1.0
             } else {
-                total_tokens as f64 / n_f64
+                total_tokens as f64 / phys_f64
             };
             prepared.push(PreparedPhraseField {
                 field: spec.field,
@@ -818,34 +851,56 @@ impl Bm25fPhraseQuery {
             }));
         }
 
-        // Compute phrase IDF as the sum of exact distinct-entity IDFs across phrase
-        // positions (matching Tantivy's `Bm25Weight::for_terms` additive phrase IDF).
+        // Compute phrase IDF as the sum of exact live distinct-entity IDFs across
+        // phrase positions (right-aligned for mixed token counts so content tokens align).
         let max_exact_slots = prepared
             .iter()
             .map(|f| f.exact_terms.len())
             .max()
             .unwrap_or(0);
         let mut idf = 0.0f64;
-        for slot in 0..max_exact_slots {
+        for rev_slot in 0..max_exact_slots {
             let slot_terms: Vec<&Term> = prepared
                 .iter()
-                .filter_map(|f| f.exact_terms.get(slot).map(|(_, t)| t))
+                .filter_map(|f| {
+                    let len = f.exact_terms.len();
+                    (rev_slot < len).then(|| &f.exact_terms[len - 1 - rev_slot].1)
+                })
                 .collect();
-            let df = exact_union_doc_freq(searcher, stats, &slot_terms, total_docs)?;
+            let df = exact_live_union_doc_freq(searcher, &slot_terms, live_docs)?;
             if df > 0 {
-                idf += bm25_idf(df, total_docs);
+                idf += bm25_idf(df, live_docs);
             }
         }
+
         if self.mode == Bm25fPhraseMode::Prefix {
-            let prefix_terms: Vec<&Term> = prepared
-                .iter()
-                .filter_map(|f| f.prefix_slot.as_ref())
-                .flat_map(|(_, ts)| ts.iter())
-                .collect();
-            let df = exact_union_doc_freq(searcher, stats, &prefix_terms, total_docs)?;
-            if df > 0 {
-                idf += bm25_idf(df, total_docs);
+            // Compute live distinct-entity DF for the prefix slot using each segment's own
+            // 50-completion expansion bound, matching segment-level scorer execution.
+            let mut prefix_df = 0u64;
+            for seg in searcher.segment_readers() {
+                let mut seg_terms: Vec<Term> = Vec::new();
+                for pf in &prepared {
+                    if let Some((_, ref prefix_str)) = pf.prefix_slot {
+                        seg_terms.extend(expand_segment_prefix_terms(seg, pf.field, prefix_str)?);
+                    }
+                }
+                if !seg_terms.is_empty() {
+                    let refs: Vec<&Term> = seg_terms.iter().collect();
+                    prefix_df = prefix_df.saturating_add(segment_live_union_df(seg, &refs)?);
+                }
             }
+            let prefix_df = prefix_df.min(live_docs);
+            if prefix_df > 0 {
+                idf += bm25_idf(prefix_df, live_docs);
+            }
+        }
+
+        if idf <= 0.0 {
+            return Ok(Box::new(Bm25fPhraseWeight {
+                fields: Vec::new(),
+                mode: self.mode,
+                scoring: None,
+            }));
         }
 
         Ok(Box::new(Bm25fPhraseWeight {
@@ -854,22 +909,34 @@ impl Bm25fPhraseQuery {
             scoring: Some(Bm25fScoring {
                 idf,
                 k1: f64::from(self.k1),
-                total_docs,
+                total_docs: live_docs,
                 doc_freq: 0,
             }),
         }))
     }
 }
 
+enum FieldMatcherKind {
+    /// Single exact term (no positions needed; used when a field's analyzer collapsed a
+    /// multi-word phrase to 1 token, e.g. by removing stop words).
+    SingleTerm(Box<SegmentPostings>),
+    /// Single prefix slot expanded per segment (e.g. `"the bro"*` after stop-word removal).
+    SinglePrefix(Vec<SegmentPostings>),
+    /// Multi-token exact, sloppy, or prefix phrase requiring position intersection.
+    Multi {
+        exact: Vec<(i64, SegmentPostings)>,
+        prefix_offset: i64,
+        prefix_postings: Vec<SegmentPostings>,
+        positions: Vec<Vec<u32>>,
+        prefix_positions: Vec<u32>,
+        tmp_positions: Vec<u32>,
+        mode: Bm25fPhraseMode,
+    },
+}
+
 struct PhraseFieldMatcher {
     field_idx: usize,
-    exact: Vec<(i64, SegmentPostings)>,
-    prefix_offset: i64,
-    prefix_postings: Vec<SegmentPostings>,
-    positions: Vec<Vec<u32>>,
-    prefix_positions: Vec<u32>,
-    tmp_positions: Vec<u32>,
-    mode: Bm25fPhraseMode,
+    kind: FieldMatcherKind,
     doc: DocId,
     phrase_tf: u32,
     fieldnorms: FieldNormReader,
@@ -885,6 +952,76 @@ impl PhraseFieldMatcher {
         reader: &SegmentReader,
     ) -> tantivy::Result<Option<Self>> {
         let inv = reader.inverted_index(pf.field)?;
+        let fieldnorms = if scoring_enabled {
+            reader
+                .fieldnorms_readers()
+                .get_field(pf.field)?
+                .unwrap_or_else(|| FieldNormReader::constant(reader.max_doc(), 1))
+        } else {
+            FieldNormReader::constant(reader.max_doc(), 1)
+        };
+        let freq_opt = if scoring_enabled {
+            IndexRecordOption::WithFreqs
+        } else {
+            IndexRecordOption::Basic
+        };
+
+        // Case 1: single exact term (no prefix)
+        if pf.prefix_slot.is_none() && pf.exact_terms.len() == 1 {
+            let Some(p) = inv.read_postings(&pf.exact_terms[0].1, freq_opt)? else {
+                return Ok(None);
+            };
+            let doc = p.doc();
+            if doc == TERMINATED {
+                return Ok(None);
+            }
+            let phrase_tf = if scoring_enabled { p.term_freq() } else { 1 };
+            return Ok(Some(Self {
+                field_idx,
+                kind: FieldMatcherKind::SingleTerm(Box::new(p)),
+                doc,
+                phrase_tf,
+                fieldnorms,
+                norm_lut: pf.norm_lut.clone(),
+            }));
+        }
+
+        // Case 2: single prefix slot (no head exact terms)
+        if pf.exact_terms.is_empty()
+            && let Some((_, ref prefix_str)) = pf.prefix_slot
+        {
+            let terms = expand_segment_prefix_terms(reader, pf.field, prefix_str)?;
+            let mut ps = Vec::with_capacity(terms.len());
+            for t in &terms {
+                if let Some(p) = inv.read_postings(t, freq_opt)?
+                    && p.doc() != TERMINATED
+                {
+                    ps.push(p);
+                }
+            }
+            if ps.is_empty() {
+                return Ok(None);
+            }
+            let doc = ps.iter().map(DocSet::doc).min().unwrap_or(TERMINATED);
+            let phrase_tf = if scoring_enabled {
+                ps.iter()
+                    .filter(|p| p.doc() == doc)
+                    .map(Postings::term_freq)
+                    .sum()
+            } else {
+                1
+            };
+            return Ok(Some(Self {
+                field_idx,
+                kind: FieldMatcherKind::SinglePrefix(ps),
+                doc,
+                phrase_tf,
+                fieldnorms,
+                norm_lut: pf.norm_lut.clone(),
+            }));
+        }
+
+        // Case 3: multi-token exact, sloppy, or prefix phrase
         let mut exact = Vec::with_capacity(pf.exact_terms.len());
         for (off, term) in &pf.exact_terms {
             match inv.read_postings(term, IndexRecordOption::WithFreqsAndPositions)? {
@@ -893,9 +1030,10 @@ impl PhraseFieldMatcher {
             }
         }
         let (prefix_offset, prefix_postings) = match &pf.prefix_slot {
-            Some((off, terms)) => {
-                let mut ps = Vec::new();
-                for t in terms {
+            Some((off, prefix_str)) => {
+                let terms = expand_segment_prefix_terms(reader, pf.field, prefix_str)?;
+                let mut ps = Vec::with_capacity(terms.len());
+                for t in &terms {
                     if let Some(p) =
                         inv.read_postings(t, IndexRecordOption::WithFreqsAndPositions)?
                         && p.doc() != TERMINATED
@@ -910,40 +1048,47 @@ impl PhraseFieldMatcher {
             }
             None => (0, Vec::new()),
         };
-        let fieldnorms = if scoring_enabled {
-            reader
-                .fieldnorms_readers()
-                .get_field(pf.field)?
-                .unwrap_or_else(|| FieldNormReader::constant(reader.max_doc(), 1))
-        } else {
-            FieldNormReader::constant(reader.max_doc(), 1)
-        };
+
+        let start = exact[0].1.doc();
         let mut m = Self {
             field_idx,
-            positions: vec![Vec::new(); exact.len()],
-            exact,
-            prefix_offset,
-            prefix_postings,
-            prefix_positions: Vec::new(),
-            tmp_positions: Vec::new(),
-            mode,
+            kind: FieldMatcherKind::Multi {
+                positions: vec![Vec::new(); exact.len()],
+                exact,
+                prefix_offset,
+                prefix_postings,
+                prefix_positions: Vec::new(),
+                tmp_positions: Vec::new(),
+                mode,
+            },
             doc: 0,
             phrase_tf: 0,
             fieldnorms,
             norm_lut: pf.norm_lut.clone(),
         };
-        let start = m.exact[0].1.doc();
-        m.doc = m.settle(start);
+        m.doc = m.settle_multi(start);
         Ok((m.doc != TERMINATED).then_some(m))
     }
 
-    fn settle(&mut self, mut target: DocId) -> DocId {
+    fn settle_multi(&mut self, mut target: DocId) -> DocId {
+        let FieldMatcherKind::Multi {
+            exact,
+            prefix_offset,
+            prefix_postings,
+            positions,
+            prefix_positions,
+            tmp_positions,
+            mode,
+        } = &mut self.kind
+        else {
+            unreachable!();
+        };
         loop {
             'all: loop {
                 if target == TERMINATED {
                     return TERMINATED;
                 }
-                for (_, p) in &mut self.exact {
+                for (_, p) in exact.iter_mut() {
                     let d = if p.doc() < target {
                         p.seek(target)
                     } else {
@@ -954,9 +1099,9 @@ impl PhraseFieldMatcher {
                         continue 'all;
                     }
                 }
-                if !self.prefix_postings.is_empty() {
+                if !prefix_postings.is_empty() {
                     let mut min_prefix = TERMINATED;
-                    for p in &mut self.prefix_postings {
+                    for p in prefix_postings.iter_mut() {
                         let d = if p.doc() < target {
                             p.seek(target)
                         } else {
@@ -973,102 +1118,183 @@ impl PhraseFieldMatcher {
                 }
                 break;
             }
-            let count = self.match_count(target);
+            for ((_, p), out) in exact.iter_mut().zip(positions.iter_mut()) {
+                p.positions(out);
+            }
+            let count = match *mode {
+                Bm25fPhraseMode::Exact => count_exact_matches(exact, positions, None),
+                Bm25fPhraseMode::Prefix => {
+                    prefix_positions.clear();
+                    for p in prefix_postings.iter_mut() {
+                        if p.doc() == target {
+                            p.positions(tmp_positions);
+                            prefix_positions.extend_from_slice(tmp_positions);
+                        }
+                    }
+                    prefix_positions.sort_unstable();
+                    prefix_positions.dedup();
+                    if prefix_positions.is_empty() {
+                        0
+                    } else {
+                        count_exact_matches(
+                            exact,
+                            positions,
+                            Some((*prefix_offset, prefix_positions.as_slice())),
+                        )
+                    }
+                }
+                Bm25fPhraseMode::Sloppy(slop) => {
+                    u32::from(within_slop(exact, positions, i64::from(slop)))
+                }
+            };
             if count > 0 {
                 self.phrase_tf = count;
                 return target;
             }
-            target = self.exact[0].1.advance();
+            target = exact[0].1.advance();
         }
     }
 
-    fn match_count(&mut self, target: DocId) -> u32 {
-        for ((_, p), out) in self.exact.iter_mut().zip(&mut self.positions) {
-            p.positions(out);
-        }
-        match self.mode {
-            Bm25fPhraseMode::Exact => self.exact_match_count(false),
-            Bm25fPhraseMode::Prefix => {
-                self.prefix_positions.clear();
-                for p in &mut self.prefix_postings {
-                    if p.doc() == target {
-                        p.positions(&mut self.tmp_positions);
-                        self.prefix_positions.extend_from_slice(&self.tmp_positions);
-                    }
-                }
-                self.prefix_positions.sort_unstable();
-                self.prefix_positions.dedup();
-                if self.prefix_positions.is_empty() {
-                    0
-                } else {
-                    self.exact_match_count(true)
-                }
-            }
-            Bm25fPhraseMode::Sloppy(slop) => u32::from(self.within_slop(i64::from(slop))),
-        }
-    }
-
-    fn exact_match_count(&self, include_prefix: bool) -> u32 {
-        let mut count = 0u32;
-        let first_off = self.exact[0].0;
-        for &p0 in &self.positions[0] {
-            let base = i64::from(p0) - first_off;
-            let mut matched = true;
-            for idx in 1..self.exact.len() {
-                let want = base + self.exact[idx].0;
-                if want < 0 || self.positions[idx].binary_search(&(want as u32)).is_err() {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched && include_prefix {
-                let want = base + self.prefix_offset;
-                if want < 0 || self.prefix_positions.binary_search(&(want as u32)).is_err() {
-                    matched = false;
-                }
-            }
-            if matched {
-                count = count.saturating_add(1);
-            }
-        }
-        count
-    }
-
-    fn within_slop(&self, slop: i64) -> bool {
-        let pos = |i: usize, k: usize| i64::from(self.positions[i][k]) - self.exact[i].0;
-        let mut at = vec![0usize; self.exact.len()];
-        let mut max = (0..at.len()).map(|i| pos(i, 0)).max().unwrap_or(0);
-        loop {
-            let (low, min) = (0..at.len())
-                .map(|i| (i, pos(i, at[i])))
-                .min_by_key(|&(_, p)| p)
-                .unwrap();
-            if max - min <= slop {
-                return true;
-            }
-            at[low] += 1;
-            if at[low] == self.positions[low].len() {
-                return false;
-            }
-            max = max.max(pos(low, at[low]));
-        }
-    }
-
-    fn advance(&mut self) -> DocId {
+    fn advance(&mut self, scoring_enabled: bool) -> DocId {
         if self.doc == TERMINATED {
             return TERMINATED;
         }
-        let next = self.exact[0].1.advance();
-        self.doc = self.settle(next);
-        self.doc
+        match &mut self.kind {
+            FieldMatcherKind::SingleTerm(p) => {
+                self.doc = p.advance();
+                if self.doc != TERMINATED && scoring_enabled {
+                    self.phrase_tf = p.term_freq();
+                }
+                self.doc
+            }
+            FieldMatcherKind::SinglePrefix(ps) => {
+                let cur = self.doc;
+                let mut min_doc = TERMINATED;
+                for p in ps.iter_mut() {
+                    let d = if p.doc() == cur { p.advance() } else { p.doc() };
+                    if d < min_doc {
+                        min_doc = d;
+                    }
+                }
+                self.doc = min_doc;
+                if self.doc != TERMINATED && scoring_enabled {
+                    self.phrase_tf = ps
+                        .iter()
+                        .filter(|p| p.doc() == min_doc)
+                        .map(Postings::term_freq)
+                        .sum();
+                }
+                self.doc
+            }
+            FieldMatcherKind::Multi { exact, .. } => {
+                let next = exact[0].1.advance();
+                self.doc = self.settle_multi(next);
+                self.doc
+            }
+        }
     }
 
-    fn seek(&mut self, target: DocId) -> DocId {
+    fn seek(&mut self, target: DocId, scoring_enabled: bool) -> DocId {
         if target <= self.doc {
             return self.doc;
         }
-        self.doc = self.settle(target);
-        self.doc
+        match &mut self.kind {
+            FieldMatcherKind::SingleTerm(p) => {
+                self.doc = p.seek(target);
+                if self.doc != TERMINATED && scoring_enabled {
+                    self.phrase_tf = p.term_freq();
+                }
+                self.doc
+            }
+            FieldMatcherKind::SinglePrefix(ps) => {
+                let mut min_doc = TERMINATED;
+                for p in ps.iter_mut() {
+                    let d = if p.doc() < target {
+                        p.seek(target)
+                    } else {
+                        p.doc()
+                    };
+                    if d < min_doc {
+                        min_doc = d;
+                    }
+                }
+                self.doc = min_doc;
+                if self.doc != TERMINATED && scoring_enabled {
+                    self.phrase_tf = ps
+                        .iter()
+                        .filter(|p| p.doc() == min_doc)
+                        .map(Postings::term_freq)
+                        .sum();
+                }
+                self.doc
+            }
+            FieldMatcherKind::Multi { .. } => {
+                self.doc = self.settle_multi(target);
+                self.doc
+            }
+        }
+    }
+
+    fn size_hint(&self) -> u32 {
+        match &self.kind {
+            FieldMatcherKind::SingleTerm(p) => p.size_hint(),
+            FieldMatcherKind::SinglePrefix(ps) => {
+                ps.iter().map(DocSet::size_hint).max().unwrap_or(0)
+            }
+            FieldMatcherKind::Multi { exact, .. } => {
+                exact.iter().map(|(_, p)| p.size_hint()).min().unwrap_or(0)
+            }
+        }
+    }
+}
+
+fn count_exact_matches(
+    exact: &[(i64, SegmentPostings)],
+    positions: &[Vec<u32>],
+    prefix_slot: Option<(i64, &[u32])>,
+) -> u32 {
+    let mut count = 0u32;
+    let first_off = exact[0].0;
+    for &p0 in &positions[0] {
+        let base = i64::from(p0) - first_off;
+        let mut matched = true;
+        for idx in 1..exact.len() {
+            let want = base + exact[idx].0;
+            if want < 0 || positions[idx].binary_search(&(want as u32)).is_err() {
+                matched = false;
+                break;
+            }
+        }
+        if matched && let Some((pref_off, pref_pos)) = prefix_slot {
+            let want = base + pref_off;
+            if want < 0 || pref_pos.binary_search(&(want as u32)).is_err() {
+                matched = false;
+            }
+        }
+        if matched {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+fn within_slop(exact: &[(i64, SegmentPostings)], positions: &[Vec<u32>], slop: i64) -> bool {
+    let pos = |i: usize, k: usize| i64::from(positions[i][k]) - exact[i].0;
+    let mut at = vec![0usize; exact.len()];
+    let mut max = (0..at.len()).map(|i| pos(i, 0)).max().unwrap_or(0);
+    loop {
+        let (low, min) = (0..at.len())
+            .map(|i| (i, pos(i, at[i])))
+            .min_by_key(|&(_, p)| p)
+            .unwrap();
+        if max - min <= slop {
+            return true;
+        }
+        at[low] += 1;
+        if at[low] == positions[low].len() {
+            return false;
+        }
+        max = max.max(pos(low, at[low]));
     }
 }
 
@@ -1172,9 +1398,14 @@ impl DocSet for Bm25fPhraseScorer {
             return TERMINATED;
         }
         let cur = self.doc;
+        let scoring_enabled = self.scoring_enabled;
         let mut min_doc = TERMINATED;
         for m in &mut self.matchers {
-            let d = if m.doc == cur { m.advance() } else { m.doc };
+            let d = if m.doc == cur {
+                m.advance(scoring_enabled)
+            } else {
+                m.doc
+            };
             if d < min_doc {
                 min_doc = d;
             }
@@ -1187,10 +1418,11 @@ impl DocSet for Bm25fPhraseScorer {
         if target <= self.doc {
             return self.doc;
         }
+        let scoring_enabled = self.scoring_enabled;
         let mut min_doc = TERMINATED;
         for m in &mut self.matchers {
             let d = if m.doc < target {
-                m.seek(target)
+                m.seek(target, scoring_enabled)
             } else {
                 m.doc
             };
@@ -1209,7 +1441,7 @@ impl DocSet for Bm25fPhraseScorer {
     fn size_hint(&self) -> u32 {
         self.matchers
             .iter()
-            .filter_map(|m| m.exact.iter().map(|(_, p)| p.size_hint()).min())
+            .map(PhraseFieldMatcher::size_hint)
             .max()
             .unwrap_or(0)
     }

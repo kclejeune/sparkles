@@ -1709,3 +1709,439 @@ fn dictionary_init_retry_and_fingerprint_verification_on_reopen() {
         Err(EntityError::DictionaryChanged { ref analyzer, .. }) if analyzer == "zh-dict"
     ));
 }
+
+/// R2 P1 #1: Failed create (including late Tantivy failure with `writer_heap_bytes: usize::MAX`)
+/// never deletes pre-existing sentinel files, leaves no blocking lock on interruption, and
+/// allows clean retry.
+#[test]
+fn failed_init_preserves_sentinel_and_recovers_after_interruption() {
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
+
+    // 1. Pre-existing sentinel file & nested directory must NEVER be deleted on failed create
+    let sentinel_dir = TempDir::new("sentinel-keep");
+    let sentinel_file = sentinel_dir.path().join("sentinel.txt");
+    let nested_dir = sentinel_dir.path().join("nested");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    let nested_file = nested_dir.join("keep.txt");
+    std::fs::write(&sentinel_file, b"important user data").unwrap();
+    std::fs::write(&nested_file, b"nested user data").unwrap();
+
+    let bad_budget = EntityMemoryBudget {
+        writer_heap_bytes: usize::MAX,
+        ..test_budget()
+    };
+    assert!(EntityIndex::create_with_budget(sentinel_dir.path(), cfg.clone(), bad_budget).is_err());
+    assert_eq!(
+        std::fs::read(&sentinel_file).unwrap(),
+        b"important user data"
+    );
+    assert_eq!(std::fs::read(&nested_file).unwrap(), b"nested user data");
+
+    // 2. Late Tantivy writer failure (`usize::MAX` heap) on an empty dir cleans up its
+    //    own staging dir, leaves target clean, and retry with a valid budget succeeds!
+    let retry_dir = TempDir::new("retry-after-tantivy-err");
+    assert!(EntityIndex::create_with_budget(retry_dir.path(), cfg.clone(), bad_budget).is_err());
+    assert!(
+        std::fs::read_dir(retry_dir.path())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    // 3. Simulated abrupt exit leaving an orphaned sibling staging directory does not
+    //    block subsequent create or open!
+    let orphan_stage = retry_dir.path().parent().unwrap().join(format!(
+        ".{}.init.999999.0",
+        retry_dir.path().file_name().unwrap().to_str().unwrap()
+    ));
+    std::fs::create_dir_all(&orphan_stage).unwrap();
+    std::fs::write(orphan_stage.join("meta.json"), b"partial").unwrap();
+
+    {
+        let mut idx =
+            EntityIndex::create_with_budget(retry_dir.path(), cfg, test_budget()).unwrap();
+        idx.upsert_entity(
+            EntityDocument::new(EntityId::new("ex:ok")).with_field("title", "recovered"),
+        )
+        .unwrap();
+        idx.commit().unwrap();
+    }
+    let reopened = EntityIndex::open_read_only(retry_dir.path()).unwrap();
+    assert_eq!(
+        subjects(
+            &reopened
+                .search("recovered", &EntitySearchOptions::new())
+                .unwrap()
+        ),
+        vec!["ex:ok"]
+    );
+    let _ = std::fs::remove_dir_all(&orphan_stage);
+}
+
+/// R2 P2 #1: Live distinct-entity DF excludes deleted document versions when merges are
+/// disabled, keeping rarity ordering invariant before and after merges.
+#[test]
+fn bm25f_live_df_ignores_deleted_versions_with_merges_disabled() {
+    let cfg = EntityConfig::new(vec![
+        EntityFieldConfig::new("title", ["ex:title"]).with_boost(1.0),
+        EntityFieldConfig::new("note", ["ex:note"]).with_boost(1.0),
+    ])
+    .with_bm25f(Bm25fParams { k1: 0.0, b: 0.0 });
+
+    let mut idx = EntityIndex::in_ram_with_budget(cfg, test_budget()).unwrap();
+    idx.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy))
+        .unwrap();
+
+    // 10 live entities: 4 match "quokka", 5 match "wombat", 1 matches "filler"
+    for i in 0..4 {
+        idx.upsert_entity(
+            EntityDocument::new(EntityId::new(format!("ex:q{i}")))
+                .with_field("title", "quokka")
+                .with_field("note", "v1"),
+        )
+        .unwrap();
+    }
+    for i in 0..5 {
+        idx.upsert_entity(
+            EntityDocument::new(EntityId::new(format!("ex:w{i}")))
+                .with_field("title", "wombat")
+                .with_field("note", "v1"),
+        )
+        .unwrap();
+    }
+    idx.upsert_entity(
+        EntityDocument::new(EntityId::new("ex:other"))
+            .with_field("title", "filler")
+            .with_field("note", "v1"),
+    )
+    .unwrap();
+    idx.commit().unwrap();
+
+    // Rewrite the 4 quokka entities without changing `title` (creating 4 deleted physical
+    // quokka postings in segment 0 alongside 4 live postings in segment 1).
+    for i in 0..4 {
+        idx.set_field(
+            &EntityId::new(format!("ex:q{i}")),
+            "note",
+            vec!["v2".into()],
+        )
+        .unwrap();
+    }
+    idx.commit().unwrap();
+
+    // Live DF(quokka) = 4 < live DF(wombat) = 5 (physical counts are 8 vs 5).
+    // With k1=0, quokka MUST still strictly outscore wombat!
+    let hits = idx
+        .search("title:quokka OR title:wombat", &EntitySearchOptions::new())
+        .unwrap();
+    assert_eq!(hits.len(), 9);
+    let q_score = hits.iter().find(|h| h.id.subject == "ex:q0").unwrap().score;
+    let w_score = hits.iter().find(|h| h.id.subject == "ex:w0").unwrap().score;
+    assert!(
+        q_score > w_score,
+        "live DF(quokka)=4 (score={q_score}) must outscore live DF(wombat)=5 (score={w_score}) even with deleted postings"
+    );
+}
+
+/// R2 P2 #2: Mixed-analyzer phrases where one field drops a stop word (1 token) and
+/// another retains 2 tokens share one BM25F saturation.
+#[test]
+fn bm25f_mixed_analyzer_phrase_shares_single_saturation() {
+    let cfg_flat = EntityConfig::new(vec![
+        EntityFieldConfig::new("title", ["ex:title"]).with_boost(2.0), // standard: keeps "the"
+        EntityFieldConfig::new("body", ["ex:body"])
+            .with_analyzer(Analyzer::EnglishLucene) // drops "the"
+            .with_boost(1.0),
+    ])
+    .with_bm25f(Bm25fParams { k1: 0.0, b: 0.0 });
+
+    let mut idx = EntityIndex::in_ram_with_budget(cfg_flat, test_budget()).unwrap();
+    idx.upsert_entity(
+        EntityDocument::new(EntityId::new("ex:title_only"))
+            .with_field("title", "the quick brown")
+            .with_field("body", "unrelated words"),
+    )
+    .unwrap();
+    idx.upsert_entity(
+        EntityDocument::new(EntityId::new("ex:both"))
+            .with_field("title", "the quick brown")
+            .with_field("body", "the quick brown"),
+    )
+    .unwrap();
+    idx.upsert_entity(
+        EntityDocument::new(EntityId::new("ex:body_only"))
+            .with_field("title", "unrelated words")
+            .with_field("body", "the quick brown"),
+    )
+    .unwrap();
+    idx.commit().unwrap();
+
+    // Both `"the quick"` (2 tokens in title, 1 token in body) and `"the qui"*` (2-token
+    // prefix in title, 1-token prefix in body) must saturate as ONE BM25F query.
+    for q in [r#""the quick""#, r#""the qui"*"#] {
+        let hits = idx.search(q, &EntitySearchOptions::new()).unwrap();
+        assert_eq!(hits.len(), 3, "query {q}");
+        assert!(
+            (hits[0].score - hits[1].score).abs() < 1e-5
+                && (hits[1].score - hits[2].score).abs() < 1e-5,
+            "k1=0,b=0 mixed-analyzer phrase {q} must share single saturation: {hits:?}"
+        );
+    }
+
+    // With k1=1.2, b=0.75: sub-additive single saturation across mixed fields
+    let cfg_sat = EntityConfig::new(vec![
+        EntityFieldConfig::new("title", ["ex:title"]).with_boost(2.0),
+        EntityFieldConfig::new("body", ["ex:body"])
+            .with_analyzer(Analyzer::EnglishLucene)
+            .with_boost(1.0),
+    ]);
+    let mut idx2 = EntityIndex::in_ram_with_budget(cfg_sat, test_budget()).unwrap();
+    idx2.upsert_entity(
+        EntityDocument::new(EntityId::new("ex:title_only"))
+            .with_field("title", "the quick")
+            .with_field("body", "other text"),
+    )
+    .unwrap();
+    idx2.upsert_entity(
+        EntityDocument::new(EntityId::new("ex:both"))
+            .with_field("title", "the quick")
+            .with_field("body", "the quick"),
+    )
+    .unwrap();
+    idx2.upsert_entity(
+        EntityDocument::new(EntityId::new("ex:body_only"))
+            .with_field("title", "other text")
+            .with_field("body", "the quick"),
+    )
+    .unwrap();
+    idx2.commit().unwrap();
+
+    let hits = idx2
+        .search(r#""the quick""#, &EntitySearchOptions::new())
+        .unwrap();
+    let s_both = hits
+        .iter()
+        .find(|h| h.id.subject == "ex:both")
+        .unwrap()
+        .score;
+    let s_title = hits
+        .iter()
+        .find(|h| h.id.subject == "ex:title_only")
+        .unwrap()
+        .score;
+    let s_body = hits
+        .iter()
+        .find(|h| h.id.subject == "ex:body_only")
+        .unwrap()
+        .score;
+    assert!(s_both > s_title);
+    assert!(s_both < s_title + s_body);
+}
+
+/// R2 P2 #3: Multi-token phrase prefixes expand up to 50 completions per segment so
+/// later segments are never starved by earlier segments.
+#[test]
+fn bm25f_phrase_prefix_expands_50_completions_per_segment() {
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["ex:title"])]);
+    let mut idx = EntityIndex::in_ram_with_budget(cfg, test_budget()).unwrap();
+    idx.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy))
+        .unwrap();
+
+    // Segment 0: 50 disjoint `broa00..broa49` completions, with target phrase on `broa49`
+    let seg0_docs = (0..50).map(|i| {
+        let text = if i == 49 {
+            format!("quick broa{i:02}")
+        } else {
+            format!("other broa{i:02}")
+        };
+        EntityDocument::new(EntityId::new(format!("ex:s0-{i:02}"))).with_field("title", text)
+    });
+    idx.index_entities_streaming(seg0_docs).unwrap();
+    idx.commit().unwrap();
+
+    // Segment 1: 50 disjoint `brob00..brob49` completions, with target phrase on `brob49`
+    let seg1_docs = (0..50).map(|i| {
+        let text = if i == 49 {
+            format!("quick brob{i:02}")
+        } else {
+            format!("other brob{i:02}")
+        };
+        EntityDocument::new(EntityId::new(format!("ex:s1-{i:02}"))).with_field("title", text)
+    });
+    idx.index_entities_streaming(seg1_docs).unwrap();
+    idx.commit().unwrap();
+
+    let hits = idx
+        .search(r#""quick bro"*"#, &EntitySearchOptions::new())
+        .unwrap();
+    assert_eq!(
+        subjects(&hits),
+        vec!["ex:s0-49", "ex:s1-49"],
+        "both segments must receive their own 50-completion prefix expansion budget"
+    );
+}
+
+/// R2 P2 #4: Incremental `commit()` enforces `max_pending_deletes` before draining the
+/// staging map, preserving staged mutations on rejection.
+#[test]
+fn incremental_commit_enforces_max_pending_deletes_preserving_staging() {
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
+    let budget = EntityMemoryBudget {
+        writer_heap_bytes: MIN_WRITER_HEAP_BYTES,
+        max_staging_bytes: 1024 * 1024,
+        max_pending_deletes: 1,
+        max_hits: 1000,
+    };
+    let mut idx = EntityIndex::in_ram_with_budget(cfg, budget).unwrap();
+
+    // Brand-new entities require 0 deletes, so committing 2 new entities succeeds
+    idx.upsert_entity(EntityDocument::new(EntityId::new("ex:a")).with_field("title", "alpha"))
+        .unwrap();
+    idx.upsert_entity(EntityDocument::new(EntityId::new("ex:b")).with_field("title", "beta"))
+        .unwrap();
+    idx.commit().unwrap();
+    assert_eq!(idx.num_entities().unwrap(), 2);
+
+    // Staging deletion of BOTH committed entities exceeds max_pending_deletes=1 on commit
+    idx.delete_entity(&EntityId::new("ex:a")).unwrap();
+    idx.delete_entity(&EntityId::new("ex:b")).unwrap();
+    let staged_before = idx.staging_bytes();
+    assert!(staged_before > 0);
+
+    assert!(matches!(
+        idx.commit(),
+        Err(EntityError::MemoryBudgetExceeded {
+            used_bytes: 2,
+            limit_bytes: 1
+        })
+    ));
+    // Staging map must be completely preserved, pending_deletes stays 0, committed docs intact
+    assert_eq!(idx.staging_bytes(), staged_before);
+    assert_eq!(idx.pending_deletes(), 0);
+    assert_eq!(idx.num_entities().unwrap(), 2);
+
+    // Rolling back and deleting 1 entity per commit succeeds within budget=1
+    idx.rollback().unwrap();
+    idx.delete_entity(&EntityId::new("ex:a")).unwrap();
+    idx.commit().unwrap();
+    assert_eq!(idx.num_entities().unwrap(), 1);
+    idx.delete_entity(&EntityId::new("ex:b")).unwrap();
+    idx.commit().unwrap();
+    assert_eq!(idx.num_entities().unwrap(), 0);
+}
+
+/// R2 P2 #5: Real F03 v2 schema (`key`, `s`, `p`, `o` fast literal key, `g`, `lang`,
+/// non-stored `text`, no `entity.meta`), unambiguous `urn:x-sparkles:rawkey:61` IRI, and
+/// `include_fields: true` populated from fast `o` vocabulary keys.
+#[test]
+fn legacy_v2_real_f03_schema_rawkey_iri_and_include_fields_from_o() {
+    use tantivy::schema::{
+        BytesOptions, FAST, IndexRecordOption, STRING, Schema, TextFieldIndexing, TextOptions,
+    };
+
+    let dir = TempDir::new("real-f03-v2");
+    {
+        // Exact F03 format-2 schema from crates/sparkles-core/src/text.rs:1052-1082
+        let mut sb = Schema::builder();
+        let bytes_indexed = BytesOptions::default().set_indexed();
+        let key = sb.add_bytes_field("key", bytes_indexed.clone());
+        let s = sb.add_bytes_field("s", bytes_indexed.set_fast());
+        let p = sb.add_text_field("p", STRING | FAST);
+        let o = sb.add_bytes_field("o", BytesOptions::default().set_fast());
+        let g = sb.add_text_field("g", STRING | FAST);
+        let lang = sb.add_text_field("lang", STRING);
+        let text = sb.add_text_field(
+            "text",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer("sparkles_standard")
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            ),
+        );
+        let index = tantivy::Index::create_in_dir(dir.path(), sb.build()).unwrap();
+        index
+            .tokenizers()
+            .register("sparkles_standard", standard_analyzer());
+        let mut writer: tantivy::IndexWriter = index
+            .writer_with_num_threads(1, MIN_WRITER_HEAP_BYTES)
+            .unwrap();
+
+        // 1. Real IRI colliding with `urn:x-sparkles:rawkey:61`
+        let mut d1 = tantivy::TantivyDocument::default();
+        d1.add_bytes(key, b"k1");
+        d1.add_bytes(s, b"<urn:x-sparkles:rawkey:61");
+        d1.add_text(p, "http://www.w3.org/2000/01/rdf-schema#label");
+        d1.add_bytes(o, b"\"Alpha Quokka\xFF@en");
+        d1.add_text(g, DEFAULT_GRAPH_IRI);
+        d1.add_text(lang, "en");
+        d1.add_text(text, "Alpha Quokka");
+        writer.add_document(d1).unwrap();
+
+        // 2. Decoy with plain `s = b"a"` (0x61) — must NOT match `with_subject("urn:x-sparkles:rawkey:61")`
+        let mut d2 = tantivy::TantivyDocument::default();
+        d2.add_bytes(key, b"k2");
+        d2.add_bytes(s, b"a");
+        d2.add_text(p, "http://www.w3.org/2000/01/rdf-schema#label");
+        d2.add_bytes(o, b"\"Decoy Quokka\xFF");
+        d2.add_text(g, DEFAULT_GRAPH_IRI);
+        d2.add_text(text, "Decoy Quokka");
+        writer.add_document(d2).unwrap();
+
+        // 3. Second literal for `<urn:x-sparkles:rawkey:61` (multi-literal quad granularity)
+        let mut d3 = tantivy::TantivyDocument::default();
+        d3.add_bytes(key, b"k3");
+        d3.add_bytes(s, b"<urn:x-sparkles:rawkey:61");
+        d3.add_text(p, "http://www.w3.org/2000/01/rdf-schema#comment");
+        d3.add_bytes(o, b"\"Second Quokka Literal\xFF");
+        d3.add_text(g, DEFAULT_GRAPH_IRI);
+        d3.add_text(text, "Second Quokka Literal");
+        writer.add_document(d3).unwrap();
+
+        let mut prepared = writer.prepare_commit().unwrap();
+        prepared.set_payload(r#"{"format":2,"seq":7,"epoch":1,"config":"abc"}"#);
+        prepared.commit().unwrap();
+    }
+
+    // Open WITHOUT any `entity.meta` — pure F03 format-2 directory
+    let idx = EntityIndex::open(dir.path()).unwrap();
+    assert_eq!(idx.format_version(), LEGACY_FORMAT_VERSION_V2);
+    assert!(idx.is_read_only());
+
+    // Filtering by `urn:x-sparkles:rawkey:61` matches ONLY the real IRI's 2 quads (not decoy `b"a"`)
+    // AND `include_fields: true` recovers full original literals from fast column `o`!
+    let hits = idx
+        .search(
+            "quokka",
+            &EntitySearchOptions::new()
+                .with_subject("urn:x-sparkles:rawkey:61")
+                .with_include_fields(true),
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(
+        hits.iter()
+            .all(|h| h.id.subject == "urn:x-sparkles:rawkey:61")
+    );
+    let mut lits: Vec<String> = hits
+        .iter()
+        .flat_map(|h| h.fields.as_ref().unwrap()["text"].clone())
+        .collect();
+    lits.sort();
+    assert_eq!(lits, vec!["Alpha Quokka", "Second Quokka Literal"]);
+
+    // Streaming `include_fields: true` also decodes fast `o` cleanly
+    let mut streamed_lits = Vec::new();
+    idx.stream_matches(
+        "quokka",
+        &EntitySearchOptions::new()
+            .with_subject("urn:x-sparkles:rawkey:61")
+            .with_include_fields(true),
+        |h| {
+            streamed_lits.extend(h.fields.unwrap()["text"].clone());
+            Ok(true)
+        },
+    )
+    .unwrap();
+    streamed_lits.sort();
+    assert_eq!(streamed_lits, vec!["Alpha Quokka", "Second Quokka Literal"]);
+}

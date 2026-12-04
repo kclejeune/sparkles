@@ -1318,9 +1318,7 @@ impl MultiFieldBuilder<'_> {
                 }
             }
             Ast::Phrase { text, slop, prefix } => {
-                let mut single_term_specs = Vec::new();
                 let mut phrase_specs = Vec::new();
-                let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];
                     let toks = f.tokens(text);
@@ -1343,35 +1341,33 @@ impl MultiFieldBuilder<'_> {
                     } else {
                         self.mark_words(&f.name, toks.iter().map(|(_, t)| t.as_str()));
                     }
-                    match (terms.len(), prefix) {
-                        (0, _) => {}
-                        (1, false) => {
-                            single_term_specs.push(super::bm25f::Bm25fFieldSpec {
-                                field: f.field,
-                                terms: vec![f.term(&toks[0].1)],
-                                weight: f.boost,
-                                b: f.b,
-                            });
-                        }
-                        (1, true) => {
-                            let re = format!("{}.*", regex::escape(&toks[0].1));
-                            let q =
-                                Box::new(RegexQuery::from_pattern(&re, f.field).map_err(|e| {
-                                    format!("invalid regular expression /{re}/: {e}")
-                                })?);
-                            parts.push(f.boost_query(q));
-                        }
-                        (_, _) => {
-                            phrase_specs.push(super::bm25f::Bm25fPhraseFieldSpec {
-                                field: f.field,
-                                terms,
-                                weight: f.boost,
-                                b: f.b,
-                            });
-                        }
+                    if !terms.is_empty() {
+                        phrase_specs.push(super::bm25f::Bm25fPhraseFieldSpec {
+                            field: f.field,
+                            terms,
+                            weight: f.boost,
+                            b: f.b,
+                        });
                     }
                 }
-                if !phrase_specs.is_empty() {
+                if phrase_specs.is_empty() {
+                    None
+                } else if !*prefix && phrase_specs.iter().all(|s| s.terms.len() == 1) {
+                    let specs = phrase_specs
+                        .into_iter()
+                        .map(|s| super::bm25f::Bm25fFieldSpec {
+                            field: s.field,
+                            terms: s.terms.into_iter().map(|(_, t)| t).collect(),
+                            weight: s.weight,
+                            b: s.b,
+                        })
+                        .collect();
+                    Some(Box::new(super::bm25f::Bm25fTermQuery::new(
+                        specs,
+                        self.k1,
+                        self.doc_count_term.clone(),
+                    )))
+                } else {
                     let mode = if *prefix {
                         super::bm25f::Bm25fPhraseMode::Prefix
                     } else if *slop == 0 {
@@ -1379,21 +1375,13 @@ impl MultiFieldBuilder<'_> {
                     } else {
                         super::bm25f::Bm25fPhraseMode::Sloppy(*slop)
                     };
-                    parts.push(Box::new(super::bm25f::Bm25fPhraseQuery::new(
+                    Some(Box::new(super::bm25f::Bm25fPhraseQuery::new(
                         phrase_specs,
                         mode,
                         self.k1,
                         self.doc_count_term.clone(),
-                    )?));
+                    )?))
                 }
-                if !single_term_specs.is_empty() {
-                    parts.push(Box::new(super::bm25f::Bm25fTermQuery::new(
-                        single_term_specs,
-                        self.k1,
-                        self.doc_count_term.clone(),
-                    )));
-                }
-                Self::combine_disjunction(parts)
             }
             Ast::Wildcard(chars) => {
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();

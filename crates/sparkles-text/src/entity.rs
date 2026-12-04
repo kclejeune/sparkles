@@ -1318,25 +1318,43 @@ pub(crate) fn decode_legacy_subject_key(bytes: &[u8]) -> String {
 }
 
 /// Produces the candidate legacy `s` term-key byte encodings matching `subject`.
+///
+/// Always includes the real Sparkles NamedNode encoding (`b"<" + subject`) so IRIs such as
+/// `urn:x-sparkles:rawkey:61` match unambiguously, and only adds raw-decoded binary keys
+/// when the decoded bytes are non-UTF-8 (which can never collide with a valid UTF-8 IRI).
 #[cfg(any(feature = "text", test))]
 pub(crate) fn encode_legacy_subject_keys(subject: &str) -> Vec<Vec<u8>> {
-    if let Some(hex) = subject.strip_prefix(RAW_KEY_PREFIX)
-        && let Some(raw) = hex_decode(hex)
-    {
-        return vec![raw];
-    }
-    if let Some(hex) = subject.strip_prefix("_:b")
-        && let Ok(id) = u64::from_str_radix(hex, 16)
-    {
-        let mut key = Vec::with_capacity(9);
-        key.push(b'_');
-        key.extend_from_slice(&id.to_be_bytes());
-        return vec![key, subject.as_bytes().to_vec()];
-    }
     let mut iri_key = Vec::with_capacity(1 + subject.len());
     iri_key.push(b'<');
     iri_key.extend_from_slice(subject.as_bytes());
-    vec![iri_key, subject.as_bytes().to_vec()]
+    let mut keys = vec![iri_key, subject.as_bytes().to_vec()];
+
+    if let Some(hex) = subject.strip_prefix("_:b")
+        && let Ok(id) = u64::from_str_radix(hex, 16)
+    {
+        let mut bn_key = Vec::with_capacity(9);
+        bn_key.push(b'_');
+        bn_key.extend_from_slice(&id.to_be_bytes());
+        keys.push(bn_key);
+    } else if let Some(hex) = subject.strip_prefix(RAW_KEY_PREFIX)
+        && let Some(raw) = hex_decode(hex)
+        && std::str::from_utf8(&raw).is_err()
+    {
+        keys.push(raw);
+    }
+    keys
+}
+
+/// Decodes a legacy F03 literal vocabulary key (`b'"' || lex_utf8 || 0xFF || suffix`)
+/// into its lexical string form.
+#[cfg(any(feature = "text", test))]
+pub(crate) fn decode_legacy_literal_key(bytes: &[u8]) -> Option<String> {
+    let rest = bytes.strip_prefix(b"\"")?;
+    let lex = match rest.iter().position(|&b| b == 0xFF) {
+        Some(i) => &rest[..i],
+        None => rest,
+    };
+    std::str::from_utf8(lex).ok().map(str::to_owned)
 }
 
 // ------------------------------------------------------------ Tantivy backend --
@@ -1368,7 +1386,6 @@ mod index_impl {
 
     const STANDARD_TOKENIZER: &str = "sparkles_standard";
     const DOC_KIND_ENTITY: &str = "entity";
-    const CREATE_LOCK_FILE: &str = ".entity.create.lock";
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1447,62 +1464,49 @@ mod index_impl {
         }
     }
 
-    /// RAII exclusive creation lock (`O_CREAT | O_EXCL`) that cleans up partial artifacts
-    /// if initialization fails before being disarmed.
-    struct CreateGuard {
-        dir: PathBuf,
-        lock_path: PathBuf,
-        cleanup_on_drop: bool,
+    /// RAII guard owning an isolated sibling staging directory used during `create`.
+    /// Never modifies or deletes anything inside the caller's target directory.
+    struct StageDirGuard {
+        stage_dir: PathBuf,
+        active: bool,
     }
 
-    impl CreateGuard {
-        fn acquire(dir: &Path) -> Result<Self> {
-            std::fs::create_dir_all(dir)?;
-            let lock_path = dir.join(CREATE_LOCK_FILE);
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(_) => Ok(Self {
-                    dir: dir.to_path_buf(),
-                    lock_path,
-                    cleanup_on_drop: false,
-                }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(EntityError::Index(
-                    "concurrent entity index creation already in progress".into(),
-                )),
-                Err(e) => Err(EntityError::Io(e)),
-            }
+    impl StageDirGuard {
+        fn create_sibling(target_dir: &Path) -> Result<Self> {
+            let trimmed: PathBuf = target_dir.components().collect();
+            let base_name = trimmed
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("entity-index");
+            let parent = match trimmed.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            std::fs::create_dir_all(parent)?;
+            let pid = std::process::id();
+            let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            let stage_dir = parent.join(format!(".{base_name}.init.{pid}.{seq}"));
+            std::fs::create_dir(&stage_dir)?;
+            Ok(Self {
+                stage_dir,
+                active: true,
+            })
         }
 
-        fn arm_cleanup(&mut self) {
-            self.cleanup_on_drop = true;
+        fn path(&self) -> &Path {
+            &self.stage_dir
         }
 
         fn disarm(&mut self) {
-            self.cleanup_on_drop = false;
+            self.active = false;
         }
     }
 
-    impl Drop for CreateGuard {
+    impl Drop for StageDirGuard {
         fn drop(&mut self) {
-            if self.cleanup_on_drop
-                && let Ok(entries) = std::fs::read_dir(&self.dir)
-            {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path == self.lock_path {
-                        continue;
-                    }
-                    if path.is_dir() {
-                        let _ = std::fs::remove_dir_all(&path);
-                    } else {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                }
+            if self.active {
+                let _ = std::fs::remove_dir_all(&self.stage_dir);
             }
-            let _ = std::fs::remove_file(&self.lock_path);
         }
     }
 
@@ -1523,6 +1527,9 @@ mod index_impl {
         present: Option<Field>,
         /// Lossless stored binary map of original field values (`_raw_fields` in v3).
         raw_fields: Option<Field>,
+        /// Legacy F03 v1/v2 object literal key field (`o`), fast on v2 and stored on v1.
+        legacy_object: Option<Field>,
+        legacy_object_is_fast: bool,
         /// Logical field definitions paired with their Tantivy schema `Field`.
         text_fields: Vec<(EntityFieldConfig, Field)>,
     }
@@ -1583,6 +1590,8 @@ mod index_impl {
             use_fast_id_fields: true,
             present: Some(present),
             raw_fields: Some(raw_fields),
+            legacy_object: None,
+            legacy_object_is_fast: false,
             text_fields,
         };
         (schema, fields)
@@ -1619,6 +1628,8 @@ mod index_impl {
             use_fast_id_fields,
             present: Some(present),
             raw_fields: Some(raw_fields),
+            legacy_object: None,
+            legacy_object_is_fast: false,
             text_fields,
         })
     }
@@ -1632,6 +1643,9 @@ mod index_impl {
         let subject = get("s")?;
         let graph = get("g")?;
         let text = get("text")?;
+        let legacy_object = schema.get_field("o").ok();
+        let legacy_object_is_fast =
+            legacy_object.is_some_and(|f| schema.get_field_entry(f).is_fast());
         let use_fast_id_fields =
             schema.get_field_entry(subject).is_fast() && schema.get_field_entry(graph).is_fast();
         let fcfg = config
@@ -1649,6 +1663,8 @@ mod index_impl {
             use_fast_id_fields,
             present: None,
             raw_fields: None,
+            legacy_object,
+            legacy_object_is_fast,
             text_fields: vec![(fcfg, text)],
         })
     }
@@ -1903,9 +1919,9 @@ mod index_impl {
 
         /// Creates a new persistent multi-field entity index at `dir` (format version 3).
         ///
-        /// Validates configuration and required dictionaries before touching disk, uses an
-        /// atomic exclusive lock to prevent concurrent creators from clobbering an existing
-        /// index, and cleans up partial state if initialization fails so retries succeed.
+        /// Initializes inside an isolated sibling staging directory and atomically renames
+        /// it into `dir` (which must not exist or must be empty). Never deletes unrelated
+        /// entries inside `dir` and leaves no lock file in `dir` on abrupt exit.
         pub fn create(dir: impl AsRef<Path>, config: EntityConfig) -> Result<Self> {
             Self::create_with_budget(dir, config, EntityMemoryBudget::default())
         }
@@ -1918,55 +1934,59 @@ mod index_impl {
         ) -> Result<Self> {
             config.validate()?;
             budgets.validate()?;
-            // Validate/load required dictionaries before touching the target directory.
+            // Validate/load required dictionaries before touching the filesystem.
             let ResolvedDictionaries {
                 fingerprints: dictionaries,
                 tokenizers: dict_tokenizers,
             } = resolve_dictionaries(&config, None)?;
 
             let dir = dir.as_ref();
-            let mut guard = CreateGuard::acquire(dir)?;
-            if dir.join(META_FILE_NAME).exists() || dir.join("meta.json").exists() {
+            if dir.exists() {
+                if !dir.is_dir() {
+                    return Err(EntityError::Index(format!(
+                        "target path {} exists and is not a directory",
+                        dir.display()
+                    )));
+                }
+                if std::fs::read_dir(dir)?.next().is_some() {
+                    return Err(EntityError::Index(format!(
+                        "target directory {} is not empty",
+                        dir.display()
+                    )));
+                }
+            }
+
+            // Build the entire initial index inside an owned sibling staging directory so
+            // any failure (including late Tantivy writer errors) or abrupt exit never
+            // leaves partial state or deletes pre-existing files in `dir`.
+            let mut stage = StageDirGuard::create_sibling(dir)?;
+            {
+                let (schema, _) = build_v3_schema(&config);
+                let stage_index =
+                    Index::create_in_dir(stage.path(), schema).map_err(tantivy_err)?;
+                register_tokenizers(&stage_index, dict_tokenizers);
+                let mut stage_writer: IndexWriter = stage_index
+                    .writer_with_num_threads(1, budgets.writer_heap_bytes)
+                    .map_err(tantivy_err)?;
+                let mut prepared = stage_writer.prepare_commit().map_err(tantivy_err)?;
+                prepared.set_payload(&v3_payload(&config));
+                prepared.commit().map_err(tantivy_err)?;
+                drop(stage_writer);
+                write_meta_atomic(stage.path(), ENTITY_FORMAT_VERSION, &config, &dictionaries)?;
+            }
+
+            // Atomically publish `stage` into `dir`. On POSIX this fails with ENOTEMPTY /
+            // EEXIST if a concurrent creator or unrelated file populated `dir` in the
+            // meantime, leaving `dir` untouched while `stage` cleans up only itself.
+            if let Err(e) = std::fs::rename(stage.path(), dir) {
                 return Err(EntityError::Index(format!(
-                    "entity index already exists at {}",
+                    "failed to publish entity index at {} (concurrent creation or non-empty target): {e}",
                     dir.display()
                 )));
             }
-            guard.arm_cleanup();
+            stage.disarm();
 
-            let (schema, fields) = build_v3_schema(&config);
-            let index = Index::create_in_dir(dir, schema).map_err(tantivy_err)?;
-            register_tokenizers(&index, dict_tokenizers);
-            let mut writer = index
-                .writer_with_num_threads(1, budgets.writer_heap_bytes)
-                .map_err(tantivy_err)?;
-            let mut prepared = writer.prepare_commit().map_err(tantivy_err)?;
-            prepared.set_payload(&v3_payload(&config));
-            prepared.commit().map_err(tantivy_err)?;
-            write_meta_atomic(dir, ENTITY_FORMAT_VERSION, &config, &dictionaries)?;
-            let reader = index
-                .reader_builder()
-                .reload_policy(ReloadPolicy::Manual)
-                .try_into()
-                .map_err(tantivy_err)?;
-
-            guard.disarm();
-            Ok(Self {
-                dir: Some(dir.to_path_buf()),
-                format_version: ENTITY_FORMAT_VERSION,
-                config,
-                dictionaries,
-                budgets,
-                index,
-                reader,
-                writer: Some(writer),
-                fields,
-                staging: FxHashMap::default(),
-                staging_bytes: 0,
-                has_uncommitted_stream: false,
-                stream_bloom: StreamBloom::new(),
-                pending_deletes: 0,
-            })
+            Self::open_inner(dir, budgets, false)
         }
 
         /// Opens an existing persistent index at `dir`.
@@ -1995,11 +2015,6 @@ mod index_impl {
 
         fn open_inner(dir: &Path, budgets: EntityMemoryBudget, read_only: bool) -> Result<Self> {
             budgets.validate()?;
-            if dir.join(CREATE_LOCK_FILE).exists() {
-                return Err(EntityError::Index(
-                    "entity index initialization is still in progress".into(),
-                ));
-            }
             let meta_path = dir.join(META_FILE_NAME);
             let decoded_meta = if meta_path.exists() {
                 let bytes = std::fs::read(&meta_path)?;
@@ -2287,6 +2302,46 @@ mod index_impl {
             };
             let tdoc: TantivyDocument = searcher.doc(addr).map_err(tantivy_err)?;
             Ok(Some(self.extract_stored_entity(id.clone(), &tdoc)?))
+        }
+
+        fn load_hit_fields(
+            &self,
+            searcher: &Searcher,
+            addr: DocAddress,
+            id: &EntityId,
+        ) -> Result<BTreeMap<String, Vec<String>>> {
+            // Format 3: read lossless `_raw_fields` from the doc store.
+            if self.fields.raw_fields.is_some() {
+                let tdoc: TantivyDocument = searcher.doc(addr).map_err(tantivy_err)?;
+                return Ok(self.extract_stored_entity(id.clone(), &tdoc)?.fields);
+            }
+            // Legacy F03 v2: `text` is indexed without storing, while the original literal
+            // vocabulary key lives in fast column `o`.
+            if self.fields.legacy_object_is_fast {
+                let seg = searcher.segment_reader(addr.segment_ord);
+                if let Some(o_col) = seg.fast_fields().bytes("o").map_err(tantivy_err)? {
+                    let mut buf = Vec::new();
+                    if let Some(ord) = o_col.term_ords(addr.doc_id).next() {
+                        o_col.ord_to_bytes(ord, &mut buf)?;
+                        if let Some(lex) = decode_legacy_literal_key(&buf) {
+                            let mut fields = BTreeMap::new();
+                            fields.insert("text".into(), vec![lex]);
+                            return Ok(fields);
+                        }
+                    }
+                }
+            }
+            // Legacy F03 v1 (stored `o` bytes) or stored `text` fallback.
+            let tdoc: TantivyDocument = searcher.doc(addr).map_err(tantivy_err)?;
+            if let Some(o_field) = self.fields.legacy_object
+                && let Some(bytes) = tdoc.get_first(o_field).and_then(|v| v.as_bytes())
+                && let Some(lex) = decode_legacy_literal_key(bytes)
+            {
+                let mut fields = BTreeMap::new();
+                fields.insert("text".into(), vec![lex]);
+                return Ok(fields);
+            }
+            Ok(self.extract_stored_entity(id.clone(), &tdoc)?.fields)
         }
 
         fn extract_stored_entity(
@@ -2633,20 +2688,50 @@ mod index_impl {
             Ok(count)
         }
 
+        /// Sets Tantivy's segment merge policy on this writable index (e.g., `NoMergePolicy`
+        /// during online rebuild catch-up or controlled segment testing).
+        pub fn set_merge_policy(
+            &mut self,
+            policy: Box<dyn tantivy::merge_policy::MergePolicy>,
+        ) -> Result<()> {
+            self.require_writable()?;
+            self.writer
+                .as_mut()
+                .expect("writable")
+                .set_merge_policy(policy);
+            Ok(())
+        }
+
         fn flush_staging_to_writer(&mut self) -> Result<()> {
             if self.staging.is_empty() {
                 return Ok(());
             }
             let entity_key_field = self.fields.entity_key.expect("v3 entity_key");
             let searcher = self.reader.searcher();
+            // Enforce `max_pending_deletes` BEFORE draining `self.staging` or mutating
+            // the writer so rejection preserves staged mutations intact.
+            let mut committed_keys: Vec<Vec<u8>> = Vec::new();
+            for key in self.staging.keys() {
+                if committed_contains_key(&searcher, entity_key_field, key)? {
+                    committed_keys.push(key.clone());
+                    if self.pending_deletes + committed_keys.len()
+                        > self.budgets.max_pending_deletes
+                    {
+                        return Err(EntityError::MemoryBudgetExceeded {
+                            used_bytes: self.pending_deletes + committed_keys.len(),
+                            limit_bytes: self.budgets.max_pending_deletes,
+                        });
+                    }
+                }
+            }
             let staging = std::mem::take(&mut self.staging);
             self.staging_bytes = 0;
             let writer = self.writer.as_mut().expect("writable");
+            for key in committed_keys {
+                writer.delete_term(Term::from_field_bytes(entity_key_field, &key));
+                self.pending_deletes += 1;
+            }
             for (key, entry) in staging {
-                if committed_contains_key(&searcher, entity_key_field, &key)? {
-                    writer.delete_term(Term::from_field_bytes(entity_key_field, &key));
-                    self.pending_deletes += 1;
-                }
                 if let StagedEntity::Upsert(doc) = entry {
                     let tdoc = build_tantivy_doc(&self.fields, &self.config, &key, &doc);
                     writer.add_document(tdoc).map_err(tantivy_err)?;
@@ -2807,8 +2892,7 @@ mod index_impl {
             let mut hits = Vec::with_capacity(selected.len());
             for entry in selected {
                 let fields = if opts.include_fields {
-                    let tdoc: TantivyDocument = searcher.doc(entry.addr).map_err(tantivy_err)?;
-                    Some(self.extract_stored_entity(entry.id.clone(), &tdoc)?.fields)
+                    Some(self.load_hit_fields(&searcher, entry.addr, &entry.id)?)
                 } else {
                     None
                 };
@@ -2898,8 +2982,7 @@ mod index_impl {
                             &mut g_buf,
                         )?;
                         let fields = if opts.include_fields {
-                            let tdoc: TantivyDocument = searcher.doc(addr).map_err(tantivy_err)?;
-                            Some(self.extract_stored_entity(id.clone(), &tdoc)?.fields)
+                            Some(self.load_hit_fields(&searcher, addr, &id)?)
                         } else {
                             None
                         };
@@ -3473,5 +3556,25 @@ mod tests {
         assert_eq!(d1, "_:bfffe000180818283");
         assert!(encode_legacy_subject_keys(&d1).contains(&bn1.to_vec()));
         assert!(encode_legacy_subject_keys(&d2).contains(&bn2.to_vec()));
+
+        // Real IRI colliding with the rawkey prefix still round-trips unambiguously to `<iri`
+        let raw_iri = "urn:x-sparkles:rawkey:61";
+        assert_eq!(
+            decode_legacy_subject_key(b"<urn:x-sparkles:rawkey:61"),
+            raw_iri
+        );
+        let cands = encode_legacy_subject_keys(raw_iri);
+        assert!(cands.contains(&b"<urn:x-sparkles:rawkey:61".to_vec()));
+        assert!(!cands.contains(&b"a".to_vec()));
+
+        // Legacy F03 literal vocabulary key decoding (`"lex\xFF@lang`)
+        assert_eq!(
+            decode_legacy_literal_key(b"\"Brown Bears\xFF@en"),
+            Some("Brown Bears".into())
+        );
+        assert_eq!(
+            decode_legacy_literal_key(b"\"Plain String\xFF"),
+            Some("Plain String".into())
+        );
     }
 }
