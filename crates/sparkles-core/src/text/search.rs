@@ -343,6 +343,71 @@ fn adjusted_hit_bytes(count: usize, bytes: u64) -> Result<u64> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static ADJUSTED_SCORE_GATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ADJUSTED_VISIBILITY_CHECKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+struct AdjustedTopK<'a> {
+    top: Option<usize>,
+    cap: usize,
+    max: usize,
+    total: u64,
+    hits: BinaryHeap<RankedHit>,
+    charge: &'a mut dyn FnMut(u64) -> Result<()>,
+}
+
+impl AdjustedTopK<'_> {
+    /// Returns `true` when `top` is bounded and `cap` visible hits are already
+    /// retained whose worst entry strictly beats `candidate` in `(score DESC,
+    /// DocAddress ASC)` order. Equal `(score, address)` or ties with a better
+    /// `DocAddress` are never rejected, and unlimited searches (`top.is_none()`)
+    /// never reject so overflow counting visits every eligible hit.
+    #[inline]
+    fn rejects(&self, candidate: RankedHit) -> bool {
+        self.top.is_some()
+            && self.hits.len() == self.cap
+            && self.hits.peek().is_none_or(|worst| candidate > *worst)
+    }
+
+    fn admit(&mut self, hit: RankedHit) -> Result<()> {
+        if self.top.is_none() {
+            self.total = self
+                .total
+                .checked_add(1)
+                .ok_or_else(|| text_err("hit count overflow"))?;
+            if self.total > self.max as u64 {
+                return Ok(());
+            }
+        }
+        if self.hits.len() == self.cap {
+            if let Some(mut worst) = self.hits.peek_mut()
+                && hit < *worst
+            {
+                *worst = hit;
+            }
+            return Ok(());
+        }
+        if self.hits.len() == self.hits.capacity() {
+            let old = self.hits.capacity();
+            let new = old
+                .checked_mul(2)
+                .unwrap_or(self.cap)
+                .max(GROW)
+                .min(self.cap);
+            let overlapping = old
+                .checked_add(new)
+                .ok_or_else(|| text_err("hit capacity overflow"))?;
+            (self.charge)(adjusted_hit_bytes(overlapping, HIT_BYTES)?)?;
+            self.hits.reserve_exact(new - old);
+            (self.charge)(adjusted_hit_bytes(self.hits.capacity(), HIT_BYTES)?)?;
+        }
+        self.hits.push(hit);
+        Ok(())
+    }
+}
+
 impl Adjusted<'_> {
     /// Collect only actual visible hits. The committed searcher can retain later
     /// additions and earlier removals from its batch, so a hit must belong to the
@@ -360,41 +425,20 @@ impl Adjusted<'_> {
         let snap = &ctx.snap;
         let stats = CommittedStats(&resolved.searcher);
         let mut page = Vec::with_capacity(CHECK_PAGE);
-        let mut hits = BinaryHeap::new();
         let max = self.sh.config.max_hits;
         let cap = top.unwrap_or(max);
-        let mut total = 0u64;
-        let mut admit = |hit: RankedHit| -> Result<()> {
-            if top.is_none() {
-                total = total
-                    .checked_add(1)
-                    .ok_or_else(|| text_err("hit count overflow"))?;
-                if total > max as u64 {
-                    return Ok(());
-                }
-            }
-            if hits.len() == cap {
-                if let Some(mut worst) = hits.peek_mut()
-                    && hit < *worst
-                {
-                    *worst = hit;
-                }
-                return Ok(());
-            }
-            if hits.len() == hits.capacity() {
-                let old = hits.capacity();
-                let new = old.checked_mul(2).unwrap_or(cap).max(GROW).min(cap);
-                let overlapping = old
-                    .checked_add(new)
-                    .ok_or_else(|| text_err("hit capacity overflow"))?;
-                charge(adjusted_hit_bytes(overlapping, HIT_BYTES)?)?;
-                hits.reserve_exact(new - old);
-                charge(adjusted_hit_bytes(hits.capacity(), HIT_BYTES)?)?;
-            }
-            hits.push(hit);
-            Ok(())
+        let mut collector = AdjustedTopK {
+            top,
+            cap,
+            max,
+            total: 0,
+            hits: BinaryHeap::new(),
+            charge,
         };
-        let mut flush = |page: &mut Vec<(Score, DocAddress)>, committed| -> Result<()> {
+        let flush = |page: &mut Vec<(Score, DocAddress)>,
+                     committed: bool,
+                     collector: &mut AdjustedTopK<'_>|
+         -> Result<()> {
             ctx.check()?;
             let terms = hit_terms(
                 ctx,
@@ -411,6 +455,14 @@ impl Adjusted<'_> {
             )?;
             for (i, &(score, address)) in page.iter().enumerate() {
                 ctx.check()?;
+                let candidate = RankedHit(score, address);
+                if collector.rejects(candidate) {
+                    #[cfg(test)]
+                    ADJUSTED_SCORE_GATED.with(|n| n.set(n.get() + 1));
+                    continue;
+                }
+                #[cfg(test)]
+                ADJUSTED_VISIBILITY_CHECKED.with(|n| n.set(n.get() + 1));
                 let quad = [terms.s[i], terms.p[i], terms.o[i], terms.g[i]];
                 if quad.contains(&Id::UNDEF)
                     || (committed && !self.pinned && !base.contains(&quad)?)
@@ -422,7 +474,7 @@ impl Adjusted<'_> {
                 {
                     continue;
                 }
-                admit(RankedHit(score, address))?;
+                collector.admit(candidate)?;
             }
             page.clear();
             Ok(())
@@ -450,15 +502,22 @@ impl Adjusted<'_> {
                     }
                     visited += 1;
                     if alive.is_none_or(|set| set.is_alive(doc)) {
-                        page.push((scorer.score(), DocAddress::new(segment, doc)));
-                        if page.len() == CHECK_PAGE {
-                            flush(&mut page, committed)?;
+                        let score = scorer.score();
+                        let address = DocAddress::new(segment, doc);
+                        if collector.rejects(RankedHit(score, address)) {
+                            #[cfg(test)]
+                            ADJUSTED_SCORE_GATED.with(|n| n.set(n.get() + 1));
+                        } else {
+                            page.push((score, address));
+                            if page.len() == CHECK_PAGE {
+                                flush(&mut page, committed, &mut collector)?;
+                            }
                         }
                     }
                     doc = scorer.advance();
                 }
                 if !page.is_empty() {
-                    flush(&mut page, committed)?;
+                    flush(&mut page, committed, &mut collector)?;
                 }
                 segment = segment
                     .checked_add(1)
@@ -466,6 +525,13 @@ impl Adjusted<'_> {
             }
         }
         ctx.check()?;
+        let AdjustedTopK {
+            max,
+            total,
+            hits,
+            charge,
+            ..
+        } = collector;
         if total > max as u64 {
             return Err(Error::BudgetExceeded(crate::Budget {
                 kind: crate::BudgetKind::Rows,
@@ -1641,5 +1707,496 @@ fn graph_id(snap: &Snapshot, g: &str) -> Option<Id> {
         crate::store::parse_bnode_label(label)
     } else {
         snap.lookup_iri(g)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::triples::Mask;
+    use crate::store::{Store, StoreOptions};
+    use crate::text::TextConfig;
+    use std::sync::OnceLock;
+
+    impl Adjusted<'_> {
+        /// Exhaustive reference implementation: decodes columns and checks visibility
+        /// for every alive hit before heap admission.
+        fn hits_exhaustive(
+            &self,
+            ctx: &Ctx,
+            base: &Snapshot,
+            top: Option<usize>,
+        ) -> Result<Vec<(Score, DocAddress)>> {
+            let resolved = &self.resolved;
+            let snap = &ctx.snap;
+            let stats = CommittedStats(&resolved.searcher);
+            let max = self.sh.config.max_hits;
+            let cap = top.unwrap_or(max);
+            let mut total = 0u64;
+            let mut hits = BinaryHeap::new();
+            let mut segment = 0u32;
+            for (searcher, committed) in std::iter::once((&resolved.searcher, true))
+                .chain(resolved.overlay.as_ref().map(|overlay| (overlay, false)))
+            {
+                let weight = self
+                    .query
+                    .weight(EnableScoring::enabled_from_statistics_provider(
+                        &stats, searcher,
+                    ))
+                    .map_err(text_err)?;
+                for reader in searcher.segment_readers() {
+                    let mut scorer = weight.scorer(reader, 1.0).map_err(text_err)?;
+                    let alive = reader.alive_bitset();
+                    let mut all = Vec::new();
+                    let mut doc = scorer.doc();
+                    while doc != TERMINATED {
+                        if alive.is_none_or(|set| set.is_alive(doc)) {
+                            all.push((scorer.score(), DocAddress::new(segment, doc)));
+                        }
+                        doc = scorer.advance();
+                    }
+                    if !all.is_empty() {
+                        let terms = hit_terms(
+                            ctx,
+                            resolved,
+                            &self.sh.ids,
+                            &all,
+                            Need {
+                                s: true,
+                                p: true,
+                                o: true,
+                                g: true,
+                                hash: false,
+                            },
+                        )?;
+                        for (i, &(score, address)) in all.iter().enumerate() {
+                            let quad = [terms.s[i], terms.p[i], terms.o[i], terms.g[i]];
+                            if quad.contains(&Id::UNDEF)
+                                || (committed && !self.pinned && !base.contains(&quad)?)
+                                || !snap.contains(&quad)?
+                                || snap
+                                    .mask
+                                    .as_ref()
+                                    .is_some_and(|m| m.hides(&quad.map(|id| id.0)))
+                            {
+                                continue;
+                            }
+                            if top.is_none() {
+                                total += 1;
+                                if total > max as u64 {
+                                    continue;
+                                }
+                            }
+                            let hit = RankedHit(score, address);
+                            if hits.len() == cap {
+                                if let Some(mut worst) = hits.peek_mut()
+                                    && hit < *worst
+                                {
+                                    *worst = hit;
+                                }
+                            } else {
+                                hits.push(hit);
+                            }
+                        }
+                    }
+                    segment += 1;
+                }
+            }
+            if total > max as u64 {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Rows,
+                    limit: max as u64,
+                    requested: total,
+                }));
+            }
+            Ok(hits
+                .into_sorted_vec()
+                .into_iter()
+                .map(|h| (h.0, h.1))
+                .collect())
+        }
+    }
+
+    fn text_spec(query: &str, limit: Option<usize>) -> TextSpec {
+        TextSpec {
+            subject: PathEnd::Var(0),
+            query: query.to_owned(),
+            query_var: None,
+            predicates: Vec::new(),
+            lang: None,
+            limit,
+            score: Some(1),
+            literal: Some(2),
+            graph_out: None,
+            graph_var: None,
+            prop: None,
+            rank: Some(3),
+            highlight: None,
+            graph: GraphFilter::All,
+            dedup: false,
+        }
+    }
+
+    fn make_mask(id: u64, mut hidden: Vec<[u64; 4]>) -> Arc<Mask> {
+        hidden.sort_unstable();
+        hidden.dedup();
+        Arc::new(Mask {
+            id,
+            key: format!("test-mask-{id}"),
+            hidden,
+            retained: 0,
+            text_delta: None,
+            cache_link: OnceLock::new(),
+        })
+    }
+
+    fn hit_bits(hits: &[(Score, DocAddress)]) -> Vec<(u32, DocAddress)> {
+        hits.iter().map(|&(s, a)| (s.to_bits(), a)).collect()
+    }
+
+    #[test]
+    fn adjusted_topk_rejects_preserves_ties_and_unlimited_counting() {
+        let mut charge = |_: u64| Ok(());
+        let mut topk = AdjustedTopK {
+            top: Some(2),
+            cap: 2,
+            max: 10,
+            total: 0,
+            hits: BinaryHeap::new(),
+            charge: &mut charge,
+        };
+        let a = RankedHit(5.0, DocAddress::new(0, 10));
+        let b = RankedHit(5.0, DocAddress::new(0, 20));
+        assert!(!topk.rejects(a));
+        topk.admit(a).unwrap();
+        assert!(!topk.rejects(b));
+        topk.admit(b).unwrap();
+        // Heap is full with worst = (5.0, seg0:20).
+        // Higher score: must NOT reject.
+        assert!(!topk.rejects(RankedHit(6.0, DocAddress::new(1, 99))));
+        // Equal score, smaller DocAddress: must NOT reject (preserves deterministic tie-breaking).
+        assert!(!topk.rejects(RankedHit(5.0, DocAddress::new(0, 15))));
+        // Exact equality (score and DocAddress): must NOT reject.
+        assert!(!topk.rejects(RankedHit(5.0, DocAddress::new(0, 20))));
+        // Equal score, larger DocAddress: strictly inferior -> reject.
+        assert!(topk.rejects(RankedHit(5.0, DocAddress::new(0, 21))));
+        // Strictly lower score: reject.
+        assert!(topk.rejects(RankedHit(4.9999, DocAddress::new(0, 0))));
+
+        // Unlimited mode never rejects, even after `cap` hits are retained.
+        let mut unlim_charge = |_: u64| Ok(());
+        let mut unlim = AdjustedTopK {
+            top: None,
+            cap: 1,
+            max: 1,
+            total: 0,
+            hits: BinaryHeap::new(),
+            charge: &mut unlim_charge,
+        };
+        unlim.admit(a).unwrap();
+        assert!(!unlim.rejects(RankedHit(0.01, DocAddress::new(9, 999))));
+    }
+
+    #[test]
+    fn adjusted_hits_score_gating_matches_exhaustive_across_deletes_masks_ties_and_overflow() {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .enable_text(TextConfig {
+                max_hits: 500,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Populate 360 committed quads spanning multiple CHECK_PAGE (128) batches:
+        // - doc 0..3: highest scorers ("quokka quokka quokka quokka" repeated)
+        // - doc 3..180: identical single-token ties ("quokka")
+        // - doc 180..360: low scorers ("quokka" buried in long padding text)
+        let mut quads_nt = String::new();
+        for i in 0..360usize {
+            let lit = if i < 3 {
+                "quokka quokka quokka quokka quokka"
+            } else if i < 180 {
+                "quokka"
+            } else {
+                "quokka alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi"
+            };
+            quads_nt.push_str(&format!("<urn:doc:{i:04}> <urn:label> \"{lit}\" .\n"));
+        }
+        store
+            .load(&[crate::io::Source::from_bytes(
+                quads_nt.into_bytes(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+
+        // Start a write transaction that:
+        // 1. Deletes the highest-scoring committed doc (<urn:doc:0000>),
+        // 2. Adds a high-scoring overlay doc (<urn:overlay:top>),
+        // 3. Adds tied overlay docs (<urn:overlay:tie:0..5>),
+        // 4. Adds low-scoring overlay docs (<urn:overlay:low:0..40>).
+        let mut tx = store.write();
+        let top_deleted_quad = oxrdf::Quad::new(
+            oxrdf::NamedNode::new_unchecked("urn:doc:0000"),
+            oxrdf::NamedNode::new_unchecked("urn:label"),
+            oxrdf::Literal::from("quokka quokka quokka quokka quokka"),
+            oxrdf::GraphName::DefaultGraph,
+        );
+        let del_id = tx
+            .encode_quad(&top_deleted_quad, &mut Default::default())
+            .unwrap();
+        assert!(tx.delete(del_id).unwrap());
+
+        let overlay_top = oxrdf::Quad::new(
+            oxrdf::NamedNode::new_unchecked("urn:overlay:top"),
+            oxrdf::NamedNode::new_unchecked("urn:label"),
+            oxrdf::Literal::from("quokka quokka quokka quokka quokka quokka"),
+            oxrdf::GraphName::DefaultGraph,
+        );
+        let ov_top_id = tx
+            .encode_quad(&overlay_top, &mut Default::default())
+            .unwrap();
+        assert!(tx.insert(ov_top_id).unwrap());
+
+        for j in 0..5usize {
+            let q = oxrdf::Quad::new(
+                oxrdf::NamedNode::new_unchecked(format!("urn:overlay:tie:{j:02}")),
+                oxrdf::NamedNode::new_unchecked("urn:label"),
+                oxrdf::Literal::from("quokka"),
+                oxrdf::GraphName::DefaultGraph,
+            );
+            let id = tx.encode_quad(&q, &mut Default::default()).unwrap();
+            assert!(tx.insert(id).unwrap());
+        }
+        for j in 0..40usize {
+            let q = oxrdf::Quad::new(
+                oxrdf::NamedNode::new_unchecked(format!("urn:overlay:low:{j:02}")),
+                oxrdf::NamedNode::new_unchecked("urn:label"),
+                oxrdf::Literal::from(
+                    "quokka alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi",
+                ),
+                oxrdf::GraphName::DefaultGraph,
+            );
+            let id = tx.encode_quad(&q, &mut Default::default()).unwrap();
+            assert!(tx.insert(id).unwrap());
+        }
+
+        let base_snap = tx.base().clone();
+        let tx_snap = Arc::new(tx.view());
+
+        // Helper to collect quad IDs for masking tests.
+        let quad_for = |snap: &Snapshot, subj: &str, lit: &str| -> [u64; 4] {
+            let s = snap.lookup_iri(subj).unwrap();
+            let p = snap.lookup_iri("urn:label").unwrap();
+            let o = snap
+                .lookup_term(&oxrdf::Term::Literal(oxrdf::Literal::from(lit)))
+                .unwrap();
+            [s.0, p.0, o.0, Id::DEFAULT_GRAPH.0]
+        };
+
+        // 1. Deleted highest scorer + overlay scoring + exact ties (no mask).
+        let spec = text_spec("quokka", Some(5));
+        let ctx = Ctx::new(tx_snap.clone());
+        let prepared = prepare_adjusted(&ctx, &spec, None, false, &base_snap, &mut |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        for k in [0usize, 1, 2, 5, 12, 50, 200] {
+            ADJUSTED_SCORE_GATED.with(|n| n.set(0));
+            ADJUSTED_VISIBILITY_CHECKED.with(|n| n.set(0));
+            let got = prepared
+                .hits(&ctx, &base_snap, Some(k), &mut |_| Ok(()))
+                .unwrap();
+            let gated = ADJUSTED_SCORE_GATED.with(|n| n.get());
+            let checked = ADJUSTED_VISIBILITY_CHECKED.with(|n| n.get());
+            let expected = prepared.hits_exhaustive(&ctx, &base_snap, Some(k)).unwrap();
+            assert_eq!(
+                hit_bits(&got),
+                hit_bits(&expected),
+                "unmasked parity mismatch for k={k}"
+            );
+            if k == 0 {
+                assert_eq!(checked, 0, "k=0 must not run visibility checks");
+                assert!(gated > 0);
+            } else if k <= 12 {
+                assert!(
+                    gated > 150,
+                    "expected score-first gating to skip low scorers for k={k}, gated={gated}, checked={checked}"
+                );
+            }
+        }
+
+        // 2. Sparse masking: hide <urn:doc:0001>, <urn:overlay:top>, and every 10th tie doc.
+        let mut sparse_hidden = vec![
+            quad_for(
+                &tx_snap,
+                "urn:doc:0001",
+                "quokka quokka quokka quokka quokka",
+            ),
+            quad_for(
+                &tx_snap,
+                "urn:overlay:top",
+                "quokka quokka quokka quokka quokka quokka",
+            ),
+        ];
+        for i in (3..180).step_by(10) {
+            sparse_hidden.push(quad_for(&tx_snap, &format!("urn:doc:{i:04}"), "quokka"));
+        }
+        let mut sparse_snap = (*tx_snap).clone();
+        sparse_snap.mask = Some(make_mask(1, sparse_hidden));
+        let sparse_ctx = Ctx::new(Arc::new(sparse_snap));
+        let sparse_prep =
+            prepare_adjusted(&sparse_ctx, &spec, None, false, &base_snap, &mut |_| Ok(()))
+                .unwrap()
+                .unwrap();
+        for k in [1usize, 3, 10, 40] {
+            ADJUSTED_SCORE_GATED.with(|n| n.set(0));
+            let got = sparse_prep
+                .hits(&sparse_ctx, &base_snap, Some(k), &mut |_| Ok(()))
+                .unwrap();
+            let gated = ADJUSTED_SCORE_GATED.with(|n| n.get());
+            let expected = sparse_prep
+                .hits_exhaustive(&sparse_ctx, &base_snap, Some(k))
+                .unwrap();
+            assert_eq!(
+                hit_bits(&got),
+                hit_bits(&expected),
+                "sparse mask parity mismatch for k={k}"
+            );
+            if k <= 10 {
+                assert!(gated > 150, "expected gating under sparse mask for k={k}");
+            }
+        }
+
+        // 3. Nearly-total masking: hide all high scorers, all ties, and 95% of low scorers,
+        //    leaving only 6 visible docs scattered at the tail (including 1 in overlay).
+        let mut dense_hidden = Vec::new();
+        for i in 1..3usize {
+            dense_hidden.push(quad_for(
+                &tx_snap,
+                &format!("urn:doc:{i:04}"),
+                "quokka quokka quokka quokka quokka",
+            ));
+        }
+        for i in 3..180usize {
+            dense_hidden.push(quad_for(&tx_snap, &format!("urn:doc:{i:04}"), "quokka"));
+        }
+        for i in 180..360usize {
+            if i != 190 && i != 260 && i != 355 && i != 358 && i != 359 {
+                dense_hidden.push(quad_for(
+                    &tx_snap,
+                    &format!("urn:doc:{i:04}"),
+                    "quokka alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi",
+                ));
+            }
+        }
+        dense_hidden.push(quad_for(
+            &tx_snap,
+            "urn:overlay:top",
+            "quokka quokka quokka quokka quokka quokka",
+        ));
+        for j in 0..5usize {
+            dense_hidden.push(quad_for(
+                &tx_snap,
+                &format!("urn:overlay:tie:{j:02}"),
+                "quokka",
+            ));
+        }
+        for j in 0..39usize {
+            dense_hidden.push(quad_for(
+                &tx_snap,
+                &format!("urn:overlay:low:{j:02}"),
+                "quokka alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi",
+            ));
+        }
+        let mut dense_snap = (*tx_snap).clone();
+        dense_snap.mask = Some(make_mask(2, dense_hidden));
+        let dense_ctx = Ctx::new(Arc::new(dense_snap));
+        let dense_prep =
+            prepare_adjusted(&dense_ctx, &spec, None, false, &base_snap, &mut |_| Ok(()))
+                .unwrap()
+                .unwrap();
+        for k in [1usize, 3, 6, 10] {
+            let got = dense_prep
+                .hits(&dense_ctx, &base_snap, Some(k), &mut |_| Ok(()))
+                .unwrap();
+            let expected = dense_prep
+                .hits_exhaustive(&dense_ctx, &base_snap, Some(k))
+                .unwrap();
+            assert_eq!(
+                hit_bits(&got),
+                hit_bits(&expected),
+                "nearly-total mask parity mismatch for k={k}"
+            );
+            assert_eq!(got.len(), k.min(6));
+        }
+
+        // 4. Unlimited result counting & max_hits overflow must visit every eligible hit.
+        //    Here total visible hits = 359 committed + 46 overlay = 405 <= 500 -> succeeds.
+        let unlim_got = prepared
+            .hits(&ctx, &base_snap, None, &mut |_| Ok(()))
+            .unwrap();
+        let unlim_expected = prepared.hits_exhaustive(&ctx, &base_snap, None).unwrap();
+        assert_eq!(unlim_got.len(), 405);
+        assert_eq!(hit_bits(&unlim_got), hit_bits(&unlim_expected));
+
+        // Now verify overflow reporting with a smaller max_hits (200 < 405):
+        drop(tx);
+        let small_store = Store::in_memory(StoreOptions::default());
+        small_store
+            .enable_text(TextConfig {
+                max_hits: 200,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut small_nt = String::new();
+        for i in 0..250usize {
+            small_nt.push_str(&format!("<urn:s:{i:04}> <urn:label> \"quokka\" .\n"));
+        }
+        small_store
+            .load(&[crate::io::Source::from_bytes(
+                small_nt.into_bytes(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let mut small_tx = small_store.write();
+        let extra = oxrdf::Quad::new(
+            oxrdf::NamedNode::new_unchecked("urn:s:overlay"),
+            oxrdf::NamedNode::new_unchecked("urn:label"),
+            oxrdf::Literal::from("quokka"),
+            oxrdf::GraphName::DefaultGraph,
+        );
+        let extra_id = small_tx
+            .encode_quad(&extra, &mut Default::default())
+            .unwrap();
+        assert!(small_tx.insert(extra_id).unwrap());
+        let small_base = small_tx.base().clone();
+        let small_ctx = Ctx::new(Arc::new(small_tx.view()));
+        let small_spec = text_spec("quokka", None);
+        let small_prep = prepare_adjusted(
+            &small_ctx,
+            &small_spec,
+            None,
+            false,
+            &small_base,
+            &mut |_| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        let err = small_prep
+            .hits(&small_ctx, &small_base, None, &mut |_| Ok(()))
+            .unwrap_err();
+        let ref_err = small_prep
+            .hits_exhaustive(&small_ctx, &small_base, None)
+            .unwrap_err();
+        match (err, ref_err) {
+            (Error::BudgetExceeded(got_b), Error::BudgetExceeded(exp_b)) => {
+                assert_eq!(got_b.kind, exp_b.kind);
+                assert_eq!(got_b.limit, 200);
+                assert_eq!(got_b.requested, 251);
+                assert_eq!(got_b.requested, exp_b.requested);
+            }
+            (g, e) => panic!("expected BudgetExceeded, got ({g:?}, {e:?})"),
+        }
     }
 }

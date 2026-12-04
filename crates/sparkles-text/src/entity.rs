@@ -1379,26 +1379,31 @@ pub(crate) fn decode_legacy_literal_key(bytes: &[u8]) -> Option<String> {
 #[cfg(feature = "text")]
 mod index_impl {
     use super::*;
-    use crate::lucene::{MultiFieldQueryConfig, QueryField, parse_multi_field};
+    use crate::bm25f::{
+        Bm25fCacheStats, Bm25fDisjunctionQuery, Bm25fStatsCache, Bm25fTermQuery, PruneError,
+    };
+    use crate::lucene::{MultiFieldQueryConfig, QueryField, parse_multi_field_with_cache};
     use rustc_hash::FxHashMap;
     use std::cmp::Ordering;
     use std::collections::BinaryHeap;
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use tantivy::collector::TopDocs;
     use tantivy::columnar::BytesColumn;
     use tantivy::query::{
-        BooleanQuery, ConstScoreQuery, EnableScoring, Occur, Query, TermQuery, TermSetQuery,
+        AllQuery, BooleanQuery, ConstScoreQuery, EnableScoring, Occur, Query, TermQuery,
+        TermSetQuery,
     };
     use tantivy::schema::{
         BytesOptions, Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing,
         TextOptions, Value,
     };
     use tantivy::{
-        DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, SegmentOrdinal,
-        TERMINATED, TantivyDocument, Term,
+        DocAddress, DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher,
+        SegmentOrdinal, TERMINATED, TantivyDocument, Term,
     };
 
     const STANDARD_TOKENIZER: &str = "sparkles_standard";
@@ -2287,6 +2292,9 @@ mod index_impl {
         }
     }
 
+    /// Filter clauses applied alongside a parsed entity query.
+    type FilterClauses = Vec<(Occur, Box<dyn Query>)>;
+
     /// Multi-field full-text entity index backed by Tantivy with BM25F scoring,
     /// incremental per-field updates, streaming execution, and versioned persistence.
     pub struct EntityIndex {
@@ -2299,6 +2307,7 @@ mod index_impl {
         reader: IndexReader,
         writer: Option<IndexWriter>,
         fields: SchemaFields,
+        bm25f_cache: Arc<Bm25fStatsCache>,
         staging: FxHashMap<Vec<u8>, StagedEntity>,
         staging_bytes: usize,
         has_uncommitted_stream: bool,
@@ -2347,6 +2356,7 @@ mod index_impl {
                 reader,
                 writer: Some(writer),
                 fields,
+                bm25f_cache: Arc::new(Bm25fStatsCache::new()),
                 staging: FxHashMap::default(),
                 staging_bytes: 0,
                 has_uncommitted_stream: false,
@@ -2654,6 +2664,7 @@ mod index_impl {
                 reader,
                 writer: Some(writer),
                 fields,
+                bm25f_cache: Arc::new(Bm25fStatsCache::new()),
                 staging: FxHashMap::default(),
                 staging_bytes: 0,
                 has_uncommitted_stream: false,
@@ -2804,6 +2815,7 @@ mod index_impl {
                 reader,
                 writer,
                 fields,
+                bm25f_cache: Arc::new(Bm25fStatsCache::new()),
                 staging: FxHashMap::default(),
                 staging_bytes: 0,
                 has_uncommitted_stream: false,
@@ -2835,6 +2847,11 @@ mod index_impl {
         /// Active memory and hit budgets.
         pub fn budgets(&self) -> EntityMemoryBudget {
             self.budgets
+        }
+
+        /// Snapshot of BM25F union-DF cache and Block-Max WAND pruning counters.
+        pub fn bm25f_cache_stats(&self) -> Bm25fCacheStats {
+            self.bm25f_cache.stats()
         }
 
         /// Underlying directory for persistent indexes (`None` for in-RAM indexes).
@@ -3451,13 +3468,15 @@ mod index_impl {
         /// * With `opts.limit == Some(k)` where `k <= max_hits`: maintains a single global
         ///   lazy-growing bounded heap of at most `k` entries across all segments, ordering
         ///   by `(score DESC, EntityId ASC)` during selection so tie boundaries are exact
-        ///   and large limits never pre-allocate `2 * k`.
+        ///   and large limits never pre-allocate `2 * k`. Uses tie-preserving Block-Max WAND
+        ///   for single-term and multi-term BM25F queries.
         /// * With `opts.limit == None` or `opts.limit > Some(max_hits)`: enforces a strict
         ///   global `max_hits` cap across all segments, failing immediately with
         ///   [`EntityError::HitLimitExceeded`] as soon as a `(max_hits + 1)`-th match arrives.
         pub fn search(&self, query: &str, opts: &EntitySearchOptions) -> Result<Vec<EntityHit>> {
             let searcher = self.reader.searcher();
-            let final_query = self.build_search_query(&searcher, query, opts)?;
+            let (parsed_query, filter_clauses) =
+                self.build_search_plan(&searcher, query, opts, true)?;
 
             if opts.limit == Some(0) {
                 return Ok(Vec::new());
@@ -3468,104 +3487,385 @@ mod index_impl {
             }
             let bounded_k = opts.limit.filter(|&k| k <= max_hits);
 
-            let weight = final_query
-                .weight(EnableScoring::enabled_from_searcher(&searcher))
-                .map_err(tantivy_err)?;
-
             let mut s_buf = Vec::new();
             let mut g_buf = Vec::new();
 
             let selected: Vec<TopKEntry> = if let Some(k) = bounded_k {
-                let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::new();
-                for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
-                    let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
-                    let alive = seg.alive_bitset();
-                    let (s_col, g_col) = self.open_segment_id_cols(seg)?;
-                    let mut doc = scorer.doc();
-                    while doc != TERMINATED {
-                        if alive.is_none_or(|a| a.is_alive(doc)) {
-                            let score = scorer.score();
-                            let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
-                            if heap.len() < k {
+                if let Some(bm25f_term) = parsed_query.downcast_ref::<Bm25fTermQuery>() {
+                    let weight = bm25f_term
+                        .build_typed_weight(&searcher, &searcher)
+                        .map_err(tantivy_err)?;
+                    self.search_top_k_pruning(
+                        &searcher,
+                        k,
+                        opts,
+                        filter_clauses,
+                        &mut s_buf,
+                        &mut g_buf,
+                        |threshold, seg, alive, filter, cb| {
+                            weight.for_each_pruning_ge(threshold, seg, alive, filter, cb)
+                        },
+                    )?
+                } else if let Some(bm25f_or) = parsed_query.downcast_ref::<Bm25fDisjunctionQuery>()
+                {
+                    let weight = bm25f_or
+                        .build_typed_weight(&searcher, &searcher)
+                        .map_err(tantivy_err)?;
+                    self.search_top_k_pruning(
+                        &searcher,
+                        k,
+                        opts,
+                        filter_clauses,
+                        &mut s_buf,
+                        &mut g_buf,
+                        |threshold, seg, alive, filter, cb| {
+                            weight.for_each_pruning_ge(threshold, seg, alive, filter, cb)
+                        },
+                    )?
+                } else {
+                    let final_query = Self::combine_query_and_filters(parsed_query, filter_clauses);
+                    self.search_top_k_exhaustive(
+                        &searcher,
+                        &*final_query,
+                        k,
+                        &mut s_buf,
+                        &mut g_buf,
+                    )?
+                }
+            } else {
+                let final_query = Self::combine_query_and_filters(parsed_query, filter_clauses);
+                self.search_all_exhaustive(
+                    &searcher,
+                    &*final_query,
+                    max_hits,
+                    &mut s_buf,
+                    &mut g_buf,
+                )?
+            };
+
+            self.finalize_hits(&searcher, selected, opts.include_fields)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn segment_count(&self) -> usize {
+            self.reader.searcher().segment_readers().len()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn merge_all_segments(&mut self) -> Result<()> {
+            self.require_writable()?;
+            let seg_ids: Vec<_> = self
+                .reader
+                .searcher()
+                .segment_readers()
+                .iter()
+                .map(|s| s.segment_id())
+                .collect();
+            if seg_ids.len() > 1 {
+                let writer = self.writer.as_mut().expect("writable index has writer");
+                writer.merge(&seg_ids).wait().map_err(tantivy_err)?;
+                self.reader.reload().map_err(tantivy_err)?;
+            }
+            Ok(())
+        }
+
+        #[cfg(test)]
+        pub(crate) fn search_exhaustive_uncached(
+            &self,
+            query: &str,
+            opts: &EntitySearchOptions,
+        ) -> Result<Vec<EntityHit>> {
+            let searcher = self.reader.searcher();
+            let (parsed_query, filter_clauses) =
+                self.build_search_plan(&searcher, query, opts, false)?;
+
+            if opts.limit == Some(0) {
+                return Ok(Vec::new());
+            }
+            let max_hits = opts.max_hits.unwrap_or(self.budgets.max_hits);
+            if max_hits == 0 {
+                return Err(EntityError::InvalidConfig("max_hits must be > 0".into()));
+            }
+            let bounded_k = opts.limit.filter(|&k| k <= max_hits);
+            let final_query = Self::combine_query_and_filters(parsed_query, filter_clauses);
+
+            let mut s_buf = Vec::new();
+            let mut g_buf = Vec::new();
+
+            let selected = if let Some(k) = bounded_k {
+                self.search_top_k_exhaustive(&searcher, &*final_query, k, &mut s_buf, &mut g_buf)?
+            } else {
+                self.search_all_exhaustive(
+                    &searcher,
+                    &*final_query,
+                    max_hits,
+                    &mut s_buf,
+                    &mut g_buf,
+                )?
+            };
+            self.finalize_hits(&searcher, selected, opts.include_fields)
+        }
+
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn search_top_k_pruning<F>(
+            &self,
+            searcher: &Searcher,
+            k: usize,
+            opts: &EntitySearchOptions,
+            filter_clauses: Vec<(Occur, Box<dyn Query>)>,
+            s_buf: &mut Vec<u8>,
+            g_buf: &mut Vec<u8>,
+            run_segment: F,
+        ) -> Result<Vec<TopKEntry>>
+        where
+            F: Fn(
+                tantivy::Score,
+                &tantivy::SegmentReader,
+                Option<&tantivy::fastfield::AliveBitSet>,
+                Option<&mut Box<dyn tantivy::query::Scorer>>,
+                &mut dyn FnMut(tantivy::DocId, tantivy::Score) -> Result<tantivy::Score>,
+            ) -> std::result::Result<tantivy::Score, PruneError<EntityError>>,
+        {
+            let has_explicit_filter =
+                opts.subject.is_some() || !matches!(opts.graph, GraphFilter::All);
+            let doc_count_term = self.fields.doc_count_term();
+            let explicit_filter_weight = if has_explicit_filter {
+                let mut clauses = filter_clauses;
+                if !clauses.iter().any(|(o, _)| *o == Occur::Must) {
+                    clauses.push((Occur::Must, Box::new(AllQuery)));
+                }
+                let fq = BooleanQuery::new(clauses);
+                Some(
+                    fq.weight(EnableScoring::disabled_from_schema(searcher.schema()))
+                        .map_err(tantivy_err)?,
+                )
+            } else {
+                None
+            };
+            let marker_filter_weight =
+                if !has_explicit_filter && let Some(ref marker) = doc_count_term {
+                    let tq = TermQuery::new(marker.clone(), IndexRecordOption::Basic);
+                    Some(
+                        tq.weight(EnableScoring::disabled_from_schema(searcher.schema()))
+                            .map_err(tantivy_err)?,
+                    )
+                } else {
+                    None
+                };
+
+            let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::new();
+            let mut threshold: tantivy::Score = f32::NEG_INFINITY;
+
+            for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                if seg.num_docs() == 0 {
+                    continue;
+                }
+                let alive = seg.alive_bitset();
+                let (s_col, g_col) = self.open_segment_id_cols(seg)?;
+
+                let mut filter_scorer = if let Some(ref fw) = explicit_filter_weight {
+                    Some(fw.scorer(seg, 1.0).map_err(tantivy_err)?)
+                } else if let (Some(marker), Some(mw)) = (&doc_count_term, &marker_filter_weight) {
+                    let df = seg
+                        .inverted_index(marker.field())
+                        .map_err(tantivy_err)?
+                        .doc_freq(marker)?;
+                    if df == seg.max_doc() {
+                        None
+                    } else {
+                        Some(mw.scorer(seg, 1.0).map_err(tantivy_err)?)
+                    }
+                } else {
+                    None
+                };
+
+                let filter_ref = filter_scorer.as_mut();
+
+                let mut on_candidate =
+                    |doc: tantivy::DocId, score: tantivy::Score| -> Result<tantivy::Score> {
+                        let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
+                        if heap.len() < k {
+                            let id = self.read_entity_id_streaming(
+                                searcher,
+                                addr,
+                                s_col.as_ref(),
+                                g_col.as_ref(),
+                                s_buf,
+                                g_buf,
+                            )?;
+                            heap.push(TopKEntry { score, id, addr });
+                            return Ok(if heap.len() == k {
+                                heap.peek().unwrap().score
+                            } else {
+                                f32::NEG_INFINITY
+                            });
+                        }
+                        let Some(worst) = heap.peek() else {
+                            return Ok(f32::NEG_INFINITY);
+                        };
+                        match score.total_cmp(&worst.score) {
+                            Ordering::Less => Ok(worst.score),
+                            Ordering::Greater => {
                                 let id = self.read_entity_id_streaming(
-                                    &searcher,
+                                    searcher,
                                     addr,
                                     s_col.as_ref(),
                                     g_col.as_ref(),
-                                    &mut s_buf,
-                                    &mut g_buf,
+                                    s_buf,
+                                    g_buf,
                                 )?;
+                                heap.pop();
                                 heap.push(TopKEntry { score, id, addr });
-                            } else if let Some(worst) = heap.peek() {
-                                match score.total_cmp(&worst.score) {
-                                    Ordering::Less => {}
-                                    Ordering::Greater => {
-                                        let id = self.read_entity_id_streaming(
-                                            &searcher,
-                                            addr,
-                                            s_col.as_ref(),
-                                            g_col.as_ref(),
-                                            &mut s_buf,
-                                            &mut g_buf,
-                                        )?;
+                                Ok(heap.peek().unwrap().score)
+                            }
+                            Ordering::Equal => {
+                                let id = self.read_entity_id_streaming(
+                                    searcher,
+                                    addr,
+                                    s_col.as_ref(),
+                                    g_col.as_ref(),
+                                    s_buf,
+                                    g_buf,
+                                )?;
+                                if id < worst.id {
+                                    heap.pop();
+                                    heap.push(TopKEntry { score, id, addr });
+                                }
+                                Ok(heap.peek().unwrap().score)
+                            }
+                        }
+                    };
+
+                threshold = match run_segment(threshold, seg, alive, filter_ref, &mut on_candidate)
+                {
+                    Ok(next) => next,
+                    Err(PruneError::Tantivy(e)) => return Err(tantivy_err(e)),
+                    Err(PruneError::Callback(e)) => return Err(e),
+                };
+            }
+
+            Ok(heap.into_vec())
+        }
+
+        fn search_top_k_exhaustive(
+            &self,
+            searcher: &Searcher,
+            final_query: &dyn Query,
+            k: usize,
+            s_buf: &mut Vec<u8>,
+            g_buf: &mut Vec<u8>,
+        ) -> Result<Vec<TopKEntry>> {
+            let weight = final_query
+                .weight(EnableScoring::enabled_from_searcher(searcher))
+                .map_err(tantivy_err)?;
+            let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::new();
+            for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
+                let alive = seg.alive_bitset();
+                let (s_col, g_col) = self.open_segment_id_cols(seg)?;
+                let mut doc = scorer.doc();
+                while doc != TERMINATED {
+                    if alive.is_none_or(|a| a.is_alive(doc)) {
+                        let score = scorer.score();
+                        let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
+                        if heap.len() < k {
+                            let id = self.read_entity_id_streaming(
+                                searcher,
+                                addr,
+                                s_col.as_ref(),
+                                g_col.as_ref(),
+                                s_buf,
+                                g_buf,
+                            )?;
+                            heap.push(TopKEntry { score, id, addr });
+                        } else if let Some(worst) = heap.peek() {
+                            match score.total_cmp(&worst.score) {
+                                Ordering::Less => {}
+                                Ordering::Greater => {
+                                    let id = self.read_entity_id_streaming(
+                                        searcher,
+                                        addr,
+                                        s_col.as_ref(),
+                                        g_col.as_ref(),
+                                        s_buf,
+                                        g_buf,
+                                    )?;
+                                    heap.pop();
+                                    heap.push(TopKEntry { score, id, addr });
+                                }
+                                Ordering::Equal => {
+                                    let id = self.read_entity_id_streaming(
+                                        searcher,
+                                        addr,
+                                        s_col.as_ref(),
+                                        g_col.as_ref(),
+                                        s_buf,
+                                        g_buf,
+                                    )?;
+                                    if id < worst.id {
                                         heap.pop();
                                         heap.push(TopKEntry { score, id, addr });
-                                    }
-                                    Ordering::Equal => {
-                                        let id = self.read_entity_id_streaming(
-                                            &searcher,
-                                            addr,
-                                            s_col.as_ref(),
-                                            g_col.as_ref(),
-                                            &mut s_buf,
-                                            &mut g_buf,
-                                        )?;
-                                        if id < worst.id {
-                                            heap.pop();
-                                            heap.push(TopKEntry { score, id, addr });
-                                        }
                                     }
                                 }
                             }
                         }
-                        doc = scorer.advance();
                     }
+                    doc = scorer.advance();
                 }
-                heap.into_vec()
-            } else {
-                let mut all: Vec<TopKEntry> = Vec::new();
-                for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
-                    let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
-                    let alive = seg.alive_bitset();
-                    let (s_col, g_col) = self.open_segment_id_cols(seg)?;
-                    let mut doc = scorer.doc();
-                    while doc != TERMINATED {
-                        if alive.is_none_or(|a| a.is_alive(doc)) {
-                            if all.len() >= max_hits {
-                                return Err(EntityError::HitLimitExceeded { limit: max_hits });
-                            }
-                            let score = scorer.score();
-                            let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
-                            let id = self.read_entity_id_streaming(
-                                &searcher,
-                                addr,
-                                s_col.as_ref(),
-                                g_col.as_ref(),
-                                &mut s_buf,
-                                &mut g_buf,
-                            )?;
-                            all.push(TopKEntry { score, id, addr });
-                        }
-                        doc = scorer.advance();
-                    }
-                }
-                all
-            };
+            }
+            Ok(heap.into_vec())
+        }
 
+        fn search_all_exhaustive(
+            &self,
+            searcher: &Searcher,
+            final_query: &dyn Query,
+            max_hits: usize,
+            s_buf: &mut Vec<u8>,
+            g_buf: &mut Vec<u8>,
+        ) -> Result<Vec<TopKEntry>> {
+            let weight = final_query
+                .weight(EnableScoring::enabled_from_searcher(searcher))
+                .map_err(tantivy_err)?;
+            let mut all: Vec<TopKEntry> = Vec::new();
+            for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
+                let alive = seg.alive_bitset();
+                let (s_col, g_col) = self.open_segment_id_cols(seg)?;
+                let mut doc = scorer.doc();
+                while doc != TERMINATED {
+                    if alive.is_none_or(|a| a.is_alive(doc)) {
+                        if all.len() >= max_hits {
+                            return Err(EntityError::HitLimitExceeded { limit: max_hits });
+                        }
+                        let score = scorer.score();
+                        let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
+                        let id = self.read_entity_id_streaming(
+                            searcher,
+                            addr,
+                            s_col.as_ref(),
+                            g_col.as_ref(),
+                            s_buf,
+                            g_buf,
+                        )?;
+                        all.push(TopKEntry { score, id, addr });
+                    }
+                    doc = scorer.advance();
+                }
+            }
+            Ok(all)
+        }
+
+        fn finalize_hits(
+            &self,
+            searcher: &Searcher,
+            selected: Vec<TopKEntry>,
+            include_fields: bool,
+        ) -> Result<Vec<EntityHit>> {
             let mut hits = Vec::with_capacity(selected.len());
             for entry in selected {
-                let fields = if opts.include_fields {
-                    Some(self.load_hit_fields(&searcher, entry.addr, &entry.id)?)
+                let fields = if include_fields {
+                    Some(self.load_hit_fields(searcher, entry.addr, &entry.id)?)
                 } else {
                     None
                 };
@@ -3726,12 +4026,13 @@ mod index_impl {
             }
         }
 
-        fn build_search_query(
+        fn build_search_plan(
             &self,
             searcher: &Searcher,
             query: &str,
             opts: &EntitySearchOptions,
-        ) -> Result<Box<dyn Query>> {
+            use_cache: bool,
+        ) -> Result<(Box<dyn Query>, FilterClauses)> {
             let active_fields = self.resolve_query_fields(opts.fields.as_deref())?;
             let mf_cfg = MultiFieldQueryConfig {
                 fields: &active_fields,
@@ -3739,8 +4040,9 @@ mod index_impl {
                 doc_count_term: self.fields.doc_count_term(),
                 present_field: self.fields.present,
             };
-            let parsed =
-                parse_multi_field(query, searcher, &mf_cfg).map_err(EntityError::QueryParse)?;
+            let cache = use_cache.then(|| Arc::clone(&self.bm25f_cache));
+            let parsed = parse_multi_field_with_cache(query, searcher, &mf_cfg, None, None, cache)
+                .map_err(EntityError::QueryParse)?;
 
             let mut filters: Vec<(Occur, Box<dyn Query>)> = Vec::new();
             if let Some(marker) = self.fields.doc_count_term() {
@@ -3795,11 +4097,18 @@ mod index_impl {
                 }
             }
 
+            Ok((parsed.query, filters))
+        }
+
+        fn combine_query_and_filters(
+            parsed_query: Box<dyn Query>,
+            filters: FilterClauses,
+        ) -> Box<dyn Query> {
             if filters.is_empty() {
-                return Ok(parsed.query);
+                return parsed_query;
             }
             let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(1 + filters.len());
-            clauses.push((Occur::Must, parsed.query));
+            clauses.push((Occur::Must, parsed_query));
             for (occur, f) in filters {
                 let unscored: Box<dyn Query> = match occur {
                     Occur::Must => Box::new(ConstScoreQuery::new(f, 0.0)),
@@ -3807,7 +4116,17 @@ mod index_impl {
                 };
                 clauses.push((occur, unscored));
             }
-            Ok(Box::new(BooleanQuery::new(clauses)))
+            Box::new(BooleanQuery::new(clauses))
+        }
+
+        fn build_search_query(
+            &self,
+            searcher: &Searcher,
+            query: &str,
+            opts: &EntitySearchOptions,
+        ) -> Result<Box<dyn Query>> {
+            let (parsed_query, filters) = self.build_search_plan(searcher, query, opts, true)?;
+            Ok(Self::combine_query_and_filters(parsed_query, filters))
         }
 
         fn resolve_query_fields(&self, filter: Option<&[String]>) -> Result<Vec<QueryField>> {
@@ -4847,5 +5166,431 @@ mod tests {
         assert_eq!(std::fs::read(&src_collide).unwrap(), b"collision-bytes");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R2-P3: Differential parity between exact-signature cached BM25F union DF +
+    /// tie-preserving Block-Max WAND and the uncached exhaustive reference across
+    /// multi-field subsets, mixed analyzers, exact tie-breaking at cutoff across blocks,
+    /// deletions, graph/subject filters, and segment merge.
+    #[cfg(feature = "text")]
+    #[test]
+    fn bm25f_wand_and_exact_signature_cache_match_exhaustive_through_deletes_and_merge() {
+        let budget = EntityMemoryBudget {
+            writer_heap_bytes: MIN_WRITER_HEAP_BYTES,
+            ..EntityMemoryBudget::default()
+        };
+        let cfg = EntityConfig::new(vec![
+            EntityFieldConfig::new("title", ["ex:title"])
+                .with_analyzer(Analyzer::EnglishLucene)
+                .with_boost(3.0)
+                .with_b(0.5),
+            EntityFieldConfig::new("summary", ["ex:summary"])
+                .with_boost(1.5)
+                .with_b(0.75),
+            EntityFieldConfig::new("body", ["ex:body"])
+                .with_boost(1.0)
+                .with_b(0.8),
+        ]);
+        let mut idx = EntityIndex::in_ram_with_budget(cfg, budget).unwrap();
+        idx.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy))
+            .unwrap();
+
+        // Build 3 segments totaling 600 entities (>4 Tantivy blocks of 128 docs) so
+        // Block-Max WAND crosses multiple blocks and multiple segments.
+        for seg in 0..3usize {
+            let mut batch = Vec::with_capacity(200);
+            for local in 0..200usize {
+                let i = seg * 200 + local;
+                let graph = if i % 7 == 0 {
+                    "ex:g1"
+                } else if i % 11 == 0 {
+                    "ex:g2"
+                } else {
+                    DEFAULT_GRAPH_IRI
+                };
+                // Place deliberately smaller EntityIds (`ex:a_tie_...`) in the FINAL
+                // segment/block with identical scores to `ex:z_tie_...` in segment 0 so
+                // any tie-pruning bug at equality would drop them!
+                let (subj, title, summary, body) = if i < 20 {
+                    (
+                        format!("ex:z_tie_{i:04}"),
+                        "running quantum".to_owned(),
+                        "quantum".to_owned(),
+                        "common".to_owned(),
+                    )
+                } else if i >= 580 {
+                    (
+                        format!("ex:a_tie_{i:04}"),
+                        "running quantum".to_owned(),
+                        "quantum".to_owned(),
+                        "common".to_owned(),
+                    )
+                } else if i % 40 == 5 {
+                    (
+                        format!("ex:hi_{i:04}"),
+                        "running quantum quokka quokka".to_owned(),
+                        "quantum rare".to_owned(),
+                        "common rare filler".to_owned(),
+                    )
+                } else if i % 5 == 0 {
+                    (
+                        format!("ex:mid_{i:04}"),
+                        "running".to_owned(),
+                        "quantum".to_owned(),
+                        "common alpha beta gamma delta epsilon".to_owned(),
+                    )
+                } else {
+                    (
+                        format!("ex:low_{i:04}"),
+                        "filler".to_owned(),
+                        "other".to_owned(),
+                        "common filler one two three four five six seven eight nine ten".to_owned(),
+                    )
+                };
+                batch.push(
+                    EntityDocument::new(EntityId::in_graph(subj, graph))
+                        .with_field("title", title)
+                        .with_field("summary", summary)
+                        .with_field("body", body),
+                );
+            }
+            idx.index_entities_streaming(batch).unwrap();
+            idx.commit().unwrap();
+        }
+
+        let assert_parity = |index: &EntityIndex, label: &str| {
+            let queries = [
+                "common",
+                "quantum",
+                "running",
+                "common rare",
+                "running quantum rare",
+                "running^2.5 quantum^0.5 rare",
+                "title:running body:common",
+                "quantum^0",
+            ];
+            let field_subsets: [Option<Vec<String>>; 5] = [
+                None,
+                Some(vec!["title".into()]),
+                Some(vec!["title".into(), "summary".into()]),
+                Some(vec!["summary".into(), "body".into()]),
+                Some(vec!["body".into(), "title".into()]),
+            ];
+            let graphs = [
+                GraphFilter::All,
+                GraphFilter::Default,
+                GraphFilter::NamedOnly,
+                GraphFilter::Only(vec!["ex:g1".into()]),
+            ];
+            for q in queries {
+                for fields in &field_subsets {
+                    if q.contains(':')
+                        && let Some(fs) = fields
+                        && !(fs.iter().any(|f| f == "title") && fs.iter().any(|f| f == "body"))
+                    {
+                        continue;
+                    }
+                    for limit in [1usize, 5, 12, 30] {
+                        let mut opts = EntitySearchOptions::new().with_limit(limit);
+                        opts.fields = fields.clone();
+                        // Run twice to exercise both cold and warm cached Block-Max WAND paths.
+                        for pass in 0..2 {
+                            let got = index.search(q, &opts).unwrap();
+                            let expected = index.search_exhaustive_uncached(q, &opts).unwrap();
+                            assert_eq!(
+                                got.len(),
+                                expected.len(),
+                                "{label} pass={pass} q={q:?} fields={fields:?} k={limit}: len mismatch"
+                            );
+                            for (g, e) in got.iter().zip(&expected) {
+                                assert_eq!(
+                                    g.id, e.id,
+                                    "{label} pass={pass} q={q:?} fields={fields:?} k={limit}: id mismatch"
+                                );
+                                assert_eq!(
+                                    g.score.to_bits(),
+                                    e.score.to_bits(),
+                                    "{label} pass={pass} q={q:?} fields={fields:?} k={limit}: score mismatch ({} vs {})",
+                                    g.score,
+                                    e.score
+                                );
+                                assert_eq!(
+                                    g.rank, e.rank,
+                                    "{label} pass={pass} q={q:?} fields={fields:?} k={limit}: rank mismatch"
+                                );
+                            }
+                        }
+                    }
+                }
+                for graph in &graphs {
+                    let opts = EntitySearchOptions::new()
+                        .with_limit(10)
+                        .with_graph(graph.clone());
+                    let got = index.search(q, &opts).unwrap();
+                    let expected = index.search_exhaustive_uncached(q, &opts).unwrap();
+                    assert_eq!(got, expected, "{label} q={q:?} graph={graph:?}");
+                }
+            }
+
+            // Explicit subject filter parity.
+            let subj_opts = EntitySearchOptions::new()
+                .with_limit(5)
+                .with_subject("ex:a_tie_0585");
+            assert_eq!(
+                index.search("running quantum", &subj_opts).unwrap(),
+                index
+                    .search_exhaustive_uncached("running quantum", &subj_opts)
+                    .unwrap()
+            );
+        };
+
+        // Phase 1: 3 segments, no deletes.
+        assert_eq!(idx.segment_count(), 3);
+        assert_parity(&idx, "3-seg-live");
+        let stats_live = idx.bm25f_cache_stats();
+        assert!(
+            stats_live.union_df_searcher_hits > 0,
+            "expected exact-signature union DF cache hits: {stats_live:?}"
+        );
+        assert!(
+            stats_live.block_max_builds > 0 && stats_live.block_max_hits > 0,
+            "expected Block-Max summaries to be built and reused: {stats_live:?}"
+        );
+        assert!(
+            stats_live.pruned_blocks > 0,
+            "expected Block-Max WAND to prune low-scoring blocks: {stats_live:?}"
+        );
+
+        // Verify the smaller EntityIds (`ex:a_tie_0580..`) from the final segment/block beat
+        // the identically-scored `ex:z_tie_0000..` docs from segment 0 at the cutoff!
+        let tie_opts = EntitySearchOptions::new().with_limit(15);
+        let tie_top = idx.search("running quantum", &tie_opts).unwrap();
+        assert_eq!(
+            tie_top,
+            idx.search_exhaustive_uncached("running quantum", &tie_opts)
+                .unwrap()
+        );
+        assert!(
+            tie_top.iter().any(|h| h.id.subject == "ex:a_tie_0580"),
+            "late-block smaller EntityId tied at cutoff must be preserved: {tie_top:?}"
+        );
+        assert!(
+            !tie_top
+                .iter()
+                .any(|h| h.id.subject.starts_with("ex:z_tie_")),
+            "larger tied EntityIds from segment 0 must be evicted by smaller late-block ties: {tie_top:?}"
+        );
+
+        // Phase 2: Clean 3-segment -> 1-segment merge (no deletes) on an identical index
+        // must produce bit-for-bit identical scores, IDs, ties, and ranks pre- vs post-merge.
+        {
+            let pre_all = idx
+                .search("running quantum rare", &EntitySearchOptions::new())
+                .unwrap();
+            let pre_top15 = idx
+                .search(
+                    "running quantum rare",
+                    &EntitySearchOptions::new().with_limit(15),
+                )
+                .unwrap();
+            let pre_subset = idx
+                .search(
+                    "quantum",
+                    &EntitySearchOptions::new()
+                        .with_fields(["title", "summary"])
+                        .with_limit(20),
+                )
+                .unwrap();
+            let pre_ties = tie_top.clone();
+
+            // Merge the 3 segments cleanly into 1 segment.
+            let misses_before_merge = idx.bm25f_cache_stats().union_df_misses;
+            idx.merge_all_segments().unwrap();
+            assert_eq!(idx.segment_count(), 1);
+            assert_parity(&idx, "1-seg-clean-merge");
+            assert!(
+                idx.bm25f_cache_stats().union_df_misses > misses_before_merge,
+                "segment merge must advance generation and recompute union DF"
+            );
+
+            let post_all = idx
+                .search("running quantum rare", &EntitySearchOptions::new())
+                .unwrap();
+            let post_top15 = idx
+                .search(
+                    "running quantum rare",
+                    &EntitySearchOptions::new().with_limit(15),
+                )
+                .unwrap();
+            let post_subset = idx
+                .search(
+                    "quantum",
+                    &EntitySearchOptions::new()
+                        .with_fields(["title", "summary"])
+                        .with_limit(20),
+                )
+                .unwrap();
+            let post_ties = idx.search("running quantum", &tie_opts).unwrap();
+
+            assert_eq!(pre_all, post_all, "clean merge must preserve all hits");
+            assert_eq!(pre_top15, post_top15, "clean merge must preserve top-15");
+            assert_eq!(
+                pre_subset, post_subset,
+                "clean merge must preserve field-subset top-20"
+            );
+            assert_eq!(pre_ties, post_ties, "clean merge must preserve exact ties");
+        }
+
+        // Phase 3: Add a second segment, delete top scorers and a slice of mid-tier docs
+        // across segments, verify live generation invalidation + exact parity before AND
+        // after merging out tombstones.
+        let extra_batch = (600..740usize).map(|i| {
+            EntityDocument::new(EntityId::new(format!("ex:extra_{i:04}")))
+                .with_field(
+                    "title",
+                    if i % 10 == 0 {
+                        "running quantum"
+                    } else {
+                        "filler"
+                    },
+                )
+                .with_field("summary", "quantum")
+                .with_field("body", "common extra")
+        });
+        idx.index_entities_streaming(extra_batch).unwrap();
+        idx.commit().unwrap();
+        assert_eq!(idx.segment_count(), 2);
+
+        let misses_before_del = idx.bm25f_cache_stats().union_df_misses;
+        for i in (5..600).step_by(40) {
+            let graph = if i % 7 == 0 {
+                "ex:g1"
+            } else if i % 11 == 0 {
+                "ex:g2"
+            } else {
+                DEFAULT_GRAPH_IRI
+            };
+            idx.delete_entity(&EntityId::in_graph(format!("ex:hi_{i:04}"), graph))
+                .unwrap();
+        }
+        for i in 200..300 {
+            if i % 5 == 0 {
+                let graph = if i % 7 == 0 {
+                    "ex:g1"
+                } else if i % 11 == 0 {
+                    "ex:g2"
+                } else {
+                    DEFAULT_GRAPH_IRI
+                };
+                idx.delete_entity(&EntityId::in_graph(format!("ex:mid_{i:04}"), graph))
+                    .unwrap();
+            }
+        }
+        idx.commit().unwrap();
+
+        assert_parity(&idx, "2-seg-after-deletes");
+        assert!(
+            idx.bm25f_cache_stats().union_df_misses > misses_before_del,
+            "deletions must invalidate stale union DF cache entries"
+        );
+
+        let misses_before_post_del_merge = idx.bm25f_cache_stats().union_df_misses;
+        idx.merge_all_segments().unwrap();
+        assert_eq!(idx.segment_count(), 1);
+        assert_parity(&idx, "1-seg-post-delete-merge");
+        assert!(
+            idx.bm25f_cache_stats().union_df_misses > misses_before_post_del_merge,
+            "post-delete merge must invalidate stale union DF cache entries"
+        );
+    }
+
+    /// R2-P3: Verify `k1 = 0.0` (every matching entity ties with identical score) never
+    /// prunes at equality and returns the exact `k` smallest `EntityId`s across multiple blocks.
+    #[cfg(feature = "text")]
+    #[test]
+    fn bm25f_wand_k1_zero_preserves_exact_entity_id_ties_across_blocks() {
+        let budget = EntityMemoryBudget {
+            writer_heap_bytes: MIN_WRITER_HEAP_BYTES,
+            ..EntityMemoryBudget::default()
+        };
+        let cfg = EntityConfig::new(vec![
+            EntityFieldConfig::new("title", ["ex:title"]).with_boost(2.0),
+            EntityFieldConfig::new("body", ["ex:body"]).with_boost(1.0),
+        ])
+        .with_bm25f(Bm25fParams { k1: 0.0, b: 0.75 });
+        let mut idx = EntityIndex::in_ram_with_budget(cfg, budget).unwrap();
+
+        // Insert 300 docs in REVERSE EntityId order so the smallest EntityIds sit in block 2!
+        let docs = (0..300usize).rev().map(|i| {
+            EntityDocument::new(EntityId::new(format!("ex:e{i:04}")))
+                .with_field("title", "equal")
+                .with_field("body", "equal term")
+        });
+        idx.index_entities_streaming(docs).unwrap();
+        idx.commit().unwrap();
+
+        for q in ["equal", "equal term"] {
+            let opts = EntitySearchOptions::new().with_limit(10);
+            for _ in 0..2 {
+                let got = idx.search(q, &opts).unwrap();
+                let expected = idx.search_exhaustive_uncached(q, &opts).unwrap();
+                assert_eq!(got, expected);
+                let got_ids: Vec<&str> = got.iter().map(|h| h.id.subject.as_str()).collect();
+                assert_eq!(
+                    got_ids,
+                    vec![
+                        "ex:e0000", "ex:e0001", "ex:e0002", "ex:e0003", "ex:e0004", "ex:e0005",
+                        "ex:e0006", "ex:e0007", "ex:e0008", "ex:e0009",
+                    ]
+                );
+                assert!(got.iter().all(|h| h.rank == 1));
+            }
+        }
+    }
+
+    /// R2-P3: Regression test for Block-Max WAND when a cached multi-block posting ends
+    /// strictly before a later cursor's pivot doc (both single-term multi-field and
+    /// multi-term disjunction).
+    #[cfg(feature = "text")]
+    #[test]
+    fn bm25f_wand_cached_early_exhausted_term_matches_exhaustive() {
+        let budget = EntityMemoryBudget {
+            writer_heap_bytes: MIN_WRITER_HEAP_BYTES,
+            ..EntityMemoryBudget::default()
+        };
+        let cfg = EntityConfig::new(vec![
+            EntityFieldConfig::new("title", ["ex:title"]).with_boost(1.0),
+            EntityFieldConfig::new("body", ["ex:body"]).with_boost(4.0),
+        ]);
+        let mut idx = EntityIndex::in_ram_with_budget(cfg, budget).unwrap();
+
+        let docs = (0..400usize).map(|i| {
+            let mut doc = EntityDocument::new(EntityId::new(format!("ex:skew_{i:04}")));
+            if i < 150 {
+                // df = 150 > 128 (cached multi-block), last_doc = 149.
+                doc = doc.with_field("title", "early skewterm");
+            } else {
+                doc = doc.with_field("title", "filler");
+            }
+            if i >= 260 {
+                doc = doc.with_field("body", "late late late skewterm skewterm skewterm");
+            } else if i % 2 == 0 {
+                doc = doc.with_field("body", "late skewterm filler filler filler filler");
+            } else {
+                doc = doc.with_field("body", "late filler filler filler filler filler");
+            }
+            doc
+        });
+        idx.index_entities_streaming(docs).unwrap();
+        idx.commit().unwrap();
+
+        for q in ["skewterm", "early late", "early late skewterm"] {
+            let opts = EntitySearchOptions::new().with_limit(5);
+            for pass in 0..3 {
+                let got = idx.search(q, &opts).unwrap();
+                let expected = idx.search_exhaustive_uncached(q, &opts).unwrap();
+                assert_eq!(got, expected, "q={q:?} pass={pass}");
+            }
+        }
     }
 }

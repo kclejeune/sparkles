@@ -230,6 +230,17 @@ pub fn parse_multi_field_adjusted(
     overlay: Option<&Searcher>,
     check: Option<&dyn Fn() -> Res<()>>,
 ) -> Res<MultiFieldParsed> {
+    parse_multi_field_with_cache(src, searcher, cfg, overlay, check, None)
+}
+
+pub(crate) fn parse_multi_field_with_cache(
+    src: &str,
+    searcher: &Searcher,
+    cfg: &MultiFieldQueryConfig<'_>,
+    overlay: Option<&Searcher>,
+    check: Option<&dyn Fn() -> Res<()>>,
+    cache: Option<std::sync::Arc<super::bm25f::Bm25fStatsCache>>,
+) -> Res<MultiFieldParsed> {
     if cfg.fields.is_empty() {
         return Err("no searchable fields configured".into());
     }
@@ -251,6 +262,7 @@ pub fn parse_multi_field_adjusted(
     }
 
     let mut resolved = Vec::with_capacity(cfg.fields.len());
+    let mut field_analyzers = Vec::with_capacity(cfg.fields.len());
     for qf in cfg.fields {
         let tokenizer = searcher
             .index()
@@ -258,6 +270,7 @@ pub fn parse_multi_field_adjusted(
             .map_err(|e| e.to_string())?;
         let zh_smartcn =
             qf.analyzer == Some(super::Analyzer::ZhDict) && is_smartcn_tokenizer(&tokenizer);
+        field_analyzers.push((qf.field, qf.analyzer));
         resolved.push(ResolvedField {
             name: qf.name.clone(),
             field: qf.field,
@@ -274,6 +287,8 @@ pub fn parse_multi_field_adjusted(
         overlay,
         check,
         fields: resolved,
+        field_analyzers,
+        cache,
         k1: cfg.k1,
         doc_count_term: cfg.doc_count_term.clone(),
         present_field: cfg.present_field,
@@ -1173,6 +1188,8 @@ struct MultiFieldBuilder<'a> {
     overlay: Option<&'a Searcher>,
     check: Option<&'a dyn Fn() -> Res<()>>,
     fields: Vec<ResolvedField>,
+    field_analyzers: Vec<(Field, Option<super::Analyzer>)>,
+    cache: Option<std::sync::Arc<super::bm25f::Bm25fStatsCache>>,
     k1: f32,
     doc_count_term: Option<Term>,
     present_field: Option<Field>,
@@ -1239,6 +1256,22 @@ impl MultiFieldBuilder<'_> {
         let must = out.iter().any(|(o, _)| *o == Occur::Must);
         let should = out.iter().any(|(o, _)| *o == Occur::Should);
         let min = usize::from(!must && should);
+        if min == 1
+            && out
+                .iter()
+                .all(|(o, q)| *o == Occur::Should && q.is::<super::bm25f::Bm25fTermQuery>())
+        {
+            let term_clauses: Vec<super::bm25f::Bm25fTermQuery> = out
+                .into_iter()
+                .map(|(_, q)| {
+                    *q.downcast::<super::bm25f::Bm25fTermQuery>()
+                        .expect("verified Bm25fTermQuery")
+                })
+                .collect();
+            return Ok(Some(Box::new(super::bm25f::Bm25fDisjunctionQuery::new(
+                term_clauses,
+            ))));
+        }
         Ok(Some(Box::new(BooleanQuery::with_minimum_required_clauses(
             out, min,
         ))))
@@ -1262,9 +1295,25 @@ impl MultiFieldBuilder<'_> {
                 self.active_field.set(prev);
                 res?
             }
-            Ast::Boost(q, b) => self
-                .build(q)?
-                .map(|q| Box::new(BoostQuery::new(q, *b)) as Box<dyn Query>),
+            Ast::Boost(q, b) => self.build(q)?.map(|q| {
+                if b.is_finite() && *b >= 0.0 {
+                    if q.is::<super::bm25f::Bm25fTermQuery>() {
+                        let mut tq = *q
+                            .downcast::<super::bm25f::Bm25fTermQuery>()
+                            .expect("verified Bm25fTermQuery");
+                        tq.multiply_boost(*b);
+                        return Box::new(tq) as Box<dyn Query>;
+                    }
+                    if q.is::<super::bm25f::Bm25fDisjunctionQuery>() {
+                        let mut dq = *q
+                            .downcast::<super::bm25f::Bm25fDisjunctionQuery>()
+                            .expect("verified Bm25fDisjunctionQuery");
+                        dq.multiply_boost(*b);
+                        return Box::new(dq) as Box<dyn Query>;
+                    }
+                }
+                Box::new(BoostQuery::new(q, *b)) as Box<dyn Query>
+            }),
             Ast::All => {
                 if let Some(idx) = self.active_field.get() {
                     let f = &self.fields[idx];
@@ -1310,11 +1359,14 @@ impl MultiFieldBuilder<'_> {
                 if specs.is_empty() {
                     None
                 } else {
-                    Some(Box::new(super::bm25f::Bm25fTermQuery::new(
-                        specs,
-                        self.k1,
-                        self.doc_count_term.clone(),
-                    )))
+                    Some(Box::new(
+                        super::bm25f::Bm25fTermQuery::new(
+                            specs,
+                            self.k1,
+                            self.doc_count_term.clone(),
+                        )
+                        .with_stats_context(self.cache.clone(), self.field_analyzers.clone()),
+                    ))
                 }
             }
             Ast::Phrase { text, slop, prefix } => {
@@ -1362,11 +1414,14 @@ impl MultiFieldBuilder<'_> {
                             b: s.b,
                         })
                         .collect();
-                    Some(Box::new(super::bm25f::Bm25fTermQuery::new(
-                        specs,
-                        self.k1,
-                        self.doc_count_term.clone(),
-                    )))
+                    Some(Box::new(
+                        super::bm25f::Bm25fTermQuery::new(
+                            specs,
+                            self.k1,
+                            self.doc_count_term.clone(),
+                        )
+                        .with_stats_context(self.cache.clone(), self.field_analyzers.clone()),
+                    ))
                 } else {
                     let mode = if *prefix {
                         super::bm25f::Bm25fPhraseMode::Prefix
@@ -1375,12 +1430,15 @@ impl MultiFieldBuilder<'_> {
                     } else {
                         super::bm25f::Bm25fPhraseMode::Sloppy(*slop)
                     };
-                    Some(Box::new(super::bm25f::Bm25fPhraseQuery::new(
-                        phrase_specs,
-                        mode,
-                        self.k1,
-                        self.doc_count_term.clone(),
-                    )?))
+                    Some(Box::new(
+                        super::bm25f::Bm25fPhraseQuery::new(
+                            phrase_specs,
+                            mode,
+                            self.k1,
+                            self.doc_count_term.clone(),
+                        )?
+                        .with_stats_context(self.cache.clone(), self.field_analyzers.clone()),
+                    ))
                 }
             }
             Ast::Wildcard(chars) => {
@@ -1443,11 +1501,14 @@ impl MultiFieldBuilder<'_> {
                 if specs.is_empty() {
                     Some(Box::new(BooleanQuery::new(Vec::new())))
                 } else {
-                    Some(Box::new(super::bm25f::Bm25fTermQuery::new(
-                        specs,
-                        self.k1,
-                        self.doc_count_term.clone(),
-                    )))
+                    Some(Box::new(
+                        super::bm25f::Bm25fTermQuery::new(
+                            specs,
+                            self.k1,
+                            self.doc_count_term.clone(),
+                        )
+                        .with_stats_context(self.cache.clone(), self.field_analyzers.clone()),
+                    ))
                 }
             }
             Ast::Regex(r) => {
