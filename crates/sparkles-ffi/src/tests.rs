@@ -1201,21 +1201,45 @@ fn native_nanos_measures_query_and_cursor_execution() {
     ds.load_bytes(nt.into_bytes(), "ntriples".into(), None, None)
         .unwrap();
 
-    // Eager/auto execution returns native_nanos on Execution and clears the accumulator
+    // Additive timed auto execution returns native_nanos on TimedExecution and clears the accumulator
     let q = ds
         .prepare_query(
             "SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }".into(),
             qopts(),
         )
         .unwrap();
-    let e = q.execute_with(4, true).unwrap();
-    assert!(e.native_nanos > 0);
+    let te = q.execute_with_timed(4, true).unwrap();
+    assert!(te.native_nanos > 0);
     assert_eq!(q.take_native_nanos(), 0);
-    assert!(!e.done);
+    assert!(!te.execution.done);
     let b = q.next_batch(4).unwrap();
     assert!(!b.batch.is_empty());
     assert!(q.take_native_nanos() > 0);
     assert_eq!(q.take_native_nanos(), 0);
+
+    // Additive timed eager execution also populates TimedExecution.native_nanos
+    let eq = ds
+        .prepare_query(
+            "SELECT ?s WHERE { ?s <http://ex.org/p> ?o }".into(),
+            qopts(),
+        )
+        .unwrap();
+    let ete = eq.execute_timed(100).unwrap();
+    assert!(ete.native_nanos > 0);
+    assert!(ete.execution.done);
+    assert_eq!(eq.take_native_nanos(), 0);
+
+    // Legacy execute_with preserves Execution unchanged while accumulating native_nanos
+    let legacy = ds
+        .prepare_query(
+            "SELECT ?s WHERE { ?s <http://ex.org/p> ?o }".into(),
+            qopts(),
+        )
+        .unwrap();
+    let le = legacy.execute_with(100, true).unwrap();
+    assert!(le.done);
+    assert!(legacy.take_native_nanos() > 0);
+    assert_eq!(legacy.take_native_nanos(), 0);
 
     // Failed execution (already executed / cancelled) still accumulates native_nanos on FfiQuery
     let cancelled = ds

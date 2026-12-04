@@ -15,7 +15,7 @@
 //! `InternalException`. Neither unwinds through the JVM.
 
 use crate::error::{ErrorKind, FfiError, FfiResult};
-use crate::query::{Execution, FfiQuery, QueryOpts};
+use crate::query::{Execution, FfiQuery, QueryOpts, TimedExecution};
 use crate::read::{DeliverResult, FfiCursor};
 use crate::{FfiDataset, FfiReadTxn, UniFfiTag};
 use jni_sys::{
@@ -517,6 +517,24 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         let e = q.execute_with(first_rows.max(0) as u32, auto)?;
         let mut buf = Vec::with_capacity(e.batch.len() + 64);
         <Execution as Lower<UniFfiTag>>::write(e, &mut buf);
+        unsafe { new_bytes(env, &buf) }
+    })
+}
+
+/// `FfiQuery::execute_with_timed`, its `TimedExecution` in UniFFI's serialization of the record.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_executeTimed(
+    env: Env,
+    _class: jclass,
+    query: jlong,
+    first_rows: jint,
+    auto: jboolean,
+) -> jbyteArray {
+    call(env, null_mut(), || {
+        let q = unsafe { borrow::<FfiQuery>(query) }?;
+        let te = q.execute_with_timed(first_rows.max(0) as u32, auto)?;
+        let mut buf = Vec::with_capacity(te.execution.batch.len() + 72);
+        <TimedExecution as Lower<UniFfiTag>>::write(te, &mut buf);
         unsafe { new_bytes(env, &buf) }
     })
 }

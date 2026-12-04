@@ -951,16 +951,18 @@ pub fn load_table(
             }
             let ctl_check = ctl.clone();
             let check_extra = read_extra.clone();
-            opts.check = Some(Arc::new(move || {
-                ctl_check.check()?;
-                if let Some(extra) = &check_extra {
-                    extra.check()?;
-                }
-                Ok(())
-            }));
-            opts.query.cancel = Some(ctl.cancel.flag());
-            opts.query.cancellation = read_extra.clone();
-            opts.query.deadline = ctl.deadline;
+            opts.with_controls(
+                Some(ctl.cancel.flag()),
+                read_extra.clone(),
+                ctl.deadline,
+                move || {
+                    ctl_check.check()?;
+                    if let Some(extra) = &check_extra {
+                        extra.check()?;
+                    }
+                    Ok(())
+                },
+            );
             let reader: Box<dyn Read + Send> = match table_input {
                 TableInput::Reader(inner) => Box::new(ControlledReader {
                     inner,

@@ -289,8 +289,8 @@ internal class QueryIterSparkles(
         }
         val signal = cancelSignal
         if (signal != null) CancelWatcher.watch(q, signal)
-        val e = try {
-            SparklesJni.execute(q, FIRST_ROWS, auto = streaming == null)
+        val timed = try {
+            SparklesJni.executeTimed(q, FIRST_ROWS, auto = streaming == null)
         } catch (e: FfiException.Engine) {
             drainQueryNanos(q)
             if (e.kind == ErrorKind.SPARQL_SYNTAX || e.kind == ErrorKind.UNSUPPORTED) {
@@ -308,7 +308,8 @@ internal class QueryIterSparkles(
         } finally {
             CancelWatcher.unwatch(q)
         }
-        dsg.handle.queryTimeNanos.addAndGet(e.nativeNanos.toLong())
+        dsg.handle.queryTimeNanos.addAndGet(timed.nativeNanos.toLong())
+        val e = timed.execution
         vars = e.variables.map { Var.alloc(it) }.toTypedArray()
         if (e.kind == FfiQueryKind.ASK) {
             done = true

@@ -62,7 +62,7 @@ mod read;
 
 pub use cursor::FfiSelectCursor;
 pub use error::{ErrorKind, FfiError, FfiResult};
-pub use query::{Execution, FfiPlan, FfiQuery, FfiQueryKind, QueryOpts, Timing};
+pub use query::{Execution, FfiPlan, FfiQuery, FfiQueryKind, QueryOpts, TimedExecution, Timing};
 pub use read::{Batch, FfiCursor, FindResult};
 
 use encode::{Item, Reader};

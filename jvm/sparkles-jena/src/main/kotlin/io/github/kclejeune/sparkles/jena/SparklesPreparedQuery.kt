@@ -141,8 +141,9 @@ public class SparklesPreparedQuery internal constructor(
     }
 
     private fun executeInitial(query: FfiQuery, firstRows: UInt): Execution = try {
-        ffi { query.execute(firstRows) }.also {
+        ffi { query.executeTimed(firstRows) }.let {
             owner.handle.queryTimeNanos.addAndGet(it.nativeNanos.toLong())
+            it.execution
         }
     } catch (t: Throwable) {
         drainQueryNanos(query)

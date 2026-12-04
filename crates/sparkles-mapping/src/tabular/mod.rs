@@ -277,6 +277,24 @@ impl Options {
         o.tsv = tabular_kind(path) == Some(TabularKind::Tsv);
         o
     }
+
+    /// Attach request cancellation and an absolute deadline to both tabular reading/finishing
+    /// and embedded SPARQL template queries, preserving `deadline` without setting a
+    /// per-query relative `timeout`.
+    pub fn with_controls(
+        &mut self,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        cancellation: Option<sparkles_core::task::Cancellation>,
+        deadline: Option<std::time::Instant>,
+        check: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.check = Some(Arc::new(check));
+        self.query.cancel = cancel;
+        self.query.cancellation = cancellation;
+        self.query.deadline = deadline;
+        self.query.timeout = None;
+        self
+    }
 }
 
 /// What a conversion did.
@@ -2654,6 +2672,53 @@ mod post_eof_control_tests {
             matches!(err, Error::Cancelled),
             "expected Cancelled, got {err:?}"
         );
+    }
+
+    #[test]
+    fn with_controls_preserves_absolute_deadline_without_relative_timeout() {
+        let tmpl = Arc::new(
+            Template::parse(
+                "CONSTRUCT { ?s <http://ex.org/name> ?name } WHERE { BIND(IRI(CONCAT(\"http://ex.org/\", ?id)) AS ?s) }",
+                None,
+            )
+            .unwrap(),
+        );
+        let mut opts = Options::new(
+            Mapping::Template {
+                template: tmpl,
+                metadata: None,
+            },
+            "controls.csv",
+        );
+        // Pre-seed a stale relative timeout to prove with_controls clears it in favour of the
+        // absolute deadline.
+        opts.query.timeout = Some(std::time::Duration::from_secs(30));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let extra_flag = Arc::new(AtomicBool::new(false));
+        let token = sparkles_core::task::Cancellation::from_flags([extra_flag.clone()]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+
+        opts.with_controls(
+            Some(cancel.clone()),
+            Some(token),
+            Some(deadline),
+            move || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+
+        assert_eq!(opts.query.deadline, Some(deadline));
+        assert!(opts.query.timeout.is_none());
+        assert!(Arc::ptr_eq(opts.query.cancel.as_ref().unwrap(), &cancel));
+        assert!(opts.query.cancellation.as_ref().unwrap().check().is_ok());
+        extra_flag.store(true, Ordering::SeqCst);
+        assert!(opts.query.cancellation.as_ref().unwrap().check().is_err());
+        (opts.check.as_ref().unwrap())().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
