@@ -1088,6 +1088,14 @@ impl AreaIndex {
 }
 
 #[inline]
+fn coord_is_finite_no_overflow(c: Coord<f64>) -> bool {
+    c.x.is_finite()
+        && c.y.is_finite()
+        && c.x.abs() < SAFE_PREDICATE_COORD_MAX
+        && c.y.abs() < SAFE_PREDICATE_COORD_MAX
+}
+
+#[inline]
 fn coord_is_predicate_safe(c: Coord<f64>) -> bool {
     let ok = |v: f64| {
         v.is_finite()
@@ -1098,17 +1106,23 @@ fn coord_is_predicate_safe(c: Coord<f64>) -> bool {
 }
 
 /// Computes the collection bounding box if every coordinate across `areas`, `lines`, and
-/// `points` is finite and within `[SAFE_PREDICATE_COORD_MIN, SAFE_PREDICATE_COORD_MAX)`
-/// (or zero). Returns `Err(())` if any coordinate is non-finite or extreme enough to
-/// overflow or underflow `geo`'s orientation predicates.
+/// `points` is finite and safe for indexed dispatch: `areas` and `lines` require
+/// `[SAFE_PREDICATE_COORD_MIN, SAFE_PREDICATE_COORD_MAX)` (or zero) so orientation
+/// predicates cannot overflow or underflow, while `points` only require finite coordinates
+/// below `SAFE_PREDICATE_COORD_MAX` since point equality does not use orientation predicates.
 fn parts_safe_bbox(
     areas: &MultiPolygon<f64>,
     lines: &[Line<f64>],
     points: &[Coord<f64>],
 ) -> Result<Option<[f64; 4]>, ()> {
     let mut bbox: Option<[f64; 4]> = None;
-    let mut include = |c: Coord<f64>| -> Result<(), ()> {
-        if !coord_is_predicate_safe(c) {
+    let mut include = |c: Coord<f64>, require_nonzero_floor: bool| -> Result<(), ()> {
+        let safe = if require_nonzero_floor {
+            coord_is_predicate_safe(c)
+        } else {
+            coord_is_finite_no_overflow(c)
+        };
+        if !safe {
             return Err(());
         }
         bbox = Some(match bbox {
@@ -1118,14 +1132,14 @@ fn parts_safe_bbox(
         Ok(())
     };
     for c in areas.coords_iter() {
-        include(c)?;
+        include(c, true)?;
     }
     for l in lines {
-        include(l.start)?;
-        include(l.end)?;
+        include(l.start, true)?;
+        include(l.end, true)?;
     }
     for &p in points {
-        include(p)?;
+        include(p, false)?;
     }
     Ok(bbox)
 }
@@ -2952,6 +2966,44 @@ mod tests {
                 .collect(),
         )));
         assert_overlay_parity(&pts_many, &rhs_large, "underflow_1e_200_many_polys");
+
+        // Round 4 P2: A tiny finite point `(1e-200, 0)` in a point-only collection must stay
+        // eligible for `PointHitIndex`'s `FxHashSet` (point equality never uses orientation
+        // predicates) while matching the oracle bit-for-bit.
+        let n = 64usize;
+        let mut rhs_coords = Vec::with_capacity(n + 1);
+        rhs_coords.push(Coord { x: 1e-200, y: 0.0 });
+        for i in 1..=n {
+            rhs_coords.push(Coord {
+                x: (2 * i) as f64,
+                y: 0.0,
+            });
+        }
+        let empty_areas = MultiPolygon(vec![]);
+        let hit_idx = PointHitIndex::new(&empty_areas, &[], None, &rhs_coords, n);
+        assert!(
+            hit_idx.exact_fallback.is_none(),
+            "tiny finite points should not force GeometryCollection fallback"
+        );
+        assert!(
+            hit_idx.point_set.is_some(),
+            "tiny finite points should build FxHashSet point index"
+        );
+
+        let mut lhs_pts = Vec::with_capacity(n + 2);
+        lhs_pts.push(Point::new(1e-200, 0.0));
+        lhs_pts.push(Point::new(2e-200, 0.0));
+        for i in 1..=n {
+            lhs_pts.push(Point::new(
+                (2 * i + if i % 2 == 0 { 0 } else { 1 }) as f64,
+                0.0,
+            ));
+        }
+        let lhs_mp = geom_from(Geometry::MultiPoint(MultiPoint(lhs_pts)));
+        let rhs_mp = geom_from(Geometry::MultiPoint(MultiPoint(
+            rhs_coords.into_iter().map(Point).collect(),
+        )));
+        assert_overlay_parity(&lhs_mp, &rhs_mp, "tiny_point_only_hash_index");
     }
 
     #[test]
